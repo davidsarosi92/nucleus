@@ -23,6 +23,13 @@ curl -u nucleus:nucleus http://127.0.0.1:20039/graphql \
   `_neq`, `_gt`, `_gte`, `_lt`, `_lte`, `_in`, `_nin`, `_is_null`,
   `_like`, `_ilike`, `_and`, `_or`, `_not` and a relation's own;
   `order_by`, `limit`, `offset`.
+- **Mutations** (G2): `insert_<t>(objects:, on_conflict: {constraint,
+  update_columns, where})`, `insert_<t>_one`, `update_<t>(where:, _set:,
+  _inc:)`, `update_<t>_by_pk(pk_columns:)`, `delete_<t>(where:)`,
+  `delete_<t>_by_pk`; answering `affected_rows` and `returning` (or the
+  row).  Each root field one statement (`WITH m AS (INSERT … RETURNING
+  *) SELECT …`), a request's in order in one transaction; a mutation by
+  `GET` is `405`.
 - **One statement per request**: relations are subqueries correlated to
   their row, lists aggregated in order, the JSON written in the
   statement — no N+1.  Values are parameters and names quoted: nothing

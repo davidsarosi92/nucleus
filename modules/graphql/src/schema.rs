@@ -20,6 +20,9 @@ pub struct TableInfo {
     pub primary_key: Vec<String>,
     /// Its foreign keys.
     pub foreign_keys: Vec<ForeignKeyInfo>,
+    /// The names of its primary key and unique constraints (an insert's
+    /// `on_conflict`).
+    pub constraints: Vec<String>,
 }
 
 /// A column as the catalog describes it.
@@ -136,6 +139,8 @@ pub struct Table {
     pub relations: Vec<Relation>,
     /// Its primary key's columns (indexes into `columns`).
     pub primary_key: Vec<usize>,
+    /// Its primary key and unique constraints, by name.
+    pub constraints: Vec<String>,
 }
 
 /// A column's field.
@@ -177,8 +182,14 @@ impl Schema {
     pub fn new(tables: &[TableInfo]) -> Schema {
         let mut schema = Schema::default();
         let mut names = BTreeSet::new();
+        let all: BTreeSet<String> = tables
+            .iter()
+            .filter_map(|t| graphql_name(&t.name))
+            .collect();
         for t in tables {
-            let Some(name) = graphql_name(&t.name).filter(|n| reserved(n).is_none()) else {
+            let Some(name) =
+                graphql_name(&t.name).filter(|n| reserved(n).is_none() && !generated(n, &all))
+            else {
                 schema.left_out.push(t.name.clone());
                 continue;
             };
@@ -220,6 +231,12 @@ impl Schema {
                 columns,
                 relations: Vec::new(),
                 primary_key,
+                constraints: t
+                    .constraints
+                    .iter()
+                    .filter(|c| graphql_name(c).as_deref() == Some(c.as_str()))
+                    .cloned()
+                    .collect(),
             });
         }
         // Relations, both ways, named apart from the columns and each
@@ -329,6 +346,29 @@ impl Schema {
 
 /// Why a table's name cannot be a root field: it is one of the schema's
 /// own type names.
+/// The names of the types made for each table: `<table>_bool_exp`, ….
+pub const SUFFIXES: [&str; 10] = [
+    "_bool_exp",
+    "_order_by",
+    "_mutation_response",
+    "_insert_input",
+    "_set_input",
+    "_inc_input",
+    "_pk_columns_input",
+    "_on_conflict",
+    "_constraint",
+    "_update_column",
+];
+
+/// Whether `name` is a type made for another table of `all`, or for a
+/// scalar (`…_comparison_exp`): such a table is left out.
+fn generated(name: &str, all: &BTreeSet<String>) -> bool {
+    name.ends_with("_comparison_exp")
+        || SUFFIXES
+            .iter()
+            .any(|s| name.strip_suffix(s).is_some_and(|t| all.contains(t)))
+}
+
 fn reserved(name: &str) -> Option<&'static str> {
     const OWN: [&str; 8] = [
         "Query",
@@ -341,6 +381,24 @@ fn reserved(name: &str) -> Option<&'static str> {
         "order_by",
     ];
     OWN.iter().find(|n| **n == name).copied()
+}
+
+impl Column {
+    /// Whether `_inc` adds to it: a number.
+    pub fn numeric(&self) -> bool {
+        let base = self.sql_type.split('(').next().unwrap_or("").trim();
+        !self.list
+            && matches!(
+                base,
+                "smallint"
+                    | "integer"
+                    | "bigint"
+                    | "real"
+                    | "double precision"
+                    | "numeric"
+                    | "decimal"
+            )
+    }
 }
 
 impl Table {
@@ -376,6 +434,7 @@ pub(crate) mod tests {
                 columns: vec![col("id", "integer", false), col("name", "text", false)],
                 primary_key: vec!["id".into()],
                 foreign_keys: vec![],
+                constraints: vec!["authors_pkey".into(), "authors_name_key".into()],
             },
             TableInfo {
                 name: "posts".into(),
@@ -402,6 +461,12 @@ pub(crate) mod tests {
                         referenced: vec!["id".into()],
                     },
                 ],
+                constraints: vec!["posts_pkey".into(), "a bad name".into()],
+            },
+            TableInfo {
+                name: "posts_bool_exp".into(),
+                columns: vec![col("x", "integer", true)],
+                ..TableInfo::default()
             },
             TableInfo {
                 name: "my table".into(),
@@ -426,7 +491,14 @@ pub(crate) mod tests {
         let s = Schema::new(&blog());
         let names: Vec<&str> = s.tables.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["authors", "posts", "my_table"]);
-        assert_eq!(s.left_out, ["Query", "9lives"]);
+        assert_eq!(s.left_out, ["posts_bool_exp", "Query", "9lives"]);
+        // Constraints an enum can name.
+        assert_eq!(s.table("posts").unwrap().constraints, ["posts_pkey"]);
+        let posts = s.table("posts").unwrap();
+        assert!(posts.column("score").unwrap().numeric() && posts.column("id").unwrap().numeric());
+        assert!(
+            !posts.column("title").unwrap().numeric() && !posts.column("tags").unwrap().numeric()
+        );
         let posts = s.table("posts").unwrap();
         assert_eq!(
             posts.column("id").unwrap().scalar,

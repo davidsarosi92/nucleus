@@ -80,22 +80,30 @@ pub(crate) type Result<T> = std::result::Result<T, GraphqlError>;
 /// A root field's answer, in its place.
 #[derive(Clone, Debug)]
 pub enum Part {
-    /// The statement's column (its index).
+    /// A column of the statements' first rows, taken in turn (its index).
     Column(usize),
     /// Answered here (`__typename`, `__schema`, `__type`): its JSON.
     Json(String),
 }
 
-/// A request compiled: the statement, its parameters, and each root
-/// field's key and answer.
+/// A statement and its parameters (`$1`, …).
+#[derive(Clone, Debug)]
+pub struct Statement {
+    /// The SQL.
+    pub sql: String,
+    /// Its parameters.
+    pub params: Vec<Param>,
+}
+
+/// A request compiled: its statements, and each root field's key and
+/// answer.  A query is one statement, a column per root field; a
+/// mutation a statement per root field, run in order in one transaction.
 #[derive(Clone, Debug)]
 pub struct Plan {
     /// The kind of operation.
     pub kind: OpKind,
-    /// The statement (`None`: nothing to ask the database).
-    pub sql: Option<String>,
-    /// Its parameters (`$1`, …).
-    pub params: Vec<Param>,
+    /// The statements (none: nothing to ask the database).
+    pub statements: Vec<Statement>,
     /// Each root field: its key, and where its answer comes from.
     pub parts: Vec<(String, Part)>,
 }
@@ -162,11 +170,9 @@ pub fn compile(
         OpKind::Mutation => "Mutation",
         OpKind::Subscription => "Subscription",
     };
-    if op.kind == OpKind::Mutation {
-        return Err(GraphqlError::new("Mutations come with §M16.6b G2."));
-    }
     let mut columns = Vec::new();
     let mut parts = Vec::new();
+    let mut statements = Vec::new();
     for (key, fields) in c.collect(&op.selection, root)? {
         let f = fields[0];
         match f.name.as_str() {
@@ -175,6 +181,14 @@ pub fn compile(
                 let sub = Compiler::merged(&fields);
                 let out = crate::introspect::answer(&mut c, f, &sub)?;
                 parts.push((key, Part::Json(out.text())));
+            }
+            _ if op.kind == OpKind::Mutation => {
+                let sql = c.mutation_field(&fields)?;
+                parts.push((key, Part::Column(statements.len())));
+                statements.push(Statement {
+                    sql,
+                    params: std::mem::take(&mut c.params),
+                });
             }
             _ => {
                 let sql = c.root_field(&fields)?;
@@ -188,11 +202,15 @@ pub fn compile(
             "A subscription selects exactly one root field.",
         ));
     }
-    let sql = (!columns.is_empty()).then(|| format!("SELECT {}", columns.join(", ")));
+    if !columns.is_empty() {
+        statements.push(Statement {
+            sql: format!("SELECT {}", columns.join(", ")),
+            params: c.params,
+        });
+    }
     Ok(Plan {
         kind: op.kind,
-        sql,
-        params: c.params,
+        statements,
         parts,
     })
 }
@@ -207,6 +225,8 @@ fn ident(name: &str) -> String {
 fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
+
+mod mutate;
 
 pub(crate) struct Compiler<'a> {
     pub(crate) schema: &'a Schema,
@@ -636,9 +656,13 @@ impl<'a> Compiler<'a> {
                 None => Param::Float(n.as_f64().unwrap_or(f64::NAN)),
             },
             Json::String(s) => Param::Text(s.clone()),
+            Json::Array(items) if sql_type.ends_with("[]") => Param::Text(array_literal(f, items)?),
             Json::Array(_) | Json::Object(_) => Param::Text(v.to_string()),
         };
-        if matches!(v, Json::Array(_) | Json::Object(_)) && !sql_type.starts_with("json") {
+        if matches!(v, Json::Array(_) | Json::Object(_))
+            && !sql_type.starts_with("json")
+            && !sql_type.ends_with("[]")
+        {
             return Err(GraphqlError::at(
                 f,
                 format!("A list or an object cannot be a value of type {sql_type}."),
@@ -913,6 +937,39 @@ impl<'a> Compiler<'a> {
     }
 }
 
+/// A list as an array's text (`{"a b",2,NULL}`), for a list column.
+fn array_literal(f: &Field, items: &[Json]) -> Result<String> {
+    let mut out = String::from("{");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match item {
+            Json::Null => out.push_str("NULL"),
+            Json::Bool(b) => out.push_str(if *b { "t" } else { "f" }),
+            Json::Number(n) => out.push_str(&n.to_string()),
+            Json::String(s) => {
+                out.push('"');
+                for ch in s.chars() {
+                    if ch == '"' || ch == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            }
+            Json::Array(_) | Json::Object(_) => {
+                return Err(GraphqlError::at(
+                    f,
+                    "A list column's items are values, not lists or objects.",
+                ));
+            }
+        }
+    }
+    out.push('}');
+    Ok(out)
+}
+
 /// An `order_by` value as SQL.
 fn direction(f: &Field, v: &Json) -> Result<&'static str> {
     Ok(match v.as_str() {
@@ -962,7 +1019,7 @@ mod tests {
             serde_json::json!({"who": "Ann"}),
         )
         .unwrap();
-        let sql = p.sql.unwrap();
+        let sql = p.statements[0].sql.clone();
         assert_eq!(
             p.parts.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
             ["__typename", "posts", "one"]
@@ -976,7 +1033,7 @@ mod tests {
             "{sql}"
         );
         assert_eq!(
-            p.params,
+            p.statements[0].params,
             [
                 Param::Text("Ann".into()),
                 Param::Text("a%".into()),
@@ -994,7 +1051,7 @@ mod tests {
             serde_json::json!({}),
         )
         .unwrap();
-        let sql = p.sql.unwrap();
+        let sql = p.statements[0].sql.clone();
         // An input object's fields are a map (the specification's
         // coercion): in their names' order.
         assert!(sql.contains("WHERE TRUE AND ((t1.\"id\" IN (CAST($1 AS bigint), CAST($2 AS bigint))) OR NOT ((t1.\"score\" IS NULL))) AND (t1.\"tags\" IS NOT NULL)"), "{sql}");
@@ -1054,7 +1111,7 @@ mod tests {
                 .message
                 .contains("not provided")
         );
-        assert!(e("mutation { x }").message.contains("G2"));
+        assert!(e("mutation { x }").message.contains("type \"Mutation\""));
         assert!(
             e("subscription { a: posts { id } b: posts { id } }")
                 .message
@@ -1080,7 +1137,7 @@ mod tests {
         assert!(
             matches!(&p.parts[1].1, Part::Json(j) if j.contains("\"name\":\"posts_bool_exp\""))
         );
-        let sql = p.sql.unwrap();
+        let sql = p.statements[0].sql.clone();
         assert!(
             sql.contains("('{\"name\":' || to_json(t1.\"name\")::text || '}')"),
             "{sql}"

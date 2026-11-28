@@ -555,3 +555,220 @@ fn what_is_not_graphql_is_answered() {
         assert!(String::from_utf8_lossy(&a.body).contains("/graphql is graphql"));
     }
 }
+
+/// `POST /graphql` as `admin`.
+fn as_admin(addr: SocketAddr, query: &str, variables: Json) -> Json {
+    let body = json!({ "query": query, "variables": variables }).to_string();
+    let headers = format!("Content-Type: application/json\r\n{}", basic("admin", "pw"));
+    send(addr, "POST", "/graphql", &headers, body.as_bytes()).json()
+}
+
+#[test]
+fn mutations_write_their_rows() {
+    let addr = start(Limits::default());
+    let mut c = blog(addr);
+    // Rows inserted, what they lead to read back, a list as a variable.
+    let got = as_admin(
+        addr,
+        r#"mutation ($tags: [String]) {
+             insert_posts(objects: [{id: 20, title: "new", author_id: 1, tags: $tags},
+                                    {id: 21, title: "newer"}]) {
+               affected_rows
+               returning { id title tags author { name } }
+             }
+           }"#,
+        json!({ "tags": ["a b", "c\"d\\e"] }),
+    );
+    assert_eq!(
+        got,
+        json!({ "data": { "insert_posts": { "affected_rows": 2, "returning": [
+            { "id": 20, "title": "new", "tags": ["a b", "c\"d\\e"], "author": { "name": "Ann" } },
+            { "id": 21, "title": "newer", "tags": null, "author": null },
+        ] } } })
+    );
+    // A conflict: the row updated, or left as it is.
+    let got = as_admin(
+        addr,
+        r#"mutation {
+             a: insert_posts_one(object: {id: 20, title: "again"},
+                                 on_conflict: {constraint: posts_pkey, update_columns: [title]}) { id title }
+             b: insert_posts_one(object: {id: 21, title: "kept?"},
+                                 on_conflict: {constraint: posts_pkey}) { id }
+             c: insert_posts_one(object: {id: 21, title: "not a draft"},
+                                 on_conflict: {constraint: posts_pkey, update_columns: [title],
+                                               where: {draft: {_eq: true}}}) { id }
+           }"#,
+        json!({}),
+    );
+    assert_eq!(
+        got,
+        json!({ "data": { "a": { "id": 20, "title": "again" }, "b": null, "c": null } })
+    );
+    assert_eq!(
+        c.rows("SELECT title FROM posts WHERE id = 21", &[])
+            .unwrap(),
+        vec![vec![Value::Text("newer".into())]]
+    );
+    // Updated by a condition (through a relation) and by the key; `_inc`.
+    let got = as_admin(
+        addr,
+        r#"mutation {
+             update_posts(where: {author: {name: {_eq: "Ann"}}}, _set: {draft: true}, _inc: {score: 10}) {
+               affected_rows returning { id score }
+             }
+             update_posts_by_pk(pk_columns: {id: 21}, _set: {title: "by key"}) { title }
+           }"#,
+        json!({}),
+    );
+    assert_eq!(got["data"]["update_posts"]["affected_rows"], 3, "{got}");
+    assert_eq!(
+        got["data"]["update_posts_by_pk"],
+        json!({ "title": "by key" })
+    );
+    let rows = c
+        .rows("SELECT id, score FROM posts WHERE draft ORDER BY id", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0][1], Value::Float(11.5));
+    // Deleted by the key and by a condition, the rows answered.
+    let got = as_admin(
+        addr,
+        r#"mutation {
+             delete_posts_by_pk(id: 21) { title }
+             none: delete_posts_by_pk(id: 99) { title }
+             delete_posts(where: {id: {_gte: 20}}) { affected_rows returning { id } }
+           }"#,
+        json!({}),
+    );
+    assert_eq!(
+        got,
+        json!({ "data": {
+            "delete_posts_by_pk": { "title": "by key" },
+            "none": null,
+            "delete_posts": { "affected_rows": 1, "returning": [{ "id": 20 }] },
+        } })
+    );
+    // In order, each seeing the one before: an author, then their post.
+    let got = as_admin(
+        addr,
+        r#"mutation {
+             insert_authors_one(object: {id: 9, name: "Dee"}) { id }
+             insert_posts_one(object: {id: 30, title: "by Dee", author_id: 9}) { author { name } }
+           }"#,
+        json!({}),
+    );
+    assert_eq!(
+        got["data"]["insert_posts_one"],
+        json!({ "author": { "name": "Dee" } }),
+        "{got}"
+    );
+    // One transaction: a failing mutation undoes the ones before it.
+    let got = as_admin(
+        addr,
+        r#"mutation {
+             insert_posts_one(object: {id: 31, title: "undone"}) { id }
+             again: insert_posts_one(object: {id: 30, title: "a duplicate"}) { id }
+           }"#,
+        json!({}),
+    );
+    assert_eq!(got["data"], Json::Null, "{got}");
+    assert_eq!(got["errors"][0]["extensions"]["code"], "23505", "{got}");
+    assert!(
+        c.rows("SELECT id FROM posts WHERE id = 31", &[])
+            .unwrap()
+            .is_empty()
+    );
+    // The schema names them.
+    let got = as_admin(
+        addr,
+        r#"{ __schema { mutationType { name fields { name } } }
+             __type(name: "posts_on_conflict") { inputFields { name } } }"#,
+        json!({}),
+    );
+    let fields: Vec<&str> = got["data"]["__schema"]["mutationType"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    for f in [
+        "insert_posts",
+        "insert_posts_one",
+        "update_posts",
+        "update_posts_by_pk",
+        "delete_posts",
+        "delete_posts_by_pk",
+    ] {
+        assert!(fields.contains(&f), "{f} in {fields:?}");
+    }
+    assert_eq!(got["data"]["__schema"]["mutationType"]["name"], "Mutation");
+    assert_eq!(
+        got["data"]["__type"]["inputFields"],
+        json!([{ "name": "constraint" }, { "name": "update_columns" }, { "name": "where" }])
+    );
+}
+
+#[test]
+fn mutations_have_the_databases_permissions() {
+    let addr = start(Limits::default());
+    let mut c = blog(addr);
+    // Not granted: refused.
+    let got = graphql(
+        addr,
+        "alice",
+        r#"mutation { insert_posts_one(object: {id: 40, title: "x", author_id: 1}) { id } }"#,
+        json!({}),
+    );
+    assert_eq!(got["errors"][0]["extensions"]["code"], "42501", "{got}");
+    // Granted: row-level security picks the rows and checks new ones.
+    c.execute("GRANT INSERT, UPDATE, DELETE ON posts TO alice", &[])
+        .unwrap();
+    let got = graphql(
+        addr,
+        "alice",
+        r#"mutation { update_posts(where: {}, _set: {title: "mine"}) { affected_rows } }"#,
+        json!({}),
+    );
+    assert_eq!(got["data"]["update_posts"]["affected_rows"], 2, "{got}");
+    let rows = c
+        .rows("SELECT id FROM posts WHERE title = 'mine' ORDER BY id", &[])
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::Integer(10)], vec![Value::Integer(11)]]
+    );
+    let got = graphql(
+        addr,
+        "alice",
+        r#"mutation { insert_posts_one(object: {id: 41, title: "as Bea", author_id: 2}) { id } }"#,
+        json!({}),
+    );
+    assert_eq!(got["data"], Json::Null, "{got}");
+    assert!(got["errors"][0]["extensions"]["code"].is_string(), "{got}");
+    let got = graphql(
+        addr,
+        "alice",
+        r#"mutation { delete_posts(where: {}) { affected_rows } }"#,
+        json!({}),
+    );
+    assert_eq!(got["data"]["delete_posts"]["affected_rows"], 2, "{got}");
+    assert_eq!(
+        c.rows("SELECT count(*) FROM posts", &[]).unwrap()[0][0],
+        Value::Int(3)
+    );
+    // A mutation by GET (a link, an image of another site): refused.
+    let q = "mutation%20%7B%20delete_posts(where%3A%20%7B%7D)%20%7B%20affected_rows%20%7D%20%7D";
+    let a = send(
+        addr,
+        "GET",
+        &format!("/graphql?query={q}"),
+        &basic("admin", "pw"),
+        b"",
+    );
+    assert_eq!(a.status, 405);
+    assert!(a.head.contains("Allow: POST"), "{}", a.head);
+    assert_eq!(
+        c.rows("SELECT count(*) FROM posts", &[]).unwrap()[0][0],
+        Value::Int(3)
+    );
+}

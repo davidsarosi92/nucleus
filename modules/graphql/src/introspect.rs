@@ -271,6 +271,12 @@ pub fn types(schema: &Schema) -> Vec<TypeDef> {
         }
     }
     out.push(query);
+    if !schema.tables.is_empty() {
+        out.push(mutation(schema));
+    }
+    for t in &schema.tables {
+        out.extend(mutation_types(t));
+    }
     for t in &schema.tables {
         let mut obj = TypeDef::new(Kind::Object, &t.name, t.description.as_deref());
         for c in &t.columns {
@@ -391,6 +397,237 @@ pub fn types(schema: &Schema) -> Vec<TypeDef> {
         out.push(TypeDef::new(Kind::Scalar, s.name(), description.as_deref()));
     }
     out.extend(introspection_types());
+    out
+}
+
+/// A column as an input: its type, never required.
+fn input_type(c: &crate::schema::Column) -> TypeRef {
+    let t = named(c.scalar.name());
+    if c.list { list(t) } else { t }
+}
+
+/// The root of mutations (§M16.6b G2).
+fn mutation(schema: &Schema) -> TypeDef {
+    let mut m = TypeDef::new(
+        Kind::Object,
+        "Mutation",
+        Some("Rows inserted, updated and deleted: a request's in order, in one transaction."),
+    );
+    for t in &schema.tables {
+        let n = &t.name;
+        let response = || named(&format!("{n}_mutation_response"));
+        let conflict = || {
+            input(
+                "on_conflict",
+                named(&format!("{n}_on_conflict")),
+                Some("What a row that conflicts with a constraint does instead."),
+            )
+        };
+        let changes = || {
+            let mut a = vec![input(
+                "_set",
+                named(&format!("{n}_set_input")),
+                Some("Columns set to these values."),
+            )];
+            if t.columns.iter().any(|c| c.numeric()) {
+                a.push(input(
+                    "_inc",
+                    named(&format!("{n}_inc_input")),
+                    Some("Columns increased by these."),
+                ));
+            }
+            a
+        };
+        let where_ = || {
+            input(
+                "where",
+                non_null(named(&format!("{n}_bool_exp"))),
+                Some("Which rows."),
+            )
+        };
+        let mut insert_args = vec![input(
+            "objects",
+            non_null(list(non_null(named(&format!("{n}_insert_input"))))),
+            Some("The rows."),
+        )];
+        let mut one_args = vec![input(
+            "object",
+            non_null(named(&format!("{n}_insert_input"))),
+            Some("The row."),
+        )];
+        if !t.constraints.is_empty() {
+            insert_args.push(conflict());
+            one_args.push(conflict());
+        }
+        m.fields.push(field(
+            &format!("insert_{n}"),
+            response(),
+            Some(&format!("Rows inserted into \"{}\".", t.sql)),
+            insert_args,
+        ));
+        m.fields.push(field(
+            &format!("insert_{n}_one"),
+            named(n),
+            Some(&format!("A row inserted into \"{}\".", t.sql)),
+            one_args,
+        ));
+        let mut args = vec![where_()];
+        args.extend(changes());
+        m.fields.push(field(
+            &format!("update_{n}"),
+            response(),
+            Some(&format!("Rows of \"{}\" updated.", t.sql)),
+            args,
+        ));
+        if !t.primary_key.is_empty() {
+            let mut args = vec![input(
+                "pk_columns",
+                non_null(named(&format!("{n}_pk_columns_input"))),
+                Some("The row's primary key."),
+            )];
+            args.extend(changes());
+            m.fields.push(field(
+                &format!("update_{n}_by_pk"),
+                named(n),
+                Some(&format!(
+                    "A row of \"{}\" updated, by its primary key.",
+                    t.sql
+                )),
+                args,
+            ));
+        }
+        m.fields.push(field(
+            &format!("delete_{n}"),
+            response(),
+            Some(&format!("Rows of \"{}\" deleted.", t.sql)),
+            vec![where_()],
+        ));
+        if !t.primary_key.is_empty() {
+            let args = t
+                .primary_key
+                .iter()
+                .map(|&i| {
+                    let c = &t.columns[i];
+                    input(&c.name, non_null(named(c.scalar.name())), None)
+                })
+                .collect();
+            m.fields.push(field(
+                &format!("delete_{n}_by_pk"),
+                named(n),
+                Some(&format!(
+                    "A row of \"{}\" deleted, by its primary key.",
+                    t.sql
+                )),
+                args,
+            ));
+        }
+    }
+    m
+}
+
+/// A table's types for mutations: its response, inputs and enums.
+fn mutation_types(t: &Table) -> Vec<TypeDef> {
+    let n = &t.name;
+    let mut out = Vec::new();
+    let mut r = TypeDef::new(
+        Kind::Object,
+        &format!("{n}_mutation_response"),
+        Some(&format!("The rows of \"{}\" a mutation changed.", t.sql)),
+    );
+    r.fields.push(field(
+        "affected_rows",
+        non_null(named("Int")),
+        Some("How many."),
+        Vec::new(),
+    ));
+    r.fields.push(field(
+        "returning",
+        non_null(list(non_null(named(n)))),
+        Some("The rows, as the mutation left them."),
+        Vec::new(),
+    ));
+    out.push(r);
+    let columns_input =
+        |name: String, description: &str, keep: &dyn Fn(&crate::schema::Column) -> bool| {
+            let mut i = TypeDef::new(Kind::InputObject, &name, Some(description));
+            for c in t.columns.iter().filter(|c| keep(c)) {
+                i.inputs
+                    .push(input(&c.name, input_type(c), c.description.as_deref()));
+            }
+            i
+        };
+    out.push(columns_input(
+        format!("{n}_insert_input"),
+        "A row to insert: a column left out takes its default.",
+        &|_| true,
+    ));
+    out.push(columns_input(
+        format!("{n}_set_input"),
+        "Columns' new values.",
+        &|_| true,
+    ));
+    if t.columns.iter().any(|c| c.numeric()) {
+        out.push(columns_input(
+            format!("{n}_inc_input"),
+            "What to add to numeric columns.",
+            &|c| c.numeric(),
+        ));
+    }
+    if !t.primary_key.is_empty() {
+        let mut k = TypeDef::new(
+            Kind::InputObject,
+            &format!("{n}_pk_columns_input"),
+            Some("A row's primary key."),
+        );
+        for &i in &t.primary_key {
+            let c = &t.columns[i];
+            k.inputs
+                .push(input(&c.name, non_null(named(c.scalar.name())), None));
+        }
+        out.push(k);
+    }
+    if !t.constraints.is_empty() {
+        let mut o = TypeDef::new(
+            Kind::InputObject,
+            &format!("{n}_on_conflict"),
+            Some(
+                "On a conflict with `constraint`: these columns updated from the row inserted (where `where` holds), or, with none, the row left out.",
+            ),
+        );
+        o.inputs.push(input(
+            "constraint",
+            non_null(named(&format!("{n}_constraint"))),
+            None,
+        ));
+        let mut u = input(
+            "update_columns",
+            non_null(list(non_null(named(&format!("{n}_update_column"))))),
+            None,
+        );
+        u.default = Some("[]".into());
+        o.inputs.push(u);
+        o.inputs
+            .push(input("where", named(&format!("{n}_bool_exp")), None));
+        out.push(o);
+        let mut e = TypeDef::new(
+            Kind::Enum,
+            &format!("{n}_constraint"),
+            Some(&format!("The unique constraints of \"{}\".", t.sql)),
+        );
+        for c in &t.constraints {
+            e.values.push((c.clone(), None));
+        }
+        out.push(e);
+    }
+    let mut e = TypeDef::new(
+        Kind::Enum,
+        &format!("{n}_update_column"),
+        Some(&format!("The columns of \"{}\".", t.sql)),
+    );
+    for c in &t.columns {
+        e.values.push((c.name.clone(), None));
+    }
+    out.push(e);
     out
 }
 
@@ -618,7 +855,13 @@ fn resolve(
             (Node::Schema, "description") => Out::Null,
             (Node::Schema, "types") => many(c, types.refs.iter().map(Node::Type).collect())?,
             (Node::Schema, "queryType") => one(c, Node::Named(&types.defs[0]))?,
-            (Node::Schema, "mutationType" | "subscriptionType") => Out::Null,
+            (Node::Schema, "mutationType") => {
+                match types.defs.iter().find(|d| d.name == "Mutation") {
+                    Some(d) => one(c, Node::Named(d))?,
+                    None => Out::Null,
+                }
+            }
+            (Node::Schema, "subscriptionType") => Out::Null,
             (Node::Schema, "directives") => {
                 many(c, vec![Node::Directive("include"), Node::Directive("skip")])?
             }

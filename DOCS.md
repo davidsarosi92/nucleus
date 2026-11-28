@@ -9217,7 +9217,7 @@ audit (a connection's same proof recorded once), and the service's name
 as `nucleus.front_end`.  The preflight is answered with its methods; a
 path no one serves is `404`, naming the services.
 
-**GraphQL** (`modules/graphql`, §M16.6b G1, D19): `/graphql` on the
+**GraphQL** (`modules/graphql`, §M16.6b G1–G2, D19): `/graphql` on the
 `web` front end (`nucleus server --web`).  GraphQL over HTTP: `POST`
 with `application/json` (`query`, `variables`, `operationName`) or
 `application/graphql`, `GET` with `?query=`; the answer `200` and
@@ -9247,6 +9247,23 @@ login is `401` as at `/ncp`.
   `desc`, `asc_nulls_first`, …, and through a one-row relation.
   Variables (with defaults), fragments, inline fragments, aliases,
   `@skip` and `@include`.
+- *Mutations* (§M16.6b G2) take Hasura's forms: `insert_<t>(objects:,
+  on_conflict:)` and `insert_<t>_one(object:, on_conflict:)` — a column
+  left out takes its default; `on_conflict: {constraint, update_columns,
+  where}` updates those columns from the row inserted (where `where`
+  holds) or, with none, leaves the row out; `update_<t>(where:, _set:,
+  _inc:)` and `update_<t>_by_pk(pk_columns:, …)`; `delete_<t>(where:)`
+  and `delete_<t>_by_pk(<key>)`.  The many-row forms answer a
+  `<t>_mutation_response` (`affected_rows`, `returning`), the one-row
+  forms the row or `null`.  Each root field is one statement — `WITH m
+  AS (INSERT … | UPDATE … | DELETE … RETURNING *) SELECT <its JSON>` —
+  and a request's run in order in one transaction: each sees the ones
+  before it, and an error rolls all back (`data: null`).  What
+  `returning` reaches through a relation is read as its statement
+  began (a data-modifying `WITH`'s rule).  Privileges and row-level
+  security are the database's: `INSERT`, `UPDATE`, `DELETE` granted, a
+  policy picking the rows changed and checking the new ones.  A mutation
+  by `GET` is `405` (a link or an image of another site must not write).
 - *One statement per request*: each root field a column of one row; a
   list `string_agg` over its rows in order, a relation a subquery
   correlated to its row — no N+1.  The JSON is written as text in the
@@ -9262,7 +9279,8 @@ login is `401` as at `/ncp`.
   to cache it by is issue #27), 1,000 rows as JSON 1.12 ms against 0.34 ms
   for the rows over `/ncp` (the JSON built in SQL, about 0.7 µs a row:
   the same statement over `/ncp` takes 1.0 ms), ten authors with ten
-  posts each 1.1 ms.
+  posts each 1.1 ms; `insert_posts_one` 339 µs against 190 µs for its
+  `INSERT` over `/ncp`, `update_posts_by_pk` 335 µs against 188 µs.
 
 **The web console** (`modules/console`, §M14.17 E3): `--console`
 (`--front-end console`, default `127.0.0.1:20036`) serves a page to

@@ -15593,6 +15593,50 @@ server's login, roles, row-level security and statement budgets
       ten authors with ten posts each in one request 1.1 ms.
 - **G2 — GraphQL mutations:** insert, update and delete by a filter,
   returning the rows; a request's mutations in one transaction.
+  - *Done (2026-11-28).*
+    - Hasura's forms: `insert_<t>(objects:, on_conflict:)`,
+      `insert_<t>_one(object:)`, `update_<t>(where:, _set:, _inc:)`,
+      `update_<t>_by_pk(pk_columns:)`, `delete_<t>(where:)`,
+      `delete_<t>_by_pk(<key>)`; `affected_rows` and `returning`
+      (relations through it), or the row. `on_conflict` by a primary key
+      or unique constraint (`nc_catalog.constraints`): its
+      `update_columns` from the row inserted where its `where` holds, or,
+      with none, the row left out. A column left out takes its default; a
+      list column takes a list (an array's text, quoted).
+    - Each root field is one statement — `WITH m AS (INSERT … | UPDATE …
+      | DELETE … RETURNING *) SELECT <its JSON>` — and a request's run in
+      order in one transaction (the specification's serial execution: an
+      author inserted, then a post by them), an error rolling back all.
+      `UPDATE` and `DELETE` take no alias here, so their conditions name
+      the table itself (a relation's subquery aliases its own; checked on
+      a table referring to itself). What `returning` reaches through a
+      relation is read as its statement began.
+    - Introspection: `Mutation` and each table's
+      `_mutation_response`, `_insert_input`, `_set_input`, `_inc_input`
+      (numeric columns), `_pk_columns_input`, `_on_conflict`,
+      `_constraint`, `_update_column`; a table named as another's
+      generated type (`posts_bool_exp` beside `posts`) is left out.
+    - A mutation by `GET` is `405` (GraphQL over HTTP: a link or an
+      image of another site must not write).
+    - Tests: `modules/graphql/tests/graphql.rs` — rows inserted and read
+      back through relations, a list with quotes and a backslash, each
+      conflict form, updates by a relation's condition and by the key,
+      `_inc`, deletes, serial order, a failing mutation undoing the one
+      before it, the schema's mutation types; privileges (`42501` before
+      a grant), row-level security picking the rows updated and deleted
+      and refusing a row it would not show, `405` by `GET`; 2 unit tests
+      of the statements and the checks. Mutation-checked: 12 mutants (defaults,
+      the conflict's forms and `where`, `_inc`, the transaction, `GET`, the
+      constraints read, the schema's mutation type, an array's escaping,
+      the generated names) — all killed.
+    - Measured (release, a raw keep-alive client, a password checked):
+      `insert_posts_one` 339 µs against 190 µs for its `INSERT` over
+      `POST /ncp`, `update_posts_by_pk` 335 µs against 188 µs — the gap
+      is mostly the schema's catalog reads (gh #27, numbers added there).
+      A point query went to 194 µs when the schema read the constraints
+      too; they are read now only for mutations and introspection (167
+      µs again), and a mutation of one statement takes no `BEGIN` and
+      `COMMIT` of its own.
 - **G3 — GraphQL subscriptions:** `graphql-transport-ws` over a
   WebSocket, each subscription a live query (§M16.6) whose result is
   sent whole after each change.
