@@ -482,6 +482,12 @@ export interface ConnectOptions {
    *  `ws://host:20039/ncp` or `wss://…` — from a browser, Node 22+, Deno
    *  or Bun.  `host`, `port` and `tls` are not used then. */
   webSocket?: string;
+  /** A server reached a request at a time over HTTP (the `web` front end):
+   *  its URL, `http://host:20039/ncp` or `https://…` — with `fetch`, where
+   *  even a WebSocket cannot stay open (serverless and edge functions).
+   *  Each request is a session of its own: no transaction across
+   *  requests, no live query.  `host`, `port` and `tls` are not used. */
+  http?: string;
 }
 
 // ------------------------------------------------------------------ values
@@ -958,6 +964,154 @@ export function openWebSocket(url: string, timeoutMs = 10_000): Promise<Socket> 
   });
 }
 
+/** The nucleus protocol a request at a time over HTTP to `url`
+ * (`http://…/ncp`, the server's `web` front end, PLAN.md section M16.6b
+ * W2), with the platform's `fetch`: what the client writes in one turn of
+ * the event loop is one `POST`, its body the messages; the reply's body is
+ * the server's answers, in a session of its own that ends with the
+ * request.  The caller is named in each: `Authorization: Basic` (the
+ * server takes a password only over TLS or from its own machine) or
+ * `Bearer` (`token`).  Eager, as a session that cannot wait mid-statement:
+ * COPY data goes with its COPY, results come whole.  A refused login (a
+ * `401`) is the connection's error. */
+export function openHttp(url: string, options: ConnectOptions): Socket {
+  const fetchFn = (globalThis as { fetch?: FetchLike }).fetch;
+  if (fetchFn === undefined) throw new NucleusError("no fetch here: Node 18 or later, a browser, Deno or Bun");
+  const query = new URLSearchParams({ version: String(PROTOCOL_VERSION), database: options.database ?? "nucleus" });
+  if (options.clientName !== undefined) query.set("client", options.clientName);
+  const headers: Record<string, string> = { "Content-Type": "application/vnd.nucleus.ncp" };
+  if (options.token !== undefined) {
+    headers.Authorization = `Bearer ${options.token}`;
+    if (options.user !== undefined) query.set("user", options.user);
+  } else if (options.password !== undefined || options.user !== undefined) {
+    const pair = Buffer.from(`${options.user ?? "nucleus"}:${options.password ?? "nucleus"}`);
+    headers.Authorization = `Basic ${pair.toString("base64")}`;
+  } else {
+    headers.Authorization = `Basic ${Buffer.from("nucleus:nucleus").toString("base64")}`;
+  }
+  const target = `${url}?${query}`;
+  const on: { data: ((c: Buffer) => void)[]; error: ((e: Error) => void)[]; close: (() => void)[] } = {
+    data: [],
+    error: [],
+    close: [],
+  };
+  let pending: Uint8Array[] = [];
+  let scheduled = false;
+  let failed: Error | null = null;
+  // Requests answered in the order they went.
+  let chain: Promise<void> = Promise.resolve();
+  const fail = (e: Error) => {
+    failed = e;
+    for (const f of on.error) f(e);
+  };
+  // The last request ended in a transaction block, which ended with it.
+  let leftOpen = false;
+  const send = () => {
+    scheduled = false;
+    const body = Buffer.concat(pending);
+    pending = [];
+    chain = chain.then(async () => {
+      if (failed !== null) return;
+      if (leftOpen) {
+        // What went on after BEGIN would run outside the transaction it
+        // was meant for: refused, each message answered with the error.
+        leftOpen = false;
+        const refused = refuseAll(body, socket.version);
+        if (refused.length > 0) for (const f of on.data) f(refused);
+        return;
+      }
+      let reply: Awaited<ReturnType<FetchLike>>;
+      try {
+        reply = await fetchFn(target, { method: "POST", headers, body });
+      } catch (e) {
+        return fail(new NucleusError(`cannot reach ${url}: ${(e as Error).message}`));
+      }
+      const bytes = Buffer.from(new Uint8Array(await reply.arrayBuffer()));
+      if (reply.status !== 200) {
+        const text = bytes.toString("utf8").trim();
+        const m = /^([0-9A-Z]{5}): ([\s\S]*)$/.exec(text);
+        return fail(m ? new NucleusError(m[2], m[1]) : new NucleusError(`${url} answered ${reply.status}: ${text}`));
+      }
+      socket.version = Number(reply.headers.get("Nucleus-Protocol") ?? PROTOCOL_VERSION);
+      leftOpen = lastStatus(bytes) !== 0;
+      if (bytes.length > 0) for (const f of on.data) f(bytes);
+    });
+  };
+  const socket: Socket & { version: number; ask(): Promise<void> } = {
+    write(b: Uint8Array) {
+      pending.push(b);
+      if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(send);
+      }
+      return true;
+    },
+    end(_b: Uint8Array, done: () => void) {
+      // Bye: there is no session to end.
+      done();
+    },
+    destroy() {
+      failed ??= new NucleusError("closed");
+    },
+    on(event: "data" | "error" | "close", f: never) {
+      (on[event] as unknown[]).push(f);
+    },
+    once() {
+      // A write never waits: no "drain".
+    },
+    encrypted: url.startsWith("https:"),
+    eager: true,
+    version: PROTOCOL_VERSION,
+    /** An empty request: the login checked, the version learnt. */
+    ask() {
+      send();
+      return chain.then(() => {
+        if (failed !== null) throw failed;
+      });
+    },
+  } as Socket & { version: number; ask(): Promise<void> };
+  return socket;
+}
+
+/** The transaction status of the last Ready among `bytes`' messages (0
+ *  idle; none: 0). */
+function lastStatus(bytes: Buffer): number {
+  let status = 0;
+  for (let at = 0; at + 5 <= bytes.length; ) {
+    const n = bytes.readUInt32LE(at + 1);
+    if (bytes[at] === 0x52 /* R */) status = bytes[at + 5];
+    at += 5 + n;
+  }
+  return status;
+}
+
+/** The answer to each message among `body` that is answered (a query, a
+ *  request on documents, a wait, a subject's key): the error that a
+ *  transaction cannot span requests over HTTP, and Ready. */
+function refuseAll(body: Buffer, version: number): Buffer {
+  const out: Buffer[] = [];
+  const error = new Writer()
+    .str("25000")
+    .str(
+      "over HTTP each request is a session of its own: the transaction begun in the last one " +
+        "ended with it, rolled back — send BEGIN … COMMIT in one request (one query, a pipeline, executeMany)",
+    );
+  if (version >= 5) error.str("");
+  const e = frame("E", error.bytes());
+  const ready = frame("R", Buffer.from([0]));
+  for (let at = 0; at + 5 <= body.length; ) {
+    if ("QOwk".includes(String.fromCharCode(body[at]))) out.push(e, ready);
+    at += 5 + body.readUInt32LE(at + 1);
+  }
+  return Buffer.concat(out);
+}
+
+/** What of `fetch` the driver uses. */
+type FetchLike = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: Uint8Array },
+) => Promise<{ status: number; headers: { get(name: string): string | null }; arrayBuffer(): Promise<ArrayBuffer> }>;
+
 /** What of a WebSocket the driver uses. */
 interface WebSocketLike {
   binaryType: string;
@@ -1002,6 +1156,8 @@ export class Client {
   active: Stream<unknown> | null = null;
   /** In eager mode, a COPY's data gathered to go with it. */
   collected: Buffer[] | null = null;
+  /** Over HTTP: each request a session of its own (no live query). */
+  stateless = false;
 
   constructor(socket: Socket) {
     this.socket = socket;
@@ -1058,6 +1214,16 @@ export class Client {
   }
 
   static async connect(options: ConnectOptions = {}): Promise<Client> {
+    if (options.http !== undefined) {
+      // No Hello: each request logs in by its Authorization; an empty one
+      // first, so a wrong password fails here as anywhere.
+      const socket = openHttp(options.http, options) as Socket & { version: number; ask(): Promise<void> };
+      const c = new Client(socket);
+      c.stateless = true;
+      await socket.ask();
+      c.version = socket.version;
+      return c;
+    }
     if (options.webSocket !== undefined) return Client.hello(await openWebSocket(options.webSocket, options.timeoutMs), options);
     if (transport === null) {
       throw new NucleusError("no network here: a browser reaches a database in the page (file:, :memory:), not a server");
@@ -1185,7 +1351,8 @@ export class Client {
           const s = statements[end];
           const [sql, params] = typeof s === "string" ? [s, []] : s;
           const m = frame("Q", this.queryBody(sql, params, 0, 0));
-          if (end > at && size + m.length > PIPELINE_WINDOW) break;
+          // Over HTTP a request is a session: the whole pipeline in one.
+          if (end > at && size + m.length > PIPELINE_WINDOW && !this.stateless) break;
           window.push(m);
           size += m.length;
           end++;
@@ -1342,6 +1509,9 @@ export class Client {
    * its result now, kept by `Subscription.changes` as commits change it.
    * `params` are bound now.  Not inside a transaction. */
   async subscribe(sql: string, params: Value[] = []): Promise<Subscription> {
+    if (this.stateless) {
+      throw new NucleusError("a live query needs a connection that stays open: ws://, wss:// or nucleus://, not http://", "0A000");
+    }
     const name = "nc_live_" + ++subscriptions;
     const r = await this.query("SUBSCRIBE " + name + " AS " + sql, params);
     const s = new Subscription(this, name, r.columns.slice(2));
@@ -2653,8 +2823,9 @@ export function parseTarget(s: string): { file: string; options: string } | Conn
     const options = [...new URLSearchParams(query)].map(([k, v]) => `${k}=${v}`).join("; ");
     return { file: decodeURIComponent(path), options };
   }
-  if (s.startsWith("ws://") || s.startsWith("wss://")) {
-    // ws://user:password@host:port/ncp?database=…&token=…&timeout=…
+  if (s.startsWith("ws://") || s.startsWith("wss://") || s.startsWith("http://") || s.startsWith("https://")) {
+    // ws://user:password@host:port/ncp?database=…&token=…&timeout=…, and
+    // the same over http(s)://, a request at a time.
     const u = new URL(s);
     const o: ConnectOptions = {};
     if (u.username) o.user = decodeURIComponent(u.username);
@@ -2668,7 +2839,8 @@ export function parseTarget(s: string): { file: string; options: string } | Conn
     u.username = "";
     u.password = "";
     u.search = "";
-    o.webSocket = u.toString();
+    if (u.protocol.startsWith("http")) o.http = u.toString();
+    else o.webSocket = u.toString();
     return o;
   }
   if (!s.startsWith("nucleus://")) throw new NucleusError(`not a connection string: ${s}`);

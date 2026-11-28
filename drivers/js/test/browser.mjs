@@ -4,7 +4,9 @@
 // database left open, and a restart of the browser on the same profile.
 // Given NUCLEUS_WS (a server's `web` front end, ws://…/ncp), it also opens
 // examples/browser/server.html: the page reaches the server over a
-// WebSocket, writes, and a live query is told of the write (§M16.6b W1).
+// WebSocket, writes, and a live query is told of the write (§M16.6b W1);
+// given NUCLEUS_HTTP (http://…/ncp) too, the write goes over HTTP from the
+// page's origin, another than the server's (W2).
 //
 //   drivers/js/wasm/build.sh && (cd drivers/js && npx tsc)
 //   node drivers/js/test/browser.mjs            # the test
@@ -139,6 +141,11 @@ async function main() {
       const second = await visit(s, remote);
       if (second[0] !== first[0] + 1) throw new Error(`a server over a WebSocket: visits ${first[0]}, then ${second[0]}`);
       console.log(`ok - a server over a WebSocket, a live query told of a commit: visit ${second[0]} (${second[1]} ms from the page's start)`);
+      if (process.env.NUCLEUS_HTTP) {
+        const third = await visit(s, `${remote}&http=${encodeURIComponent(process.env.NUCLEUS_HTTP)}`);
+        if (third[0] !== second[0] + 1) throw new Error(`a server over HTTP: visits ${second[0]}, then ${third[0]}`);
+        console.log(`ok - a write over HTTP from another origin, told to a live query: visit ${third[0]} (${third[1]} ms)`);
+      }
     }
     s.close();
     await new Promise((r) => s.chrome.on("exit", r));

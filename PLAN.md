@@ -15472,6 +15472,58 @@ server's login, roles, row-level security and statement budgets
     transaction across requests).
   - Tests as W1's, plus a login refused, throttled and audited as over
     TCP.
+  - *Done (2026-11-28).*
+    - `nucleus-server`: `Exchange::logged_in(kv, config, id, Caller)` —
+      a session logged in at once, the proof (`Credential::Password`,
+      `Bearer`, `Nothing`) in hand: the throttle, the password or token,
+      the access rules and the audit as a connection's login (the login's
+      tail shared with it: `admitted`, `refused`). A password only over
+      TLS or from the loopback (a directory's only over TLS, as `PLAIN`).
+      `Session::admit_again` (`nucleus-sql`): a login recorded already,
+      admitted again, is not recorded again; refused, it is.
+    - `modules/web`: `POST /ncp?version=…&database=…` with
+      `application/vnd.nucleus.ncp`; the reply the server's messages, no
+      Welcome, `Nucleus-Protocol` the version. `401` with
+      `WWW-Authenticate` and `<SQLSTATE>: <message>`; `415` for another
+      media type (so a cross-site form cannot post with a password the
+      browser remembers); `OPTIONS` answered for any origin, without
+      credentials; connections kept alive. A connection's requests with
+      the same proof are one login in the audit log.
+    - `nucleus-http-serve`: `Request::param`, `decode`.
+    - The JavaScript driver: `http://` and `https://` URLs (`openHttp`,
+      `ConnectOptions.http`), `fetch`; what is sent in one turn of the
+      event loop is one request, a pipeline whole. A transaction cannot
+      span requests: after a request that left one open, the next is
+      refused (`25000`) — not run outside it, which the suite's first run
+      over HTTP showed it would be (a stream's `process` and a queue's
+      work committing what their failure should have rolled back).
+      `subscribe` refused (`0A000`); `connect` makes an empty request to
+      check the login.
+    - Tests: `crates/server/tests/one_request.rs` (a password over TLS or
+      from the loopback, a directory's over TLS only, a bearer token
+      naming the user and its claims, none where the server trusts, an
+      old version); `modules/web/tests/http.rs` (statements, a transaction
+      left open rolled back, an error and the next statement, 100 000
+      rows, logins refused, locked by the throttle and audited — a
+      connection's admitted login recorded once — and what is not `ncp`:
+      `415`, `400`, `405`, `426`, `404`, the preflight, keep-alive and
+      close); the JavaScript suite over `http://` from both entries (20
+      tests; those needing a session skipped, a test of its own for what
+      HTTP refuses); headless Chrome writing over HTTP from another
+      origin (a real preflight), told by a live query over WebSocket.
+      Mutation-checked: 14 mutants of the front end, the login and the
+      query string, and 6 of the driver; all killed but the driver's
+      `Bearer` header, which only `scripts/driver-tests.sh`'s token test
+      (its issuer) reaches. One survived at first — a connection's
+      logins recorded the other way round matched the count by chance;
+      the test now makes four requests.
+    - Measured (one machine, the release build): a request's cost in the
+      server 44 µs from a raw keep-alive client. It was 183 µs at first:
+      a profile (`sample`) put 78% in the login's audit record, a commit
+      per request — hence a connection's repeated login recorded once.
+      From Node's `fetch`: a point query 113 µs (TCP and WebSocket 38
+      µs; the rest is `fetch`'s own), 100 000 rows 60 ms against 37 ms,
+      a connection 1–6 ms (no SCRAM round trips) against 10–25 ms.
 - **G1 — GraphQL queries** (`modules/graphql`, `POST /graphql`).
   - A parser of GraphQL's executable documents, written here.
   - The schema read from `nc_catalog`: a type per table, its columns'

@@ -74,6 +74,7 @@ const mem = await connect(":memory:", { options: "cache=64MB" });
 const srv = await connect("nucleus://nucleus:nucleus@127.0.0.1:20035/nucleus?tls=true");
 const local = await connect({ host: "/tmp/nucleus.sock" }); // a server's Unix socket (nucleus server --socket)
 const web = await connect("ws://nucleus:nucleus@127.0.0.1:20039/ncp"); // over a WebSocket (nucleus server --web)
+const edge = await connect("https://nucleus:pw@db.example.com:20039/ncp"); // over HTTP, a request at a time
 
 const shared = Database.open(":memory:");            // several sessions on one
 const a = await shared.connect(), b = await shared.connect({ user: "app" });
@@ -110,15 +111,17 @@ time.  The engine is `wasm/nucleus.wasm` (7.1 MB, 1.65 MB with brotli),
 built by `wasm/build.sh` (`rustup target add wasm32-wasip1`); `connect`'s
 options `wasm`, `pool` and `worker` say where they are if not beside
 the package.  What differs: a server only over a WebSocket (`ws://` or
-`wss://…/ncp`, the server's `--web`; `nucleus://` is refused there), no
+`wss://…/ncp`, the server's `--web`) or HTTP (`https://…/ncp`;
+`nucleus://` is refused there), no
 login in the page's own database, no embedding models; a `COPY`'s data goes with the `COPY` (the
 client does this: `copy` and `load` work as elsewhere, the data held in
 memory first), and a statement runs through — a stream reads a result
 the engine has produced whole, at most 256 MB of it.
 `examples/browser/index.html` is a page that keeps its visits;
 `examples/browser/server.html` reaches a server over a WebSocket and is
-told of a commit by a live query; `test/browser.mjs` runs both in
-headless Chrome.
+told of a commit by a live query (written over HTTP from the page's
+origin, given `?http=`); `test/browser.mjs` runs both in headless
+Chrome.
 
 **Over a WebSocket.**  `ws://user:password@host:20039/ncp?database=…`
 (or `wss://`, TLS) reaches a server's `web` front end (`nucleus server
@@ -126,6 +129,18 @@ headless Chrome.
 bytes in binary messages, the same login (SCRAM, or `token=`), queries,
 transactions, streams and live queries as over TCP.  Over `wss://` there
 is no channel binding (a page cannot see the certificate).
+
+**Over HTTP.**  `https://user:password@host:20039/ncp?database=…` (or
+`http://`) reaches the same front end a request at a time, with `fetch`
+— where not even a WebSocket can stay open (serverless and edge
+functions).  What the client sends in one turn of the event loop is one
+`POST`; each is a session of its own, logged in by its `Authorization`
+(`Basic`, which the server takes only over TLS or from its own machine,
+or `Bearer` with `token=`).  So a transaction is one request's:
+`BEGIN; …; COMMIT` in one query, a `pipeline`, `executeMany`.  After a
+request that left a transaction open (rolled back with it), the next is
+refused (`25000`) rather than run outside it; `subscribe` is refused
+(`0A000`).  `connect` makes an empty request to check the login.
 
 ## Encrypted columns
 

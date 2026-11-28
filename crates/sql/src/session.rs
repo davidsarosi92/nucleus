@@ -562,6 +562,18 @@ impl Session {
     /// access rule does ([`crate::rules`], `28000` otherwise), under the
     /// rule's ceiling; the context is the session's from then on.
     pub fn admit(&mut self, context: crate::access::Context) -> Result<()> {
+        self.admit_recording(context, true)
+    }
+
+    /// [`admit`](Self::admit) for a login recorded already — the same
+    /// caller with the same proof again on one connection (a request at a
+    /// time over HTTP, PLAN.md §M16.6b W2): admitted, it is not recorded
+    /// again; refused, it is.
+    pub fn admit_again(&mut self, context: crate::access::Context) -> Result<()> {
+        self.admit_recording(context, false)
+    }
+
+    fn admit_recording(&mut self, context: crate::access::Context, admitted: bool) -> Result<()> {
         let mut who = (*self.login).clone();
         who.context = context.clone();
         let r = self.admit_quietly(context);
@@ -580,7 +592,9 @@ impl Session {
         if !ok {
             self.login = Arc::new(who);
         }
-        self.audit_login(ok, &code, &detail)?;
+        if !ok || admitted {
+            self.audit_login(ok, &code, &detail)?;
+        }
         r
     }
 

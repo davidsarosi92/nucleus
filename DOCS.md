@@ -9040,7 +9040,8 @@ unclaimed, unless `--insecure`.
 
 **The audit log** (`audit.rs`; catalog `00 12 <seq>`, its head `00
 13`): every login — admitted, with the rule, or refused, with why (a
-wrong password, a token not accepted, a rule, a limit) — and every
+wrong password, a token not accepted, a rule, a limit; over HTTP a
+connection's requests with the same proof are one login, §9) — and every
 statement that changes the catalog (`ddl`: tables, types, indexes, roles,
 grants, policies, tokens, rules, settings), always; statements as the
 database's settings ask (`audit_statements = all`, `audit_roles = 'a,b'`
@@ -9166,6 +9167,37 @@ upgrade is `426`, other paths `404`.  The HTTP request reader and the
 WebSocket frames are `nucleus-http-serve`'s (`modules/http-serve`),
 shared with the console.  Measured beside TCP on one machine: a point
 query 29 µs either way, 100,000 rows 18.6 ms against 18.2 ms.
+
+**The nucleus protocol over HTTP, a request at a time** (`modules/web`,
+§M16.6b W2), for where even a WebSocket cannot stay open (a serverless
+function, an edge worker): `POST /ncp?version=<v>&database=<db>`, its
+body (`Content-Type: application/vnd.nucleus.ncp`) the messages a client
+sends after logging in, the reply (`200`, the same type, `Nucleus-Protocol:
+<v>` the version spoken) the server's answers — no Welcome first.  The
+request runs in a session of its own that ends with it
+(`Exchange::logged_in`, sans-IO as the WebAssembly edition's): COPY data
+goes with its COPY, results come whole, a transaction left open is rolled
+back.  `Authorization` names the caller in each request: `Basic` (a
+password — taken only over TLS or from this machine, since it crosses the
+wire; a directory's only over TLS, as `PLAIN`), `Bearer` (a token, when
+the server has an issuer; `?user=` names whom the throttle counts) or
+none (a server that trusts, or a client certificate's login).  A refused
+login is `401` with `WWW-Authenticate` and `<SQLSTATE>: <message>` as
+text — throttled and audited as over TCP; a connection's requests with
+the same proof are one login in the audit log (admitted, it is recorded
+once per connection; refused, every time), as a TCP connection's.
+`OPTIONS /ncp` answers a page's preflight: any origin may call
+(`Access-Control-Allow-Origin: *`, never with credentials — the caller
+is named in the request, not by a cookie), and since a `POST` must say
+`ncp`'s media type, a form of another site cannot post to it with a
+password the browser remembers (`415`).  Connections are kept alive
+between requests (idle for 30 s at most).  Measured on one machine: a
+request's cost in the server 44 µs from a raw client (a TCP query's
+about 30 µs) — 183 µs before a connection's repeated logins stopped being
+recorded each time, 78% of it the audit record's commit; from Node's
+`fetch` a point query 113 µs against 38 µs over TCP or a WebSocket,
+100,000 rows 60 ms against 37 ms, a connection 1–6 ms (no SCRAM round
+trips) against 10–25 ms.
 
 **The web console** (`modules/console`, §M14.17 E3): `--console`
 (`--front-end console`, default `127.0.0.1:20036`) serves a page to
@@ -9789,7 +9821,15 @@ JavaScript also takes `"ws://user:password@host:20039/ncp?database=…"`
 (or `wss://`): a server's `web` front end over the platform's WebSocket
 (§9; `openWebSocket`, `ConnectOptions.webSocket`) — in Node 22+, Deno,
 Bun, and through the browser's entry, where it is the only way to a
-server.
+server — and `"http://user:password@host:20039/ncp"` (or `https://`), a
+request at a time with `fetch` (`openHttp`, `ConnectOptions.http`): what
+the client sends in one turn of the event loop is one request (a
+pipeline, `executeMany`, `BEGIN; …; COMMIT` in one query each one), and
+`connect` makes an empty one to check the login.  Each request is a
+session of its own, so a transaction cannot span two: after a request
+that left one open (rolled back with it), the next is refused (`25000`)
+rather than run outside it; `subscribe` is refused (`0A000`: a live query
+needs a connection that stays open).
 
 **In the browser (the edition in WebAssembly, §M14.23).**  The embedded
 edition builds for `wasm32-wasip1` without the model modules

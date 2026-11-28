@@ -1,6 +1,6 @@
 [package]
 name = "nucleus-web"
-description = "nucleus where TCP cannot go: the nucleus protocol over WebSocket, for browsers and edge runtimes"
+description = "nucleus where TCP cannot go: the nucleus protocol over WebSocket and HTTP, for browsers and edge runtimes"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
@@ -11,6 +11,7 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LIC
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
+nucleus-crypto = { version = "0.1.0", path = "../../crates/crypto" }
 nucleus-http-serve = { version = "0.1.0", path = "../http-serve" }
 nucleus-kv = { version = "0.1.0", path = "../../crates/kv" }
 nucleus-server = { version = "0.1.0", path = "../../crates/server" }

@@ -57,6 +57,20 @@ impl Request {
         self.target.split_once('?').map_or("", |(_, q)| q)
     }
 
+    /// A parameter of the query (`?database=app&version=10`), decoded
+    /// (`%xx`, `+` a space); the first when it is repeated.  `None` when
+    /// absent or not UTF-8 once decoded.
+    pub fn param(&self, name: &str) -> Option<String> {
+        self.query()
+            .split('&')
+            .filter_map(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                (decode(k)? == name).then(|| decode(v))
+            })
+            .next()
+            .flatten()
+    }
+
     /// A header's value, by its name in any case.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -93,6 +107,24 @@ impl Request {
             _ => self.header_has("connection", "keep-alive"),
         }
     }
+}
+
+/// A query string's part decoded: `%xx` its byte, `+` a space (the form
+/// encoding).  `None` when malformed or not UTF-8.
+pub fn decode(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let hex = [bytes.next()?, bytes.next()?];
+                u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+            }
+            b => b,
+        });
+    }
+    String::from_utf8(out).ok()
 }
 
 /// A malformed request's error (`InvalidData`).
@@ -219,9 +251,27 @@ mod tests {
         assert!(!r.header_has("connection", "close"));
         assert_eq!(r.body, b"{}");
         assert!(r.keep_alive());
+        assert_eq!(r.param("x").as_deref(), Some("1"));
+        assert_eq!(r.param("y"), None);
         assert!(parse("").unwrap().is_none());
         let r = parse("GET / HTTP/1.0\r\n\r\n").unwrap().unwrap();
         assert!(!r.keep_alive() && r.query().is_empty());
+    }
+
+    #[test]
+    fn query_parameters_are_decoded() {
+        let r = parse(
+            "GET /ncp?database=my%20db&a+b=c+d&e&x=%C3%A9&x=2&bad=%zz&cut=%4 HTTP/1.1\r\n\r\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.param("database").as_deref(), Some("my db"));
+        assert_eq!(r.param("a b").as_deref(), Some("c d"));
+        assert_eq!(r.param("e").as_deref(), Some(""));
+        assert_eq!(r.param("x").as_deref(), Some("é"));
+        assert_eq!(r.param("bad"), None);
+        assert_eq!(r.param("cut"), None);
+        assert_eq!(decode("%ff"), None);
     }
 
     #[test]

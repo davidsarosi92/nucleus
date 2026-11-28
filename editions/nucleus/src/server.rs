@@ -2,8 +2,8 @@
 //! protocol by default, PostgreSQL compatibility (the `pg-compat` module,
 //! which this edition includes) and MongoDB's (`mongo-compat`) on request,
 //! the sample protocol adapter (`--front-end ndjson`, newline-delimited
-//! JSON onto streams), and the nucleus protocol over WebSocket (`--web`,
-//! the `web` module); TLS (the `tls` module) for clients that ask, given a
+//! JSON onto streams), and the nucleus protocol over WebSocket and HTTP
+//! (`--web`, the `web` module); TLS (the `tls` module) for clients that ask, given a
 //! certificate and its key.
 
 use std::net::TcpListener;
@@ -502,7 +502,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "ncp" => "nucleus protocol",
                 "pg" => "PostgreSQL compatibility",
                 "console" => "web console",
-                "web" => "nucleus protocol over WebSocket",
+                "web" => "nucleus protocol over WebSocket and HTTP",
                 other => other,
             };
             l.local_addr()
@@ -564,10 +564,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     "http"
                 }
             )),
-            "web" => Some(format!(
-                "{}://{a}/ncp (the nucleus protocol over WebSocket)",
-                if config.tls.is_some() { "wss" } else { "ws" }
-            )),
+            "web" => Some(if config.tls.is_some() {
+                format!(
+                    "wss://{a}/ncp, https://{a}/ncp (the nucleus protocol over WebSocket, HTTP)"
+                )
+            } else {
+                format!("ws://{a}/ncp, http://{a}/ncp (the nucleus protocol over WebSocket, HTTP)")
+            }),
             "pg" => Some(format!(
                 "psql -h {} -p {} -U {shown_user}",
                 a.ip(),

@@ -5,7 +5,8 @@
 // "wasm:file:<name>" or "wasm::memory:" on the edition in WebAssembly,
 // through the browser's entry (its storage in NUCLEUS_POOL);
 // "ws://nucleus:nucleus@127.0.0.1:20039/ncp" a server's `web` front end,
-// over a WebSocket ("wasm:ws://…": through the browser's entry).
+// over a WebSocket ("wasm:ws://…": through the browser's entry), or
+// "http://…/ncp" over HTTP, a request at a time.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -23,15 +24,20 @@ const given = process.env.NUCLEUS_URL;
 const wasm = given?.startsWith("wasm:") === true;
 const url = wasm ? given!.slice(5) : given;
 const connectTo = (wasm ? (await import("../src/browser.ts")).connect : connectNode) as typeof connectNode;
-// A server is reached over TCP (nucleus://) or a WebSocket (ws://, wss://).
-const embedded = url !== undefined && !/^(nucleus|wss?):\/\//.test(url);
+// A server is reached over TCP (nucleus://), a WebSocket (ws://, wss://) or
+// HTTP (http://, https://).
+const embedded = url !== undefined && !/^(nucleus|wss?|https?):\/\//.test(url);
 const connect = (o: ConnectOptions) => {
   if (url === undefined) return connectTo(o);
   const { host: _host, port: _port, ...rest } = o;
   return connectTo(url, rest);
 };
-// Over a WebSocket, TLS is the URL's (wss://) and there is no socket path.
-const overWebSocket = url !== undefined && /^wss?:\/\//.test(url) && "over a WebSocket (TLS is wss://)";
+// Over the web front end, TLS is the URL's (wss://, https://) and there is
+// no socket path.
+const overWeb = url !== undefined && /^(wss?|https?):\/\//.test(url) && "over the web front end (TLS is the URL's)";
+// Over HTTP each request is a session of its own: no transaction across
+// requests, no live query, no key presented for later.
+const overHttp = url !== undefined && /^https?:\/\//.test(url) && "over HTTP each request is a session of its own";
 // Logins: a database in the process has none.
 const loginSkip = embedded && "a database in the process has no login";
 const table = () => `js_${randomBytes(4).toString("hex")}`;
@@ -255,7 +261,7 @@ test("encrypted columns", async () => {
   await db.close();
 });
 
-test("a subject's key", async (t) => {
+test("a subject's key", { skip: overHttp }, async (t) => {
   // A sealed table's rows of a subject whose key its user holds open only
   // for a session that presents it (the k message, protocol 8).
   const name = table();
@@ -316,7 +322,7 @@ test("statements nested too deep", async () => {
   await db.close();
 });
 
-test("streams", async () => {
+test("streams", { skip: overHttp }, async () => {
   // A stream appended, a group's batches processed exactly once with their
   // work, waits (protocol 10).
   const db = await connect(options);
@@ -363,7 +369,7 @@ test("streams", async () => {
   await db.close();
 });
 
-test("queues", async () => {
+test("queues", { skip: overHttp }, async () => {
   // Tasks added, a priority first, taken under a lease, finished with
   // their work, failed into a retry and a dead letter; process doing each
   // once.
@@ -412,7 +418,7 @@ test("queues", async () => {
   await db.close();
 });
 
-test("a queue's conflict runs the work again", { skip: embedded && "one connection to a database in the process" }, async () => {
+test("a queue's conflict runs the work again", { skip: (embedded && "one connection to a database in the process") || overHttp }, async () => {
   // A conflict at the commit runs the task's work again; the task is
   // finished once, the first try's writes gone.
   const db = await connect(options);
@@ -437,7 +443,7 @@ test("a queue's conflict runs the work again", { skip: embedded && "one connecti
   await db.close();
 });
 
-test("live queries", async () => {
+test("live queries", { skip: overHttp }, async () => {
   // A subscription's result kept as commits change it (DOCS.md 8.47).
   const db = await connect(options);
   const t = table();
@@ -470,7 +476,7 @@ test("live queries", async () => {
   await db.close();
 });
 
-test("a live query wakes on another session's commit", { skip: embedded && "one connection to a database in the process" }, async () => {
+test("a live query wakes on another session's commit", { skip: (embedded && "one connection to a database in the process") || overHttp }, async () => {
   const db = await connect(options);
   const w = await connect(options);
   const t = table();
@@ -539,8 +545,9 @@ test("documents", async () => {
   await assert.rejects(p.replaceOne({}, { $set: { a: 1 } }), (e: NucleusError) => e.code === "22023");
   assert.equal(await p.deleteOne({ age: { $gte: 30 } }), 1);
   assert.equal(await p.deleteMany({}), 3);
-  // In a transaction with a table: rolled back, then committed.
-  for (const commit of [false, true]) {
+  // In a transaction with a table: rolled back, then committed (not over
+  // HTTP: a transaction there is one request's).
+  for (const commit of overHttp ? [] : [false, true]) {
     await db.query("BEGIN");
     await db.query(`INSERT INTO ${t}_audit VALUES (1)`);
     await p.insertOne({ _id: 9 });
@@ -552,7 +559,7 @@ test("documents", async () => {
   await db.close();
 });
 
-test("transactions", async () => {
+test("transactions", { skip: overHttp }, async () => {
   const db = await connect(options);
   const t = table();
   await db.query(`CREATE TABLE ${t} (id INT PRIMARY KEY)`);
@@ -572,9 +579,10 @@ test("transactions", async () => {
 test("streams", async () => {
   const db = await connect(options);
   const big = "SELECT a, b FROM generate_series(1, 100000) a, generate_series(1, 100000) b";
-  // Ten billion rows: only what is read is produced (not in WebAssembly:
-  // a session there runs its statement through, its result bounded).
-  if (!wasm) {
+  // Ten billion rows: only what is read is produced (not in WebAssembly
+  // or over HTTP: a session there runs its statement through, its result
+  // bounded).
+  if (!wasm && !overHttp) {
     const s = await db.stream(big, [], { fetch: 500 });
     assert.deepEqual(s.columns.map((c) => c.name), ["a", "b"]);
     let i = 0;
@@ -690,7 +698,7 @@ test("authentication", { skip: loginSkip }, async () => {
   await assert.rejects(connect({ ...options, password: "wrong" }), (e: NucleusError) => e.code === "28P01");
 });
 
-test("directory", { skip: loginSkip || overWebSocket || (process.env.NUCLEUS_LDAP_USER === undefined && "the server has no directory") }, async () => {
+test("directory", { skip: loginSkip || overWeb || (process.env.NUCLEUS_LDAP_USER === undefined && "the server has no directory") }, async () => {
   const user = process.env.NUCLEUS_LDAP_USER as string;
   const password = process.env.NUCLEUS_LDAP_PASSWORD as string;
   const tlsCa = process.env.NUCLEUS_TLS_CA as string;
@@ -709,7 +717,7 @@ test("token", { skip: loginSkip || (process.env.NUCLEUS_TOKEN === undefined && "
   await assert.rejects(connect({ ...options, token: "not.a.token" }), (e: NucleusError) => e.code === "28000");
 });
 
-test("tls", { skip: loginSkip || overWebSocket || (process.env.NUCLEUS_TLS_CA === undefined && "the server has no TLS") }, async () => {
+test("tls", { skip: loginSkip || overWeb || (process.env.NUCLEUS_TLS_CA === undefined && "the server has no TLS") }, async () => {
   const ca = process.env.NUCLEUS_TLS_CA as string;
   const db = await connect({ ...options, tlsCa: ca });
   assert.equal((await db.query("SELECT 'over tls'")).rows[0][0], "over tls");
@@ -733,12 +741,47 @@ test("tls", { skip: loginSkip || overWebSocket || (process.env.NUCLEUS_TLS_CA ==
   }
 });
 
-test("a Unix socket", { skip: loginSkip || overWebSocket || (process.env.NUCLEUS_SOCKET === undefined && "the server has no socket") }, async () => {
+test("a Unix socket", { skip: loginSkip || overWeb || (process.env.NUCLEUS_SOCKET === undefined && "the server has no socket") }, async () => {
   const path = process.env.NUCLEUS_SOCKET as string;
   const db = await connect({ ...options, host: path });
   assert.equal((await db.query("SELECT 'by the socket'")).rows[0][0], "by the socket");
   await db.close();
   await assert.rejects(connect({ ...options, host: path, tls: true }), /TLS is not offered/);
+});
+
+test("a request at a time", { skip: !overHttp && "over HTTP only" }, async () => {
+  const db = await connect(options);
+  const t = table();
+  await db.query(`CREATE TABLE ${t} (id INT PRIMARY KEY)`);
+  // A transaction in one request: BEGIN … COMMIT in one query, a
+  // pipeline, executeMany.
+  await db.query(`BEGIN; INSERT INTO ${t} VALUES (1); COMMIT`);
+  assert.equal(await db.executeMany(`INSERT INTO ${t} VALUES ($1)`, [[2], [3]]), 2);
+  await assert.rejects(db.executeMany(`INSERT INTO ${t} VALUES ($1)`, [[4], [1]]), (e: NucleusError) => e.code === "23505");
+  // Across requests: refused, never run outside the transaction meant.
+  await db.query("BEGIN");
+  await assert.rejects(db.query(`INSERT INTO ${t} VALUES (5)`), (e: NucleusError) => e.code === "25000");
+  assert.equal(db.status, "idle");
+  // Every request refused so, a collection's too.
+  await db.query(`CREATE COLLECTION ${t}_docs`);
+  await db.query("BEGIN");
+  await assert.rejects(db.collection(`${t}_docs`).insertOne({ _id: 1 }), (e: NucleusError) => e.code === "25000");
+  assert.equal(await db.collection(`${t}_docs`).countDocuments({}), 0);
+  await assert.rejects(
+    db.transaction(async (c) => {
+      await c.query(`INSERT INTO ${t} VALUES (6)`);
+    }),
+    (e: NucleusError) => e.code === "25000",
+  );
+  assert.deepEqual((await db.query(`SELECT id FROM ${t} ORDER BY id`)).rows, [[1], [2], [3]]);
+  await assert.rejects(db.subscribe(`SELECT id FROM ${t}`), (e: NucleusError) => e.code === "0A000");
+  // Queries at once: each answered in its place.
+  const many = await Promise.all(Array.from({ length: 20 }, (_, i) => db.query("SELECT $1::int", [i])));
+  assert.deepEqual(
+    many.map((r) => r.rows[0][0]),
+    Array.from({ length: 20 }, (_, i) => i),
+  );
+  await db.close();
 });
 
 test("pipelines and executeMany", async () => {

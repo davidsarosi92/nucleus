@@ -328,8 +328,9 @@ ncsql -c '\d t'                         # the shell, connected (user and passwor
 nucleus server ./mydb --pg-compat       # also PostgreSQL's protocol on 5432
 nucleus server ./mydb --mongo-compat    # also MongoDB's wire protocol on 27017
 nucleus server ./mydb --console         # a web console on http://127.0.0.1:20036/
-nucleus server ./mydb --web             # the nucleus protocol over WebSocket: ws://127.0.0.1:20039/ncp
-                                        # (browsers, edge runtimes: connect("ws://…/ncp") in JavaScript)
+nucleus server ./mydb --web             # the nucleus protocol over WebSocket and HTTP: ws://127.0.0.1:20039/ncp,
+                                        # http://…/ncp (browsers, edge runtimes: connect("ws://…/ncp") or
+                                        # connect("https://…/ncp") in JavaScript, a request at a time)
 nucleus server ./mydb --metrics         # Prometheus on :20037/metrics, /health/ready
 nucleus server ./mydb --backup-to /backups/db --backup-every 1d --backup-keep 4 \
   --backup-key backup.key               # daily backups (weekly full), encrypted, 4 weeks kept

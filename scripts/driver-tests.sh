@@ -60,11 +60,12 @@ trap 'kill $pid ${ldap_pid:-} 2>/dev/null; wait $pid ${ldap_pid:-} 2>/dev/null |
 for _ in $(seq 100); do grep -q "listening on" "$work/server.log" 2>/dev/null && break; sleep 0.1; done
 port=$(sed -n 's/.*listening on 127\.0\.0\.1:\([0-9]*\).*/\1/p' "$work/server.log" | head -1)
 [ -n "$port" ] || { cat "$work/server.log"; echo "server did not start"; exit 1; }
-# The nucleus protocol over WebSocket (the `web` front end).
-web=$(sed -n 's/.* \(127\.0\.0\.1:[0-9]*\) (nucleus protocol over WebSocket).*/\1/p' "$work/server.log" | head -1)
-[ -n "$web" ] || { cat "$work/server.log"; echo "no WebSocket front end"; exit 1; }
-export NUCLEUS_HOST=127.0.0.1 NUCLEUS_PORT=$port NUCLEUS_SOCKET=$socket NUCLEUS_WS="ws://nucleus:nucleus@$web/ncp"
-echo "nucleus server on port $port, WebSocket $web"
+# The nucleus protocol over WebSocket and HTTP (the `web` front end).
+web=$(sed -n 's/.* \(127\.0\.0\.1:[0-9]*\) (nucleus protocol over WebSocket and HTTP).*/\1/p' "$work/server.log" | head -1)
+[ -n "$web" ] || { cat "$work/server.log"; echo "no web front end"; exit 1; }
+export NUCLEUS_HOST=127.0.0.1 NUCLEUS_PORT=$port NUCLEUS_SOCKET=$socket NUCLEUS_WS="ws://nucleus:nucleus@$web/ncp" \
+  NUCLEUS_HTTP="http://nucleus:nucleus@$web/ncp"
+echo "nucleus server on port $port, web $web"
 "$bin" sql -h "127.0.0.1:$port" -c "CREATE USER drivers_oidc" >/dev/null
 if [ ${#ldap[@]} -gt 0 ]; then
   "$bin" sql -h "127.0.0.1:$port" -c "CREATE USER drivers_ldap" >/dev/null
@@ -122,6 +123,7 @@ for lang in "${langs[@]}"; do
     js)
       node --test "$root/drivers/js/test/nucleus.test.ts"
       NUCLEUS_URL="$NUCLEUS_WS" node --test "$root/drivers/js/test/nucleus.test.ts"
+      NUCLEUS_URL="$NUCLEUS_HTTP" node --test "$root/drivers/js/test/nucleus.test.ts"
       node "$root/examples/js/quickstart.ts"
       node "$root/examples/js/memory.ts"
       node "$root/examples/agents/agents.ts"
@@ -179,8 +181,9 @@ for lang in "${langs[@]}"; do
       (cd "$root/drivers/js" && npm install --no-package-lock --no-audit --no-fund --silent && npx tsc)
       NUCLEUS_POOL="$work/js-wasm-pool" NUCLEUS_URL="wasm:file:suite" node --test "$root/drivers/js/test/nucleus.test.ts"
       NUCLEUS_URL="wasm::memory:" node --test "$root/drivers/js/test/nucleus.test.ts"
-      # A server from the browser's entry, over a WebSocket.
+      # A server from the browser's entry, over a WebSocket and over HTTP.
       NUCLEUS_URL="wasm:$NUCLEUS_WS" node --test "$root/drivers/js/test/nucleus.test.ts"
+      NUCLEUS_URL="wasm:$NUCLEUS_HTTP" node --test "$root/drivers/js/test/nucleus.test.ts"
       if [ -n "${CHROME:-}" ] || [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ] || command -v google-chrome >/dev/null; then
         node "$root/drivers/js/test/browser.mjs"
         # The playground (PLAN.md §M14.17 E4, E5): the tour, every step.

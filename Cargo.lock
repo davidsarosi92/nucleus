@@ -866,6 +866,7 @@ name = "nucleus-web"
 version = "0.1.0"
 dependencies = [
  "nucleus-client",
+ "nucleus-crypto",
  "nucleus-http-serve",
  "nucleus-kv",
  "nucleus-platform",

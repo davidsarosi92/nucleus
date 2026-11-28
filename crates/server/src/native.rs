@@ -631,6 +631,34 @@ impl Exchange {
         }
     }
 
+    /// A session logged in at once, for one request carried over HTTP
+    /// (PLAN.md §M16.6b W2): `caller` names the user and carries the
+    /// proof, so what it is fed is the messages after a login, and its
+    /// replies start with no Welcome.  The error when the login is
+    /// refused (`28P01`, `28000`, …), audited and throttled as over a
+    /// connection.
+    pub fn logged_in(
+        kv: Arc<dyn Kv>,
+        config: Config,
+        id: u32,
+        caller: Caller,
+    ) -> Result<Self, Error> {
+        let session = login_once(&kv, &config, caller, &logger(&config, id))?;
+        Ok(Self {
+            kv,
+            config,
+            id,
+            session: Some(session),
+            input: Vec::new(),
+            ended: false,
+        })
+    }
+
+    /// The protocol version agreed, once logged in.
+    pub fn version(&self) -> Option<u16> {
+        self.session.as_ref().map(|(v, _)| *v)
+    }
+
     /// Whether the session has ended (Bye, a failed login, a protocol
     /// error); it then takes nothing more.
     pub fn ended(&self) -> bool {
@@ -733,28 +761,6 @@ fn login(
             hint: None,
         }));
     }
-    let context = |method: &str| nucleus_sql::access::Context {
-        client_addr: peer,
-        front_end: "ncp".into(),
-        auth_method: method.into(),
-        tls: tls.is_some(),
-    };
-    let refused = |method: &str| {
-        config.throttle.failed(&**kv, &user, peer);
-        let message = format!("password authentication failed for user \"{user}\"");
-        let _ = nucleus_sql::session::audit_refused_login(
-            kv,
-            &user,
-            context(method),
-            "28P01",
-            &message,
-        );
-        Error {
-            code: "28P01",
-            message,
-            hint: None,
-        }
-    };
     let mut identity = None;
     let mut method = "trust";
     if crate::certificate_login(config, &**kv, tls, &user) {
@@ -765,7 +771,9 @@ fn login(
         if version >= 4 {
             match exchange(input, out, &**kv, config, &user, tls)? {
                 Ok(Proved::Password) => {}
-                Ok(Proved::Nothing) => return Ok(Err(refused(method))),
+                Ok(Proved::Nothing) => {
+                    return Ok(Err(refused(kv, config, &user, peer, tls, method)));
+                }
                 Ok(Proved::Bearer(id)) => {
                     log("login", &format!("{} by a bearer token", id.user));
                     identity = Some(id);
@@ -775,7 +783,7 @@ fn login(
                     let _ = nucleus_sql::session::audit_refused_login(
                         kv,
                         &user,
-                        context(method),
+                        context(peer, tls, method),
                         e.code,
                         &e.message,
                     );
@@ -786,33 +794,233 @@ fn login(
             // A password sent in Hello: to the directory only over TLS.
             if tls.is_none() || !crate::directory_accepts(config, &user, &password).unwrap_or(false)
             {
-                return Ok(Err(refused(method)));
+                return Ok(Err(refused(kv, config, &user, peer, tls, method)));
             }
         } else if !config.accepts(&**kv, &user, &password) {
-            return Ok(Err(refused(method)));
+            return Ok(Err(refused(kv, config, &user, peer, tls, method)));
         }
     }
+    Ok(admitted(
+        kv, config, &user, &database, identity, peer, tls, method, false,
+    )
+    .map(|s| (version, s)))
+}
+
+/// The login's context, for the access rules and the audit.
+fn context(
+    peer: Option<std::net::IpAddr>,
+    tls: Option<&crate::TlsInfo>,
+    method: &str,
+) -> nucleus_sql::access::Context {
+    nucleus_sql::access::Context {
+        client_addr: peer,
+        front_end: "ncp".into(),
+        auth_method: method.into(),
+        tls: tls.is_some(),
+    }
+}
+
+/// A login refused for a wrong password (or none): counted against the
+/// user by the throttle, and audited.
+fn refused(
+    kv: &Arc<dyn Kv>,
+    config: &Config,
+    user: &str,
+    peer: Option<std::net::IpAddr>,
+    tls: Option<&crate::TlsInfo>,
+    method: &str,
+) -> Error {
+    config.throttle.failed(&**kv, user, peer);
+    let message = format!("password authentication failed for user \"{user}\"");
+    let _ = nucleus_sql::session::audit_refused_login(
+        kv,
+        user,
+        context(peer, tls, method),
+        "28P01",
+        &message,
+    );
+    Error {
+        code: "28P01",
+        message,
+        hint: None,
+    }
+}
+
+/// The session of a client that proved who it is: the branch `database`
+/// names, the user (or the bearer token's identity) logged in, room made
+/// and the access rules asked — the login recorded in the audit log
+/// unless it was (`recorded`) and is admitted again.
+#[allow(clippy::too_many_arguments)]
+fn admitted(
+    kv: &Arc<dyn Kv>,
+    config: &Config,
+    user: &str,
+    database: &str,
+    identity: Option<nucleus_sql::access::Identity>,
+    peer: Option<std::net::IpAddr>,
+    tls: Option<&crate::TlsInfo>,
+    method: &str,
+    recorded: bool,
+) -> Result<Session, Error> {
     // The branch it names (PLAN.md §M14.13) — told only to who logged
     // in: the login is the main database's, the data and the privileges
     // the branch's.
-    let data = match crate::branch_of(kv, &database) {
-        Ok(data) => data,
-        Err(e) => return Ok(Err(e)),
-    };
+    let data = crate::branch_of(kv, database)?;
     let mut session = Session::with_registry(data, config.registry.clone());
-    let logged_in = match &identity {
+    match &identity {
         Some(id) => session.login_as(id),
-        None => session.login(&user),
+        None => session.login(user),
     }
     .and_then(|()| crate::room_for(config, kv, &session))
-    .and_then(|()| session.admit(context(method)));
-    if logged_in.is_ok() {
-        config.throttle.succeeded(&user);
+    .and_then(|()| {
+        if recorded {
+            session.admit_again(context(peer, tls, method))
+        } else {
+            session.admit(context(peer, tls, method))
+        }
+    })?;
+    config.throttle.succeeded(user);
+    Ok(session)
+}
+
+/// How a request carried over HTTP says who sent it (PLAN.md §M16.6b
+/// W2): in the request itself, with no exchange to answer.
+#[derive(Debug, Clone)]
+pub enum Credential {
+    /// Nothing: for a server that asks for no password, or a client
+    /// certificate's login.
+    Nothing,
+    /// A role's password (HTTP `Basic`): taken only over TLS or from this
+    /// machine (the loopback), since it crosses the wire in clear.
+    Password(String),
+    /// A bearer token (HTTP `Bearer`), checked by the server's
+    /// [`crate::Bearer`]; it names the user.
+    Bearer(String),
+}
+
+/// Who sends a request carried over HTTP: what Hello says on a
+/// connection, with the proof that replaces the authentication exchange.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    /// The role it logs in as (a bearer token names its own).
+    pub user: String,
+    /// The database (a branch's name, or the main one).
+    pub database: String,
+    /// The protocol version it speaks.
+    pub version: u16,
+    /// Its name, for the log.
+    pub client: String,
+    /// Its proof.
+    pub credential: Credential,
+    /// Its address, for the throttle, the access rules and the audit.
+    pub peer: Option<std::net::IpAddr>,
+    /// The TLS it came over.
+    pub tls: Option<crate::TlsInfo>,
+    /// Its login was admitted and recorded in the audit log already — the
+    /// same proof again on the same connection: admitted, it is not
+    /// recorded again (refused, it is), so a connection's requests are one
+    /// login in the log, as a TCP connection's are.
+    pub recorded: bool,
+}
+
+/// Logs `caller` in at once: the checks a login over a connection makes —
+/// the throttle, the password or token, the access rules, the audit —
+/// with the proof in hand.
+fn login_once(
+    kv: &Arc<dyn Kv>,
+    config: &Config,
+    caller: Caller,
+    log: &dyn Fn(&str, &str),
+) -> Result<(u16, Session), Error> {
+    let Caller {
+        user,
+        database,
+        version,
+        client,
+        credential,
+        peer,
+        tls,
+        recorded,
+    } = caller;
+    if version < MIN_VERSION {
+        return Err(protocol(format!(
+            "unsupported protocol version {version} (this server speaks \
+             {MIN_VERSION} to {VERSION})"
+        )));
     }
-    Ok(match logged_in {
-        Ok(()) => Ok((version, session)),
-        Err(e) => Err(e),
-    })
+    let version = version.min(VERSION);
+    log(
+        "hello",
+        &format!("user {user}, client {client}, one request"),
+    );
+    let tls = tls.as_ref();
+    let mut identity = None;
+    let mut method = "trust";
+    let refuse = |code: &'static str, message: String| Error {
+        code,
+        message,
+        hint: None,
+    };
+    if let Some(why) = config.throttle.locked(&**kv, &user) {
+        return Err(refuse("28000", why));
+    }
+    match credential {
+        Credential::Bearer(token) => {
+            let Some(bearer) = &config.bearer else {
+                return Err(refuse("28000", "this server takes no bearer tokens".into()));
+            };
+            match bearer.verify(&**kv, &token) {
+                Ok(id) => {
+                    log("login", &format!("{} by a bearer token", id.user));
+                    identity = Some(id);
+                    method = "oidc";
+                }
+                Err(why) => {
+                    let e = refuse("28000", format!("the bearer token was not accepted: {why}"));
+                    let _ = nucleus_sql::session::audit_refused_login(
+                        kv,
+                        &user,
+                        context(peer, tls, "oidc"),
+                        e.code,
+                        &e.message,
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        _ if crate::certificate_login(config, &**kv, tls, &user) => {
+            log("login", &format!("{user} by its client certificate"));
+            method = "certificate";
+        }
+        _ if !config.auth.wants_password() => {}
+        Credential::Nothing => {
+            return Err(refuse(
+                "28000",
+                "this server asks who you are: a password (Basic) or a bearer token".into(),
+            ));
+        }
+        Credential::Password(password) => {
+            if tls.is_none() && !peer.is_some_and(|a| a.is_loopback()) {
+                return Err(refuse(
+                    "28000",
+                    "a password is taken over HTTP only over TLS or from this machine".into(),
+                ));
+            }
+            method = crate::password_method(config, &**kv, &user);
+            let accepted = if crate::directory_user(config, &**kv, &user) {
+                tls.is_some() && crate::directory_accepts(config, &user, &password).unwrap_or(false)
+            } else {
+                config.accepts(&**kv, &user, &password)
+            };
+            if !accepted {
+                return Err(refused(kv, config, &user, peer, tls, method));
+            }
+        }
+    }
+    admitted(
+        kv, config, &user, &database, identity, peer, tls, method, recorded,
+    )
+    .map(|s| (version, s))
 }
 
 /// What a client proved in the exchange.

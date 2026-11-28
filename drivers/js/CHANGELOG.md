@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A server over HTTP, a request at a time (nucleus PLAN.md §M16.6b W2):
+  `connect("https://user:pw@host:20039/ncp")` or `http://` — with
+  `fetch`, for serverless and edge functions; `ConnectOptions.http`,
+  `openHttp`.  What is sent in one turn of the event loop is one request
+  (a pipeline whole); a transaction left open by one request refuses the
+  next (`25000`) rather than run it outside; `subscribe` refused
+  (`0A000`).  The browser's entry takes these URLs too.
 - A server over a WebSocket (nucleus PLAN.md §M16.6b W1):
   `connect("ws://user:pw@host:20039/ncp")` or `wss://` — the server's
   `web` front end, from a browser, Node 22+, Deno or Bun (the platform's

@@ -111,7 +111,7 @@ fn a_wrong_password_is_refused() {
     assert!(matches!(&e, Error::Server(s) if s.code == "28P01"), "{e:?}");
 }
 
-/// The answer to a raw request.
+/// The answer to a raw request that closes its connection.
 fn ask(addr: SocketAddr, request: &str) -> String {
     let mut tcp = TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -124,19 +124,25 @@ fn ask(addr: SocketAddr, request: &str) -> String {
 #[test]
 fn other_requests_are_answered_and_closed() {
     let addr = start();
-    let out = ask(addr, "GET /ncp HTTP/1.1\r\nHost: x\r\n\r\n");
+    let out = ask(
+        addr,
+        "GET /ncp HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
     assert!(
         out.starts_with("HTTP/1.1 426 ") && out.contains("Upgrade: websocket"),
         "{out}"
     );
-    let out = ask(addr, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let out = ask(
+        addr,
+        "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
     assert!(out.starts_with("HTTP/1.1 404 "), "{out}");
     let out = ask(addr, "GET / HTTP/2\r\n\r\n");
     assert!(out.starts_with("HTTP/1.1 400 "), "{out}");
     // An upgrade elsewhere than /ncp.
     let out = ask(
         addr,
-        "GET /other HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+        "GET /other HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade, close\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
     );
     assert!(out.starts_with("HTTP/1.1 404 "), "{out}");

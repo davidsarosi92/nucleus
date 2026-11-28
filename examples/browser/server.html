@@ -7,12 +7,13 @@
   pre { background: #f4f4f4; padding: 1rem; border-radius: 6px; }
 </style>
 <h1>nucleus from a browser</h1>
-<p>A server reached from this page (PLAN.md §M16.6b W1): the nucleus
+<p>A server reached from this page (PLAN.md §M16.6b W1, W2): the nucleus
 protocol over a WebSocket to the server's <code>web</code> front end
-(<code>nucleus server ./db --web</code>), with the server's own login.
-The same <code>connect</code> and queries as anywhere; only the
-connection string says where.  A live query is told of another
-connection's commit.</p>
+(<code>nucleus server ./db --web</code>), with the server's own login —
+and, given <code>?http=http://…/ncp</code>, a request at a time over
+HTTP (<code>fetch</code>, from another origin).  The same
+<code>connect</code> and queries as anywhere; only the connection string
+says where.  A live query is told of another connection's commit.</p>
 <pre id="out">connecting…</pre>
 <script type="module">
   // Served from the repository's root (`node drivers/js/test/browser.mjs
@@ -20,14 +21,17 @@ connection's commit.</p>
   import { connect } from "../../drivers/js/dist/browser.js";
 
   const out = document.getElementById("out");
-  const url = new URLSearchParams(location.search).get("url") ?? "ws://nucleus:nucleus@127.0.0.1:20039/ncp";
+  const params = new URLSearchParams(location.search);
+  const url = params.get("url") ?? "ws://nucleus:nucleus@127.0.0.1:20039/ncp";
+  // The visit written over HTTP, when given.
+  const writer = params.get("http") ?? url;
   window.done = (async () => {
     const db = await connect(url);
     await db.query("CREATE TABLE IF NOT EXISTS web_visits (n INT PRIMARY KEY, at TIMESTAMPTZ NOT NULL)");
     // Told of each visit another connection makes.
     const live = await db.subscribe("SELECT count(*) FROM web_visits");
     const before = Number(live.rows[0][0]);
-    const other = await connect(url);
+    const other = await connect(writer);
     const { rows } = await other.query(
       "INSERT INTO web_visits SELECT coalesce(max(n), 0) + 1, now() FROM web_visits RETURNING n");
     await other.close();
@@ -37,7 +41,8 @@ connection's commit.</p>
     await live.close();
     window.ms = Math.round(performance.now());
     const n = Number(rows[0][0]);
-    out.textContent = `visit ${n} (${window.ms} ms); the live count went ${before} → ${after}`;
+    const how = writer === url ? "" : " written over HTTP";
+    out.textContent = `visit ${n}${how} (${window.ms} ms); the live count went ${before} → ${after}`;
     await db.close();
     return n;
   })().catch((e) => {

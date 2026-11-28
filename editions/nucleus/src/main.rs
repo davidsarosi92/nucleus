@@ -87,9 +87,9 @@ usage:
                                     127.0.0.1:27017), with --console a web console
                                     (default 127.0.0.1:20036; beyond loopback
                                     over TLS only), with --web the nucleus
-                                    protocol over WebSocket for browsers and
-                                    edge runtimes (ws://…/ncp; default
-                                    127.0.0.1:20039), with --metrics Prometheus's
+                                    protocol over WebSocket and HTTP for
+                                    browsers and edge runtimes (ws://…/ncp,
+                                    http://…/ncp; default 127.0.0.1:20039), with --metrics Prometheus's
                                     GET /metrics and the health checks
                                     /health/live and /health/ready (default
                                     127.0.0.1:20037; beyond loopback over TLS
