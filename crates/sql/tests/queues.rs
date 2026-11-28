@@ -241,27 +241,34 @@ fn taking_skips_delayed_and_leased_tasks() {
     .unwrap();
     s.execute("INSERT INTO jobs (n, priority) VALUES (-1, 2), (-2, 5)")
         .unwrap();
-    // One read of every task, to compare with.
-    let started = Instant::now();
-    assert_eq!(
-        ints(
-            &mut s,
-            "SELECT count(*) FROM jobs WHERE available_at <= now()"
-        ),
-        vec![vec![2]]
-    );
-    let whole = started.elapsed();
-    let started = Instant::now();
-    for _ in 0..20 {
-        s.execute("BEGIN").unwrap();
-        let got = ints(&mut s, "TAKE n FROM jobs LIMIT 2");
-        assert_eq!(got.iter().map(|r| r[2]).collect::<Vec<_>>(), vec![-1, -2]);
-        s.execute("ROLLBACK").unwrap();
+    // One read of every task, to compare with; each side the best of
+    // five (one timing alone may meet cold caches, the other warm).
+    let mut whole = std::time::Duration::MAX;
+    for _ in 0..5 {
+        let started = Instant::now();
+        assert_eq!(
+            ints(
+                &mut s,
+                "SELECT count(*) FROM jobs WHERE available_at <= now()"
+            ),
+            vec![vec![2]]
+        );
+        whole = whole.min(started.elapsed());
+    }
+    let mut takes = std::time::Duration::MAX;
+    for _ in 0..5 {
+        let started = Instant::now();
+        for _ in 0..20 {
+            s.execute("BEGIN").unwrap();
+            let got = ints(&mut s, "TAKE n FROM jobs LIMIT 2");
+            assert_eq!(got.iter().map(|r| r[2]).collect::<Vec<_>>(), vec![-1, -2]);
+            s.execute("ROLLBACK").unwrap();
+        }
+        takes = takes.min(started.elapsed());
     }
     // Twenty takes read less than one read of every task.
     assert!(
-        started.elapsed() < whole,
-        "{:?} for 20 takes, {whole:?} for one read of all",
-        started.elapsed()
+        takes < whole,
+        "{takes:?} for 20 takes, {whole:?} for one read of all"
     );
 }
