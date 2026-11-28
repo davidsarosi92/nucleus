@@ -15350,6 +15350,13 @@ commit that affects it.
       measurements; their numbers were thrown away. Lesson: a mutant's
       time limit stops its whole process tree, and no measurement starts
       before `ps` shows no test binary left.
+    - The shell's use, left from S3: `\live [<batches> [<ms>]] <query>`
+      in `nucleus sql` and `ncsql` subscribes, prints the result, then
+      each batch as it comes, until the batches are in or a wait runs
+      out, then unsubscribes. Tested over the network in `cli.rs` with
+      another client's commits, mutation-checked (a batch not counted,
+      not printed, an empty wait not ending it, the wait's ms ignored:
+      each fails it).
     - DOCS §8.47 "Across a restart", README, `examples/README.md`,
       `docs/benchmarks.md`.
 

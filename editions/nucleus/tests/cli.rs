@@ -768,6 +768,58 @@ fn ncsql_local_and_over_the_network() {
     );
     assert!(ok && out.contains("\n@@ done 1\n"), "{out}");
     assert_eq!(out.matches("Time: ").count(), 1, "{out}");
+    // \live: the result, then each commit's change as it comes (another
+    // client's two commits, after the subscription is made).
+    let writer = {
+        let addr = addr.clone();
+        std::thread::spawn(move || {
+            for sql in [
+                "INSERT INTO dept VALUES (5, 'live')",
+                "UPDATE dept SET name = 'live2' WHERE id = 5",
+            ] {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                let (ok, out) = ncsql(&["-h", &addr, "-c", sql], "");
+                assert!(ok, "{out}");
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    let (ok, out) = ncsql(
+        &[
+            "-h",
+            &addr,
+            "-c",
+            "\\live 2 SELECT id, name FROM dept WHERE id > 4;",
+        ],
+        "",
+    );
+    assert!(ok, "{out}");
+    // Ended by its second batch, not by a wait running out.
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    // With nothing written, it ends when a wait runs out.
+    let started = std::time::Instant::now();
+    let (quiet_ok, quiet) = ncsql(
+        &[
+            "-h",
+            &addr,
+            "-c",
+            "\\live 5 300 SELECT id FROM dept WHERE id > 100",
+        ],
+        "",
+    );
+    assert!(quiet_ok && quiet.contains("(0 rows)"), "{quiet}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    writer.join().unwrap();
+    let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("no {s:?} in\n{out}"));
+    // The result (none), the insert (+1), the update (-1, +1).
+    assert!(
+        at("(0 rows)") < at("(1 row)") && at("(1 row)") < at("(2 rows)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("nc_diff") && out.contains(" -1 ") && out.contains(" live2"),
+        "{out}"
+    );
     server.kill().unwrap();
     server.wait().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();

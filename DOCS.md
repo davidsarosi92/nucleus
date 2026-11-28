@@ -1781,6 +1781,7 @@ work the same locally and remotely:
 | `\copy <table> [(<columns>)] FROM '<file>' [WITH (…)]` | loads the file (text, or CSV with `FORMAT csv`) through `COPY … FROM STDIN` (§8.7), locally or over the network |
 | `\schemas`, `\dn` · `\types`, `\dT` | schemas, types |
 | `\wait <stream> [<after> [<ms>]]` | waits for a stream's entry after `seq` `<after>` (by default its newest now: the next one), at most `<ms>` (30 s by default): its newest `seq` — no transaction held (the `w` message over the network, `Session::wait_stream` locally; §8.43) |
+| `\live [<batches> [<ms>]] <query>` | subscribes to the query (`SUBSCRIBE`, §8.47) and prints its result, then each commit's change as it comes — `(nc_ts, nc_diff, columns…)` rows — until `<batches>` came (10 by default) or `<ms>` passed without one (30 s by default); then `UNSUBSCRIBE` |
 | `\timing [on|off]` · `\echo TEXT` · `\conninfo` · `\?` · `\q` | timing, a printed marker, connection, help, quit |
 
 The network side is `nucleus-client` (`crates/client`), the Rust driver
@@ -8443,6 +8444,8 @@ is the query's at that commit, and each batch after it as before.
   end the query's now.
 - `examples/live/` (Python and TypeScript): a dashboard of orders by
   status, and an agent told of each task given to it.
+- The shell: `\live [<batches> [<ms>]] <query>` prints a query's result,
+  then its changes as they come (§6.2).
 - Latency from a commit to the delivered batch, and the cost of a commit
   with 1, 10 and 100 subscribers: `docs/benchmarks.md`, "Live queries".
 

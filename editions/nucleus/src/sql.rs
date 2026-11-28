@@ -73,6 +73,12 @@ Statements end with ;.  Commands (they read nc_catalog):
                      wait for a stream's entry after seq <after> (by default
                      its newest now), at most <ms> (by default 30000): its
                      newest seq — no transaction held while waiting
+  \\live [<batches> [<ms>]] <query>
+                     subscribe to a query (SUBSCRIBE): its result, then each
+                     commit's change to it as (nc_ts, nc_diff, columns…)
+                     rows, until <batches> came (by default 10) or <ms>
+                     (by default 30000) passed without one; no transaction
+                     held while waiting
   \\timing [on|off]   show how long each command takes
   \\echo TEXT         print TEXT (a script's marker)
   \\conninfo          what this shell is connected to
@@ -511,6 +517,29 @@ impl Shell {
         })
     }
 
+    /// `\live`: `query` subscribed to; its result printed, then up to
+    /// `batches` batches of its changes, each as it comes, until `ms` pass
+    /// without one; then unsubscribed.
+    fn live(&mut self, query: &str, batches: u32, ms: u32, out: &mut dyn Write) -> Result<bool> {
+        const NAME: &str = "nc_shell_live";
+        let mut ok = self.run_sql(&format!("SUBSCRIBE {NAME} AS {query}"), out)?;
+        let mut came = 0;
+        while ok && came < batches {
+            match self.fetch(&format!("CHANGES {NAME} WAIT {ms}"), out)? {
+                Some(t) if t.rows.is_empty() => break,
+                Some(t) => {
+                    print_table(out, &t, None).map_err(|e| e.to_string())?;
+                    out.flush().map_err(|e| e.to_string())?;
+                    came += 1;
+                }
+                None => ok = false,
+            }
+        }
+        // Gone with an error already; else ended here.
+        let _ = self.backend.execute(&format!("UNSUBSCRIBE {NAME}"))?;
+        Ok(ok)
+    }
+
     /// A backslash command; whether it succeeded (`None`: quit).
     fn command(&mut self, line: &str, out: &mut dyn Write) -> Result<Option<bool>> {
         let mut words = line.split_whitespace();
@@ -610,6 +639,28 @@ impl Shell {
                         false
                     }
                 }
+            }
+            ("\\live", Some(_)) => {
+                let rest = line.trim_start().strip_prefix("\\live").unwrap_or("").trim();
+                // Up to two numbers before the query: batches, then ms.
+                let mut numbers = Vec::new();
+                let mut query = rest;
+                while numbers.len() < 2 {
+                    match query.split_once(char::is_whitespace) {
+                        Some((n, q)) if n.parse::<u32>().is_ok() => {
+                            numbers.push(n.parse::<u32>().unwrap_or(0));
+                            query = q.trim_start();
+                        }
+                        _ => break,
+                    }
+                }
+                let batches = numbers.first().copied().unwrap_or(10);
+                let ms = numbers.get(1).copied().unwrap_or(30_000);
+                if ms > 3_600_000 {
+                    writeln!(out, "\\live: <ms> is 0 to 3600000").map_err(|e| e.to_string())?;
+                    return Ok(Some(false));
+                }
+                self.live(query.trim().trim_end_matches(';'), batches, ms, out)?
             }
             ("\\timing", _) => {
                 self.timing = match arg.as_deref() {
