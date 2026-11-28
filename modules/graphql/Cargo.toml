@@ -1,0 +1,31 @@
+[package]
+name = "nucleus-graphql"
+description = "GraphQL for nucleus: a schema from the catalog, each request one SQL statement with the caller's permissions"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/davidsarosi92/nucleus"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+
+# A module depends on nucleus's public API crates only, by version (the
+# path is for building inside the repository; a published copy drops it).
+[dependencies]
+nucleus-http-serve = { version = "0.1.0", path = "../http-serve" }
+nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
+nucleus-web = { version = "0.1.0", path = "../web" }
+# A request is JSON; its variables are JSON values.
+serde_json = "1"
+
+[dev-dependencies]
+nucleus-client = { version = "0.1.0", path = "../../crates/client" }
+nucleus-crypto = { version = "0.1.0", path = "../../crates/crypto" }
+nucleus-kv = { version = "0.1.0", path = "../../crates/kv" }
+nucleus-server = { version = "0.1.0", path = "../../crates/server" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

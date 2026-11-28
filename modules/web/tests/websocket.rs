@@ -25,7 +25,7 @@ fn start() -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         serve_front_end(
-            Arc::new(Web),
+            Arc::new(Web::new()),
             listener,
             db,
             nucleus_server::Config::default(),

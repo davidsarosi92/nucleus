@@ -33,6 +33,7 @@ fn caller(user: &str, credential: Credential, peer: &str, tls: bool) -> Caller {
             channel_binding: None,
         }),
         recorded: false,
+        front_end: "ncp".into(),
     }
 }
 

@@ -35,6 +35,7 @@ nucleus-mcp = { version = "0.1.0", path = "modules/mcp" }
 nucleus-console = { version = "0.1.0", path = "modules/console" }
 nucleus-http-serve = { version = "0.1.0", path = "modules/http-serve" }
 nucleus-web = { version = "0.1.0", path = "modules/web" }
+nucleus-graphql = { version = "0.1.0", path = "modules/graphql" }
 nucleus-prometheus = { version = "0.1.0", path = "modules/prometheus" }
 nucleus-otlp = { version = "0.1.0", path = "modules/otlp" }
 nucleus-s3 = { version = "0.1.0", path = "modules/s3" }

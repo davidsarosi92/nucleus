@@ -8540,7 +8540,14 @@ EXISTS]` (refused while it owns a table, `2BP01`, or is the session's,
 `0LP01`), `REVOKE [ADMIN OPTION FOR] role FROM role`, `SET ROLE r` /
 `RESET ROLE`.  Passwords are kept as SCRAM-SHA-256 verifiers
 (`nucleus-crypto`: SHA-256, HMAC, PBKDF2, 4096 iterations), never in
-clear.  An administrator (`SUPERUSER`) may do everything; `CREATEROLE`
+clear.  A password sent in clear (HTTP's `Basic`, `PLAIN`, PostgreSQL's
+cleartext method) that matched a verifier is known again without the
+key derivation — `ScramVerifier::matches` keeps the verifier's StoredKey
+and `HMAC(ServerKey, password)`, never the password, for the last 256
+matches; a changed password is another verifier, and the role's
+`LOGIN` and `VALID UNTIL` are asked each time.  Over HTTP, where each
+request logs in, the derivation was nearly all of a request's cost (5.3
+ms of it).  An administrator (`SUPERUSER`) may do everything; `CREATEROLE`
 manages roles other than administrators, and a role it makes is
 administered by its maker; a role may change its own password; anyone
 else gets `42501`.  `current_user` is the role a statement runs as,
@@ -8987,7 +8994,8 @@ checked when made (`42703`, `42804`) — holds only in a session whose
 connection meets it, decided at login: inherited privileges, `SET ROLE`
 and access rules' `FOR` see it only then; granted again without `WHEN`, it
 holds always.  **The connection** is the session's, read only (`55P02` on
-`SET`): `current_setting('nucleus.client_addr')`, `nucleus.front_end`,
+`SET`): `current_setting('nucleus.client_addr')`, `nucleus.front_end` (`ncp`,
+`graphql`, …),
 `nucleus.auth_method`, `nucleus.tls` (`on` / `off`),
 `nucleus.access_rule` — so a row-level security policy can use it too —
 and `nc_catalog.sessions` lists the sessions; `ncsql`'s `\conninfo` shows
@@ -9194,10 +9202,67 @@ password the browser remembers (`415`).  Connections are kept alive
 between requests (idle for 30 s at most).  Measured on one machine: a
 request's cost in the server 44 µs from a raw client (a TCP query's
 about 30 µs) — 183 µs before a connection's repeated logins stopped being
-recorded each time, 78% of it the audit record's commit; from Node's
+recorded each time, 78% of it the audit record's commit; 65 µs with a
+password checked (5.3 ms before a password's check was known again); from Node's
 `fetch` a point query 113 µs against 38 µs over TCP or a WebSocket,
 100,000 rows 60 ms against 37 ms, a connection 1–6 ms (no SCRAM round
 trips) against 10–25 ms.
+
+**Services beside `/ncp`** (`nucleus_web::Service`): a module answers
+requests at a path of its own (and below it) on the same listener —
+`Web::new().with(Arc::new(…))` — each in a session logged in as its
+caller (`Call::session`, `nucleus_server::session_for`): the same
+`Authorization` as `POST /ncp`, the throttle, the access rules, the
+audit (a connection's same proof recorded once), and the service's name
+as `nucleus.front_end`.  The preflight is answered with its methods; a
+path no one serves is `404`, naming the services.
+
+**GraphQL** (`modules/graphql`, §M16.6b G1, D19): `/graphql` on the
+`web` front end (`nucleus server --web`).  GraphQL over HTTP: `POST`
+with `application/json` (`query`, `variables`, `operationName`) or
+`application/graphql`, `GET` with `?query=`; the answer `200` and
+`{"data": …}` or `{"errors": [{"message", "locations", "extensions":
+{"code"}}], "data": null}` — `code` a SQLSTATE for the database's
+refusals (`42501`, `57014`), `GRAPHQL_PARSE_FAILED` or
+`GRAPHQL_VALIDATION_FAILED` for the request's.  Another media type is
+`415` before any login (a form of another site cannot post); a refused
+login is `401` as at `/ncp`.
+- *The schema* is the catalog as the caller sees it (`nc_catalog.tables`,
+  `columns`, `foreign_keys`; a partition is not a type of its own): a
+  type per table named as it (a name GraphQL cannot take is left out),
+  its columns — `Int` (`smallint`, `integer`), `Float` (`real`, `double
+  precision`), `String` (`text`, `varchar`, `char`), `Boolean`, a list
+  for an array, and a scalar named after any other type (`bigint`,
+  `numeric`, `uuid`, `timestamp_with_time_zone`, …, as SQL's JSON
+  renders it) — `NOT NULL` as non-null, comments as descriptions, and
+  each foreign key a relation both ways: one row (`author` for
+  `author_id`, else the table's name) and many (the referencing table's
+  name; `<table>_by_<columns>` when that is taken).  Introspection
+  (`__schema`, `__type`, `__typename`) is answered from it in Rust.
+- *Queries* take Hasura's forms: `posts(where:, order_by:, limit:,
+  offset:)`, `posts_by_pk(id:)`; `where:` a `posts_bool_exp` — per column
+  `_eq`, `_neq`, `_gt`, `_gte`, `_lt`, `_lte`, `_in`, `_nin`,
+  `_is_null`, and `_like`, `_ilike` for text; `_and`, `_or`, `_not`; a
+  relation's own expression (`EXISTS`); `order_by:` per column `asc`,
+  `desc`, `asc_nulls_first`, …, and through a one-row relation.
+  Variables (with defaults), fragments, inline fragments, aliases,
+  `@skip` and `@include`.
+- *One statement per request*: each root field a column of one row; a
+  list `string_agg` over its rows in order, a relation a subquery
+  correlated to its row — no N+1.  The JSON is written as text in the
+  statement, so an object's keys keep the order asked (the database's
+  `json` sorts them).  Values are parameters (`CAST($n AS type)`) and
+  names quoted: nothing of the request reaches the SQL as text.  The
+  statement runs in a session logged in as the caller, with the
+  database's privileges, row-level security and statement budget;
+  `Limits` bounds a request's depth (12) and fields (2,000).
+- Measured on one machine (a raw keep-alive client, a password checked):
+  a point query 165 µs against 65 µs for its SQL over `POST /ncp` (the
+  schema's three catalog reads are about 60 µs of it — a catalog version
+  to cache it by is issue #27), 1,000 rows as JSON 1.12 ms against 0.34 ms
+  for the rows over `/ncp` (the JSON built in SQL, about 0.7 µs a row:
+  the same statement over `/ncp` takes 1.0 ms), ten authors with ten
+  posts each 1.1 ms.
 
 **The web console** (`modules/console`, §M14.17 E3): `--console`
 (`--front-end console`, default `127.0.0.1:20036`) serves a page to

@@ -24,7 +24,7 @@ fn start() -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         serve_front_end(
-            Arc::new(Web),
+            Arc::new(Web::new()),
             listener,
             db,
             nucleus_server::Config::default(),
@@ -318,6 +318,40 @@ fn logins_are_refused_throttled_and_audited() {
         )
         .unwrap();
     assert_eq!(rows[0][0], Value::Int(2));
+}
+
+#[test]
+fn each_request_proves_its_caller() {
+    let addr = start();
+    let mut root = client(addr, "nucleus", "nucleus");
+    for sql in [
+        "CREATE USER root SUPERUSER PASSWORD 'root-password'",
+        "CREATE USER app PASSWORD 'app-password'",
+    ] {
+        root.execute(sql, &[]).unwrap();
+    }
+    // A password's check is known again without its key derivation
+    // (nearly all of a request's cost) — but only for the same verifier:
+    // the password changed, the old one is refused even on the connection
+    // it was admitted on.
+    let mut c = Connection::open(addr);
+    for _ in 0..2 {
+        assert_eq!(c.ncp("app", "app-password", &query("SELECT 1")).status, 200);
+    }
+    root.execute("ALTER USER app PASSWORD 'changed'", &[])
+        .unwrap();
+    assert_eq!(c.ncp("app", "app-password", &query("SELECT 1")).status, 401);
+    assert_eq!(c.ncp("app", "changed", &query("SELECT 1")).status, 200);
+    // The role's own state is asked each time: no longer allowed to log
+    // in, or expired, refused with the password it proved a moment ago.
+    root.execute("ALTER USER app NOLOGIN", &[]).unwrap();
+    assert_eq!(c.ncp("app", "changed", &query("SELECT 1")).status, 401);
+    root.execute("ALTER USER app LOGIN VALID UNTIL '2000-01-01'", &[])
+        .unwrap();
+    assert_eq!(c.ncp("app", "changed", &query("SELECT 1")).status, 401);
+    root.execute("ALTER USER app VALID UNTIL 'infinity'", &[])
+        .unwrap();
+    assert_eq!(c.ncp("app", "changed", &query("SELECT 1")).status, 200);
 }
 
 #[test]

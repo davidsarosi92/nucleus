@@ -15,11 +15,11 @@ nucleus-crypto = { version = "0.1.0", path = "../../crates/crypto" }
 nucleus-http-serve = { version = "0.1.0", path = "../http-serve" }
 nucleus-kv = { version = "0.1.0", path = "../../crates/kv" }
 nucleus-server = { version = "0.1.0", path = "../../crates/server" }
+nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
 
 [dev-dependencies]
 nucleus-client = { version = "0.1.0", path = "../../crates/client" }
 nucleus-platform = { version = "0.1.0", path = "../../crates/platform" }
-nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -32,6 +32,10 @@ const one = await connect("https://nucleus:pw@db.example.com:20039/ncp"); // a r
   `401` (`28P01: …`), throttled and audited as over TCP; a connection's
   requests with the same proof are one login in the audit log.  No
   transaction spans two requests; no live query.
+- **Services beside `/ncp`** (`Service`, `Web::new().with(…)`): a module
+  answers requests at a path of its own — GraphQL at `/graphql`
+  (`nucleus-graphql`) — each in a session logged in as its caller by the
+  same `Authorization` (`Call::session`).
 - **Any origin may call**: the caller is named inside the protocol or in
   each request, never by a cookie (`Access-Control-Allow-Origin: *`,
   without credentials; the preflight answered).  A `POST` must say

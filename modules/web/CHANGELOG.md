@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Services beside `/ncp` (nucleus PLAN.md §M16.6b G1): `Service` (a path,
+  a name, its methods, `serve`), `Web::new().with(…)`, `Call::session`
+  (a session logged in as the request's caller, as at `/ncp`, its name as
+  `nucleus.front_end`) and `Reply`; their preflight answered, `404` names
+  them.  `Web` is no longer a unit struct: `Web::new()`.
 - The nucleus protocol over HTTP, a request at a time (nucleus PLAN.md
   §M16.6b W2): `POST /ncp?version=…&database=…` (`application/vnd.nucleus.ncp`)
   runs its messages in a session of its own (`Exchange::logged_in`),

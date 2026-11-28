@@ -15534,6 +15534,63 @@ server's login, roles, row-level security and statement budgets
     the statement's one JSON value.
   - Tests: answers checked against the same SQL; a depth and a cost
     limit; the statement budget; row-level security.
+  - *Done (2026-11-28).*
+    - `modules/graphql` (`nucleus-graphql`, AGPL): the parser of
+      executable documents (operations, variables with defaults,
+      fragments, inline fragments, directives, every value form; errors
+      with line and column); the schema from `nc_catalog` as the caller
+      sees it (a partition is no type; comments as descriptions; each
+      foreign key a relation both ways, named as Hasura names them);
+      introspection answered in Rust; Hasura's query forms (`where` with
+      `_eq` … `_ilike`, `_and`, `_or`, `_not` and a relation's own;
+      `order_by`, also through a one-row relation; `limit`, `offset`;
+      `<table>_by_pk`); `@skip`, `@include`. A request is one statement:
+      root fields columns of one row, lists `string_agg` in order,
+      relations correlated subqueries, the JSON written as text so keys
+      keep the order asked (the database's `json` sorts them); values
+      parameters, names quoted. `Limits`: depth 12, 2,000 fields.
+    - `nucleus-web`: `Service` (a path and below it, a name, its methods),
+      `Web::new().with(…)`, `Call::session`, `Reply`; the preflight per
+      service, `404` naming them. `nucleus-server`: `session_for` (a
+      session logged in as a `Caller`, `Exchange::logged_in`'s checks)
+      and `Caller::front_end`, which the session reads as
+      `nucleus.front_end` (a policy may ask for `graphql`) and the audit
+      records. The edition serves `/graphql` with `--web`.
+    - Found by measuring: with a real password, every HTTP request (`POST
+      /ncp` too) took 5.3 ms — `sample` put it in PBKDF2's 4,096 rounds,
+      since each request logs in (W2's 44 µs was a server that trusts).
+      Skipping the check for a connection's repeated login was tried and
+      dropped: the role's `LOGIN` and `VALID UNTIL` are checked in the
+      same step, and the test (`NOLOGIN`) caught it. Instead
+      `ScramVerifier::matches` knows a match again — the verifier's
+      StoredKey and `HMAC(ServerKey, password)`, never the password, the
+      last 256 (as Neon's proxy and Supavisor cache a password's check):
+      65 µs. A changed password is another verifier, refused even on the
+      connection the old one was admitted on.
+    - Tests: `modules/graphql/tests/graphql.rs` (answers against the same
+      SQL — filters, order, limits, relations both ways, by a relation,
+      `_by_pk`, keys in the order asked, escaping, an integer array; the
+      schema and introspection, partitions left out; row-level security
+      through relations, a table not granted `42501`, a policy reading
+      `nucleus.front_end`; logins refused; a keep-alive connection one
+      login in the audit log; depth and field limits; the database's
+      statement budget `57014`; `415`, `400`, parse and validation errors
+      with locations, `application/graphql`, `operationName`, `GET`, the
+      preflight, `404`) and its 10 unit tests; `modules/web/tests/http.rs`
+      (a changed password, `NOLOGIN`, `VALID UNTIL` refused at once);
+      `nucleus-crypto`'s memo (refusals not kept, a verifier sharing one
+      key not matched, bounded). Mutation-checked: 21 mutants of the
+      service, the compiler, the front end's routing, the login's front
+      end and the memo — all killed.
+    - Measured (one machine, release, a raw keep-alive client, a password
+      checked): a point query 165 µs against 65 µs over `POST /ncp` — 64%
+      of the service's time the schema's three catalog reads; no catalog
+      version to cache it by yet (gh #27, `performance`); 1,000 rows as
+      JSON 1.12 ms against 0.34 ms for the rows over `/ncp` (1.28 ms
+      before integers, booleans and `NOT NULL` columns skipped
+      `to_json` and `coalesce`; each expression step costs a row 50–100
+      ns, the evaluator's — the same statement over `/ncp` is 1.0 ms);
+      ten authors with ten posts each in one request 1.1 ms.
 - **G2 — GraphQL mutations:** insert, update and delete by a filter,
   returning the rows; a request's mutations in one transaction.
 - **G3 — GraphQL subscriptions:** `graphql-transport-ws` over a

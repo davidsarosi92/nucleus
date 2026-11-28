@@ -29,6 +29,9 @@
 //!   `POST` must say [`CONTENT_TYPE`], which a page can send only after a
 //!   preflight: a form of another site cannot post to it with a password
 //!   the browser remembers.
+//! - [`Service`]s at paths of their own beside `/ncp` (GraphQL, REST:
+//!   [`Web::with`]), each request answered in a session logged in as its
+//!   caller ([`Call::session`]) by the same `Authorization`.
 
 use std::io::{self, BufReader};
 use std::net::{IpAddr, TcpStream};
@@ -40,6 +43,7 @@ use nucleus_http_serve::{Limits, Request, read_request, reason};
 use nucleus_kv::Kv;
 use nucleus_server::transport::{Stream, TLS_HANDSHAKE};
 use nucleus_server::{Caller, Config, Credential, Exchange, FrontEnd, TlsInfo};
+use nucleus_sql::ext::Session;
 
 /// Where it listens unless told otherwise.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:20039";
@@ -59,8 +63,137 @@ const LIMITS: Limits = Limits {
     body: websocket::MAX_MESSAGE,
 };
 
-/// The front end `web`.
-pub struct Web;
+/// The front end `web`: `/ncp`, and the services it was given.
+#[derive(Default)]
+pub struct Web {
+    services: Vec<Arc<dyn Service>>,
+}
+
+impl Web {
+    /// The front end with `/ncp` alone.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// With a service at its path, beside `/ncp`.
+    pub fn with(mut self, service: Arc<dyn Service>) -> Self {
+        self.services.push(service);
+        self
+    }
+
+    /// The service a path is at: its own path, or below it.
+    fn service(&self, path: &str) -> Option<&Arc<dyn Service>> {
+        self.services.iter().find(|s| {
+            let at = s.path();
+            path.strip_prefix(at)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
+}
+
+/// A service of the front end at a path of its own (`/graphql`): it
+/// answers each request there, in a session logged in as its caller.
+pub trait Service: Send + Sync {
+    /// Where it is: requests at this path and below it are its own.
+    fn path(&self) -> &str;
+
+    /// Its name, as the session sees it (`nucleus.front_end`) and the
+    /// audit records it: `graphql`.
+    fn name(&self) -> &str;
+
+    /// The methods it takes, for a preflight's answer.
+    fn methods(&self) -> &str {
+        "GET, POST"
+    }
+
+    /// The answer to a request.
+    fn serve(&self, req: &Request, call: &mut Call<'_>) -> Reply;
+}
+
+/// What a service needs from the front end to answer a request: its
+/// caller's session.
+pub struct Call<'a> {
+    req: &'a Request,
+    kv: &'a Arc<dyn Kv>,
+    config: &'a Config,
+    id: u32,
+    from: &'a Context,
+    admitted: &'a mut Option<String>,
+    name: &'a str,
+}
+
+impl Call<'_> {
+    /// A session logged in as the request's caller — named by its
+    /// `Authorization` (as at `/ncp`) and `?database=` — or the refusal to
+    /// answer with (`401` and how to log in, `403`, `503`).
+    pub fn session(&mut self) -> Result<Session, Reply> {
+        let (caller, login) = caller(
+            self.req,
+            self.from,
+            self.admitted,
+            nucleus_server::PROTOCOL_VERSION,
+            self.name,
+        )?;
+        match nucleus_server::session_for(self.kv.clone(), self.config, self.id, caller) {
+            Ok(session) => {
+                *self.admitted = Some(login);
+                Ok(session)
+            }
+            Err(e) => {
+                *self.admitted = None;
+                Err(refusal(e.code, &e.message, self.config))
+            }
+        }
+    }
+
+    /// The caller's address.
+    pub fn peer(&self) -> Option<IpAddr> {
+        self.from.peer
+    }
+}
+
+/// A service's answer.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    /// Its status: `200`.
+    pub status: u16,
+    /// Its media type.
+    pub content_type: String,
+    /// More headers, each `Name: value`.
+    pub headers: Vec<String>,
+    /// Its body.
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    /// An answer of this media type.
+    pub fn new(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: content_type.into(),
+            headers: Vec::new(),
+            body,
+        }
+    }
+
+    /// A plain-text answer (a line).
+    pub fn text(status: u16, text: &str) -> Self {
+        let mut body = text.as_bytes().to_vec();
+        body.push(b'\n');
+        Self::new(status, "text/plain; charset=utf-8", body)
+    }
+
+    /// A JSON answer.
+    pub fn json(status: u16, body: Vec<u8>) -> Self {
+        Self::new(status, "application/json", body)
+    }
+
+    /// With one more header.
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push(format!("{name}: {value}"));
+        self
+    }
+}
 
 impl FrontEnd for Web {
     fn name(&self) -> &str {
@@ -134,9 +267,9 @@ impl FrontEnd for Web {
                         peer,
                         tls: tls.clone(),
                     };
-                    request(&req, w, &kv, config, id, from, &mut admitted, keep)?;
+                    request(&req, w, &kv, config, id, &from, &mut admitted, keep)?;
                 }
-                ("OPTIONS", "/ncp") => preflight(w, keep)?,
+                ("OPTIONS", "/ncp") => preflight(w, "POST", keep)?,
                 ("GET", "/ncp") => answer(
                     w,
                     426,
@@ -145,17 +278,44 @@ impl FrontEnd for Web {
                     keep,
                 )?,
                 (_, "/ncp") => answer(w, 405, "/ncp takes GET (a WebSocket) and POST", keep)?,
-                _ => answer(
-                    w,
-                    404,
-                    "not found: /ncp is the nucleus protocol over a WebSocket or HTTP",
-                    keep,
-                )?,
+                (method, path) => match self.service(path) {
+                    Some(s) if method == "OPTIONS" => preflight(w, s.methods(), keep)?,
+                    Some(s) => {
+                        let from = Context {
+                            peer,
+                            tls: tls.clone(),
+                        };
+                        let mut call = Call {
+                            req: &req,
+                            kv: &kv,
+                            config,
+                            id,
+                            from: &from,
+                            admitted: &mut admitted,
+                            name: s.name(),
+                        };
+                        let reply = s.serve(&req, &mut call);
+                        send(w, &reply, keep)?;
+                    }
+                    None => answer(w, 404, &self.not_found(), keep)?,
+                },
             }
             if !keep {
                 return Ok(());
             }
         }
+    }
+}
+
+impl Web {
+    /// What a request for no path here is told.
+    fn not_found(&self) -> String {
+        let mut text =
+            String::from("not found: /ncp is the nucleus protocol over a WebSocket or HTTP");
+        for s in &self.services {
+            text.push_str(&format!("; {} is {}", s.path(), s.name()));
+        }
+        text
     }
 }
 
@@ -174,7 +334,7 @@ fn request(
     kv: &Arc<dyn Kv>,
     config: &Config,
     id: u32,
-    from: Context,
+    from: &Context,
     admitted: &mut Option<String>,
     keep: bool,
 ) -> io::Result<()> {
@@ -195,26 +355,9 @@ fn request(
             keep,
         );
     };
-    let (user, credential) = match credential(req) {
+    let (caller, login) = match caller(req, from, admitted, version, "ncp") {
         Ok(c) => c,
-        Err(why) => return answer(w, 400, why, keep),
-    };
-    let database = req.param("database").unwrap_or_else(|| "nucleus".into());
-    // Who, with what proof, to what: the same as before on this connection
-    // is the same login.
-    let login = format!(
-        "{user}\0{database}\0{}",
-        req.header("authorization").unwrap_or_default()
-    );
-    let caller = Caller {
-        user,
-        database,
-        version,
-        client: req.param("client").unwrap_or_else(|| "http".into()),
-        credential,
-        peer: from.peer,
-        tls: from.tls,
-        recorded: admitted.as_deref() == Some(login.as_str()),
+        Err(reply) => return send(w, &reply, keep),
     };
     let mut exchange = match Exchange::logged_in(kv.clone(), config.clone(), id, caller) {
         Ok(e) => {
@@ -223,19 +366,7 @@ fn request(
         }
         Err(e) => {
             *admitted = None;
-            let status = match e.code {
-                c if c.starts_with("28") => 401,
-                "08P01" => 400,
-                c if c.starts_with("53") => 503,
-                _ => 403,
-            };
-            return refusal(
-                w,
-                status,
-                &format!("{}: {}", e.code, e.message),
-                config,
-                keep,
-            );
+            return send(w, &refusal(e.code, &e.message, config), keep);
         }
     };
     let out = exchange.feed(&req.body);
@@ -250,6 +381,38 @@ fn request(
     w.write_all(head.as_bytes())?;
     w.write_all(&out)?;
     w.flush()
+}
+
+/// The caller a request names (`Authorization`, `?database=`,
+/// `?client=`), to the front end `front_end`, and the login it makes: the
+/// same as the connection's last admitted one is not recorded again.
+fn caller(
+    req: &Request,
+    from: &Context,
+    admitted: &Option<String>,
+    version: u16,
+    front_end: &str,
+) -> Result<(Caller, String), Reply> {
+    let (user, credential) = credential(req).map_err(|why| Reply::text(400, why))?;
+    let database = req.param("database").unwrap_or_else(|| "nucleus".into());
+    // Who, with what proof, to what: the same as before on this connection
+    // is the same login.
+    let login = format!(
+        "{user}\0{database}\0{front_end}\0{}",
+        req.header("authorization").unwrap_or_default()
+    );
+    let caller = Caller {
+        user,
+        database,
+        version,
+        client: req.param("client").unwrap_or_else(|| "http".into()),
+        credential,
+        peer: from.peer,
+        tls: from.tls.clone(),
+        recorded: admitted.as_deref() == Some(login.as_str()),
+        front_end: front_end.into(),
+    };
+    Ok((caller, login))
 }
 
 /// Who a request names, and its proof: `Authorization: Basic` (the user
@@ -290,10 +453,10 @@ fn connection(keep: bool) -> &'static str {
     }
 }
 
-/// The answer to a page's preflight (`OPTIONS`) before its `POST`.
-fn preflight(w: &mut dyn Stream, keep: bool) -> io::Result<()> {
+/// The answer to a page's preflight (`OPTIONS`) before its request.
+fn preflight(w: &mut dyn Stream, methods: &str, keep: bool) -> io::Result<()> {
     let head = format!(
-        "HTTP/1.1 204 No Content\r\n{COMMON}Access-Control-Allow-Methods: POST\r\n\
+        "HTTP/1.1 204 No Content\r\n{COMMON}Access-Control-Allow-Methods: {methods}\r\n\
          Access-Control-Allow-Headers: Authorization, Content-Type\r\n\
          Access-Control-Max-Age: 86400\r\n{}\r\n",
         connection(keep)
@@ -302,46 +465,60 @@ fn preflight(w: &mut dyn Stream, keep: bool) -> io::Result<()> {
     w.flush()
 }
 
-/// A refused login: who to be, and how to say it.
-fn refusal(
-    w: &mut dyn Stream,
-    status: u16,
-    text: &str,
-    config: &Config,
-    keep: bool,
-) -> io::Result<()> {
-    let challenge = if status != 401 {
-        String::new()
-    } else if config.bearer.is_some() {
-        "WWW-Authenticate: Basic realm=\"nucleus\", charset=\"UTF-8\"\r\n\
-         WWW-Authenticate: Bearer realm=\"nucleus\"\r\n"
-            .into()
-    } else {
-        "WWW-Authenticate: Basic realm=\"nucleus\", charset=\"UTF-8\"\r\n".into()
+/// A refused login (its SQLSTATE and message): who to be, and how to say
+/// it.
+fn refusal(code: &str, message: &str, config: &Config) -> Reply {
+    let status = match code {
+        c if c.starts_with("28") => 401,
+        "08P01" => 400,
+        c if c.starts_with("53") => 503,
+        _ => 403,
     };
-    reply(w, status, text, &challenge, keep)
+    let reply = Reply::text(status, &format!("{code}: {message}"));
+    if status != 401 {
+        reply
+    } else if config.bearer.is_some() {
+        reply
+            .header(
+                "WWW-Authenticate",
+                "Basic realm=\"nucleus\", charset=\"UTF-8\"",
+            )
+            .header("WWW-Authenticate", "Bearer realm=\"nucleus\"")
+    } else {
+        reply.header(
+            "WWW-Authenticate",
+            "Basic realm=\"nucleus\", charset=\"UTF-8\"",
+        )
+    }
 }
 
 /// A plain-text answer.
 fn answer(w: &mut dyn Stream, status: u16, text: &str, keep: bool) -> io::Result<()> {
-    let extra = match status {
-        426 => "Upgrade: websocket\r\n",
-        405 => "Allow: GET, POST, OPTIONS\r\n",
-        _ => "",
+    let reply = Reply::text(status, text);
+    let reply = match status {
+        426 => reply.header("Upgrade", "websocket"),
+        405 => reply.header("Allow", "GET, POST, OPTIONS"),
+        _ => reply,
     };
-    reply(w, status, text, extra, keep)
+    send(w, &reply, keep)
 }
 
-fn reply(w: &mut dyn Stream, status: u16, text: &str, extra: &str, keep: bool) -> io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: text/plain; charset=utf-8\r\n\
-         Content-Length: {}\r\n{COMMON}{extra}{}\r\n",
-        reason(status),
-        text.len() + 1,
-        connection(keep),
+/// An answer written.
+fn send(w: &mut dyn Stream, reply: &Reply, keep: bool) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{COMMON}",
+        reply.status,
+        reason(reply.status),
+        reply.content_type,
+        reply.body.len(),
     );
+    for h in &reply.headers {
+        head.push_str(h);
+        head.push_str("\r\n");
+    }
+    head.push_str(connection(keep));
+    head.push_str("\r\n");
     w.write_all(head.as_bytes())?;
-    w.write_all(text.as_bytes())?;
-    w.write_all(b"\n")?;
+    w.write_all(&reply.body)?;
     w.flush()
 }

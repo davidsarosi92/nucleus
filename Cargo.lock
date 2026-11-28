@@ -513,6 +513,7 @@ dependencies = [
  "nucleus-crypto",
  "nucleus-embeddings",
  "nucleus-gcp-kms",
+ "nucleus-graphql",
  "nucleus-kv",
  "nucleus-ldap",
  "nucleus-local-models",
@@ -631,6 +632,20 @@ dependencies = [
  "nucleus-server",
  "nucleus-sql",
  "ring",
+ "serde_json",
+]
+
+[[package]]
+name = "nucleus-graphql"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-crypto",
+ "nucleus-http-serve",
+ "nucleus-kv",
+ "nucleus-server",
+ "nucleus-sql",
+ "nucleus-web",
  "serde_json",
 ]
 

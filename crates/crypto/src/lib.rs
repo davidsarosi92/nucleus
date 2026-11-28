@@ -11,6 +11,9 @@ pub mod aead;
 pub mod keys;
 pub mod siv;
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
 /// SHA-256 (FIPS 180-4).
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
@@ -251,6 +254,19 @@ pub struct ScramVerifier {
     pub server_key: [u8; 32],
 }
 
+/// Passwords that matched a verifier lately: the verifier's StoredKey and
+/// `HMAC(ServerKey, password)` — never the password.  The same password
+/// checked against the same verifier again (a login per request, over
+/// HTTP) is known without the thousands of rounds of its key derivation,
+/// which were nearly all of such a request's cost; a changed password is
+/// another verifier.  Only a match is kept, at most [`MATCHED_MAX`], the
+/// oldest dropped.  (The proxies before serverless PostgreSQL cache a
+/// password's check alike.)
+static MATCHED: Mutex<VecDeque<([u8; 32], [u8; 32])>> = Mutex::new(VecDeque::new());
+
+/// How many matches [`MATCHED`] keeps.
+const MATCHED_MAX: usize = 256;
+
 /// The iteration count new verifiers get (PostgreSQL's default).
 pub const SCRAM_ITERATIONS: u32 = 4096;
 
@@ -273,11 +289,30 @@ impl ScramVerifier {
         }
     }
 
-    /// Whether `password` is the one it was made from.
+    /// Whether `password` is the one it was made from.  A password that
+    /// matched this verifier lately is known without its key derivation
+    /// ([`MATCHED`]).
     pub fn matches(&self, password: &str) -> bool {
+        let mac = hmac_sha256(&self.server_key, password.as_bytes());
+        let known = |m: &VecDeque<([u8; 32], [u8; 32])>| {
+            m.iter().any(|(stored, seen)| {
+                constant_time_eq(stored, &self.stored_key) && constant_time_eq(seen, &mac)
+            })
+        };
+        if known(&MATCHED.lock().unwrap_or_else(|e| e.into_inner())) {
+            return true;
+        }
         let other = ScramVerifier::new(password, &self.salt, self.iterations);
-        constant_time_eq(&other.stored_key, &self.stored_key)
-            && constant_time_eq(&other.server_key, &self.server_key)
+        let good = constant_time_eq(&other.stored_key, &self.stored_key)
+            && constant_time_eq(&other.server_key, &self.server_key);
+        if good {
+            let mut m = MATCHED.lock().unwrap_or_else(|e| e.into_inner());
+            if m.len() >= MATCHED_MAX {
+                m.pop_front();
+            }
+            m.push_back((self.stored_key, mac));
+        }
+        good
     }
 
     /// The text form.
@@ -801,5 +836,41 @@ mod tests {
         );
         assert!(v.matches("pencil") && !v.matches("pencil2"));
         assert_eq!(ScramVerifier::parse(&v.to_text()), Some(v));
+    }
+
+    #[test]
+    fn a_match_is_known_again_and_only_it() {
+        let v = ScramVerifier::new("known", b"salt of a test", 64);
+        assert!(v.matches("known"));
+        // Known now: again a match, another password still none (and
+        // none twice: a refusal is not kept).
+        assert!(v.matches("known") && !v.matches("known!") && !v.matches(""));
+        assert!(!v.matches("known!"));
+        // The same password for another verifier (another salt, or the
+        // password changed) is derived anew.
+        let w = ScramVerifier::new("other", b"salt of a test", 64);
+        assert!(!w.matches("known") && w.matches("other"));
+        // A verifier with the known one's StoredKey but another ServerKey
+        // does not take its match.
+        let forged = ScramVerifier {
+            server_key: w.server_key,
+            ..v.clone()
+        };
+        assert!(!forged.matches("known"));
+        // Nor one with its ServerKey and another StoredKey.
+        let forged = ScramVerifier {
+            stored_key: w.stored_key,
+            ..v.clone()
+        };
+        assert!(!forged.matches("known"));
+        // Bounded: many matches later the first is derived anew, and
+        // still a match.
+        for i in 0..MATCHED_MAX + 1 {
+            let p = format!("p{i}");
+            assert!(ScramVerifier::new(&p, b"s", 1).matches(&p));
+        }
+        let len = MATCHED.lock().unwrap().len();
+        assert!(len <= MATCHED_MAX, "{len}");
+        assert!(v.matches("known"));
     }
 }

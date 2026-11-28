@@ -772,7 +772,7 @@ fn login(
             match exchange(input, out, &**kv, config, &user, tls)? {
                 Ok(Proved::Password) => {}
                 Ok(Proved::Nothing) => {
-                    return Ok(Err(refused(kv, config, &user, peer, tls, method)));
+                    return Ok(Err(refused(kv, config, &user, peer, tls, method, "ncp")));
                 }
                 Ok(Proved::Bearer(id)) => {
                     log("login", &format!("{} by a bearer token", id.user));
@@ -783,7 +783,7 @@ fn login(
                     let _ = nucleus_sql::session::audit_refused_login(
                         kv,
                         &user,
-                        context(peer, tls, method),
+                        context(peer, tls, method, "ncp"),
                         e.code,
                         &e.message,
                     );
@@ -794,14 +794,14 @@ fn login(
             // A password sent in Hello: to the directory only over TLS.
             if tls.is_none() || !crate::directory_accepts(config, &user, &password).unwrap_or(false)
             {
-                return Ok(Err(refused(kv, config, &user, peer, tls, method)));
+                return Ok(Err(refused(kv, config, &user, peer, tls, method, "ncp")));
             }
         } else if !config.accepts(&**kv, &user, &password) {
-            return Ok(Err(refused(kv, config, &user, peer, tls, method)));
+            return Ok(Err(refused(kv, config, &user, peer, tls, method, "ncp")));
         }
     }
     Ok(admitted(
-        kv, config, &user, &database, identity, peer, tls, method, false,
+        kv, config, &user, &database, identity, peer, tls, method, false, "ncp",
     )
     .map(|s| (version, s)))
 }
@@ -811,10 +811,11 @@ fn context(
     peer: Option<std::net::IpAddr>,
     tls: Option<&crate::TlsInfo>,
     method: &str,
+    front_end: &str,
 ) -> nucleus_sql::access::Context {
     nucleus_sql::access::Context {
         client_addr: peer,
-        front_end: "ncp".into(),
+        front_end: front_end.into(),
         auth_method: method.into(),
         tls: tls.is_some(),
     }
@@ -829,13 +830,14 @@ fn refused(
     peer: Option<std::net::IpAddr>,
     tls: Option<&crate::TlsInfo>,
     method: &str,
+    front_end: &str,
 ) -> Error {
     config.throttle.failed(&**kv, user, peer);
     let message = format!("password authentication failed for user \"{user}\"");
     let _ = nucleus_sql::session::audit_refused_login(
         kv,
         user,
-        context(peer, tls, method),
+        context(peer, tls, method, front_end),
         "28P01",
         &message,
     );
@@ -861,6 +863,7 @@ fn admitted(
     tls: Option<&crate::TlsInfo>,
     method: &str,
     recorded: bool,
+    front_end: &str,
 ) -> Result<Session, Error> {
     // The branch it names (PLAN.md §M14.13) — told only to who logged
     // in: the login is the main database's, the data and the privileges
@@ -874,9 +877,9 @@ fn admitted(
     .and_then(|()| crate::room_for(config, kv, &session))
     .and_then(|()| {
         if recorded {
-            session.admit_again(context(peer, tls, method))
+            session.admit_again(context(peer, tls, method, front_end))
         } else {
-            session.admit(context(peer, tls, method))
+            session.admit(context(peer, tls, method, front_end))
         }
     })?;
     config.throttle.succeeded(user);
@@ -921,6 +924,22 @@ pub struct Caller {
     /// recorded again (refused, it is), so a connection's requests are one
     /// login in the log, as a TCP connection's are.
     pub recorded: bool,
+    /// The front end it came through (`ncp`, `graphql`): what the session
+    /// reads as `nucleus.front_end`, and the audit records.
+    pub front_end: String,
+}
+
+/// A session logged in as `caller` at once, for a front end that answers
+/// a request in it itself (GraphQL, REST): the checks of
+/// [`Exchange::logged_in`]'s login — the throttle, the password or token,
+/// the access rules, the audit.
+pub fn session_for(
+    kv: Arc<dyn Kv>,
+    config: &Config,
+    id: u32,
+    caller: Caller,
+) -> Result<Session, Error> {
+    login_once(&kv, config, caller, &logger(config, id)).map(|(_, s)| s)
 }
 
 /// Logs `caller` in at once: the checks a login over a connection makes —
@@ -941,6 +960,7 @@ fn login_once(
         peer,
         tls,
         recorded,
+        front_end,
     } = caller;
     if version < MIN_VERSION {
         return Err(protocol(format!(
@@ -980,7 +1000,7 @@ fn login_once(
                     let _ = nucleus_sql::session::audit_refused_login(
                         kv,
                         &user,
-                        context(peer, tls, "oidc"),
+                        context(peer, tls, "oidc", &front_end),
                         e.code,
                         &e.message,
                     );
@@ -1013,12 +1033,12 @@ fn login_once(
                 config.accepts(&**kv, &user, &password)
             };
             if !accepted {
-                return Err(refused(kv, config, &user, peer, tls, method));
+                return Err(refused(kv, config, &user, peer, tls, method, &front_end));
             }
         }
     }
     admitted(
-        kv, config, &user, &database, identity, peer, tls, method, recorded,
+        kv, config, &user, &database, identity, peer, tls, method, recorded, &front_end,
     )
     .map(|s| (version, s))
 }

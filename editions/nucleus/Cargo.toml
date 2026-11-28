@@ -26,6 +26,7 @@ nucleus-pg-compat.workspace = true
 nucleus-mongo-compat.workspace = true
 nucleus-ndjson.workspace = true
 nucleus-web.workspace = true
+nucleus-graphql.workspace = true
 nucleus-tls.workspace = true
 nucleus-oidc.workspace = true
 nucleus-ldap.workspace = true
