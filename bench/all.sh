@@ -40,7 +40,7 @@ mkdir -p "$R"
 STEPS="suite phases tpch clickbench knn ann-sift ann-sift-int8 ann-filtered ann-dbpedia ann-related ann-sparse
 stats analyzers bm25 bm25-filters bm25-snippets msmarco hybrid hybrid-sparse tsearch tsearch-rank
 embed-speed embed-beir longmemeval recall erasure backup retype sealing page-crypto encrypted aead aes
-keys json json-pg json-index json-schema json-schema-pg json-forms json-forms-pg upsert multikey wamp wamp-lsm ycsb history branches python wasm browser"
+keys json json-pg json-index json-schema json-schema-pg json-forms json-forms-pg upsert multikey wamp wamp-lsm ycsb history branches live python wasm browser"
 
 need() { # need PATH HOW: a step's data, or how to get it
   [ -e "$1" ] || { echo "missing $1: $2" >&2; exit 1; }
@@ -270,6 +270,7 @@ step_history() {
     python3 bench/inserts.py --nucleus "$N"
 }
 step_branches() { m branches "$LONG" -- target/release/examples/branches; }
+step_live() { m live "$RUNS" -- python3 bench/live.py --nucleus "$N"; }
 
 # --- embedded editions
 step_python() { m python "$RUNS" -- python3 bench/embedded/python.py --nucleus "$N"; }

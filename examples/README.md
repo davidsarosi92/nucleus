@@ -49,6 +49,15 @@ python3 examples/agents/agents.py
 node examples/agents/agents.ts file:agent.db
 ```
 
+**Live queries:** [`live/`](live) keeps a query's result current as
+other connections commit — a dashboard of orders by status, and an agent
+told of each task given to it, which does it and sees it go:
+
+```sh
+python3 examples/live/live.py
+node examples/live/live.ts file:live.db
+```
+
 **Without a server:** `anywhere` (Python and JavaScript) runs one program
 on a database inside the process — in a directory or in memory — or on a
 server, the connection string its only difference (PLAN.md §M14.23):

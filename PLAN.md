@@ -300,7 +300,7 @@ are marked ✅.
 | **F2 — NoSQL** | M15 | Document model | ✅ (2026-11-27) study written (2026-11-20), steps D1–D5 (re-split 2026-11-25): D1 the form, D2 upsert, D3 collections, D4 path indexes, D5 multi-valued indexes; the bug hunt after them (upserts under concurrent writers, documents differentially and killed mid-write). Next: §M16, starting with the query language's decision |
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
-| | M16.6 | Live queries: subscriptions to query results | ⬜ |
+| | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ⬜ |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ⬜ |
@@ -15075,7 +15075,7 @@ pgmq / River (leases, visibility, dead letters).
   their conformance cases; Python and TypeScript are where agents are
   written, so the examples are there.
 
-### §M16.6 — Live queries ⬜
+### §M16.6 — Live queries ✅
 
 A client subscribes to a query and receives its changes after every
 commit that affects it.
@@ -15262,7 +15262,9 @@ commit that affects it.
       the same database take one run per commit. Ten subscriptions,
       all ten `CHANGES` after a commit: 9.2 → 1.1 ms for a 1% filter, 23 →
       4.2 ms for all rows. With `LIMIT 100000` (run whole since rows are
-      applied): 14 → 0.9 ms and 70 → 8 ms. The
+      applied): 14 → 0.9 ms and 70 → 8 ms; measured again on a quiet
+      machine (see the correction below), 5.0 → 0.57 ms and 29 → 2.9 ms.
+      The
       identity is bound at `SUBSCRIBE`, as the parameters are; a session
       that presented subjects' keys shares nothing.
     - **Rows applied** (incremental maintenance of a select-project
@@ -15281,15 +15283,21 @@ commit that affects it.
         rows replace the ones it had.
       - Measured: all 10 000 rows 3.6 → 0.007 ms; a 1% filter 0.64 →
         0.007 ms; on 1 000 000 rows a 1% filter 40 → 0.06 ms (20 ms with
-        an index).
+        an index). On a quiet machine: the query after a write 2.1 ms
+        and 0.50 ms against `CHANGES` 0.006 and 0.007 ms; on 1 000 000
+        rows 12.6 ms (7.2 with an index) against 0.02 ms.
       - Such a subscription does not share: copying a shared result
         before applying (10 subscriptions to 10 000 rows: 3.1 ms a
         commit) costs more than each applying its own (0.07 ms).
     - Found while measuring: a query run back to back (2.4 ms for 10 000
-      rows) is twice as fast as the same query after any write, or after
-      a 10 ms sleep (5.0 ms). The CPU's caches are cold after an idle
-      thread; nucleus is not at fault. A subscriber always runs after a
-      wait, so "the query after a write" is the fair baseline.
+      rows) was twice as fast as the same query after any write, or after
+      a 10 ms sleep (5.0 ms). Put down here first to the CPU's caches
+      after an idle thread. **Corrected in S5:** two test binaries left
+      by timed-out mutants were spinning at ~450% CPU each through these
+      measurements; a thread that slept lost its core to them. On a
+      quiet machine the query after a write and back to back are the
+      same (2.11 against 2.13 ms), and every S4 time is lower (above).
+      The A/B comparisons ran interleaved, so the choices stand.
     - Not taken: rows applied for joins and aggregates (a dataflow, as
       Materialize's); a 4096-key watch covers the common case. A query
       over a partitioned table, a column table or one without a primary
@@ -15315,6 +15323,35 @@ commit that affects it.
   - `examples/` (a live dashboard, an agent watching a task table).
   - DOCS, driver READMEs and CHANGELOGs, benchmarks (latency from commit
     to delivered diff, cost per commit with N subscribers).
+  - *Done (2026-11-28).*
+    - `editions/nucleus/tests/live_kill.rs`: three writers commit random
+      inserts, updates (a primary key's among them), deletes and upserts
+      over the network, and four subscribers keep four queries (one
+      applying rows, two alike sharing runs, a join run whole), while
+      `nucleus server` is killed (`SIGKILL`) at a quarter, half and three
+      quarters of 3000 commits. The subscribers subscribe again after
+      each kill. After every batch the kept result equals the query
+      `AS OF COMMIT` its `nc_ts` (no batch lost or doubled), and at the
+      end the query now. About 2 s, five runs in five.
+      Mutation-checked: an applied row's old copy not taken out and a
+      result's batch taken for its own both fail it; rows applied
+      sharing (a cost rule, not a correctness one) passes it, and
+      `live_shared.rs` kills it.
+    - `examples/live/` (Python, TypeScript; run in CI against a server
+      and in the process): a dashboard of orders by status, and an agent
+      told of each task given to it, which does it and sees it go.
+    - `bench/live.py` (`bench/all.sh live`): 10 000 rows, one row updated
+      a commit. From the commit sent to the batch held: a filter applying
+      rows 1.26 ms against the commit's own 1.07 ms; `GROUP BY` run
+      whole 2.55 ms. A hundred subscribers: 3.1 ms and 3.6 ms a commit,
+      against 216 ms and 218 ms for each to poll by running the query.
+      Two test binaries left by timed-out mutants (their process group
+      killed, not they) ran for hours at ~450% CPU each beside the first
+      measurements; their numbers were thrown away. Lesson: a mutant's
+      time limit stops its whole process tree, and no measurement starts
+      before `ps` shows no test binary left.
+    - DOCS §8.47 "Across a restart", README, `examples/README.md`,
+      `docs/benchmarks.md`.
 
 **Done when:** subscribers see exactly the query's result after each
 commit, under concurrent writes, in every driver.

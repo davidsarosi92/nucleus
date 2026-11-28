@@ -8297,7 +8297,7 @@ to the columns, a replay from a number and then entries live, gaps by
 `max_entries` and by a retention that trimmed all, refusals that keep
 the connection), `slt/97_streams.slt` (`stream_start`).
 
-### 8.47 Live queries (`live`, §M16.6 S2–S4)
+### 8.47 Live queries (`live`, §M16.6)
 
 A session subscribes to a query and asks for what changed since:
 
@@ -8399,25 +8399,23 @@ UNSUBSCRIBE open_tasks;          -- or UNSUBSCRIBE ALL
   run.
 
 Measured on a table of 10 000 rows (`id`, `g` = `id % 100`, an md5 text),
-200 commits each: `CHANGES` after a commit, against the same query run
-after a write. A query run back to back with no write between is faster
-(a 10 000-row scan 2.4 ms against 5.0); a thread idle between runs, as
-any subscriber waiting for a commit is, finds its caches cold, so after a
-write is the fair comparison.
+200 commits each, in the process: `CHANGES` after a commit, against the
+same query run after a write.
 
 | query | `CHANGES` after a commit | the query after a write |
 |---|---:|---:|
-| a point read (applied) | 0.008 ms | 0.009 ms |
-| a 1% filter (applied) | 0.007 ms | 0.60 ms |
-| all 10 000 rows (applied) | 0.007 ms | 5.8 ms |
-| `GROUP BY g` (run whole) | 0.63 ms | 0.61 ms |
+| a point read (applied) | 0.007 ms | 0.008 ms |
+| a 1% filter (applied) | 0.007 ms | 0.50 ms |
+| all 10 000 rows (applied) | 0.006 ms | 2.1 ms |
+| `GROUP BY g` (run whole) | 0.46 ms | 0.44 ms |
 
-On 1 000 000 rows, a 1% filter costs 0.06 ms after a commit, against
-40 ms to run it (20 ms through an index on its column).
+On 1 000 000 rows, a 1% filter costs 0.02 ms after a commit, against
+12.6 ms to run it (7.2 ms through an index on its column).
 Ten subscriptions to a query that runs whole (the same queries with
-`LIMIT 100000`) take one run a commit: all ten `CHANGES` cost 0.9 ms,
-against 14 ms each running its own, for the 1% filter, and 8 ms against
-70 for all 10 000 rows.
+`LIMIT 100000`) take one run a commit: all ten `CHANGES` cost 0.57 ms,
+against 5.0 ms each running its own, for the 1% filter, and 2.9 ms
+against 29 ms for all 10 000 rows. Over the network, with 1 to 100
+subscribers: `docs/benchmarks.md`, "Live queries".
 
 **In the drivers** (§M16.6 S3). Every driver has `subscribe(sql, params)`.
 Its subscription is named by the driver (`nc_live_…`) and keeps the
@@ -8429,6 +8427,24 @@ that come appended, a row gone taken out by equality.
 - `close()` sends `UNSUBSCRIBE`.
 - C answers the raw `(nc_ts, nc_diff, …)` results (`nc_subscribe`,
   `nc_changes`, `nc_unsubscribe`) for the caller to apply.
+
+**Across a restart** (§M16.6 S5). A subscription lives in its session:
+when the server stops or the connection is lost, it is gone, and the
+client subscribes again and gets the whole result. Nothing a commit made
+visible is lost to a subscriber that does so: the first result after it
+is the query's at that commit, and each batch after it as before.
+
+- `editions/nucleus/tests/live_kill.rs` checks this against `nucleus
+  server` killed (`SIGKILL`) three times while three writers commit
+  inserts, updates (a primary key's among them), deletes and upserts.
+  Four subscribers keep a query each: one applying rows, two alike
+  sharing their runs, a join run whole. After every batch the kept
+  result is the query's `AS OF COMMIT` the batch's `nc_ts`, and at the
+  end the query's now.
+- `examples/live/` (Python and TypeScript): a dashboard of orders by
+  status, and an agent told of each task given to it.
+- Latency from a commit to the delivered batch, and the cost of a commit
+  with 1, 10 and 100 subscribers: `docs/benchmarks.md`, "Live queries".
 
 ## 9. Server (`nucleus-server`)
 

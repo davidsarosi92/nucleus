@@ -2101,6 +2101,41 @@ time follows the internal nodes copied rather than the rows: it reads
 each copied node's children for their births, the ones not copied too,
 so changes spread over the table read up to its leaf level once.
 
+## Live queries
+
+`bash bench/all.sh live` (PLAN.md §M16.6 S5, `bench/live.py`): a table
+`t (id int PRIMARY KEY, g int, n int, v text)` of 10,000 rows, `g` =
+`id % 100`; each commit updates one row of `g = 7` (`v`, and `n` by one).
+"Delivered (n)" is from the `UPDATE` sent to the last of n subscribers
+(each its own connection, waiting in `CHANGES … WAIT`) holding its
+batch; "commit" the same `UPDATE` with no subscriber; "query" the query
+run once after a commit — what each subscriber would pay to poll.  Per
+commit, the median of 200 commits (50 for 100 subscribers), then of five
+rounds; nucleus as a server, its Python client's clock, the subscribers
+threads of one Python process; every kept result checked against the
+query:
+
+| live | nucleus (ms) |
+|---|---:|
+| commit | 1.07 [1.05–1.09] ±9% |
+| filter: delivered (1) | 1.26 [1.25–1.28] ±7% |
+| filter: delivered (10) | 1.57 [1.53–1.63] ±9% |
+| filter: delivered (100) | 3.07 [3.04–3.08] ±1% |
+| filter: query | 2.16 [2.07–2.18] ±5% |
+| group: delivered (1) | 2.55 [2.53–2.59] ±5% |
+| group: delivered (10) | 2.26 [2.22–2.38] ±4% |
+| group: delivered (100) | 3.60 [3.58–3.63] ±2% |
+| group: query | 2.18 [2.17–2.19] ±8% |
+
+Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS-27.2.1-arm64-arm-64bit-Mach-O — nucleus 6e3b9dd66+changes — 2026-11-28T16:53:04+00:00
+
+A subscriber to the filter has its batch 0.19 ms after the commit's own
+time: the rows the commit wrote, read by key, not the query.  The group
+runs once a commit for all its subscribers (one subscriber's batch
+comes later than ten's; not yet explained).  A hundred
+subscribers cost 3.1 ms and 3.6 ms a commit, against 216 ms and 218 ms
+for each to poll by running the query once.
+
 ## Embedded editions
 
 PLAN.md §M14.23.  Python's in the process and over TCP are under *Local

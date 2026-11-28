@@ -278,10 +278,13 @@ TASK` retries with backoff or moves it to dead letters; every driver's
 and task queue built on them); a protocol
 reaches streams through an adapter module (a sample speaks
 newline-delimited JSON over TCP: appends, and entries replayed from a
-number, a gap named).  Live queries are in progress (§M16.6):
-`SUBSCRIBE name AS <query>`, then `CHANGES name WAIT ms` gives what each
-commit changed in its result as `(nc_ts, nc_diff, columns…)` rows, and
-every driver's `subscribe(sql, params)` keeps the result on its side.
+number, a gap named).  Live queries: `SUBSCRIBE name AS <query>`, then
+`CHANGES name WAIT ms` gives what each commit changed in its result as
+`(nc_ts, nc_diff, columns…)` rows; every driver's `subscribe(sql,
+params)` keeps the result on its side.  A query over one table's rows is
+kept by the rows a commit wrote, without running it again (0.2 ms from
+the commit to the batch); others run once a commit for all their
+subscribers ([`examples/live`](examples/live)).
 Sync comes after (§F2).  See
 [PLAN.md](PLAN.md) for the roadmap and [DOCS.md](DOCS.md) for what exists
 today.
