@@ -645,7 +645,9 @@ dependencies = [
  "nucleus-kv",
  "nucleus-server",
  "nucleus-sql",
+ "nucleus-tls",
  "nucleus-web",
+ "rcgen",
  "serde_json",
 ]
 

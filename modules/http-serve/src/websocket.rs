@@ -9,6 +9,10 @@
 //! - A client masks what it sends and a server requires it (§5.3); pings
 //!   are answered; a close is answered and ends the reading; a message
 //!   past [`MAX_MESSAGE`] closes the connection (1009).
+//! - A read the stream times out (or, non-blocking, would block) leaves
+//!   it as it was — the frame and the message begun are kept, and the
+//!   next read goes on with them ([`timed_out`]): a reader may wait a
+//!   while, let a writer in, and read again.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -164,6 +168,15 @@ pub enum Role {
     Client,
 }
 
+/// Whether a read failed only for time — the stream's read timeout, or a
+/// non-blocking stream's nothing yet — and may be tried again.
+pub fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 /// A whole message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
@@ -184,9 +197,15 @@ const PONG: u8 = 0xA;
 pub struct WebSocket<S> {
     inner: S,
     role: Role,
-    /// Bytes read from `inner` and not yet used.
+    /// Bytes read from `inner` and not yet used; the frame being read
+    /// began at `start`.
     raw: Vec<u8>,
     at: usize,
+    start: usize,
+    /// A message whose first fragments came, its last not yet.
+    partial: Option<Message>,
+    /// The other side's close: its code and why.
+    received: Option<(u16, String)>,
     /// Of the binary message being read as a byte stream: its payload,
     /// and how much of it was read.
     payload: Vec<u8>,
@@ -213,11 +232,19 @@ impl<S: Read + Write> WebSocket<S> {
             role,
             raw: prefix,
             at: 0,
+            start: 0,
+            partial: None,
+            received: None,
             payload: Vec::new(),
             pos: 0,
             closed: false,
             close_sent: false,
         }
+    }
+
+    /// The other side's close, once it came: its code and why.
+    pub fn close_received(&self) -> Option<(u16, &str)> {
+        self.received.as_ref().map(|(c, w)| (*c, w.as_str()))
     }
 
     /// The stream it is over.
@@ -228,9 +255,11 @@ impl<S: Read + Write> WebSocket<S> {
     /// `n` bytes from the connection.
     fn take(&mut self, n: usize) -> io::Result<Vec<u8>> {
         while self.raw.len() - self.at < n {
-            if self.at > 0 {
-                self.raw.drain(..self.at);
-                self.at = 0;
+            // What came before the frame being read is used: dropped.
+            if self.start > 0 {
+                self.raw.drain(..self.start);
+                self.at -= self.start;
+                self.start = 0;
             }
             let mut buf = [0u8; 16 << 10];
             let got = self.inner.read(&mut buf)?;
@@ -251,8 +280,20 @@ impl<S: Read + Write> WebSocket<S> {
         bad(why)
     }
 
-    /// The next frame: (fin, opcode, payload).
+    /// The next frame: (fin, opcode, payload).  A read that timed out
+    /// leaves the frame to be read again whole.
     fn frame(&mut self) -> io::Result<(bool, u8, Vec<u8>)> {
+        self.start = self.at;
+        let frame = self.frame_from_start();
+        if let Err(e) = &frame
+            && timed_out(e)
+        {
+            self.at = self.start;
+        }
+        frame
+    }
+
+    fn frame_from_start(&mut self) -> io::Result<(bool, u8, Vec<u8>)> {
         let head = self.take(2)?;
         let (fin, rsv, opcode) = (head[0] & 0x80 != 0, head[0] & 0x70, head[0] & 0x0f);
         let masked = head[1] & 0x80 != 0;
@@ -286,12 +327,19 @@ impl<S: Read + Write> WebSocket<S> {
     /// The next whole message; `None` once the other side closed (its
     /// close answered).  Pings are answered on the way.
     pub fn read_message(&mut self) -> io::Result<Option<Message>> {
-        let mut message: Option<Message> = None;
+        let mut message: Option<Message> = self.partial.take();
         loop {
             if self.closed {
                 return Ok(None);
             }
-            let (fin, opcode, payload) = self.frame()?;
+            let (fin, opcode, payload) = match self.frame() {
+                Ok(f) => f,
+                Err(e) => {
+                    // Its fragments so far kept for the next read.
+                    self.partial = message;
+                    return Err(e);
+                }
+            };
             match opcode {
                 PING => {
                     self.write_frame(PONG, &payload)?;
@@ -304,6 +352,8 @@ impl<S: Read + Write> WebSocket<S> {
                     let code = payload
                         .get(..2)
                         .map_or(1000, |c| u16::from_be_bytes([c[0], c[1]]));
+                    let why = String::from_utf8_lossy(payload.get(2..).unwrap_or_default());
+                    self.received = Some((code, why.into_owned()));
                     let _ = self.close(code);
                     return Ok(None);
                 }
@@ -343,11 +393,22 @@ impl<S: Read + Write> WebSocket<S> {
     /// Sends a close with `code` (once); reading goes on until the other
     /// side's.
     pub fn close(&mut self, code: u16) -> io::Result<()> {
+        self.close_because(code, "")
+    }
+
+    /// Sends a close with `code` and why (at most 123 bytes of it, §5.5.1).
+    pub fn close_because(&mut self, code: u16, reason: &str) -> io::Result<()> {
         if self.close_sent {
             return Ok(());
         }
         self.close_sent = true;
-        self.write_frame(CLOSE, &code.to_be_bytes())?;
+        let mut end = reason.len().min(123);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut payload = code.to_be_bytes().to_vec();
+        payload.extend_from_slice(&reason.as_bytes()[..end]);
+        self.write_frame(CLOSE, &payload)?;
         self.inner.flush()
     }
 
@@ -526,6 +587,76 @@ mod tests {
             // The stream's end, without a close: an error.
             assert!(s.read_message().is_err());
         }
+    }
+
+    /// A stream that times out before each byte it gives.
+    struct Slow {
+        input: Cursor<Vec<u8>>,
+        ready: bool,
+        output: Vec<u8>,
+    }
+
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.ready = !self.ready;
+            if self.ready {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = buf.len().min(1);
+            self.input.read(&mut buf[..n])
+        }
+    }
+
+    impl Write for Slow {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_read_that_times_out_loses_nothing() {
+        let big = vec![7u8; 70_000];
+        let input = sent(&[(true, b"hello"), (false, &big), (true, b"fragmented")], 4);
+        let slow = Slow {
+            input: Cursor::new(input),
+            ready: false,
+            output: Vec::new(),
+        };
+        let mut s = WebSocket::server(slow, Vec::new());
+        let mut got = Vec::new();
+        let mut timeouts = 0;
+        loop {
+            match s.read_message() {
+                Ok(Some(m)) => got.push(m),
+                Ok(None) => break,
+                Err(e) if timed_out(&e) => timeouts += 1,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(timeouts > 1000, "{timeouts}");
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].data, b"hello");
+        assert_eq!(got[1].data, big);
+        assert!(!got[1].text);
+        assert_eq!(got[2].data, b"fragmented");
+        // What was read and used is not kept.
+        assert!(s.raw.len() < 16, "{}", s.raw.len());
+    }
+
+    #[test]
+    fn a_close_says_why_within_its_limit() {
+        let mut s = WebSocket::server(pipe(Vec::new()), Vec::new());
+        s.close_because(4409, &"é".repeat(100)).unwrap();
+        let out = &s.inner.output;
+        // FIN + close, then a length of 2 + 122 (61 two-byte characters).
+        assert_eq!(out[..4], [0x88, 124, 0x11, 0x39]);
+        assert_eq!(out.len(), 2 + 124);
+        assert!(std::str::from_utf8(&out[4..]).is_ok());
     }
 
     #[test]

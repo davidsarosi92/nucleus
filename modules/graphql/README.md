@@ -3,7 +3,8 @@
 GraphQL for [nucleus](https://github.com/davidsarosi92/nucleus) (PLAN.md
 §M16.6b, D19): a service of the `web` front end at `/graphql` whose
 schema is the database's catalog, and whose every request is **one** SQL
-statement, run in a session logged in as its caller.
+statement, run in a session logged in as its caller — and whose
+subscriptions are the database's live queries.
 
 ```sh
 nucleus server ./mydb --web
@@ -30,6 +31,13 @@ curl -u nucleus:nucleus http://127.0.0.1:20039/graphql \
   row).  Each root field one statement (`WITH m AS (INSERT … RETURNING
   *) SELECT …`), a request's in order in one transaction; a mutation by
   `GET` is `405`.
+- **Subscriptions** (G3) over a WebSocket at `/graphql`
+  (`graphql-transport-ws`, as Apollo's and Hasura's clients speak it):
+  the login in `connection_init`'s payload (`{"headers":
+  {"Authorization": "Basic …"}}`), each subscription a live query of
+  the database whose result is sent whole again after each commit that
+  changes it, as the caller may see it; queries and mutations work over
+  the socket too.
 - **One statement per request**: relations are subqueries correlated to
   their row, lists aggregated in order, the JSON written in the
   statement — no N+1.  Values are parameters and names quoted: nothing

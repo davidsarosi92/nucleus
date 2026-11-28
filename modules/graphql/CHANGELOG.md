@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Subscriptions (nucleus PLAN.md §M16.6b G3): `graphql-transport-ws` over
+  a WebSocket at `/graphql` — `connection_init` with the login in its
+  payload (or the upgrade's header) and a time limit, `ping` / `pong`,
+  `subscribe` (a subscription a live query whose result is sent whole
+  after each change; a query or mutation answered once), `complete`
+  either way, `error`, the protocol's closes; each operation in a thread
+  and session of its own, 64 at once.  The `Subscription` root in the
+  schema; a subscription over HTTP is an error.  `Graphql` has
+  `connection_init` (10 s) beside `limits`, and is no longer built as
+  `Graphql { limits }` alone.
 - Mutations (nucleus PLAN.md §M16.6b G2): `insert_<t>` and
   `insert_<t>_one` (defaults for what is left out, `on_conflict` by a
   unique constraint), `update_<t>` and `update_<t>_by_pk` (`_set`,

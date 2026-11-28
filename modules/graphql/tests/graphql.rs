@@ -30,7 +30,10 @@ fn start(limits: Limits) -> SocketAddr {
     let db: Arc<dyn Kv> = Arc::new(Database::open(&dir, Options::default()).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let web = Web::new().with(Arc::new(Graphql { limits }));
+    let web = Web::new().with(Arc::new(Graphql {
+        limits,
+        ..Graphql::default()
+    }));
     std::thread::spawn(move || {
         serve_front_end(
             Arc::new(web),
@@ -770,5 +773,36 @@ fn mutations_have_the_databases_permissions() {
     assert_eq!(
         c.rows("SELECT count(*) FROM posts", &[]).unwrap()[0][0],
         Value::Int(3)
+    );
+}
+
+#[test]
+fn a_subscription_is_not_answered_over_http() {
+    let addr = start(Limits::default());
+    let _c = blog(addr);
+    let got = graphql(addr, "admin", "subscription { posts { id } }", json!({}));
+    assert_eq!(got["data"], Json::Null, "{got}");
+    assert!(
+        got["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("graphql-transport-ws"),
+        "{got}"
+    );
+    // The schema names its subscriptions: the query's fields.
+    let got = graphql(
+        addr,
+        "admin",
+        "{ __schema { subscriptionType { name fields { name } } } }",
+        json!({}),
+    );
+    let t = &got["data"]["__schema"]["subscriptionType"];
+    assert_eq!(t["name"], "Subscription", "{got}");
+    assert!(
+        t["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "posts_by_pk")
     );
 }

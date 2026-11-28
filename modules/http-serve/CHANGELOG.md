@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A WebSocket read that times out (or would block) leaves the stream as
+  it was: the frame and the message begun are read on by the next call
+  (`websocket::timed_out`); `WebSocket::close_because` (a close with its
+  reason) and `close_received` (the other side's code and reason)
+  (nucleus PLAN.md §M16.6b G3).
 - `Request::param` and `decode`: a query string's parameters, `%xx` and
   `+` decoded (nucleus PLAN.md §M16.6b W2).
 - HTTP/1.1 requests read (`read_request`, `Limits`, `Request`), moved

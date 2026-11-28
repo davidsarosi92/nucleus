@@ -270,9 +270,18 @@ pub fn types(schema: &Schema) -> Vec<TypeDef> {
             ));
         }
     }
+    // Subscriptions (§M16.6b G3, over a WebSocket): the query's fields,
+    // their answers sent again after each change.
+    let mut subscription = query.clone();
+    subscription.name = "Subscription".into();
+    subscription.description = Some(
+        "The tables, and their rows by key, sent again after each change (over a WebSocket)."
+            .into(),
+    );
     out.push(query);
     if !schema.tables.is_empty() {
         out.push(mutation(schema));
+        out.push(subscription);
     }
     for t in &schema.tables {
         out.extend(mutation_types(t));
@@ -861,7 +870,12 @@ fn resolve(
                     None => Out::Null,
                 }
             }
-            (Node::Schema, "subscriptionType") => Out::Null,
+            (Node::Schema, "subscriptionType") => {
+                match types.defs.iter().find(|d| d.name == "Subscription") {
+                    Some(d) => one(c, Node::Named(d))?,
+                    None => Out::Null,
+                }
+            }
             (Node::Schema, "directives") => {
                 many(c, vec![Node::Directive("include"), Node::Directive("skip")])?
             }
@@ -984,9 +998,20 @@ mod tests {
     #[test]
     fn the_schema_describes_itself() {
         let s = ask(
-            "{ __schema { queryType { name } types { kind name } directives { name args { name type { kind ofType { name } } } } } }",
+            "{ __schema { queryType { name } subscriptionType { name fields { name } } types { kind name } directives { name args { name type { kind ofType { name } } } } } }",
         );
         assert_eq!(s["queryType"]["name"], "Query");
+        assert_eq!(s["subscriptionType"]["name"], "Subscription");
+        let fields: Vec<&str> = s["subscriptionType"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            fields.contains(&"posts") && fields.contains(&"posts_by_pk"),
+            "{fields:?}"
+        );
         let names: Vec<&str> = s["types"]
             .as_array()
             .unwrap()

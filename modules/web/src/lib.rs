@@ -31,14 +31,17 @@
 //!   the browser remembers.
 //! - [`Service`]s at paths of their own beside `/ncp` (GraphQL, REST:
 //!   [`Web::with`]), each request answered in a session logged in as its
-//!   caller ([`Call::session`]) by the same `Authorization`.
+//!   caller ([`Call::session`]) by the same `Authorization`.  A service
+//!   may take a WebSocket at its path too ([`Service::subprotocol`]): a
+//!   [`Socket`] whose messages one thread reads and any sends, and the
+//!   [`Logins`] of a caller who names itself in a message.
 
 use std::io::{self, BufReader};
 use std::net::{IpAddr, TcpStream};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use nucleus_http_serve::websocket::{self, WebSocket};
+use nucleus_http_serve::websocket::{self, Message, WebSocket};
 use nucleus_http_serve::{Limits, Request, read_request, reason};
 use nucleus_kv::Kv;
 use nucleus_server::transport::{Stream, TLS_HANDSHAKE};
@@ -108,6 +111,164 @@ pub trait Service: Send + Sync {
 
     /// The answer to a request.
     fn serve(&self, req: &Request, call: &mut Call<'_>) -> Reply;
+
+    /// The WebSocket subprotocol it speaks at its path
+    /// (`graphql-transport-ws`), if it takes WebSockets: an upgrade that
+    /// does not offer it is `400`.
+    fn subprotocol(&self) -> Option<&str> {
+        None
+    }
+
+    /// A WebSocket opened at its path, its subprotocol agreed: served
+    /// until it ends.
+    fn socket(&self, socket: Socket, logins: Logins) -> io::Result<()> {
+        let _ = (socket, logins);
+        Ok(())
+    }
+}
+
+/// A WebSocket a service took: its messages read by one thread, sent by
+/// any (each whole).  A reader waiting holds nothing: a send goes out
+/// meanwhile.
+#[derive(Clone)]
+pub struct Socket {
+    ws: Arc<Mutex<WebSocket<Box<dyn Stream>>>>,
+    /// The connection under it (TLS's too): waited on for bytes, made
+    /// non-blocking to read what came.
+    control: Arc<TcpStream>,
+}
+
+/// What a read of a [`Socket`] found.
+#[derive(Debug)]
+pub enum Received {
+    /// A whole message.
+    Message(Message),
+    /// The other side closed (its close answered) or went.
+    Closed,
+    /// Nothing within the time given.
+    TimedOut,
+}
+
+impl Socket {
+    fn lock(&self) -> MutexGuard<'_, WebSocket<Box<dyn Stream>>> {
+        self.ws.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next message, waiting at most `wait` (`None`: as long as it
+    /// takes).  One thread reads.
+    pub fn read(&self, wait: Option<Duration>) -> io::Result<Received> {
+        let deadline = wait.map(|w| Instant::now() + w);
+        loop {
+            {
+                // What came already, the stream not waited on: non-blocking
+                // while the socket is held, so no send sees it so.
+                let mut ws = self.lock();
+                self.control.set_nonblocking(true)?;
+                let read = ws.read_message();
+                self.control.set_nonblocking(false)?;
+                match read {
+                    Ok(Some(m)) => return Ok(Received::Message(m)),
+                    Ok(None) => return Ok(Received::Closed),
+                    Err(e) if websocket::timed_out(&e) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        return Ok(Received::Closed);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            // Nothing whole yet: bytes waited for, nothing held.
+            let left = match deadline {
+                None => None,
+                Some(d) => match d.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => Some(left),
+                    _ => return Ok(Received::TimedOut),
+                },
+            };
+            self.control.set_read_timeout(left)?;
+            match self.control.peek(&mut [0u8]) {
+                Ok(0) => return Ok(Received::Closed),
+                Ok(_) => {}
+                Err(e) if websocket::timed_out(&e) => return Ok(Received::TimedOut),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Sends a text message.
+    pub fn send(&self, text: &str) -> io::Result<()> {
+        self.lock().send(true, text.as_bytes())
+    }
+
+    /// Sends a text message if `still` holds when its turn comes — checked
+    /// with the socket held, so what [`Socket::hold`] changes is seen
+    /// before or after it, never between.
+    pub fn send_if(&self, text: &str, still: impl FnOnce() -> bool) -> io::Result<bool> {
+        let mut ws = self.lock();
+        if !still() {
+            return Ok(false);
+        }
+        ws.send(true, text.as_bytes())?;
+        Ok(true)
+    }
+
+    /// Runs `f` with no message sent meanwhile.
+    pub fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _held = self.lock();
+        f()
+    }
+
+    /// Closes it: `code` and why.
+    pub fn close(&self, code: u16, reason: &str) -> io::Result<()> {
+        self.lock().close_because(code, reason)
+    }
+}
+
+/// The sessions of a WebSocket's caller, who may name itself in a
+/// message rather than in the upgrade: each a login with `session_for`'s
+/// checks (the throttle, the proof, the role's `LOGIN` and `VALID UNTIL`,
+/// the access rules), the first admitted recorded in the audit log, the
+/// same again not.
+pub struct Logins {
+    /// The upgrade request: its `?database=`, `?client=`, `?user=`, and its
+    /// `Authorization` if it has one.
+    req: Request,
+    kv: Arc<dyn Kv>,
+    config: Config,
+    id: u32,
+    from: Context,
+    name: String,
+    admitted: Mutex<Option<String>>,
+}
+
+impl Logins {
+    /// A session as `authorization` names its caller (`Basic …` or
+    /// `Bearer …`, as the header says it) — `None`: the upgrade's own
+    /// `Authorization`, if any — or the refusal (its status and
+    /// `SQLSTATE: message` as text).
+    pub fn session(&self, authorization: Option<&str>) -> Result<Session, Reply> {
+        let authorization = authorization.or(self.req.header("authorization"));
+        let mut admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
+        let (caller, login) = caller(
+            &self.req,
+            authorization,
+            &self.from,
+            &admitted,
+            nucleus_server::PROTOCOL_VERSION,
+            &self.name,
+        )?;
+        match nucleus_server::session_for(self.kv.clone(), &self.config, self.id, caller) {
+            Ok(session) => {
+                *admitted = Some(login);
+                Ok(session)
+            }
+            Err(e) => Err(refusal(e.code, &e.message, &self.config)),
+        }
+    }
+
+    /// The caller's address.
+    pub fn peer(&self) -> Option<IpAddr> {
+        self.from.peer
+    }
 }
 
 /// What a service needs from the front end to answer a request: its
@@ -129,6 +290,7 @@ impl Call<'_> {
     pub fn session(&mut self) -> Result<Session, Reply> {
         let (caller, login) = caller(
             self.req,
+            self.req.header("authorization"),
             self.from,
             self.admitted,
             nucleus_server::PROTOCOL_VERSION,
@@ -278,6 +440,41 @@ impl FrontEnd for Web {
                     keep,
                 )?,
                 (_, "/ncp") => answer(w, 405, "/ncp takes GET (a WebSocket) and POST", keep)?,
+                ("GET", path)
+                    if websocket::is_upgrade(&req)
+                        && self
+                            .service(path)
+                            .is_some_and(|s| s.subprotocol().is_some()) =>
+                {
+                    let s = Arc::clone(self.service(path).expect("a service"));
+                    let protocol = s.subprotocol().expect("a subprotocol");
+                    if !websocket::protocols(&req).iter().any(|p| p == protocol) {
+                        let text = format!(
+                            "{path} speaks the WebSocket subprotocol {protocol}: offer it \
+                             (Sec-WebSocket-Protocol)"
+                        );
+                        answer(w, 400, &text, keep)?;
+                    } else {
+                        let prefix = r.buffer().to_vec();
+                        let mut stream = r.into_inner();
+                        websocket::accept(&req, &mut stream, Some(protocol))?;
+                        control.set_read_timeout(None)?;
+                        let socket = Socket {
+                            ws: Arc::new(Mutex::new(WebSocket::server(stream, prefix))),
+                            control: Arc::new(control),
+                        };
+                        let logins = Logins {
+                            req,
+                            kv,
+                            config: config.clone(),
+                            id,
+                            from: Context { peer, tls },
+                            name: s.name().into(),
+                            admitted: Mutex::new(None),
+                        };
+                        return s.socket(socket, logins);
+                    }
+                }
                 (method, path) => match self.service(path) {
                     Some(s) if method == "OPTIONS" => preflight(w, s.methods(), keep)?,
                     Some(s) => {
@@ -355,7 +552,8 @@ fn request(
             keep,
         );
     };
-    let (caller, login) = match caller(req, from, admitted, version, "ncp") {
+    let auth = req.header("authorization");
+    let (caller, login) = match caller(req, auth, from, admitted, version, "ncp") {
         Ok(c) => c,
         Err(reply) => return send(w, &reply, keep),
     };
@@ -383,23 +581,24 @@ fn request(
     w.flush()
 }
 
-/// The caller a request names (`Authorization`, `?database=`,
+/// The caller a request names (`authorization`, `?database=`,
 /// `?client=`), to the front end `front_end`, and the login it makes: the
 /// same as the connection's last admitted one is not recorded again.
 fn caller(
     req: &Request,
+    authorization: Option<&str>,
     from: &Context,
     admitted: &Option<String>,
     version: u16,
     front_end: &str,
 ) -> Result<(Caller, String), Reply> {
-    let (user, credential) = credential(req).map_err(|why| Reply::text(400, why))?;
+    let (user, credential) = credential(req, authorization).map_err(|why| Reply::text(400, why))?;
     let database = req.param("database").unwrap_or_else(|| "nucleus".into());
     // Who, with what proof, to what: the same as before on this connection
     // is the same login.
     let login = format!(
         "{user}\0{database}\0{front_end}\0{}",
-        req.header("authorization").unwrap_or_default()
+        authorization.unwrap_or_default()
     );
     let caller = Caller {
         user,
@@ -419,9 +618,12 @@ fn caller(
 /// and a password) or `Bearer` (a token; the user is `?user=`, for the
 /// throttle and the audit — the token names its own); none: `?user=`, or
 /// `nucleus`.
-fn credential(req: &Request) -> Result<(String, Credential), &'static str> {
+fn credential(
+    req: &Request,
+    authorization: Option<&str>,
+) -> Result<(String, Credential), &'static str> {
     let named = || req.param("user").unwrap_or_else(|| "nucleus".into());
-    let Some(auth) = req.header("authorization") else {
+    let Some(auth) = authorization else {
         return Ok((named(), Credential::Nothing));
     };
     let (scheme, rest) = auth.split_once(' ').unwrap_or((auth, ""));

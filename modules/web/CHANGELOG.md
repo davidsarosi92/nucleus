@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- WebSockets for services (nucleus PLAN.md §M16.6b G3):
+  `Service::subprotocol` and `Service::socket` — an upgrade at a
+  service's path offering its subprotocol (else `400`) hands it a
+  `Socket` (messages read by one thread, sent by any; `send_if`, `hold`,
+  `close` with a reason) and `Logins` (sessions of a caller named in a
+  message, each login checked, the first audited).
 - Services beside `/ncp` (nucleus PLAN.md §M16.6b G1): `Service` (a path,
   a name, its methods, `serve`), `Web::new().with(…)`, `Call::session`
   (a session logged in as the request's caller, as at `/ncp`, its name as

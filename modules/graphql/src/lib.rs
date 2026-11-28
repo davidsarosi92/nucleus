@@ -1,10 +1,12 @@
-//! GraphQL for nucleus (PLAN.md §M16.6b G1–G2, D19): a service of the
+//! GraphQL for nucleus (PLAN.md §M16.6b G1–G3, D19): a service of the
 //! `web` front end at `/graphql` whose schema is the database's catalog —
 //! a type per table, its columns, its foreign keys as relations both ways
 //! — and whose every query is **one** SQL statement (a mutation's root
 //! field one each, in one transaction), run in a session logged in as its
 //! caller: the database's privileges, row-level security and statement
-//! budget, nothing of its own.
+//! budget, nothing of its own.  Over a WebSocket at the same path
+//! (`graphql-transport-ws`, [`ws`]) a subscription is a live query whose
+//! result is sent again after each change.
 //!
 //! ```sh
 //! nucleus server ./mydb --web
@@ -25,27 +27,42 @@
 //! - [`schema`]: the schema from the catalog.
 //! - [`compile`]: a request to one statement.
 //! - [`introspect`]: `__schema` and `__type`.
+//! - [`ws`]: subscriptions over a WebSocket.
 
 pub mod compile;
 pub mod introspect;
 pub mod parse;
 pub mod schema;
+pub mod ws;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use nucleus_sql::ext::{Output, Session, Value};
-use nucleus_web::{Call, Reply, Service};
+use nucleus_web::{Call, Logins, Reply, Service, Socket};
 use serde_json::Value as Json;
 
 use crate::compile::{GraphqlError, Limits, Param, Part, Plan};
 use crate::parse::OpKind;
 use crate::schema::{ColumnInfo, ForeignKeyInfo, Schema, TableInfo};
 
-/// The service: `POST /graphql` (and `GET` with `?query=`).
-#[derive(Debug, Default)]
+/// The service: `POST /graphql` (and `GET` with `?query=`), and a
+/// WebSocket there (`graphql-transport-ws`).
+#[derive(Debug, Clone, Copy)]
 pub struct Graphql {
     /// How large a request may be.
     pub limits: Limits,
+    /// How long a WebSocket may take to send its `connection_init`.
+    pub connection_init: Duration,
+}
+
+impl Default for Graphql {
+    fn default() -> Self {
+        Self {
+            limits: Limits::default(),
+            connection_init: Duration::from_secs(10),
+        }
+    }
 }
 
 impl Service for Graphql {
@@ -66,11 +83,32 @@ impl Service for Graphql {
             Ok(s) => s,
             Err(refused) => return refused,
         };
-        match run(&mut session, &body, self.limits, req.method == "GET") {
+        let over = if req.method == "GET" {
+            Over::Get
+        } else {
+            Over::Post
+        };
+        match run(&mut session, &body, self.limits, over) {
             Ok(answer) => Reply::json(200, answer.into_bytes()),
             Err(reply) => reply,
         }
     }
+
+    fn subprotocol(&self) -> Option<&str> {
+        Some(ws::SUBPROTOCOL)
+    }
+
+    fn socket(&self, socket: Socket, logins: Logins) -> std::io::Result<()> {
+        ws::serve(socket, logins, self.limits, self.connection_init)
+    }
+}
+
+/// How a request came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Over {
+    Get,
+    Post,
+    Socket,
 }
 
 /// A request's parts: GraphQL over HTTP's `query`, `variables`,
@@ -120,6 +158,13 @@ fn request(req: &nucleus_http_serve::Request) -> Result<Body, (u16, String)> {
         }
         other => return Err((405, format!("GraphQL takes POST and GET, not {other}"))),
     };
+    body(fields)
+}
+
+/// A request's parts from its JSON (an HTTP body's, a `subscribe`'s
+/// payload), or why it is none.
+fn body(fields: Json) -> Result<Body, (u16, String)> {
+    let bad = |why: String| (400, why);
     let Json::Object(mut m) = fields else {
         return Err(bad("a GraphQL request is a JSON object".into()));
     };
@@ -145,45 +190,63 @@ fn request(req: &nucleus_http_serve::Request) -> Result<Body, (u16, String)> {
 
 /// The answer to a request, as JSON text: `{"data": …}` or
 /// `{"errors": […], "data": null}` — or, for a mutation by `GET`, `405`.
-fn run(session: &mut Session, body: &Body, limits: Limits, get: bool) -> Result<String, Reply> {
-    Ok(match answer(session, body, limits, get)? {
+fn run(session: &mut Session, body: &Body, limits: Limits, over: Over) -> Result<String, Reply> {
+    let plan = match plan(session, body, limits, over)? {
+        Ok(plan) => plan,
+        Err(errors) => return Ok(response(Err(errors))),
+    };
+    let result = execute(session, &plan)
+        .map(|columns| render(&plan, &columns))
+        .map_err(|e| vec![sql_error(&e)]);
+    Ok(response(result))
+}
+
+/// A result as JSON text: `{"data": …}`, or `{"errors": […], "data":
+/// null}`.
+fn response(result: Result<String, Errors>) -> String {
+    match result {
         Ok(data) => format!("{{\"data\":{data}}}"),
-        Err(errors) => {
-            let mut s = String::from("{\"errors\":[");
-            for (i, (e, code)) in errors.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                s.push_str("{\"message\":");
-                introspect::string(&mut s, &e.message);
-                if let Some((line, column)) = e.at {
-                    s.push_str(&format!(
-                        ",\"locations\":[{{\"line\":{line},\"column\":{column}}}]"
-                    ));
-                }
-                if let Some(code) = code {
-                    s.push_str(",\"extensions\":{\"code\":");
-                    introspect::string(&mut s, code);
-                    s.push('}');
-                }
-                s.push('}');
-            }
-            s.push_str("],\"data\":null}");
-            s
+        Err(errors) => format!("{{\"errors\":{},\"data\":null}}", errors_json(&errors)),
+    }
+}
+
+/// Errors as GraphQL's JSON list: each a message, its location, its
+/// code.
+fn errors_json(errors: &Errors) -> String {
+    let mut s = String::from("[");
+    for (i, (e, code)) in errors.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
         }
-    })
+        s.push_str("{\"message\":");
+        introspect::string(&mut s, &e.message);
+        if let Some((line, column)) = e.at {
+            s.push_str(&format!(
+                ",\"locations\":[{{\"line\":{line},\"column\":{column}}}]"
+            ));
+        }
+        if let Some(code) = code {
+            s.push_str(",\"extensions\":{\"code\":");
+            introspect::string(&mut s, code);
+            s.push('}');
+        }
+        s.push('}');
+    }
+    s.push(']');
+    s
 }
 
 type Errors = Vec<(GraphqlError, Option<String>)>;
 
-/// The request's data, or its errors; `Err`: an HTTP answer instead (a
+/// The request's plan, or the errors that keep it from one (a document
+/// that does not parse or validate); `Err`: an HTTP answer instead (a
 /// mutation by `GET`: GraphQL over HTTP's `405`).
-fn answer(
+fn plan(
     session: &mut Session,
     body: &Body,
     limits: Limits,
-    get: bool,
-) -> Result<Result<String, Errors>, Reply> {
+    over: Over,
+) -> Result<Result<Plan, Errors>, Reply> {
     let doc = match parse::parse(&body.query) {
         Ok(d) => d,
         Err(e) => {
@@ -200,27 +263,34 @@ fn answer(
         Ok(op) => op,
         Err(e) => return Ok(Err(vec![(e, None)])),
     };
-    if get && op.kind != OpKind::Query {
+    if op.kind == OpKind::Subscription && over != Over::Socket {
+        return Ok(Err(vec![(
+            GraphqlError {
+                message: "A subscription is sent over a WebSocket at this path \
+                          (graphql-transport-ws)."
+                    .into(),
+                at: None,
+            },
+            None,
+        )]));
+    }
+    if over == Over::Get && op.kind != OpKind::Query {
         // A link or an image of another site must not write.
         return Err(Reply::text(405, "a mutation is sent by POST").header("Allow", "POST"));
     }
-    Ok(data(session, &doc, op, body, limits))
-}
-
-fn data(
-    session: &mut Session,
-    doc: &parse::Document,
-    op: &parse::Operation,
-    body: &Body,
-    limits: Limits,
-) -> Result<String, Errors> {
     // A query needs no constraints (an insert's `on_conflict` does, and
     // the schema shown): one catalog read fewer, a sixth of its time.
-    let constraints = op.kind != OpKind::Query || body.query.contains("__");
-    let schema = schema_of(session, constraints).map_err(|e| vec![sql_error(&e)])?;
-    let plan = compile::compile(&schema, doc, op, &body.variables, limits)
-        .map_err(|e| vec![(e, Some("GRAPHQL_VALIDATION_FAILED".into()))])?;
-    let columns = execute(session, &plan).map_err(|e| vec![sql_error(&e)])?;
+    let constraints = op.kind == OpKind::Mutation || body.query.contains("__");
+    let schema = match schema_of(session, constraints) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(vec![sql_error(&e)])),
+    };
+    Ok(compile::compile(&schema, &doc, op, &body.variables, limits)
+        .map_err(|e| vec![(e, Some("GRAPHQL_VALIDATION_FAILED".into()))]))
+}
+
+/// The data of a plan whose statements answered `columns`.
+fn render(plan: &Plan, columns: &[String]) -> String {
     let mut data = String::from("{");
     for (i, (key, part)) in plan.parts.iter().enumerate() {
         if i > 0 {
@@ -234,7 +304,7 @@ fn data(
         }
     }
     data.push('}');
-    Ok(data)
+    data
 }
 
 fn sql_error(e: &nucleus_sql::ext::Error) -> (GraphqlError, Option<String>) {
@@ -278,9 +348,23 @@ fn statement(
     session: &mut Session,
     s: &compile::Statement,
 ) -> Result<Vec<String>, nucleus_sql::ext::Error> {
-    let sql = &s.sql;
-    let params: Vec<Value> = s
-        .params
+    let mut rows = rows(session, &s.sql, &values(&s.params))?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(rows
+        .swap_remove(0)
+        .into_iter()
+        .map(|v| match v {
+            Value::Text(t) => t,
+            _ => "null".to_string(),
+        })
+        .collect())
+}
+
+/// A plan's parameters as the database's values.
+fn values(params: &[Param]) -> Vec<Value> {
+    params
         .iter()
         .map(|p| match p {
             Param::Null => Value::Null,
@@ -289,20 +373,21 @@ fn statement(
             Param::Float(x) => Value::Float(*x),
             Param::Text(s) => Value::Text(s.clone()),
         })
-        .collect();
+        .collect()
+}
+
+/// One statement run with its parameters: its rows.
+fn rows(
+    session: &mut Session,
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>, nucleus_sql::ext::Error> {
     let parsed = session.parse(sql)?;
     let Some((stmt, _)) = parsed.iter().next() else {
         return Ok(Vec::new());
     };
-    match session.run(stmt, &params)? {
-        Output::Rows { mut rows, .. } if !rows.is_empty() => Ok(rows
-            .swap_remove(0)
-            .into_iter()
-            .map(|v| match v {
-                Value::Text(t) => t,
-                _ => "null".to_string(),
-            })
-            .collect()),
+    match session.run(stmt, params)? {
+        Output::Rows { rows, .. } => Ok(rows),
         _ => Ok(Vec::new()),
     }
 }

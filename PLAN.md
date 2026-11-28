@@ -15640,6 +15640,79 @@ server's login, roles, row-level security and statement budgets
 - **G3 — GraphQL subscriptions:** `graphql-transport-ws` over a
   WebSocket, each subscription a live query (§M16.6) whose result is
   sent whole after each change.
+  - *Steps (2026-11-28).*
+    1. `nucleus-http-serve`: a WebSocket read that times out leaves the
+       stream as it was (the frame and the message begun are kept), so
+       a reader may wait a while and let a writer in; a close may give
+       its reason.
+    2. `nucleus-web`: a `Service` may take a WebSocket at its path
+       (`Service::subprotocol`, `Service::socket`): the upgrade checked
+       (the subprotocol offered, else `400`), a `Socket` — messages read
+       by one thread, sent by any — and `Logins`, the sessions of a
+       caller named later than the upgrade (in `connection_init`), each
+       with `session_for`'s checks, the audit recording the first.
+    3. `nucleus-graphql`: `graphql-transport-ws` (the graphql-ws
+       library's protocol, Apollo's and Hasura's): `connection_init`
+       within a time limit (`4408`) with the login in its payload
+       (`headers.Authorization`, as Hasura and Apollo send it) or in the
+       upgrade's own header, `connection_ack`; `ping` / `pong`;
+       `subscribe` — a query or mutation answered once (`next`,
+       `complete`), a subscription a `SUBSCRIBE` of the query's one
+       statement whose result is sent whole after each change (`CHANGES
+       … WAIT`), each in a thread and a session of its own; `complete`
+       either way; `error` for a document that does not validate; the
+       protocol's closes (`4400`, `4401`, `4403`, `4409`, `4429`). The
+       schema's `Subscription` root: the query fields. A subscription
+       over HTTP is an error.
+    4. Tests (the protocol's every message and close, row-level security
+       picking what a subscriber is sent, a revoked privilege ending it,
+       over TLS too), a mutation check, a measurement (a commit to its
+       `next`, beside `CHANGES … WAIT` over `ncp`), docs.
+  - *Done (2026-11-28).*
+    - As the steps say.  A reader and the senders share one WebSocket
+      (TLS's too: a rustls stream cannot be split): the reader waits for
+      bytes with `peek` on the connection, holding nothing, then reads
+      what came with the socket held and the connection non-blocking;
+      a frame a read stopped in is read again whole (the bytes kept), a
+      fragmented message's first parts kept.  A sender checks its
+      operation's stop with the socket held, and the reader sets a stop
+      the same way, so no `next` follows the client's `complete` for an
+      id, even one reused at once.  An operation frees its id before it
+      sends its `complete`.
+    - A subscription is `SUBSCRIBE graphql AS <the query's statement>`
+      in its own session — the statement is one row of JSON text, so a
+      change is a −1 and a +1, and the +1 is the result sent; a commit
+      that leaves the JSON as it was is no batch (§8.47), nothing sent.
+      `CHANGES … WAIT 1000`: a stopped operation ends within a second.
+      Identical subscriptions by one role share their runs (§M16.6 S4).
+    - Tests: `modules/graphql/tests/subscriptions.rs` (6) — results
+      after inserts and updates and not after a change to an unselected
+      column, two subscriptions and a mutation at once, `complete` and an
+      id reused; queries once, `error`, a refusal as `next`; row-level
+      security choosing what a subscriber is sent, `REVOKE` ending it,
+      `NOLOGIN` refusing the next operation; every close; the login in
+      the upgrade's header; `400` without the subprotocol; 20 changes
+      over TLS with pings between; 64 operations and the 65th refused.
+      `graphql.rs`: a subscription over HTTP, `subscriptionType`.
+      `nucleus-http-serve`: reads timing out before each byte lose
+      nothing (70,000 bytes in 4-byte fragments), a close's reason
+      bounded.  Mutation-checked: 20 mutants (the resumable reads, the
+      non-blocking read, `send_if`, the upgrade's subprotocol and header,
+      each close, the duplicate id, `complete`, the limit, the row sent,
+      queries once, the payload's headers, HTTP refused, introspection)
+      — all killed; one more (a drain under the same guard) was
+      equivalent.
+    - Measured (release, one machine; a table of 10,000 rows, a commit
+      updating one of the 100 rows a subscription selects, to its last
+      subscriber; median of five rounds): GraphQL 1.82 ms (1
+      subscriber), 2.15 ms (10), 4.54 ms (100); the same statement
+      subscribed over `ncp` 1.95, 1.85, 3.49 ms; the plain `SELECT id, v
+      … WHERE g = 7` over `ncp` 0.87, 1.01, 2.96 ms.  The GraphQL path
+      costs what its statement does: one row of JSON aggregated is run
+      whole after each commit (the plain query is applied by key, S4).
+      Keeping an aggregate by the rows' keys — the JSON rebuilt from a
+      result kept row by row — would bring it to the plain query's; not
+      done here.
 - **R1 — REST** (`modules/rest`): resources from the catalog,
   PostgREST's query-string forms (`select`, `col=eq.v`, `order`,
   `limit`, `offset`, embedding by foreign keys in one statement),

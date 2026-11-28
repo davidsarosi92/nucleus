@@ -9215,9 +9215,17 @@ caller (`Call::session`, `nucleus_server::session_for`): the same
 `Authorization` as `POST /ncp`, the throttle, the access rules, the
 audit (a connection's same proof recorded once), and the service's name
 as `nucleus.front_end`.  The preflight is answered with its methods; a
-path no one serves is `404`, naming the services.
+path no one serves is `404`, naming the services.  A service may take a
+WebSocket at its path too (§M16.6b G3: `Service::subprotocol`,
+`Service::socket`): an upgrade there must offer its subprotocol (`400`
+otherwise), and the service gets a `Socket` — its messages read by one
+thread and sent by any, a reader waiting holding nothing (it waits for
+bytes, then reads what came without blocking, the WebSocket's reads
+resumable where one stopped) — and `Logins`, the sessions of a caller
+who names itself in a message rather than in the upgrade, each a login
+with `session_for`'s checks, the first recorded in the audit log.
 
-**GraphQL** (`modules/graphql`, §M16.6b G1–G2, D19): `/graphql` on the
+**GraphQL** (`modules/graphql`, §M16.6b G1–G3, D19): `/graphql` on the
 `web` front end (`nucleus server --web`).  GraphQL over HTTP: `POST`
 with `application/json` (`query`, `variables`, `operationName`) or
 `application/graphql`, `GET` with `?query=`; the answer `200` and
@@ -9264,6 +9272,36 @@ login is `401` as at `/ncp`.
   security are the database's: `INSERT`, `UPDATE`, `DELETE` granted, a
   policy picking the rows changed and checking the new ones.  A mutation
   by `GET` is `405` (a link or an image of another site must not write).
+- *Subscriptions* (§M16.6b G3) go over a WebSocket at `/graphql` with
+  the subprotocol `graphql-transport-ws` (the graphql-ws library's
+  protocol, which Apollo's and Hasura's clients speak).  The client sends
+  `connection_init` within 10 s (`Graphql::connection_init`; else the
+  close `4408`), its login in the payload — `{"headers":
+  {"Authorization": "Basic …"}}` as Hasura and Apollo send it, or
+  `{"Authorization": …}` — or in the upgrade's own header; it is checked
+  then (refused: `4403`, with the SQLSTATE and message) and answered with
+  `connection_ack`.  Each `subscribe` runs in a thread and a session of
+  its own, logged in again with the same proof (at most 64 at once; one
+  more is an `error`).  A subscription selects one root field of the
+  `Subscription` type — the query's fields — and is a live query
+  (§8.47): its statement `SUBSCRIBE`d, its result sent whole as `next`
+  at once and again after each commit that changes it (a commit that
+  leaves it as it was sends nothing), with the caller's privileges and
+  row-level security on every run.  A query or a mutation sent the same
+  way is answered once, `next` then `complete`.  A document that does
+  not validate is `error`; a refusal of the database's — a privilege
+  revoked, a table dropped, the role's login stopped — is a `next` with
+  its errors, then `complete`.  `complete` from the client stops one
+  (nothing more is sent for its id, checked as each message is sent);
+  `ping` is answered with `pong`.  What breaks the protocol closes the
+  connection with graphql-ws's codes: `4400` a message not understood,
+  `4401` a `subscribe` before `connection_ack`, `4409` an id already
+  running, `4429` a second `connection_init`.  A subscription sent over
+  HTTP is an error.  Measured (10,000 rows, a commit changing one of the
+  100 a subscription selects, to its last subscriber): 1.8 ms for 1
+  subscriber, 2.1 ms for 10, 4.5 ms for 100 — what its statement costs
+  over `ncp` too (its JSON is one row, run whole after each commit,
+  where the plain query is applied by key: 0.9, 1.0, 3.0 ms).
 - *One statement per request*: each root field a column of one row; a
   list `string_agg` over its rows in order, a relation a subquery
   correlated to its row — no N+1.  The JSON is written as text in the
