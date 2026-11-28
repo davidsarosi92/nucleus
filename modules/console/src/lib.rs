@@ -15,12 +15,13 @@
 //! certificate; the edition refuses to listen beyond loopback without it.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{IpAddr, TcpStream};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use nucleus_http_serve::{Limits, Request, read_request, reason};
 use nucleus_kv::Kv;
 use nucleus_server::transport::Stream;
 use nucleus_server::{Config, FrontEnd};
@@ -38,10 +39,6 @@ pub const MAX_ROWS: usize = 10_000;
 
 /// The most sessions kept at once; the least recently used gives way.
 pub const MAX_SESSIONS: usize = 64;
-
-/// A request's head and body, at most.
-const MAX_HEAD: usize = 16 << 10;
-const MAX_BODY: usize = 1 << 20;
 
 /// How long a connection may wait for its next request.
 const KEEP_ALIVE: Duration = Duration::from_secs(60);
@@ -103,7 +100,7 @@ impl FrontEnd for Console {
             tls,
         };
         loop {
-            let req = match read_request(&mut r) {
+            let req = match read_request(&mut r, Limits::default()) {
                 Ok(Some(req)) => req,
                 Ok(None) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -416,122 +413,6 @@ fn error_json(e: &nucleus_sql::ext::Error) -> Json {
     json!({ "code": e.code, "message": e.message, "hint": e.hint })
 }
 
-/// An HTTP request.
-struct Request {
-    method: String,
-    target: String,
-    version: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Request {
-    fn path(&self) -> &str {
-        self.target.split('?').next().unwrap_or("/")
-    }
-
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-
-    fn cookie(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-            .flat_map(|(_, v)| v.split(';'))
-            .filter_map(|c| c.trim().split_once('='))
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| v)
-    }
-
-    fn keep_alive(&self) -> bool {
-        let connection = self.header("connection").map(str::to_ascii_lowercase);
-        match self.version.as_str() {
-            "HTTP/1.1" => connection.as_deref() != Some("close"),
-            _ => connection.as_deref() == Some("keep-alive"),
-        }
-    }
-}
-
-fn bad(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, what.to_string())
-}
-
-/// The next request on a connection; `None` at its end.
-fn read_request(r: &mut impl BufRead) -> io::Result<Option<Request>> {
-    let mut head = Vec::new();
-    loop {
-        let before = head.len();
-        let n = r
-            .take((MAX_HEAD - head.len()) as u64 + 1)
-            .read_until(b'\n', &mut head)?;
-        if n == 0 {
-            if head.is_empty() {
-                return Ok(None);
-            }
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        if head.len() > MAX_HEAD {
-            return Err(bad("the request's head is too long"));
-        }
-        let line = &head[before..];
-        // A blank line ends the head (leading ones are skipped, RFC 9112 2.2).
-        if line == b"\r\n" || line == b"\n" {
-            if before == 0 {
-                head.clear();
-                continue;
-            }
-            break;
-        }
-    }
-    let head = std::str::from_utf8(&head).map_err(|_| bad("the request's head is not UTF-8"))?;
-    let mut lines = head.lines();
-    let mut first = lines.next().unwrap_or_default().split(' ');
-    let (Some(method), Some(target), Some(version), None) =
-        (first.next(), first.next(), first.next(), first.next())
-    else {
-        return Err(bad("a malformed request line"));
-    };
-    if !version.starts_with("HTTP/1.") {
-        return Err(bad("HTTP/1.x only"));
-    }
-    let mut headers = Vec::new();
-    for line in lines.filter(|l| !l.is_empty()) {
-        let (k, v) = line
-            .split_once(':')
-            .ok_or_else(|| bad("a malformed header"))?;
-        if k.is_empty() || k.contains(char::is_whitespace) {
-            return Err(bad("a malformed header"));
-        }
-        headers.push((k.to_string(), v.trim().to_string()));
-    }
-    let mut req = Request {
-        method: method.to_string(),
-        target: target.to_string(),
-        version: version.to_string(),
-        headers,
-        body: Vec::new(),
-    };
-    if req.header("transfer-encoding").is_some() {
-        return Err(bad("chunked bodies are not taken: send Content-Length"));
-    }
-    let length = match req.header("content-length") {
-        Some(l) => l
-            .parse::<usize>()
-            .map_err(|_| bad("a malformed Content-Length"))?,
-        None => 0,
-    };
-    if length > MAX_BODY {
-        return Err(bad("the request's body is too large"));
-    }
-    req.body = vec![0; length];
-    r.read_exact(&mut req.body)?;
-    Ok(Some(req))
-}
-
 /// A response.
 struct Reply {
     status: u16,
@@ -590,15 +471,7 @@ impl Reply {
 }
 
 fn respond(w: &mut impl Write, reply: &Reply, keep: bool) -> io::Result<()> {
-    let reason = match reply.status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        _ => "",
-    };
+    let reason = reason(reply.status);
     let mut head = format!(
         "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
@@ -618,50 +491,4 @@ fn respond(w: &mut impl Write, reply: &Reply, keep: bool) -> io::Result<()> {
     w.write_all(head.as_bytes())?;
     w.write_all(&reply.body)?;
     w.flush()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(text: &str) -> io::Result<Option<Request>> {
-        read_request(&mut BufReader::new(text.as_bytes()))
-    }
-
-    #[test]
-    fn requests_are_read() {
-        let r = parse(
-            "POST /api/query?x=1 HTTP/1.1\r\nHost: localhost:20036\r\nCookie: a=1; nucleus_console=abc\r\n\
-             Content-Length: 2\r\n\r\n{}",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!((r.method.as_str(), r.path()), ("POST", "/api/query"));
-        assert_eq!(r.cookie(COOKIE), Some("abc"));
-        assert_eq!(r.header("HOST"), Some("localhost:20036"));
-        assert_eq!(r.body, b"{}");
-        assert!(r.keep_alive());
-        assert!(parse("").unwrap().is_none());
-    }
-
-    #[test]
-    fn malformed_requests_are_refused() {
-        for text in [
-            "GET /\r\n\r\n",
-            "GET / HTTP/2\r\n\r\n",
-            "GET / HTTP/1.1\r\nno colon\r\n\r\n",
-            "GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
-            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
-        ] {
-            let e = parse(text).map(|_| ()).unwrap_err();
-            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{text:?}");
-        }
-        let long = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD));
-        assert!(parse(&long).is_err());
-        let big = format!(
-            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-            MAX_BODY + 1
-        );
-        assert!(parse(&big).is_err());
-    }
 }

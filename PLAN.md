@@ -301,6 +301,7 @@ are marked ✅.
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
 | | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
+| | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ⬜ |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ⬜ |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ⬜ |
@@ -15368,6 +15369,141 @@ subscriptions — `modules/graphql`, `modules/grpc` (a generic `Query` /
 `Subscribe` service and per-table services, `.proto` from `nc_catalog`)
 and `modules/rest` (a resource API from the catalog) — each mapped onto
 `ncp`.
+
+### §M16.6b — Front ends for the web and for services (D19, D20) ⬜
+
+The modules D19 and D20 decided: `ncp` where TCP cannot go, then GraphQL,
+REST and gRPC over the same sessions. Each is a module (principle 12)
+over `nucleus_server::FrontEnd` and `nucleus_sql::ext`, with the
+server's login, roles, row-level security and statement budgets
+(principle 11: no second protocol inside, no second set of rules).
+
+**Study (2026-11-28).**
+
+- *What exists.*
+  - The console (`modules/console`) speaks HTTP/1.1 to a browser with a
+    session per cookie; its request reader and replies are the pattern
+    for an HTTP front end.
+  - `nucleus_server::handle_native_stream` serves `ncp` over any byte
+    stream, and `Exchange` serves it sans-IO, a message at a time (the
+    WebAssembly edition).
+  - The JavaScript driver takes its transport from `setTransport`
+    (Node's TCP and TLS; the browser's engine in a worker): a
+    WebSocket is one more.
+  - Login: SCRAM-SHA-256 needs round trips; OAUTHBEARER (`modules/oidc`)
+    and PLAIN over TLS take one message.
+  - Live queries (§M16.6) and changefeeds (§M16.5) are SQL statements,
+    so whatever carries a statement carries them.
+- *Prior art.*
+  - `ncp` where TCP cannot go: Neon's serverless driver (Postgres's
+    protocol over a WebSocket, and queries over HTTP `fetch`), libSQL's
+    Hrana (over WebSocket and HTTP), PlanetScale's HTTP API. WebSocket:
+    RFC 6455.
+  - GraphQL: the specification (October 2021); pg_graphql and
+    PostGraphile (a schema from the catalog, a request compiled to one
+    SQL statement, so no N+1); Hasura (permissions, subscriptions over
+    live queries); the `graphql-transport-ws` protocol for
+    subscriptions.
+  - REST: PostgREST (resources from the catalog, filters in the query
+    string, embedding by foreign keys in one statement, OpenAPI).
+  - gRPC: the gRPC over HTTP/2 protocol, HTTP/2 (RFC 9113) and HPACK
+    (RFC 7541); server streams for changefeeds and live queries.
+- *Choices.*
+  - `modules/web`: `ncp` over WebSocket and over HTTP, one listener
+    (`--front-end web`, default `127.0.0.1:20039`).
+  - GraphQL and REST are modules over the same HTTP request reader. Each
+    request is compiled to SQL and run in a session logged in as its
+    caller, so permissions are the database's.
+  - gRPC needs HTTP/2. Whether that is a dependency (the `h2` crate and
+    an async runtime, in the module only) or a small synchronous HTTP/2
+    of its own is decided at P1, measured.
+  - The shared HTTP/1.1 reader leaves the console for a small crate the
+    modules share (`modules/http-serve`), so each does not carry a copy.
+
+**Steps.**
+
+- **W1 — `ncp` over WebSocket.**
+  - `modules/web` answers `GET /ncp` with `Upgrade: websocket` (RFC
+    6455). Binary messages carry the `ncp` byte stream both ways, into
+    the same server as TCP (`handle_native_stream`, with the client's
+    address and TLS), so login, SCRAM included, is unchanged.
+  - The JavaScript driver connects to `ws://` and `wss://` URLs with
+    the platform's `WebSocket` (browsers, Node 22, Deno, Bun).
+  - Tests: the Rust client over a WebSocket stream; the JavaScript
+    driver's suite over `ws://`; a page in headless Chrome; frames split
+    and joined at every byte; a mutation check.
+  - *Done (2026-11-28).*
+    - `modules/http-serve` (`nucleus-http-serve`): the console's HTTP
+      request reader moved here, and WebSocket (RFC 6455) written fresh —
+      `is_upgrade`, `accept`, `connect`, and `WebSocket` as whole
+      messages or as a byte stream of binary ones. Masks are checked,
+      pings answered, closes echoed, messages bounded (64 MiB).
+      `nucleus_crypto::sha1` for the handshake.
+    - `modules/web` (`nucleus-web`, `--web`, `127.0.0.1:20039`):
+      `GET /ncp` upgraded, then `handle_native_carried` (new in
+      `nucleus-server`: `ncp` over a stream a front end opened, with the
+      client's address and TLS). `426` without the upgrade, `404`
+      elsewhere. No origin check: the login is inside the protocol.
+    - The JavaScript driver: `ws://` and `wss://` URLs (`database`,
+      `token`, `timeout` as parameters), `openWebSocket`, through both
+      the Node and the browser entries.
+    - Tests: `http-serve`'s frames split at every size (1 byte to 1 MiB),
+      control frames, closes and refusals with RFC 6455's codes;
+      `modules/web/tests/websocket.rs` (the Rust client: SCRAM, a
+      transaction, 100 000 rows, a live query, a wrong password, other
+      requests); the JavaScript suite over `ws://` from both entries (25
+      tests; TLS, directory and socket ones skipped there); a page in
+      headless Chrome (`examples/browser/server.html`) logging in,
+      writing, and told of another connection's commit by a live query.
+      `scripts/driver-tests.sh` runs them. Mutation-checked: 9 mutants
+      of the frames and the handshake, all killed.
+    - Measured beside TCP on one machine (Rust client, 5000 point
+      queries, 100 000 rows best of five): a point query 29 µs either
+      way, 100 000 rows 18.6 ms against 18.2 ms, a login 12 ms either
+      way.
+- **W2 — `ncp` over HTTP, a request at a time.**
+  - `POST /ncp`: the body is `ncp` messages after login, the reply the
+    server's messages, run in a fresh session (`Exchange`), its
+    statements one transaction unless they say otherwise.
+  - The caller is named by `Authorization`: `Bearer` (OIDC, when the
+    server has it) or `Basic` (over TLS, or on loopback).
+  - The JavaScript driver's `http://` and `https://` URLs use `fetch`
+    for a connection without a session (no `SUBSCRIBE`, no
+    transaction across requests).
+  - Tests as W1's, plus a login refused, throttled and audited as over
+    TCP.
+- **G1 — GraphQL queries** (`modules/graphql`, `POST /graphql`).
+  - A parser of GraphQL's executable documents, written here.
+  - The schema read from `nc_catalog`: a type per table, its columns'
+    types, relations both ways by foreign keys, comments as
+    descriptions; introspection (`__schema`, `__type`).
+  - A request compiled to **one** SQL statement: filters, order,
+    limits, nested relations as subqueries building JSON. The reply is
+    the statement's one JSON value.
+  - Tests: answers checked against the same SQL; a depth and a cost
+    limit; the statement budget; row-level security.
+- **G2 — GraphQL mutations:** insert, update and delete by a filter,
+  returning the rows; a request's mutations in one transaction.
+- **G3 — GraphQL subscriptions:** `graphql-transport-ws` over a
+  WebSocket, each subscription a live query (§M16.6) whose result is
+  sent whole after each change.
+- **R1 — REST** (`modules/rest`): resources from the catalog,
+  PostgREST's query-string forms (`select`, `col=eq.v`, `order`,
+  `limit`, `offset`, embedding by foreign keys in one statement),
+  `POST`, `PATCH`, `DELETE`, an OpenAPI document from the catalog.
+- **R2 — REST changes:** `Accept: text/event-stream` on a resource
+  sends its live query's batches as server-sent events.
+- **P1 — gRPC** (`modules/grpc`): HTTP/2 (the decision above, measured);
+  a generic service: `Query` (a statement, its rows) and `Subscribe`
+  (a server stream of a live query's batches, or a changefeed's).
+- **P2 — gRPC per table:** a service per table, its `.proto` generated
+  from `nc_catalog` (`nucleus codegen --proto`), server reflection.
+- Each step: DOCS, the module's README and CHANGELOG, README, a mutation
+  check, and its cost measured beside `ncp`'s.
+
+**Done when:** a browser reaches nucleus over WebSocket and HTTP with the
+same login, and GraphQL, REST and gRPC clients query, write and
+subscribe with the database's permissions, each request one statement.
 
 ### §M16.7 — Sync: devices and a server ⬜
 

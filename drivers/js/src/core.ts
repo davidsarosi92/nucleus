@@ -478,6 +478,10 @@ export interface ConnectOptions {
    *  `"cache=64MB; sync=full"` (`cache`; `sync` `ordered` or `full`;
    *  `wal` `minimal` or `full`). */
   options?: string;
+  /** A server reached over WebSocket (the `web` front end): its URL,
+   *  `ws://host:20039/ncp` or `wss://…` — from a browser, Node 22+, Deno
+   *  or Bun.  `host`, `port` and `tls` are not used then. */
+  webSocket?: string;
 }
 
 // ------------------------------------------------------------------ values
@@ -890,6 +894,81 @@ export interface Socket {
 /** How `Client.connect` reaches a server (Node's sockets: index.ts). */
 let transport: ((options: ConnectOptions) => Promise<Socket>) | null = null;
 
+/** The nucleus protocol over a WebSocket to `url` (`ws://…/ncp`, the
+ * server's `web` front end, PLAN.md section M16.6b): its binary messages
+ * carry the protocol's bytes, as a TCP connection would.  The platform's
+ * `WebSocket` (a browser's, Node 22+'s, Deno's, Bun's).  Over `wss://` the
+ * connection counts as encrypted (a password a directory checks may be
+ * sent), with no channel binding: a page cannot see the certificate. */
+export function openWebSocket(url: string, timeoutMs = 10_000): Promise<Socket> {
+  const WS = (globalThis as { WebSocket?: new (url: string, protocol: string) => WebSocketLike }).WebSocket;
+  if (WS === undefined) return Promise.reject(new NucleusError("no WebSocket here: Node 22 or later, a browser, Deno or Bun"));
+  return new Promise<Socket>((resolve, reject) => {
+    const ws = new WS(url, "ncp");
+    ws.binaryType = "arraybuffer";
+    const on: { data: ((c: Buffer) => void)[]; error: ((e: Error) => void)[]; close: (() => void)[] } = {
+      data: [],
+      error: [],
+      close: [],
+    };
+    let open = false;
+    const timer = setTimeout(() => {
+      ws.close();
+      reject(new NucleusError(`cannot connect to ${url}: timed out`));
+    }, timeoutMs);
+    const socket: Socket = {
+      write(b: Uint8Array) {
+        ws.send(b);
+        return true;
+      },
+      end(b: Uint8Array, done: () => void) {
+        if (b.length > 0) ws.send(b);
+        ws.close(1000);
+        done();
+      },
+      destroy() {
+        ws.close();
+      },
+      on(event: "data" | "error" | "close", f: never) {
+        (on[event] as unknown[]).push(f);
+      },
+      once() {
+        // A write never waits (WebSocket buffers it): no "drain".
+      },
+      encrypted: url.startsWith("wss:"),
+    } as Socket;
+    ws.onopen = () => {
+      open = true;
+      clearTimeout(timer);
+      resolve(socket);
+    };
+    ws.onmessage = (e: { data: unknown }) => {
+      const chunk = Buffer.from(new Uint8Array(e.data as ArrayBuffer));
+      for (const f of on.data) f(chunk);
+    };
+    ws.onerror = () => {
+      if (!open) {
+        clearTimeout(timer);
+        reject(new NucleusError(`cannot connect to ${url}`));
+      } else for (const f of on.error) f(new NucleusError(`the WebSocket to ${url} failed`));
+    };
+    ws.onclose = () => {
+      if (open) for (const f of on.close) f();
+    };
+  });
+}
+
+/** What of a WebSocket the driver uses. */
+interface WebSocketLike {
+  binaryType: string;
+  send(b: Uint8Array): void;
+  close(code?: number): void;
+  onopen: (() => void) | null;
+  onmessage: ((e: { data: unknown }) => void) | null;
+  onerror: (() => void) | null;
+  onclose: (() => void) | null;
+}
+
 /** Sets how `Client.connect` reaches a server. */
 export function setTransport(t: (options: ConnectOptions) => Promise<Socket>): void {
   transport = t;
@@ -979,6 +1058,7 @@ export class Client {
   }
 
   static async connect(options: ConnectOptions = {}): Promise<Client> {
+    if (options.webSocket !== undefined) return Client.hello(await openWebSocket(options.webSocket, options.timeoutMs), options);
     if (transport === null) {
       throw new NucleusError("no network here: a browser reaches a database in the page (file:, :memory:), not a server");
     }
@@ -2572,6 +2652,24 @@ export function parseTarget(s: string): { file: string; options: string } | Conn
     if (path.startsWith("//")) path = path.slice(2);
     const options = [...new URLSearchParams(query)].map(([k, v]) => `${k}=${v}`).join("; ");
     return { file: decodeURIComponent(path), options };
+  }
+  if (s.startsWith("ws://") || s.startsWith("wss://")) {
+    // ws://user:password@host:port/ncp?database=…&token=…&timeout=…
+    const u = new URL(s);
+    const o: ConnectOptions = {};
+    if (u.username) o.user = decodeURIComponent(u.username);
+    if (u.password) o.password = decodeURIComponent(u.password);
+    for (const [k, v] of u.searchParams) {
+      if (k === "database") o.database = v;
+      else if (k === "token") o.token = v;
+      else if (k === "timeout") o.timeoutMs = Number(v) * 1000;
+      else throw new NucleusError(`unknown connection option ${k}`);
+    }
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    o.webSocket = u.toString();
+    return o;
   }
   if (!s.startsWith("nucleus://")) throw new NucleusError(`not a connection string: ${s}`);
   const u = new URL(s);

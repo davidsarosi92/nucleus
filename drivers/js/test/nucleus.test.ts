@@ -3,7 +3,9 @@
 // NUCLEUS_URL, whatever that connection string names: "file:<dir>" runs
 // the same tests on a database in this process (the embedded edition);
 // "wasm:file:<name>" or "wasm::memory:" on the edition in WebAssembly,
-// through the browser's entry (its storage in NUCLEUS_POOL).
+// through the browser's entry (its storage in NUCLEUS_POOL);
+// "ws://nucleus:nucleus@127.0.0.1:20039/ncp" a server's `web` front end,
+// over a WebSocket ("wasm:ws://…": through the browser's entry).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -21,12 +23,15 @@ const given = process.env.NUCLEUS_URL;
 const wasm = given?.startsWith("wasm:") === true;
 const url = wasm ? given!.slice(5) : given;
 const connectTo = (wasm ? (await import("../src/browser.ts")).connect : connectNode) as typeof connectNode;
-const embedded = url !== undefined && !url.startsWith("nucleus://");
+// A server is reached over TCP (nucleus://) or a WebSocket (ws://, wss://).
+const embedded = url !== undefined && !/^(nucleus|wss?):\/\//.test(url);
 const connect = (o: ConnectOptions) => {
   if (url === undefined) return connectTo(o);
   const { host: _host, port: _port, ...rest } = o;
   return connectTo(url, rest);
 };
+// Over a WebSocket, TLS is the URL's (wss://) and there is no socket path.
+const overWebSocket = url !== undefined && /^wss?:\/\//.test(url) && "over a WebSocket (TLS is wss://)";
 // Logins: a database in the process has none.
 const loginSkip = embedded && "a database in the process has no login";
 const table = () => `js_${randomBytes(4).toString("hex")}`;
@@ -685,7 +690,7 @@ test("authentication", { skip: loginSkip }, async () => {
   await assert.rejects(connect({ ...options, password: "wrong" }), (e: NucleusError) => e.code === "28P01");
 });
 
-test("directory", { skip: loginSkip || (process.env.NUCLEUS_LDAP_USER === undefined && "the server has no directory") }, async () => {
+test("directory", { skip: loginSkip || overWebSocket || (process.env.NUCLEUS_LDAP_USER === undefined && "the server has no directory") }, async () => {
   const user = process.env.NUCLEUS_LDAP_USER as string;
   const password = process.env.NUCLEUS_LDAP_PASSWORD as string;
   const tlsCa = process.env.NUCLEUS_TLS_CA as string;
@@ -704,7 +709,7 @@ test("token", { skip: loginSkip || (process.env.NUCLEUS_TOKEN === undefined && "
   await assert.rejects(connect({ ...options, token: "not.a.token" }), (e: NucleusError) => e.code === "28000");
 });
 
-test("tls", { skip: loginSkip || (process.env.NUCLEUS_TLS_CA === undefined && "the server has no TLS") }, async () => {
+test("tls", { skip: loginSkip || overWebSocket || (process.env.NUCLEUS_TLS_CA === undefined && "the server has no TLS") }, async () => {
   const ca = process.env.NUCLEUS_TLS_CA as string;
   const db = await connect({ ...options, tlsCa: ca });
   assert.equal((await db.query("SELECT 'over tls'")).rows[0][0], "over tls");
@@ -728,7 +733,7 @@ test("tls", { skip: loginSkip || (process.env.NUCLEUS_TLS_CA === undefined && "t
   }
 });
 
-test("a Unix socket", { skip: loginSkip || (process.env.NUCLEUS_SOCKET === undefined && "the server has no socket") }, async () => {
+test("a Unix socket", { skip: loginSkip || overWebSocket || (process.env.NUCLEUS_SOCKET === undefined && "the server has no socket") }, async () => {
   const path = process.env.NUCLEUS_SOCKET as string;
   const db = await connect({ ...options, host: path });
   assert.equal((await db.query("SELECT 'by the socket'")).rows[0][0], "by the socket");

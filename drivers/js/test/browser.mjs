@@ -2,6 +2,9 @@
 // repository, opens examples/browser/index.html in headless Chrome, and
 // checks that its database persists — across a reload, a reload with the
 // database left open, and a restart of the browser on the same profile.
+// Given NUCLEUS_WS (a server's `web` front end, ws://…/ncp), it also opens
+// examples/browser/server.html: the page reaches the server over a
+// WebSocket, writes, and a live query is told of the write (§M16.6b W1).
 //
 //   drivers/js/wasm/build.sh && (cd drivers/js && npx tsc)
 //   node drivers/js/test/browser.mjs            # the test
@@ -130,6 +133,13 @@ async function main() {
     await new Promise((r) => s.chrome.on("exit", r));
     s = await launch(profile);
     expect(await visit(s, page), 5, "after the browser restarted");
+    if (process.env.NUCLEUS_WS) {
+      const remote = page.replace("index.html", `server.html?url=${encodeURIComponent(process.env.NUCLEUS_WS)}`);
+      const first = await visit(s, remote);
+      const second = await visit(s, remote);
+      if (second[0] !== first[0] + 1) throw new Error(`a server over a WebSocket: visits ${first[0]}, then ${second[0]}`);
+      console.log(`ok - a server over a WebSocket, a live query told of a commit: visit ${second[0]} (${second[1]} ms from the page's start)`);
+    }
     s.close();
     await new Promise((r) => s.chrome.on("exit", r));
   } finally {

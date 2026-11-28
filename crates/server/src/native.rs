@@ -326,6 +326,21 @@ pub fn handle_stream(
     serve(stream, kv, config, id, None, None)
 }
 
+/// Serves one client over a byte stream a front end opened — `ncp`
+/// carried in another protocol (WebSocket, `modules/web`) — with the
+/// client's address and the TLS it came over, for the login's throttle,
+/// its audit and SCRAM's channel binding.
+pub fn handle_carried(
+    stream: Box<dyn crate::Stream>,
+    kv: Arc<dyn Kv>,
+    config: &Config,
+    id: u32,
+    peer: Option<std::net::IpAddr>,
+    tls_info: Option<crate::TlsInfo>,
+) -> io::Result<()> {
+    serve(stream, kv, config, id, peer, tls_info)
+}
+
 fn serve(
     stream: Box<dyn crate::Stream>,
     kv: Arc<dyn Kv>,

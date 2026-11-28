@@ -11,6 +11,7 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LIC
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
+nucleus-http-serve = { version = "0.1.0", path = "../http-serve" }
 nucleus-kv = { version = "0.1.0", path = "../../crates/kv" }
 nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
 nucleus-server = { version = "0.1.0", path = "../../crates/server" }

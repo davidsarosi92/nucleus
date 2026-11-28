@@ -18,8 +18,10 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # What a module may depend on: the public API crates (and the test kit
-# and the platform, for its tests on the simulation).
+# and the platform, for its tests on the simulation; and the crypto
+# primitives, dependency-free, which the client uses too).
 PUBLIC = {
+    "nucleus-crypto",
     "nucleus-kv",
     "nucleus-sql",
     "nucleus-server",

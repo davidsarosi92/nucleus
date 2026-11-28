@@ -8453,7 +8453,8 @@ is the query's at that commit, and each batch after it as before.
 
 ```
 nucleus server <dir> [--listen <addr:port>] [--socket <path>] [--pg-compat [<addr:port>]]
-                     [--mongo-compat [<addr:port>]] [--console [<addr:port>]] [--front-end <name> [<addr:port>]]
+                     [--mongo-compat [<addr:port>]] [--console [<addr:port>]] [--web [<addr:port>]]
+                     [--front-end <name> [<addr:port>]]
                      [--metrics [<addr:port>]] [--otlp <endpoint>]
                      [--user <name>] [--password <pw>] [--no-auth] [--log-queries]
                      [--sync ordered|full] [--wal minimal|full] [--cache <size>]
@@ -9150,6 +9151,22 @@ later steps.  `Config::registry` is what sessions have (the
 built-ins by default; a custom build adds its modules —
 `Config::with_registry`); pg-compat's front end adds its module on top.
 
+**The nucleus protocol over WebSocket** (`modules/web`, §M16.6b W1):
+`--web` (`--front-end web`, default `127.0.0.1:20039`) answers `GET
+/ncp` with `Upgrade: websocket` (RFC 6455; the subprotocol `ncp` named
+when offered) and carries `ncp`'s bytes in binary messages both ways,
+into the server TCP clients reach (`handle_native_carried`, with the
+client's address and the TLS it came over): the same Hello, SCRAM login
+(without channel binding — a page cannot see the certificate), tokens,
+roles, budgets and live queries.  For browsers and the serverless and
+edge runtimes without TCP; the JavaScript driver connects to
+`ws://user:pw@host:20039/ncp` and `wss://` (§11).  No origin is checked:
+the login is inside the protocol, never a cookie.  `/ncp` without the
+upgrade is `426`, other paths `404`.  The HTTP request reader and the
+WebSocket frames are `nucleus-http-serve`'s (`modules/http-serve`),
+shared with the console.  Measured beside TCP on one machine: a point
+query 29 µs either way, 100,000 rows 18.6 ms against 18.2 ms.
+
 **The web console** (`modules/console`, §M14.17 E3): `--console`
 (`--front-end console`, default `127.0.0.1:20036`) serves a page to
 browse the tables, run SQL, see `EXPLAIN` / `EXPLAIN ANALYZE` drawn as a
@@ -9768,6 +9785,11 @@ and Deno load Node-API addons too (CI runs the example under both).  Both driver
 `"nucleus://user:password@host:port/database?tls=true&tls_ca=…"` for a
 server, so a program moves between the two by its connection string
 alone (`examples/python/anywhere.py`, `examples/js/anywhere.ts`).
+JavaScript also takes `"ws://user:password@host:20039/ncp?database=…"`
+(or `wss://`): a server's `web` front end over the platform's WebSocket
+(§9; `openWebSocket`, `ConnectOptions.webSocket`) — in Node 22+, Deno,
+Bun, and through the browser's entry, where it is the only way to a
+server.
 
 **In the browser (the edition in WebAssembly, §M14.23).**  The embedded
 edition builds for `wasm32-wasip1` without the model modules

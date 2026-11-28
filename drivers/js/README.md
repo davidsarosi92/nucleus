@@ -73,6 +73,7 @@ const db = await connect("file:app.db");             // directory app.db, made i
 const mem = await connect(":memory:", { options: "cache=64MB" });
 const srv = await connect("nucleus://nucleus:nucleus@127.0.0.1:20035/nucleus?tls=true");
 const local = await connect({ host: "/tmp/nucleus.sock" }); // a server's Unix socket (nucleus server --socket)
+const web = await connect("ws://nucleus:nucleus@127.0.0.1:20039/ncp"); // over a WebSocket (nucleus server --web)
 
 const shared = Database.open(":memory:");            // several sessions on one
 const a = await shared.connect(), b = await shared.connect({ user: "app" });
@@ -108,13 +109,23 @@ the calling thread (in Node the storage is a directory of files,
 time.  The engine is `wasm/nucleus.wasm` (7.1 MB, 1.65 MB with brotli),
 built by `wasm/build.sh` (`rustup target add wasm32-wasip1`); `connect`'s
 options `wasm`, `pool` and `worker` say where they are if not beside
-the package.  What differs: no server (`nucleus://` is refused there), no
-login, no embedding models; a `COPY`'s data goes with the `COPY` (the
+the package.  What differs: a server only over a WebSocket (`ws://` or
+`wss://…/ncp`, the server's `--web`; `nucleus://` is refused there), no
+login in the page's own database, no embedding models; a `COPY`'s data goes with the `COPY` (the
 client does this: `copy` and `load` work as elsewhere, the data held in
 memory first), and a statement runs through — a stream reads a result
 the engine has produced whole, at most 256 MB of it.
 `examples/browser/index.html` is a page that keeps its visits;
-`test/browser.mjs` runs it in headless Chrome across reloads.
+`examples/browser/server.html` reaches a server over a WebSocket and is
+told of a commit by a live query; `test/browser.mjs` runs both in
+headless Chrome.
+
+**Over a WebSocket.**  `ws://user:password@host:20039/ncp?database=…`
+(or `wss://`, TLS) reaches a server's `web` front end (`nucleus server
+--web`) from a browser, Node 22+, Deno or Bun: the nucleus protocol's
+bytes in binary messages, the same login (SCRAM, or `token=`), queries,
+transactions, streams and live queries as over TCP.  Over `wss://` there
+is no channel binding (a page cannot see the certificate).
 
 ## Encrypted columns
 

@@ -32,6 +32,7 @@ use nucleus_kv::Kv;
 
 pub use native::Exchange;
 pub use native::handle as handle_native;
+pub use native::handle_carried as handle_native_carried;
 pub use native::handle_stream as handle_native_stream;
 /// SCRAM-SHA-256 (RFC 5802 / 7677), for front ends and their clients.
 pub use nucleus_crypto::{ScramClient, ScramError, ScramServer};

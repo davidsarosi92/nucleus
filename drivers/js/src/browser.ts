@@ -8,7 +8,10 @@
 //   const db = await connect("file:app.db");   // kept in OPFS: survives reloads
 //   const mem = await connect(":memory:");     // gone with the page
 //
-// A browser cannot reach a server over TCP: `nucleus://` is refused here.
+// A browser cannot reach a server over TCP: `nucleus://` is refused here;
+// a server's `web` front end is reached over a WebSocket:
+//
+//   const db = await connect("wss://user:pw@db.example.com:20039/ncp");
 
 import { Buffer } from "./bytes.ts";
 import { Client, NucleusError, parseTarget } from "./core.ts";
@@ -326,9 +329,14 @@ export class Database {
  * same strings, and the same client, as on a server's machine.
  */
 export async function connect(target: string | ConnectOptions = ":memory:", options: ConnectOptions & Settings = {}): Promise<Client> {
-  const t = typeof target === "string" ? parseTarget(target) : null;
-  if (t === null || !("file" in t)) {
-    throw new NucleusError("a browser reaches a database in the page (file:, :memory:), not a server");
+  const t = typeof target === "string" ? parseTarget(target) : target;
+  if (!("file" in t)) {
+    // A server, over a WebSocket (ws://…/ncp, wss://…).
+    const o = { ...t, ...options };
+    if (o.webSocket === undefined) {
+      throw new NucleusError("a browser reaches a server over a WebSocket (ws://…/ncp) or a database in the page (file:, :memory:)");
+    }
+    return Client.connect(o);
   }
   const { wasm, pool, slots, worker, ...rest } = options;
   const settings: Settings = Object.fromEntries(

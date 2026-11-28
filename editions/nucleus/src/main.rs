@@ -57,7 +57,7 @@ usage:
                                     --allow-writes); --memory: remember, recall,
                                     forget
   nucleus server <dir> [--listen <addr:port>] [--socket <path>] [--pg-compat [<addr:port>]] [--mongo-compat [<addr:port>]]
-                     [--console [<addr:port>]]
+                     [--console [<addr:port>]] [--web [<addr:port>]]
                      [--front-end <name> [<addr:port>]] [--metrics [<addr:port>]] [--otlp <url>]
                      [--user <name>] [--password <pw> (or NUCLEUS_PASSWORD)] [--no-auth] [--log-queries]
                      [--tls-cert <pem file> --tls-key <pem file> [--tls-client-ca <pem file>]]
@@ -86,7 +86,10 @@ usage:
                                     for mongosh and MongoDB's drivers (default
                                     127.0.0.1:27017), with --console a web console
                                     (default 127.0.0.1:20036; beyond loopback
-                                    over TLS only), with --metrics Prometheus's
+                                    over TLS only), with --web the nucleus
+                                    protocol over WebSocket for browsers and
+                                    edge runtimes (ws://…/ncp; default
+                                    127.0.0.1:20039), with --metrics Prometheus's
                                     GET /metrics and the health checks
                                     /health/live and /health/ready (default
                                     127.0.0.1:20037; beyond loopback over TLS

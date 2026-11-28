@@ -531,6 +531,7 @@ dependencies = [
  "nucleus-sql",
  "nucleus-tls",
  "nucleus-vault-transit",
+ "nucleus-web",
  "serde_json",
 ]
 
@@ -551,6 +552,7 @@ dependencies = [
 name = "nucleus-console"
 version = "0.1.0"
 dependencies = [
+ "nucleus-http-serve",
  "nucleus-kv",
  "nucleus-platform",
  "nucleus-server",
@@ -638,6 +640,13 @@ version = "0.1.0"
 dependencies = [
  "rustls",
  "webpki-roots",
+]
+
+[[package]]
+name = "nucleus-http-serve"
+version = "0.1.0"
+dependencies = [
+ "nucleus-crypto",
 ]
 
 [[package]]
@@ -850,6 +859,18 @@ dependencies = [
  "nucleus-server",
  "nucleus-sql",
  "serde_json",
+]
+
+[[package]]
+name = "nucleus-web"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-http-serve",
+ "nucleus-kv",
+ "nucleus-platform",
+ "nucleus-server",
+ "nucleus-sql",
 ]
 
 [[package]]

@@ -1,8 +1,9 @@
 //! `nucleus server`: the front ends a command line names — the nucleus
 //! protocol by default, PostgreSQL compatibility (the `pg-compat` module,
 //! which this edition includes) and MongoDB's (`mongo-compat`) on request,
-//! and the sample protocol adapter (`--front-end ndjson`, newline-delimited
-//! JSON onto streams); TLS (the `tls` module) for clients that ask, given a
+//! the sample protocol adapter (`--front-end ndjson`, newline-delimited
+//! JSON onto streams), and the nucleus protocol over WebSocket (`--web`,
+//! the `web` module); TLS (the `tls` module) for clients that ask, given a
 //! certificate and its key.
 
 use std::net::TcpListener;
@@ -22,6 +23,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     fronts.add(Arc::new(nucleus_mongo_compat::Mongo))?;
     fronts.add(Arc::new(nucleus_ndjson::Ndjson))?;
     fronts.add(Arc::new(nucleus_console::Console::new()))?;
+    fronts.add(Arc::new(nucleus_web::Web))?;
     // (front end, address): ncp always, on `--listen`'s address.
     let mut listen: Option<String> = None;
     let mut extra: Vec<(String, Option<String>)> = Vec::new();
@@ -72,6 +74,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--pg-compat" => extra.push(("pg".into(), addr(&mut rest))),
             "--mongo-compat" => extra.push(("mongo".into(), addr(&mut rest))),
             "--console" => extra.push(("console".into(), addr(&mut rest))),
+            "--web" => extra.push(("web".into(), addr(&mut rest))),
             "--otlp" => otlp = Some(rest.next().ok_or("--otlp needs an endpoint")?.clone()),
             "--metrics" => {
                 metrics =
@@ -499,6 +502,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "ncp" => "nucleus protocol",
                 "pg" => "PostgreSQL compatibility",
                 "console" => "web console",
+                "web" => "nucleus protocol over WebSocket",
                 other => other,
             };
             l.local_addr()
@@ -559,6 +563,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 } else {
                     "http"
                 }
+            )),
+            "web" => Some(format!(
+                "{}://{a}/ncp (the nucleus protocol over WebSocket)",
+                if config.tls.is_some() { "wss" } else { "ws" }
             )),
             "pg" => Some(format!(
                 "psql -h {} -p {} -U {shown_user}",

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Its HTTP request reader is `nucleus-http-serve`'s, shared with the other
+  front-end modules.
 - The page takes a backend (`nucleusConsole.start(backend, {title, tour})`)
   and a guided tour, so the playground (PLAN.md §M14.17 E4) runs it on
   the engine in WebAssembly; `ANALYZE QUERY`'s findings are shown as

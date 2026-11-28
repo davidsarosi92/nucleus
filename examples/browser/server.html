@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nucleus from a browser</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 40rem; padding: 0 1rem; }
+  pre { background: #f4f4f4; padding: 1rem; border-radius: 6px; }
+</style>
+<h1>nucleus from a browser</h1>
+<p>A server reached from this page (PLAN.md §M16.6b W1): the nucleus
+protocol over a WebSocket to the server's <code>web</code> front end
+(<code>nucleus server ./db --web</code>), with the server's own login.
+The same <code>connect</code> and queries as anywhere; only the
+connection string says where.  A live query is told of another
+connection's commit.</p>
+<pre id="out">connecting…</pre>
+<script type="module">
+  // Served from the repository's root (`node drivers/js/test/browser.mjs
+  // --serve`); a package's user imports "nucleus-db".
+  import { connect } from "../../drivers/js/dist/browser.js";
+
+  const out = document.getElementById("out");
+  const url = new URLSearchParams(location.search).get("url") ?? "ws://nucleus:nucleus@127.0.0.1:20039/ncp";
+  window.done = (async () => {
+    const db = await connect(url);
+    await db.query("CREATE TABLE IF NOT EXISTS web_visits (n INT PRIMARY KEY, at TIMESTAMPTZ NOT NULL)");
+    // Told of each visit another connection makes.
+    const live = await db.subscribe("SELECT count(*) FROM web_visits");
+    const before = Number(live.rows[0][0]);
+    const other = await connect(url);
+    const { rows } = await other.query(
+      "INSERT INTO web_visits SELECT coalesce(max(n), 0) + 1, now() FROM web_visits RETURNING n");
+    await other.close();
+    const batch = await live.changes(5000);
+    const after = Number(live.rows[0][0]);
+    if (batch.length !== 2 || after !== before + 1) throw new Error(`the live query saw ${JSON.stringify(batch)}`);
+    await live.close();
+    window.ms = Math.round(performance.now());
+    const n = Number(rows[0][0]);
+    out.textContent = `visit ${n} (${window.ms} ms); the live count went ${before} → ${after}`;
+    await db.close();
+    return n;
+  })().catch((e) => {
+    out.textContent = `failed: ${e.message}`;
+    throw e;
+  });
+</script>

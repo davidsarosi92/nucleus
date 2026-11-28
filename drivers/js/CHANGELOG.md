@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A server over a WebSocket (nucleus PLAN.md §M16.6b W1):
+  `connect("ws://user:pw@host:20039/ncp")` or `wss://` — the server's
+  `web` front end, from a browser, Node 22+, Deno or Bun (the platform's
+  `WebSocket`); `ConnectOptions.webSocket`; `openWebSocket(url)`.  The
+  browser's entry takes these URLs too.
 - Live queries (nucleus PLAN.md §M16.6 S3): `db.subscribe(sql, params)`
   → `Subscription` — `rows` (the result, kept on this side), `records()`,
   `at`, `changes(timeoutMs)` (the next batch as `{diff, row}`, applied),

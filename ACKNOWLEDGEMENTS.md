@@ -170,6 +170,7 @@ checked against.
 
 ## Wire protocol, drivers and compatibility
 
+- **Neon's serverless driver and libSQL's Hrana (their documentation); RFC 6455 (WebSocket); FIPS 180-4 (SHA-1)** — a database's own protocol carried unchanged in a WebSocket's binary messages, so browsers and edge runtimes reach the server with the same login and sessions. Written fresh in `nucleus-http-serve` (`websocket`), `nucleus-web` and the JavaScript driver's `openWebSocket`; SHA-1 for the handshake in `nucleus_crypto::sha1`. §M16.6b W1.
 - **PostgreSQL's protocol v3 and catalogs** — an optional compatibility module only. §M12; D13/D14.
 - **libpq 14's pipeline mode; Redis's reply gathering** — pipelining. §M14.20 W8.
 - **Oracle prefetch / JDBC fetch size** — rows read ahead while the client fetches. §M14.20 W8.
