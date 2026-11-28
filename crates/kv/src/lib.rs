@@ -41,7 +41,9 @@ pub use nucleus_storage::scan;
 /// (PLAN.md §M14.30 K3f).
 pub use nucleus_storage::store::RESEAL_BATCH;
 pub use nucleus_txn::mvcc::unescape_onto;
-pub use nucleus_txn::{Chunk, Fill, Isolation, Timestamp, WriteWatch, stream_key};
+pub use nucleus_txn::{
+    Chunk, Fill, Isolation, Timestamp, WRITTEN_KEYS, WriteWatch, WrittenKeys, stream_key,
+};
 
 /// Errors of the KV contract.
 #[derive(Debug)]
@@ -581,6 +583,20 @@ pub trait Kv: Send + Sync {
     /// query re-runs on.  `None` (the default) from a store that cannot.
     fn watch_writes(&self, ranges: Vec<(Vec<u8>, Vec<u8>)>) -> Option<WriteWatch> {
         let _ = ranges;
+        None
+    }
+
+    /// [`watch_writes`](Self::watch_writes), keeping the keys each commit
+    /// writes within `keys` (`nucleus_txn::Engine::watch_writes_keyed`;
+    /// PLAN.md §M16.6 S4): what a live query over one table applies
+    /// instead of running whole.
+    fn watch_writes_keyed(
+        &self,
+        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        keys: (Vec<u8>, Vec<u8>),
+        ignored: (Vec<u8>, Vec<u8>),
+    ) -> Option<WriteWatch> {
+        let _ = (ranges, keys, ignored);
         None
     }
 
@@ -1617,6 +1633,15 @@ impl Kv for Database {
 
     fn watch_writes(&self, ranges: Vec<(Vec<u8>, Vec<u8>)>) -> Option<WriteWatch> {
         Some(self.engine.watch_writes(ranges))
+    }
+
+    fn watch_writes_keyed(
+        &self,
+        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        keys: (Vec<u8>, Vec<u8>),
+        ignored: (Vec<u8>, Vec<u8>),
+    ) -> Option<WriteWatch> {
+        Some(self.engine.watch_writes_keyed(ranges, keys, ignored))
     }
 
     fn write_watches(&self) -> usize {

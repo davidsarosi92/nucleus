@@ -400,6 +400,11 @@ pub fn with_presented<T>(p: &Arc<Presented>, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Whether the running statement's session presented any subject's key.
+pub(crate) fn presenting() -> bool {
+    PRESENTED.with(|c| c.borrow().as_ref().is_some_and(|p| !p.is_empty()))
+}
+
 /// How a row whose key its user holds reads when the user has not
 /// presented it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

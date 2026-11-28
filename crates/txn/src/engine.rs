@@ -652,6 +652,34 @@ impl Drop for Mirror {
 struct WriteSlot {
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     last: AtomicU64,
+    /// The keys written, where the watch keeps them
+    /// ([`Engine::watch_writes_keyed`]).
+    written: Option<Mutex<Written>>,
+}
+
+/// The most keys a keyed watch keeps: past them, its commits' keys are
+/// lost (a live query runs whole).
+pub const WRITTEN_KEYS: usize = 4096;
+
+/// What a keyed watch keeps of its commits: the keys each wrote within
+/// one range, and the newest commit whose writes it does not know key by
+/// key (one that wrote its other ranges, spilled, filled a fresh range,
+/// appended to a stream, or came past [`WRITTEN_KEYS`]).
+struct Written {
+    keys: (Vec<u8>, Vec<u8>),
+    ignored: (Vec<u8>, Vec<u8>),
+    by_commit: std::collections::VecDeque<(u64, Vec<u8>)>,
+    lost: u64,
+}
+
+/// The keys commits wrote ([`WriteWatch::written`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum WrittenKeys {
+    /// Each key written in the commits asked of (the same key once per
+    /// commit), in commit order.
+    Keys(Vec<Vec<u8>>),
+    /// One of those commits is not known key by key.
+    Lost,
 }
 
 /// Commits that write some key ranges, waited on ([`Engine::watch_writes`];
@@ -672,6 +700,33 @@ impl std::fmt::Debug for WriteWatch {
 }
 
 impl WriteWatch {
+    /// The keys within its keyed range written by the commits after
+    /// `after` up to `upto` (snapshots' timestamps: what one at `upto`
+    /// sees and one at `after` did not), forgetting those up to `upto`;
+    /// [`WrittenKeys::Lost`] where one of those commits is not known key
+    /// by key, or the watch keeps no keys.
+    pub fn written(&self, after: Timestamp, upto: Timestamp) -> WrittenKeys {
+        let Some(w) = &self.slot.written else {
+            return WrittenKeys::Lost;
+        };
+        let mut w = lock(w);
+        let lost = w.lost > after.0;
+        let mut keys = Vec::new();
+        while let Some((ts, _)) = w.by_commit.front()
+            && *ts <= upto.0
+        {
+            let (ts, key) = w.by_commit.pop_front().expect("a front");
+            if ts > after.0 {
+                keys.push(key);
+            }
+        }
+        if lost {
+            WrittenKeys::Lost
+        } else {
+            WrittenKeys::Keys(keys)
+        }
+    }
+
     /// The newest commit known to have written one of its ranges — at
     /// first, the newest commit when it began (what happened before is
     /// not known): a snapshot at this timestamp or later sees it.
@@ -1049,10 +1104,48 @@ impl Engine {
     /// this sees, a commit it did not see marks the watch past the
     /// snapshot.  A commit pays one atomic read while no watch lives.
     pub fn watch_writes(&self, ranges: Vec<(Vec<u8>, Vec<u8>)>) -> WriteWatch {
+        self.watch_slot(ranges, None)
+    }
+
+    /// [`watch_writes`](Self::watch_writes), keeping the keys each commit
+    /// writes within `keys` (`[start, end)`, inside one of the ranges)
+    /// for [`WriteWatch::written`] — a live query applying a table's
+    /// written rows instead of running whole (PLAN.md §M16.6 S4).  Writes
+    /// within `ignored` and not `keys` (the table's other indexes) are
+    /// not kept; a commit writing elsewhere in the ranges is lost key by
+    /// key.
+    pub fn watch_writes_keyed(
+        &self,
+        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        keys: (Vec<u8>, Vec<u8>),
+        ignored: (Vec<u8>, Vec<u8>),
+    ) -> WriteWatch {
+        self.watch_slot(
+            ranges,
+            Some(Mutex::new(Written {
+                keys,
+                ignored,
+                by_commit: std::collections::VecDeque::new(),
+                // Set when it begins: the commits before are not known key
+                // by key.
+                lost: 0,
+            })),
+        )
+    }
+
+    fn watch_slot(
+        &self,
+        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        written: Option<Mutex<Written>>,
+    ) -> WriteWatch {
         let last = lock(&self.inner.commit);
+        if let Some(w) = &written {
+            lock(w).lost = *last;
+        }
         let slot = Arc::new(WriteSlot {
             ranges,
             last: AtomicU64::new(*last),
+            written,
         });
         let mut all = write(&self.inner.write_watches);
         let mut list = all.as_ref().clone();
@@ -3057,6 +3150,40 @@ impl Transaction {
                 .any(|f| f.start.as_slice() < e && s < f.end.as_slice())
     }
 
+    /// Keeps this commit's (`ts`) keys within a keyed watch's range, or
+    /// notes it lost key by key: where it wrote other than in memory (it
+    /// spilled, filled a fresh range, `appended` to a stream), elsewhere
+    /// in the watch's `ranges`, or past [`WRITTEN_KEYS`].
+    fn note_written(
+        &self,
+        w: &mut Written,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+        ts: u64,
+        appended: bool,
+    ) {
+        if self.spilled.is_some() || !self.fresh.is_empty() || appended {
+            w.lost = ts;
+            return;
+        }
+        let within = |k: &[u8], (s, e): &(Vec<u8>, Vec<u8>)| s.as_slice() <= k && k < e.as_slice();
+        for range in ranges {
+            for (key, _) in self
+                .writes
+                .range(Bound::Included(&range.0), Bound::Excluded(&range.1))
+            {
+                if within(key, &w.keys) {
+                    w.by_commit.push_back((ts, key.clone()));
+                } else if !within(key, &w.ignored) {
+                    w.lost = ts;
+                }
+            }
+        }
+        if w.by_commit.len() > WRITTEN_KEYS {
+            w.by_commit.clear();
+            w.lost = ts;
+        }
+    }
+
     /// The watches of writes ([`Engine::watch_writes`]) whose ranges this
     /// commit writes — its keys, or what it `appended` to streams.  Under
     /// the commit lock.
@@ -3863,6 +3990,13 @@ impl Transaction {
                     &Collect { wm, intents },
                 )?
             };
+            // Before the commit is visible: a snapshot that sees it finds
+            // its keys.
+            for w in &hit {
+                if let Some(written) = &w.written {
+                    self.note_written(&mut lock(written), &w.ranges, ts, !appended.is_empty());
+                }
+            }
             *last = ts;
             if !appended.is_empty() {
                 let mut lasts = lock(&engine.stream_last);

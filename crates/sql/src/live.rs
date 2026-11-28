@@ -11,20 +11,39 @@
 //! and a +1 at the same `nc_ts`); prior art: Materialize's `SUBSCRIBE`
 //! (`mz_timestamp`, `mz_diff`), Convex's invalidation by read set.  No
 //! transaction is held while it waits.
+//!
+//! Subscriptions to the same query with the same parameters, by the same
+//! identity in the same database, share their runs (S4; Hasura's
+//! multiplexing): after a commit, the first to look runs the query, and
+//! the others take its result — and its batch, where they held the result
+//! it started from — when it is as new as what they wait for.
+//!
+//! A query over one table's rows, each output row of one table row
+//! (filters, policies, a projection: no aggregate, `DISTINCT`, limit,
+//! join or subquery), keeps its result by the rows' keys, and its watch
+//! the keys commits write (`Kv::watch_writes_keyed`): after a commit it
+//! reads those rows alone and runs its filters and projection on them —
+//! not the whole query (S4).  Where a commit is not known key by key (the
+//! catalog changed, too many keys, a bulk load) it runs whole.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasher;
+use std::ops::ControlFlow;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
-use nucleus_kv::{Kv, KvTxn, TxnOptions, WriteWatch};
+use nucleus_kv::{Kv, KvTxn, Timestamp, TxnOptions, WriteWatch, WrittenKeys};
 
-use crate::ast::{Query, Wait};
+use crate::access::Who;
+use crate::ast::{Query, Statement, Wait};
 use crate::binder::Binder;
+use crate::catalog::Table;
 use crate::error::{Error, Result};
-use crate::expr::{Ctx, Expr};
+use crate::expr::Expr;
 use crate::ext::{Registry, Volatility};
-use crate::optimizer::optimize;
-use crate::plan::Plan;
-use crate::session::{OutColumn, Output};
+use crate::fasthash::{FastBuild, FastMap};
+use crate::plan::{Access, Plan};
+use crate::session::{OutColumn, Output, Sink};
 use crate::types::{DataType, Row, Value};
 
 /// Subscriptions one session may hold.
@@ -63,80 +82,473 @@ impl std::fmt::Debug for Subscriptions {
 }
 
 struct Subscription {
-    query: Query,
+    /// The query, as a statement.
+    stmt: Statement,
+    /// The text its plan is kept by in the session's catalog cache.
+    key: String,
     params: Vec<Value>,
     columns: Vec<OutColumn>,
-    /// The result as of `seen`: each row, and how many times.
-    rows: HashMap<Row, i64>,
+    /// The result as of `seen`: each row, and how many times (shared with
+    /// the subscriptions that took the same run).
+    rows: Arc<Counts>,
     /// The snapshot the last run read.
-    seen: nucleus_kv::Timestamp,
+    seen: Timestamp,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     watch: WriteWatch,
+    /// Its runs, shared with the same query's subscriptions.
+    shared: Arc<Shared>,
+    /// The identity it runs as: the session's when it subscribed (its
+    /// settings too; as its parameters, bound then).
+    who: Option<Arc<Who>>,
+    /// Its result by row, where its query is over one table's rows.
+    rowwise: Option<Rowwise>,
+}
+
+/// A query over one table's rows ([`RowwisePlans`]) and its result by the
+/// rows' keys.
+#[derive(Clone)]
+struct Rowwise {
+    plans: Arc<RowwisePlans>,
+    by_key: Arc<ByKey>,
+}
+
+/// A result by the keys of the rows each output row came of.
+#[derive(Clone, Default)]
+struct ByKey {
+    rows: FastMap<Vec<u8>, Vec<Row>>,
+    /// The output rows, all keys' together.
+    total: usize,
+}
+
+/// A query's plan over one table's rows, each output row of one row:
+/// `Project` over `Filter`s and row-level security over the table's scan
+/// (a sort above dropped: a result is a multiset).
+struct RowwisePlans {
+    table: Table,
+    /// The plan, the primary key's columns after the query's own.
+    full: Plan,
+    /// The conditions a row passes, from the scan up: the scan's filter
+    /// (which keeps those its access applies), then each filter and
+    /// row-level security policy above it, in order (a policy's barrier
+    /// is the optimizer's: run, it is a filter).
+    conditions: Vec<Expr>,
+    /// The projection, the primary key's columns after.
+    exprs: Vec<Expr>,
+    /// The query's columns.
+    out: usize,
+}
+
+impl RowwisePlans {
+    /// Of `plan`, if it is over one table's rows.
+    fn of(plan: &Plan) -> Option<RowwisePlans> {
+        let mut p = plan;
+        while let Plan::Sort { input, .. } = p {
+            p = input;
+        }
+        // Without a projection: the table's columns, as they are.
+        let (input, exprs) = match p {
+            Plan::Project { input, exprs } => (&**input, exprs.clone()),
+            other => (other, Vec::new()),
+        };
+        let projected = matches!(p, Plan::Project { .. });
+        let mut layers = Vec::new();
+        let mut below = input;
+        let (table, access, filter) = loop {
+            match below {
+                Plan::Filter { input, predicate } => {
+                    layers.push(predicate.clone());
+                    below = input;
+                }
+                Plan::Secure { input, policy } => {
+                    layers.push(policy.clone());
+                    below = input;
+                }
+                Plan::Scan {
+                    table,
+                    access,
+                    filter,
+                    ..
+                } => break (table, access, filter),
+                _ => return None,
+            }
+        };
+        layers.reverse();
+        let stored_by_key = table.storage == "row"
+            && table.columnar.is_empty()
+            && table.copy == crate::column_store::CopyState::Ready
+            && !table.primary_key.is_empty()
+            && table.partition_by.is_none()
+            && table.stream.is_none();
+        if !stored_by_key {
+            return None;
+        }
+        let exprs = if projected {
+            exprs
+        } else {
+            (0..table.columns.len()).map(Expr::Column).collect()
+        };
+        if matches!(access, Access::Method { .. }) {
+            // Its condition is served by the index, not in the filter.
+            return None;
+        }
+        let conditions: Vec<Expr> = filter.iter().cloned().chain(layers).collect();
+        // Of the row alone: nothing read of other rows or tables.
+        let mut alone = true;
+        for e in conditions.iter().chain(&exprs) {
+            e.walk(&mut |x| {
+                if matches!(x, Expr::Subquery(_) | Expr::Outer { .. }) {
+                    alone = false;
+                }
+            });
+        }
+        if !alone {
+            return None;
+        }
+        let mut with_key = exprs.clone();
+        with_key.extend(table.primary_key.iter().map(|&c| Expr::Column(c)));
+        Some(RowwisePlans {
+            table: table.clone(),
+            full: Plan::Project {
+                input: Box::new(input.clone()),
+                exprs: with_key.clone(),
+            },
+            conditions,
+            exprs: with_key,
+            out: exprs.len(),
+        })
+    }
+
+    /// The plan over `rows` (the table's, whole) in place of its scan.
+    fn over(&self, rows: Vec<Row>) -> Plan {
+        let width = self.table.columns.len();
+        let mut p = Plan::Values {
+            rows: rows
+                .into_iter()
+                .map(|r| r.into_iter().map(Expr::Literal).collect())
+                .collect(),
+            width,
+        };
+        for c in &self.conditions {
+            p = Plan::Filter {
+                input: Box::new(p),
+                predicate: c.clone(),
+            };
+        }
+        Plan::Project {
+            input: Box::new(p),
+            exprs: self.exprs.clone(),
+        }
+    }
+
+    /// An output row of [`full`](Self::full) or [`over`](Self::over):
+    /// its row's key, and the query's row.
+    fn split(&self, mut row: Row) -> (Vec<u8>, Row) {
+        let pk = row.split_off(self.out);
+        (crate::catalog::row_key(&self.table, &pk), row)
+    }
+
+    /// The ranges a watch keeps the keys of: the table's rows; and
+    /// passes over: its other indexes.
+    fn watched(&self) -> ((Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>)) {
+        let id = self.table.id;
+        let rows = (
+            crate::catalog::index_prefix_of(id, 0),
+            crate::catalog::index_prefix_of(id, 1),
+        );
+        let start = crate::catalog::index_prefix_of(id, 0)[..5].to_vec();
+        let end = match id.checked_add(1) {
+            Some(n) => crate::catalog::index_prefix_of(n, 0)[..5].to_vec(),
+            None => vec![start[0] + 1],
+        };
+        (rows, (start, end))
+    }
+}
+
+/// A watch of `ranges`, keeping the keys of `rowwise`'s table's rows.
+fn watch(
+    kv: &dyn Kv,
+    ranges: &[(Vec<u8>, Vec<u8>)],
+    rowwise: Option<&Rowwise>,
+) -> Result<WriteWatch> {
+    let w = match rowwise {
+        Some(r) => {
+            let (keys, ignored) = r.plans.watched();
+            kv.watch_writes_keyed(ranges.to_vec(), keys, ignored)
+        }
+        None => kv.watch_writes(ranges.to_vec()),
+    };
+    w.ok_or_else(|| Error::feature("this database has no live queries"))
+}
+
+/// Runs `f` as `who` (where a subscription has one).
+fn as_who<T>(who: Option<&Arc<Who>>, f: impl FnOnce() -> T) -> T {
+    match who {
+        Some(w) => crate::access::with_who(w, f),
+        None => f(),
+    }
+}
+
+/// A run's result, kept for the subscriptions that share it.
+struct Ran {
+    at: Timestamp,
+    columns: Vec<OutColumn>,
+    rows: Arc<Counts>,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The result its runner held before (only its address: a
+    /// subscription holding the same one takes `batch` as it is).
+    from: Weak<Counts>,
+    /// What changed from `from` to `rows`.
+    batch: Vec<(Row, i64)>,
+    /// The result by row, where the query is over one table's rows.
+    rowwise: Option<Rowwise>,
+}
+
+/// The runs of the subscriptions to one query, with the same parameters,
+/// by the same identity, in the same database: the newest, and whether
+/// one is being made.
+#[derive(Default)]
+struct Shared {
+    state: Mutex<SharedState>,
+    ran: Condvar,
+}
+
+#[derive(Default)]
+struct SharedState {
+    running: bool,
+    last: Option<Arc<Ran>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Ends a run on [`Shared`] however it ends (an error, a panic): the
+/// next waiting subscription runs it then.
+struct Running<'a>(&'a Shared);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        locked(&self.0.state).running = false;
+        self.0.ran.notify_all();
+    }
+}
+
+impl Shared {
+    /// The runs shared by `key`'s subscriptions in this process; a
+    /// session that presented subjects' keys, or a database that does not
+    /// tell itself apart from others ([`Kv::instance`] 0), shares none.
+    fn of(
+        kv: &dyn Kv,
+        reg: &Registry,
+        who: Option<&Arc<Who>>,
+        key: &str,
+        params: &[Value],
+    ) -> Arc<Shared> {
+        let Some(who) = who.filter(|_| kv.instance() != 0 && !crate::sealed::presenting()) else {
+            return Arc::default();
+        };
+        let key = format!(
+            "{}\u{0}{:p}\u{0}{who:?}\u{0}{key}\u{0}{params:?}",
+            kv.instance(),
+            reg as *const Registry,
+        );
+        static ALL: OnceLock<Mutex<HashMap<String, Weak<Shared>>>> = OnceLock::new();
+        let mut all = locked(ALL.get_or_init(Default::default));
+        if let Some(s) = all.get(&key).and_then(Weak::upgrade) {
+            return s;
+        }
+        all.retain(|_, s| s.strong_count() > 0);
+        let s = Arc::<Shared>::default();
+        all.insert(key, Arc::downgrade(&s));
+        s
+    }
+
+    /// A result at `mark` or later: the newest kept, else one `run` makes
+    /// — or, while another subscription makes one, the one it made; and
+    /// whether `run` made it.
+    fn ran(&self, mark: Timestamp, run: impl FnOnce() -> Result<Ran>) -> Result<(Arc<Ran>, bool)> {
+        let mut st = locked(&self.state);
+        loop {
+            if let Some(r) = st.last.as_ref().filter(|r| r.at >= mark) {
+                crate::metrics::LIVE_SHARED.inc();
+                return Ok((Arc::clone(r), false));
+            }
+            if !st.running {
+                break;
+            }
+            st = self
+                .ran
+                .wait_timeout(st, SLICE)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            crate::budget::refuse_if_stopping()?;
+        }
+        st.running = true;
+        // Let go of while it runs: a result held by its runner alone is
+        // changed in place, not copied.
+        let last = st.last.take();
+        drop(st);
+        drop(last);
+        let running = Running(self);
+        let r = Arc::new(run()?);
+        let mut st = locked(&self.state);
+        if st.last.as_ref().is_none_or(|l| l.at < r.at) {
+            st.last = Some(Arc::clone(&r));
+        }
+        drop(st);
+        drop(running);
+        Ok((r, true))
+    }
 }
 
 /// One run of a live query.
 struct Run {
-    at: nucleus_kv::Timestamp,
+    at: Timestamp,
     columns: Vec<OutColumn>,
     rows: Vec<Row>,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Its result by row, where it was run over one table's rows.
+    rowwise: Option<Rowwise>,
 }
 
 /// What a run needs of the session: its database, its functions, and a
-/// fresh budget for each run (the session's identity is set around).
+/// fresh budget for each run.
 pub(crate) struct Context<'a> {
     pub(crate) kv: &'a dyn Kv,
     pub(crate) reg: &'a Registry,
     pub(crate) budget: &'a dyn Fn() -> Result<crate::budget::Budget>,
 }
 
-/// The query run at a new snapshot, under a budget of its own: its rows,
-/// columns, the snapshot, and the key ranges it read — each table its
-/// checks looked at, whole, and the catalog's definitions.
-fn run(cx: &Context<'_>, q: &Query, params: &[Value]) -> Result<Run> {
-    let budget = (cx.budget)()?;
-    crate::budget::with_budget(budget, || run_in(cx.kv, cx.reg, q, params))
+/// What a run runs: the query, its plan's key in the session's catalog
+/// cache, its parameters, its identity, and whether it may be over one
+/// table's rows.
+struct Asked<'a> {
+    stmt: &'a Statement,
+    key: &'a str,
+    params: &'a [Value],
+    who: Option<&'a Arc<Who>>,
+    rowwise: bool,
 }
 
-fn run_in(kv: &dyn Kv, reg: &Registry, q: &Query, params: &[Value]) -> Result<Run> {
-    let txn = kv.begin(TxnOptions::read_only())?;
-    let at = txn.read_ts();
-    let (r, tables) = crate::audit::noting(|| -> Result<(Vec<OutColumn>, Vec<Row>)> {
-        let ro: &dyn KvTxn = &*txn;
-        let bound = Binder::new(ro, reg).checked().query(q)?;
-        refuse_timed(&bound.plan)?;
-        let columns: Vec<OutColumn> = bound
-            .scope
-            .cols
-            .into_iter()
-            .map(|c| OutColumn {
-                name: c.name,
-                ty: c.ty.unwrap_or(DataType::Text),
-                not_null: c.not_null,
-            })
-            .collect();
-        let plan = optimize(bound.plan, ro);
-        let mut ctx = Ctx::new(ro, reg, params);
-        ctx.needed = crate::prune::needed(&plan);
-        let mut rows = Vec::new();
-        for row in crate::exec::build(&plan, &ctx, None)? {
-            rows.push(row?);
-            crate::budget::charge_rows(rows.len())?;
-            if rows.len() > ROWS {
-                return Err(Error::program_limit(format!(
-                    "a live query's result may hold {ROWS} rows at most"
-                )));
+/// The query run whole in `txn`'s snapshot, as `asked.who`, under a
+/// budget of its own: its rows, columns, and the key ranges it read —
+/// each table its checks looked at, whole, and the catalog's definitions.
+fn run(cx: &Context<'_>, asked: &Asked<'_>, txn: &mut dyn KvTxn) -> Result<Run> {
+    crate::metrics::LIVE_RUNS.inc();
+    let budget = (cx.budget)()?;
+    as_who(asked.who, || {
+        crate::budget::with_budget(budget, || {
+            crate::catalog_cache::with_text(asked.stmt, Some(asked.key), || run_in(cx, asked, txn))
+        })
+    })
+}
+
+/// A run's rows, refused past [`ROWS`].
+#[derive(Default)]
+struct Kept {
+    columns: Vec<OutColumn>,
+    rows: Vec<Row>,
+}
+
+impl Sink for Kept {
+    fn columns(&mut self, columns: &[OutColumn]) -> Result<()> {
+        self.columns = columns.to_vec();
+        Ok(())
+    }
+
+    fn row(&mut self, row: Row) -> Result<ControlFlow<()>> {
+        self.keep(row)?;
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn takes_batches(&self) -> bool {
+        true
+    }
+}
+
+impl Kept {
+    fn keep(&mut self, row: Row) -> Result<()> {
+        if self.rows.len() == ROWS {
+            return Err(Error::program_limit(format!(
+                "a live query's result may hold {ROWS} rows at most"
+            )));
+        }
+        crate::budget::charge_rows(self.rows.len() + 1)?;
+        self.rows.push(row);
+        Ok(())
+    }
+}
+
+/// `plan`'s rows into `kept` (in batches of columns where the executor
+/// has them so).
+fn execute(
+    txn: &dyn KvTxn,
+    reg: &Registry,
+    plan: &Plan,
+    params: &[Value],
+    kept: &mut Kept,
+) -> Result<()> {
+    let mut ctx = crate::expr::Ctx::new(txn, reg, params);
+    ctx.needed = crate::prune::needed(plan);
+    if let Some(batches) = crate::vector::batches(plan, &ctx, None)? {
+        for b in batches {
+            let b = b?;
+            for i in b.sel.iter() {
+                kept.keep(b.row(i))?;
             }
         }
-        Ok((columns, rows))
+    } else {
+        for row in crate::exec::build(plan, &ctx, None)? {
+            kept.keep(row?)?;
+        }
+    }
+    Ok(())
+}
+
+/// The query run as a statement is (its plan kept by the session's
+/// catalog cache, as a query's) — or, over one table's rows, its plan
+/// with the rows' keys.
+fn run_in(cx: &Context<'_>, asked: &Asked<'_>, txn: &mut dyn KvTxn) -> Result<Run> {
+    let at = txn.read_ts();
+    let mut kept = Kept::default();
+    let (r, tables) = crate::audit::noting(|| -> Result<Option<Rowwise>> {
+        if asked.rowwise
+            && let Statement::Query(q) = asked.stmt
+        {
+            let ro: &dyn KvTxn = &*txn;
+            let bound = Binder::new(ro, cx.reg).checked().query(q)?;
+            let columns =
+                crate::session::columns_of(bound.scope.cols.iter().map(|c| (c.name.clone(), c.ty)));
+            let plan = crate::optimizer::optimize(bound.plan, ro);
+            if let Some(plans) = RowwisePlans::of(&plan) {
+                kept.columns = columns;
+                execute(ro, cx.reg, &plans.full, asked.params, &mut kept)?;
+                let mut by_key = ByKey::default();
+                let rows = std::mem::take(&mut kept.rows);
+                for row in rows {
+                    let (key, row) = plans.split(row);
+                    kept.rows.push(row.clone());
+                    by_key.rows.entry(key).or_default().push(row);
+                }
+                by_key.total = kept.rows.len();
+                return Ok(Some(Rowwise {
+                    plans: Arc::new(plans),
+                    by_key: Arc::new(by_key),
+                }));
+            }
+        }
+        crate::session::execute(txn, cx.reg, asked.stmt, asked.params, &mut kept)?;
+        Ok(None)
     });
-    let (columns, rows) = r?;
+    let rowwise = r?;
+    let Kept { columns, rows } = kept;
     let ranges = ranges_of(&*txn, &tables)?;
     Ok(Run {
         at,
         columns,
         rows,
         ranges,
+        rowwise,
     })
 }
 
@@ -226,34 +638,62 @@ pub(crate) fn out_columns(columns: &[OutColumn]) -> Vec<OutColumn> {
     out
 }
 
-fn ts_value(ts: nucleus_kv::Timestamp) -> Value {
+fn ts_value(ts: Timestamp) -> Value {
     Value::Int(i64::try_from(u64::from(ts)).unwrap_or(i64::MAX))
 }
 
-fn counted(rows: Vec<Row>) -> HashMap<Row, i64> {
-    let mut m = HashMap::new();
-    for r in rows {
-        *m.entry(r).or_insert(0) += 1;
+/// A result's row with its hash, computed once: a result's counts are
+/// kept by that hash alone, so a row's values are hashed once a run — not
+/// again for the count, the lookup in the last result, and its own.
+#[derive(Clone)]
+struct Keyed {
+    hash: u64,
+    row: Row,
+}
+
+impl PartialEq for Keyed {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.row == other.row
+    }
+}
+
+impl Eq for Keyed {}
+
+impl std::hash::Hash for Keyed {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+/// A result: each row, and how many times.
+type Counts = FastMap<Keyed, i64>;
+
+fn counted(rows: Vec<Row>) -> Counts {
+    let build = FastBuild::default();
+    let mut m = Counts::with_capacity_and_hasher(rows.len(), build);
+    for row in rows {
+        let hash = build.hash_one(&row);
+        *m.entry(Keyed { hash, row }).or_insert(0) += 1;
     }
     m
 }
 
 /// What changed from `old` to `new`: each row and its count's change,
 /// the rows gone first, each part in the rows' order.
-fn diff(old: &HashMap<Row, i64>, new: &HashMap<Row, i64>) -> Vec<(Row, i64)> {
+fn diff(old: &Counts, new: &Counts) -> Vec<(Row, i64)> {
     let mut gone = Vec::new();
     let mut came = Vec::new();
-    for (r, n) in old {
-        let d = new.get(r).copied().unwrap_or(0) - n;
+    for (k, n) in new {
+        let d = n - old.get(k).copied().unwrap_or(0);
         if d < 0 {
-            gone.push((r.clone(), d));
+            gone.push((k.row.clone(), d));
         } else if d > 0 {
-            came.push((r.clone(), d));
+            came.push((k.row.clone(), d));
         }
     }
-    for (r, n) in new {
-        if !old.contains_key(r) {
-            came.push((r.clone(), *n));
+    for (k, n) in old {
+        if !new.contains_key(k) {
+            gone.push((k.row.clone(), -n));
         }
     }
     let key = |(r, _): &(Row, i64)| crate::encoding::encode_row(r);
@@ -261,6 +701,164 @@ fn diff(old: &HashMap<Row, i64>, new: &HashMap<Row, i64>) -> Vec<(Row, i64)> {
     came.sort_by_cached_key(key);
     gone.extend(came);
     gone
+}
+
+/// Builds a result's batch from each row's change of count, the rows
+/// gone first, each part in the rows' order.
+fn batch_of(delta: FastMap<Keyed, i64>) -> Vec<(Row, i64)> {
+    let (mut gone, mut came): (Vec<_>, Vec<_>) = delta
+        .into_iter()
+        .filter(|(_, d)| *d != 0)
+        .map(|(k, d)| (k.row, d))
+        .partition(|(_, d)| *d < 0);
+    let key = |(r, _): &(Row, i64)| crate::encoding::encode_row(r);
+    gone.sort_by_cached_key(key);
+    came.sort_by_cached_key(key);
+    gone.extend(came);
+    gone
+}
+
+impl Subscription {
+    /// The rows commits wrote (`keys`, their table's) applied to its
+    /// result in `txn`'s snapshot: each read, its filters, policies and
+    /// projection run on it, its output rows in place of those its key
+    /// had (PLAN.md §M16.6 S4).
+    fn apply(&mut self, cx: &Context<'_>, txn: &dyn KvTxn, mut keys: Vec<Vec<u8>>) -> Result<Ran> {
+        crate::metrics::LIVE_APPLIED.inc();
+        let at = txn.read_ts();
+        let Some(rowwise) = self.rowwise.as_mut() else {
+            return Err(Error::internal(
+                "a live query applied rows without a table's",
+            ));
+        };
+        let plans = Arc::clone(&rowwise.plans);
+        keys.sort_unstable();
+        keys.dedup();
+        let mut fresh: FastMap<Vec<u8>, Vec<Row>> = FastMap::default();
+        if !keys.is_empty() {
+            let storage = crate::storage::of(&plans.table)?;
+            let mut got = Vec::with_capacity(keys.len());
+            storage.get_many(
+                txn,
+                &plans.table,
+                &keys,
+                None,
+                &mut crate::enums::Labels::default(),
+                &mut got,
+            )?;
+            let present: Vec<Row> = got.into_iter().flatten().collect();
+            if !present.is_empty() {
+                let budget = (cx.budget)()?;
+                let mut kept = Kept::default();
+                as_who(self.who.as_ref(), || {
+                    crate::budget::with_budget(budget, || {
+                        execute(txn, cx.reg, &plans.over(present), &self.params, &mut kept)
+                    })
+                })?;
+                for row in kept.rows {
+                    let (key, row) = plans.split(row);
+                    fresh.entry(key).or_default().push(row);
+                }
+            }
+        }
+        let from = Arc::downgrade(&self.rows);
+        let build = FastBuild::default();
+        let mut delta: FastMap<Keyed, i64> = FastMap::default();
+        let by_key = Arc::make_mut(&mut rowwise.by_key);
+        for key in &keys {
+            if let Some(old) = by_key.rows.remove(key) {
+                by_key.total -= old.len();
+                for row in old {
+                    let hash = build.hash_one(&row);
+                    *delta.entry(Keyed { hash, row }).or_insert(0) -= 1;
+                }
+            }
+            if let Some(new) = fresh.remove(key) {
+                by_key.total += new.len();
+                for row in &new {
+                    let hash = build.hash_one(row);
+                    *delta
+                        .entry(Keyed {
+                            hash,
+                            row: row.clone(),
+                        })
+                        .or_insert(0) += 1;
+                }
+                by_key.rows.insert(key.clone(), new);
+            }
+        }
+        if by_key.total > ROWS {
+            return Err(Error::program_limit(format!(
+                "a live query's result may hold {ROWS} rows at most"
+            )));
+        }
+        let counts = Arc::make_mut(&mut self.rows);
+        for (k, d) in &delta {
+            if *d == 0 {
+                continue;
+            }
+            let n = counts.entry(k.clone()).or_insert(0);
+            *n += d;
+            if *n == 0 {
+                counts.remove(k);
+            }
+        }
+        Ok(Ran {
+            at,
+            columns: self.columns.clone(),
+            rows: Arc::clone(&self.rows),
+            ranges: self.ranges.clone(),
+            from,
+            batch: batch_of(delta),
+            rowwise: self.rowwise.clone(),
+        })
+    }
+
+    /// The next result, at `mark` or later: the rows its commits wrote
+    /// applied, or the query run whole — or the result another
+    /// subscription to the same query made; and whether this one made it
+    /// (its batch is then from the result it held, which applying rows
+    /// has changed in place).
+    fn next(&mut self, cx: &Context<'_>, mark: Timestamp) -> Result<(Arc<Ran>, bool)> {
+        // A session presenting subjects' keys runs its own, and keeps it;
+        // so does a query over one table's rows: applying the rows a
+        // commit wrote costs each subscription less than a copy of a
+        // shared result would (measured: 10 subscriptions to 10 000 rows,
+        // 0.07 ms against 3.1).
+        let shared = if crate::sealed::presenting() || self.rowwise.is_some() {
+            Arc::default()
+        } else {
+            Arc::clone(&self.shared)
+        };
+        shared.ran(mark, || {
+            let mut txn = cx.kv.begin(TxnOptions::read_only())?;
+            let at = txn.read_ts();
+            if self.rowwise.is_some()
+                && let WrittenKeys::Keys(keys) = self.watch.written(self.seen, at)
+            {
+                return self.apply(cx, &*txn, keys);
+            }
+            let asked = Asked {
+                stmt: &self.stmt,
+                key: &self.key,
+                params: &self.params,
+                who: self.who.as_ref(),
+                rowwise: self.rowwise.is_some(),
+            };
+            let r = run(cx, &asked, &mut *txn)?;
+            let rows = Arc::new(counted(r.rows));
+            let batch = diff(&self.rows, &rows);
+            Ok(Ran {
+                at: r.at,
+                columns: r.columns,
+                rows,
+                ranges: r.ranges,
+                from: Arc::downgrade(&self.rows),
+                batch,
+                rowwise: r.rowwise,
+            })
+        })
+    }
 }
 
 impl Subscriptions {
@@ -288,12 +886,30 @@ impl Subscriptions {
             )));
         }
         let kv = cx.kv;
-        let r = run(cx, query, params)?;
-        // Begun after the run: its mark starts at the newest commit,
-        // past the run's snapshot if anything came since.
-        let Some(watch) = kv.watch_writes(r.ranges.clone()) else {
-            return Err(Error::feature("this database has no live queries"));
+        // Refused before it runs: what its re-runs would not follow.
+        {
+            let txn = kv.begin(TxnOptions::read_only())?;
+            let bound = Binder::new(&*txn, cx.reg).checked().query(query)?;
+            refuse_timed(&bound.plan)?;
+        }
+        let stmt = Statement::Query(query.clone());
+        let key = format!("\u{2}live {stmt:?}");
+        let who = crate::access::current_who();
+        let shared = Shared::of(kv, cx.reg, who.as_ref(), &key, params);
+        let asked = Asked {
+            stmt: &stmt,
+            key: &key,
+            params,
+            who: who.as_ref(),
+            rowwise: true,
         };
+        let mut txn = kv.begin(TxnOptions::read_only())?;
+        let r = run(cx, &asked, &mut *txn)?;
+        drop(txn);
+        // Begun after the run: its mark starts at the newest commit,
+        // past the run's snapshot if anything came since (and a keyed one
+        // knows no key of those).
+        let watch = watch(kv, &r.ranges, r.rowwise.as_ref())?;
         let columns = out_columns(&r.columns);
         let ts = ts_value(r.at);
         let rows: Vec<Row> = r
@@ -308,13 +924,17 @@ impl Subscriptions {
         self.by_name.insert(
             name.to_string(),
             Subscription {
-                query: query.clone(),
+                stmt,
+                key,
                 params: params.to_vec(),
                 columns: r.columns,
-                rows: counted(r.rows),
+                rows: Arc::new(counted(r.rows)),
                 seen: r.at,
                 ranges: r.ranges,
                 watch,
+                shared,
+                who,
+                rowwise: r.rowwise,
             },
         );
         Ok(Output::Rows { columns, rows })
@@ -348,8 +968,9 @@ impl Subscriptions {
         };
         let deadline = std::time::Instant::now() + wait;
         loop {
-            if sub.watch.last() > sub.seen {
-                let r = match run(cx, &sub.query, &sub.params) {
+            let mark = sub.watch.last();
+            if mark > sub.seen {
+                let (ran, made) = match sub.next(cx, mark) {
                     Ok(r) => r,
                     Err(e) => {
                         // Its tables gone or out of reach: it ends.
@@ -357,27 +978,28 @@ impl Subscriptions {
                         return Err(e);
                     }
                 };
-                if r.columns != sub.columns {
+                if ran.columns != sub.columns {
                     self.by_name.remove(name);
                     return Err(Error::prerequisite(format!(
                         "subscription \"{name}\" ended: its query's columns changed"
                     )));
                 }
-                if r.ranges != sub.ranges {
-                    // The tables it reads changed (a view's definition):
-                    // watched from the run on.
-                    let Some(w) = cx.kv.watch_writes(r.ranges.clone()) else {
-                        return Err(Error::feature("this database has no live queries"));
-                    };
-                    sub.watch = w;
-                    sub.ranges = r.ranges;
+                sub.rowwise = ran.rowwise.clone();
+                if ran.ranges != sub.ranges {
+                    // The tables it reads changed (one made again under its
+                    // name): watched from the run on.
+                    sub.watch = watch(cx.kv, &ran.ranges, sub.rowwise.as_ref())?;
+                    sub.ranges = ran.ranges.clone();
                 }
-                let new = counted(r.rows);
-                let changed = diff(&sub.rows, &new);
-                sub.rows = new;
-                sub.seen = r.at;
+                let changed = if made || std::ptr::eq(ran.from.as_ptr(), Arc::as_ptr(&sub.rows)) {
+                    ran.batch.clone()
+                } else {
+                    diff(&sub.rows, &ran.rows)
+                };
+                sub.rows = Arc::clone(&ran.rows);
+                sub.seen = ran.at;
                 if !changed.is_empty() {
-                    let ts = ts_value(r.at);
+                    let ts = ts_value(ran.at);
                     let rows = changed
                         .into_iter()
                         .map(|(row, d)| {

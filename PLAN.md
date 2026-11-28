@@ -15248,6 +15248,67 @@ commit that affects it.
   - For a query over one table with filters and a projection, apply only
     the commit's written keys of that table instead of re-running it.
   - Each kept only if measured faster (A/B), against re-running.
+  - *Done (2026-11-28).* Measured on 10 000 rows, 200 commits, as
+    `CHANGES` after a commit. Each change was A/B'd alone:
+    - Skipping a run when no commit wrote its ranges was already there
+      (S1–S2).
+    - The run goes through the session's own path: its plan is kept in
+      the session's catalog cache (a point read 0.033 → 0.019 ms), and
+      rows come in batches of columns (all rows 6.4 → 3.6 ms).
+    - A row's hash is computed once and kept with it (all rows 7.7 →
+      6.4 ms).
+    - **Shared runs** (Hasura's multiplexing): subscriptions with the
+      same query, parameters and identity (role, settings, claims) in
+      the same database take one run per commit. Ten subscriptions,
+      all ten `CHANGES` after a commit: 9.2 → 1.1 ms for a 1% filter, 23 →
+      4.2 ms for all rows. With `LIMIT 100000` (run whole since rows are
+      applied): 14 → 0.9 ms and 70 → 8 ms. The
+      identity is bound at `SUBSCRIBE`, as the parameters are; a session
+      that presented subjects' keys shares nothing.
+    - **Rows applied** (incremental maintenance of a select-project
+      view, after Blakeley, Larson and Tompa, SIGMOD 1986). This is for
+      a query over one table's rows: `Project` over filters and
+      row-level security over a row table's scan with a primary key.
+      - The watch keeps the keys each commit writes in the table's rows
+        (`Engine::watch_writes_keyed`). It keeps them under the commit
+        lock, before the commit is visible, at most 4096. A commit
+        writing elsewhere in its ranges (the catalog, another table), a
+        spill, a fresh range or a stream is lost key by key; so is
+        everything before the watch began. Lost commits run the query
+        whole.
+      - The rows are read by key and run through the same filters,
+        policies and projection over a `Values` node. Each key's output
+        rows replace the ones it had.
+      - Measured: all 10 000 rows 3.6 → 0.007 ms; a 1% filter 0.64 →
+        0.007 ms; on 1 000 000 rows a 1% filter 40 → 0.06 ms (20 ms with
+        an index).
+      - Such a subscription does not share: copying a shared result
+        before applying (10 subscriptions to 10 000 rows: 3.1 ms a
+        commit) costs more than each applying its own (0.07 ms).
+    - Found while measuring: a query run back to back (2.4 ms for 10 000
+      rows) is twice as fast as the same query after any write, or after
+      a 10 ms sleep (5.0 ms). The CPU's caches are cold after an idle
+      thread; nucleus is not at fault. A subscriber always runs after a
+      wait, so "the query after a write" is the fair baseline.
+    - Not taken: rows applied for joins and aggregates (a dataflow, as
+      Materialize's); a 4096-key watch covers the common case. A query
+      over a partitioned table, a column table or one without a primary
+      key runs whole.
+    - Tests:
+      - `live_rows.rs`: 60 rounds of random writes to four
+        subscriptions. Each batch equals the query `AS OF COMMIT`. There
+        are no whole runs, and at least 200 applied ones.
+      - Which queries run whole, and when a commit is lost key by key.
+      - `live_shared.rs`: one run per commit, and other identities,
+        settings or parameters running their own.
+      - A session that presented keys sharing nothing (`sealed.rs`).
+      - The keyed watch (`write_watch.rs`).
+      - Mutation-checked. 26 mutants (the engine's and `crate::live`'s), all
+        killed but four. Three were redundant code, then taken out: an
+        index range's exact conditions (the scan's filter keeps them), a
+        policy kept apart from filters (run, it is one), and a re-watch
+        for a table already in the ranges. The fourth, the row limit on
+        applied rows, was then killed by a test.
 - **S5 — under crashes and kills; done.**
   - A killed server: clients re-subscribe and get the full result again.
   - Writers under load, with no batch lost or doubled.

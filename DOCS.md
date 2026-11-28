@@ -8297,7 +8297,7 @@ to the columns, a replay from a number and then entries live, gaps by
 `max_entries` and by a retention that trimmed all, refusals that keep
 the connection), `slt/97_streams.slt` (`stream_start`).
 
-### 8.47 Live queries (`live`, §M16.6 S2)
+### 8.47 Live queries (`live`, §M16.6 S2–S4)
 
 A session subscribes to a query and asks for what changed since:
 
@@ -8321,7 +8321,9 @@ UNSUBSCRIBE open_tasks;          -- or UNSUBSCRIBE ALL
 - `CHANGES name WAIT ms` (a number or `$n`, at most an hour) waits for a
   commit that changes the result. While it waits it holds no transaction
   and no snapshot.
-- Parameters are bound at `SUBSCRIBE`.
+- Parameters are bound at `SUBSCRIBE`, and so is the identity it runs
+  as: the session's role, its settings (`SET`) and its login's claims
+  then. A later `SET ROLE` or `SET` does not change it.
 - All three are refused in a transaction block (`25001`).
 
 **How it works.**
@@ -8338,9 +8340,10 @@ UNSUBSCRIBE open_tasks;          -- or UNSUBSCRIBE ALL
   past the last run's snapshot. It answers the difference between the
   two multisets, the rows gone first, each part in the rows' key order.
 - A run that changes nothing it answers is no batch: the wait goes on.
-- Each run is made as the session's identity, with its privileges, its
-  row-level security and the subjects' keys it presented. Each run has a
-  statement budget of its own; the wait is not counted.
+- Each run is made as that identity, with its privileges (as they are
+  now: a `REVOKE` applies) and its row-level security, and with the
+  subjects' keys the session has presented. Each run has a statement
+  budget of its own; the wait is not counted.
 - When the tables it reads change (a table dropped and made again under
   its name), the new ranges are watched from that run on.
 - A run that fails ends the subscription with its error: a privilege
@@ -8362,17 +8365,59 @@ UNSUBSCRIBE open_tasks;          -- or UNSUBSCRIBE ALL
 - 10 000 in the database, every session's together (`53400`).
 - 100 000 rows per result (`54000`).
 
-**Cost.** Measured on a table of 10 000 rows, 200 commits each, as a
-`CHANGES` answering after a commit against the query run alone:
+**Less work per commit** (§M16.6 S4).
 
-| query | `CHANGES` after a commit | the query alone |
+- **Rows applied, not the query run.** This applies to a query over one
+  table's rows, each output row of one table row. It may have filters,
+  row-level security and a projection (a sort is dropped: a result is a
+  multiset). It has no aggregate, `DISTINCT`, limit, window, join or
+  subquery, and its table is a row table with a primary key, not
+  partitioned. Such a subscription:
+  - keeps its result by the rows' keys;
+  - has its watch keep the keys each commit writes in the table's rows
+    (`Kv::watch_writes_keyed`), before the commit is visible;
+  - after a commit, reads those rows by key and runs the query's
+    filters, policies and projection on them alone. Each key's output
+    rows replace those it had.
+- **When it runs whole instead.** A commit that is not known key by key
+  makes the query run whole, as other queries do. Such a commit:
+  - wrote the catalog (DDL, a grant, a policy) or another table the
+    query reads;
+  - wrote more than 4096 keys since the last run;
+  - spilled, or loaded a fresh range or a stream.
+- **Shared runs.** Subscriptions to a query that runs whole share its
+  runs (Hasura's multiplexing). This needs the same query, parameters
+  and identity, in the same database. After a commit the first
+  subscription to look runs it; the others take its result, and its
+  batch where they held the result it started from.
+  - A session that presented subjects' keys shares nothing.
+  - A query applying rows does not share: applying them costs each
+    subscription less than copying a shared result would.
+- **Metrics.** `nucleus_live_runs_total` counts whole runs,
+  `nucleus_live_applied_total` runs that applied rows, and
+  `nucleus_live_shared_total` results taken from another subscription's
+  run.
+
+Measured on a table of 10 000 rows (`id`, `g` = `id % 100`, an md5 text),
+200 commits each: `CHANGES` after a commit, against the same query run
+after a write. A query run back to back with no write between is faster
+(a 10 000-row scan 2.4 ms against 5.0); a thread idle between runs, as
+any subscriber waiting for a commit is, finds its caches cold, so after a
+write is the fair comparison.
+
+| query | `CHANGES` after a commit | the query after a write |
 |---|---:|---:|
-| a point read | 0.037 ms | 0.007 ms |
-| a 1% filter | 1.0 ms | 0.6 ms |
-| all 10 000 rows | 8.6 ms | 2.3 ms |
+| a point read (applied) | 0.008 ms | 0.009 ms |
+| a 1% filter (applied) | 0.007 ms | 0.60 ms |
+| all 10 000 rows (applied) | 0.007 ms | 5.8 ms |
+| `GROUP BY g` (run whole) | 0.63 ms | 0.61 ms |
 
-The difference is mostly the diff, which hashes both results. §M16.6 S4
-works on it.
+On 1 000 000 rows, a 1% filter costs 0.06 ms after a commit, against
+40 ms to run it (20 ms through an index on its column).
+Ten subscriptions to a query that runs whole (the same queries with
+`LIMIT 100000`) take one run a commit: all ten `CHANGES` cost 0.9 ms,
+against 14 ms each running its own, for the 1% filter, and 8 ms against
+70 for all 10 000 rows.
 
 **In the drivers** (§M16.6 S3). Every driver has `subscribe(sql, params)`.
 Its subscription is named by the driver (`nc_live_…`) and keeps the

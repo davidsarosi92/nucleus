@@ -11,7 +11,7 @@ use std::time::Duration;
 use nucleus_platform::Platform;
 use nucleus_platform::sim::SimPlatform;
 use nucleus_storage::StoreOptions;
-use nucleus_txn::{Engine, EngineOptions, Fill, Timestamp, Transaction};
+use nucleus_txn::{Engine, EngineOptions, Fill, Timestamp, Transaction, WRITTEN_KEYS, WrittenKeys};
 
 fn engine(opts: EngineOptions) -> Engine {
     let p: Arc<dyn Platform> = Arc::new(SimPlatform::new(1));
@@ -95,6 +95,76 @@ fn several_ranges_and_watches_each_see_their_own() {
     assert_eq!(v.last(), now(&e));
 }
 
+fn keys(ks: &[&[u8]]) -> WrittenKeys {
+    WrittenKeys::Keys(ks.iter().map(|k| k.to_vec()).collect())
+}
+
+/// A keyed watch (PLAN.md §M16.6 S4) keeps the keys its commits wrote in
+/// its keyed range, each asked of by the snapshots before and after; a
+/// write elsewhere in its ranges, or too many keys, loses them.
+#[test]
+fn a_keyed_watch_keeps_the_keys_written() {
+    let e = engine(EngineOptions::default());
+    put(&e, b"t/r0");
+    let before = now(&e);
+    put(&e, b"t/r0");
+    // Watched: "t" (its rows "t/r", its index "t/i") and "c".
+    let w = e.watch_writes_keyed(
+        vec![
+            (b"t".to_vec(), b"u".to_vec()),
+            (b"c".to_vec(), b"d".to_vec()),
+        ],
+        (b"t/r".to_vec(), b"t/s".to_vec()),
+        (b"t".to_vec(), b"u".to_vec()),
+    );
+    let a = now(&e);
+    assert_eq!(w.written(a, a), keys(&[]));
+    // What came before it began is not known key by key.
+    assert_eq!(w.written(before, a), WrittenKeys::Lost);
+    let mut t = e.begin();
+    t.put(b"t/r1", b"v").unwrap();
+    t.put(b"t/i1", b"v").unwrap();
+    t.put(b"x", b"v").unwrap();
+    t.commit().unwrap();
+    let mut t = e.begin();
+    t.delete(b"t/r2").unwrap();
+    t.put(b"t/r1", b"w").unwrap();
+    t.commit().unwrap();
+    let b = now(&e);
+    put(&e, b"t/r3");
+    let c = now(&e);
+    // Up to b: its two commits' keys, in commit order; then forgotten.
+    assert_eq!(w.written(a, b), keys(&[b"t/r1", b"t/r1", b"t/r2"]));
+    assert_eq!(w.written(b, b), keys(&[]));
+    // A commit a snapshot already saw is not given again.
+    put(&e, b"t/r4");
+    let d = now(&e);
+    assert_eq!(w.written(c, d), keys(&[b"t/r4"]));
+    // A write elsewhere in its ranges (the catalog): lost key by key until
+    // a snapshot past it.
+    put(&e, b"c1");
+    put(&e, b"t/r5");
+    let f = now(&e);
+    assert_eq!(w.written(d, f), WrittenKeys::Lost);
+    put(&e, b"t/r6");
+    let g = now(&e);
+    assert_eq!(w.written(f, g), keys(&[b"t/r6"]));
+    // Past the most it keeps: lost.
+    let mut t = e.begin();
+    for i in 0..=WRITTEN_KEYS {
+        t.put(format!("t/r{i:06}").as_bytes(), b"v").unwrap();
+    }
+    t.commit().unwrap();
+    let h = now(&e);
+    assert_eq!(w.written(g, h), WrittenKeys::Lost);
+    put(&e, b"t/r7");
+    let i = now(&e);
+    assert_eq!(w.written(h, i), keys(&[b"t/r7"]));
+    // An unkeyed watch keeps none.
+    let plain = e.watch_writes(range(b"t", b"u"));
+    assert_eq!(plain.written(i, i), WrittenKeys::Lost);
+}
+
 #[test]
 fn appends_to_a_stream_in_the_range_move_the_mark() {
     let e = engine(EngineOptions::default());
@@ -110,6 +180,17 @@ fn appends_to_a_stream_in_the_range_move_the_mark() {
     t.commit().unwrap();
     assert!(entries.last() > at);
     assert!(head.last() > at);
+    // A keyed watch loses them key by key.
+    let keyed = e.watch_writes_keyed(
+        range(b"s/e", b"s/f"),
+        (b"s/e".to_vec(), b"s/f".to_vec()),
+        (b"s/e".to_vec(), b"s/f".to_vec()),
+    );
+    let at = now(&e);
+    let mut t: Transaction = e.begin();
+    t.append(b"s/h", b"s/e", &[0u8; 20], fill).unwrap();
+    t.commit().unwrap();
+    assert_eq!(keyed.written(at, now(&e)), WrittenKeys::Lost);
 }
 
 #[test]
@@ -125,6 +206,14 @@ fn a_spilled_transaction_and_a_fresh_range_move_the_mark() {
     });
     let w = e.watch_writes(range(b"big", b"bih"));
     let f = e.watch_writes(range(b"new/", b"new0"));
+    let keyed = |s: &[u8], x: &[u8]| {
+        e.watch_writes_keyed(
+            range(s, x),
+            (s.to_vec(), x.to_vec()),
+            (s.to_vec(), x.to_vec()),
+        )
+    };
+    let (wk, fk) = (keyed(b"big", b"bih"), keyed(b"new/", b"new0"));
     // Spilled: more than the transaction's memory.
     let at = now(&e);
     let mut t = e.begin();
@@ -134,6 +223,7 @@ fn a_spilled_transaction_and_a_fresh_range_move_the_mark() {
     t.commit().unwrap();
     assert!(w.last() > at);
     assert_eq!(f.last(), at);
+    assert_eq!(wk.written(at, now(&e)), WrittenKeys::Lost);
     // A fresh range, written in key order without the WAL.
     let at = now(&e);
     let mut t = e.begin();
@@ -143,6 +233,7 @@ fn a_spilled_transaction_and_a_fresh_range_move_the_mark() {
     }
     t.commit().unwrap();
     assert!(f.last() > at);
+    assert_eq!(fk.written(at, now(&e)), WrittenKeys::Lost);
 }
 
 #[test]

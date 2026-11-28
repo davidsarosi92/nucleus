@@ -377,12 +377,16 @@ fn under_concurrent_writers_each_batch_is_the_result_at_its_commit() {
         }
         let mut batches = 0;
         loop {
-            // Read before the wait: once all are done, an empty batch
-            // after means nothing is left to come.
-            let finished = done.load(std::sync::atomic::Ordering::SeqCst) == writers;
             let got = rows(&mut s, "CHANGES s WAIT 5000");
             if got.is_empty() {
-                assert!(finished, "a wait ran out while writers were writing");
+                // Five seconds without a change (commits that took back
+                // what others wrote may net to none): the writers are
+                // done, and the result has every commit.
+                assert_eq!(
+                    done.load(std::sync::atomic::Ordering::SeqCst),
+                    writers,
+                    "a wait ran out while writers were writing"
+                );
                 break;
             }
             batches += 1;

@@ -474,6 +474,39 @@ fn the_cost_of_a_sealed_memory_store() {
 /// What a user presents: 32 bytes only the user has.
 const SECRET: [u8; 32] = [0x5a; 32];
 
+/// A live query of a session that presented a subject's key shares no run
+/// with one that did not (PLAN.md §M16.6 S4): the other's next run is its
+/// own, refused when it reaches the subject's rows — nor one that
+/// presented them after it subscribed.
+#[test]
+fn a_live_query_shares_no_run_with_a_session_that_presented_keys() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let p = Arc::new(SimPlatform::new(5));
+    let kv = open(&p, "/db");
+    keys(&kv);
+    let mut s = Session::new(Arc::clone(&kv) as Arc<dyn Kv>);
+    schema(&mut s);
+    s.hold_subject_key("alice", SECRET).unwrap();
+    let q = "SUBSCRIBE late AS SELECT body FROM notes WHERE id > 5000 LIMIT 100";
+    assert!(texts(&mut s, q).is_empty());
+    let mut t = Session::new(Arc::clone(&kv) as Arc<dyn Kv>);
+    assert!(texts(&mut t, q).is_empty());
+    // One that presents the key after it subscribed: its runs its own.
+    let mut u = Session::new(Arc::clone(&kv) as Arc<dyn Kv>);
+    assert!(texts(&mut u, q).is_empty());
+    u.present_subject_key("alice", SECRET).unwrap();
+    run(
+        &mut s,
+        "INSERT INTO notes VALUES (7000, 'alice', 'hers', 1)",
+    );
+    for p in [&mut u, &mut s] {
+        let got = texts(p, "CHANGES late WAIT 1000");
+        assert_eq!(got.len(), 1);
+        assert!(got[0].ends_with(" 1 hers"), "{got:?}");
+    }
+    assert_eq!(code(&mut t, "CHANGES late WAIT 1000"), "28000");
+}
+
 /// A subject's key in its user's keeping (K4b): only the wrapped key is
 /// kept; another session reads the subject's rows only once it presents
 /// the user's secret (a wrong one refused), the others' as before; a

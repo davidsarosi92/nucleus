@@ -426,7 +426,9 @@ fn condition_query(condition: &str) -> String {
     )
 }
 
-fn columns_of(cols: impl IntoIterator<Item = (String, Option<DataType>)>) -> Vec<OutColumn> {
+pub(crate) fn columns_of(
+    cols: impl IntoIterator<Item = (String, Option<DataType>)>,
+) -> Vec<OutColumn> {
     cols.into_iter()
         .map(|(name, ty)| OutColumn {
             name,

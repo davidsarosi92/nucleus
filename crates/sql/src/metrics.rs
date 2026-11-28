@@ -86,6 +86,26 @@ pub static LOGINS_LOCKED: Counter = Counter::new(
     "Logins refused because the role is locked after too many failures.",
 );
 
+/// Live queries' runs (PLAN.md §M16.6): a subscription's first result,
+/// and each run after a commit wrote what it reads.
+pub static LIVE_RUNS: Counter = Counter::new(
+    "nucleus_live_runs_total",
+    "Live queries' runs: first results, and runs after a commit wrote what they read.",
+);
+/// Live queries' results taken from another subscription's run of the
+/// same query, parameters and identity, not run again.
+pub static LIVE_SHARED: Counter = Counter::new(
+    "nucleus_live_shared_total",
+    "Live queries' results taken from another subscription's run of the same query.",
+);
+
+/// Live queries' runs that applied a commit's written rows instead of
+/// running whole (a query over one table's rows).
+pub static LIVE_APPLIED: Counter = Counter::new(
+    "nucleus_live_applied_total",
+    "Live queries' runs that applied the rows commits wrote instead of running whole.",
+);
+
 /// Backups made (`BACKUP`, or the server's schedule).
 pub static BACKUPS: Counter = Counter::new(
     "nucleus_backups_total",
@@ -234,6 +254,9 @@ pub fn register() {
             &SESSIONS_OPENED,
             &LOGINS_REFUSED,
             &LOGINS_LOCKED,
+            &LIVE_RUNS,
+            &LIVE_SHARED,
+            &LIVE_APPLIED,
             &BACKUPS,
             &BACKUP_FAILURES,
             &BACKUP_FAILING,
