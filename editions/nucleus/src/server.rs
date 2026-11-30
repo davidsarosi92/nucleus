@@ -3,7 +3,8 @@
 //! which this edition includes) and MongoDB's (`mongo-compat`) on request,
 //! the sample protocol adapter (`--front-end ndjson`, newline-delimited
 //! JSON onto streams), and the nucleus protocol over WebSocket and HTTP
-//! (`--web`, the `web` module); TLS (the `tls` module) for clients that ask, given a
+//! (`--web`, the `web` module), gRPC (`--grpc`, the `grpc` module); TLS
+//! (the `tls` module) for clients that ask, given a
 //! certificate and its key.
 
 use std::net::TcpListener;
@@ -28,6 +29,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .with(Arc::new(nucleus_graphql::Graphql::default()))
             .with(Arc::new(nucleus_rest::Rest::default())),
     ))?;
+    fronts.add(Arc::new(nucleus_grpc::Grpc::default()))?;
     // (front end, address): ncp always, on `--listen`'s address.
     let mut listen: Option<String> = None;
     let mut extra: Vec<(String, Option<String>)> = Vec::new();
@@ -79,6 +81,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--mongo-compat" => extra.push(("mongo".into(), addr(&mut rest))),
             "--console" => extra.push(("console".into(), addr(&mut rest))),
             "--web" => extra.push(("web".into(), addr(&mut rest))),
+            "--grpc" => extra.push(("grpc".into(), addr(&mut rest))),
             "--otlp" => otlp = Some(rest.next().ok_or("--otlp needs an endpoint")?.clone()),
             "--metrics" => {
                 metrics =
@@ -507,6 +510,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "pg" => "PostgreSQL compatibility",
                 "console" => "web console",
                 "web" => "nucleus protocol over WebSocket and HTTP",
+                "grpc" => "gRPC",
                 other => other,
             };
             l.local_addr()
@@ -575,6 +579,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             } else {
                 format!("ws://{a}/ncp, http://{a}/ncp (the nucleus protocol over WebSocket, HTTP)")
             }),
+            "grpc" => Some(format!(
+                "{a} (gRPC, nucleus.v1.Nucleus{})",
+                if config.tls.is_some() { ", TLS" } else { "" }
+            )),
             "pg" => Some(format!(
                 "psql -h {} -p {} -U {shown_user}",
                 a.ip(),

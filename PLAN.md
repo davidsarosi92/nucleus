@@ -301,7 +301,7 @@ are marked ✅.
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
 | | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
-| | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ⬜ W1 ✅ `ncp` over WebSocket, W2 ✅ over HTTP, G1–G3 ✅ GraphQL queries, mutations, subscriptions, R1 ✅ REST in PostgREST's forms, R2 ✅ REST changes as server-sent events (2026-11-30); P1–P2 gRPC next |
+| | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ⬜ W1 ✅ `ncp` over WebSocket, W2 ✅ over HTTP, G1–G3 ✅ GraphQL queries, mutations, subscriptions, R1 ✅ REST in PostgREST's forms, R2 ✅ REST changes as server-sent events, P1 ✅ gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own (2026-11-30); P2 gRPC per table next |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ⬜ |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ⬜ |
@@ -15838,6 +15838,114 @@ server's login, roles, row-level security and statement budgets
 - **P1 — gRPC** (`modules/grpc`): HTTP/2 (the decision above, measured);
   a generic service: `Query` (a statement, its rows) and `Subscribe`
   (a server stream of a live query's batches, or a changefeed's).
+  - *The decision (2026-11-30): an HTTP/2 of nucleus's own.*  A gRPC
+    server from the crates (`tonic` over `hyper` and `h2`, with TLS)
+    is 84 crates — `tokio`, `hyper`, `h2`, `tower`, `axum`, `tracing`,
+    `futures`, … — and `h2` alone needs an async runtime; nucleus's
+    front ends are synchronous, a thread per connection, its sessions
+    blocking.  What gRPC needs of HTTP/2 is small: a server's framing
+    (RFC 9113), HPACK (RFC 7541: the static and dynamic tables, the
+    Huffman code — taken from the RFC as data), flow control both ways,
+    streams multiplexed on a connection.  Written in
+    `nucleus-http-serve` (no dependency), with `tonic` as a
+    dev-dependency only — an independent client the tests check
+    against, as `modules/pg-compat` checks against `postgres`.  Its
+    cost measured beside `ncp`'s.
+  - *Steps.*
+    1. `nucleus-http-serve::hpack`: integers, strings, Huffman decoding,
+       the static and dynamic tables and their size updates; the
+       encoder writes literals without indexing (stateless, so any
+       thread encodes).  Tested by RFC 7541's examples (Appendix C).
+    2. `nucleus-http-serve::h2`: a server connection — the preface,
+       `SETTINGS`, `HEADERS` with `CONTINUATION`, `DATA`, flow control
+       (windows granted as a request is read; a response waits for the
+       peer's), `PING`, `RST_STREAM`, `GOAWAY`, padding, priorities
+       ignored; a thread per stream (at most 100 at once), frames
+       written under one lock; a stream reset is seen by its handler.
+       Over TLS, the reader peeks without the lock (as `Socket`, G3).
+    3. `nucleus_server::Tls::accept_offering` (and `nucleus-tls`): ALPN
+       — the gRPC listener offers `h2`.
+    4. `modules/grpc`: the front end `grpc` (`--grpc`,
+       `127.0.0.1:20040`), the service `nucleus.v1.Nucleus` —
+       `Query` (a statement and its parameters; a server stream of
+       row batches, columns first, rows as they come, its command tag)
+       and `Subscribe` (a live query: its rows, then each commit's
+       batch, `deleted` and `inserted`) — protobuf written and read by
+       hand, the `.proto` shipped; the caller logs in by the metadata
+       `authorization` (`Basic` over TLS or from this machine,
+       `Bearer`) and `nucleus-database`, as at `/ncp`; errors as gRPC
+       statuses by SQLSTATE, the SQLSTATE in `nucleus-sqlstate`; a
+       client's cancel ends its statement's stream.
+    5. Tests against `tonic` (unary-like and streamed results, a large
+       one under flow control, many calls on one connection, a
+       subscription and its cancel, TLS with ALPN, row-level security,
+       the statuses), a mutation check, the cost beside `ncp`'s, docs.
+  - *Done (2026-11-30).*
+    - As the steps say: `nucleus-http-serve`'s `hpack` and `h2`
+      (no dependency), `Tls::accept_offering` (ALPN; `nucleus-tls`
+      keeps a configuration per list of protocols offered),
+      `nucleus-web`'s `Logins` (a login per request for a front end
+      outside `web`), and `modules/grpc` with
+      `proto/nucleus/v1/nucleus.proto`.  Read: RFC 9113, RFC 7541 (its
+      static table and Huffman code taken as data), gRPC's "gRPC over
+      HTTP2" protocol document (the framing of messages, `grpc-status`,
+      `grpc-message`'s percent-encoding, `grpc-timeout`, a
+      trailers-only answer), and Protocol Buffers' encoding
+      documentation (varints, wire types; unknown fields skipped) —
+      their documents only, no source.
+    - Found and fixed in the engine: `SUBSCRIBE`, `CHANGES` and
+      `UNSUBSCRIBE` ran without the statement's clock, so with a
+      `statement_timeout` set (gRPC's `grpc-timeout`) a live query
+      failed with `now() outside a statement` (`XX000`); they now run
+      under it (`crates/sql/tests/live.rs`
+      `a_statement_timeout_holds_for_its_runs`).
+    - Measured, then made faster: a call by a key cost 127 µs against
+      `ncp`'s 27.  An empty call to a `tonic` server costs that client
+      51 µs, to ours 72: a thread started for each request, and an
+      answer of a head, a message and trailers written in three writes
+      (each waking the client), the request's body given back in a
+      `WINDOW_UPDATE` per `DATA` frame.  Now a connection keeps its
+      threads (an idle one takes the next request; eight wait at most,
+      ten seconds each), an answer's frames are held and written
+      together (`Response::hold`: at its end, at 64 KiB, before waiting
+      for a window; `Subscribe` flushes each change), and windows are
+      given back a megabyte at a time to the connection, half a window
+      to a stream.  The rest of a call by a key, on the server: its
+      login 11 µs and its statement in a fresh session, plans not yet
+      made, 26 µs (11 in a session that ran it before) — a session per
+      request, as REST's and GraphQL's: gh #28.
+    - Tests: `nucleus-http-serve` — hpack's RFC 7541 examples (C.1
+      integers, C.4 Huffman requests, C.6 responses evicting), size
+      updates, bad Huffman strings (EOS, padding longer than 7 bits or
+      not ones), an encoder's round trip; `tests/h2.rs` 6 — a request and
+      its answer, an answer waiting for the peer's windows (held frames
+      flushed first), a reset reaching its handler, what is not taken
+      (a stream past the limit, a body past it, a request without
+      `:path`, the `GOAWAY`s: padding past its frame, a window past
+      2^31 - 1, an even stream, a block interrupted, `PUSH_PROMISE`, …), frames as the peer sets them
+      (its frame size, an ACK ping, the windows given back in steps, a
+      `CONTINUATION`, a dropped answer's reset), an answer held going
+      out together.  `modules/grpc` 3 unit and 5 against `tonic` —
+      statements and their rows (a 100,000-row stream under flow
+      control, 40 calls at once on one connection), failures as statuses
+      (SQLSTATEs, the database named in the metadata, the deadline),
+      live queries and their cancel (a changefeed, row-level security,
+      `more` parts, a subscription's deadline), what is not gRPC or not
+      taken (compression, `415`, `405`, bodies that do not decode), TLS
+      with ALPN.  Mutation-checked: 62 mutants over `h2`, `hpack`,
+      `grpc` and ALPN, and the engine's fix reverted.  Five survived
+      the first run: a reset loop that did nothing new (removed), and
+      cases added (padding past its frame, EOS within the padding, the
+      metadata's database).  Two later survivors on the windows' steps
+      were killed by an exact test.  Four survive by design, unseen by
+      any answer: the idle threads' cap, a waiting thread's timeout
+      race, the idle threads let go at the connection's end (they leave
+      within ten seconds anyway), and `hold` itself (its effect is the
+      measurement's).
+    - Measured (release, one machine, Rust clients that decode every
+      row — `tonic` and `nucleus-client` — best median of five rounds,
+      ABBA): a row by key 99.5 µs (`ncp` 27.1); 1,000 rows 492 µs (313);
+      100,000 rows 22.0 ms (18.3, 1.20×).
 - **P2 — gRPC per table:** a service per table, its `.proto` generated
   from `nc_catalog` (`nucleus codegen --proto`), server reflection.
 - Each step: DOCS, the module's README and CHANGELOG, README, a mutation

@@ -11,6 +11,8 @@
 
 use std::io::{self, BufRead, Read};
 
+pub mod h2;
+pub mod hpack;
 pub mod websocket;
 
 /// How much of a request is read at most.

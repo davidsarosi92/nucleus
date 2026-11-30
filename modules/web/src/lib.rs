@@ -241,6 +241,55 @@ pub struct Logins {
 }
 
 impl Logins {
+    /// The logins of a connection another front end serves (gRPC, over
+    /// HTTP/2): `req` names what a request leaves unsaid (`?database=`,
+    /// `?client=`, `?user=`, its `Authorization`); `peer` and `tls` are
+    /// the connection's; `name` the front end's (`nucleus.front_end`).
+    pub fn new(
+        req: Request,
+        kv: Arc<dyn Kv>,
+        config: Config,
+        id: u32,
+        peer: Option<IpAddr>,
+        tls: Option<TlsInfo>,
+        name: &str,
+    ) -> Self {
+        Self {
+            req,
+            kv,
+            config,
+            id,
+            from: Context { peer, tls },
+            name: name.into(),
+            admitted: Mutex::new(None),
+        }
+    }
+
+    /// A session as `req` names its caller — its `Authorization`,
+    /// `?database=`, `?client=`, `?user=` — one of the connection's
+    /// requests: the same login again is not recorded again.
+    pub fn session_for(&self, req: &Request) -> Result<Session, Reply> {
+        let mut admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
+        let (caller, login) = caller(
+            req,
+            req.header("authorization"),
+            &self.from,
+            &admitted,
+            nucleus_server::PROTOCOL_VERSION,
+            &self.name,
+        )?;
+        match nucleus_server::session_for(self.kv.clone(), &self.config, self.id, caller) {
+            Ok(session) => {
+                *admitted = Some(login);
+                Ok(session)
+            }
+            Err(e) => {
+                *admitted = None;
+                Err(refusal(e.code, &e.message, &self.config))
+            }
+        }
+    }
+
     /// A session as `authorization` names its caller (`Basic …` or
     /// `Bearer …`, as the header says it) — `None`: the upgrade's own
     /// `Authorization`, if any — or the refusal (its status and

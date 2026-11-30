@@ -50,6 +50,18 @@ pub struct Secured {
 pub trait Tls: Send + Sync + std::fmt::Debug {
     /// Runs a handshake on `tcp` (nothing of it read yet) as the server.
     fn accept(&self, tcp: TcpStream) -> io::Result<Secured>;
+
+    /// The same, offering `protocols` (ALPN, RFC 7301: `h2` for gRPC):
+    /// the one the client chose, if it named any.  A client that names
+    /// none of them is refused.  By default nothing is offered.
+    fn accept_offering(
+        &self,
+        tcp: TcpStream,
+        protocols: &[&[u8]],
+    ) -> io::Result<(Secured, Option<Vec<u8>>)> {
+        let _ = protocols;
+        Ok((self.accept(tcp)?, None))
+    }
 }
 
 /// The reading half of a shared stream (see [`split`]).

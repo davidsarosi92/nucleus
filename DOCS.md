@@ -9399,6 +9399,55 @@ end, the tables as resources in PostgREST's forms.
   same statement subscribed over `ncp` 1.21, 1.33, 2.79 ms; GraphQL's
   subscription, run whole, 2.06–2.67, 2.09–2.28, 4.33–4.54 ms.
 
+**gRPC** (`modules/grpc`, §M16.6b P1, D20): the front end `grpc`
+(`--grpc`, `127.0.0.1:20040`) serves the service `nucleus.v1.Nucleus`,
+defined in `modules/grpc/proto/nucleus/v1/nucleus.proto`.
+- `Query` — one statement and its parameters (`Value`: null, `bool`,
+  `int64`, `double`, `string`, `bytes`): a server stream of
+  `QueryReply`s — the columns (name, SQL type) in the first, rows in
+  batches of about 64 KiB as the executor produces them, the command tag
+  in the last.  Types protobuf lacks (dates, decimals, vectors, JSON) are
+  their text.
+- `Subscribe` — a live query (§M16.6) or a changefeed's query: a
+  `Change` with the rows as they are (`snapshot`), then one per commit
+  that changes them (`deleted`, `inserted`, `ts` the commit), until the
+  client cancels; a batch past 64 KiB comes in parts (`more`).  It runs
+  `SUBSCRIBE` and waits on `CHANGES … WAIT` in slices of 250 ms, so a
+  cancel or a deadline is seen within one.
+- The caller: the metadata `authorization` (`Basic` over TLS or from
+  this machine, `Bearer`), `nucleus-database`, `nucleus-user` — logged
+  in, throttled and audited as at `/ncp` (`nucleus-web`'s `Logins`),
+  each call in a session of its own.  `grpc-timeout` becomes the
+  statement's `statement_timeout`.
+- Errors: a gRPC status by SQLSTATE (`42501` `PERMISSION_DENIED`, `42P01`
+  / `3D000` `NOT_FOUND`, `23505` `ALREADY_EXISTS`, `40001` `ABORTED`,
+  `57014` `DEADLINE_EXCEEDED`, `0A000` `UNIMPLEMENTED`, `28…`
+  `UNAUTHENTICATED`, `22…` / `42…` `INVALID_ARGUMENT`, …), the SQLSTATE in
+  the trailer `nucleus-sqlstate`, `grpc-message` percent-encoded; before
+  the first message, a trailers-only answer.  Compression other than
+  `identity` is `UNIMPLEMENTED`; a body that does not decode
+  `INVALID_ARGUMENT`; not `POST` `405`, not `application/grpc` `415`.
+- HTTP/2 is nucleus's own (`nucleus-http-serve`'s `h2` and `hpack`, RFC
+  9113 and 7541), synchronous: a connection's reader thread, its
+  requests run on its threads (an idle one takes the next; eight wait at
+  most, ten seconds each), 100 streams at once (`REFUSED_STREAM` past
+  them), bodies up to 16 MiB, header lists up to 64 KiB.  Flow control
+  both ways: our windows (1 MiB a stream, 16 MiB the connection) given
+  back a megabyte at a time to the connection, half a window to a
+  stream; an answer waits for the peer's windows, 30 s at most.  An
+  answer's frames are held and written together (`Response::hold`) — a
+  call by a key is one write — and a `Subscribe`'s change goes at once.
+  Cleartext with prior knowledge, or TLS offering `h2` by ALPN
+  (`Tls::accept_offering`).  A protocol error ends the connection with
+  `GOAWAY`.
+- Not taken: compression, client streaming, gRPC-Web, server reflection
+  and a service per table (P2).
+- Measured on one machine (Rust clients that decode every row, `tonic`
+  and `nucleus-client`): a row by key 99.5 µs (`ncp` 27.1 µs); 1,000
+  rows 492 µs (313); 100,000 rows 22.0 ms (18.3).  Of a call by a key,
+  51 µs is the `tonic` client's round trip (to any server), 11 µs the
+  login and 26 µs the statement in a fresh session (issue #28).
+
 **The web console** (`modules/console`, §M14.17 E3): `--console`
 (`--front-end console`, default `127.0.0.1:20036`) serves a page to
 browse the tables, run SQL, see `EXPLAIN` / `EXPLAIN ANALYZE` drawn as a

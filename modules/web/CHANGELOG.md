@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `Logins`: a login per request for a front end outside `web` (gRPC) —
+  `Logins::new` (the connection's peer, TLS and defaults) and
+  `session_for` (a request's `Authorization`, `?database=`, `?user=`),
+  the same login not recorded twice (§M16.6b P1).
 - `Reply::streamed`: a body written as it comes (server-sent events),
   without a length, the connection closed at its end (§M16.6b R2).
   `Reply` has a field `stream` and is no longer `Clone`.

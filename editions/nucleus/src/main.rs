@@ -57,7 +57,7 @@ usage:
                                     --allow-writes); --memory: remember, recall,
                                     forget
   nucleus server <dir> [--listen <addr:port>] [--socket <path>] [--pg-compat [<addr:port>]] [--mongo-compat [<addr:port>]]
-                     [--console [<addr:port>]] [--web [<addr:port>]]
+                     [--console [<addr:port>]] [--web [<addr:port>]] [--grpc [<addr:port>]]
                      [--front-end <name> [<addr:port>]] [--metrics [<addr:port>]] [--otlp <url>]
                      [--user <name>] [--password <pw> (or NUCLEUS_PASSWORD)] [--no-auth] [--log-queries]
                      [--tls-cert <pem file> --tls-key <pem file> [--tls-client-ca <pem file>]]
@@ -89,7 +89,9 @@ usage:
                                     over TLS only), with --web the nucleus
                                     protocol over WebSocket and HTTP for
                                     browsers and edge runtimes (ws://…/ncp,
-                                    http://…/ncp; default 127.0.0.1:20039), with --metrics Prometheus's
+                                    http://…/ncp; default 127.0.0.1:20039), with
+                                    --grpc gRPC (nucleus.v1.Nucleus over
+                                    HTTP/2; default 127.0.0.1:20040), with --metrics Prometheus's
                                     GET /metrics and the health checks
                                     /health/live and /health/ready (default
                                     127.0.0.1:20037; beyond loopback over TLS

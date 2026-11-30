@@ -1,0 +1,37 @@
+[package]
+name = "nucleus-grpc"
+description = "gRPC for nucleus: statements and live queries over HTTP/2, in a session logged in as the caller"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/davidsarosi92/nucleus"
+readme = "README.md"
+include = ["src/**", "tests/**", "proto/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+
+# A module depends on nucleus's public API crates only, by version (the
+# path is for building inside the repository; a published copy drops it).
+[dependencies]
+nucleus-http-serve = { version = "0.1.0", path = "../http-serve" }
+nucleus-kv = { version = "0.1.0", path = "../../crates/kv" }
+nucleus-server = { version = "0.1.0", path = "../../crates/server" }
+nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
+nucleus-web = { version = "0.1.0", path = "../web" }
+
+# An independent gRPC client (tonic, over hyper and h2) to check against —
+# for the tests only, as modules/pg-compat checks against `postgres`.
+[dev-dependencies]
+nucleus-client = { version = "0.1.0", path = "../../crates/client" }
+nucleus-crypto = { version = "0.1.0", path = "../../crates/crypto" }
+nucleus-tls = { version = "0.1.0", path = "../tls" }
+prost = "0.13"
+rcgen = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio-stream = "0.1"
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost", "tls"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

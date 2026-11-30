@@ -15,7 +15,7 @@
 use std::io;
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
@@ -68,7 +68,13 @@ pub struct ServerTls {
     config: Arc<rustls::ServerConfig>,
     /// SCRAM's channel binding for this certificate.
     end_point: Option<Vec<u8>>,
+    /// The configurations offering application protocols (ALPN), by the
+    /// protocols offered: made at their first use.
+    offering: Arc<Mutex<Vec<Offering>>>,
 }
+
+/// A configuration offering `.0` (ALPN).
+type Offering = (Vec<Vec<u8>>, Arc<rustls::ServerConfig>);
 
 impl std::fmt::Debug for ServerTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -146,6 +152,7 @@ impl ServerTls {
             key,
             client_roots,
             config: Arc::new(config),
+            offering: Arc::default(),
         })
     }
 }
@@ -159,11 +166,29 @@ fn version_name(v: Option<rustls::ProtocolVersion>) -> String {
     }
 }
 
-impl nucleus_server::Tls for ServerTls {
-    fn accept(&self, tcp: TcpStream) -> io::Result<nucleus_server::Secured> {
-        let conn = rustls::ServerConnection::new(Arc::clone(&self.config)).map_err(invalid)?;
+impl ServerTls {
+    /// The configuration offering `protocols`.
+    fn offering(&self, protocols: &[&[u8]]) -> Arc<rustls::ServerConfig> {
+        let mut made = self.offering.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, c)) = made.iter().find(|(p, _)| p.iter().eq(protocols.iter())) {
+            return Arc::clone(c);
+        }
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+        let config = Arc::new(config);
+        made.push((config.alpn_protocols.clone(), Arc::clone(&config)));
+        config
+    }
+
+    fn accept_with(
+        &self,
+        config: Arc<rustls::ServerConfig>,
+        tcp: TcpStream,
+    ) -> io::Result<(nucleus_server::Secured, Option<Vec<u8>>)> {
+        let conn = rustls::ServerConnection::new(config).map_err(invalid)?;
         let mut s = rustls::StreamOwned::new(conn, tcp);
         handshake(&mut s)?;
+        let protocol = s.conn.alpn_protocol().map(|p| p.to_vec());
         // A certificate is there only if it verified (rustls refuses the
         // handshake otherwise).
         let client_certificates: Vec<Vec<u8>> = s
@@ -185,10 +210,27 @@ impl nucleus_server::Tls for ServerTls {
             client_certificates,
             channel_binding: self.end_point.clone(),
         };
-        Ok(nucleus_server::Secured {
-            stream: Box::new(s),
-            info,
-        })
+        Ok((
+            nucleus_server::Secured {
+                stream: Box::new(s),
+                info,
+            },
+            protocol,
+        ))
+    }
+}
+
+impl nucleus_server::Tls for ServerTls {
+    fn accept(&self, tcp: TcpStream) -> io::Result<nucleus_server::Secured> {
+        Ok(self.accept_with(Arc::clone(&self.config), tcp)?.0)
+    }
+
+    fn accept_offering(
+        &self,
+        tcp: TcpStream,
+        protocols: &[&[u8]],
+    ) -> io::Result<(nucleus_server::Secured, Option<Vec<u8>>)> {
+        self.accept_with(self.offering(protocols), tcp)
     }
 }
 

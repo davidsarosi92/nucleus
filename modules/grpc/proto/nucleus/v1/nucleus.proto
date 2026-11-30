@@ -1,0 +1,77 @@
+// nucleus over gRPC (PLAN.md §M16.6b P1): statements and live queries in
+// a session logged in as the caller, with the database's privileges,
+// row-level security and statement budget.
+//
+// The caller is named by the call's metadata:
+//   authorization     `Basic <user:password>` (over TLS or from this
+//                     machine) or `Bearer <token>`
+//   nucleus-database  the database (`nucleus` by default)
+//   nucleus-user      the user a `Bearer` token is for (the audit's name)
+// Errors are gRPC statuses by SQLSTATE; the SQLSTATE itself is the
+// trailer `nucleus-sqlstate`.
+syntax = "proto3";
+
+package nucleus.v1;
+
+service Nucleus {
+  // One statement and its parameters: its columns, its rows in batches as
+  // they come, its command tag in the last reply.
+  rpc Query(QueryRequest) returns (stream QueryReply);
+
+  // A live query (a query over tables, or over a changefeed): its rows,
+  // then each commit's changes to them, until the call is cancelled.
+  rpc Subscribe(QueryRequest) returns (stream Change);
+}
+
+message QueryRequest {
+  // One statement; `$1`, `$2`, … its parameters.
+  string sql = 1;
+  repeated Value params = 2;
+}
+
+// A value: none set is NULL.  A value of another SQL type (a date, a
+// decimal, a vector, …) comes as its text, the column's type naming it.
+message Value {
+  oneof kind {
+    bool null_value = 1;
+    bool bool_value = 2;
+    int64 int_value = 3;
+    double float_value = 4;
+    string text_value = 5;
+    bytes bytes_value = 6;
+  }
+}
+
+message Column {
+  string name = 1;
+  // Its SQL type: `bigint`, `text`, `timestamp with time zone`, …
+  string type = 2;
+}
+
+message Row {
+  repeated Value values = 1;
+}
+
+message QueryReply {
+  // In the first reply only.
+  repeated Column columns = 1;
+  repeated Row rows = 2;
+  // In the last reply only: `SELECT 3`, `INSERT 0 1`, …
+  string tag = 3;
+}
+
+message Change {
+  // The commit's timestamp.
+  int64 ts = 1;
+  // In the first change only.
+  repeated Column columns = 2;
+  // The rows gone and the rows come (an update: one of each); a row
+  // twice the same comes twice.
+  repeated Row deleted = 3;
+  repeated Row inserted = 4;
+  // The first batch: the rows as they are, in `inserted`.
+  bool snapshot = 5;
+  // More of this batch follows in the next change (a large batch is
+  // sent in parts).
+  bool more = 6;
+}

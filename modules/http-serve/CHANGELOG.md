@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- HTTP/2 for a server (`h2`, RFC 9113) and HPACK (`hpack`, RFC 7541),
+  synchronous: a connection's requests on its threads, flow control both
+  ways, an answer's frames held and written together (`Response::hold`),
+  windows given back in steps (nucleus PLAN.md §M16.6b P1).
 - A WebSocket read that times out (or would block) leaves the stream as
   it was: the frame and the message begun are read on by the next call
   (`websocket::timed_out`); `WebSocket::close_because` (a close with its

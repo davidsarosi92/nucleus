@@ -28,6 +28,7 @@ nucleus-ndjson.workspace = true
 nucleus-web.workspace = true
 nucleus-graphql.workspace = true
 nucleus-rest.workspace = true
+nucleus-grpc.workspace = true
 nucleus-tls.workspace = true
 nucleus-oidc.workspace = true
 nucleus-ldap.workspace = true

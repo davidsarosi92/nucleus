@@ -521,3 +521,35 @@ fn a_result_and_the_database_s_live_queries_are_limited() {
     sessions.pop();
     run(&mut s, "SUBSCRIBE one AS SELECT 1");
 }
+
+#[test]
+fn a_statement_timeout_holds_for_its_runs() {
+    // A deadline is looked at by the database's clock; the live
+    // statements' runs had none set, and failed under a
+    // `statement_timeout` (`XX000`, found by gRPC's deadlines, §M16.6b P1).
+    let kv = db();
+    let mut s = Session::new(kv.clone());
+    let mut w = Session::new(kv);
+    run(&mut w, "CREATE TABLE t (id INT PRIMARY KEY, g INT)");
+    run(
+        &mut w,
+        "INSERT INTO t SELECT x, x % 2 FROM generate_series(1, 200) x",
+    );
+    run(&mut s, "SET statement_timeout = '60s'");
+    let mut first = diffs(
+        &mut s,
+        "SUBSCRIBE a AS SELECT id FROM t WHERE g = 0 AND id < 5",
+    );
+    first.sort();
+    assert_eq!(first, ["1 2", "1 4"]);
+    assert_eq!(
+        diffs(&mut s, "SUBSCRIBE b AS SELECT count(*) FROM t"),
+        ["1 200"]
+    );
+    run(&mut w, "UPDATE t SET g = 0 WHERE id = 3");
+    assert_eq!(diffs(&mut s, "CHANGES a"), ["1 3"]);
+    run(&mut w, "INSERT INTO t VALUES (201, 1)");
+    let mut b = diffs(&mut s, "CHANGES b");
+    b.sort();
+    assert_eq!(b, ["-1 200", "1 201"]);
+}

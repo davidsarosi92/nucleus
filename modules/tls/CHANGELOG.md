@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `accept_offering`: a handshake offering ALPN protocols (`h2` for
+  gRPC), the one chosen returned; a configuration kept per list offered
+  (nucleus PLAN.md §M16.6b P1).
 - First version (nucleus PLAN.md §M14.25): `ServerTls` for the server's
   front ends (`ncp` and PostgreSQL's), `ClientTls` for the Rust client —
   verified against Mozilla's roots or a CA of one's own, or unverified;

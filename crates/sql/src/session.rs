@@ -1269,23 +1269,29 @@ impl Session {
                 let mut live = std::mem::take(&mut self.live);
                 let this = &*self;
                 let budget = || this.budget(&who);
-                let r = crate::access::with_who(&who, || {
-                    crate::sealed::with_presented(&presented, || {
-                        let ctx = crate::live::Context {
-                            kv: &*this.kv,
-                            reg: &this.registry,
-                            budget: &budget,
-                        };
-                        match stmt {
-                            Statement::Subscribe { name, query } => {
-                                live.subscribe(&ctx, name, query, params)
+                // The database's clock for the runs' deadlines (a
+                // `statement_timeout`): these statements run outside
+                // `run_statement`, which sets it for the others.
+                let now = crate::datetime::from_system(this.kv.wall_clock());
+                let r = crate::datetime::with_now(now, &this.kv, || {
+                    crate::access::with_who(&who, || {
+                        crate::sealed::with_presented(&presented, || {
+                            let ctx = crate::live::Context {
+                                kv: &*this.kv,
+                                reg: &this.registry,
+                                budget: &budget,
+                            };
+                            match stmt {
+                                Statement::Subscribe { name, query } => {
+                                    live.subscribe(&ctx, name, query, params)
+                                }
+                                Statement::Changes { name, wait } => {
+                                    live.changes(&ctx, name, wait.as_ref(), params)
+                                }
+                                Statement::Unsubscribe(name) => live.unsubscribe(name.as_deref()),
+                                _ => unreachable!(),
                             }
-                            Statement::Changes { name, wait } => {
-                                live.changes(&ctx, name, wait.as_ref(), params)
-                            }
-                            Statement::Unsubscribe(name) => live.unsubscribe(name.as_deref()),
-                            _ => unreachable!(),
-                        }
+                        })
                     })
                 });
                 self.live = live;
