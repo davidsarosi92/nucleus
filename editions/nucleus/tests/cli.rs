@@ -604,6 +604,38 @@ fn code_from_the_schema() {
         ok && rust.contains("pub struct Dept {\n    pub id: i32,\n}"),
         "{rust}"
     );
+    // gRPC's services (§M16.6b P2): a field per column, numbered as the
+    // column — a dropped one's number left unused.
+    let (ok, out) = nucleus(
+        &["sql", da],
+        "ALTER TABLE emp ADD COLUMN gone text;
+         ALTER TABLE emp DROP COLUMN gone;
+         ALTER TABLE emp ADD COLUMN at timestamptz;
+",
+    );
+    assert!(ok, "{out}");
+    let (ok, proto) = nucleus(&["codegen", "proto", da, "--tables", "emp"], "");
+    assert!(
+        ok && proto.contains(
+            "package nucleus.tables.v1;
+"
+        ) && proto.contains(
+            "service EmpService {
+"
+        ) && proto.contains(
+            "message Emp {
+  optional int32 id = 1;
+  optional string name = 2;
+  \
+                 optional string mood = 3;
+  optional string pay = 4;
+  optional string at = 6;
+}"
+        ) && !proto.contains("Dept"),
+        "{proto}"
+    );
+    let (ok, out) = nucleus(&["codegen", "proto", da, "--queries", da], "");
+    assert!(!ok && out.contains("not for proto"), "{out}");
     let (ok, out) = nucleus(&["codegen", "ts", da, "--tables", "nope"], "");
     assert!(!ok && out.contains("no table nope"), "{out}");
     let (ok, out) = nucleus(&["codegen", "cobol", da], "");

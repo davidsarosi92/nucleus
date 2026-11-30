@@ -38,12 +38,13 @@ usage:
                                     one transaction with its record
   nucleus dump --schema [<dir>] [connection options of nucleus sql]
                                     the schema as the SQL that makes it
-  nucleus codegen <ts|rust|python|java> [<dir>] [connection options of nucleus sql]
+  nucleus codegen <ts|rust|python|java|proto> [<dir>] [connection options of nucleus sql]
                   [--out <file>] [--tables <a,b> | --queries <file|dir>]
                   [--import <m>] [--package <p>] [--class <c>]
                                     a type per table for the language's driver,
                                     with its SELECT and a function reading a row;
-                                    or a typed function per named query
+                                    or a typed function per named query;
+                                    proto: the tables' gRPC services
   nucleus status [<dir>] [connection options of nucleus sql]
                                     a server's health for people: ready or not,
                                     sessions, transactions, statements and their

@@ -24,8 +24,9 @@ of [nucleus](https://github.com/davidsarosi92/nucleus) — the web console,
 - `h2` (RFC 9113): `serve(stream, control, Limits, handler)` — a server
   connection, synchronous: the preface, `SETTINGS`, `HEADERS` and
   `CONTINUATION`, `DATA`, `PING`, `RST_STREAM`, `GOAWAY`, padding;
-  flow control both ways; each request handed whole (`Request`) to
-  one of the connection's threads with its `Response` — `headers`,
+  flow control both ways; each request handed at its headers
+  (`Request`) to one of the connection's threads with its `Body` (read
+  as it comes, `part`, or `whole`) and its `Response` — `headers`,
   `data` (split to the peer's frame size, waiting for its windows),
   `hold` and `flush` (frames written together), `cancelled`.  No server
   push; priorities ignored.

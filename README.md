@@ -336,7 +336,8 @@ nucleus server ./mydb --web             # the nucleus protocol over WebSocket an
                                         # and REST at http://…/rest/<table> (PostgREST's forms,
                                         # changes as server-sent events)
 nucleus server ./mydb --grpc            # gRPC on 127.0.0.1:20040: nucleus.v1.Nucleus — Query (a statement,
-                                        # its rows streamed), Subscribe (a live query's changes)
+                                        # its rows streamed), Subscribe (a live query's changes);
+                                        # a service per table (nucleus codegen proto), reflection
 nucleus server ./mydb --metrics         # Prometheus on :20037/metrics, /health/ready
 nucleus server ./mydb --backup-to /backups/db --backup-every 1d --backup-keep 4 \
   --backup-key backup.key               # daily backups (weekly full), encrypted, 4 weeks kept
@@ -357,7 +358,7 @@ nucleus migrate up ./mydb               # the pending ones, each in one transact
 nucleus migrate up ./mydb --dry-run     # … on a branch dropped after: what would change
 nucleus migrate diff ./mydb --new x     # the database's schema change as a migration
 nucleus dump --schema ./mydb            # the schema as the SQL that makes it
-nucleus codegen ts ./mydb --out schema.ts   # a type per table (also rust, python, java)
+nucleus codegen ts ./mydb --out schema.ts   # a type per table (also rust, python, java; proto: gRPC services)
 nucleus codegen ts ./mydb --queries queries.sql --out queries.ts   # a typed function per named query
 ```
 

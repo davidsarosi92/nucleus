@@ -1734,7 +1734,7 @@ nucleus restore <repository> --test [--subject-keys <file>] [--backup-key <file>
 nucleus branch <dir> create <name> [--from <branch>] [--at <time> --history <duration>] | list | drop <name> | reset <name>   # §8.32
 nucleus dump --schema [<dir> | :memory:] [connection options of nucleus sql]   # §8.33
 nucleus migrate new <name> | status | up [--to <v>] [--dry-run] | down [--to <v> | --all] [--dry-run] | diff [--new <name>] [<dir>] [connection options] [--dir <migrations>]   # §8.34, §8.36
-nucleus codegen <ts|rust|python|java> [<dir> | :memory:] [connection options] [--out <file>] [--tables <a,b> | --queries <file|dir> …] [--import <module>] [--package <name>] [--class <name>]   # §8.37
+nucleus codegen <ts|rust|python|java|proto> [<dir> | :memory:] [connection options] [--out <file>] [--tables <a,b> | --queries <file|dir> …] [--import <module>] [--package <name>] [--class <name>]   # §8.37
 nucleus status [<dir>] [connection options]   # a server's health for people, §8.38
 nucleus keys <dir> list | import | encrypt | rotate-root --to-… | rotate <data|secrets|subjects|backup> [root key options]   # the key hierarchy, §9
 ```
@@ -4136,7 +4136,7 @@ catalog when scanned (D13), registered by the built-in module (§8.12).
 | `nc_catalog.text_analyzers` | `name` (the text analyzers registered, §8.19) |
 | `nc_catalog.partitions` | `table_name`, `partition`, `strategy` (`range`, `list`, `hash`), `key` (names), `bound` (`FOR VALUES …` or `DEFAULT`), `storage` (§8.16) |
 | `nc_catalog.segments` | `table_name`, `segment` (id, hex), `rows`, `deleted`, `bytes` (encoded) — each segment of each `column` table (§8.15) |
-| `nc_catalog.columns` | `table_id`, `table_name`, `position`, `name`, `type`, `nullable`, `default_expr`, `in_primary_key`, `comment`, `generated` (`stored`, `embedding`, or NULL), `generation_expr`, `model`, `model_version`, `next_model` (§8.24) |
+| `nc_catalog.columns` | `table_id`, `table_name`, `position`, `name`, `type`, `nullable`, `default_expr`, `in_primary_key`, `comment`, `generated` (`stored`, `embedding`, or NULL), `generation_expr`, `model`, `model_version`, `next_model` (§8.24), `number` (the column's number: given when it is added, kept through renames, type changes and other columns' drops, never given again — gRPC's field numbers, §M16.6b P2) |
 | `nc_catalog.indexes` | `table_id`, `table_name`, `index_id` (0 = primary), `name`, `columns`, `is_unique`, `is_primary`, `key_prefix`, `orderings` (per column, the taught ordering it is indexed in, or NULL), `method` (`btree` or a registered method's, §8.17), `opclasses` (per column, its operator class, or NULL), `options` (`name=value`), `is_ready` (false while it is built online: writers keep it, queries do not use it) |
 | `nc_catalog.constraints` | `table_id`, `table_name`, `name`, `kind`, `definition` |
 | `nc_catalog.foreign_keys` | `table_id`, `table_name`, `name`, `columns`, `referenced_table`, `referenced_columns`, `on_delete`, `on_update` |
@@ -7405,6 +7405,15 @@ schema of every type and from queries over it strictly (`tsc --strict`,
 `javac -Werror`, `clippy -D warnings`), reads its rows with it, and runs
 the sample project.
 
+**gRPC's services** (§M16.6b P2): `nucleus codegen proto <db> [--tables
+a,b] [--out f]` writes `nucleus/tables/v1/tables.proto` — the tables'
+services as the `grpc` front end serves them and its server reflection
+describes them (see "gRPC" in §9): a message per table, a field per
+column numbered as the column (`nc_catalog.columns.number`).  Compiled
+with any language's `protoc` plugin, it is a client for the database's
+tables; a column added later is a new field, a column dropped leaves its
+number unused, so clients compiled before go on working.
+
 ### 8.38 Metrics, exporters and health checks (§M14.18)
 
 **One registry, many ways out.**  `nucleus_platform::metrics` holds the
@@ -9440,13 +9449,46 @@ defined in `modules/grpc/proto/nucleus/v1/nucleus.proto`.
   Cleartext with prior knowledge, or TLS offering `h2` by ALPN
   (`Tls::accept_offering`).  A protocol error ends the connection with
   `GOAWAY`.
-- Not taken: compression, client streaming, gRPC-Web, server reflection
-  and a service per table (P2).
+- *A service per table* (§M16.6b P2): `nucleus.tables.v1.<Table>Service`
+  for each table the caller's database shows it (not partitions), as
+  `nucleus codegen proto` writes them (§8.37).  Its row is the message
+  `<Table>` (a name made of the table's words: `order lines` →
+  `OrderLines`), a field per column numbered as the column
+  (`nc_catalog.columns.number`), each `optional`: absent is `NULL` read,
+  the column's default inserted, the column left as it is updated.
+  Types: `smallint`/`integer` `int32`, `bigint` `int64`, `real` `float`,
+  `double precision` `double`, `boolean` `bool`, `bytea` `bytes`, the
+  rest `string` (their text, cast to the column's type on the way in).
+  Methods — `Get(<T>Key)`, `List(<T>List)` (a stream in the key's order:
+  `limit`, `after` a key), `Insert(<T>)`, `Update(<T>Update)` (`row`'s
+  key picks it; `fields` names those set, absent ones to `NULL` — empty:
+  the fields present), `Delete(<T>Key)` (each answering the row, as
+  stored or as it was; `NOT_FOUND` without one), `Watch(<T>List)` (its
+  live query: `<T>Change`s as `Subscribe`'s).  A table without a primary
+  key has `List`, `Insert`, `Watch`.  Each call is one statement in the
+  caller's session: its privileges, row-level security, constraints and
+  their statuses as `Query`'s.  The tables are read from `nc_catalog` at
+  each call.
+- *Server reflection* (`grpc.reflection.v1.ServerReflection`, and
+  `v1alpha`'s): one bidirectional stream, each request answered as it
+  comes — `list_services`, `file_containing_symbol`, `file_by_filename`
+  (`nucleus/v1/nucleus.proto`, `nucleus/tables/v1/tables.proto`), as
+  `FileDescriptorProto`s byte for byte as `protoc` writes them; no
+  extensions.  The caller logs in as for any call and is described the
+  tables of its database, so `grpcurl -H 'authorization: …'
+  127.0.0.1:20040 list` and `describe` work without a `.proto`.
+- HTTP/2's requests reach their handler at their headers, the body read
+  as it comes (a bidirectional stream), the stream's window given back
+  as it is read.
+- Not taken: compression, client streaming (but reflection's),
+  gRPC-Web.
 - Measured on one machine (Rust clients that decode every row, `tonic`
   and `nucleus-client`): a row by key 99.5 µs (`ncp` 27.1 µs); 1,000
   rows 492 µs (313); 100,000 rows 22.0 ms (18.3).  Of a call by a key,
   51 µs is the `tonic` client's round trip (to any server), 11 µs the
-  login and 26 µs the statement in a fresh session (issue #28).
+  login and 26 µs the statement in a fresh session (issue #28).  A
+  table's `Get` 177 µs (`Query` 100 µs; its schema read first, 73 µs
+  in a fresh session), its `List` of 1,000 rows 769 µs (605).
 
 **The web console** (`modules/console`, §M14.17 E3): `--console`
 (`--front-end console`, default `127.0.0.1:20036`) serves a page to

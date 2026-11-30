@@ -83,3 +83,45 @@ INSERT INTO nc_catalog.tables VALUES (9)
 
 statement error 42P01
 SELECT * FROM nc_catalog.nosuch
+
+# A column's number: given when it is added, kept through renames, type
+# changes and other columns' drops, never given again (§M16.6b P2).
+statement ok
+CREATE TABLE numbered (id INT PRIMARY KEY, a TEXT, b INT, c TEXT)
+
+statement ok
+ALTER TABLE numbered DROP COLUMN b
+
+statement ok
+ALTER TABLE numbered ADD COLUMN d BIGINT
+
+statement ok
+ALTER TABLE numbered RENAME COLUMN a TO aa
+
+statement ok
+ALTER TABLE numbered ALTER COLUMN d TYPE TEXT
+
+statement ok
+ALTER TABLE numbered DROP COLUMN d
+
+statement ok
+ALTER TABLE numbered ADD COLUMN e INT
+
+query TII
+SELECT name, position, number FROM nc_catalog.columns WHERE table_name = 'numbered' ORDER BY position
+----
+id 1 1
+aa 2 2
+c 3 4
+e 4 6
+
+statement ok
+CREATE TABLE numbered_copy AS SELECT * FROM numbered
+
+query TI
+SELECT name, number FROM nc_catalog.columns WHERE table_name = 'numbered_copy' ORDER BY position
+----
+id 1
+aa 2
+c 3
+e 4

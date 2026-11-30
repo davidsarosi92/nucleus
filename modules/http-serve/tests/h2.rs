@@ -9,62 +9,86 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nucleus_http_serve::Request;
-use nucleus_http_serve::h2::{self, Limits, Response, code};
+use nucleus_http_serve::h2::{self, Body, Limits, Response, code};
 use nucleus_http_serve::hpack;
 
 /// A server whose handler echoes: the body `x-repeat` times, then
 /// trailers (`x-pause`: so many milliseconds before them; `x-hold`: its
 /// frames held); `x-wait`: until the stream is reset (then `RESET` is
-/// set).
+/// set); `x-echo`: each part of the body sent back as it comes (`RESET`
+/// set if the reading fails).
 fn start(limits: Limits, reset: Arc<AtomicBool>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let handler: h2::Handler = Arc::new(move |req: Request, mut res: Response| {
-        if req.header("x-drop").is_some() {
-            // Dropped unanswered: the stream is reset.
-            return;
-        }
-        if let Some(n) = req.header("x-big") {
-            let big = "v".repeat(n.parse().unwrap());
-            res.headers(&[(":status", "200"), ("x-big", &big)], true)
-                .unwrap();
-            return;
-        }
-        if req.header("x-wait").is_some() {
-            res.headers(&[(":status", "200")], false).unwrap();
-            while !res.cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
+    let handler: h2::Handler =
+        Arc::new(move |mut req: Request, mut body: Body, mut res: Response| {
+            if req.header("x-echo").is_some() {
+                // Each part answered as it comes, the request still open.
+                res.headers(&[(":status", "200")], false).unwrap();
+                loop {
+                    match body.part() {
+                        Ok(Some(part)) => res.data(&part, false).unwrap(),
+                        Ok(None) => break,
+                        // Reset, or the connection gone: nothing more is
+                        // sent (and `RESET` is set).
+                        Err(_) => {
+                            reset.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                }
+                res.headers(&[("grpc-status", "0")], true).unwrap();
+                return;
             }
-            reset.store(true, Ordering::SeqCst);
-            assert!(res.data(b"late", true).is_err());
-            return;
-        }
-        if req.header("x-hold").is_some() {
-            res.hold();
-        }
-        let n: usize = req.header("x-repeat").map_or(1, |v| v.parse().unwrap());
-        let mut body = Vec::new();
-        for _ in 0..n {
-            body.extend_from_slice(&req.body);
-        }
-        let path = req.target.clone();
-        res.headers(
-            &[
-                (":status", "200"),
-                ("x-path", &path),
-                ("x-method", &req.method),
-            ],
-            false,
-        )
-        .unwrap();
-        if res.data(&body, false).is_err() {
-            return;
-        }
-        if let Some(ms) = req.header("x-pause") {
-            std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
-        }
-        res.headers(&[("grpc-status", "0")], true).unwrap();
-    });
+            req.body = match body.whole() {
+                Ok(b) => b,
+                Err(_) => return,
+            };
+            if req.header("x-drop").is_some() {
+                // Dropped unanswered: the stream is reset.
+                return;
+            }
+            if let Some(n) = req.header("x-big") {
+                let big = "v".repeat(n.parse().unwrap());
+                res.headers(&[(":status", "200"), ("x-big", &big)], true)
+                    .unwrap();
+                return;
+            }
+            if req.header("x-wait").is_some() {
+                res.headers(&[(":status", "200")], false).unwrap();
+                while !res.cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                reset.store(true, Ordering::SeqCst);
+                assert!(res.data(b"late", true).is_err());
+                return;
+            }
+            if req.header("x-hold").is_some() {
+                res.hold();
+            }
+            let n: usize = req.header("x-repeat").map_or(1, |v| v.parse().unwrap());
+            let mut body = Vec::new();
+            for _ in 0..n {
+                body.extend_from_slice(&req.body);
+            }
+            let path = req.target.clone();
+            res.headers(
+                &[
+                    (":status", "200"),
+                    ("x-path", &path),
+                    ("x-method", &req.method),
+                ],
+                false,
+            )
+            .unwrap();
+            if res.data(&body, false).is_err() {
+                return;
+            }
+            if let Some(ms) = req.header("x-pause") {
+                std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+            }
+            res.headers(&[("grpc-status", "0")], true).unwrap();
+        });
     std::thread::spawn(move || {
         for tcp in listener.incoming() {
             let tcp = tcp.unwrap();
@@ -559,10 +583,16 @@ fn frames_as_the_peer_sets_them() {
         for _ in 0..32 {
             c.send(0, 0, 3, &part);
         }
-        let f = c.next().unwrap();
-        assert_eq!((f.kind, f.id, f.payload), connection);
-        let f = c.next().unwrap();
-        assert_eq!((f.kind, f.id, f.payload), stream);
+        // The connection's (the reader's) and the stream's (its handler's,
+        // as it reads), in either order.
+        let mut two: Vec<_> = (0..2)
+            .map(|_| {
+                let f = c.next().unwrap();
+                (f.kind, f.id, f.payload)
+            })
+            .collect();
+        two.sort();
+        assert_eq!(two, [connection.clone(), stream.clone()]);
         for _ in 0..32 {
             c.send(0, 0, 3, &part);
         }
@@ -661,4 +691,136 @@ fn an_answer_held_goes_out_together() {
         }
     }
     assert!(n >= 65_536, "{n} bytes before the pause ended");
+}
+
+#[test]
+fn a_body_read_as_it_comes() {
+    let reset = Arc::new(AtomicBool::new(false));
+    let addr = start(Limits::default(), Arc::clone(&reset));
+    let mut c = Client::connect(addr, &[]);
+    let mut block = Vec::new();
+    hpack::encode(
+        &[
+            (":method", "POST"),
+            (":path", "/s"),
+            (":scheme", "http"),
+            ("x-echo", ""),
+        ],
+        &mut block,
+    );
+    // The handler has the request at its headers: the answer's head
+    // comes before any body.
+    c.send(1, 0x4, 1, &block);
+    let h = c.next().unwrap();
+    assert_eq!((h.kind, h.id), (1, 1));
+    // Each part answered before the next is sent.
+    for part in [&b"one"[..], b"two", b"three"] {
+        c.send(0, 0, 1, part);
+        let f = c.next().unwrap();
+        assert_eq!((f.kind, f.id, f.payload.as_slice()), (0, 1, part));
+    }
+    // Padding is not the body's; an empty frame ends it.
+    c.send(0, 0x8, 1, &[2, b'x', 0, 0]);
+    let f = c.next().unwrap();
+    assert_eq!(f.payload, b"x");
+    // A frame of padding only is no part.
+    c.send(0, 0x8, 1, &[3, 0, 0, 0]);
+    c.send(0, 0, 1, b"y");
+    assert_eq!(c.next().unwrap().payload, b"y");
+    c.send(0, 1, 1, b"");
+    let t = c.next().unwrap();
+    assert_eq!((t.kind, t.flags), (1, 5));
+    // Trailers end the body too.
+    c.send(1, 0x4, 3, &block);
+    assert_eq!(c.next().unwrap().kind, 1);
+    c.send(0, 0, 3, b"a");
+    assert_eq!(c.next().unwrap().payload, b"a");
+    let mut trailers = Vec::new();
+    hpack::encode(&[("x-done", "1")], &mut trailers);
+    c.send(1, 0x5, 3, &trailers);
+    let t = c.next().unwrap();
+    assert_eq!((t.kind, t.flags, t.id), (1, 5, 3));
+    // A reset ends the body's reading: the handler's next read fails, its
+    // answer is not sent.
+    let set = |reset: &AtomicBool| {
+        for _ in 0..400 {
+            if reset.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    };
+    c.send(1, 0x4, 5, &block);
+    assert_eq!(c.next().unwrap().kind, 1);
+    c.send(3, 0, 5, &code::CANCEL.to_be_bytes());
+    assert!(set(&reset), "the reset reached the handler");
+    c.tcp
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    assert!(c.next().is_none(), "nothing after the reset");
+    // So does the connection's end.
+    reset.store(false, Ordering::SeqCst);
+    let mut c = Client::connect(addr, &[]);
+    c.send(1, 0x4, 1, &block);
+    assert_eq!(c.next().unwrap().kind, 1);
+    drop(c);
+    assert!(set(&reset), "the connection's end reached the handler");
+}
+
+#[test]
+fn a_body_s_window_given_back() {
+    let addr = start(Limits::default(), Arc::default());
+    let block = |c: &mut Client, id: u32| {
+        let mut block = Vec::new();
+        hpack::encode(
+            &[(":method", "POST"), (":path", "/s"), (":scheme", "http")],
+            &mut block,
+        );
+        c.send(1, 0x4, id, &block);
+    };
+    // Frames read until the answer's head: the stream's WINDOW_UPDATEs.
+    let grants = |c: &mut Client, id: u32| {
+        let mut grants = Vec::new();
+        loop {
+            let f = c.next().unwrap();
+            match (f.kind, f.id == id) {
+                (1, true) => return grants,
+                (8, true) => grants.push(u32::from_be_bytes(f.payload[..4].try_into().unwrap())),
+                _ => {}
+            }
+        }
+    };
+    // Half the stream's window read (padding counts) and the body not yet
+    // ended: those bytes are given back.
+    let mut c = Client::connect(addr, &[]);
+    block(&mut c, 1);
+    for _ in 0..32 {
+        c.send(0, 0, 1, &[7; 16_000]);
+    }
+    let mut padding = vec![0u8; 256];
+    padding[0] = 255;
+    for _ in 0..48 {
+        c.send(0, 0x8, 1, &padding);
+    }
+    c.send(0, 0, 1, b"x");
+    c.tcp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let grant = loop {
+        let f = c.next().expect("the stream's window given back");
+        if (f.kind, f.id) == (8, 1) {
+            break u32::from_be_bytes(f.payload[..4].try_into().unwrap());
+        }
+    };
+    assert_eq!(grant, 512 << 10);
+    c.send(0, 1, 1, b"");
+    assert_eq!(grants(&mut c, 1), []);
+    // The same read with the body's end: nothing is given back.
+    let mut c = Client::connect(addr, &[]);
+    block(&mut c, 1);
+    for i in 0..32 {
+        c.send(0, if i == 31 { 1 } else { 0 }, 1, &[7; 16_384]);
+    }
+    assert_eq!(grants(&mut c, 1), []);
 }

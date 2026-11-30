@@ -27,6 +27,12 @@ impl Writer {
         self.varint(v as u64);
     }
 
+    /// A `float`.
+    pub fn float(&mut self, field: u32, v: f32) {
+        self.tag(field, 5);
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
     /// A `double`.
     pub fn double(&mut self, field: u32, v: f64) {
         self.tag(field, 1);
@@ -184,6 +190,28 @@ pub fn framed(message: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(message.len() as u32).to_be_bytes());
     out.extend_from_slice(message);
     out
+}
+
+/// The next whole message of a stream of them (`buf`: the bytes come so
+/// far; the message taken from it), if it has come; one past `most`
+/// bytes, or compressed, refused.
+pub fn take_message(buf: &mut Vec<u8>, most: usize) -> Result<Option<Vec<u8>>, &'static str> {
+    if buf.len() < 5 {
+        return Ok(None);
+    }
+    if buf[0] != 0 {
+        return Err("a compressed message (no compression is taken)");
+    }
+    let n = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    if n > most {
+        return Err("a message past the limit");
+    }
+    if buf.len() < 5 + n {
+        return Ok(None);
+    }
+    let message = buf[5..5 + n].to_vec();
+    buf.drain(..5 + n);
+    Ok(Some(message))
 }
 
 /// The one message of a request's body.

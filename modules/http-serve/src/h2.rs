@@ -1,17 +1,19 @@
 //! HTTP/2 (RFC 9113) for a server, synchronous: a connection's frames
-//! read by one thread, each request handed whole — its headers and body —
-//! to a thread of its own, its answer written as it comes, under the
-//! peer's flow control.  What gRPC needs, and no more: no server push,
+//! read by one thread, each request handed at its headers — its body read
+//! as it comes — to a thread of the connection's, its answer written as it
+//! comes, under the peer's flow control.  What gRPC needs, and no more: no server push,
 //! priorities ignored, no `CONNECT`.
 //!
 //! - The connection: the client's preface, then `SETTINGS` both ways (ours:
 //!   100 streams at once, a window of 1 MiB, header lists of 64 KiB),
 //!   `PING` answered, `GOAWAY` sent on a protocol error.
 //! - A request: `HEADERS` (with `CONTINUATION`, padding, a priority
-//!   skipped) decoded by HPACK ([`crate::hpack`]), `DATA` gathered until
-//!   `END_STREAM` (16 MiB at most), the windows granted again as it is
-//!   read (a megabyte at a time to the connection, half a window to a
-//!   stream).  A stream past the limit is refused (`REFUSED_STREAM`).
+//!   skipped) decoded by HPACK ([`crate::hpack`]), handed to its handler
+//!   at once, its body read as it comes ([`Body`]: a frame's bytes at a
+//!   time — a bidirectional stream — or whole, 16 MiB at most), the
+//!   windows granted again as it is read (a megabyte at a time to the
+//!   connection, half a window to a stream, as its handler reads).  A
+//!   stream past the limit is refused (`REFUSED_STREAM`).
 //!   Requests run on the connection's threads: an idle one, else a new
 //!   one; eight wait at most, ten seconds each.
 //! - An answer ([`Response`]): headers, data — split to the peer's frame
@@ -125,9 +127,10 @@ pub trait Stream: Read + Write + Send {}
 
 impl<T: Read + Write + Send> Stream for T {}
 
-/// What answers a request: called on a thread of the connection's, one
-/// request at a time.
-pub type Handler = Arc<dyn Fn(Request, Response) + Send + Sync>;
+/// What answers a request: called on a thread of the connection's at the
+/// request's headers (its `body` empty), the body read from [`Body`] as
+/// it comes.
+pub type Handler = Arc<dyn Fn(Request, Body, Response) + Send + Sync>;
 
 /// A stream being answered: its window and whether the peer reset it.
 struct Out {
@@ -385,12 +388,123 @@ impl Drop for Response {
     }
 }
 
-/// A request being read.
-struct In {
-    fields: Vec<(String, String)>,
-    body: Vec<u8>,
-    /// Its body's bytes not yet given back to its window.
+/// A request's body as it comes: its frames' bytes, until its end, read
+/// by its handler ([`Body`]).
+#[derive(Default)]
+struct Inbox {
+    parts: Mutex<Parts>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct Parts {
+    /// Each `DATA` frame's bytes, and its size as flow control counts it
+    /// (its padding too).
+    chunks: VecDeque<(Vec<u8>, u32)>,
+    /// `END_STREAM` came.
+    ended: bool,
+    /// The peer reset the stream, the connection ended, or the handler
+    /// refused the body.
+    gone: bool,
+}
+
+impl Inbox {
+    fn parts(&self) -> MutexGuard<'_, Parts> {
+        self.parts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A frame's bytes; `false`: the body is taken no more.
+    fn put(&self, bytes: Vec<u8>, n: u32, end: bool) -> bool {
+        let mut p = self.parts();
+        if p.gone {
+            return false;
+        }
+        if n > 0 {
+            p.chunks.push_back((bytes, n));
+        }
+        p.ended |= end;
+        self.ready.notify_all();
+        true
+    }
+
+    fn end(&self) {
+        self.parts().ended = true;
+        self.ready.notify_all();
+    }
+
+    fn close(&self) {
+        self.parts().gone = true;
+        self.ready.notify_all();
+    }
+}
+
+/// A request's body, read as it comes: a frame's bytes at a time
+/// ([`Body::part`]) or whole ([`Body::whole`]).  The stream's window is
+/// given back as it is read — a handler that reads nothing holds a
+/// window's bytes at most.
+pub struct Body {
+    conn: Arc<Conn>,
+    id: u32,
+    inbox: Arc<Inbox>,
+    /// Bytes read not yet given back to the stream's window.
     owed: u32,
+}
+
+impl Body {
+    /// The body's next bytes as they came (a frame's), `None` at its end;
+    /// an error if the peer reset the stream or the connection ended.
+    pub fn part(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            let ((bytes, n), ended) = {
+                let mut p = self.inbox.parts();
+                loop {
+                    if let Some(c) = p.chunks.pop_front() {
+                        break (c, p.ended);
+                    }
+                    if p.gone {
+                        return Err(gone());
+                    }
+                    if p.ended {
+                        return Ok(None);
+                    }
+                    p = self
+                        .inbox
+                        .ready
+                        .wait(p)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            self.owed += n;
+            if self.owed >= STREAM_GRANT && !ended {
+                self.conn
+                    .write(&[(kind::WINDOW_UPDATE, 0, self.id, &self.owed.to_be_bytes())])?;
+                self.owed = 0;
+            }
+            if !bytes.is_empty() {
+                return Ok(Some(bytes));
+            }
+        }
+    }
+
+    /// The whole body; one past the server's limit is refused, its stream
+    /// reset (`ENHANCE_YOUR_CALM`).
+    pub fn whole(&mut self) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(bytes) = self.part()? {
+            if out.len() + bytes.len() > self.conn.limits.body {
+                self.inbox.close();
+                self.conn.state().streams.remove(&self.id);
+                self.conn.changed.notify_all();
+                let _ = self.conn.reset(self.id, code::ENHANCE_YOUR_CALM);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a request body past the limit",
+                ));
+            }
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
+    }
 }
 
 /// A request's work, run by one of [`Workers`].
@@ -549,6 +663,9 @@ pub fn serve(
     };
     let ended = reader.run();
     reader.workers.close();
+    for (_, inbox) in reader.incoming.drain() {
+        inbox.close();
+    }
     // Every stream's handler sees it ended (`Response::cancelled`).
     conn.state().closed = true;
     conn.changed.notify_all();
@@ -590,7 +707,8 @@ struct Reader {
     buf: Vec<u8>,
     at: usize,
     decoder: hpack::Decoder,
-    incoming: HashMap<u32, In>,
+    /// The requests whose bodies are still coming.
+    incoming: HashMap<u32, Arc<Inbox>>,
     /// The highest stream the client opened.
     last: u32,
     handler: Handler,
@@ -683,13 +801,12 @@ impl Reader {
                             Fatal(code::PROTOCOL_ERROR, "RST_STREAM on an idle stream").into()
                         );
                     }
-                    let mut s = self.conn.state();
-                    if self.incoming.remove(&id).is_some() {
-                        s.streams.remove(&id);
-                    } else if let Some(o) = s.streams.get_mut(&id) {
+                    if let Some(inbox) = self.incoming.remove(&id) {
+                        inbox.close();
+                    }
+                    if let Some(o) = self.conn.state().streams.get_mut(&id) {
                         o.reset = true;
                     }
-                    drop(s);
                     self.conn.changed.notify_all();
                 }
                 kind::SETTINGS => self.settings(flags, id, &payload)?,
@@ -747,7 +864,7 @@ impl Reader {
             grants.push((kind::WINDOW_UPDATE, 0, 0, self.owed.to_be_bytes()));
             self.owed = 0;
         }
-        let Some(open) = self.incoming.get_mut(&id) else {
+        let Some(inbox) = self.incoming.get(&id) else {
             if id > self.last {
                 return Err(Fatal(code::PROTOCOL_ERROR, "DATA on an idle stream").into());
             }
@@ -755,25 +872,13 @@ impl Reader {
             self.conn.reset(id, code::STREAM_CLOSED)?;
             return Ok(());
         };
-        if open.body.len() + body.len() > self.conn.limits.body {
+        // Its handler reads it, giving the stream's window back as it does
+        // ([`Body`]); a body it refused is passed over.
+        let end = flags & END_STREAM != 0;
+        if !inbox.put(body.to_vec(), n, end) || end {
             self.incoming.remove(&id);
-            self.conn.state().streams.remove(&id);
-            self.send_grants(&grants)?;
-            self.conn.reset(id, code::ENHANCE_YOUR_CALM)?;
-            return Ok(());
         }
-        open.body.extend_from_slice(body);
-        if flags & END_STREAM != 0 {
-            self.send_grants(&grants)?;
-            self.dispatch(id);
-        } else {
-            open.owed += n;
-            if open.owed >= STREAM_GRANT {
-                grants.push((kind::WINDOW_UPDATE, 0, id, open.owed.to_be_bytes()));
-                open.owed = 0;
-            }
-            self.send_grants(&grants)?;
-        }
+        self.send_grants(&grants)?;
         Ok(())
     }
 
@@ -818,12 +923,12 @@ impl Reader {
             .decode(&block, self.conn.limits.header_list)
             .map_err(|why| Fatal(code::COMPRESSION_ERROR, why))?;
         let end = flags & END_STREAM != 0;
-        if self.incoming.contains_key(&id) {
+        if let Some(inbox) = self.incoming.remove(&id) {
             // Trailers: the request ends.
             if !end {
                 return Err(Fatal(code::PROTOCOL_ERROR, "trailers without END_STREAM").into());
             }
-            self.dispatch(id);
+            inbox.end();
             return Ok(());
         }
         if id.is_multiple_of(2) || id <= self.last {
@@ -846,30 +951,23 @@ impl Reader {
                 },
             );
         }
-        self.incoming.insert(
-            id,
-            In {
-                fields,
-                body: Vec::new(),
-                owed: 0,
-            },
-        );
+        let inbox = Arc::new(Inbox::default());
         if end {
-            self.dispatch(id);
+            inbox.end();
+        } else {
+            self.incoming.insert(id, Arc::clone(&inbox));
         }
+        self.dispatch(id, fields, inbox);
         Ok(())
     }
 
-    /// A whole request handed to a thread of the connection's.
-    fn dispatch(&mut self, id: u32) {
-        let Some(open) = self.incoming.remove(&id) else {
-            return;
-        };
+    /// A request handed, at its headers, to a thread of the connection's.
+    fn dispatch(&mut self, id: u32, fields: Vec<(String, String)>, inbox: Arc<Inbox>) {
         let mut method = String::new();
         let mut target = String::new();
         let mut headers = Vec::new();
         let mut malformed = false;
-        for (k, v) in open.fields {
+        for (k, v) in fields {
             match k.as_str() {
                 ":method" => method = v,
                 ":path" => target = v,
@@ -882,9 +980,18 @@ impl Reader {
         }
         if malformed || method.is_empty() || target.is_empty() {
             self.conn.state().streams.remove(&id);
+            if let Some(inbox) = self.incoming.remove(&id) {
+                inbox.close();
+            }
             let _ = self.conn.reset(id, code::PROTOCOL_ERROR);
             return;
         }
+        let body = Body {
+            conn: Arc::clone(&self.conn),
+            id,
+            inbox,
+            owed: 0,
+        };
         let response = Response {
             conn: Arc::clone(&self.conn),
             id,
@@ -897,12 +1004,12 @@ impl Reader {
             target,
             version: "HTTP/2".into(),
             headers,
-            body: open.body,
+            body: Vec::new(),
         };
         let handler = Arc::clone(&self.handler);
         if self
             .workers
-            .run(Box::new(move || handler(req, response)))
+            .run(Box::new(move || handler(req, body, response)))
             .is_err()
         {
             // The response, dropped unanswered, resets the stream.

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `h2`: a request reaches its handler at its headers, its body a `Body`
+  read as it comes (`part`) or whole (`whole`) — bidirectional streams;
+  the stream's window given back as the handler reads.  `Handler` takes
+  `(Request, Body, Response)` (nucleus PLAN.md §M16.6b P2).
 - HTTP/2 for a server (`h2`, RFC 9113) and HPACK (`hpack`, RFC 7541),
   synchronous: a connection's requests on its threads, flow control both
   ways, an answer's frames held and written together (`Response::hold`),

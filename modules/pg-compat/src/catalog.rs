@@ -624,8 +624,10 @@ fn def_table(k: usize) -> Table {
                 comment: None,
                 generated: None,
                 identity: None,
+                number: 0,
             })
             .collect(),
+        next_column: 0,
         primary_key: Vec::new(),
         indexes: Vec::new(),
         checks: Vec::new(),

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A service per table, `nucleus.tables.v1` (nucleus PLAN.md §M16.6b P2):
+  `Get`, `List`, `Insert`, `Update`, `Delete`, `Watch`, fields numbered
+  as the columns; server reflection (`grpc.reflection.v1`, `v1alpha`);
+  `describe` (files as `.proto` text and `FileDescriptorProto`) and
+  `tables` (`SCHEMA_SQL`, `schema`, `build`, `file`) for
+  `nucleus codegen proto`.
 - gRPC (nucleus PLAN.md §M16.6b P1): the front end `grpc` (`--grpc`,
   `127.0.0.1:20040`) serving `nucleus.v1.Nucleus` over HTTP/2 —
   `Query` (a statement, its rows streamed in batches, its command tag)

@@ -670,6 +670,25 @@ fn what_is_not_grpc_or_not_taken() {
         assert_eq!(field(&got, "grpc-status").as_deref(), Some("3"), "{body:?}");
         assert!(field(&got, "grpc-message").is_some());
     }
+    // Reflection's stream: none asked, its end is OK; one cut short, not.
+    let reflect = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (
+            ":path",
+            "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+        ),
+        ("content-type", "application/grpc"),
+        ("authorization", "Basic bnVjbGV1czpudWNsZXVz"),
+    ];
+    for (body, status) in [(&[][..], "0"), (&[0u8, 0, 0, 0, 9, 1], "3")] {
+        let got = raw(addr, &reflect, body);
+        assert_eq!(
+            field(&got, "grpc-status").as_deref(),
+            Some(status),
+            "{body:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

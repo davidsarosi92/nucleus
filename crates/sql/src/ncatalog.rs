@@ -489,6 +489,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("model", T),
             ("model_version", I),
             ("next_model", T),
+            ("number", I),
         ],
     ),
     (
@@ -1403,6 +1404,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
         }
         "columns" => {
             for t in &tables {
+                let numbers = t.column_numbers();
                 for (c, col) in t.columns.iter().enumerate() {
                     let in_pk = t.primary_key.contains(&c);
                     out.push(vec![
@@ -1435,6 +1437,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                             .as_ref()
                             .and_then(|g| g.next_model())
                             .map_or(Value::Null, |m| text(m.to_string())),
+                        Value::Int(i64::from(numbers[c])),
                     ]);
                 }
             }

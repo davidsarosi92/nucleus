@@ -26,8 +26,11 @@
 //!
 //! The service's definition is [`PROTO`] (`proto/nucleus/v1/nucleus.proto`).
 
+pub mod describe;
 pub mod proto;
+pub mod reflection;
 pub mod status;
+pub mod tables;
 
 use std::io;
 use std::net::{IpAddr, TcpStream};
@@ -36,7 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nucleus_http_serve::Request;
-use nucleus_http_serve::h2::{self, Response};
+use nucleus_http_serve::h2::{self, Body, Response};
 use nucleus_kv::Kv;
 use nucleus_server::transport::TLS_HANDSHAKE;
 use nucleus_server::{Config, FrontEnd};
@@ -126,7 +129,7 @@ impl FrontEnd for Grpc {
         };
         let logins = Arc::new(Logins::new(base, kv, config.clone(), id, peer, tls, "grpc"));
         let me = *self;
-        let handler: h2::Handler = Arc::new(move |req, res| me.call(&logins, req, res));
+        let handler: h2::Handler = Arc::new(move |req, body, res| me.call(&logins, req, body, res));
         h2::serve(stream, control, self.limits, handler)
     }
 }
@@ -139,7 +142,19 @@ struct Out {
 }
 
 impl Out {
+    /// The answer's head sent now, before any message: a stream whose
+    /// client waits for it before it sends (as `tonic` does).
+    fn open(&mut self) -> io::Result<()> {
+        self.send_head()?;
+        self.res.flush()
+    }
+
     fn send(&mut self, message: &[u8]) -> io::Result<()> {
+        self.send_head()?;
+        self.res.data(&proto::framed(message), false)
+    }
+
+    fn send_head(&mut self) -> io::Result<()> {
         if !self.started {
             self.res.headers(
                 &[
@@ -151,7 +166,7 @@ impl Out {
             )?;
             self.started = true;
         }
-        self.res.data(&proto::framed(message), false)
+        Ok(())
     }
 
     fn finish(mut self, status: Status) {
@@ -203,14 +218,39 @@ fn query_value(s: &str) -> String {
     out
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Method {
+/// What a call's path names.
+#[derive(Debug, Clone, PartialEq)]
+enum Route {
+    /// `nucleus.v1.Nucleus/Query`.
     Query,
+    /// `nucleus.v1.Nucleus/Subscribe`.
     Subscribe,
+    /// A table's service (`nucleus.tables.v1.<Table>Service`) and method.
+    Table(String, String),
+    /// `grpc.reflection.v1.ServerReflection` (or `v1alpha`'s).
+    Reflection,
+}
+
+impl Route {
+    fn of(path: &str) -> Option<Route> {
+        let (service, method) = path.strip_prefix('/')?.split_once('/')?;
+        Some(match (service, method) {
+            (SERVICE, "Query") => Route::Query,
+            (SERVICE, "Subscribe") => Route::Subscribe,
+            (
+                "grpc.reflection.v1.ServerReflection" | "grpc.reflection.v1alpha.ServerReflection",
+                "ServerReflectionInfo",
+            ) => Route::Reflection,
+            _ => {
+                let service = service.strip_prefix(tables::PACKAGE)?.strip_prefix('.')?;
+                Route::Table(service.into(), method.into())
+            }
+        })
+    }
 }
 
 impl Grpc {
-    fn call(&self, logins: &Logins, req: Request, res: Response) {
+    fn call(&self, logins: &Logins, mut req: Request, mut body: Body, res: Response) {
         if req.method != "POST" {
             let mut res = res;
             let _ = res.headers(&[(":status", "405"), ("allow", "POST")], true);
@@ -232,54 +272,49 @@ impl Grpc {
             res,
             started: false,
         };
-        let method = match req.path().strip_prefix(&format!("/{SERVICE}/")) {
-            Some("Query") => Method::Query,
-            Some("Subscribe") => Method::Subscribe,
-            _ => {
-                return out.finish(Status::new(
-                    Code::Unimplemented,
-                    format!(
-                        "no method {} here ({SERVICE}: Query, Subscribe)",
-                        req.path()
-                    ),
-                ));
-            }
+        let Some(route) = Route::of(req.path()) else {
+            return out.finish(Status::new(
+                Code::Unimplemented,
+                format!(
+                    "no method {} here ({SERVICE}, {}.*, grpc.reflection.v1.ServerReflection)",
+                    req.path(),
+                    tables::PACKAGE
+                ),
+            ));
         };
-        match self.answer(logins, &req, method, out) {
+        if route == Route::Reflection {
+            return match self.reflect(logins, &req, body, out) {
+                Ok(()) => {}
+                Err((out, status)) => out.finish(status),
+            };
+        }
+        // The one message of a call (no client streaming).
+        req.body = match body.whole() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        match self.answer(logins, &req, route, out) {
             Ok(()) => {}
             Err((out, status)) => out.finish(status),
         }
     }
 
-    fn answer(
+    /// The caller's session, as the call's metadata names it, its
+    /// deadline (`grpc-timeout`) its `statement_timeout`; and the
+    /// deadline's instant.
+    fn begin(
         &self,
         logins: &Logins,
         req: &Request,
-        method: Method,
-        out: Out,
-    ) -> Result<(), (Out, Status)> {
-        macro_rules! check {
-            ($e:expr) => {
-                match $e {
-                    Ok(v) => v,
-                    Err(s) => return Err((out, s)),
-                }
-            };
-        }
+        started: Instant,
+    ) -> Result<(Session, Option<Instant>), Status> {
         if let Some(e) = req.header("grpc-encoding").filter(|e| *e != "identity") {
-            return Err((
-                out,
-                Status::new(
-                    Code::Unimplemented,
-                    format!("no {e} compression here (identity only)"),
-                ),
+            return Err(Status::new(
+                Code::Unimplemented,
+                format!("no {e} compression here (identity only)"),
             ));
         }
         let deadline = req.header("grpc-timeout").and_then(timeout);
-        let started = Instant::now();
-        let message = check!(proto::unframe(&req.body).map_err(Status::invalid));
-        let (sql, params) = check!(proto::query_request(message).map_err(Status::invalid));
-        // The caller as the metadata names it.
         let mut target = String::from("/?client=grpc");
         for (key, param) in [("nucleus-database", "database"), ("nucleus-user", "user")] {
             if let Some(v) = req.header(key) {
@@ -298,7 +333,38 @@ impl Grpc {
                 .collect(),
             body: Vec::new(),
         };
-        let mut session = check!(logins.session_for(&named).map_err(Status::refused));
+        let mut session = logins.session_for(&named).map_err(Status::refused)?;
+        if let Some(d) = deadline {
+            let left = d.saturating_sub(started.elapsed()).as_millis().max(1);
+            let set = format!("SET statement_timeout = '{left}ms'");
+            run(&mut session, &set, &[]).map_err(Status::from)?;
+        }
+        Ok((session, deadline.map(|d| started + d)))
+    }
+
+    fn answer(
+        &self,
+        logins: &Logins,
+        req: &Request,
+        route: Route,
+        out: Out,
+    ) -> Result<(), (Out, Status)> {
+        macro_rules! check {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(s) => return Err((out, s)),
+                }
+            };
+        }
+        let started = Instant::now();
+        let message = check!(proto::unframe(&req.body).map_err(Status::invalid));
+        if let Route::Table(service, method) = route {
+            let (mut session, deadline) = check!(self.begin(logins, req, started));
+            return self.table(&mut session, &service, &method, message, deadline, out);
+        }
+        let (sql, params) = check!(proto::query_request(message).map_err(Status::invalid));
+        let (mut session, deadline) = check!(self.begin(logins, req, started));
         let parsed = check!(session.parse(&sql).map_err(Status::from));
         if parsed.len() != 1 {
             return Err((
@@ -309,18 +375,19 @@ impl Grpc {
                 ),
             ));
         }
-        if let Some(d) = deadline {
-            let left = d.saturating_sub(started.elapsed()).as_millis().max(1);
-            let set = format!("SET statement_timeout = '{left}ms'");
-            check!(run(&mut session, &set, &[]).map_err(Status::from));
+        if route == Route::Query {
+            return self.query(&mut session, &parsed[0].0, &params, out);
         }
-        match method {
-            Method::Query => self.query(&mut session, &parsed[0].0, &params, out),
-            Method::Subscribe => {
-                let deadline = deadline.map(|d| started + d);
-                self.subscribe(&mut session, &parsed[0].1, &params, deadline, out)
-            }
-        }
+        let rows = &|w: &mut Writer, field: u32, row: &[Value]| proto::put_row(w, field, row);
+        self.subscribe(
+            &mut session,
+            &parsed[0].1,
+            &params,
+            rows,
+            true,
+            deadline,
+            out,
+        )
     }
 
     fn query(
@@ -368,11 +435,17 @@ impl Grpc {
         Ok(())
     }
 
+    /// A live query's changes as `Change`s (`nucleus.v1`'s, or a table's
+    /// `…Change`: the same numbers), each row written by `rows`; the
+    /// columns sent first if `columns`.
+    #[allow(clippy::too_many_arguments)]
     fn subscribe(
         &self,
         session: &mut Session,
         sql: &str,
         params: &[Value],
+        rows: Rows<'_>,
+        columns: bool,
         deadline: Option<Instant>,
         mut out: Out,
     ) -> Result<(), (Out, Status)> {
@@ -386,8 +459,9 @@ impl Grpc {
             }
             Err(e) => return Err((out, Status::from(e))),
         };
-        let columns: Vec<OutColumn> = first.0.into_iter().skip(2).collect();
-        if self.change(&mut out, Some(&columns), first.1).is_err() {
+        let names: Vec<OutColumn> = first.0.into_iter().skip(2).collect();
+        let named = columns.then_some(names.as_slice());
+        if self.change(&mut out, rows, true, named, first.1).is_err() {
             return Ok(());
         }
         let wait = format!("CHANGES grpc WAIT {}", self.slice.as_millis().max(1));
@@ -401,12 +475,12 @@ impl Grpc {
                     Status::new(Code::DeadlineExceeded, "the call's deadline passed"),
                 ));
             }
-            let rows = match run(session, &wait, &[]) {
+            let batch = match run(session, &wait, &[]) {
                 Ok(Output::Rows { rows, .. }) => rows,
                 Ok(Output::Command(_)) => Vec::new(),
                 Err(e) => return Err((out, Status::from(e))),
             };
-            if !rows.is_empty() && self.change(&mut out, None, rows).is_err() {
+            if !batch.is_empty() && self.change(&mut out, rows, false, None, batch).is_err() {
                 return Ok(());
             }
         }
@@ -417,6 +491,8 @@ impl Grpc {
     fn change(
         &self,
         out: &mut Out,
+        put: Rows<'_>,
+        snapshot: bool,
         columns: Option<&[OutColumn]>,
         rows: Vec<Row>,
     ) -> io::Result<()> {
@@ -433,7 +509,7 @@ impl Grpc {
             };
             let field = if diff < 0 { 3 } else { 4 };
             for _ in 0..diff.unsigned_abs() {
-                proto::put_row(&mut body, field, &r[2..]);
+                put(&mut body, field, &r[2..]);
             }
             if body.0.len() >= self.batch {
                 parts.push(std::mem::take(&mut body));
@@ -450,7 +526,7 @@ impl Grpc {
                 proto::put_columns(&mut m, 2, c);
             }
             m.0.extend_from_slice(&part.0);
-            if columns.is_some() {
+            if snapshot {
                 m.int(5, 1);
             }
             if i + 1 < n {
@@ -461,6 +537,181 @@ impl Grpc {
         out.res.flush()
     }
 }
+
+impl Grpc {
+    /// A call of a table's service.
+    #[allow(clippy::too_many_arguments)]
+    fn table(
+        &self,
+        session: &mut Session,
+        service: &str,
+        method: &str,
+        message: &[u8],
+        deadline: Option<Instant>,
+        out: Out,
+    ) -> Result<(), (Out, Status)> {
+        macro_rules! check {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(s) => return Err((out, s)),
+                }
+            };
+        }
+        let all = check!(tables::read(session).map_err(Status::from));
+        let Some(t) = all.iter().find(|t| t.service() == service) else {
+            return Err((
+                out,
+                Status::new(
+                    Code::Unimplemented,
+                    format!(
+                        "no service {}.{service} here (no such table, or none you see)",
+                        tables::PACKAGE
+                    ),
+                ),
+            ));
+        };
+        let keyed = !t.key.is_empty();
+        let taken = match method {
+            "List" | "Insert" | "Watch" => true,
+            "Get" | "Update" | "Delete" => keyed,
+            _ => false,
+        };
+        if !taken {
+            return Err((
+                out,
+                Status::new(
+                    Code::Unimplemented,
+                    format!(
+                        "no method {method} in {service}{}",
+                        if keyed {
+                            ""
+                        } else {
+                            " (a table without a primary key: List, Insert, Watch)"
+                        }
+                    ),
+                ),
+            ));
+        }
+        let ask = check!(tables::ask(t, method, message).map_err(|e| Status::invalid(&e)));
+        let (sql, params) = check!(tables::statement(t, &ask).map_err(|e| Status::invalid(&e)));
+        match method {
+            "Watch" => {
+                let rows = &|w: &mut Writer, field: u32, row: &[Value]| {
+                    tables::put_row(t, w, field, row);
+                };
+                self.subscribe(session, &sql, &params, rows, false, deadline, out)
+            }
+            "List" => {
+                let parsed = check!(session.parse(&sql).map_err(Status::from));
+                let mut sink = TableRows {
+                    out,
+                    table: t,
+                    failed: false,
+                };
+                let ran = session.run_into(&parsed[0].0, &params, &mut sink);
+                let TableRows { out, failed, .. } = sink;
+                if failed {
+                    return Ok(());
+                }
+                if let Err(e) = ran {
+                    return Err((out, Status::from(e)));
+                }
+                out.finish(Status::ok());
+                Ok(())
+            }
+            _ => {
+                let rows = match check!(run(session, &sql, &params).map_err(Status::from)) {
+                    Output::Rows { rows, .. } => rows,
+                    Output::Command(_) => Vec::new(),
+                };
+                let Some(row) = rows.first() else {
+                    return Err((
+                        out,
+                        Status::new(Code::NotFound, format!("no row of that key in {}", t.name)),
+                    ));
+                };
+                let mut out = out;
+                if out.send(&tables::message(t, row)).is_ok() {
+                    out.finish(Status::ok());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Server reflection: the caller's files — `nucleus.v1`'s and its
+    /// database's tables' — described, a request at a time as they come
+    /// on the stream, each answered at once.
+    fn reflect(
+        &self,
+        logins: &Logins,
+        req: &Request,
+        mut body: Body,
+        mut out: Out,
+    ) -> Result<(), (Out, Status)> {
+        let mut session = match self.begin(logins, req, Instant::now()) {
+            Ok((session, _)) => session,
+            Err(s) => return Err((out, s)),
+        };
+        let files = match tables::read(&mut session) {
+            Ok(t) => [describe::nucleus_v1(), tables::file(&t)],
+            Err(e) => return Err((out, Status::from(e))),
+        };
+        if out.open().is_err() {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        loop {
+            match proto::take_message(&mut buf, self.limits.body) {
+                Err(why) => return Err((out, Status::invalid(why))),
+                Ok(Some(m)) => {
+                    let answer = match reflection::answer(&files, &m) {
+                        Ok(a) => a,
+                        Err(why) => return Err((out, Status::invalid(why))),
+                    };
+                    if out.send(&answer).is_err() || out.res.flush().is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => match body.part() {
+                    Ok(Some(part)) => buf.extend_from_slice(&part),
+                    Ok(None) if buf.is_empty() => {
+                        out.finish(Status::ok());
+                        return Ok(());
+                    }
+                    Ok(None) => return Err((out, Status::invalid("a message cut short"))),
+                    // Reset, or the connection ended.
+                    Err(_) => return Ok(()),
+                },
+            }
+        }
+    }
+}
+
+/// `List`'s rows, each a message, sent as they come.
+struct TableRows<'a> {
+    out: Out,
+    table: &'a tables::Table,
+    failed: bool,
+}
+
+impl Sink for TableRows<'_> {
+    fn columns(&mut self, _: &[OutColumn]) -> nucleus_sql::ext::Result<()> {
+        Ok(())
+    }
+
+    fn row(&mut self, row: Row) -> nucleus_sql::ext::Result<ControlFlow<()>> {
+        if self.out.send(&tables::message(self.table, &row)).is_err() {
+            self.failed = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
+/// How a live query's rows are written: into a message, as a field.
+type Rows<'a> = &'a dyn Fn(&mut Writer, u32, &[Value]);
 
 /// One statement of `sql` run.
 fn run(session: &mut Session, sql: &str, params: &[Value]) -> nucleus_sql::ext::Result<Output> {

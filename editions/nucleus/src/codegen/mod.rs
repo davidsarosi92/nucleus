@@ -1,4 +1,5 @@
-//! `nucleus codegen ts|rust|python|java` (PLAN.md §M14.16 M5): a type per
+//! `nucleus codegen ts|rust|python|java` (PLAN.md §M14.16 M5) and `proto`
+//! (gRPC's services of the tables, `nucleus-grpc`'s; §M16.6b P2): a type per
 //! table, generated from the schema (`nc_catalog`), for each language's
 //! nucleus driver — each column in the type that driver returns its
 //! values as, a nullable one optional; with the table's `SELECT` of its
@@ -24,7 +25,7 @@ use crate::sql::{Backend, Target};
 type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "\
-usage: nucleus codegen <ts|rust|python|java> [<dir> | :memory:] [connection options of nucleus sql]
+usage: nucleus codegen <ts|rust|python|java|proto> [<dir> | :memory:] [connection options of nucleus sql]
   --out <file>             write there (default: standard output)
   --tables <a,b,…>         only these tables (default: all but partitions)
   --queries <file | dir>   instead, a function per named query of these
@@ -38,6 +39,8 @@ usage: nucleus codegen <ts|rust|python|java> [<dir> | :memory:] [connection opti
 A type per table, its columns in the types the language's driver returns;
 the table's SELECT and a function making the type from a row of it.  With
 --queries: a typed function per query, the database describing each.
+proto: the gRPC services of the tables (nucleus.tables.v1), a field per
+column numbered as the column.
 ";
 
 /// A column.
@@ -751,6 +754,15 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
     let language = language.ok_or(USAGE)?;
+    if language == "proto" {
+        if !sources.is_empty() {
+            return Err("--queries: not for proto (its services are the tables')".into());
+        }
+        let mut b = target.open()?;
+        let text = proto(&mut b, only.as_deref());
+        b.close()?;
+        return write(out, text?);
+    }
     if !matches!(
         language.as_str(),
         "ts" | "typescript" | "rust" | "python" | "py" | "java"
@@ -817,6 +829,10 @@ pub fn run(args: &[String]) -> Result<()> {
             _ => rust(&schema, import.as_deref().unwrap_or("nucleus_client")),
         }
     };
+    write(out, text)
+}
+
+fn write(out: Option<String>, text: String) -> Result<()> {
     match out {
         Some(path) => std::fs::write(&path, text).map_err(|e| format!("{path}: {e}")),
         None => {
@@ -824,6 +840,26 @@ pub fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The tables' gRPC services (`nucleus-grpc`'s, as its server reflection
+/// describes them), as `.proto` text.
+fn proto(b: &mut Backend, only: Option<&[String]>) -> Result<String> {
+    use nucleus_grpc::tables;
+    let rows = rows(b, tables::SCHEMA_SQL)?
+        .into_iter()
+        .map(|r| std::array::from_fn(|i| r.get(i).cloned().flatten()))
+        .collect();
+    let mut all = tables::schema(rows)?;
+    if let Some(only) = only
+        && let Some(missing) = only.iter().find(|t| !all.iter().any(|a| &a.name == *t))
+    {
+        return Err(format!("no table {missing}"));
+    }
+    if let Some(only) = only {
+        all.retain(|t| only.contains(&t.name));
+    }
+    Ok(tables::file(&all).text())
 }
 
 #[cfg(test)]

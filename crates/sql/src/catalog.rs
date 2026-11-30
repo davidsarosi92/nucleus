@@ -104,8 +104,10 @@ pub const INDEX_PREFIX_LEN: usize = 1 + 4 + 4;
 /// changefeed follows ([`Table::stream`]), a table's changefeeds
 /// ([`Table::changefeeds`]); version 32 a queue ([`Table::queue`]) and
 /// the queue a stream holds the dead letters of ([`StreamSpec::queue`]);
-/// older versions still read.
-const TABLE_VERSION: u8 = 32;
+/// version 33 the columns' numbers ([`Column::number`]) and the next
+/// (before it, a column's number is its place, 1 first); older versions
+/// still read.
+const TABLE_VERSION: u8 = 33;
 
 /// The version of the keyspace layout above (PLAN.md principle 6).
 pub const KEYSPACE_VERSION: u16 = 1;
@@ -230,6 +232,12 @@ pub struct Column {
     /// An identity column (`GENERATED … AS IDENTITY`): its values its
     /// sequence's (its default calls it).
     pub identity: Option<Identity>,
+    /// Its number in the table, given when it is added and kept through
+    /// renames, type changes and other columns' drops, never given again
+    /// (PostgreSQL's `attnum`) — a gRPC field's number (PLAN.md §M16.6b
+    /// P2).  0: not given yet — the table's next is given when it is
+    /// stored ([`Table::column_numbers`]).
+    pub number: u32,
 }
 
 /// An identity column's: `GENERATED ALWAYS` or `BY DEFAULT`, and the
@@ -552,6 +560,9 @@ pub struct Table {
     /// version 23) holds whole row keys until a move rewrites them
     /// ([`crate::column_store::relativize`]).
     pub relative_directory: bool,
+    /// The number the next column gets ([`Column::number`]), past every
+    /// one given, dropped columns' too.
+    pub next_column: u32,
 }
 
 /// The engine holding a table's keys — its rows and its indexes (PLAN.md
@@ -1299,6 +1310,11 @@ impl Table {
                     .u32(q.dead);
             }
         }
+        let numbers = self.column_numbers();
+        w.u32(self.next_column_number(&numbers));
+        for n in numbers {
+            w.u32(n);
+        }
         w.0
     }
 
@@ -1343,6 +1359,7 @@ impl Table {
                 comment: None,
                 generated: None,
                 identity: None,
+                number: 0,
             });
         }
         let n = r.u32()? as usize;
@@ -1653,6 +1670,17 @@ impl Table {
         } else {
             None
         };
+        let (next_column, numbers): (u32, Vec<u32>) = if version >= 33 {
+            let next = r.u32()?;
+            let numbers = (0..columns.len()).map(|_| r.u32()).collect::<Result<_>>()?;
+            (next, numbers)
+        } else {
+            let n = columns.len() as u32;
+            (n + 1, (1..=n).collect())
+        };
+        for (c, n) in columns.iter_mut().zip(numbers) {
+            c.number = n;
+        }
         let building = if version >= 24 {
             let n = building_n;
             if n > indexes.len() {
@@ -1699,7 +1727,38 @@ impl Table {
             gone,
             engine,
             relative_directory,
+            next_column,
         })
+    }
+
+    /// Its columns' numbers, in order: each column's, and for one not
+    /// given yet (0) the next, in order — what storing it gives them.
+    pub fn column_numbers(&self) -> Vec<u32> {
+        let mut next = self.next_column_number(&[]);
+        self.columns
+            .iter()
+            .map(|c| {
+                if c.number != 0 {
+                    c.number
+                } else {
+                    next += 1;
+                    next - 1
+                }
+            })
+            .collect()
+    }
+
+    /// The number after every one given: the table's next, past its
+    /// columns' and `numbers`.
+    fn next_column_number(&self, numbers: &[u32]) -> u32 {
+        let most = self
+            .columns
+            .iter()
+            .map(|c| c.number)
+            .chain(numbers.iter().copied())
+            .max()
+            .unwrap_or(0);
+        self.next_column.max(most + 1)
     }
 }
 
@@ -1964,6 +2023,10 @@ pub fn create_table(txn: &mut dyn KvTxn, mut table: Table) -> Result<Table> {
     }
     crate::sealed::check_table(&*txn, &table)?;
     table.id = claim_id(txn, table.engine)?;
+    let numbers = table.column_numbers();
+    for (c, n) in table.columns.iter_mut().zip(numbers) {
+        c.number = n;
+    }
     txn.put(&table_key(&table.name), &table.encode())?;
     Ok(table)
 }
@@ -2557,6 +2620,7 @@ mod tests {
         let t = Table {
             id: 7,
             name: "people".into(),
+            next_column: 6,
             columns: vec![
                 Column {
                     name: "id".into(),
@@ -2571,6 +2635,7 @@ mod tests {
                         always: true,
                         sequence: "people_id_seq".into(),
                     }),
+                    number: 1,
                 },
                 Column {
                     name: "name".into(),
@@ -2582,6 +2647,7 @@ mod tests {
                     comment: Some("who".into()),
                     generated: None,
                     identity: None,
+                    number: 4,
                 },
                 Column {
                     name: "price".into(),
@@ -2593,6 +2659,7 @@ mod tests {
                     comment: None,
                     generated: Some(crate::ast::Generated::Stored("1".into())),
                     identity: None,
+                    number: 2,
                 },
             ],
             primary_key: vec![0],
@@ -2756,6 +2823,29 @@ mod tests {
             relative_directory: true,
         };
         assert_eq!(Table::decode(&t.encode()).unwrap(), t);
+        // A column not numbered yet takes the next, past those dropped.
+        let mut u = t.clone();
+        let mut c = u.columns[1].clone();
+        c.name = "added".into();
+        c.number = 0;
+        u.columns.push(c);
+        u.columns.remove(1);
+        let back = Table::decode(&u.encode()).unwrap();
+        assert_eq!(
+            back.columns.iter().map(|c| c.number).collect::<Vec<_>>(),
+            [1, 2, 6]
+        );
+        assert_eq!(back.next_column, 7);
+        // One stored before columns were numbered: 1, 2, … in order.
+        let mut old = t.encode();
+        old.truncate(old.len() - 4 * (t.columns.len() + 1));
+        old[0] = 32;
+        let back = Table::decode(&old).unwrap();
+        assert_eq!(
+            back.columns.iter().map(|c| c.number).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(back.next_column, 4);
         assert!(t.index_prefix(0) < t.index_prefix(1));
         assert!(t.data_prefix().len() == 5 && t.index_prefix(1).starts_with(&t.data_prefix()));
     }

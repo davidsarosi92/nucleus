@@ -4375,6 +4375,7 @@ fn add_column(
         identity: auto
             .clone()
             .filter(|_| matches!(column.auto, Some(crate::ast::Auto::Identity { .. }))),
+        number: 0,
     });
     if let (Some(a), Some(kind)) = (&auto, &column.auto) {
         crate::sequences::make_auto(txn, table, &column.name, kind, ty, a)?;
@@ -4931,6 +4932,7 @@ pub(crate) fn create_table(
             comment: None,
             generated: s.generated.clone(),
             identity: auto.filter(|_| matches!(s.auto, Some(crate::ast::Auto::Identity { .. }))),
+            number: 0,
         });
         if s.primary_key {
             if !pk.is_empty() {
@@ -4989,6 +4991,7 @@ pub(crate) fn create_table(
     let mut table = Table {
         id: 0,
         name: name.to_string(),
+        next_column: 0,
         columns,
         primary_key: pk,
         indexes: Vec::new(),

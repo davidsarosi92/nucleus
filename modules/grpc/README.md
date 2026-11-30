@@ -48,9 +48,26 @@ The service is defined in [`proto/nucleus/v1/nucleus.proto`](proto/nucleus/v1/nu
 
 Measured on one machine (Rust clients that decode every row, `tonic` and
 `nucleus-client`): a row by key 99.5 µs (`ncp` 27.1 µs), 1,000 rows 492
-µs (313), 100,000 rows 22.0 ms (18.3).
+µs (313), 100,000 rows 22.0 ms (18.3).  A table's `Get` 177 µs (`Query`
+100 µs): a call reads its database's schema first, 73 µs in a fresh
+session (issue #28); a table's `List` of 1,000 rows 769 µs (605).
 
-Not taken here: compression (`identity` only), client streaming, server
-reflection and a service per table (P2), gRPC-Web.
+- **A service per table** (`nucleus.tables.v1.<Table>Service`): `Get`,
+  `List`, `Insert`, `Update`, `Delete`, `Watch` on the table's row
+  message — a field per column, numbered as the column and never
+  renumbered (a dropped column's number stays unused).  `nucleus codegen
+  proto <db>` writes its `.proto`:
+
+  ```sh
+  nucleus codegen proto ./mydb --out tables.proto
+  grpcurl -plaintext -H "authorization: Basic …" \
+    -d '{"id": 7}' 127.0.0.1:20040 nucleus.tables.v1.PostsService/Get
+  ```
+- **Server reflection** (`grpc.reflection.v1`, `v1alpha`): `grpcurl
+  list`, `describe` and calls without a `.proto` — the caller's
+  database's tables described.
+
+Not taken here: compression (`identity` only), client streaming (but
+reflection's), gRPC-Web.
 
 AGPL-3.0-only.

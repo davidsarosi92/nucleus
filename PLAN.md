@@ -301,7 +301,7 @@ are marked ✅.
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
 | | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
-| | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ⬜ W1 ✅ `ncp` over WebSocket, W2 ✅ over HTTP, G1–G3 ✅ GraphQL queries, mutations, subscriptions, R1 ✅ REST in PostgREST's forms, R2 ✅ REST changes as server-sent events, P1 ✅ gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own (2026-11-30); P2 gRPC per table next |
+| | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`). MCP over HTTP (D19) not among its steps; §M16.7 on the user's word |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ⬜ |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ⬜ |
@@ -15370,7 +15370,7 @@ subscriptions — `modules/graphql`, `modules/grpc` (a generic `Query` /
 and `modules/rest` (a resource API from the catalog) — each mapped onto
 `ncp`.
 
-### §M16.6b — Front ends for the web and for services (D19, D20) ⬜
+### §M16.6b — Front ends for the web and for services (D19, D20) ✅
 
 The modules D19 and D20 decided: `ncp` where TCP cannot go, then GraphQL,
 REST and gRPC over the same sessions. Each is a module (principle 12)
@@ -15947,13 +15947,135 @@ server's login, roles, row-level security and statement budgets
       ABBA): a row by key 99.5 µs (`ncp` 27.1); 1,000 rows 492 µs (313);
       100,000 rows 22.0 ms (18.3, 1.20×).
 - **P2 — gRPC per table:** a service per table, its `.proto` generated
-  from `nc_catalog` (`nucleus codegen --proto`), server reflection.
+  from `nc_catalog` (`nucleus codegen proto`), server reflection.
+  - *Study (2026-11-30).*
+    - Protobuf's rule is that a field's number is never reused: a
+      client compiled last year must still read today's messages.  A
+      column's position is not stable (a dropped column moves the rest),
+      so a column gets a number of its own, as PostgreSQL's `attnum`:
+      given at its creation, kept through renames and drops, never given
+      again.  The field's number is the column's.
+    - Server reflection (`grpc.reflection.v1.ServerReflection`, as
+      `grpcurl` and Postman use it) is one bidirectional stream: the
+      client sends a request, reads the answer, and sends the next on
+      the same stream.  The h2 server hands a request over only at its
+      end, so it learns to hand a request over at its headers, its body
+      read as it comes (flow control as the handler reads it).
+    - Reflection answers `FileDescriptorProto`s, protobuf's own
+      description of a `.proto`.  One model of messages and services is
+      written two ways: as `.proto` text (`nucleus codegen proto`) and as
+      a descriptor (reflection).  P1's `nucleus.v1.Nucleus` is described
+      by the same model, and the shipped `.proto` is checked against it.
+    - Each field is `optional` (proto3 field presence): an absent field
+      is `NULL` on reading, the column's default on `Insert`, unchanged
+      on `Update` unless its name is in `fields` (AIP-134's update mask,
+      as a list of names).  Types: `int2`/`int4` `int32`, `int8`
+      `int64`, `float4` `float`, `float8` `double`, `bool`, text types
+      and enums `string`, `bytea` `bytes`; the others (`numeric`,
+      dates and times, `uuid`, `json`, arrays, vectors) their text, as
+      in P1.
+  - *Steps.*
+    1. Column numbers: `Column.number` and the table's next, kept in
+       the table's definition (a new version; older definitions number
+       by position), kept by `ALTER` (add takes the next, drop and
+       rename keep the rest), shown as `nc_catalog.columns.number`.
+    2. `nucleus-http-serve::h2`: a request handed over at its headers,
+       its body a stream the handler reads (`Body`: a message at a
+       time, or whole), windows given back as it reads.
+    3. `nucleus-grpc`: the descriptor model — files, messages, fields,
+       services, methods — written as `.proto` text and as
+       `FileDescriptorProto`; `nucleus.v1.Nucleus` described by it.
+    4. A service per table the caller may read, in the caller's
+       database (`nucleus.tables.v1.<Table>`): `Get` (by its key),
+       `List` (a stream in key order: `limit`, `after` a key), `Insert`,
+       `Update` (`fields`), `Delete` (each answering the row, `RETURNING
+       *`), `Watch` (its live query's changes, as `Subscribe`).  A table
+       without a primary key: `List`, `Insert`, `Watch`.  Messages
+       encoded and decoded from the catalog at the call.
+    5. Server reflection, `grpc.reflection.v1` (and `v1alpha`, the
+       same messages under the older name): `list_services`,
+       `file_containing_symbol`, `file_by_filename`; the caller logged
+       in as for any call, its database's tables described.
+    6. `nucleus codegen proto <db> [--tables …] [--out …]`: the
+       `.proto` of the tables' services.
+    7. Tests (`tonic` with a table's messages written for the test;
+       reflection's descriptors decoded by `prost-types` and checked
+       against the `.proto` `codegen` writes; numbers kept across
+       `ALTER`s; privileges and row-level security), a mutation check,
+       `Get` measured beside P1's `Query` and `ncp`, docs.
+  - *Done (2026-11-30).*
+    - As the steps say.  Column numbers: `Column.number` and
+      `Table.next_column` in the table's definition (version 33; an
+      older one numbers its columns 1, 2, … in order), given at
+      `CREATE` and `ADD COLUMN`, kept by everything else;
+      `nc_catalog.columns.number`.  `h2`: a request handed over at its
+      headers with its `Body` (`part`, a frame's bytes as they come, or
+      `whole`; a body past the limit resets the stream with
+      `ENHANCE_YOUR_CALM`), its window given back half a window at a
+      time while the body is open; a reset or the connection's end
+      fails a read.  `modules/grpc`: `describe` (one model written as
+      `.proto` text and as a `FileDescriptorProto`; the shipped
+      `nucleus.proto` is checked equal to the model's text, and both
+      descriptors are checked byte for byte against `protoc`'s when it
+      is installed), `tables` (the schema in one statement over
+      `nc_catalog`, `SCHEMA_SQL`, shared with `nucleus codegen proto`;
+      messages, statements), `reflection`.  A table's messages:
+      `<T>`, `<T>Key` (its key's columns), `<T>List` (`limit`,
+      `after`), `<T>Update` (`row`, `fields`), `<T>Change` (numbered as
+      `nucleus.v1.Change` without its columns).  Names made unique
+      among tables (`_` appended) and fields among columns (the
+      number appended).
+    - Read: gRPC's server reflection protocol
+      (`grpc/reflection/v1/reflection.proto`, grpc-proto), protobuf's
+      `descriptor.proto` (the field numbers of `FileDescriptorProto`
+      and its parts; proto3 `optional` as a synthetic oneof after the
+      message's own), Google's AIP-134 (an update's field mask, here a
+      list of names) and PostgreSQL's `attnum` (a column's number kept
+      for good) — documents and definitions only, no source.
+      `prost-types` decodes the descriptors in the tests only.
+    - Tests: `nucleus-sql` — the definition's round trip with numbers
+      and an added column past a dropped one, an older definition
+      read, `19_catalog.slt` (numbers through `ADD`, `DROP`, `RENAME`;
+      `CREATE TABLE AS` numbering afresh); `h2` 8 (two new: a body read
+      as it comes — padding, a frame of padding only, trailers ending
+      it, a reset and the connection's end failing a read — and the
+      stream's window given back, or not after the body's end);
+      `modules/grpc` 13 unit (names, rows both ways, an int32 sent
+      wider, a `real` column's float, statements, asks, services by
+      key, the change's numbers, descriptors and their oneofs), 2
+      against `protoc`, 2 against `tonic` (a table's service: every
+      method, statuses, privileges, row-level security, `Watch`'s
+      inserts and deletes; reflection over v1 and v1alpha, its
+      descriptors decoded by `prost-types`), reflection's stream
+      empty and cut short; `nucleus codegen proto` in `tests/cli.rs`.
+      Mutation-checked: 42 mutants over `h2`, `grpc` (`tables`, `lib`,
+      `describe`, `reflection`) and the catalog.  Sixteen survived the
+      first run: fourteen were killed by the cases above, and two were
+      code that did nothing (`create_table` setting a next number that
+      storing computes anyway, and a test of `proto3_optional` the
+      oneof's match already made): both removed.  None survive.
+    - Measured (release, loopback, `tonic` and `nucleus-client`, best
+      median of five rounds, the order rotated): a table's `Get` 177 µs
+      (`Query` 100 µs, `ncp` 26.6 µs); `List` of 1,000 rows 769 µs
+      (`Query` 605 µs).  The difference is the schema read first at
+      each call: 73 µs in a fresh session (the `Get` statement itself
+      19 µs).  Reading it in one statement instead of three took 85 to
+      73 µs; simpler statements do not help (each in a fresh session
+      costs 10–20 µs, `SELECT 1` as the first 15).  What would remove
+      it — the built schema kept per database and role while the
+      catalog is unchanged, as the session's catalog cache knows it
+      (`Kv::watch`, `KvTxn::watched_as_at`), through `nucleus_sql::ext`
+      — is recorded on issue #28 with the session-per-request cost, on
+      the user's word.
 - Each step: DOCS, the module's README and CHANGELOG, README, a mutation
   check, and its cost measured beside `ncp`'s.
 
 **Done when:** a browser reaches nucleus over WebSocket and HTTP with the
 same login, and GraphQL, REST and gRPC clients query, write and
 subscribe with the database's permissions, each request one statement.
+✅ 2026-11-30 (W1–P2).  Not among its steps: D19's "it also carries MCP
+over HTTP" (§M14.10's "left for later") — still open, on the user's
+word.
 
 ### §M16.7 — Sync: devices and a server ⬜
 
