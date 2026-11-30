@@ -24,7 +24,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     fronts.add(Arc::new(nucleus_ndjson::Ndjson))?;
     fronts.add(Arc::new(nucleus_console::Console::new()))?;
     fronts.add(Arc::new(
-        nucleus_web::Web::new().with(Arc::new(nucleus_graphql::Graphql::default())),
+        nucleus_web::Web::new()
+            .with(Arc::new(nucleus_graphql::Graphql::default()))
+            .with(Arc::new(nucleus_rest::Rest::default())),
     ))?;
     // (front end, address): ncp always, on `--listen`'s address.
     let mut listen: Option<String> = None;

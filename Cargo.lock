@@ -526,6 +526,7 @@ dependencies = [
  "nucleus-pkcs11",
  "nucleus-platform",
  "nucleus-prometheus",
+ "nucleus-rest",
  "nucleus-s3",
  "nucleus-server",
  "nucleus-signals",
@@ -786,6 +787,21 @@ version = "0.1.0"
 dependencies = [
  "nucleus-platform",
  "nucleus-server",
+]
+
+[[package]]
+name = "nucleus-rest"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-crypto",
+ "nucleus-graphql",
+ "nucleus-http-serve",
+ "nucleus-kv",
+ "nucleus-server",
+ "nucleus-sql",
+ "nucleus-web",
+ "serde_json",
 ]
 
 [[package]]

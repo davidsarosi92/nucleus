@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `read_schema` and `execute` are public, for front ends that build a
+  `Document` of their own (`nucleus-rest`).
 - Subscriptions (nucleus PLAN.md §M16.6b G3): `graphql-transport-ws` over
   a WebSocket at `/graphql` — `connection_init` with the login in its
   payload (or the upgrade's header) and a time limit, `ping` / `pong`,

@@ -9320,6 +9320,65 @@ login is `401` as at `/ncp`.
   posts each 1.1 ms; `insert_posts_one` 339 µs against 190 µs for its
   `INSERT` over `/ncp`, `update_posts_by_pk` 335 µs against 188 µs.
 
+**REST** (`modules/rest`, §M16.6b R1, D19): `/rest` on the `web` front
+end, the tables as resources in PostgREST's forms.
+- *Reads* — `GET /rest/<table>`: `select` (columns, `*`,
+  `alias:column`; embeddings by foreign keys both ways, named by the
+  relation, as GraphQL names it, or by the table it leads to when one
+  relation does; nested); filters `col=<op>.<value>` with `eq`, `neq`,
+  `gt`, `gte`, `lt`, `lte`, `like` and `ilike` (`*` for `%`),
+  `in.(a,"b,c")`, `is.null|not_null|true|false`, `not.` before any;
+  `or=(…)` and `and=(…)`, nested (`or=(a.eq.1,and(b.gt.2,c.is.null))`),
+  and `not.or`; `order=col.desc.nullslast,…`, also by a to-one
+  embedding's column (`author(name).asc`); `limit`, `offset`, or
+  `Range: first-last`.  Each of these but `select` also applies to a
+  to-many embedding by its name (`posts.order=id.desc`,
+  `posts.limit=3`, `posts.title=like.a*`); a filter on a to-one
+  embedding is refused.  The answer is a JSON array, `Content-Range:
+  first-last/*` (`*/*` for none); `Accept:
+  application/vnd.pgrst.object+json` asks for one object, `406`
+  (`PGRST116`) when not exactly one row.
+- *Writes* — `POST` an object or a list (a column left out takes its
+  default); `Prefer: resolution=merge-duplicates` sets every column
+  given on a conflict (the key too), `ignore-duplicates` leaves the row
+  out, on the primary key or the unique constraint `on_conflict=<cols>`
+  names (`42P10` when none matches).  `PATCH` (an object of the columns
+  set) and `DELETE` act on the rows the filters pick; order and limits
+  are refused there.  `Prefer: return=representation` answers the rows
+  as `select` asks (`201` for `POST`, `200`); else nothing (`201`,
+  `204`).  A body is `application/json` (`415`).
+- *One statement per request*: the request is read into
+  `nucleus-graphql`'s tree (a `Document` of one root field: `posts`,
+  `insert_posts`, `update_posts`, `delete_posts`) and compiled by its
+  compiler — embeddings subqueries correlated to their row, the JSON
+  built in the statement, values `CAST($n AS type)` parameters (so
+  PostgREST's text values are read by the column's type: `id=eq.x` is
+  `22P02`), names checked against the schema first (`42703`, `PGRST200`
+  for an embedding no foreign key makes).  The session is logged in as
+  at `/ncp`, its name `rest` as `nucleus.front_end`: the database's
+  privileges, row-level security and statement budget.
+- *Errors* are PostgREST's — `{"code", "details", "hint", "message"}`,
+  the SQLSTATE as `code` — with its statuses: `42501` `403`, `23505`
+  and `23503` `409`, `42P01` `404`, `53…` `503`, `54…` `413`, the
+  class errors `500`, the rest `400`; `PGRST100` for a query string not
+  understood, `PGRST205` for a table not there.
+- *`GET /rest/`*: an OpenAPI 3.0 document of the tables the caller
+  sees — a path per table with `get`, `post`, `patch`, `delete` and
+  their parameters (`select`, `order`, `limit`, `offset`, `or`, `and`,
+  a filter per column, `Prefer`, `Range`), a schema per table (types
+  and formats from the columns' SQL types, `nullable`, `required` for
+  `NOT NULL`, comments as descriptions, `x-sql-type`).
+- The front end's preflight lets a page send `Accept`, `Prefer` and
+  `Range`, and read `Content-Range`.
+- Not taken: casts and JSON paths in `select`, embedding hints
+  (`!inner`, `!fk`), many-to-many embedding through a join table,
+  `Prefer: count=exact`, CSV, RPC.
+- Measured on one machine (a raw keep-alive client, a password
+  checked): a row by key 181 µs (GraphQL 166 µs, its SQL over `POST
+  /ncp` 66 µs; the schema's catalog reads are most of the difference,
+  issue #27); ten authors with ten posts each 4.7 ms (GraphQL 4.7 ms);
+  1,000 rows 1.14 ms (GraphQL 1.10 ms, the rows over `/ncp` 0.34 ms).
+
 **The web console** (`modules/console`, §M14.17 E3): `--console`
 (`--front-end console`, default `127.0.0.1:20036`) serves a page to
 browse the tables, run SQL, see `EXPLAIN` / `EXPLAIN ANALYZE` drawn as a

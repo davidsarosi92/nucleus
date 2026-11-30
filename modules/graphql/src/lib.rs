@@ -281,7 +281,7 @@ fn plan(
     // A query needs no constraints (an insert's `on_conflict` does, and
     // the schema shown): one catalog read fewer, a sixth of its time.
     let constraints = op.kind == OpKind::Mutation || body.query.contains("__");
-    let schema = match schema_of(session, constraints) {
+    let schema = match read_schema(session, constraints) {
         Ok(s) => s,
         Err(e) => return Ok(Err(vec![sql_error(&e)])),
     };
@@ -320,7 +320,7 @@ fn sql_error(e: &nucleus_sql::ext::Error) -> (GraphqlError, Option<String>) {
 /// The plan's statements run — a mutation's in one transaction, rolled
 /// back whole on an error (one statement is one already): the columns of
 /// their first rows, in turn.
-fn execute(session: &mut Session, plan: &Plan) -> Result<Vec<String>, nucleus_sql::ext::Error> {
+pub fn execute(session: &mut Session, plan: &Plan) -> Result<Vec<String>, nucleus_sql::ext::Error> {
     let atomic = plan.kind == OpKind::Mutation && plan.statements.len() > 1;
     if atomic {
         session.execute("BEGIN")?;
@@ -393,8 +393,12 @@ fn rows(
 }
 
 /// The schema of the session's database, read from `nc_catalog` with the
-/// session's eyes.
-fn schema_of(session: &mut Session, constraints: bool) -> Result<Schema, nucleus_sql::ext::Error> {
+/// session's eyes; `constraints`: with the names of its primary key and
+/// unique constraints (an insert's `on_conflict`; a catalog read more).
+pub fn read_schema(
+    session: &mut Session,
+    constraints: bool,
+) -> Result<Schema, nucleus_sql::ext::Error> {
     let rows =
         |session: &mut Session, sql: &str| -> Result<Vec<Vec<Value>>, nucleus_sql::ext::Error> {
             Ok(match session.execute(sql)?.pop() {

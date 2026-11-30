@@ -645,7 +645,7 @@ fn credential(
 /// The headers every answer at `/ncp` carries: a page of any origin may
 /// read it (without credentials: the caller is named in the request).
 const COMMON: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
-     Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Nucleus-Protocol\r\n";
+     Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Nucleus-Protocol, Content-Range\r\n";
 
 fn connection(keep: bool) -> &'static str {
     if keep {
@@ -659,7 +659,7 @@ fn connection(keep: bool) -> &'static str {
 fn preflight(w: &mut dyn Stream, methods: &str, keep: bool) -> io::Result<()> {
     let head = format!(
         "HTTP/1.1 204 No Content\r\n{COMMON}Access-Control-Allow-Methods: {methods}\r\n\
-         Access-Control-Allow-Headers: Authorization, Content-Type\r\n\
+         Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Prefer, Range\r\n\
          Access-Control-Max-Age: 86400\r\n{}\r\n",
         connection(keep)
     );

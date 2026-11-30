@@ -1,0 +1,32 @@
+[package]
+name = "nucleus-rest"
+description = "REST for nucleus: PostgREST's forms over the catalog, each request one SQL statement with the caller's permissions"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/davidsarosi92/nucleus"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+
+# A module depends on nucleus's public API crates only, by version (the
+# path is for building inside the repository; a published copy drops it).
+[dependencies]
+nucleus-graphql = { version = "0.1.0", path = "../graphql" }
+nucleus-http-serve = { version = "0.1.0", path = "../http-serve" }
+nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
+nucleus-web = { version = "0.1.0", path = "../web" }
+# A request's body and its answer are JSON.
+serde_json = "1"
+
+[dev-dependencies]
+nucleus-client = { version = "0.1.0", path = "../../crates/client" }
+nucleus-crypto = { version = "0.1.0", path = "../../crates/crypto" }
+nucleus-kv = { version = "0.1.0", path = "../../crates/kv" }
+nucleus-server = { version = "0.1.0", path = "../../crates/server" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

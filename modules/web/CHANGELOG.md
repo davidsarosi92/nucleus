@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The preflight lets a page send `Accept`, `Prefer` and `Range` too, and
+  every answer lets it read `Content-Range` (REST, §M16.6b R1).
 - WebSockets for services (nucleus PLAN.md §M16.6b G3):
   `Service::subprotocol` and `Service::socket` — an upgrade at a
   service's path offering its subprotocol (else `400`) hands it a

@@ -15717,6 +15717,70 @@ server's login, roles, row-level security and statement budgets
   PostgREST's query-string forms (`select`, `col=eq.v`, `order`,
   `limit`, `offset`, embedding by foreign keys in one statement),
   `POST`, `PATCH`, `DELETE`, an OpenAPI document from the catalog.
+  - *Steps (2026-11-28).*
+    1. A REST request is read into the GraphQL module's tree (a
+       `Document` of one root field) and compiled by its compiler: one
+       statement, the JSON built in it, values as `CAST($n AS type)`
+       parameters (PostgREST's values are text: the cast reads them),
+       names checked against the schema.  `nucleus-graphql` makes
+       `read_schema` and `execute` public for it.
+    2. `GET /rest/<table>`: `select` (columns, `*`, aliases, embedding
+       by a relation's name or the table it leads to, nested), filters
+       (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike` with `*`,
+       `in`, `is`, `not.`, `or=(…)`, `and=(…)` nested), `order`
+       (`.asc`, `.desc`, `.nullsfirst`, `.nullslast`, through a to-one
+       embedding), `limit`, `offset`, `Range`, each also on a to-many
+       embedding (`posts.order=…`); `Content-Range`; one object with
+       `Accept: application/vnd.pgrst.object+json` (`406` otherwise).
+    3. `POST` (an object or a list; `Prefer: return=representation |
+       minimal`, `resolution=merge-duplicates | ignore-duplicates` with
+       `on_conflict=<columns>`, the primary key by default), `PATCH`
+       and `DELETE` by the filters — each one statement.
+    4. Errors as PostgREST writes them (`code`, `message`, `details`,
+       `hint`) and its statuses by SQLSTATE; `GET /rest/` an OpenAPI
+       3.0 document from the catalog as the caller sees it.
+    5. Tests against the same SQL, privileges and row-level security, a
+       mutation check, a measurement beside GraphQL and `ncp`, docs; the
+       edition serves `/rest` with `--web`.
+  - *Done (2026-11-30).*
+    - As the steps say: `modules/rest` (`query`: the query string read,
+      knowing no schema; `lib`: the tree built and checked, the
+      statement run, the answer and its headers; `openapi`).  A REST
+      request costs what a GraphQL one does — it is one, written in
+      another syntax.  PostgREST's semantics kept where SQL decides
+      them: `desc` puts nulls first, as PostgreSQL does;
+      `merge-duplicates` sets every column given, the key too.
+    - Read from PostgREST's documentation (its API reference, its error
+      codes and statuses), not its source.  A row count from the JSON's
+      text (its top-level commas, strings skipped) rather than a second
+      parse.
+    - Tests: `modules/rest/tests/rest.rs` (5) — every column by default,
+      aliases, embeddings both ways by the relation and by the table, a
+      to-many embedding's own filter, order and limit, each operator and
+      `not`, nested `or`/`and`, `nullsfirst`/`nullslast` both ways, an
+      order through a to-one embedding, `offset`, `Range` and
+      `Content-Range`, one object and `406` (none, several); the errors
+      (`PGRST205`, `42703` in `select`, a filter, `or` and `order`,
+      `PGRST200`, `PGRST100`, `22P02`, `PGRST125`, `405`, `401`); inserts
+      minimal and represented, a list with defaults, a conflict refused,
+      merged, ignored, by a unique column, none matching (`42P10`);
+      `PATCH` and `DELETE` represented and not, order refused, `415`;
+      row-level security through embeddings, `42501` as `403`, a policy
+      picking the rows written; the OpenAPI document; the preflight.  5
+      unit tests (the query string, the length, the statuses).
+      Mutation-checked: 20 mutants (`*`, `not.`, quotes, `nullsfirst`,
+      `not.or`, `is.true`, `Range`, `Content-Range`, one object, `403`,
+      merged columns, the constraint's columns, column checks, unmet
+      embeddings, order refused on writes, embedding by table, `Prefer:
+      return`, the document's `nullable` and `required`, the
+      preflight's headers) — all killed (two after cases were added).
+    - Measured (release, one machine, a raw keep-alive client, a
+      password checked; best of five rounds, twice): a row by key 178–184
+      µs (GraphQL 165–167, `/ncp` 66–67); ten authors with ten posts
+      each 4.71–4.75 ms (GraphQL 4.72–4.73); 1,000 rows 1.14 ms (GraphQL
+      1.10, `/ncp` 0.34).  REST's 15 µs more on a point read is its
+      tree's building and checks and the headers; the rest is GraphQL's
+      (gh #27).
 - **R2 — REST changes:** `Accept: text/event-stream` on a resource
   sends its live query's batches as server-sent events.
 - **P1 — gRPC** (`modules/grpc`): HTTP/2 (the decision above, measured);
