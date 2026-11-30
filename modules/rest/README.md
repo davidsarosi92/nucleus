@@ -41,6 +41,15 @@ curl -u nucleus:nucleus http://127.0.0.1:20039/rest/posts \
   database's.  Errors are PostgREST's (`code`, `message`, `details`,
   `hint`), with its statuses for the SQLSTATE (`42501` `403`, `23505`
   `409`, `42P01` `404`, …).
+- **Changes** — `GET` with `Accept: text/event-stream`: server-sent
+  events, `snapshot` (the rows) then a `change` per commit
+  (`{"deleted": […], "inserted": […]}`, `id` the commit), a
+  `: keep-alive` while nothing changes — the `GET`'s query kept as a
+  live query in the caller's session, by key when it reads one table.
+  ```sh
+  curl -N -u nucleus:nucleus -H 'Accept: text/event-stream' \
+    'http://127.0.0.1:20039/rest/posts?select=id,title&draft=is.false'
+  ```
 - **`GET /rest/`**: an OpenAPI 3.0 document of the tables the caller
   sees — a path per table, its methods and parameters, a schema per
   table from its columns.

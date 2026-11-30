@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Changes as server-sent events (nucleus PLAN.md §M16.6b R2): `GET` with
+  `Accept: text/event-stream` answers `snapshot`, then a `change` per
+  commit (`deleted`, `inserted`), `: keep-alive` every
+  `Rest::heartbeat`, `error` and the end when a run fails.
 - REST (nucleus PLAN.md §M16.6b R1): a service of the `web` front end at
   `/rest` in PostgREST's forms — `select` with embeddings, filters, `or`
   / `and`, `order`, `limit`, `offset`, `Range`, one object; `POST` with

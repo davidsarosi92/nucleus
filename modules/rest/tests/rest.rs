@@ -2,7 +2,8 @@
 //! answered as the same SQL answers them — `select` and embeddings, the
 //! filters, `order`, pages, one object — writes and their preferences,
 //! the database's privileges and row-level security, PostgREST's errors,
-//! and the OpenAPI document.
+//! and the OpenAPI document; a resource's changes as server-sent events
+//! (R2).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -19,6 +20,10 @@ use nucleus_web::Web;
 use serde_json::{Value as Json, json};
 
 fn start() -> SocketAddr {
+    start_with(Rest::default())
+}
+
+fn start_with(rest: Rest) -> SocketAddr {
     static N: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "nucleus-rest-test-{}-{}",
@@ -29,7 +34,7 @@ fn start() -> SocketAddr {
     let db: Arc<dyn Kv> = Arc::new(Database::open(&dir, Options::default()).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let web = Web::new().with(Arc::new(Rest::default()));
+    let web = Web::new().with(Arc::new(rest));
     std::thread::spawn(move || {
         serve_front_end(
             Arc::new(web),
@@ -576,4 +581,258 @@ fn the_openapi_document_describes_the_tables() {
         "{}",
         a.head
     );
+}
+
+/// A stream of server-sent events read as it comes.
+struct Events {
+    tcp: TcpStream,
+    head: String,
+    buf: Vec<u8>,
+    /// Comments met (`: keep-alive`).
+    comments: usize,
+}
+
+/// An event: its name, `id` and `data`.
+#[derive(Debug)]
+struct Event {
+    name: String,
+    id: Option<i64>,
+    data: Json,
+}
+
+impl Events {
+    fn open(addr: SocketAddr, user: &str, target: &str) -> Self {
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let head = format!(
+            "GET {target} HTTP/1.1\r\nHost: test\r\nAccept: text/event-stream\r\n{}\r\n",
+            basic(user)
+        );
+        tcp.write_all(head.as_bytes()).unwrap();
+        let mut e = Events {
+            tcp,
+            head: String::new(),
+            buf: Vec::new(),
+            comments: 0,
+        };
+        let end = loop {
+            if let Some(end) = e.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end;
+            }
+            assert!(e.fill(), "no head");
+        };
+        e.head = String::from_utf8(e.buf[..end].to_vec()).unwrap();
+        e.buf.drain(..end + 4);
+        e
+    }
+
+    fn fill(&mut self) -> bool {
+        let mut chunk = [0u8; 4096];
+        let n = self.tcp.read(&mut chunk).unwrap();
+        self.buf.extend_from_slice(&chunk[..n]);
+        n > 0
+    }
+
+    /// The next event (comments counted and passed); `None` at the end.
+    fn next(&mut self) -> Option<Event> {
+        loop {
+            while let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") {
+                let block = String::from_utf8(self.buf[..end].to_vec()).unwrap();
+                self.buf.drain(..end + 2);
+                let (mut name, mut id, mut data) = (String::from("message"), None, None);
+                for line in block.lines() {
+                    if line.starts_with(':') {
+                        self.comments += 1;
+                    } else if let Some(v) = line.strip_prefix("event: ") {
+                        name = v.into();
+                    } else if let Some(v) = line.strip_prefix("id: ") {
+                        id = Some(v.parse().unwrap());
+                    } else if let Some(v) = line.strip_prefix("data: ") {
+                        data = Some(serde_json::from_str(v).unwrap());
+                    } else {
+                        panic!("a line not understood: {line:?}");
+                    }
+                }
+                if let Some(data) = data {
+                    return Some(Event { name, id, data });
+                }
+            }
+            if !self.fill() {
+                assert!(self.buf.is_empty(), "{:?}", self.buf);
+                return None;
+            }
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+}
+
+fn change(e: &Event) -> (Json, Json) {
+    assert_eq!(e.name, "change", "{e:?}");
+    (e.data["deleted"].clone(), e.data["inserted"].clone())
+}
+
+#[test]
+fn a_resources_changes_stream_as_server_sent_events() {
+    let addr = start_with(Rest {
+        heartbeat: Duration::from_millis(100),
+        ..Rest::default()
+    });
+    let mut c = blog(addr);
+    let mut s = Events::open(
+        addr,
+        "admin",
+        "/rest/posts?select=id,title&id=lt.14&order=id",
+    );
+    assert!(s.head.starts_with("HTTP/1.1 200 "), "{}", s.head);
+    assert_eq!(s.header("content-type"), Some("text/event-stream"));
+    assert_eq!(s.header("content-length"), None);
+    assert_eq!(s.header("connection"), Some("close"));
+    assert_eq!(s.header("x-accel-buffering"), Some("no"));
+    let first = s.next().unwrap();
+    assert_eq!(first.name, "snapshot");
+    assert_eq!(
+        first.data,
+        json!([
+            { "id": 10, "title": "a first" },
+            { "id": 11, "title": "another" },
+            { "id": 12, "title": "b side" },
+            { "id": 13, "title": "quote \" and é" }
+        ])
+    );
+    let mut ts = first.id.unwrap();
+    // A row come; a row its filter leaves out says nothing (but the
+    // heartbeat); an update is a row gone and one come; a delete.
+    c.execute("INSERT INTO posts (id, title) VALUES (9, 'new')", &[])
+        .unwrap();
+    let e = s.next().unwrap();
+    assert_eq!(
+        change(&e),
+        (json!([]), json!([{ "id": 9, "title": "new" }]))
+    );
+    assert!(e.id.unwrap() > ts);
+    ts = e.id.unwrap();
+    c.execute("INSERT INTO posts (id, title) VALUES (20, 'out')", &[])
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    c.execute("UPDATE posts SET title = 'A' WHERE id = 10", &[])
+        .unwrap();
+    let e = s.next().unwrap();
+    assert!(s.comments >= 2, "{}", s.comments);
+    assert_eq!(
+        change(&e),
+        (
+            json!([{ "id": 10, "title": "a first" }]),
+            json!([{ "id": 10, "title": "A" }])
+        )
+    );
+    assert!(e.id.unwrap() > ts);
+    c.execute("DELETE FROM posts WHERE id IN (11, 12)", &[])
+        .unwrap();
+    let (gone, come) = change(&s.next().unwrap());
+    let mut gone: Vec<i64> = gone
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    gone.sort();
+    assert_eq!((gone, come), (vec![11, 12], json!([])));
+
+    // An embedding: its row changes as its posts do.
+    let mut s = Events::open(
+        addr,
+        "admin",
+        "/rest/authors?select=name,posts(id)&id=eq.2&posts.order=id",
+    );
+    let first = s.next().unwrap();
+    assert_eq!(
+        first.data,
+        json!([{ "name": "Bea", "posts": [{ "id": 13 }] }])
+    );
+    c.execute("INSERT INTO posts (id, author_id) VALUES (8, 2)", &[])
+        .unwrap();
+    assert_eq!(
+        change(&s.next().unwrap()),
+        (
+            json!([{ "name": "Bea", "posts": [{ "id": 13 }] }]),
+            json!([{ "name": "Bea", "posts": [{ "id": 8 }, { "id": 13 }] }])
+        )
+    );
+}
+
+#[test]
+fn a_stream_is_the_callers_and_ends_with_an_error() {
+    let addr = start_with(Rest {
+        heartbeat: Duration::from_millis(100),
+        ..Rest::default()
+    });
+    let mut c = blog(addr);
+    // Refused before it starts, as a GET is.
+    for (user, target, status, code) in [
+        ("alice", "/rest/secrets", 403, "42501"),
+        ("alice", "/rest/posts?select=nope", 400, "42703"),
+        ("alice", "/rest/posts?offset=1", 400, "PGRST100"),
+        ("alice", "/rest/nothing", 404, "PGRST205"),
+    ] {
+        let a = send(
+            addr,
+            "GET",
+            target,
+            &format!("{}Accept: text/event-stream\r\n", basic(user)),
+            b"",
+        );
+        assert_eq!(
+            (a.status, a.json()["code"].as_str()),
+            (status, Some(code)),
+            "{target}"
+        );
+    }
+    let a = send(
+        addr,
+        "GET",
+        "/rest/posts",
+        &format!(
+            "{}Accept: text/event-stream\r\nRange: 0-1\r\n",
+            basic("alice")
+        ),
+        b"",
+    );
+    assert_eq!(a.status, 400);
+    let a = send(
+        addr,
+        "GET",
+        "/rest/posts",
+        "Accept: text/event-stream\r\n",
+        b"",
+    );
+    assert_eq!(a.status, 401);
+
+    // Row-level security: her rows, and her changes only.
+    let mut s = Events::open(addr, "alice", "/rest/posts?select=id&order=id");
+    assert_eq!(s.next().unwrap().data, json!([{ "id": 10 }, { "id": 11 }]));
+    c.execute("INSERT INTO posts (id, author_id) VALUES (30, 2)", &[])
+        .unwrap();
+    c.execute("INSERT INTO posts (id, author_id) VALUES (31, 1)", &[])
+        .unwrap();
+    assert_eq!(
+        change(&s.next().unwrap()),
+        (json!([]), json!([{ "id": 31 }]))
+    );
+    // Her privilege taken: an error, and the end.
+    c.execute("REVOKE SELECT ON posts FROM alice", &[]).unwrap();
+    c.execute("INSERT INTO posts (id, author_id) VALUES (32, 1)", &[])
+        .unwrap();
+    let e = s.next().unwrap();
+    assert_eq!(
+        (e.name.as_str(), e.data["code"].as_str()),
+        ("error", Some("42501")),
+        "{e:?}"
+    );
+    assert!(s.next().is_none());
 }

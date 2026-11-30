@@ -363,7 +363,7 @@ fn statement(
 }
 
 /// A plan's parameters as the database's values.
-fn values(params: &[Param]) -> Vec<Value> {
+pub fn values(params: &[Param]) -> Vec<Value> {
     params
         .iter()
         .map(|p| match p {
@@ -377,7 +377,7 @@ fn values(params: &[Param]) -> Vec<Value> {
 }
 
 /// One statement run with its parameters: its rows.
-fn rows(
+pub fn rows(
     session: &mut Session,
     sql: &str,
     params: &[Value],

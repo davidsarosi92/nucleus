@@ -15,6 +15,8 @@
 //!   them also on a to-many embedding (`posts.order=id.desc`).
 //! - `POST` (an object or a list, `Prefer: return=…, resolution=…`,
 //!   `on_conflict=`), `PATCH` and `DELETE` by the filters.
+//! - `GET` with `Accept: text/event-stream`: the rows, then their changes
+//!   as server-sent events ([`changes`], R2).
 //! - `GET /rest/`: an OpenAPI document of the tables.
 //!
 //! Each request is read into the GraphQL module's tree and compiled by
@@ -22,8 +24,11 @@
 //! parameters, run in a session logged in as the caller — the database's
 //! privileges, row-level security and statement budget.
 
+pub mod changes;
 pub mod openapi;
 pub mod query;
+
+use std::time::Duration;
 
 use nucleus_graphql::compile::{self, GraphqlError, Limits, Part};
 use nucleus_graphql::parse::{Document, Field, OpKind, Operation, Selection, Value};
@@ -39,10 +44,22 @@ use crate::query::{Item, Query};
 pub const OBJECT: &str = "application/vnd.pgrst.object+json";
 
 /// The service: `/rest/<table>`, and `/rest/` its OpenAPI document.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Rest {
     /// How large a request's tree may be (`select`'s depth and fields).
     pub limits: Limits,
+    /// How often a stream of changes with none to send says it is there
+    /// ([`changes`]): a comment, which also finds a client gone.
+    pub heartbeat: Duration,
+}
+
+impl Default for Rest {
+    fn default() -> Self {
+        Self {
+            limits: Limits::default(),
+            heartbeat: Duration::from_secs(15),
+        }
+    }
 }
 
 impl Service for Rest {
@@ -180,6 +197,20 @@ fn value(j: &Json) -> Value {
         Json::String(s) => Value::String(s.clone()),
         Json::Array(items) => Value::List(items.iter().map(value).collect()),
         Json::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), value(v))).collect()),
+    }
+}
+
+/// A document of one operation of one root field.
+fn document(kind: OpKind, root: Field) -> Document {
+    Document {
+        operations: vec![Operation {
+            kind,
+            name: None,
+            variables: Vec::new(),
+            directives: Vec::new(),
+            selection: vec![Selection::Field(root)],
+        }],
+        fragments: Vec::new(),
     }
 }
 
@@ -487,6 +518,13 @@ impl Rest {
             ));
         };
         match req.method.as_str() {
+            "GET"
+                if req
+                    .header("accept")
+                    .is_some_and(|a| a.contains(changes::EVENT_STREAM)) =>
+            {
+                self.changes(req, session, &schema, table, &q)
+            }
             "GET" => self.read(req, &mut session, &schema, table, &q),
             "POST" | "PATCH" | "DELETE" => self.write(req, &mut session, &schema, table, &q, &pref),
             other => Err(fail(
@@ -508,16 +546,7 @@ impl Rest {
         kind: OpKind,
         root: Field,
     ) -> Result<String, Reply> {
-        let doc = Document {
-            operations: vec![Operation {
-                kind,
-                name: None,
-                variables: Vec::new(),
-                directives: Vec::new(),
-                selection: vec![Selection::Field(root)],
-            }],
-            fragments: Vec::new(),
-        };
+        let doc = document(kind, root);
         let plan = compile::compile(schema, &doc, &doc.operations[0], &Map::new(), self.limits)
             .map_err(|e: GraphqlError| bad(&e.message))?;
         let columns = nucleus_graphql::execute(session, &plan).map_err(|e| refused(&e))?;

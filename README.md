@@ -333,7 +333,8 @@ nucleus server ./mydb --web             # the nucleus protocol over WebSocket an
                                         # connect("https://…/ncp") in JavaScript, a request at a time),
                                         # and GraphQL at http://…/graphql (a schema from the catalog;
                                         # subscriptions over ws://…/graphql, graphql-transport-ws),
-                                        # and REST at http://…/rest/<table> (PostgREST's forms)
+                                        # and REST at http://…/rest/<table> (PostgREST's forms,
+                                        # changes as server-sent events)
 nucleus server ./mydb --metrics         # Prometheus on :20037/metrics, /health/ready
 nucleus server ./mydb --backup-to /backups/db --backup-every 1d --backup-keep 4 \
   --backup-key backup.key               # daily backups (weekly full), encrypted, 4 weeks kept

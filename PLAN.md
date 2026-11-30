@@ -301,7 +301,7 @@ are marked ✅.
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
 | | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
-| | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ⬜ |
+| | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ⬜ W1 ✅ `ncp` over WebSocket, W2 ✅ over HTTP, G1–G3 ✅ GraphQL queries, mutations, subscriptions, R1 ✅ REST in PostgREST's forms, R2 ✅ REST changes as server-sent events (2026-11-30); P1–P2 gRPC next |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ⬜ |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ⬜ |
@@ -15783,6 +15783,58 @@ server's login, roles, row-level security and statement budgets
       (gh #27).
 - **R2 — REST changes:** `Accept: text/event-stream` on a resource
   sends its live query's batches as server-sent events.
+  - *Steps (2026-11-30).*
+    1. `nucleus-graphql`'s `compile_rows`: a query of one root field, a
+       table's rows, compiled to a statement answering a row of JSON
+       text per row, in its order — what a live query keeps row by row
+       (the array would be one value, changed whole).
+    2. `nucleus-web`'s `Reply::streamed`: a body written as it comes,
+       without a length, the connection closed at its end; a write
+       waits 30 s for a client at most.
+    3. `GET` with `Accept: text/event-stream`: the `GET`'s tree built
+       and checked as for a read, `SUBSCRIBE` in the caller's session
+       (refusals before the stream are ordinary answers), then
+       `snapshot`, a `change` per commit (`deleted`, `inserted`; `id`
+       the commit), `: keep-alive` on a heartbeat, `error` and the end
+       when a run fails.
+    4. Tests (the events, a filter leaving a row out, an update, a
+       delete, an embedding, row-level security, the errors before and
+       during the stream, the head), a mutation check, the commit's way
+       to its readers beside GraphQL's and `ncp`'s, docs.
+  - *Done (2026-11-30).*
+    - As the steps say (`modules/rest/src/changes.rs`).  The rows'
+      statement is flat — `SELECT <object> FROM t t1 WHERE … ORDER BY …
+      LIMIT …` — not the array's derived table, so a live query of one
+      table's rows keeps it by key (§M16.6 S4): measured first with the
+      derived table, a commit reached its reader in 2.74 ms (the
+      statement over `ncp` run whole); flat, in 0.88–1.08, 1.16–1.28, 1.94–2.01 ms.
+    - Server-sent events as the WHATWG HTML standard defines them (the
+      event stream format); the batch's shape (`deleted`, `inserted`)
+      is nucleus's own, its live queries' differences as JSON.
+    - Tests: `modules/rest/tests/rest.rs` +2 — the head (no length,
+      `Connection: close`, `X-Accel-Buffering: no`), the snapshot in
+      the query's order, an insert, a row a filter leaves out (only
+      comments), an update as a row gone and one come, a delete of two,
+      ids rising, an embedding's row changed by its posts; refusals
+      before the stream (`403`, `42703`, `offset`, `Range`, `404`,
+      `401`), row-level security (another's insert unseen), a revoked
+      privilege as `event: error` (`42501`) and the end.
+      `compile_rows` unit test (flat, one root field, not one row, not
+      a mutation).  Mutation-checked: 16 mutants (the refusals, the
+      batch's sides and counts, the heartbeat, the error event, the
+      header, the array's commas and repeats, the stream's dispatch,
+      the streamed head's length and connection, not one row, the
+      embedding's array, the flat form) — all killed, one after a case
+      was added; two more survived on a check `compile_rows` makes
+      again, which was removed.
+    - Measured (release, one machine; a table of 10,000 rows, a commit
+      updating one of the 100 rows a stream selects, to its last
+      reader; 1, 10, 100 readers; median of five rounds): REST 0.88–1.08, 1.16–1.28, 1.94–2.01
+      ms; its statement subscribed over `ncp` 1.21, 1.33, 2.79 ms; GraphQL
+      2.06–2.67, 2.09–2.28, 4.33–4.54 ms; the plain `SELECT id, v … WHERE g = 7` over `ncp`
+      0.99–1.16, 1.40–1.52, 2.96–3.02 ms.  REST's stream is as fast as `ncp`'s live query — the
+      same statement kept by key — and faster than GraphQL's, whose
+      aggregate runs whole (G3).
 - **P1 — gRPC** (`modules/grpc`): HTTP/2 (the decision above, measured);
   a generic service: `Query` (a statement, its rows) and `Subscribe`
   (a server stream of a live query's batches, or a changefeed's).

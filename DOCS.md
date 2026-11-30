@@ -9370,6 +9370,22 @@ end, the tables as resources in PostgREST's forms.
   `NOT NULL`, comments as descriptions, `x-sql-type`).
 - The front end's preflight lets a page send `Accept`, `Prefer` and
   `Range`, and read `Content-Range`.
+- *Changes* (§M16.6b R2) — `GET` with `Accept: text/event-stream`
+  answers server-sent events: `event: snapshot` (`data:` the rows, as
+  the `GET` answers them), then an `event: change` per commit that
+  changes them (`data: {"deleted": […], "inserted": […]}`, an update one
+  of each; `id:` the commit's timestamp), a `: keep-alive` comment every
+  `Rest::heartbeat` (15 s) while nothing changes.  The query is the
+  `GET`'s, compiled to a row of JSON text per row (`compile_rows`) and
+  subscribed to as a live query (§M16.6) in the caller's session: a
+  query of one table's rows, flat — no derived table — is kept by its
+  keys (S4); one with embeddings, or a policy reading another table,
+  runs whole after each commit.  A refusal before the stream (a bad
+  query, a privilege) is an ordinary error answer; one later (a
+  privilege revoked, the table dropped) is `event: error` with
+  PostgREST's body, and the end.  No `offset` or `Range` (`400`); no
+  length — the connection closes at the end, and a client not reading
+  for 30 s is dropped.
 - Not taken: casts and JSON paths in `select`, embedding hints
   (`!inner`, `!fk`), many-to-many embedding through a join table,
   `Prefer: count=exact`, CSV, RPC.
@@ -9378,6 +9394,10 @@ end, the tables as resources in PostgREST's forms.
   /ncp` 66 µs; the schema's catalog reads are most of the difference,
   issue #27); ten authors with ten posts each 4.7 ms (GraphQL 4.7 ms);
   1,000 rows 1.14 ms (GraphQL 1.10 ms, the rows over `/ncp` 0.34 ms).
+  A commit to its stream's last reader (a table of 10,000 rows, one of
+  the 100 rows selected updated; 1, 10, 100 readers): 0.88–1.08, 1.16–1.28, 1.94–2.01 ms; the
+  same statement subscribed over `ncp` 1.21, 1.33, 2.79 ms; GraphQL's
+  subscription, run whole, 2.06–2.67, 2.09–2.28, 4.33–4.54 ms.
 
 **The web console** (`modules/console`, §M14.17 E3): `--console`
 (`--front-end console`, default `127.0.0.1:20036`) serves a page to

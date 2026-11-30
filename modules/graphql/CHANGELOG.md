@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `compile::compile_rows`: a query of one root field, a table's rows,
+  compiled to a flat statement answering a row of JSON text per row
+  (REST's changes, §M16.6b R2); `values` and `rows` are public.
 - `read_schema` and `execute` are public, for front ends that build a
   `Document` of their own (`nucleus-rest`).
 - Subscriptions (nucleus PLAN.md §M16.6b G3): `graphql-transport-ws` over

@@ -35,7 +35,8 @@ const one = await connect("https://nucleus:pw@db.example.com:20039/ncp"); // a r
 - **Services beside `/ncp`** (`Service`, `Web::new().with(…)`): a module
   answers requests at a path of its own — GraphQL at `/graphql`
   (`nucleus-graphql`) — each in a session logged in as its caller by the
-  same `Authorization` (`Call::session`).
+  same `Authorization` (`Call::session`); an answer may be streamed
+  (`Reply::streamed`: server-sent events, REST's changes).
 - **Any origin may call**: the caller is named inside the protocol or in
   each request, never by a cookie (`Access-Control-Allow-Origin: *`,
   without credentials; the preflight answered).  A `POST` must say

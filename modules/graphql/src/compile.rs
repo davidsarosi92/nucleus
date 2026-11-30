@@ -134,6 +134,38 @@ pub fn compile(
     variables: &serde_json::Map<String, Json>,
     limits: Limits,
 ) -> Result<Plan> {
+    compile_as(schema, doc, op, variables, limits, false)
+}
+
+/// Compiles a query of one root field, a table's rows, to a statement
+/// answering a row of JSON text per row — not one array — in its order:
+/// what a live query keeps row by row (REST's changes, §M16.6b R2).
+pub fn compile_rows(
+    schema: &Schema,
+    doc: &Document,
+    op: &Operation,
+    variables: &serde_json::Map<String, Json>,
+    limits: Limits,
+) -> Result<Statement> {
+    let plan = compile_as(schema, doc, op, variables, limits, true)?;
+    match (plan.kind, plan.statements.len(), plan.parts.as_slice()) {
+        (OpKind::Query, 1, [(_, Part::Column(0))]) => {
+            Ok(plan.statements.into_iter().next().expect("one"))
+        }
+        _ => Err(GraphqlError::new(
+            "Rows are answered one by one for a query of one root field, a table's rows.",
+        )),
+    }
+}
+
+fn compile_as(
+    schema: &Schema,
+    doc: &Document,
+    op: &Operation,
+    variables: &serde_json::Map<String, Json>,
+    limits: Limits,
+    rows: bool,
+) -> Result<Plan> {
     let mut c = Compiler {
         schema,
         doc,
@@ -142,6 +174,8 @@ pub fn compile(
         aliases: 0,
         fields: 0,
         limits,
+        rows,
+        rows_made: false,
     };
     for v in &op.variables {
         let value = match variables.get(&v.name) {
@@ -185,6 +219,20 @@ pub fn compile(
             _ if op.kind == OpKind::Mutation => {
                 let sql = c.mutation_field(&fields)?;
                 parts.push((key, Part::Column(statements.len())));
+                statements.push(Statement {
+                    sql,
+                    params: std::mem::take(&mut c.params),
+                });
+            }
+            // One root field is checked by `compile_rows`.
+            _ if rows => {
+                let sql = c.root_field(&fields)?;
+                if !std::mem::take(&mut c.rows_made) {
+                    return Err(GraphqlError::new(
+                        "Rows are answered one by one for a table's rows, not one row.",
+                    ));
+                }
+                parts.push((key, Part::Column(0)));
                 statements.push(Statement {
                     sql,
                     params: std::mem::take(&mut c.params),
@@ -236,6 +284,10 @@ pub(crate) struct Compiler<'a> {
     aliases: usize,
     fields: usize,
     limits: Limits,
+    /// The root list's rows one by one ([`compile_rows`]).
+    rows: bool,
+    /// They were.
+    rows_made: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -545,6 +597,13 @@ impl<'a> Compiler<'a> {
         } else {
             format!(" ORDER BY {}", order.join(", "))
         };
+        if self.rows && join.is_none() && !self.rows_made {
+            // The rows themselves, flat — no derived table: a live query
+            // of one table's rows keeps them by key (§M16.6 S4).
+            self.rows_made = true;
+            let rest = inner.strip_prefix("SELECT *").unwrap_or(&inner);
+            return Ok(format!("SELECT {object}{rest}"));
+        }
         Ok(format!(
             "(SELECT '[' || coalesce(string_agg({object}, ','{agg_order}), '') || ']' FROM ({inner}) {t})"
         ))
@@ -1042,6 +1101,41 @@ mod tests {
                 Param::Int(2)
             ]
         );
+    }
+
+    #[test]
+    fn rows_one_by_one() {
+        let rows = |q: &str| {
+            let schema = Schema::new(&blog());
+            let doc = parse(q).unwrap();
+            let op = operation(&doc, None)?;
+            compile_rows(&schema, &doc, op, &Default::default(), Limits::default())
+        };
+        let st = rows("{ posts(order_by: {id: desc}, limit: 2) { id author { name } } }").unwrap();
+        assert!(
+            st.sql.starts_with("SELECT ('{\"id\":' || t1.\"id\"::text"),
+            "{}",
+            st.sql
+        );
+        assert!(!st.sql.contains("string_agg(('{\"id\""), "{}", st.sql);
+        assert!(
+            st.sql
+                .ends_with(" FROM \"posts\" t1 ORDER BY t1.\"id\" DESC NULLS FIRST LIMIT $1"),
+            "{}",
+            st.sql
+        );
+        assert_eq!(st.params, [Param::Int(2)]);
+        // An embedding's rows stay one array within its row.
+        let st = rows("{ authors { posts { id } } }").unwrap();
+        assert!(st.sql.contains("string_agg("), "{}", st.sql);
+        for q in [
+            "{ posts { id } authors { id } }",
+            "{ posts_by_pk(id: 1) { id } }",
+            "{ __typename }",
+            "mutation { delete_posts(where: {}) { affected_rows } }",
+        ] {
+            assert!(rows(q).is_err(), "{q}");
+        }
     }
 
     #[test]

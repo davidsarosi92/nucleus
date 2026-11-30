@@ -36,7 +36,7 @@
 //!   [`Socket`] whose messages one thread reads and any sends, and the
 //!   [`Logins`] of a caller who names itself in a message.
 
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
 use std::net::{IpAddr, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -315,7 +315,6 @@ impl Call<'_> {
 }
 
 /// A service's answer.
-#[derive(Debug, Clone)]
 pub struct Reply {
     /// Its status: `200`.
     pub status: u16,
@@ -325,6 +324,28 @@ pub struct Reply {
     pub headers: Vec<String>,
     /// Its body.
     pub body: Vec<u8>,
+    /// A body written as it comes instead ([`Reply::streamed`]).
+    pub stream: Option<Writer>,
+}
+
+/// What writes a streamed answer's body, until it returns (its end, or a
+/// write that failed: the client gone, or not reading for
+/// [`STREAM_WRITE_TIMEOUT`]).
+pub type Writer = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()>>;
+
+/// How long a streamed answer's write may wait for the client to read.
+pub const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reply")
+            .field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .field("headers", &self.headers)
+            .field("body", &self.body.len())
+            .field("stream", &self.stream.is_some())
+            .finish()
+    }
 }
 
 impl Reply {
@@ -335,6 +356,16 @@ impl Reply {
             content_type: content_type.into(),
             headers: Vec::new(),
             body,
+            stream: None,
+        }
+    }
+
+    /// An answer whose body `writer` writes as it comes (server-sent
+    /// events): no length, the connection closed at its end.
+    pub fn streamed(status: u16, content_type: &str, writer: Writer) -> Self {
+        Self {
+            stream: Some(writer),
+            ..Self::new(status, content_type, Vec::new())
         }
     }
 
@@ -491,7 +522,16 @@ impl FrontEnd for Web {
                             admitted: &mut admitted,
                             name: s.name(),
                         };
-                        let reply = s.serve(&req, &mut call);
+                        let mut reply = s.serve(&req, &mut call);
+                        if let Some(writer) = reply.stream.take() {
+                            // Written as it comes, until its end: a client
+                            // that stops reading ends it.
+                            control.set_write_timeout(Some(STREAM_WRITE_TIMEOUT))?;
+                            head(w, &reply, None, false)?;
+                            w.flush()?;
+                            let _ = writer(w);
+                            return Ok(());
+                        }
                         send(w, &reply, keep)?;
                     }
                     None => answer(w, 404, &self.not_found(), keep)?,
@@ -707,20 +747,28 @@ fn answer(w: &mut dyn Stream, status: u16, text: &str, keep: bool) -> io::Result
 
 /// An answer written.
 fn send(w: &mut dyn Stream, reply: &Reply, keep: bool) -> io::Result<()> {
+    head(w, reply, Some(reply.body.len()), keep)?;
+    w.write_all(&reply.body)?;
+    w.flush()
+}
+
+/// An answer's head: its length if known (else the body ends with the
+/// connection).
+fn head(w: &mut dyn Stream, reply: &Reply, length: Option<usize>, keep: bool) -> io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{COMMON}",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{COMMON}",
         reply.status,
         reason(reply.status),
         reply.content_type,
-        reply.body.len(),
     );
+    if let Some(n) = length {
+        head.push_str(&format!("Content-Length: {n}\r\n"));
+    }
     for h in &reply.headers {
         head.push_str(h);
         head.push_str("\r\n");
     }
     head.push_str(connection(keep));
     head.push_str("\r\n");
-    w.write_all(head.as_bytes())?;
-    w.write_all(&reply.body)?;
-    w.flush()
+    w.write_all(head.as_bytes())
 }

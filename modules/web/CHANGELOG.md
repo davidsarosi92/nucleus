@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `Reply::streamed`: a body written as it comes (server-sent events),
+  without a length, the connection closed at its end (§M16.6b R2).
+  `Reply` has a field `stream` and is no longer `Clone`.
 - The preflight lets a page send `Accept`, `Prefer` and `Range` too, and
   every answer lets it read `Content-Range` (REST, §M16.6b R1).
 - WebSockets for services (nucleus PLAN.md §M16.6b G3):
