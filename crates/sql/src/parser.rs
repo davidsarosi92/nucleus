@@ -1025,6 +1025,65 @@ impl<'a> Parser<'a> {
         Ok(s)
     }
 
+    /// `SYNC …` after its keyword (PLAN.md §M16.7).
+    fn sync(&mut self) -> Result<Statement> {
+        use crate::ast::Sync;
+        let s = if self.eat_kw("shape") {
+            let name = self.ident()?;
+            self.expect_kw("as")?;
+            let (_, query) = self.text_of(|p| p.query())?;
+            Sync::Shape { name, query }
+        } else if self.eat_kw("drop") {
+            self.expect_kw("shape")?;
+            Sync::DropShape(self.ident()?)
+        } else if self.eat_kw("request") {
+            let wait = if self.eat_kw("wait") {
+                Some(self.wait_ms()?)
+            } else {
+                None
+            };
+            Sync::Request(wait)
+        } else if self.eat_kw("apply") {
+            Sync::Apply(self.sync_arg()?)
+        } else {
+            Sync::Exchange(self.sync_arg()?)
+        };
+        Ok(Statement::Sync(s))
+    }
+
+    /// A `SYNC` statement's argument: a string or `$n`.
+    fn sync_arg(&mut self) -> Result<crate::ast::SyncArg> {
+        match self.peek().cloned() {
+            Some(Token::Str(s)) => {
+                self.pos += 1;
+                Ok(crate::ast::SyncArg::Text(s))
+            }
+            Some(Token::Param(n)) => {
+                self.pos += 1;
+                Ok(crate::ast::SyncArg::Param(n))
+            }
+            _ => Err(self.error("SYNC takes its request as a string or $n")),
+        }
+    }
+
+    /// `WAIT`'s milliseconds: a number or `$n`.
+    fn wait_ms(&mut self) -> Result<crate::ast::Wait> {
+        Ok(match self.peek().cloned() {
+            Some(Token::Number(n)) => {
+                self.pos += 1;
+                crate::ast::Wait::Ms(
+                    n.parse()
+                        .map_err(|_| self.error("WAIT takes milliseconds: a whole number"))?,
+                )
+            }
+            Some(Token::Param(n)) => {
+                self.pos += 1;
+                crate::ast::Wait::Param(n)
+            }
+            _ => return Err(self.error("WAIT takes milliseconds: a number or $n")),
+        })
+    }
+
     fn statement(&mut self) -> Result<Statement> {
         let Some(Token::Word(w)) = self.peek() else {
             if self.peek_op("(") {
@@ -1082,6 +1141,10 @@ impl<'a> Parser<'a> {
                     None
                 };
                 Ok(Statement::Changes { name, wait })
+            }
+            "sync" => {
+                self.pos += 1;
+                self.sync()
             }
             "unsubscribe" => {
                 self.pos += 1;

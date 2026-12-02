@@ -8458,6 +8458,86 @@ is the query's at that commit, and each batch after it as before.
 - Latency from a commit to the delivered batch, and the cost of a commit
   with 1, 10 and 100 subscribers: `docs/benchmarks.md`, "Live queries".
 
+### 8.48 Sync between devices and a server (`sync`, §M16.7)
+
+A device's database (§11, *In the process*) keeps a server's rows and
+writes them offline. Changes flow both ways when a connection exists
+(D24). The device holds *shapes*. A shape is the rows one query selects
+from one of the server's tables, read as the device's user, so the
+user's privileges and row-level security decide what the device holds.
+
+Sync is three statements, so every driver and transport carries it as
+it is:
+
+1. `SYNC REQUEST` on the device gives the request (§M16.7 Y4).
+2. The driver runs `SYNC $1` on the server with that request.
+3. `SYNC APPLY $1` on the device takes the answer.
+
+**On the server** (§M16.7 Y1): `SYNC <request>` takes a `json` request
+as a string or a parameter, and answers one row with one `json` value.
+It runs as a statement of its own, outside a transaction block (`25001`
+inside one).
+
+```sql
+SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos WHERE list = 1",
+                   "position": 1042}], "wait": 30000}';
+-- {"position": 1077, "clock": 1764672000123456,
+--  "shapes": [{"name": "mine", "table": "todos", "reset": false, "key": ["id"],
+--              "columns": [{"name": "id", "type": "integer", "not_null": true}, …],
+--              "changes": [[-1, {"id": 2, …}], [1, {"id": 1, "done": true, …}]]}]}
+```
+
+- **A shape** is `SELECT columns FROM t [WHERE …]`. It reads one table
+  that has a primary key, and selects its columns unrenamed (or `*`),
+  the key's among them. It has no `DISTINCT`, grouping, windows,
+  ordering, limit or `WITH`, and calls no function whose answer changes
+  without a commit. Anything else is `0A000`. The `WHERE` may hold any
+  condition, subqueries included.
+  - A request names each table in one shape at most.
+  - It is not a stream, and has no subject columns: copies on devices
+    would outlive `FORGET SUBJECT`.
+  - Privileges are checked as a query's (`42501`).
+- **Its changes.** All the request's shapes are read at one snapshot,
+  the answer's `position` (a commit).
+  - With a shape's `position` (the one the device holds), the shape is
+    read again `AS OF COMMIT` that position (§M14.14) and the two are
+    compared by primary key.
+    - A row gone, or one the device must no longer hold, is `[-1,
+      row]`.
+    - A row there now that differs, or is new, is `[1, row]`.
+    - So a row that leaves the shape by any cause leaves the device:
+      a policy, a grant, the row's own write, or another table's that
+      the `WHERE` reads.
+  - The changes come gone first, then come, each in key order. Rows
+    are `json` objects of the columns (`to_json`'s forms).
+  - Without a position, or where the history no longer reaches it
+    (§5.2: the server's `--history`), or where the table was made again
+    or altered since, the shape comes whole: `reset` is true and every
+    row is `[1, row]`.
+  - `columns` gives each column's type as the catalog writes it, and
+    whether it is `NOT NULL`. `key` gives the primary key's columns.
+  - A position past the server's newest commit is `22023`.
+- **Waiting.** With `wait` (ms, at most an hour) and nothing to send,
+  the server waits for a commit that writes a shape's table, as
+  `CHANGES … WAIT` does (§8.47), and answers once a shape changed or
+  the time is up. No transaction is held while it waits.
+- **The clock** is the server's hybrid logical clock, in microseconds
+  since 1970 (Kulkarni et al.). It is never below the last given or a
+  device's `clock` seen. Devices order their writes by it (§M16.7 Y3).
+- The server keeps nothing per shape. Each request carries its
+  positions, so the cost of a request is that of reading its shapes
+  twice.
+
+Tests: `crates/sql/tests/sync.rs`:
+
+- a shape sent whole, then its changes: rows changed, moved out and in,
+  deleted, inserted;
+- a position the history lost, a table altered, and a position from the
+  future;
+- the forms refused;
+- a wait woken by a commit to its table and not by others;
+- row-level security: rows given away and a policy changed.
+
 ## 9. Server (`nucleus-server`)
 
 ```

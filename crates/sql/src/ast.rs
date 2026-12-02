@@ -11,6 +11,37 @@ pub enum Wait {
     Param(usize),
 }
 
+/// The forms of `SYNC` (PLAN.md §M16.7, D24).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sync {
+    /// `SYNC <request>` on a server: a device's request (`json`) applied
+    /// and answered.
+    Exchange(SyncArg),
+    /// `SYNC SHAPE name AS query` on a device: rows of a server's table
+    /// kept here.
+    Shape {
+        /// The shape's name, on this device.
+        name: String,
+        /// The query, as its text (run on the server).
+        query: String,
+    },
+    /// `SYNC DROP SHAPE name`: the shape forgotten (its table stays).
+    DropShape(String),
+    /// `SYNC REQUEST [WAIT ms]` on a device: what to send the server.
+    Request(Option<Wait>),
+    /// `SYNC APPLY <answer>` on a device: the server's answer applied.
+    Apply(SyncArg),
+}
+
+/// A `SYNC` statement's `json` argument.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SyncArg {
+    /// A string written in the statement.
+    Text(String),
+    /// Parameter `$n` (1-based).
+    Param(usize),
+}
+
 /// A statement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
@@ -288,6 +319,8 @@ pub enum Statement {
     },
     /// `UNSUBSCRIBE name` or `UNSUBSCRIBE ALL` (`None`).
     Unsubscribe(Option<String>),
+    /// `SYNC …`: a device kept in sync with a server (PLAN.md §M16.7).
+    Sync(Sync),
     /// `TAKE [column, …] FROM queue [LIMIT n] [LEASE interval]`: the next
     /// available tasks, leased (PLAN.md §M16.5 S5).  The expressions as
     /// their text (each a constant or a parameter).

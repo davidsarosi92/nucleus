@@ -1250,6 +1250,33 @@ impl Session {
             )),
             // Live queries: each run at a snapshot of its own, waits with
             // no transaction held (PLAN.md §M16.6 S2).
+            Statement::Sync(_) if self.block.is_some() => Err(Error::active_txn(
+                "SYNC cannot run inside a transaction block",
+            )),
+            Statement::Sync(sync) => {
+                // As the session's identity, each read under a statement's
+                // budget of its own (not the wait), as a live query's.
+                let mut who = (*self.who).clone();
+                who.settings = self.settings.clone();
+                let who = Arc::new(who);
+                self.charge_rate(&who)?;
+                let presented = Arc::clone(&self.presented);
+                let this = &*self;
+                let budget = || this.budget(&who);
+                let now = crate::datetime::from_system(this.kv.wall_clock());
+                crate::datetime::with_now(now, &this.kv, || {
+                    crate::access::with_who(&who, || {
+                        crate::sealed::with_presented(&presented, || {
+                            let ctx = crate::live::Context {
+                                kv: &*this.kv,
+                                reg: &this.registry,
+                                budget: &budget,
+                            };
+                            crate::sync::run(&ctx, sync, params)
+                        })
+                    })
+                })
+            }
             Statement::Subscribe { .. } | Statement::Changes { .. } | Statement::Unsubscribe(_)
                 if self.block.is_some() =>
             {
@@ -1871,6 +1898,8 @@ impl Session {
                 | Statement::Consume { .. }
                 | Statement::Take { .. }
                 | Statement::EndTask { .. }
+                // Sync: a device's reads and writes, data's.
+                | Statement::Sync(_)
                 // Live queries: reads.
                 | Statement::Subscribe { .. }
                 | Statement::Changes { .. }
@@ -2205,6 +2234,9 @@ impl Session {
                 Some(crate::queue::take_columns(txn, queue, columns)?)
             }
             Statement::EndTask { fail: true, .. } => Some(crate::queue::fail_columns()),
+            Statement::Sync(crate::ast::Sync::Exchange(_) | crate::ast::Sync::Request(_)) => {
+                Some(crate::sync::out_columns())
+            }
             Statement::Lint(_) => Some(columns_of(
                 ["rule", "place", "finding", "fix"].map(|c| (c.to_string(), Some(DataType::Text))),
             )),
@@ -2607,6 +2639,9 @@ pub(crate) fn execute_statement(
     crate::stream::refuse_change(&*txn, stmt)?;
     Ok(match stmt {
         // The session's own (no transaction of theirs).
+        Statement::Sync(_) => {
+            return Err(Error::active_txn("SYNC runs as a statement of its own"));
+        }
         Statement::Subscribe { .. } | Statement::Changes { .. } | Statement::Unsubscribe(_) => {
             return Err(Error::active_txn(
                 "SUBSCRIBE, CHANGES and UNSUBSCRIBE run as statements of their own",

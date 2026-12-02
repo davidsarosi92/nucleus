@@ -245,6 +245,7 @@ are marked ✅.
 | D21 | External wire protocols (FIX, ITCH and the like) | ✅ **Adapters, not the core** (2026-11-27): §M16.5 gets an extension point — a module that maps an external wire protocol onto a stream's appends (ingest) or a changefeed's subscription (egress) — and a protocol such as FIX (sessions between trading parties) or ITCH (market data) is an adapter module on it, like §M24's connectors.  So the streams are designed for it from the start: per-stream sequence numbers with gap detection and replay from an offset (what FIX's resend requests and ITCH's rewind need), nanosecond timestamps, a guaranteed order.  nucleus is then the system of record, tick store and analysis behind such a protocol, not the microsecond hot path (matching, feed handling) | in the core (nucleus partly a trading gateway, outside its aim); none (a separate service translates) |
 | D22 | Document query language (§M16) | ✅ **SQL/JSON the core, a filter document a front end compiled to it** (2026-11-27, after a prototype): a MongoDB-style filter (`{"age": {"$gt": 30}, "tags": "vip"}`) compiles to lax SQL/JSON path predicates over `doc` (`doc @? '$ ? (@.age > 30)'`) — the same `Expr`, the same planner, no second language inside.  Its semantics are MongoDB's, which are lax mode's (arrays unwrapped, no comparison across types, a missing field matches `null` and `$ne`), so nucleus adds no rule of its own.  On a collection a path index is multi-valued (its entries unwrap arrays along the path, as every MongoDB index does), so a filter's conditions are served by it.  The filter is everywhere: `ncp` messages, the drivers' `find`, `ncsql`, and in SQL `doc @? json_filter('…')`, folded to a constant when bound.  The prototype, on 22 tasks over 3,000 irregular documents: the filter compiled answered as MongoDB 8 in all 22; the SQL developers and models write (`->>`, `::int`) differed in 12 (5 errors, 7 silently wrong) | SQL/JSON only (the filter syntax only in `--mongo-compat`: the form models and document developers write fluently left out); the filter only on collections (two languages for one table); strict semantics (not what the filter's users expect); an exact path index beside a separate lax one (two notions to learn) |
 | D23 | How a stream is stored and read (§M16.5) | ✅ **A stream is an append-only table whose key the commit gives** (2026-11-27, taken under "the whole of F2" without a question, as recommended): an entry's offset is its stream's next sequence number, assigned by the engine under the commit lock — dense from 1, in commit order, so every snapshot sees a gap-free prefix of the stream and a consumer that read to offset n never later finds an n−1 (an offset taken at write time, as a sequence's, commits out of order and is lost to a consumer already past it: the outbox's known flaw).  Appenders never conflict.  Its columns are declared as a table's, with `offset` and `time` (the commit's, nanoseconds) added; rows only appended, removed only from the head (retention).  A consumer group's offset is a row written in the consumer's transaction, so the work and the offset commit together (exactly once).  A changefeed is such a stream that a table's writes append to in their own transaction — not a reading of the MVCC versions, which would need an index by time over every key and lose what vacuum and the history's retention remove | offsets from a sequence (out of order); FoundationDB's versionstamps (a commit's timestamp and an index: ordered but not dense, so no gap detection, D21); changefeeds from MVCC versions or the WAL (a separate retention and an index by time to build; the WAL's records are physical) |
+| D24 | How devices sync with a server (§M16.7) | ✅ **One `SYNC` exchange, the device's state and the rules in the engine, the network the driver's** (2026-12-02, taken on the user's word to do §M16.7, as recommended): a device's database (§M14.23) holds *shapes* — one table's rows a query selects, read on the server as the device's user, so row-level security decides what it holds — and an *outbox* of its own writes, captured as a changefeed captures them.  The driver asks its local database for a request (`SYNC REQUEST`), runs it on the server (`SYNC $1`) and gives the answer back (`SYNC APPLY $1`): three statements, so every driver and transport carries sync as it is, and the browser's engine needs no network of its own.  The server applies the outbox's writes in one transaction, exactly once per device (Replicache's last mutation id), under the table's rule — the server wins unless the row is as the device saw it, the last writer by hybrid logical clocks, or a module's merge function — and answers, in the same snapshot, each write's outcome with the row as the shape now reads it (Realm's compensating writes) and each shape's changes since the device's position, read as the difference between the shape at that commit and now (time travel, §M14.14); past the history's retention the shape is sent whole | the server keeping each device's copy (memory per device); changes read from changefeeds (a feed per table, and rows that leave a shape by a policy or another table's write are missed); CRDTs for every table (convergence without the server's constraints and policies) |
 
 ---
 
@@ -16103,6 +16104,129 @@ exists.
 converge to the server's state under the chosen rules, with no lost and no
 doubled write, under network-partition and crash tests; and a device sees
 only rows its policies allow.
+
+**Study (2026-12-02, D24).**
+
+- *What exists.*
+  - The engine runs in the process on every device (§M14.23), and the
+    drivers speak to it through a pipe as to a server.
+  - A changefeed's wrap captures every write of a table in its own
+    transaction (§M16.5 S3).
+  - The server reads a query at any commit within the history's
+    retention (`AS OF COMMIT`, §M14.14).
+  - A live query's runner runs a query as a session's user at a snapshot
+    and diffs two results (§M16.6). Its watch wakes a waiter when a commit
+    writes a table.
+- *Prior art.*
+  - ElectricSQL: shapes, meaning one table, a `WHERE` and columns, with
+    an offset to resume from and a refetch when the offset is gone.
+  - PowerSync: a client's upload queue applied by the server, and
+    checkpoints.
+  - Replicache and Zero: a client's mutations numbered, with the server
+    keeping the last one it applied per client, which makes them exactly
+    once.
+  - Realm's flexible sync: subscriptions by query, and *compensating
+    writes*, where a refused write is undone on the device with the
+    server's row.
+  - CouchDB: replication checkpoints.
+  - Firestore: pending writes shown at once (latency compensation).
+  - cr-sqlite: last writer wins by clocks, with tombstones kept for
+    deletes.
+  - Hybrid logical clocks: Kulkarni et al., 2014.
+- *Choice (D24).*
+  - The device's state and the rules are in the engine, and the network
+    belongs to the driver. The driver runs three statements: `SYNC
+    REQUEST` on the device, `SYNC $1` on the server, and `SYNC APPLY $1`
+    on the device.
+  - The server keeps nothing per device but the number of the last write
+    it applied and the refusals not yet acknowledged.
+  - A shape's changes are the difference between the shape read at the
+    device's position and now, so a row that leaves a shape by a policy,
+    a role or another table's write leaves the device too.
+  - The device applies every answer at one snapshot. It applies the
+    outcome of each write, the row as the shape reads it, and the shape's
+    changes, skipping the rows its newer, unsent writes changed. So no
+    row ever goes back to an older value, and each sent write ends with
+    the server's row.
+
+**Steps.**
+
+- **Y1 — the server's shapes:** `SYNC $1` with a request of shapes.
+  - A shape is `SELECT columns FROM t [WHERE …]`. It names one table
+    with a primary key and selects plain columns, the key's included. It
+    has no grouping, ordering or limit, and no volatile function.
+  - The answer is the shape's changes since the request's position, as
+    rows of `(diff, row)`, keyed by the primary key. It is the whole shape
+    (`reset`) at the first request, or when the position is past the
+    history's retention or the table was altered.
+  - The answer also carries the columns and their types, the new
+    position, and the server's clock.
+  - `wait`: with nothing to send, the server waits up to that long for a
+    commit to the tables the shape read.
+  - Rows go as `json`, read back by the column's type.
+  - *Done (2026-12-02).*
+    - `Statement::Sync` holds the forms. `crates/sql/src/sync.rs`
+      handles the server's half: it reads the request, checks a shape's
+      form (`shape_query`), and reads every shape at one snapshot. It
+      reads a shape as the session's user, through the live query's
+      runner (`live::run`, a budget of its own each).
+    - A shape is read again in a transaction `at` the device's
+      position: `SnapshotTooOld`, another table id, or other columns or
+      key there mean a reset. The two results are compared by key.
+    - Waiting uses a write watch over the ranges the reads noted, made
+      after the first quiet read. Its mark starts at the newest
+      assigned commit, so a commit after that read is never missed.
+    - The answer is one `json` value: `position`, `clock` and `shapes`.
+    - Tests (`crates/sql/tests/sync.rs`, 5): changes and moves, a reset
+      by retention and by `ADD COLUMN`, a position from the future, the
+      forms refused, a wait, and row-level security with a policy
+      replaced.
+- **Y2 — the device's writes on the server:**
+  - The request carries the device's id and its writes in order: `seq`,
+    table, `op`, key, `after`, `before`, and its clock. They are applied
+    in one transaction, each under a savepoint, as the device's user.
+  - Each write is applied only if its row is as the device saw it
+    (`before`), which is the default rule: the server wins.
+  - The highest `seq` applied is kept per device and user, in the same
+    transaction. So a write sent again is not applied again, and a
+    refusal is kept until the device acknowledges it.
+  - The answer gives each write's outcome (`applied`, `refused` with its
+    SQLSTATE and message) and the row as its shape now reads it. It does
+    so in the same snapshot as the shapes' changes.
+- **Y3 — the rules:**
+  - `ALTER TABLE t SET (sync_conflict = 'server_wins' |
+    'last_writer_wins' | 'merge:f')`.
+  - Last writer wins: each row keeps its writer's hybrid logical clock,
+    under a reserved index of the table. Every write sets it: a device's
+    to its own clock, any other to the server's. A delete keeps it as a
+    tombstone. A device's write is applied when its `(clock, device)` is
+    the later one.
+  - `merge:f`: on a conflict the module's function `f(before, server,
+    device)` gives the row to write, `NULL` to delete, or an error to
+    refuse.
+- **Y4 — the device:**
+  - `SYNC SHAPE name AS <query>` and `SYNC DROP SHAPE name`. The local
+    table is made from the first answer's columns.
+  - Writes to a shape's table are captured into the outbox in order,
+    with the device's clock, which is `max(now, the server's last clock +
+    1)`. The answers' own writes are not captured.
+  - `SYNC REQUEST [WAIT ms]` gives the request, and `SYNC APPLY $1`
+    applies the answer in one transaction. It keeps refusals in
+    `nc_sync.refused` for the application, and it trims the outbox.
+  - The Rust API: `nucleus_client::sync`.
+- **Y5 — convergence under failures:** a model test.
+  - Several devices write offline and reconnect in any order. Requests
+    and answers are lost or doubled, and devices and the server crash
+    (simulation).
+  - Each device must end as its shape of the server's state under each
+    rule, with no write lost or doubled.
+  - A device holds only the rows its policies allow.
+  - Measured: a round with nothing to send, 1,000 changed rows, a
+    reconnect after 10,000 writes.
+- **Y6 — every embedded edition:**
+  - `sync` helpers in Python, JavaScript (Node and the browser's
+    WebAssembly), Swift and Kotlin, over their remote drivers.
+  - `examples/sync`, the documentation, and the benchmarks.
 
 ### §M17 — Further models ⏸
 

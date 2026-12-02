@@ -124,6 +124,7 @@ pub mod stream;
 pub mod strings;
 pub mod subject_keys;
 pub mod summarize;
+pub mod sync;
 pub mod tokens;
 pub mod topk;
 pub mod types;

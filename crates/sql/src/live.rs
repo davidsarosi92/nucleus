@@ -53,9 +53,9 @@ pub const IN_DATABASE: usize = 10_000;
 /// Rows a subscription's result may hold.
 pub const ROWS: usize = 100_000;
 /// The longest `WAIT`.
-const MOST_WAIT: Duration = Duration::from_secs(3600);
+pub(crate) const MOST_WAIT: Duration = Duration::from_secs(3600);
 /// A wait's slice: between two, a stopping server is noticed.
-const SLICE: Duration = Duration::from_secs(1);
+pub(crate) const SLICE: Duration = Duration::from_secs(1);
 
 /// The functions whose answer changes with time, not with the data: a
 /// live query re-run on commits would not follow them.
@@ -402,11 +402,11 @@ impl Shared {
 }
 
 /// One run of a live query.
-struct Run {
-    at: Timestamp,
-    columns: Vec<OutColumn>,
-    rows: Vec<Row>,
-    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+pub(crate) struct Run {
+    pub(crate) at: Timestamp,
+    pub(crate) columns: Vec<OutColumn>,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) ranges: Vec<(Vec<u8>, Vec<u8>)>,
     /// Its result by row, where it was run over one table's rows.
     rowwise: Option<Rowwise>,
 }
@@ -422,18 +422,18 @@ pub(crate) struct Context<'a> {
 /// What a run runs: the query, its plan's key in the session's catalog
 /// cache, its parameters, its identity, and whether it may be over one
 /// table's rows.
-struct Asked<'a> {
-    stmt: &'a Statement,
-    key: &'a str,
-    params: &'a [Value],
-    who: Option<&'a Arc<Who>>,
-    rowwise: bool,
+pub(crate) struct Asked<'a> {
+    pub(crate) stmt: &'a Statement,
+    pub(crate) key: &'a str,
+    pub(crate) params: &'a [Value],
+    pub(crate) who: Option<&'a Arc<Who>>,
+    pub(crate) rowwise: bool,
 }
 
 /// The query run whole in `txn`'s snapshot, as `asked.who`, under a
 /// budget of its own: its rows, columns, and the key ranges it read —
 /// each table its checks looked at, whole, and the catalog's definitions.
-fn run(cx: &Context<'_>, asked: &Asked<'_>, txn: &mut dyn KvTxn) -> Result<Run> {
+pub(crate) fn run(cx: &Context<'_>, asked: &Asked<'_>, txn: &mut dyn KvTxn) -> Result<Run> {
     crate::metrics::LIVE_RUNS.inc();
     let budget = (cx.budget)()?;
     as_who(asked.who, || {
@@ -591,7 +591,7 @@ fn ranges_of(txn: &dyn KvTxn, tables: &BTreeSet<String>) -> Result<Vec<(Vec<u8>,
 /// Refused: a function whose answer changes with time or by itself
 /// (`now()`, `random()`, `nextval`) — a re-run on commits would not
 /// follow it.
-fn refuse_timed(plan: &Plan) -> Result<()> {
+pub(crate) fn refuse_timed(plan: &Plan) -> Result<()> {
     fn walk(plan: &Plan, bad: &mut Option<String>) {
         plan.for_each_expr(&mut |e| {
             e.walk(&mut |x| match x {
