@@ -1340,6 +1340,10 @@ pub fn restore_test(
             &detail,
         );
         r.at = crate::datetime::from_system(kv.wall_clock());
+        if kv.is_replica() {
+            crate::audit::to_log(&r);
+            return Ok(Some(t));
+        }
         let mut attempt = 0;
         loop {
             let mut txn = kv.begin(TxnOptions::default())?;

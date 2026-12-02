@@ -16604,6 +16604,40 @@ simpler than per-range Raft (§M19), which later replaces it.
     timestamp (each mechanism mutation-checked); R2b the protocol and
     the primary's slots; R2c the replica server; R2d a server pair under
     SQL work.
+    **R2 ✅ (2026-12-02).**  As built (DOCS §9 "Read replicas", §10
+    "Replication"):
+    - Protocol version 11 (`nucleus_wire::replication`): `L` from a
+      superuser; a seed (`Y`, `y`, `Z`), commits (`G`, large ones in `g`
+      parts), heartbeats `h` answered with `p`.
+    - The primary: `nucleus_server::replication::Primary` with slots in
+      `<dir>/replication-slots`, served by `--replication`. The replica:
+      `Replica`, served by `--replica-of`, its position `00 25 00` in
+      each commit it applies. `nc_catalog.replication` on both sides.
+      `Client::replicate` in the Rust client (protocol 11).
+    - Found on the way:
+      - A replica could not log in at all: every login writes an audit
+        record into the database. A replica's audit records now go to
+        the server's log (as a PostgreSQL standby's go to its log).
+      - The maintenance loop's writing tasks (expiry, policies, stream
+        trimming, resumed DDL) and the embedding jobs are skipped on a
+        replica (`Kv::is_replica`).
+      - The connection's halves share one stream, which may be TLS, so
+        the primary's side is one thread. A heartbeat is a request the
+        replica answers, at most 4 outstanding, which is flow control
+        too.
+    - Tests: `crates/server/tests/replication.rs`, every mechanism
+      mutation-checked (the position kept, commit parts, the primary's
+      time, the hold moved by the answers).
+    - Left, with their steps:
+      - Bounding the decoder's memory for a huge transaction (R2's
+        reorder-buffer spill: still open).
+      - Slots' cap and their dropping from SQL (R6).
+      - TLS from the replica to its primary, and a dead primary seen
+        by a timeout rather than TCP (R4/R6).
+      - The LSM routes are not in the log: a replica keeps those
+        tables in its B+tree. Branches are not replicated.
+      - Live queries and `AS OF` on a replica come through the ordinary
+        commit path; a SQL-level test of them is R7's.
   - **R3 — synchronous replication and reading one's writes:**
     `--sync-replicas k`; a commit answered and seen once `k` replicas
     applied it durably; a commit's token, and a replica's wait for it.

@@ -8,6 +8,7 @@
 //! certificate and its key.
 
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::Arc;
 
 use nucleus_kv::{Kv, Options};
@@ -66,6 +67,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut backup_keep = None::<u64>;
     let mut restore_test_every = None::<std::time::Duration>;
     let mut restore_test_dir = None::<String>;
+    // Replication (PLAN.md §M17.5): serving replicas, or being one.
+    let mut replication = false;
+    let mut replica_of = None::<String>;
+    let mut replica_slot = "replica".to_string();
+    let mut replica_user = DEFAULT_USER.to_string();
+    let mut replica_password = std::env::var("NUCLEUS_REPLICA_PASSWORD")
+        .ok()
+        .filter(|p| !p.is_empty());
     let mut rest = args[1..].iter().peekable();
     // An optional address after a flag.
     let addr = |rest: &mut std::iter::Peekable<std::slice::Iter<'_, String>>| match rest.peek() {
@@ -183,6 +192,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
             }
             "--insecure" => insecure = true,
+            "--replication" => replication = true,
+            "--replica-of" => {
+                replica_of = Some(rest.next().ok_or("--replica-of needs host:port")?.clone())
+            }
+            "--replica-slot" => {
+                replica_slot = rest.next().ok_or("--replica-slot needs a name")?.clone()
+            }
+            "--replica-user" => {
+                replica_user = rest.next().ok_or("--replica-user needs a name")?.clone()
+            }
+            "--replica-password" => {
+                replica_password = Some(
+                    rest.next()
+                        .ok_or("--replica-password needs a value")?
+                        .clone(),
+                )
+            }
             "--tls-cert" => tls_cert = Some(rest.next().ok_or("--tls-cert needs a file")?.clone()),
             "--tls-key" => tls_key = Some(rest.next().ok_or("--tls-key needs a file")?.clone()),
             "--oidc-issuer" => {
@@ -373,11 +399,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         trusted_proxies,
         max_connections,
         throttle: Default::default(),
+        replication: None,
     };
     let defaults = Options::default();
+    // A database with slots keeps serving them (its replicas would lose
+    // their place otherwise).
+    if !replication && nucleus_server::replication::Primary::has_slots(Path::new(dir)) {
+        nucleus_platform::log!(
+            "nucleus: the database has replicas' slots ({}): serving replicas as --replication would",
+            nucleus_server::replication::SLOTS_FILE
+        );
+        replication = true;
+    }
     let opts = Options {
         sync,
         wal_minimal,
+        replication,
         cache_bytes: cache_bytes.unwrap_or(defaults.cache_bytes),
         history_time,
         ..defaults
@@ -428,6 +465,61 @@ pub fn run(args: &[String]) -> Result<(), String> {
             db.replayed(),
             opening.elapsed().as_secs_f64()
         );
+    }
+    // A replica: seeded first when new (before anything else touches the
+    // database), then following its primary (PLAN.md §M17.5).
+    let replica = match &replica_of {
+        None => None,
+        Some(primary) => {
+            let (host, port) = match primary.rsplit_once(':') {
+                Some((h, p)) => (
+                    h.trim_matches(['[', ']']).to_string(),
+                    p.parse()
+                        .map_err(|_| format!("--replica-of {primary}: not host:port"))?,
+                ),
+                None => (primary.clone(), nucleus_server::DEFAULT_PORT),
+            };
+            let config = nucleus_server::replication::ReplicaConfig {
+                primary: nucleus_client::Config {
+                    host,
+                    port,
+                    user: replica_user.clone(),
+                    password: replica_password
+                        .clone()
+                        .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
+                    client_name: "nucleus replica".into(),
+                    ..Default::default()
+                },
+                slot: replica_slot.clone(),
+            };
+            let r = nucleus_server::replication::Replica::start(db.clone(), config)
+                .map_err(|e| format!("replica of {primary}: {e}"))?;
+            nucleus_platform::log!(
+                "nucleus: a replica of {primary} (slot {replica_slot}), at commit {}",
+                r.state().applied
+            );
+            Some(r)
+        }
+    };
+    let primary = if replication {
+        Some(
+            nucleus_server::replication::Primary::open(db.clone(), Path::new(dir))
+                .map_err(|e| format!("replication: {e}"))?,
+        )
+    } else {
+        None
+    };
+    nucleus_server::replication::publish(primary.clone(), replica.clone());
+    let config = Config {
+        replication: primary,
+        ..config
+    };
+    if let Some(r) = &replica {
+        let r = Arc::clone(r);
+        std::thread::Builder::new()
+            .name("replica".into())
+            .spawn(move || r.follow())
+            .map_err(|e| e.to_string())?;
     }
     // The handle a stop request checkpoints (issue #17).
     let to_stop = db.clone();
@@ -647,8 +739,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
             nucleus_server::Stop::new(),
         );
     }
-    // The embedding columns' jobs (§M14.22 E4b), off the sessions.
-    nucleus_sql::embedding::serve(Arc::clone(&kv), Arc::clone(&config.registry));
+    // The embedding columns' jobs (§M14.22 E4b), off the sessions — on a
+    // primary: a replica gets the vectors with its primary's commits.
+    if !kv.is_replica() {
+        nucleus_sql::embedding::serve(Arc::clone(&kv), Arc::clone(&config.registry));
+    }
     #[cfg(unix)]
     if let Some(l) = local_listener {
         let (kv, config) = (Arc::clone(&kv), config.clone());

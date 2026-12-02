@@ -2407,6 +2407,7 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 1D <name>` | a property graph: its owner, vertex and edge tables, keys, ends, labels and properties (§M14.34 G4) |
 | `00 1E <name>` | a sequence: its id, owner, type, increment, bounds, start, cache, cycle, `OWNED BY` and version (issue #23) |
 | `00 1F <id u64>` | a sequence's reservation: the furthest value it may have handed out, and whether one was; `00 1F` alone the next sequence id |
+| `00 25 00` | a replica's position in its primary's log, in each commit it applies: version, restart LSN, commit, slot (§9, §M17.5) |
 | `01 <table id> 00000000 <pk>` | the row |
 | `01 <table id> <index id> <index values> [<pk>]` | index entry → encoded pk |
 | `01 <table id> FFFFFFFF <pk> <column u16> <chunk u32>` | a chunk of a value stored out of line |
@@ -9936,6 +9937,68 @@ headless Chrome against a server — login refused and accepted, tables,
 rows, NULLs, two statements, a plan, the linter, an error and its hint,
 a transaction's state, a new table listed, the logout — in CI on Linux.
 
+**Read replicas** (`replication.rs`, PLAN.md §M17.5 R2, D25).
+
+- **Serving replicas.** `nucleus server <dir> --replication` opens the
+  database for replication: `wal_minimal` is off, and spilling
+  transactions hold the log. The server answers `L` (§10) from a
+  superuser's login.
+- **Slots.** Each replica names a slot (`--replica-slot`, default
+  `replica`). A slot holds the primary's log from where its replica
+  reads again, moved by the replica's answers to heartbeats. The slots
+  are kept in `<dir>/replication-slots`: a line each, with the name, the
+  restart LSN and the last commit applied, rewritten (a new file renamed
+  over the old) when one is made and at most once a second as answers
+  come. A restarted primary holds its log for each slot again, and
+  stops holding it as a whole. A database with slots is served as with
+  `--replication` even without the flag. One replica at a time uses a
+  slot (`55006` otherwise).
+- **Gone positions.** A replica whose position the log no longer holds
+  (its slot was dropped, `Primary::drop_slot`, and the log moved on) is
+  told so (`55000`, "seed the replica again"). Slots are not capped yet,
+  so one whose replica never comes back holds the log until it is
+  dropped (§M17.5 R6).
+- **Being a replica.** `nucleus server <dir> --replica-of <host:port>
+  [--replica-slot <name>] [--replica-user <name>] [--replica-password
+  <pw>]` (or `NUCLEUS_REPLICA_PASSWORD`; the user and password default to
+  `nucleus`) makes the server a replica. A new, empty directory is
+  seeded first, before the server listens: the primary's snapshot,
+  written as one commit at the snapshot's timestamp. Then it follows the
+  primary on a thread of its own, reconnecting after a failure (waiting
+  longer each time, up to 5 s).
+- **Applying.** Each commit is applied at the primary's timestamp and
+  time (§5.4), with the replica's position in the primary's log in the
+  same commit (`00 25 00`: the restart LSN, the commit, the slot). A
+  replica that stops or crashes starts again exactly after its last
+  commit; one started on a directory that is not a replica, or follows
+  another slot, is refused.
+- **What a replica does not do.** Its transactions only read, and a
+  write fails with `25006` as on a PostgreSQL standby. It does not run
+  what writes on its own: expiry, storage policies, stream trimming,
+  resumed DDL and the embedding jobs. Its primary's commits bring their
+  results. Its own audit records (logins, refused statements) go to the
+  server's log, `nucleus: audit (replica): …`, since only its primary
+  writes the chain. Its secrets read only with the primary's key files
+  (`--secrets-key`, the keyring) copied to it.
+- **`nc_catalog.replication`.** A row per slot on a primary (`role`
+  `primary`) and one for a replica itself (`role` `replica`). Its
+  columns are the slot, the peer, whether it is connected, the commit
+  applied, the last commit, the lag in commits and in seconds (on a
+  replica: from its last commit's time to the primary's clock when it
+  last heard; `NULL` without commit times), the restart LSN, when it was
+  last heard from, and the error that stopped it.
+
+`crates/server/tests/replication.rs` runs a primary server and a
+replica under SQL work: a large transaction whose commit crosses in
+parts, one rolled back, DDL. At every commit the replica applied, its
+snapshot and commit time are the primary's. The test then stops the
+replica, lets the primary go on, and starts the replica again from
+where it was. The primary lets go of its log behind the replica. A slot
+dropped while its replica was away, with the log moved on, gets the
+replica told to be seeded again. Each mechanism was mutation-checked:
+the position in the replica's commits, the commit parts, the primary's
+time, and the hold moved by the answers.
+
 **MongoDB compatibility** (optional, §M16 Q5): `--mongo-compat` also
 listens for MongoDB's wire protocol (`nucleus_mongo_compat::Mongo`, default
 `127.0.0.1:27017`), with the same credentials (SCRAM-SHA-256), so
@@ -10128,6 +10191,33 @@ wait_stream`); a connection's thread waits, the others go on.  Appending
 and consuming are statements (`INSERT`, `CONSUME`), so they need no
 message of their own.
 
+**Replication** (version 11, PLAN.md §M17.5 R2, D25;
+`nucleus_wire::replication`).  After a login as a superuser, `L` turns
+the connection into a replica's stream. Its body is the slot's name,
+then `0` (seed me) or `1` with the restart LSN and the last commit the
+replica has (`u64` each). From then on only these messages cross it:
+
+- **The seed:** `Y` the snapshot's commit (`u64` timestamp, its time,
+  the restart LSN the commits after it are read from), `y` the
+  snapshot's keys and values in key order (`u32` count, then each key
+  and value as bytes, about 1 MiB a message), then `Z`.
+- **A commit:** `G` with its timestamp, its time, where it ends in the
+  primary's log, where to read again from after it (`u64` each), and its
+  writes (`u32` count, then each key, `u8` 1 and the value or 0 for a
+  delete). A large commit's writes come first in `g` parts of about
+  4 MiB (the count and writes alone), so no frame holds it whole.
+- **Heartbeats:** `h` comes after each batch of commits, and once a
+  second when there are none. It carries the primary's last commit and
+  its clock (µs since the Unix epoch). The replica answers each with
+  `p`: the restart LSN and timestamp of its last commit applied and
+  durable. The primary holds its log from that LSN, and reads the
+  answers once more than 4 are outstanding: a replica that applies
+  slowly slows its stream. One thread serves the stream, since the
+  connection may be TLS.
+
+A time is a `u8` (1: there is one) and a `u64` (µs since the Unix
+epoch). An `E` ends the stream; so does closing the connection.
+
 **Pipelining.**  A client may send Queries without waiting for the
 replies to those before: the server reads and answers them in order,
 each as if sent alone (one that fails does not skip the next; inside a
@@ -10209,7 +10299,9 @@ below.  3 adds tags 12–20, §M14.26's types.  4 proves the password by
 SCRAM-SHA-256 instead of sending it (§M14.25).  5 adds the hint to `E`
 (§8.14).  6 streams results and fetches them in batches (`Q`'s fetch
 size, `S`, `F`, `c`; §M14.11).  7 adds the columnar result format (`B`)
-and `COPY FROM STDIN` (`I`, `d`, `e`, `f`).  An older client gets what
+and `COPY FROM STDIN` (`I`, `d`, `e`, `f`).  8 subject keys (`k`), 9
+requests on documents (`O`), 10 waits on streams (`w`), 11 replication
+(`L`).  An older client gets what
 its version knows — registered types as text before 2; before 3,
 `smallint` and `integer` as `bigint` (tag 2), `real` as a double (tag 3),
 `bytea`, `time`, `char(n)`, `inet`, `cidr` and enums as text — so older
@@ -10267,6 +10359,10 @@ untyped literal would be).
 ## 11. Drivers (`drivers/`)
 
 **Rust:** `nucleus-client` (`crates/client`, no dependencies).
+It speaks protocol version 11: `Client::replicate(slot, start)` turns a
+connection into a replica's `ReplicationStream` (`receive`, `applied`),
+which the server's replicas use (§9 "Read replicas"); the other drivers
+speak 10, which needs nothing of 11.
 `Client::connect(Config)` (defaults: `127.0.0.1:20035`, user, password and
 database `nucleus`), `execute(sql, params) -> Reply` (columns, rows,
 command, count), `rows(sql, params)`, `query(sql, params, Format)` for
@@ -10702,6 +10798,12 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-02 — read replicas (§M17.5 R2):** `nucleus server
+  --replication` serves replicas over protocol version 11, each in a slot
+  that holds its log. `--replica-of` makes a read-only replica, seeded
+  from a snapshot and then following the commits at the primary's
+  timestamps. It resumes where it was, and `nc_catalog.replication`
+  shows both sides (§9, §10).
 - **2026-12-02 — the log decoded into commits (§M17.5 R1, D25):** a
   reader of the WAL beside the writer, a hold kept through checkpoints
   and restarts, the decoder of commits (spilled transactions' intents

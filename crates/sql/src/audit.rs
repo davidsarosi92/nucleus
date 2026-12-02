@@ -216,6 +216,28 @@ impl Record {
     }
 }
 
+/// A record where the chain cannot take it — on a replica, whose
+/// database only its primary writes (PLAN.md §M17.5) — written to the
+/// server's log instead.
+pub fn to_log(r: &Record) {
+    nucleus_platform::log!(
+        "nucleus: audit (replica): {} {} by {} (session user {}){}{}: {}",
+        r.kind,
+        if r.ok { "ok" } else { "refused" },
+        r.user,
+        r.session_user,
+        r.context
+            .client_addr
+            .map_or(String::new(), |a| format!(" from {a}")),
+        if r.code.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", r.code)
+        },
+        r.detail
+    );
+}
+
 /// Appends `r` (its number, previous hash and hash filled in) in `txn`.
 pub fn append(txn: &mut dyn KvTxn, mut r: Record) -> Result<()> {
     let (seq, prev) = match txn.get(&HEAD)? {

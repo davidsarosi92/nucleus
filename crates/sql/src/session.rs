@@ -922,6 +922,12 @@ impl Session {
     /// Appends `record` to the audit log in a transaction of its own (a
     /// refusal, a read, a login), retried on conflicts.
     fn audit_apart(&self, record: crate::audit::Record) -> Result<()> {
+        // A replica's own records cannot join the chain its primary
+        // writes: they go to the server's log (PLAN.md §M17.5).
+        if self.kv.is_replica() {
+            crate::audit::to_log(&record);
+            return Ok(());
+        }
         let mut attempt = 0;
         loop {
             let mut txn = self.kv.begin(TxnOptions::default())?;
@@ -2055,7 +2061,11 @@ impl Session {
                     return Ok(false);
                 }
                 let record = Self::statement_record(&who, stmt, text, &r);
-                if r.is_ok() && !block.mode.read_only.unwrap_or(false) && !who.ceiling.read_only {
+                if r.is_ok()
+                    && !block.mode.read_only.unwrap_or(false)
+                    && !who.ceiling.read_only
+                    && !self.kv.is_replica()
+                {
                     crate::audit::append(txn.as_mut(), record)?;
                 } else {
                     apart = Some(record);
@@ -2099,7 +2109,7 @@ impl Session {
                 crate::audit::begin_statement();
                 if ddl || crate::audit::wanted(txn.as_ref(), &who, &touched)? {
                     let record = Self::statement_record(&who, stmt, text, &r);
-                    if r.is_ok() && !opts.read_only {
+                    if r.is_ok() && !opts.read_only && !self.kv.is_replica() {
                         crate::audit::append(txn.as_mut(), record)?;
                     } else {
                         apart = Some(record);

@@ -80,6 +80,9 @@ usage:
                      [--backup-to <repository> --backup-every <duration>
                       [--backup-full-every <n>] [--backup-keep <n>]
                       [--restore-test-every <duration> [--restore-test-dir <dir>]]]
+                     [--replication] [--replica-of <host:port> [--replica-slot <name>]
+                      [--replica-user <name>] [--replica-password <pw> (or
+                      NUCLEUS_REPLICA_PASSWORD)]]
                                     the server: the nucleus protocol (default
                                     127.0.0.1:20035), and with --pg-compat (the
                                     front end `pg`) also PostgreSQL's (default
@@ -175,7 +178,17 @@ usage:
                                     backups are encrypted with;
                                     --restore-test-every restores the last
                                     backup into --restore-test-dir (default
-                                    <dir>.restore-test) and checks it
+                                    <dir>.restore-test) and checks it;
+                                    --replication serves read replicas
+                                    (a superuser's login; a slot each,
+                                    kept in <dir>/replication-slots,
+                                    holds the log for its replica);
+                                    --replica-of makes this server a
+                                    read-only replica of that primary:
+                                    a new directory seeded from its
+                                    snapshot, then following its commits
+                                    as --replica-user (default nucleus)
+                                    in --replica-slot (default replica)
   nucleus branch <dir> create <name> [--from <branch>] [--at <time> --history <duration>]
                  | list | drop <name> | reset <name>
                                     a local database's branches: a copy made in

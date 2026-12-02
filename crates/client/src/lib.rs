@@ -42,8 +42,9 @@ use nucleus_wire::{
 /// sent; 5: errors carry a hint; 6: results stream, and a [`Cursor`]
 /// fetches them in batches; 7: columnar results, [`Client::batches`]; 8:
 /// subject keys; 9: requests on a collection's documents,
-/// [`Client::collection`]; 10: waiting on a stream, [`Client::stream_of`]).
-pub const PROTOCOL_VERSION: u16 = 10;
+/// [`Client::collection`]; 10: waiting on a stream, [`Client::stream_of`];
+/// 11: replication, [`Client::replicate`]).
+pub const PROTOCOL_VERSION: u16 = 11;
 /// A [`Cursor`]'s batch when none is given: rows the server sends before
 /// it waits for the client.
 pub const DEFAULT_FETCH: u32 = 1000;
@@ -916,6 +917,50 @@ pub struct Client {
     config: Config,
 }
 
+/// A replica's stream of its primary's database ([`Client::replicate`]):
+/// a seed, then the commits, each acknowledged once applied.
+pub struct ReplicationStream {
+    client: Client,
+}
+
+impl fmt::Debug for ReplicationStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplicationStream")
+            .field("server", &self.client.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReplicationStream {
+    /// The next message; the primary's error ends the stream.
+    pub fn receive(&mut self) -> Result<nucleus_wire::replication::Message, Error> {
+        let (kind, body) = self.client.read()?;
+        if kind == b'E' {
+            return Err(Error::Server(Input::new(&body).server_error()?));
+        }
+        nucleus_wire::replication::decode(kind, &body)?.ok_or_else(|| {
+            Error::Protocol(format!(
+                "unexpected message {:?} in replication",
+                kind as char
+            ))
+        })
+    }
+
+    /// Tells the primary what is applied and durable here: the restart
+    /// LSN and timestamp of the last commit.
+    pub fn applied(&mut self, restart: u64, ts: u64) -> Result<(), Error> {
+        self.client.send(
+            nucleus_wire::kind::APPLIED,
+            &nucleus_wire::replication::applied_body(restart, ts),
+        )
+    }
+
+    /// The server's version string.
+    pub fn server_version(&self) -> &str {
+        &self.client.server
+    }
+}
+
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
@@ -1711,6 +1756,28 @@ impl Client {
     /// The configuration it connected with.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Makes this connection a replica's stream of the database (protocol
+    /// version 11; a superuser's login): from a seed, or from where the
+    /// replica stopped, holding the primary's log for `slot`
+    /// (nucleus PLAN.md §M17.5, DOCS §10).
+    pub fn replicate(
+        mut self,
+        slot: &str,
+        start: &nucleus_wire::replication::Start,
+    ) -> Result<ReplicationStream, Error> {
+        if self.version < 11 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}: replication needs 11",
+                self.version
+            )));
+        }
+        self.send(
+            nucleus_wire::kind::REPLICATE,
+            &nucleus_wire::replication::start_body(slot, start),
+        )?;
+        Ok(ReplicationStream { client: self })
     }
 
     /// Says Bye and closes.

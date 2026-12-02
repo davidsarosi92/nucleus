@@ -16,6 +16,7 @@ mod columnar;
 pub mod keyfile;
 pub mod keyring;
 mod native;
+pub mod replication;
 pub mod subject_keyfile;
 pub mod throttle;
 pub mod transport;
@@ -355,6 +356,9 @@ pub struct Config {
     pub max_connections: Option<usize>,
     /// Failed logins, slowed and locked ([`throttle`]).
     pub throttle: Arc<throttle::Throttle>,
+    /// Replicas served ([`replication::Primary`]; `None`: a replica that
+    /// asks is refused).
+    pub replication: Option<Arc<replication::Primary>>,
 }
 
 impl Default for Config {
@@ -381,6 +385,7 @@ impl Config {
             trusted_proxies: Vec::new(),
             max_connections: None,
             throttle: Arc::default(),
+            replication: None,
         }
     }
 
@@ -698,7 +703,9 @@ pub fn maintain_with(
                     nucleus_platform::log!("nucleus-server: sealing again under the new key: {e}");
                 }
             }
-            if tick.is_multiple_of(policies_every) {
+            // What writes on its own: on a primary only (a replica's rows
+            // expire, and its streams trim, by its primary's commits).
+            if tick.is_multiple_of(policies_every) && !kv.is_replica() {
                 let now = nucleus_sql::datetime::from_system(kv.wall_clock());
                 if let Err(e) = nucleus_sql::partition::apply_policies(&kv, None, now) {
                     nucleus_platform::log!("nucleus-server: storage policies: {}", e.message);

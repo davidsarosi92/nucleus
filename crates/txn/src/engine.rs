@@ -41,6 +41,14 @@ use crate::writes::WriteSet;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp(pub(crate) u64);
 
+/// A timestamp another database gave: a replica's primary's
+/// (PLAN.md §M17.5).
+impl From<u64> for Timestamp {
+    fn from(ts: u64) -> Timestamp {
+        Timestamp(ts)
+    }
+}
+
 impl From<Timestamp> for u64 {
     fn from(t: Timestamp) -> u64 {
         t.0
@@ -1390,6 +1398,12 @@ impl Engine {
     /// they were.
     pub fn set_replica(&self, replica: bool) {
         self.inner.replica.store(replica, Ordering::Release);
+    }
+
+    /// Whether it was opened to serve replicas
+    /// ([`EngineOptions::replication`]).
+    pub fn is_replicating(&self) -> bool {
+        self.inner.opts.replication
     }
 
     /// Whether this database is a replica.

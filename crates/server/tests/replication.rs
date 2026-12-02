@@ -1,0 +1,258 @@
+//! Read replicas over the nucleus protocol (PLAN.md §M17.5 R2): a primary
+//! server and a replica seeded from it, under SQL work — a large
+//! transaction whose commit crosses in parts, one rolled back, DDL — then
+//! the replica stopped and started again from where it was, its slot
+//! dropped meanwhile; and at each point the replica's every snapshot is
+//! the primary's.
+
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, TcpListener};
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nucleus_client::{Client, Config};
+use nucleus_kv::{Database, Kv, Options};
+use nucleus_server::replication::{POSITION_KEY, Primary, Replica, ReplicaConfig};
+use nucleus_txn::{Timestamp, TxnOptions};
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("nucleus-replication-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn open(d: &Path, replication: bool) -> Database {
+    Database::open(
+        d.join("db"),
+        Options {
+            replication,
+            history_time: Duration::from_secs(3600),
+            wal_segment_bytes: 1 << 20,
+            ..Options::default()
+        },
+    )
+    .unwrap()
+}
+
+/// A primary server on `d`: its address and its replication side.
+fn primary(d: &Path) -> (SocketAddr, Database, Arc<Primary>) {
+    let db = open(d, true);
+    let p = Primary::open(db.clone(), d).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = nucleus_server::Config {
+        replication: Some(Arc::clone(&p)),
+        ..Default::default()
+    };
+    let kv: Arc<dyn Kv> = Arc::new(db.clone());
+    std::thread::spawn(move || nucleus_server::serve(listener, kv, config));
+    (addr, db, p)
+}
+
+fn client(addr: SocketAddr) -> Config {
+    Config {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        ..Default::default()
+    }
+}
+
+fn sql(c: &mut Client, text: &str) {
+    for r in c.query(text, &[], nucleus_client::Format::Typed).unwrap() {
+        r.unwrap();
+    }
+}
+
+/// The whole database at `at`, but a replica's position.
+fn snapshot(db: &Database, at: Timestamp) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    db.engine()
+        .begin_with(TxnOptions {
+            at: Some(at),
+            read_only: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .scan(Bound::Unbounded, Bound::Unbounded)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|(k, _)| k != POSITION_KEY)
+        .collect()
+}
+
+/// Waits for the replica to have the primary's last commit; that commit.
+fn caught_up(primary: &Database, replica: &Arc<Replica>) -> Timestamp {
+    let last = primary.engine().visible();
+    let started = Instant::now();
+    while replica.state().applied < u64::from(last) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the replica is at {:?}, the primary at {last}",
+            replica.state()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    last
+}
+
+/// Every commit the replica has, snapshot for snapshot the primary's.
+fn same(primary: &Database, replica: &Database, from: u64, to: Timestamp) {
+    for ts in from..=u64::from(to) {
+        let ts = Timestamp::from(ts);
+        assert_eq!(snapshot(replica, ts), snapshot(primary, ts), "at {ts}");
+        assert_eq!(
+            replica.engine().commit_time(ts).unwrap(),
+            primary.engine().commit_time(ts).unwrap(),
+            "at {ts}"
+        );
+    }
+}
+
+fn work(c: &mut Client, round: usize) {
+    sql(
+        c,
+        &format!(
+            "INSERT INTO t SELECT g + {o}, 'r{round}.' || g FROM generate_series(1, 50) g",
+            o = round * 1000
+        ),
+    );
+    sql(
+        c,
+        &format!("UPDATE t SET v = v || '+' WHERE id % 7 = {}", round % 7),
+    );
+    sql(c, &format!("DELETE FROM t WHERE id % 11 = {}", round % 11));
+    // Rolled back: nothing of it anywhere.
+    sql(c, "BEGIN");
+    sql(c, "INSERT INTO t VALUES (-1, 'never')");
+    sql(c, "ROLLBACK");
+}
+
+#[test]
+fn a_replica_follows_its_primary_and_starts_again_where_it_was() {
+    let d = dir("follows");
+    let (addr, pdb, p) = primary(&d.join("p"));
+    let mut c = Client::connect(client(addr)).unwrap();
+    sql(&mut c, "CREATE TABLE t (id bigint PRIMARY KEY, v text)");
+    sql(
+        &mut c,
+        "CREATE TABLE big (id bigint PRIMARY KEY, body text)",
+    );
+    work(&mut c, 0);
+    let config = ReplicaConfig {
+        primary: client(addr),
+        slot: "r1".into(),
+    };
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let r = Replica::start(rdb.clone(), config.clone()).unwrap();
+    let seeded = r.state().applied;
+    let seeded_at = p.slots()[0].restart;
+    let follower = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || r.follow())
+    };
+    // Its writes refused, from SQL as from the engine.
+    {
+        let kv: Arc<dyn Kv> = Arc::new(rdb.clone());
+        let mut s = nucleus_sql::Session::new(kv);
+        let e = s.execute("INSERT INTO t VALUES (99999, 'no')").unwrap_err();
+        assert_eq!(e.code, "25006");
+    }
+    for round in 1..6 {
+        work(&mut c, round);
+    }
+    sql(&mut c, "CREATE INDEX t_v ON t (v)");
+    // A transaction of about 6 MiB: its commit crosses in parts.
+    sql(
+        &mut c,
+        "INSERT INTO big SELECT g, repeat('x', 3000) FROM generate_series(1, 2000) g",
+    );
+    let last = caught_up(&pdb, &r);
+    same(&pdb, &rdb, seeded, last);
+    let slots = p.slots();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].peer.as_deref(), Some("127.0.0.1"));
+    // Its acknowledgements move its hold: the log before it is let go.
+    let started = Instant::now();
+    while p.slots()[0].applied < u64::from(last) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            p.slots()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    pdb.checkpoint().unwrap();
+    assert!(
+        pdb.engine().log_start() > seeded_at,
+        "the log from {} held, the replica at {}",
+        pdb.engine().log_start(),
+        p.slots()[0].restart
+    );
+
+    // Stopped, the primary goes on; started again, it picks up there.
+    r.stop();
+    follower.join().unwrap();
+    drop(r);
+    drop(rdb);
+    for round in 6..9 {
+        work(&mut c, round);
+    }
+    let rdb = open(&rd, false);
+    let r = Replica::start(rdb.clone(), config.clone()).unwrap();
+    let follower = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || r.follow())
+    };
+    let last = caught_up(&pdb, &r);
+    same(&pdb, &rdb, seeded, last);
+    r.stop();
+    follower.join().unwrap();
+    drop(r);
+    drop(rdb);
+
+    // Its slot dropped while it was away, and the log moved on: it is told
+    // to be seeded again, and applies nothing.
+    let started = Instant::now();
+    while p.slots().iter().any(|s| s.peer.is_some()) {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(p.drop_slot("r1").unwrap());
+    for round in 9..15 {
+        work(&mut c, round);
+        sql(
+            &mut c,
+            &format!(
+                "INSERT INTO big SELECT g + {o}, repeat('y', 3000) FROM generate_series(1, 1000) g",
+                o = round * 10_000
+            ),
+        );
+        pdb.checkpoint().unwrap();
+    }
+    let rdb = open(&rd, false);
+    let r = Replica::start(rdb.clone(), config).unwrap();
+    let follower = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || r.follow())
+    };
+    let started = Instant::now();
+    let error = loop {
+        if let Some(e) = r.state().error {
+            break e;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        error.contains("is gone") && error.contains("55000"),
+        "{error}"
+    );
+    assert!(r.state().applied < u64::from(pdb.engine().visible()));
+    r.stop();
+    follower.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

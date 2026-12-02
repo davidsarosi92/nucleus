@@ -12,6 +12,8 @@ nucleus-platform.workspace = true
 nucleus-crypto.workspace = true
 nucleus-sql.workspace = true
 nucleus-wire.workspace = true
+nucleus-txn.workspace = true
+nucleus-client.workspace = true
 
 [dev-dependencies]
 nucleus-platform.workspace = true

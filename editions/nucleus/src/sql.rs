@@ -1185,6 +1185,8 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
             .expect("the embeddings module registers");
         r.add(&nucleus_local_models::LocalModels)
             .expect("the local-models module registers");
+        r.add_view(std::sync::Arc::new(nucleus_server::replication::View))
+            .expect("nc_catalog.replication registers");
         std::sync::Arc::new(r)
     })
     .clone()

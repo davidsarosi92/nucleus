@@ -376,6 +376,34 @@ fn serve(
 
     loop {
         let (kind, body) = read_message(&mut input)?;
+        if kind == nucleus_wire::kind::REPLICATE {
+            // The connection becomes a replica's stream (PLAN.md §M17.5).
+            let refused = if version < 11 {
+                Some(protocol("replication needs protocol version 11"))
+            } else if !session.who().superuser {
+                Some(nucleus_sql::access::denied("replication needs a superuser"))
+            } else {
+                None
+            };
+            match (refused, &config.replication) {
+                (Some(e), _) => out.write_all(&error_msg(&e, version))?,
+                (None, None) => out.write_all(&error_msg(
+                    &Error {
+                        code: "55000",
+                        message: "this server serves no replicas".into(),
+                        hint: Some("start it with --replication".into()),
+                    },
+                    version,
+                ))?,
+                (None, Some(primary)) => {
+                    log("replication", "a replica connected");
+                    let r = primary.serve(&body, &mut input, &mut out, peer);
+                    log("replication", "a replica went");
+                    return r;
+                }
+            }
+            return out.flush();
+        }
         match message(
             &mut session,
             version,

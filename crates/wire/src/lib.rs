@@ -16,8 +16,9 @@ use std::io::{self, Read};
 /// (`S`, `F`, `c`) and a fetch size in `Q`; 7 columnar results (`B`) and
 /// `COPY … FROM STDIN` (`I`, `d`, `e`, `f`); 8 a subject's key presented
 /// or given into its user's keeping (`k`); 9 requests on a collection's
-/// documents (`O`); 10 waiting on a stream (`w`).
-pub const VERSION: u16 = 10;
+/// documents (`O`); 10 waiting on a stream (`w`); 11 replication (`L`:
+/// the connection becomes a replica's stream, [`replication`]).
+pub const VERSION: u16 = 11;
 /// The oldest still spoken.
 pub const MIN_VERSION: u16 = 1;
 /// The largest body a frame may have.
@@ -81,6 +82,23 @@ pub mod kind {
     /// — the stream's newest, past the one given unless the time ran
     /// out; the server waits holding no transaction (PLAN.md §M16.5 S4).
     pub const STREAM_WAIT: u8 = b'w';
+    /// Replicate (client, from version 11; a superuser): the connection
+    /// becomes a replica's stream of the database ([`crate::replication`]).
+    pub const REPLICATE: u8 = b'L';
+    /// A replica's seed begins: the snapshot's commit (server).
+    pub const SEED: u8 = b'Y';
+    /// Keys of the seed's snapshot (server).
+    pub const SEED_KEYS: u8 = b'y';
+    /// The seed's snapshot is whole (server).
+    pub const SEED_END: u8 = b'Z';
+    /// A commit (server).
+    pub const COMMIT: u8 = b'G';
+    /// Writes of the commit to come, more following (server).
+    pub const COMMIT_PART: u8 = b'g';
+    /// The primary is there: its last commit and its clock (server).
+    pub const HEARTBEAT: u8 = b'h';
+    /// What the replica has applied and made durable (client).
+    pub const APPLIED: u8 = b'p';
 }
 
 /// Value and type tags.
@@ -701,5 +719,318 @@ mod tests {
         assert_eq!(columnar::width(tag::NUMERIC, None), 17);
         assert_eq!(columnar::width(tag::EXT, Some("uuid")), 16);
         assert_eq!(columnar::width(tag::TEXT, None), 0);
+    }
+}
+
+/// The replication stream (version 11, PLAN.md §M17.5, D25): after a
+/// login as a superuser, a [`kind::REPLICATE`] makes the connection a
+/// replica's, and from then on only these messages cross it.
+///
+/// - `L` (client): the slot's name, then `0` (seed me) or `1` and where to
+///   read again from (the restart LSN, `u64`) and the last commit had
+///   (`u64`).
+/// - A seed: `Y` the snapshot's commit (`u64` timestamp, its time, the
+///   restart LSN the commits after it start from), `y` its keys and values
+///   in key order (`u32` count, then each key and value as bytes), `Z`.
+/// - `G` a commit: its timestamp, its time, where it ends in the log and
+///   where to read again from after it (`u64` each), its writes (`u32`
+///   count, then each key, `u8` 1 and the value or 0 for a delete).  A
+///   large commit's writes come first in `g` parts (the count and writes
+///   alone), so no frame holds it whole.
+/// - `h` (server, after each batch of commits and once a second when
+///   there are none): the primary's last commit (`u64`) and its clock (µs
+///   since the Unix epoch, `u64`).  The replica answers each with a `p`;
+///   the primary sends at most a few more before reading the answers.
+/// - `p` (client): the restart LSN and the timestamp of the last commit
+///   applied and durable there: the primary holds its log from that LSN.
+/// - An error (`E`) ends the stream; so does closing the connection.
+///
+/// A time is a `u8` (1: there is one) and a `u64` (µs since the Unix
+/// epoch).
+pub mod replication {
+    use super::{Malformed, Reader, kind, put};
+
+    /// Where a replica asks to start.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Start {
+        /// From a snapshot (a seed).
+        Seed,
+        /// From where it stopped: the restart LSN and the last commit it has.
+        Resume {
+            /// Where the primary reads its log again from.
+            restart: u64,
+            /// The last commit the replica has.
+            after: u64,
+        },
+    }
+
+    /// A key's write: its value, `None` a delete.
+    pub type Write = (Vec<u8>, Option<Vec<u8>>);
+
+    /// A message of the stream (the server's side).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Message {
+        /// A seed begins.
+        Seed {
+            /// The snapshot's commit.
+            ts: u64,
+            /// Its time, if the primary keeps commit times.
+            time: Option<u64>,
+            /// Where the commits after it are read from.
+            restart: u64,
+        },
+        /// The snapshot's keys and values, in key order.
+        SeedKeys(Vec<(Vec<u8>, Vec<u8>)>),
+        /// The snapshot is whole.
+        SeedEnd,
+        /// A commit.
+        Commit {
+            /// Its timestamp.
+            ts: u64,
+            /// Its time, if the primary keeps commit times.
+            time: Option<u64>,
+            /// Where it ends in the log.
+            end: u64,
+            /// Where to read again from after it.
+            restart: u64,
+            /// Its writes, by key, ascending.
+            writes: Vec<Write>,
+        },
+        /// Writes of the commit to come (before its [`Message::Commit`]).
+        CommitPart(Vec<Write>),
+        /// The primary's last commit and clock.
+        Heartbeat {
+            /// Its last commit.
+            ts: u64,
+            /// Its clock (µs since the Unix epoch).
+            now: u64,
+        },
+    }
+
+    fn put_time(out: &mut Vec<u8>, time: Option<u64>) {
+        out.push(u8::from(time.is_some()));
+        put::u64(out, time.unwrap_or(0));
+    }
+
+    fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
+        put::u32(out, writes.len() as u32);
+        for (k, v) in writes {
+            put::bytes(out, k);
+            match v {
+                Some(v) => {
+                    out.push(1);
+                    put::bytes(out, v);
+                }
+                None => out.push(0),
+            }
+        }
+    }
+
+    fn writes(r: &mut Reader) -> Result<Vec<Write>, Malformed> {
+        let n = r.u32()? as usize;
+        let mut writes = Vec::with_capacity(n.min(1 << 16));
+        for _ in 0..n {
+            let k = r.bytes()?.to_vec();
+            let v = match r.u8()? {
+                1 => Some(r.bytes()?.to_vec()),
+                0 => None,
+                _ => return Err(Malformed("a replicated write neither put nor delete")),
+            };
+            writes.push((k, v));
+        }
+        Ok(writes)
+    }
+
+    fn time(r: &mut Reader) -> Result<Option<u64>, Malformed> {
+        let has = r.u8()?;
+        let t = r.u64()?;
+        Ok((has == 1).then_some(t))
+    }
+
+    /// The body of a [`kind::REPLICATE`].
+    pub fn start_body(slot: &str, start: &Start) -> Vec<u8> {
+        let mut out = Vec::new();
+        put::str(&mut out, slot);
+        match start {
+            Start::Seed => out.push(0),
+            Start::Resume { restart, after } => {
+                out.push(1);
+                put::u64(&mut out, *restart);
+                put::u64(&mut out, *after);
+            }
+        }
+        out
+    }
+
+    /// A [`kind::REPLICATE`]'s slot and start.
+    pub fn read_start(body: &[u8]) -> Result<(String, Start), Malformed> {
+        let mut r = Reader::new(body);
+        let slot = r.str()?;
+        let start = match r.u8()? {
+            0 => Start::Seed,
+            1 => Start::Resume {
+                restart: r.u64()?,
+                after: r.u64()?,
+            },
+            _ => return Err(Malformed("a replication start neither seed nor resume")),
+        };
+        Ok((slot, start))
+    }
+
+    /// A message's kind and body.
+    pub fn encode(m: &Message) -> (u8, Vec<u8>) {
+        let mut out = Vec::new();
+        let kind = match m {
+            Message::Seed { ts, time, restart } => {
+                put::u64(&mut out, *ts);
+                put_time(&mut out, *time);
+                put::u64(&mut out, *restart);
+                kind::SEED
+            }
+            Message::SeedKeys(pairs) => {
+                put::u32(&mut out, pairs.len() as u32);
+                for (k, v) in pairs {
+                    put::bytes(&mut out, k);
+                    put::bytes(&mut out, v);
+                }
+                kind::SEED_KEYS
+            }
+            Message::SeedEnd => kind::SEED_END,
+            Message::Commit {
+                ts,
+                time,
+                end,
+                restart,
+                writes,
+            } => {
+                put::u64(&mut out, *ts);
+                put_time(&mut out, *time);
+                put::u64(&mut out, *end);
+                put::u64(&mut out, *restart);
+                put_writes(&mut out, writes);
+                kind::COMMIT
+            }
+            Message::CommitPart(writes) => {
+                put_writes(&mut out, writes);
+                kind::COMMIT_PART
+            }
+            Message::Heartbeat { ts, now } => {
+                put::u64(&mut out, *ts);
+                put::u64(&mut out, *now);
+                kind::HEARTBEAT
+            }
+        };
+        (kind, out)
+    }
+
+    /// The message a frame of the stream holds; `None` for a kind that is
+    /// not one (an error, for the caller to read).
+    pub fn decode(kind: u8, body: &[u8]) -> Result<Option<Message>, Malformed> {
+        let mut r = Reader::new(body);
+        let m = match kind {
+            kind::SEED => Message::Seed {
+                ts: r.u64()?,
+                time: time(&mut r)?,
+                restart: r.u64()?,
+            },
+            kind::SEED_KEYS => {
+                let n = r.u32()? as usize;
+                let mut pairs = Vec::with_capacity(n.min(1 << 16));
+                for _ in 0..n {
+                    let k = r.bytes()?.to_vec();
+                    let v = r.bytes()?.to_vec();
+                    pairs.push((k, v));
+                }
+                Message::SeedKeys(pairs)
+            }
+            kind::SEED_END => Message::SeedEnd,
+            kind::COMMIT => {
+                let ts = r.u64()?;
+                let time = time(&mut r)?;
+                let end = r.u64()?;
+                let restart = r.u64()?;
+                let writes = writes(&mut r)?;
+                Message::Commit {
+                    ts,
+                    time,
+                    end,
+                    restart,
+                    writes,
+                }
+            }
+            kind::COMMIT_PART => Message::CommitPart(writes(&mut r)?),
+            kind::HEARTBEAT => Message::Heartbeat {
+                ts: r.u64()?,
+                now: r.u64()?,
+            },
+            _ => return Ok(None),
+        };
+        if !r.is_empty() {
+            return Err(Malformed("a replication message longer than its fields"));
+        }
+        Ok(Some(m))
+    }
+
+    /// The body of a [`kind::APPLIED`].
+    pub fn applied_body(restart: u64, ts: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        put::u64(&mut out, restart);
+        put::u64(&mut out, ts);
+        out
+    }
+
+    /// A [`kind::APPLIED`]'s restart LSN and timestamp.
+    pub fn read_applied(body: &[u8]) -> Result<(u64, u64), Malformed> {
+        let mut r = Reader::new(body);
+        Ok((r.u64()?, r.u64()?))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn messages_round_trip() {
+            let all = [
+                Message::Seed {
+                    ts: 7,
+                    time: Some(9),
+                    restart: 11,
+                },
+                Message::Seed {
+                    ts: 7,
+                    time: None,
+                    restart: 11,
+                },
+                Message::SeedKeys(vec![(b"a".to_vec(), b"1".to_vec()), (vec![], vec![0])]),
+                Message::SeedEnd,
+                Message::Commit {
+                    ts: 8,
+                    time: None,
+                    end: 100,
+                    restart: 90,
+                    writes: vec![(b"a".to_vec(), Some(b"x".to_vec())), (b"b".to_vec(), None)],
+                },
+                Message::CommitPart(vec![(b"c".to_vec(), None)]),
+                Message::Heartbeat { ts: 8, now: 12 },
+            ];
+            for m in all {
+                let (k, b) = encode(&m);
+                assert_eq!(decode(k, &b).unwrap(), Some(m.clone()));
+                if !b.is_empty() {
+                    assert!(decode(k, &b[..b.len() - 1]).is_err());
+                }
+            }
+            for s in [
+                Start::Seed,
+                Start::Resume {
+                    restart: 5,
+                    after: 6,
+                },
+            ] {
+                assert_eq!(read_start(&start_body("r1", &s)).unwrap(), ("r1".into(), s));
+            }
+            assert_eq!(read_applied(&applied_body(3, 4)).unwrap(), (3, 4));
+        }
     }
 }

@@ -328,6 +328,13 @@ pub trait Kv: Send + Sync {
     /// Starts a transaction.
     fn begin(&self, opts: TxnOptions) -> Result<Box<dyn KvTxn>>;
 
+    /// Whether this database is a replica, whose transactions only read
+    /// (PLAN.md §M17.5): what writes on its own (expiry, policies, jobs)
+    /// does not run there.
+    fn is_replica(&self) -> bool {
+        false
+    }
+
     /// Wall-clock time as the implementation keeps it — the local one's
     /// platform clock; a distributed one answers from its hybrid logical
     /// clock.  Layers above read the time only here (principle 4), so a
@@ -1478,6 +1485,10 @@ impl Database {
 }
 
 impl Kv for Database {
+    fn is_replica(&self) -> bool {
+        self.engine.is_replica()
+    }
+
     fn branch_name(&self) -> String {
         self.engine.branch_info().name.clone()
     }
