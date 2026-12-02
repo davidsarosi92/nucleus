@@ -289,6 +289,12 @@ impl<'a> CallContext<'a> {
     }
 }
 
+/// Unless the statement's role is a superuser, `42501` (`what` needs
+/// one): for functions that administer the server.
+pub fn require_superuser(what: &str) -> Result<()> {
+    crate::access::require_superuser(what)
+}
+
 /// Whether a function's result depends only on its arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Volatility {

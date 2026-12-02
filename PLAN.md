@@ -306,7 +306,7 @@ are marked ✅.
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
-| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts |
+| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote` |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
@@ -16694,6 +16694,39 @@ simpler than per-range Raft (§M19), which later replaces it.
     older epoch's stream, a primary stepping down on a newer one; an old
     primary following again (or from a snapshot, past the fork); a
     witness (`nucleus witness`) and leases for automatic promotion.
+    Parts: **R4a** epochs, `nucleus promote`, stepping down, the fork
+    checked; **R4b** the other replicas of the old primary (and the old
+    primary itself, when not past the fork) following the new one from
+    their last commit, without a seed; **R4c** a witness and leases for
+    automatic promotion; **R4d** a failover under load, checked.
+    **R4a ✅ (2026-12-02).**  As built (DOCS §9 "Failover"):
+    - The epochs are in the database (`00 25 01`: each epoch after the
+      first and the last commit before it), written by the promotion's
+      commit together with the deletion of the replica's position, so
+      replicas have them and a seed copies them.
+    - `Replica::promote` / `nc_promote()` / `nucleus promote`: it stops
+      following, takes writes, starts the next epoch. A replica's server
+      opens its database with the whole log and its replication side
+      ready (`--replica-of` implies `--replication`), so once promoted it
+      serves replicas; before, it refuses them.
+    - `L` carries the replica's epoch (`Y` and `h` the primary's). A
+      primary of an older epoch steps down (its transactions read only)
+      and serves nothing; a replica past the fork of the epoch after its
+      own is told to be seeded again; a slot new to a primary refuses a
+      resume (the restart LSN is in another server's log — R2 would have
+      read it in this one's).
+    - Not taken from the step's words: the replica's own check of the
+      primary's epoch. The primary knows both epochs (the replica sends
+      its own in `L`) and refuses there; on the replica's side the check
+      could not be reached by any primary of this code, so it could not
+      be tested, and was left out.
+    - Tests: `a_promoted_replica_is_the_primary_of_a_new_epoch` in
+      `crates/server/tests/replication.rs` (the old primary writing after
+      the fork, a sibling replica refused before and past the fork, the
+      old primary stepping down); ten mutants, all killed. `nucleus
+      promote` tried against two real servers.
+    - Left: R4b–R4d; the promoted server starts the embedding jobs only
+      after a restart (they start with the server on a primary).
   - **R5 — clients:** several hosts, where to send what (`target`:
     primary, any, prefer a replica), reconnecting after a failover, a
     commit's token waited for — in the Rust client and every driver.

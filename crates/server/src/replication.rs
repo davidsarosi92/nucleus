@@ -14,6 +14,13 @@
 //!   primary at the primary's timestamp, with where it is in the
 //!   primary's log (`00 25 00`) in the same commit — so a replica that
 //!   stops, or crashes, starts again exactly after its last commit.
+//! - **Failover** (R4): [`Replica::promote`] makes a replica the primary
+//!   of a new **epoch**, kept in the database (`00 25 01`: each epoch and
+//!   the last commit before it, its fork) and so replicated with it.  A
+//!   replica names its epoch when it asks to follow: a primary of an
+//!   older one steps down (it was replaced) and serves it nothing; one
+//!   whose last commit is past the fork of the epoch after its own is
+//!   told to be seeded again.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, Read, Write};
@@ -35,6 +42,71 @@ pub const SLOTS_FILE: &str = "replication-slots";
 /// (`00 25 00`): version 1, the restart LSN, the commit's timestamp (`u64`
 /// little-endian each), the slot's name.
 pub const POSITION_KEY: &[u8] = &[0x00, 0x25, 0x00];
+
+/// The database's epochs (`00 25 01`): version 1, then for each epoch
+/// after the first (0) its number and the last commit before it — where
+/// its history forks from the epoch before (`u64` little-endian each).
+/// Written by a promotion ([`Replica::promote`]), in the database, so
+/// replicas have it.
+pub const EPOCHS_KEY: &[u8] = &[0x00, 0x25, 0x01];
+
+fn epochs_value(epochs: &[(u64, u64)]) -> Vec<u8> {
+    let mut v = vec![1];
+    for (e, fork) in epochs {
+        v.extend_from_slice(&e.to_le_bytes());
+        v.extend_from_slice(&fork.to_le_bytes());
+    }
+    v
+}
+
+fn read_epochs(v: &[u8]) -> Result<Vec<(u64, u64)>, String> {
+    if v.first() != Some(&1) || !(v.len() - 1).is_multiple_of(16) {
+        return Err("the database's epochs are unreadable".into());
+    }
+    Ok(v[1..]
+        .chunks(16)
+        .map(|c| {
+            (
+                u64::from_le_bytes(c[..8].try_into().unwrap_or_default()),
+                u64::from_le_bytes(c[8..].try_into().unwrap_or_default()),
+            )
+        })
+        .collect())
+}
+
+/// The epochs `txn` sees (none: the first, 0).
+fn epochs_in(txn: &nucleus_txn::Transaction) -> Result<Vec<(u64, u64)>, String> {
+    match txn.get(EPOCHS_KEY).map_err(|e| e.to_string())? {
+        None => Ok(Vec::new()),
+        Some(v) => read_epochs(&v),
+    }
+}
+
+/// The newest of `epochs`.
+fn epoch_of(epochs: &[(u64, u64)]) -> u64 {
+    epochs.last().map_or(0, |e| e.0)
+}
+
+/// The database's epochs, as its last commit has them.
+pub fn epochs(db: &Database) -> Result<Vec<(u64, u64)>, String> {
+    let t = db
+        .engine()
+        .begin_with(TxnOptions {
+            read_only: true,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    epochs_in(&t)
+}
+
+/// Where the history of a replica of epoch `theirs` forks from `ours`:
+/// the last commit before the first epoch after `theirs` (none: the same
+/// history).
+fn fork_after(ours: &[(u64, u64)], theirs: u64) -> Option<u64> {
+    ours.iter()
+        .find(|(e, _)| *e > theirs)
+        .map(|(_, fork)| *fork)
+}
 
 /// A commit's writes go in parts of about this many bytes.
 const PART_BYTES: usize = 4 << 20;
@@ -271,14 +343,15 @@ impl Primary {
     }
 
     /// The slot `name` for a replica at `peer` (made if new), or why not.
-    fn take_slot(&self, name: &str, peer: &str) -> Result<u64, (&'static str, String)> {
+    /// The slot's id, and whether it is new.
+    fn take_slot(&self, name: &str, peer: &str) -> Result<(u64, bool), (&'static str, String)> {
         let mut slots = lock(&self.slots);
         if let Some(s) = slots.by_name.get_mut(name) {
             if s.peer.is_some() {
                 return Err(("55006", format!("slot {name} is in use by another replica")));
             }
             s.peer = Some(peer.to_string());
-            return Ok(s.id);
+            return Ok((s.id, false));
         }
         let id = slots.by_name.values().map(|s| s.id).max().unwrap_or(0) + 1;
         slots.by_name.insert(
@@ -293,7 +366,7 @@ impl Primary {
                 acked_at: None,
             },
         );
-        Ok(id)
+        Ok((id, true))
     }
 
     fn release(&self, name: &str) {
@@ -334,23 +407,44 @@ impl Primary {
             ))?;
             return out.flush();
         }
+        if self.db.engine().is_replica() {
+            out.write_all(&error_frame(
+                "55000",
+                "this server is a replica (or a primary that stepped down): it serves no replicas",
+                "follow its primary, or promote it",
+            ))?;
+            return out.flush();
+        }
         let peer = peer.map_or_else(|| "local".to_string(), |p| p.to_string());
-        let id = match self.take_slot(&name, &peer) {
-            Ok(id) => id,
+        let (id, new) = match self.take_slot(&name, &peer) {
+            Ok(v) => v,
             Err((code, message)) => {
                 out.write_all(&error_frame(code, &message, ""))?;
                 return out.flush();
             }
         };
-        let r = self.stream(&name, id, start, input, out);
+        let r = self.stream(&name, id, new, start, input, out);
         self.release(&name);
         r
+    }
+
+    /// This database's epochs, or an error frame sent.
+    fn my_epochs<W: Write>(&self, out: &mut W) -> io::Result<Option<Vec<(u64, u64)>>> {
+        match epochs(&self.db) {
+            Ok(e) => Ok(Some(e)),
+            Err(e) => {
+                out.write_all(&error_frame("XX000", &e, ""))?;
+                out.flush()?;
+                Ok(None)
+            }
+        }
     }
 
     fn stream<R, W>(
         self: &Arc<Self>,
         name: &str,
         id: u64,
+        new: bool,
         start: Start,
         input: &mut BufReader<R>,
         out: &mut W,
@@ -360,6 +454,9 @@ impl Primary {
         W: Write,
     {
         let engine = self.db.engine();
+        let Some(ours) = self.my_epochs(out)? else {
+            return Ok(());
+        };
         let failed = |out: &mut W, code: &str, message: String, hint: &str| {
             out.write_all(&error_frame(code, &message, hint))?;
             out.flush()
@@ -386,16 +483,61 @@ impl Primary {
                     }
                     self.save(&mut slots)?;
                 }
-                self.seed(s, l, out)?;
+                self.seed(s, l, epoch_of(&ours), out)?;
                 engine.read_commits(l, s)
             }
-            Start::Resume { restart, after } => {
+            Start::Resume {
+                restart,
+                after,
+                epoch,
+            } => {
                 if !self.db.engine().is_replicating() {
                     return failed(
                         out,
                         "55000",
                         "this database serves no replicas".into(),
                         "start the server with --replication",
+                    );
+                }
+                if epoch > epoch_of(&ours) {
+                    // Replaced: a replica of a newer primary came here.
+                    // Writes taken now would be lost (PLAN.md §M17.5 R4).
+                    engine.set_replica(true);
+                    crate::log!(
+                        "nucleus: replication: a replica of epoch {epoch} came (slot {name}); this primary, of epoch {}, was replaced and takes no more writes",
+                        epoch_of(&ours)
+                    );
+                    return failed(
+                        out,
+                        "55000",
+                        format!(
+                            "this primary is of epoch {}, older than the replica's {epoch}: it was replaced and steps down",
+                            epoch_of(&ours)
+                        ),
+                        "follow the primary of the newer epoch",
+                    );
+                }
+                if let Some(fork) = fork_after(&ours, epoch)
+                    && after > fork
+                {
+                    return failed(
+                        out,
+                        "55000",
+                        format!(
+                            "the replica has commit {after}, past where epoch {epoch}'s history forks from this primary's ({fork})"
+                        ),
+                        "seed the replica again",
+                    );
+                }
+                if new {
+                    // Its restart point is in another server's log.
+                    return failed(
+                        out,
+                        "55000",
+                        format!(
+                            "slot {name} is new here: the log from where it reads again is gone"
+                        ),
+                        "seed the replica again",
                     );
                 }
                 if after > u64::from(engine.last_commit()) {
@@ -474,6 +616,7 @@ impl Primary {
             let (k, b) = wire::encode(&Message::Heartbeat {
                 ts: engine.last_commit().into(),
                 now: micros(SystemTime::now()),
+                epoch: epoch_of(&ours),
             });
             out.write_all(&frame(k, &b))?;
             out.flush()?;
@@ -509,13 +652,14 @@ impl Primary {
     }
 
     /// The snapshot of `s` as a seed (`Y`, `y`…, `Z`).
-    fn seed<W: Write>(&self, s: Timestamp, l: u64, out: &mut W) -> io::Result<()> {
+    fn seed<W: Write>(&self, s: Timestamp, l: u64, epoch: u64, out: &mut W) -> io::Result<()> {
         let engine = self.db.engine();
         let to_io = |e: nucleus_txn::Error| io::Error::other(e.to_string());
         let (k, b) = wire::encode(&Message::Seed {
             ts: s.into(),
             time: engine.commit_time(s).map_err(to_io)?,
             restart: l,
+            epoch,
         });
         out.write_all(&frame(k, &b))?;
         let txn = engine.begin_seed(s).map_err(to_io)?;
@@ -602,6 +746,9 @@ pub struct ReplicaState {
     pub heard_at: Option<u64>,
     /// Why it is not following, if it is not.
     pub error: Option<String>,
+    /// The epoch it became the primary of, once promoted
+    /// ([`Replica::promote`]).
+    pub promoted: Option<u64>,
 }
 
 /// A replica's side: a database that follows its primary.
@@ -730,7 +877,9 @@ impl Replica {
     fn seed(self: &Arc<Self>) -> Result<(), String> {
         let mut stream = self.connect(&Start::Seed)?;
         let (ts, time, restart) = match stream.receive().map_err(client_error)? {
-            Message::Seed { ts, time, restart } => (ts, time, restart),
+            Message::Seed {
+                ts, time, restart, ..
+            } => (ts, time, restart),
             other => return Err(format!("the primary sent {other:?} for a seed")),
         };
         let engine = self.db.engine();
@@ -821,7 +970,12 @@ impl Replica {
                 let (restart, after, _) = self
                     .position()?
                     .ok_or_else(|| "the replica has no position".to_string())?;
-                let mut stream = self.connect(&Start::Resume { restart, after })?;
+                let epoch = epoch_of(&epochs(&self.db)?);
+                let mut stream = self.connect(&Start::Resume {
+                    restart,
+                    after,
+                    epoch,
+                })?;
                 wait = Duration::from_millis(100);
                 self.apply(&mut stream)
             })();
@@ -833,6 +987,57 @@ impl Replica {
                 return;
             }
             wait = (wait * 2).min(Duration::from_secs(5));
+        }
+    }
+
+    /// Makes this replica the primary (`nucleus promote`, PLAN.md §M17.5
+    /// R4): it stops following, takes writes, and starts a new epoch whose
+    /// history forks from its old primary's after its last commit
+    /// ([`EPOCHS_KEY`]; its position is deleted in the same commit).  Its
+    /// old primary must not take writes any more — stopped, or stepping
+    /// down once a replica of the new epoch reaches it: what it commits
+    /// after the fork is not here.  Its replicas (the other replicas of
+    /// the old primary) follow it after being seeded from it.  The new
+    /// epoch.
+    pub fn promote(&self) -> Result<u64, String> {
+        if lock(&self.state).promoted.is_some() {
+            return Err("this server was promoted already".into());
+        }
+        self.stop();
+        let until = Instant::now() + Duration::from_secs(10);
+        while lock(&self.state).connected {
+            if Instant::now() >= until {
+                return Err("the replica did not stop following within 10 s".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let engine = self.db.engine();
+        engine.set_replica(false);
+        let r = (|| {
+            let mut t = engine.begin();
+            let mut history = epochs_in(&t)?;
+            let epoch = epoch_of(&history) + 1;
+            let fork = u64::from(engine.last_commit());
+            history.push((epoch, fork));
+            t.put(EPOCHS_KEY, &epochs_value(&history))
+                .map_err(|e| e.to_string())?;
+            t.delete(POSITION_KEY).map_err(|e| e.to_string())?;
+            t.commit().map_err(|e| e.to_string())?;
+            Ok::<_, String>(epoch)
+        })();
+        match r {
+            Ok(epoch) => {
+                lock(&self.state).promoted = Some(epoch);
+                crate::log!(
+                    "nucleus: promoted: the primary of epoch {epoch} (slot {} left)",
+                    self.config.slot
+                );
+                Ok(epoch)
+            }
+            Err(e) => {
+                engine.set_replica(true);
+                Err(format!("promoting: {e}"))
+            }
         }
     }
 
@@ -882,7 +1087,7 @@ impl Replica {
                     drop(s);
                     at = (restart, ts);
                 }
-                Message::Heartbeat { ts, now } => {
+                Message::Heartbeat { ts, now, .. } => {
                     let mut s = lock(&self.state);
                     s.primary_last = s.primary_last.max(ts);
                     s.primary_now = Some(now);
@@ -949,6 +1154,7 @@ impl nucleus_sql::ext::CatalogView for View {
             ("restart_lsn", T::BigInt),
             ("heard_at", T::TimestampTz),
             ("error", T::Text),
+            ("epoch", T::BigInt),
         ]
         .into_iter()
         .map(|(n, t)| (n.to_string(), t))
@@ -974,6 +1180,13 @@ impl nucleus_sql::ext::CatalogView for View {
         let mut rows = Vec::new();
         if let Some(p) = primary {
             let last = u64::from(p.db.engine().visible());
+            let epoch = epochs(&p.db).map_or(V::Null, |e| int(epoch_of(&e)));
+            // (A primary that stepped down keeps its slots, unserved.)
+            let role = if p.db.engine().is_replica() {
+                "stepped down"
+            } else {
+                "primary"
+            };
             for s in p.slots() {
                 let behind = last.saturating_sub(s.applied);
                 let lag = match (behind, s.acked_at) {
@@ -982,7 +1195,7 @@ impl nucleus_sql::ext::CatalogView for View {
                     (_, None) => V::Null,
                 };
                 rows.push(vec![
-                    V::Text("primary".into()),
+                    V::Text(role.into()),
                     V::Text(s.name.clone()),
                     text(s.peer.clone()),
                     V::Bool(s.peer.is_some()),
@@ -993,10 +1206,11 @@ impl nucleus_sql::ext::CatalogView for View {
                     int(s.restart),
                     tstz(s.acked_at.map(micros)),
                     V::Null,
+                    epoch.clone(),
                 ]);
             }
         }
-        if let Some(r) = replica {
+        if let Some(r) = replica.filter(|r| r.state().promoted.is_none()) {
             let s = r.state();
             let behind = s.primary_last.saturating_sub(s.applied);
             let lag = match (behind, s.applied_time, s.primary_now) {
@@ -1017,8 +1231,50 @@ impl nucleus_sql::ext::CatalogView for View {
                 V::Null,
                 tstz(s.heard_at),
                 text(s.error),
+                epochs(&r.db).map_or(V::Null, |e| int(epoch_of(&e))),
             ]);
         }
         Ok(rows)
+    }
+}
+
+/// `nc_promote()`: makes this server, a replica, the primary of a new
+/// epoch ([`Replica::promote`]); the epoch.  A superuser's.
+pub struct Promote;
+
+impl nucleus_sql::ext::ScalarFunction for Promote {
+    fn name(&self) -> &str {
+        "nc_promote"
+    }
+
+    fn arity(&self) -> std::ops::RangeInclusive<usize> {
+        0..=0
+    }
+
+    fn resolve(
+        &self,
+        _: &[nucleus_sql::ext::ArgInfo],
+    ) -> nucleus_sql::Result<nucleus_sql::ext::Signature> {
+        Ok(nucleus_sql::ext::Signature::new(
+            vec![],
+            nucleus_sql::ext::Returns::Type(Some(nucleus_sql::DataType::BigInt)),
+        ))
+    }
+
+    fn call(
+        &self,
+        _: &nucleus_sql::ext::CallContext<'_>,
+        _: &[nucleus_sql::Value],
+    ) -> nucleus_sql::Result<nucleus_sql::Value> {
+        nucleus_sql::ext::require_superuser("nc_promote()")?;
+        let Some(r) = lock(&PUBLISHED).1.clone() else {
+            return Err(nucleus_sql::Error::prerequisite(
+                "this server is not a replica: there is nothing to promote",
+            ));
+        };
+        let epoch = r.promote().map_err(nucleus_sql::Error::prerequisite)?;
+        Ok(nucleus_sql::Value::Int(
+            i64::try_from(epoch).unwrap_or(i64::MAX),
+        ))
     }
 }

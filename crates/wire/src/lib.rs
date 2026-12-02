@@ -761,6 +761,9 @@ pub mod replication {
             restart: u64,
             /// The last commit the replica has.
             after: u64,
+            /// The newest epoch it knows (§M17.5 R4: a primary of an older
+            /// one was replaced).
+            epoch: u64,
         },
     }
 
@@ -778,6 +781,8 @@ pub mod replication {
             time: Option<u64>,
             /// Where the commits after it are read from.
             restart: u64,
+            /// The primary's epoch.
+            epoch: u64,
         },
         /// The snapshot's keys and values, in key order.
         SeedKeys(Vec<(Vec<u8>, Vec<u8>)>),
@@ -804,6 +809,8 @@ pub mod replication {
             ts: u64,
             /// Its clock (µs since the Unix epoch).
             now: u64,
+            /// Its epoch.
+            epoch: u64,
         },
     }
 
@@ -853,10 +860,15 @@ pub mod replication {
         put::str(&mut out, slot);
         match start {
             Start::Seed => out.push(0),
-            Start::Resume { restart, after } => {
+            Start::Resume {
+                restart,
+                after,
+                epoch,
+            } => {
                 out.push(1);
                 put::u64(&mut out, *restart);
                 put::u64(&mut out, *after);
+                put::u64(&mut out, *epoch);
             }
         }
         out
@@ -871,6 +883,7 @@ pub mod replication {
             1 => Start::Resume {
                 restart: r.u64()?,
                 after: r.u64()?,
+                epoch: r.u64()?,
             },
             _ => return Err(Malformed("a replication start neither seed nor resume")),
         };
@@ -881,10 +894,16 @@ pub mod replication {
     pub fn encode(m: &Message) -> (u8, Vec<u8>) {
         let mut out = Vec::new();
         let kind = match m {
-            Message::Seed { ts, time, restart } => {
+            Message::Seed {
+                ts,
+                time,
+                restart,
+                epoch,
+            } => {
                 put::u64(&mut out, *ts);
                 put_time(&mut out, *time);
                 put::u64(&mut out, *restart);
+                put::u64(&mut out, *epoch);
                 kind::SEED
             }
             Message::SeedKeys(pairs) => {
@@ -914,9 +933,10 @@ pub mod replication {
                 put_writes(&mut out, writes);
                 kind::COMMIT_PART
             }
-            Message::Heartbeat { ts, now } => {
+            Message::Heartbeat { ts, now, epoch } => {
                 put::u64(&mut out, *ts);
                 put::u64(&mut out, *now);
+                put::u64(&mut out, *epoch);
                 kind::HEARTBEAT
             }
         };
@@ -932,6 +952,7 @@ pub mod replication {
                 ts: r.u64()?,
                 time: time(&mut r)?,
                 restart: r.u64()?,
+                epoch: r.u64()?,
             },
             kind::SEED_KEYS => {
                 let n = r.u32()? as usize;
@@ -962,6 +983,7 @@ pub mod replication {
             kind::HEARTBEAT => Message::Heartbeat {
                 ts: r.u64()?,
                 now: r.u64()?,
+                epoch: r.u64()?,
             },
             _ => return Ok(None),
         };
@@ -996,11 +1018,13 @@ pub mod replication {
                     ts: 7,
                     time: Some(9),
                     restart: 11,
+                    epoch: 2,
                 },
                 Message::Seed {
                     ts: 7,
                     time: None,
                     restart: 11,
+                    epoch: 0,
                 },
                 Message::SeedKeys(vec![(b"a".to_vec(), b"1".to_vec()), (vec![], vec![0])]),
                 Message::SeedEnd,
@@ -1012,7 +1036,11 @@ pub mod replication {
                     writes: vec![(b"a".to_vec(), Some(b"x".to_vec())), (b"b".to_vec(), None)],
                 },
                 Message::CommitPart(vec![(b"c".to_vec(), None)]),
-                Message::Heartbeat { ts: 8, now: 12 },
+                Message::Heartbeat {
+                    ts: 8,
+                    now: 12,
+                    epoch: 3,
+                },
             ];
             for m in all {
                 let (k, b) = encode(&m);
@@ -1026,6 +1054,7 @@ pub mod replication {
                 Start::Resume {
                     restart: 5,
                     after: 6,
+                    epoch: 1,
                 },
             ] {
                 assert_eq!(read_start(&start_body("r1", &s)).unwrap(), ("r1".into(), s));

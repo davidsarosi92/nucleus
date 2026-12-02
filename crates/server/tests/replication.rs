@@ -462,3 +462,186 @@ fn a_synchronous_commit_returns_once_its_replica_has_it() {
     follower.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A server on `db` serving replicas from `d`.
+fn serve(db: &Database, d: &Path) -> (SocketAddr, Arc<Primary>) {
+    let p = Primary::open(db.clone(), d).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = nucleus_server::Config {
+        replication: Some(Arc::clone(&p)),
+        ..Default::default()
+    };
+    let kv: Arc<dyn Kv> = Arc::new(db.clone());
+    std::thread::spawn(move || nucleus_server::serve(listener, kv, config));
+    (addr, p)
+}
+
+fn following(
+    db: &Database,
+    addr: SocketAddr,
+    slot: &str,
+) -> (Arc<Replica>, std::thread::JoinHandle<()>) {
+    let r = Replica::start(
+        db.clone(),
+        ReplicaConfig {
+            primary: client(addr),
+            slot: slot.into(),
+        },
+    )
+    .unwrap();
+    let f = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || r.follow())
+    };
+    (r, f)
+}
+
+/// Waits for `r` to stop with an error; the error.
+fn refused(r: &Arc<Replica>) -> String {
+    let started = Instant::now();
+    loop {
+        if let Some(e) = r.state().error {
+            return e;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            r.state()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Failover (§M17.5 R4): a replica promoted is the primary of a new epoch,
+/// its history the old primary's up to its last commit; a new replica
+/// follows it; a replica of the old primary past the fork is told to be
+/// seeded again; and the old primary, reached by a replica of the new
+/// epoch, steps down.
+#[test]
+fn a_promoted_replica_is_the_primary_of_a_new_epoch() {
+    let d = dir("promote");
+    let (addr, pdb, _p) = primary(&d.join("p"));
+    let mut s = session(&pdb);
+    s.execute("CREATE TABLE t (id bigint PRIMARY KEY, v text)")
+        .unwrap();
+    let mut ps = |sql: &str| {
+        s.execute(sql).unwrap();
+    };
+    ps("INSERT INTO t SELECT g, 'p' FROM generate_series(1, 100) g");
+    let replica = |name: &str| {
+        let rd = d.join(name);
+        std::fs::create_dir_all(&rd).unwrap();
+        (open(&rd, true), rd)
+    };
+    let (adb, ad) = replica("a");
+    let (bdb, _) = replica("b");
+    let (a, af) = following(&adb, addr, "a");
+    let (b, bf) = following(&bdb, addr, "b");
+    ps("UPDATE t SET v = 'p2' WHERE id <= 10");
+    caught_up(&pdb, &a);
+    caught_up(&pdb, &b);
+    // b stops; the primary goes on (asynchronously: a has it, b not).
+    b.stop();
+    bf.join().unwrap();
+    drop(b);
+    ps("INSERT INTO t VALUES (101, 'after b')");
+    let fork = caught_up(&pdb, &a);
+    assert!(
+        adb.engine()
+            .begin()
+            .get(nucleus_server::replication::POSITION_KEY)
+            .unwrap()
+            .is_some()
+    );
+    // A replica serves no replicas.
+    let (aaddr, _ap) = serve(&adb, &ad);
+    let (cdb, cd) = replica("c");
+    let e = Replica::start(
+        cdb.clone(),
+        ReplicaConfig {
+            primary: client(aaddr),
+            slot: "c".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(e.contains("is a replica"), "{e}");
+
+    // a promoted: epoch 1, forked at its last commit, its position gone,
+    // writable.
+    assert_eq!(a.promote().unwrap(), 1);
+    af.join().unwrap();
+    assert!(a.promote().is_err());
+    assert_eq!(
+        nucleus_server::replication::epochs(&adb).unwrap(),
+        vec![(1, u64::from(fork))]
+    );
+    assert_eq!(
+        adb.engine()
+            .begin()
+            .get(nucleus_server::replication::POSITION_KEY)
+            .unwrap(),
+        None
+    );
+    let mut asess = session(&adb);
+    asess.execute("INSERT INTO t VALUES (200, 'on a')").unwrap();
+    // The old primary, not stopped, takes a write after the fork.
+    ps("INSERT INTO t VALUES (102, 'lost')");
+
+    // A new replica of a: seeded with epoch 1, following.
+    let (c, cf) = following(&cdb, aaddr, "c");
+    asess.execute("INSERT INTO t VALUES (201, 'on a')").unwrap();
+    caught_up(&adb, &c);
+    assert_eq!(
+        nucleus_server::replication::epochs(&cdb).unwrap(),
+        vec![(1, u64::from(fork))]
+    );
+    let mut cs = session(&cdb);
+    assert_eq!(
+        one(
+            &mut cs,
+            "SELECT count(*) FROM t WHERE id IN (101, 102, 200, 201)"
+        ),
+        nucleus_sql::types::Value::Int(3)
+    );
+
+    // b, of the old primary: at the fork or before it, new to a — seeded
+    // again; and once it has what the old primary wrote after the fork,
+    // past it.
+    let (b, bf) = following(&bdb, aaddr, "b");
+    let e = refused(&b);
+    assert!(e.contains("is new here") && e.contains("55000"), "{e}");
+    b.stop();
+    bf.join().unwrap();
+    drop(b);
+    let (b, bf) = following(&bdb, addr, "b");
+    caught_up(&pdb, &b);
+    b.stop();
+    bf.join().unwrap();
+    drop(b);
+    let (b, bf) = following(&bdb, aaddr, "b");
+    let e = refused(&b);
+    assert!(e.contains("forks") && e.contains("55000"), "{e}");
+    b.stop();
+    bf.join().unwrap();
+
+    // c, of epoch 1, sent to the old primary: it steps down.
+    c.stop();
+    cf.join().unwrap();
+    drop(c);
+    drop(cs);
+    drop(cdb);
+    let cdb = open(&cd, true);
+    let (c, cf) = following(&cdb, addr, "c");
+    let e = refused(&c);
+    assert!(e.contains("steps down"), "{e}");
+    let e = s_err(&pdb, "INSERT INTO t VALUES (103, 'refused')");
+    assert_eq!(e, "25006");
+    c.stop();
+    cf.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn s_err(db: &Database, sql: &str) -> String {
+    session(db).execute(sql).unwrap_err().code.to_string()
+}

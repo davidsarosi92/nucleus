@@ -202,7 +202,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 replication |= sync_replicas > 0;
             }
             "--replica-of" => {
-                replica_of = Some(rest.next().ok_or("--replica-of needs host:port")?.clone())
+                replica_of = Some(rest.next().ok_or("--replica-of needs host:port")?.clone());
+                // Its log whole and its replication side ready, so that
+                // once promoted it serves replicas (§M17.5 R4).
+                replication = true;
             }
             "--replica-slot" => {
                 replica_slot = rest.next().ok_or("--replica-slot needs a name")?.clone()

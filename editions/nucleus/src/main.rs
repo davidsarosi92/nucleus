@@ -8,6 +8,7 @@ mod keys;
 mod kv;
 mod mcp;
 mod migrate;
+mod promote;
 mod restore;
 mod server;
 mod sql;
@@ -45,6 +46,10 @@ usage:
                                     with its SELECT and a function reading a row;
                                     or a typed function per named query;
                                     proto: the tables' gRPC services
+  nucleus promote [connection options of nucleus sql]
+                                    makes the replica server it connects to
+                                    the primary of a new epoch (nc_promote());
+                                    stop the old primary first
   nucleus status [<dir>] [connection options of nucleus sql]
                                     a server's health for people: ready or not,
                                     sessions, transactions, statements and their
@@ -303,6 +308,7 @@ fn main() -> ExitCode {
         Some("migrate") => migrate::run(&args[1..]),
         Some("codegen") => codegen::run(&args[1..]),
         Some("status") => status::run(&args[1..]),
+        Some("promote") => promote::run(&args[1..]),
         Some("help" | "--help" | "-h") => {
             print!("{USAGE}");
             Ok(())

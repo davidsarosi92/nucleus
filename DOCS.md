@@ -2408,6 +2408,7 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 1E <name>` | a sequence: its id, owner, type, increment, bounds, start, cache, cycle, `OWNED BY` and version (issue #23) |
 | `00 1F <id u64>` | a sequence's reservation: the furthest value it may have handed out, and whether one was; `00 1F` alone the next sequence id |
 | `00 25 00` | a replica's position in its primary's log, in each commit it applies: version, restart LSN, commit, slot (§9, §M17.5) |
+| `00 25 01` | the database's epochs: version, then each epoch after the first and the last commit before it (§9 "Failover", §M17.5 R4) |
 | `01 <table id> 00000000 <pk>` | the row |
 | `01 <table id> <index id> <index values> [<pk>]` | index entry → encoded pk |
 | `01 <table id> FFFFFFFF <pk> <column u16> <chunk u32>` | a chunk of a value stored out of line |
@@ -9986,7 +9987,7 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   applied, the last commit, the lag in commits and in seconds (on a
   replica: from its last commit's time to the primary's clock when it
   last heard; `NULL` without commit times), the restart LSN, when it was
-  last heard from, and the error that stopped it.
+  last heard from, the error that stopped it, and the epoch.
 - **Synchronous replication** (§M17.5 R3). `--sync-replicas <k>` (it
   implies `--replication`) makes a commit wait until `k` replicas —
   any `k` of the slots, PostgreSQL's `ANY k` — have applied it
@@ -10008,6 +10009,32 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   waits; what it reads is visible before it is. A transaction that lost
   a conflict to a waiting commit waits for it at most 100 ms before it
   tries again (`Engine::settle`).
+- **Failover** (§M17.5 R4). `nucleus promote [connection options]`
+  (`SELECT nc_promote()` as a superuser, on the replica) makes a replica
+  the primary of a new **epoch**. It stops following, takes writes, and
+  writes in one commit the database's epochs (`00 25 01`: each epoch
+  after the first, 0, with the last commit before it — where its history
+  forks from the one before) and the deletion of its position. The
+  epochs are in the database, so its replicas have them. A replica names
+  its epoch when it asks to follow (`L`):
+  - A primary of an older epoch was replaced. It **steps down** — its
+    transactions only read from then on, as a replica's — and serves
+    that replica nothing. `nc_catalog.replication` shows its slots as
+    `stepped down`.
+  - A replica whose last commit is past the fork of the epoch after its
+    own has commits the new primary never had (its old primary's, after
+    the promotion): it is told to be seeded again.
+  - A replica new to the primary's slots — another replica of the old
+    primary — is told to be seeded again too: its position is in the old
+    primary's log (R4b will let it follow from its last commit).
+  - A replica serves no replicas: `--replica-of` opens its database with
+    the whole log and its replication side ready, and it serves them once
+    promoted.
+  The old primary must not take writes after a promotion: stop it first.
+  In asynchronous replication what it committed that the promoted replica
+  did not have is lost, as on PostgreSQL and MySQL; in synchronous
+  replication it could not have answered such a commit. Automatic
+  promotion (a witness and leases) is R4c's.
 - **Reading one's writes on a replica.** `nc_last_commit()` is the
   session's newest commit (a `bigint`, 0 before any). A commit has the
   same timestamp on the primary and its replicas, so that is a token:
@@ -10038,6 +10065,16 @@ picks up. Asynchronous again, each token is waited for on the replica
 before reading the row. `crates/txn/tests/replication.rs` checks the
 engine's gate, the seed past it, the commits that do not wait (one
 after another on the same key) and `wait_visible`.
+
+A third test checks failover. A replica promoted is the primary of epoch
+1, forked at its last commit, its position gone, and it takes writes;
+before that it served no replica. A new replica seeded from it has epoch
+1 and the promoted history, without what the old primary wrote after the
+fork. Another replica of the old primary is told to be seeded again,
+first as new to the promoted primary, then — having taken the old
+primary's write after the fork — as past the fork. A replica of epoch 1
+sent to the old primary makes it step down: its writes then fail with
+`25006`.
 
 **MongoDB compatibility** (optional, §M16 Q5): `--mongo-compat` also
 listens for MongoDB's wire protocol (`nucleus_mongo_compat::Mongo`, default
@@ -10234,11 +10271,13 @@ message of their own.
 **Replication** (version 11, PLAN.md §M17.5 R2, D25;
 `nucleus_wire::replication`).  After a login as a superuser, `L` turns
 the connection into a replica's stream. Its body is the slot's name,
-then `0` (seed me) or `1` with the restart LSN and the last commit the
-replica has (`u64` each). From then on only these messages cross it:
+then `0` (seed me) or `1` with the restart LSN, the last commit the
+replica has and the newest epoch it knows (`u64` each, §M17.5 R4). From
+then on only these messages cross it:
 
 - **The seed:** `Y` the snapshot's commit (`u64` timestamp, its time,
-  the restart LSN the commits after it are read from), `y` the
+  the restart LSN the commits after it are read from, the primary's
+  epoch), `y` the
   snapshot's keys and values in key order (`u32` count, then each key
   and value as bytes, about 1 MiB a message), then `Z`.
 - **A commit:** `G` with its timestamp, its time, where it ends in the
@@ -10247,8 +10286,8 @@ replica has (`u64` each). From then on only these messages cross it:
   delete). A large commit's writes come first in `g` parts of about
   4 MiB (the count and writes alone), so no frame holds it whole.
 - **Heartbeats:** `h` comes after each batch of commits, and once a
-  second when there are none. It carries the primary's last commit and
-  its clock (µs since the Unix epoch). The replica answers each with
+  second when there are none. It carries the primary's last commit, its
+  clock (µs since the Unix epoch) and its epoch. The replica answers each with
   `p`: the restart LSN and timestamp of its last commit applied and
   durable. The primary holds its log from that LSN, and reads the
   answers once more than 4 are outstanding: a replica that applies
@@ -10838,6 +10877,9 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-02 — failover: epochs, `nucleus promote` (§M17.5 R4a):** a
+  promoted replica is the primary of a new epoch; an older epoch's
+  primary steps down, a replica past the fork is seeded again (§9, §10).
 - **2026-12-02 — synchronous replication, commit tokens (§M17.5 R3):**
   `--sync-replicas k` makes a commit visible and answered once `k`
   replicas have it; `nc_last_commit()` and `nc_wait_commit(token, ms)`
