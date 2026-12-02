@@ -303,7 +303,7 @@ are marked ✅.
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
 | | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
-| | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's engine 37 KB over its 11 MiB budget: the user's word. Next: §M17.5 on the user's word |
+| | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ⬜ |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
@@ -7924,7 +7924,10 @@ would use against a server.
   documents — filter documents, `find`'s forms, the `O` message — and
   §M16.5's streams, changefeeds and the `w` wait, with the open
   issues' fixes between); Android arm64 11,093,120 bytes the same day,
-  430 KB under its 11 MiB.
+  430 KB under its 11 MiB.  *Grown on purpose to 12 MiB on Android*
+  (2026-12-02, the user's word): 11,571,240 bytes, 37 KB past 11 MiB
+  (+175 KB: §M16.7's sync; +478 KB since 2026-11-28 in all).  iOS keeps
+  its 11 MiB while it fits.
 - **Tested** on the iOS simulator (iOS 18) and an Android emulator
   (API 35, arm64 with 16 KB pages; x86_64 in CI): the Swift suite (19
   tests: the conformance cases on a database in memory and in a
@@ -16438,7 +16441,8 @@ only rows its policies allow.
       writer wins, a refusal kept; run by `scripts/driver-tests.sh`.
     - Android's engine is 11,571,240 bytes on arm64-v8a, 175 KB more
       than before sync, and 37 KB over the 11 MiB budget that
-      `build-native.sh` checks: the budget waits for the user's word.
+      `build-native.sh` checks: grown to 12 MiB on the user's word
+      (2026-12-02, §M14.23 step 3).
 
 ### §M17 — Further models ⏸
 
