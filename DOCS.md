@@ -8527,6 +8527,34 @@ SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos W
 - The server keeps nothing per shape. Each request carries its
   positions, so the cost of a request is that of reading its shapes
   twice.
+- **A device's writes** (§M16.7 Y2). A request with `device` (its id,
+  1 to 200 bytes) carries `writes` in the order of their `seq`. Each
+  write is `{"seq", "table", "op", "key", "after", "before", "clock"}`:
+  an insert has `after`, an update both, a delete `before`, and the key
+  is an object of the primary key's columns. Values are read by the
+  column's type, as `CAST` reads their text. A write to a table that no
+  shape of the request reads, writes out of order, or writes without a
+  device are `22023`, and the whole request is refused.
+  - The writes are applied as the session's user, in one transaction,
+    each under a savepoint, with the table's constraints, privileges
+    and policies. A refused write is taken back and the next goes on.
+  - The rule for now is that the server wins. An insert goes in as it
+    is, so an existing row refuses it (`23505`). An update or a delete
+    applies only to the row as the device saw it: its key and every
+    column of `before` equal (`IS NOT DISTINCT FROM`). Otherwise it is
+    refused with `23N01`. A delete of a row already gone is applied.
+  - **Exactly once.** The server keeps, per user and device, the last
+    `seq` applied and the refusals since the device's `acked`, written
+    in the writes' own transaction (keys `00 20`). A write sent again is
+    not applied again, and its answer is the same. A serialization
+    failure runs the request's writes again, up to 20 times.
+  - **The answer's `results`**, one per write, in the same snapshot as
+    the shapes' changes: `seq`, `table`, `key`, `outcome` (`applied`, or
+    `refused` with `code` and `message`), and `row`. `row` is the row as
+    the write's shape reads it now, or `null` when the device no longer
+    holds it. With it the device sets the row to the server's, whatever
+    came of its write, as Realm's compensating writes do.
+  - With writes, the server does not wait.
 
 Tests: `crates/sql/tests/sync.rs`:
 
@@ -8537,6 +8565,13 @@ Tests: `crates/sql/tests/sync.rs`:
 - the forms refused;
 - a wait woken by a commit to its table and not by others;
 - row-level security: rows given away and a policy changed.
+- a device's writes: applied, refused by the rule, by a constraint and
+  by a key, and the answers' rows; sent again with nothing applied
+  twice; acknowledged; a second device of the same user;
+- writes under privileges and a policy's `WITH CHECK`;
+- four devices writing at once, each request sent twice: every insert
+  applied once, and the shared row's value the number of its updates
+  applied.
 
 ## 9. Server (`nucleus-server`)
 

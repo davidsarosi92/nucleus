@@ -26,7 +26,7 @@ use crate::error::{Error, Result};
 use crate::json::form::{self, Node};
 use crate::live::{Asked, Context};
 use crate::session::{OutColumn, Output};
-use crate::types::{Row, Value};
+use crate::types::{DataType, Row, Value};
 
 /// The most shapes one request may name.
 pub const SHAPES: usize = 64;
@@ -123,6 +123,38 @@ pub(crate) fn j_bool(b: bool) -> Vec<u8> {
     let mut out = Vec::new();
     form::put_bool(&mut out, b);
     out
+}
+
+pub(crate) fn j_null() -> Vec<u8> {
+    let mut out = Vec::new();
+    form::put_null(&mut out);
+    out
+}
+
+/// A value of type `ty` from its `json` form ([`crate::json::ops::from_value`]'s
+/// inverse): `null` is `NULL`, a `json` column keeps it, an array's
+/// elements go one by one, anything else is read from its text as a
+/// `CAST` would.
+pub(crate) fn value_of(txn: &dyn KvTxn, b: &[u8], ty: DataType) -> Result<Value> {
+    let node = form::root(b)?;
+    if matches!(node, Node::Null) {
+        return Ok(Value::Null);
+    }
+    if ty == crate::json::data_type() {
+        return Ok(crate::json::value(b.to_vec()));
+    }
+    if let (Node::Array(a), Some(elem)) = (&node, ty.element()) {
+        let mut items = Vec::with_capacity(a.len());
+        for i in 0..a.len() {
+            items.push(value_of(txn, a.bytes(i)?, elem)?);
+        }
+        return Ok(Value::Array(items));
+    }
+    let v = match node {
+        Node::Bool(b) => Value::Bool(b),
+        _ => Value::Text(crate::json::ops::as_text(b)?.unwrap_or_default()),
+    };
+    crate::enums::cast(txn, v, ty)
 }
 
 pub(crate) fn j_object(pairs: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>> {
@@ -242,6 +274,9 @@ struct ShapeAnswer {
     /// `(+1, row)` a row there now, `(-1, row)` one gone.
     changes: Vec<(i64, Row)>,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The table, and its rows now by key (kept when writes are answered).
+    defined_table: Table,
+    current: HashMap<Row, Row>,
 }
 
 /// The positions of `t`'s primary key's columns among `columns`, which
@@ -268,7 +303,12 @@ fn key_positions(t: &Table, columns: &[OutColumn]) -> Result<Vec<usize>> {
 
 /// Shape `s` now (`now`, the snapshot answered at) and its changes since
 /// the device's position.
-fn answer_shape(cx: &Context<'_>, s: &Shape, now: &mut dyn KvTxn) -> Result<ShapeAnswer> {
+fn answer_shape(
+    cx: &Context<'_>,
+    s: &Shape,
+    now: &mut dyn KvTxn,
+    keep: bool,
+) -> Result<ShapeAnswer> {
     let Some(t) = crate::catalog::get_table(&*now, &s.table)? else {
         return Err(Error::undefined_table(format!(
             "relation \"{}\" does not exist",
@@ -349,7 +389,13 @@ fn answer_shape(cx: &Context<'_>, s: &Shape, now: &mut dyn KvTxn) -> Result<Shap
             changes.extend(came);
         }
     }
+    let current = if keep {
+        ran.rows.iter().map(|r| (key_of(r), r.clone())).collect()
+    } else {
+        HashMap::new()
+    };
     Ok(ShapeAnswer {
+        current,
         name: s.name.clone(),
         table: t.name.clone(),
         reset,
@@ -358,6 +404,7 @@ fn answer_shape(cx: &Context<'_>, s: &Shape, now: &mut dyn KvTxn) -> Result<Shap
         key,
         changes,
         ranges: ran.ranges,
+        defined_table: t,
     })
 }
 
@@ -398,6 +445,9 @@ fn past_rows(
 struct Request {
     shapes: Vec<Shape>,
     wait: Duration,
+    device: Option<String>,
+    acked: u64,
+    writes: Vec<Write>,
 }
 
 fn request(b: &[u8]) -> Result<Request> {
@@ -455,7 +505,29 @@ fn request(b: &[u8]) -> Result<Request> {
     if let Some(c) = int(b, "clock")? {
         seen(c);
     }
-    Ok(Request { shapes, wait })
+    let device = text(b, "device")?;
+    if device
+        .as_ref()
+        .is_some_and(|d| d.is_empty() || d.len() > DEVICE_ID)
+    {
+        return Err(Error::invalid_parameter(format!(
+            "SYNC: a device's id is 1 to {DEVICE_ID} bytes"
+        )));
+    }
+    let writes = writes(b)?;
+    if !writes.is_empty() && device.is_none() {
+        return Err(Error::invalid_parameter(
+            "SYNC: a request with writes names its \"device\"",
+        ));
+    }
+    let acked = int(b, "acked")?.unwrap_or(0).max(0) as u64;
+    Ok(Request {
+        shapes,
+        wait,
+        device,
+        acked,
+        writes,
+    })
 }
 
 /// The column of `SYNC`'s answer.
@@ -474,15 +546,37 @@ pub(crate) fn out_columns() -> Vec<OutColumn> {
 pub(crate) fn exchange(cx: &Context<'_>, request_value: &Value) -> Result<Output> {
     let b = document(request_value)?;
     let req = request(&b)?;
-    let deadline = Instant::now() + req.wait;
+    let outcomes = match &req.device {
+        Some(d) if !req.writes.is_empty() || req.acked > 0 => {
+            for w in &req.writes {
+                if !req.shapes.iter().any(|s| s.table == w.table) {
+                    return Err(Error::invalid_parameter(format!(
+                        "SYNC: a write to \"{}\", which no shape of the request reads",
+                        w.table
+                    )));
+                }
+            }
+            push(cx, d, req.acked, &req.writes)?
+        }
+        _ => Vec::new(),
+    };
+    // Writes answered: no wait.
+    let wait = if req.writes.is_empty() {
+        req.wait
+    } else {
+        Duration::ZERO
+    };
+    let deadline = Instant::now() + wait;
     let mut watch: Option<nucleus_kv::WriteWatch> = None;
     loop {
         let mut now = cx.kv.begin(TxnOptions::read_only())?;
         let at = now.read_ts();
         let mut answers = Vec::with_capacity(req.shapes.len());
         for s in &req.shapes {
-            answers.push(answer_shape(cx, s, &mut *now)?);
+            let keep = req.writes.iter().any(|w| w.table == s.table);
+            answers.push(answer_shape(cx, s, &mut *now, keep)?);
         }
+        let results = results(&*now, &req.writes, &outcomes, &answers)?;
         drop(now);
         let quiet = answers.iter().all(|a| a.changes.is_empty() && !a.reset);
         let left = deadline.saturating_duration_since(Instant::now());
@@ -505,11 +599,16 @@ pub(crate) fn exchange(cx: &Context<'_>, request_value: &Value) -> Result<Output
             }
             continue;
         }
-        return answer(cx.kv, at, &answers);
+        return answer(cx.kv, at, &answers, results);
     }
 }
 
-fn answer(kv: &dyn Kv, at: Timestamp, shapes: &[ShapeAnswer]) -> Result<Output> {
+fn answer(
+    kv: &dyn Kv,
+    at: Timestamp,
+    shapes: &[ShapeAnswer],
+    results: Vec<Vec<u8>>,
+) -> Result<Output> {
     let mut out = Vec::with_capacity(shapes.len());
     for a in shapes {
         let columns: Vec<Vec<u8>> = a
@@ -543,11 +642,431 @@ fn answer(kv: &dyn Kv, at: Timestamp, shapes: &[ShapeAnswer]) -> Result<Output> 
         ("position", j_int(position)),
         ("clock", j_int(tick(kv))),
         ("shapes", j_array(&out)?),
+        ("results", j_array(&results)?),
     ])?;
     Ok(Output::Rows {
         columns: out_columns(),
         rows: vec![vec![crate::json::value(doc)]],
     })
+}
+
+// ------------------------------------------------------------ the writes
+
+/// A device's record on the server, per user: the last write applied
+/// and the refusals the device has not acknowledged.
+const DEVICES: [u8; 2] = [0x00, 0x20];
+
+/// The most writes one request may carry.
+pub const WRITES: usize = 10_000;
+
+/// The longest device id.
+const DEVICE_ID: usize = 200;
+
+/// How often a request's writes are tried again after a serialization
+/// failure before it is answered with it.
+const TRIES: usize = 20;
+
+fn device_key(user: &str, device: &str) -> Vec<u8> {
+    let mut k = DEVICES.to_vec();
+    k.extend_from_slice(user.as_bytes());
+    k.push(0);
+    k.extend_from_slice(device.as_bytes());
+    k
+}
+
+/// A device's record: the last `seq` applied, and the refusals kept.
+#[derive(Default)]
+struct Device {
+    applied: u64,
+    refused: Vec<(u64, String, String)>,
+}
+
+impl Device {
+    fn read(txn: &dyn KvTxn, key: &[u8]) -> Result<Device> {
+        let Some(b) = txn.get(key)? else {
+            return Ok(Device::default());
+        };
+        let mut r = crate::encoding::Reader::new(&b);
+        let applied = r.u64()?;
+        let n = r.u32()?;
+        let mut refused = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            refused.push((r.u64()?, r.str()?, r.str()?));
+        }
+        Ok(Device { applied, refused })
+    }
+
+    fn write(&self, txn: &mut dyn KvTxn, key: &[u8]) -> Result<()> {
+        let mut w = crate::encoding::Writer::default();
+        w.u64(self.applied);
+        w.u32(self.refused.len() as u32);
+        for (seq, code, msg) in &self.refused {
+            w.u64(*seq).str(code).str(msg);
+        }
+        txn.put(key, &w.0)?;
+        Ok(())
+    }
+}
+
+/// A device's write, as its request carries it.
+pub(crate) struct Write {
+    pub(crate) seq: u64,
+    pub(crate) table: String,
+    pub(crate) op: Op,
+    /// The row's key, an object of its primary key's columns.
+    pub(crate) key: Vec<u8>,
+    /// The row written (insert, update).
+    pub(crate) after: Option<Vec<u8>>,
+    /// The row as the device saw it (update, delete).
+    pub(crate) before: Option<Vec<u8>>,
+    /// The device's clock when it wrote.
+    pub(crate) clock: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Op {
+    Insert,
+    Update,
+    Delete,
+}
+
+fn writes(b: &[u8]) -> Result<Vec<Write>> {
+    let mut out: Vec<Write> = Vec::new();
+    for w in elements(member(b, "writes")?)? {
+        let seq = int(w, "seq")?
+            .filter(|s| *s > 0)
+            .ok_or_else(|| Error::invalid_parameter("SYNC: a write's \"seq\" is above 0"))?
+            as u64;
+        if out.last().is_some_and(|l| l.seq >= seq) {
+            return Err(Error::invalid_parameter(
+                "SYNC: a request's writes are in the order of their \"seq\"",
+            ));
+        }
+        let table = text(w, "table")?
+            .ok_or_else(|| Error::invalid_parameter("SYNC: a write names its \"table\""))?;
+        let op = match text(w, "op")?.as_deref() {
+            Some("insert") => Op::Insert,
+            Some("update") => Op::Update,
+            Some("delete") => Op::Delete,
+            _ => {
+                return Err(Error::invalid_parameter(
+                    "SYNC: a write's \"op\" is insert, update or delete",
+                ));
+            }
+        };
+        let object = |k: &str| -> Result<Option<Vec<u8>>> {
+            match member(w, k)? {
+                None => Ok(None),
+                Some(m) if matches!(form::root(m)?, Node::Object(_)) => Ok(Some(m.to_vec())),
+                Some(_) => Err(Error::invalid_parameter(format!(
+                    "SYNC: a write's \"{k}\" is an object"
+                ))),
+            }
+        };
+        let key = object("key")?
+            .ok_or_else(|| Error::invalid_parameter("SYNC: a write has its row's \"key\""))?;
+        let after = object("after")?;
+        let before = object("before")?;
+        if (op != Op::Delete && after.is_none()) || (op != Op::Insert && before.is_none()) {
+            return Err(Error::invalid_parameter(
+                "SYNC: an insert has \"after\", an update both, a delete \"before\"",
+            ));
+        }
+        out.push(Write {
+            seq,
+            table,
+            op,
+            key,
+            after,
+            before,
+            clock: int(w, "clock")?.unwrap_or(0),
+        });
+    }
+    if out.len() > WRITES {
+        return Err(Error::program_limit(format!(
+            "SYNC: a request carries {WRITES} writes at most"
+        )));
+    }
+    Ok(out)
+}
+
+/// What became of a write.
+pub(crate) struct Outcome {
+    seq: u64,
+    /// `None`: applied; else the refusal's SQLSTATE and message.
+    refused: Option<(String, String)>,
+}
+
+/// The columns of an object's members among `t`'s, with their values
+/// read by the column's type.
+fn values(txn: &dyn KvTxn, t: &Table, object: &[u8]) -> Result<Vec<(String, Value)>> {
+    let Node::Object(o) = form::root(object)? else {
+        return Err(Error::invalid_parameter("SYNC: a row is an object"));
+    };
+    let mut out = Vec::with_capacity(o.len());
+    for i in 0..o.len() {
+        let name = o.key(i)?;
+        let Some(c) = t.columns.iter().find(|c| c.name == name) else {
+            return Err(Error::undefined_column(format!(
+                "column \"{name}\" of relation \"{}\" does not exist",
+                t.name
+            )));
+        };
+        out.push((name.to_string(), value_of(txn, o.value_bytes(i)?, c.ty)?));
+    }
+    Ok(out)
+}
+
+/// The statement applying a write under the rule that the server wins:
+/// an insert as it is (an existing row refuses it), an update and a
+/// delete only of the row as the device saw it.
+fn statement_of(txn: &dyn KvTxn, t: &Table, w: &Write) -> Result<(String, Vec<Value>)> {
+    use crate::definitions::ident;
+    let mut params = Vec::new();
+    let p = |v: Value, params: &mut Vec<Value>| {
+        params.push(v);
+        format!("${}", params.len())
+    };
+    let table = ident(&t.name);
+    let key = values(txn, t, &w.key)?;
+    if key.len() != t.primary_key.len()
+        || !t
+            .primary_key
+            .iter()
+            .all(|&c| key.iter().any(|(n, _)| n == &t.columns[c].name))
+    {
+        return Err(Error::invalid_parameter(format!(
+            "SYNC: a write's key is \"{}\"'s primary key",
+            t.name
+        )));
+    }
+    let mut cond = Vec::new();
+    for (n, v) in key {
+        cond.push(format!("{} = {}", ident(&n), p(v, &mut params)));
+    }
+    if let Some(before) = &w.before {
+        for (n, v) in values(txn, t, before)? {
+            if t.primary_key.iter().any(|&c| t.columns[c].name == n) {
+                continue;
+            }
+            cond.push(format!(
+                "{} IS NOT DISTINCT FROM {}",
+                ident(&n),
+                p(v, &mut params)
+            ));
+        }
+    }
+    let sql = match w.op {
+        Op::Insert => {
+            let after = values(txn, t, w.after.as_deref().unwrap_or_default())?;
+            let names: Vec<String> = after.iter().map(|(n, _)| ident(n)).collect();
+            params.clear();
+            let vals: Vec<String> = after.into_iter().map(|(_, v)| p(v, &mut params)).collect();
+            format!(
+                "INSERT INTO {table} ({}) VALUES ({})",
+                names.join(", "),
+                vals.join(", ")
+            )
+        }
+        Op::Update => {
+            let mut set = Vec::new();
+            for (n, v) in values(txn, t, w.after.as_deref().unwrap_or_default())? {
+                set.push(format!("{} = {}", ident(&n), p(v, &mut params)));
+            }
+            format!(
+                "UPDATE {table} SET {} WHERE {}",
+                set.join(", "),
+                cond.join(" AND ")
+            )
+        }
+        Op::Delete => format!("DELETE FROM {table} WHERE {}", cond.join(" AND ")),
+    };
+    Ok((sql, params))
+}
+
+/// The number of rows a statement's tag says it wrote.
+fn count_of(out: &Output) -> u64 {
+    match out {
+        Output::Command(tag) => tag
+            .rsplit(' ')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0),
+        Output::Rows { rows, .. } => rows.len() as u64,
+    }
+}
+
+/// Applies write `w` in `txn` (under a savepoint the caller holds).
+fn apply_write(cx: &Context<'_>, txn: &mut dyn KvTxn, w: &Write) -> Result<()> {
+    let Some(t) = crate::catalog::get_table(&*txn, &w.table)? else {
+        return Err(Error::undefined_table(format!(
+            "relation \"{}\" does not exist",
+            w.table
+        )));
+    };
+    let (sql, params) = statement_of(&*txn, &t, w)?;
+    let stmt = crate::parser::parse(&sql)?.remove(0);
+    let mut sink = crate::session::Collect::default();
+    let out = crate::session::execute(txn, cx.reg, &stmt, &params, &mut sink)?;
+    match (w.op, count_of(&out)) {
+        (_, 1) => Ok(()),
+        // Deleted already: as the device wanted.
+        (Op::Delete, 0) if !row_exists(cx, txn, &t, w)? => Ok(()),
+        _ => Err(Error::sync_conflict(format!(
+            "the row of \"{}\" is not as the device saw it",
+            t.name
+        ))),
+    }
+}
+
+/// Whether `w`'s row is there (whatever the device may read of it).
+fn row_exists(cx: &Context<'_>, txn: &mut dyn KvTxn, t: &Table, w: &Write) -> Result<bool> {
+    use crate::definitions::ident;
+    let mut params = Vec::new();
+    let mut cond = Vec::new();
+    for (n, v) in values(&*txn, t, &w.key)? {
+        params.push(v);
+        cond.push(format!("{} = ${}", ident(&n), params.len()));
+    }
+    let sql = format!(
+        "SELECT 1 FROM {} WHERE {}",
+        ident(&t.name),
+        cond.join(" AND ")
+    );
+    let stmt = crate::parser::parse(&sql)?.remove(0);
+    let mut sink = crate::session::Collect::default();
+    crate::session::execute(txn, cx.reg, &stmt, &params, &mut sink)?;
+    Ok(!sink.rows.is_empty())
+}
+
+/// The writes of a request applied, exactly once for the device: each
+/// past the last applied in a savepoint of one transaction, refused ones
+/// taken back and kept; the record's acknowledged refusals dropped.  A
+/// serialization failure runs them all again.
+fn push(cx: &Context<'_>, device: &str, acked: u64, ws: &[Write]) -> Result<Vec<Outcome>> {
+    let user = crate::access::current_who()
+        .map(|w| w.user.clone())
+        .unwrap_or_default();
+    let key = device_key(&user, device);
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let mut txn = cx.kv.begin(TxnOptions::serializable())?;
+        let r = (|| -> Result<Vec<Outcome>> {
+            let mut d = Device::read(&*txn, &key)?;
+            let mut out = Vec::with_capacity(ws.len());
+            for w in ws {
+                if w.seq <= d.applied {
+                    let refused = d
+                        .refused
+                        .iter()
+                        .find(|r| r.0 == w.seq)
+                        .map(|r| (r.1.clone(), r.2.clone()));
+                    out.push(Outcome {
+                        seq: w.seq,
+                        refused,
+                    });
+                    continue;
+                }
+                seen(w.clock);
+                txn.savepoint()?;
+                let budget = (cx.budget)()?;
+                let r = crate::budget::with_budget(budget, || apply_write(cx, &mut *txn, w));
+                match r {
+                    Ok(()) => {
+                        txn.release_savepoint();
+                        out.push(Outcome {
+                            seq: w.seq,
+                            refused: None,
+                        });
+                    }
+                    // The whole request's to run again.
+                    Err(e) if e.code == "40001" => return Err(e),
+                    Err(e) => {
+                        txn.rollback_to_savepoint()?;
+                        txn.release_savepoint();
+                        d.refused
+                            .push((w.seq, e.code.to_string(), e.message.clone()));
+                        out.push(Outcome {
+                            seq: w.seq,
+                            refused: Some((e.code.to_string(), e.message)),
+                        });
+                    }
+                }
+                d.applied = w.seq;
+            }
+            d.refused.retain(|r| r.0 > acked);
+            d.write(&mut *txn, &key)?;
+            Ok(out)
+        })();
+        match r {
+            Ok(out) => match txn.commit() {
+                Ok(_) => return Ok(out),
+                Err(e) => {
+                    let e: Error = e.into();
+                    if e.code != "40001" || tries >= TRIES {
+                        return Err(e);
+                    }
+                }
+            },
+            Err(e) => {
+                txn.rollback();
+                if e.code != "40001" || tries >= TRIES {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Each write's outcome, with its row as its shape reads it now (`null`:
+/// the device no longer holds it).
+fn results(
+    txn: &dyn KvTxn,
+    ws: &[Write],
+    outcomes: &[Outcome],
+    shapes: &[ShapeAnswer],
+) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::with_capacity(ws.len());
+    for (w, o) in ws.iter().zip(outcomes) {
+        debug_assert_eq!(w.seq, o.seq);
+        let Some(s) = shapes.iter().find(|s| s.table == w.table) else {
+            continue;
+        };
+        let t = &s.defined_table;
+        let named = values(txn, t, &w.key)?;
+        let key: Row = t
+            .primary_key
+            .iter()
+            .map(|&c| {
+                named
+                    .iter()
+                    .find(|(n, _)| n == &t.columns[c].name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+        let row = match s.current.get(&key) {
+            Some(r) => row_object(&s.columns, r)?,
+            None => j_null(),
+        };
+        let mut pairs = vec![
+            ("seq", j_int(i64::try_from(w.seq).unwrap_or(i64::MAX))),
+            ("table", j_str(&w.table)),
+            ("key", w.key.clone()),
+            ("row", row),
+        ];
+        match &o.refused {
+            None => pairs.push(("outcome", j_str("applied"))),
+            Some((code, message)) => {
+                pairs.push(("outcome", j_str("refused")));
+                pairs.push(("code", j_str(code)));
+                pairs.push(("message", j_str(message)));
+            }
+        }
+        out.push(j_object(pairs)?);
+    }
+    Ok(out)
 }
 
 /// A `SYNC` statement's argument's value.

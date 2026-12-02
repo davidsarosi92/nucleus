@@ -16193,6 +16193,30 @@ only rows its policies allow.
   - The answer gives each write's outcome (`applied`, `refused` with its
     SQLSTATE and message) and the row as its shape now reads it. It does
     so in the same snapshot as the shapes' changes.
+  - *Done (2026-12-02).*
+    - `sync::push` reads the device's record (`00 20` ‖ user ‖ `00` ‖
+      device). It applies each write past the last one applied under a
+      savepoint, as an `INSERT`, `UPDATE … WHERE key AND before` or
+      `DELETE … WHERE key AND before` run through the session's
+      executor, with typed parameters (`value_of`, the json form read by
+      the column's type).
+    - No row written means a conflict: `23N01`, a new SQLSTATE.
+    - The record and the writes commit together. A `40001` runs them
+      all again, up to 20 times.
+    - The answer's `results` take each row from the shape read after the
+      commit, by key, so the outcome and the shape's changes are of one
+      snapshot.
+    - With these rows the device never keeps a refused value. A row it
+      skipped while its own write was pending comes back with that
+      write's answer.
+    - Tests (`crates/sql/tests/sync.rs`, 3 more):
+      - outcomes and rows for applied and refused writes (by the rule,
+        `CHECK`, a duplicate key, a delete of a row gone);
+      - a request sent again, an acknowledgement, a second device;
+      - the whole request refused;
+      - privileges and `WITH CHECK`;
+      - four devices at once, each request sent twice: every write
+        applied once.
 - **Y3 — the rules:**
   - `ALTER TABLE t SET (sync_conflict = 'server_wins' |
     'last_writer_wins' | 'merge:f')`.

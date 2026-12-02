@@ -109,6 +109,7 @@ codes! {
     duplicate_database => "42P04",
     invalid_name => "42602",
     snapshot_too_old => "72000",
+    sync_conflict => "23N01",
     internal => "XX000",
     io => "58030",
     generated_always => "428C9",

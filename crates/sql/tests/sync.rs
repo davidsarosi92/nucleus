@@ -323,3 +323,297 @@ fn a_device_holds_only_what_its_policies_let_it_read() {
         "42501"
     );
 }
+
+/// `SYNC` with a device's writes (JSON objects, in order) and one shape.
+fn push(s: &mut Session, device: &str, query: &str, writes: &[String], acked: u64) -> Value {
+    let req = format!(
+        r#"{{"device": "{device}", "acked": {acked}, "clock": 1,
+             "shapes": [{{"name": "s", "query": "{query}"}}],
+             "writes": [{}]}}"#,
+        writes.join(", ")
+    );
+    one(s, "SYNC $1", &[Value::Text(req)])
+}
+
+/// An answer's results: `seq outcome [code] row`.
+fn results(s: &mut Session, answer: &Value) -> Vec<String> {
+    texts(
+        s,
+        "SELECT concat_ws(' ', r ->> 'seq', r ->> 'outcome', r ->> 'code', (r -> 'row')::text) \
+         FROM json_array_elements(($1::json) -> 'results') r",
+        std::slice::from_ref(answer),
+    )
+}
+
+fn write(seq: u64, op: &str, key: &str, after: &str, before: &str) -> String {
+    let mut w = format!(r#"{{"seq": {seq}, "table": "t", "op": "{op}", "key": {key}"#);
+    if !after.is_empty() {
+        w += &format!(r#", "after": {after}"#);
+    }
+    if !before.is_empty() {
+        w += &format!(r#", "before": {before}"#);
+    }
+    w + "}"
+}
+
+#[test]
+fn a_devices_writes_apply_once_and_each_answers_its_row() {
+    let kv = db(1_000_000);
+    let mut s = Session::new(kv.clone());
+    let mut w = Session::new(kv);
+    run(
+        &mut w,
+        "CREATE TABLE t (id int PRIMARY KEY, v int CHECK (v >= 0), note text); \
+         INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (4, 4, 'd')",
+    );
+    let q = "SELECT * FROM t";
+    let ws = [
+        write(
+            1,
+            "insert",
+            r#"{"id": 10}"#,
+            r#"{"id": 10, "v": 10, "note": "new"}"#,
+            "",
+        ),
+        write(
+            2,
+            "update",
+            r#"{"id": 1}"#,
+            r#"{"id": 1, "v": 11, "note": "a"}"#,
+            r#"{"id": 1, "v": 1, "note": "a"}"#,
+        ),
+        write(
+            3,
+            "delete",
+            r#"{"id": 4}"#,
+            "",
+            r#"{"id": 4, "v": 4, "note": "d"}"#,
+        ),
+        // Not as the server holds it: the server wins.
+        write(
+            4,
+            "update",
+            r#"{"id": 2}"#,
+            r#"{"id": 2, "v": 22, "note": "b"}"#,
+            r#"{"id": 2, "v": 3, "note": "b"}"#,
+        ),
+        // A constraint refuses it; the next goes on.
+        write(
+            5,
+            "update",
+            r#"{"id": 10}"#,
+            r#"{"id": 10, "v": -1, "note": "new"}"#,
+            r#"{"id": 10, "v": 10, "note": "new"}"#,
+        ),
+        write(
+            6,
+            "insert",
+            r#"{"id": 1}"#,
+            r#"{"id": 1, "v": 0, "note": "dup"}"#,
+            "",
+        ),
+        write(
+            7,
+            "delete",
+            r#"{"id": 99}"#,
+            "",
+            r#"{"id": 99, "v": 0, "note": "x"}"#,
+        ),
+    ];
+    let a = push(&mut s, "phone", q, &ws, 0);
+    let expect = [
+        r#"1 applied {"v": 10, "id": 10, "note": "new"}"#,
+        r#"2 applied {"v": 11, "id": 1, "note": "a"}"#,
+        "3 applied null",
+        r#"4 refused 23N01 {"v": 2, "id": 2, "note": "b"}"#,
+        r#"5 refused 23514 {"v": 10, "id": 10, "note": "new"}"#,
+        r#"6 refused 23505 {"v": 11, "id": 1, "note": "a"}"#,
+        "7 applied null",
+    ];
+    assert_eq!(results(&mut s, &a), expect);
+    let table = texts(&mut w, "SELECT id || ':' || v FROM t ORDER BY id", &[]);
+    assert_eq!(table, ["1:11", "2:2", "10:10"]);
+    // The answer lost, the request sent again: nothing applied twice, the
+    // same outcomes.
+    let a = push(&mut s, "phone", q, &ws, 0);
+    assert_eq!(results(&mut s, &a), expect);
+    assert_eq!(
+        texts(&mut w, "SELECT id || ':' || v FROM t ORDER BY id", &[]),
+        table
+    );
+    // Acknowledged: the refusals are dropped; new writes go on from 8.
+    let more = [write(
+        8,
+        "update",
+        r#"{"id": 2}"#,
+        r#"{"id": 2, "v": 3, "note": "b"}"#,
+        r#"{"id": 2, "v": 2, "note": "b"}"#,
+    )];
+    let a = push(&mut s, "phone", q, &more, 7);
+    assert_eq!(
+        results(&mut s, &a),
+        [r#"8 applied {"v": 3, "id": 2, "note": "b"}"#]
+    );
+    // Another device of the same user counts from its own start.
+    let a = push(
+        &mut s,
+        "tablet",
+        q,
+        &[write(
+            1,
+            "delete",
+            r#"{"id": 2}"#,
+            "",
+            r#"{"id": 2, "v": 3, "note": "b"}"#,
+        )],
+        0,
+    );
+    assert_eq!(results(&mut s, &a), ["1 applied null"]);
+    // A write to a table no shape reads, a request with writes and no
+    // device, writes out of order: refused whole.
+    for req in [
+        r#"{"device": "d", "shapes": [], "writes": [{"seq": 1, "table": "t", "op": "delete", "key": {"id": 1}, "before": {"id": 1}}]}"#,
+        r#"{"shapes": [{"name": "s", "query": "SELECT * FROM t"}], "writes": [{"seq": 1, "table": "t", "op": "delete", "key": {"id": 1}, "before": {"id": 1}}]}"#,
+        r#"{"device": "d", "shapes": [{"name": "s", "query": "SELECT * FROM t"}], "writes": [{"seq": 2, "table": "t", "op": "delete", "key": {"id": 1}, "before": {"id": 1}}, {"seq": 1, "table": "t", "op": "delete", "key": {"id": 1}, "before": {"id": 1}}]}"#,
+    ] {
+        let stmt = parse("SYNC $1").unwrap().remove(0);
+        assert_eq!(
+            s.run(&stmt, &[Value::Text(req.into())]).unwrap_err().code,
+            "22023",
+            "{req}"
+        );
+    }
+}
+
+#[test]
+fn a_devices_writes_go_through_its_privileges_and_policies() {
+    let kv = db(1_000_000);
+    let mut admin = Session::new(kv.clone());
+    let mut s = Session::new(kv);
+    run(
+        &mut admin,
+        "CREATE TABLE notes (id int PRIMARY KEY, owner text, body text); \
+         CREATE USER alice; GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO alice; \
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY mine ON notes USING (owner = current_user) WITH CHECK (owner = current_user); \
+         INSERT INTO notes VALUES (1, 'alice', 'a'), (2, 'bob', 'b')",
+    );
+    s.login("alice").unwrap();
+    let w = |seq: u64, op: &str, key: &str, after: &str, before: &str| {
+        write(seq, op, key, after, before).replace(r#""table": "t""#, r#""table": "notes""#)
+    };
+    let a = push(
+        &mut s,
+        "phone",
+        "SELECT * FROM notes",
+        &[
+            w(
+                1,
+                "insert",
+                r#"{"id": 3}"#,
+                r#"{"id": 3, "owner": "bob", "body": "x"}"#,
+                "",
+            ),
+            w(
+                2,
+                "update",
+                r#"{"id": 2}"#,
+                r#"{"id": 2, "owner": "bob", "body": "y"}"#,
+                r#"{"id": 2, "owner": "bob", "body": "b"}"#,
+            ),
+            w(
+                3,
+                "update",
+                r#"{"id": 1}"#,
+                r#"{"id": 1, "owner": "alice", "body": "z"}"#,
+                r#"{"id": 1, "owner": "alice", "body": "a"}"#,
+            ),
+        ],
+        0,
+    );
+    let r = results(&mut s, &a);
+    assert_eq!(r[0], "1 refused 42501 null");
+    assert_eq!(r[1], "2 refused 23N01 null");
+    assert_eq!(
+        r[2],
+        r#"3 applied {"id": 1, "body": "z", "owner": "alice"}"#
+    );
+    assert_eq!(
+        texts(
+            &mut admin,
+            "SELECT id || owner || body FROM notes ORDER BY id",
+            &[]
+        ),
+        ["1alicez", "2bobb"]
+    );
+}
+
+#[test]
+fn devices_writing_at_once_apply_each_write_once() {
+    const DEVICES: u64 = 4;
+    const ROUNDS: u64 = 30;
+    let kv = db(1_000_000);
+    let mut w = Session::new(kv.clone());
+    run(
+        &mut w,
+        "CREATE TABLE t (id int PRIMARY KEY, v int, note text); INSERT INTO t VALUES (0, 0, 'shared')",
+    );
+    let applied = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|sc| {
+        for d in 0..DEVICES {
+            let kv = kv.clone();
+            let applied = &applied;
+            sc.spawn(move || {
+                let mut s = Session::new(kv);
+                let mut seq = 0;
+                for r in 0..ROUNDS {
+                    // The shared row as this device last saw it.
+                    let v: i64 = texts(&mut s, "SELECT v FROM t WHERE id = 0", &[])[0]
+                        .parse()
+                        .unwrap();
+                    seq += 1;
+                    let ins = write(
+                        seq,
+                        "insert",
+                        &format!(r#"{{"id": {}}}"#, 1000 * (d + 1) + r),
+                        &format!(
+                            r#"{{"id": {}, "v": 1, "note": "d{d}"}}"#,
+                            1000 * (d + 1) + r
+                        ),
+                        "",
+                    );
+                    seq += 1;
+                    let upd = write(
+                        seq,
+                        "update",
+                        r#"{"id": 0}"#,
+                        &format!(r#"{{"id": 0, "v": {}, "note": "shared"}}"#, v + 1),
+                        &format!(r#"{{"id": 0, "v": {v}, "note": "shared"}}"#),
+                    );
+                    let ws = [ins, upd];
+                    // Sent twice: the second answers the same, applies nothing.
+                    let a = push(&mut s, &format!("dev{d}"), "SELECT * FROM t", &ws, 0);
+                    let b = push(&mut s, &format!("dev{d}"), "SELECT * FROM t", &ws, 0);
+                    let ra = results(&mut s, &a);
+                    let rb = results(&mut s, &b);
+                    assert!(ra[0].contains(" applied "), "{ra:?}");
+                    let ok = ra[1].contains(" applied ");
+                    assert_eq!(ok, rb[1].contains(" applied "), "{ra:?} {rb:?}");
+                    if ok {
+                        applied.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    let n = applied.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(n > 0);
+    assert_eq!(
+        texts(
+            &mut w,
+            "SELECT count(*) - 1 || ' ' || max(v) FILTER (WHERE id = 0) FROM t",
+            &[]
+        ),
+        [format!("{} {n}", DEVICES * ROUNDS)]
+    );
+}
