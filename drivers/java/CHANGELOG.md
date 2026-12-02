@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Clients of a cluster (nucleus PLAN.md §M17.5 R5c, protocol version
+  12): `Config.hosts(...)`, `target(...)`, `loadBalance(...)`,
+  `failoverTimeoutMillis(...)`; `role()`, `serverHost()`,
+  `serverPort()`, `lastCommit()`, `waitCommit(token, ms)`,
+  `reconnect()`.  After a failover a refused or unsent statement outside
+  a transaction block runs again on the new primary; a transaction block
+  cut off has its next statement refused (`08007`).  A connection lost
+  now carries the SQLSTATE `08006`, one that cannot be made `08001`.
 - Sync (nucleus PLAN.md §M16.7 Y6): `device.sync(server)`, `sync(server,
   waitMs)` — one round (the device's `SYNC REQUEST`, the server's `SYNC
   $1`, the answer's `SYNC APPLY $1`); `syncSettle(server, rounds)`,

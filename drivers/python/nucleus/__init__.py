@@ -49,6 +49,7 @@ import hmac as _hmac
 import ipaddress as _ip
 import json as _json
 import os as _os
+import re as _re
 import socket as _socket
 import ssl as _ssl
 import struct as _struct
@@ -76,7 +77,11 @@ paramstyle = "numeric"  # $1, $2, ...
 # subject's key presented (present_subject_key); 9: requests on a
 # collection's documents (collection); 10: waiting on a stream
 # (wait_stream, stream_of).
-PROTOCOL_VERSION = 10
+PROTOCOL_VERSION = 12
+# A server's role (the Welcome, protocol version 12).
+ROLE_PRIMARY = 0
+ROLE_REPLICA = 1
+ROLE_READ_ONLY = 2  # a primary taking no writes (no lease, stepped down; a witness)
 DEFAULT_PORT = 20035
 # Rows a stream asks the server for at a time.
 DEFAULT_FETCH = 1000
@@ -98,6 +103,13 @@ _TYPE_NAMES = {
 _ENUM = 20
 _DAY_US = 86_400_000_000
 _EXT = 11
+
+
+def _is_rollback(sql):
+    """Whether ``sql`` is a ROLLBACK (or ABORT): what a lost transaction
+    block's next statement may be."""
+    m = _re.match(r"\s*([A-Za-z]+)", sql)
+    return m is not None and m.group(1).lower() in ("rollback", "abort")
 
 
 class Error(Exception):
@@ -281,6 +293,16 @@ class Result:
 
 def _frame(kind, body):
     return kind + _struct.pack("<I", len(body)) + bytes(body)
+
+
+def _server(s):
+    """``host``, ``host:port``, ``[v6]``, ``[v6]:port`` → (host, port)."""
+    if s.startswith("["):
+        end = s.index("]")
+        rest = s[end + 1:]
+        return s[1:end], int(rest[1:]) if rest.startswith(":") else DEFAULT_PORT
+    host, sep, port = s.rpartition(":")
+    return (host, int(port)) if sep and port.isdigit() and ":" not in host else (s, DEFAULT_PORT)
 
 
 def _put_str(out, s):
@@ -605,9 +627,25 @@ class Connection:
                  password="nucleus", database="nucleus", timeout=10.0,
                  client_name="nucleus-python", tls=False, tls_ca=None,
                  tls_verify=True, tls_cert=None, tls_key=None, token=None,
-                 _stream=None):
+                 _stream=None, hosts=None, target="primary", load_balance=False,
+                 failover_timeout=30.0):
         # A Database this connection closes with it (``open``).
         self._owned = None
+        self.role = None  # ROLE_*, from protocol version 12
+        self.last_commit = 0  # the newest commit token a Ready brought
+        self._broken = False
+        # It failed inside a transaction block: the next statement is
+        # refused (08007), not run alone on another server.
+        self._lost = False
+        self._again = None  # the settings, with several servers
+        self.server_host, self.server_port = host, port
+        if hosts or target != "primary":
+            self._cluster(dict(host=host, port=port, user=user, password=password,
+                               database=database, timeout=timeout, client_name=client_name,
+                               tls=tls, tls_ca=tls_ca, tls_verify=tls_verify, tls_cert=tls_cert,
+                               tls_key=tls_key, token=token, hosts=hosts, target=target,
+                               load_balance=load_balance, failover_timeout=failover_timeout))
+            return
         if _stream is not None:
             self._sock = _stream
         else:
@@ -633,7 +671,7 @@ class Connection:
                         ctx.load_cert_chain(tls_cert, tls_key)
                     self._sock = ctx.wrap_socket(self._sock, server_hostname=host)
             except OSError as e:
-                raise OperationalError(f"cannot connect to {host}:{port}: {e}") from e
+                raise OperationalError(f"cannot connect to {host}:{port}: {e}", "08001") from e
         self._sock.settimeout(None)
         self._buf = bytearray()
         self._version = PROTOCOL_VERSION
@@ -690,8 +728,10 @@ class Connection:
                 (self._version,) = r.unpack("<H")
                 self.server_version = r.str()
                 (self.session_id,) = r.unpack("<I")
+                if self._version >= 12:
+                    (self.role,) = r.unpack("<B")
             elif kind == b"R":
-                self.status = body[0]
+                self._ready(body)
                 return
             elif kind == b"E":
                 error = _server_error(r)
@@ -700,6 +740,101 @@ class Connection:
             else:
                 raise InterfaceError(f"unexpected message {kind!r}")
 
+    def _ready(self, body):
+        """A Ready: the transaction status — and, from version 12, the
+        session's commit token."""
+        self.status = body[0]
+        if len(body) >= 9:
+            (t,) = _struct.unpack_from("<Q", body, 1)
+            self.last_commit = max(self.last_commit, t)
+
+    def _cluster(self, settings):
+        """Settles on the first of the servers that is what the target asks
+        for (PLAN.md §M17.5 R5), taking its connection's state as its own."""
+        target = settings["target"] or "primary"
+        if target not in ("primary", "any", "replica", "prefer-replica"):
+            raise ProgrammingError(f"target {target!r}: primary, any, replica or prefer-replica",
+                                   "22023")
+        servers = [(settings["host"], settings["port"])]
+        for one in (settings["hosts"] or "").split(","):
+            if one.strip():
+                servers.append(_server(one.strip()))
+        if settings["load_balance"]:
+            import random
+            random.shuffle(servers)
+        last = OperationalError("no server to connect to", "08006")
+        fallback = None
+        single = {k: v for k, v in settings.items()
+                  if k not in ("hosts", "target", "load_balance", "failover_timeout")}
+        for host, port in servers:
+            try:
+                c = Connection(**{**single, "host": host, "port": port})
+            except Error as e:
+                last = e
+                continue
+            role = ROLE_PRIMARY if c.role is None else c.role
+            if (target == "any" or (target == "primary" and role == ROLE_PRIMARY)
+                    or (target in ("replica", "prefer-replica") and role == ROLE_REPLICA)):
+                if fallback is not None:
+                    fallback.close()
+                break
+            if target == "prefer-replica" and role == ROLE_PRIMARY and fallback is None:
+                fallback = c
+                continue
+            what = {ROLE_REPLICA: "a replica", ROLE_PRIMARY: "a primary"}.get(
+                role, "a primary taking no writes")
+            last = OperationalError(f"{host}:{port} is {what}", "08006")
+            c.close()
+        else:
+            if fallback is None:
+                raise last
+            c = fallback
+        token = self.last_commit
+        self.__dict__.update(c.__dict__)
+        c._sock = None  # its socket is this one's now
+        self._again = settings
+        self.last_commit = max(token, self.last_commit)
+
+    def reconnect(self):
+        """Connects anew to the server the target asks for, looking for up
+        to ``failover_timeout`` seconds (a replica being elected).  What
+        the session set does not come along; the commit token does."""
+        import time
+        if self._again is None:
+            raise InterfaceError("reconnect: the connection was made with one host")
+        until = time.monotonic() + self._again["failover_timeout"]
+        wait = 0.05
+        old = self._sock
+        while True:
+            try:
+                self._cluster(self._again)
+                break
+            except Error:
+                if time.monotonic() + wait >= until:
+                    raise
+                time.sleep(wait)
+                wait = min(wait * 2, 1.0)
+        if old is not None:
+            try:
+                old.close()
+            except OSError:
+                pass
+        self._broken = self._lost = False
+
+    def _failed(self, e, idle):
+        """The connection failed (``e``): the next statement connects anew
+        — refused, when a transaction block went with it."""
+        self._broken = True
+        self._lost = not idle
+        if isinstance(e, OperationalError):
+            return e
+        return OperationalError(f"connection lost: {e}", "08006")
+
+    def wait_commit(self, token, timeout_ms):
+        """Waits until this server's snapshot has commit ``token``, at most
+        ``timeout_ms``: whether it does."""
+        return bool(self.query("SELECT nc_wait_commit($1, $2)", (token, timeout_ms))[-1].rows[0][0])
+
     def _send(self, kind, body):
         self._sock.sendall(_frame(kind, body))
 
@@ -707,7 +842,7 @@ class Connection:
         while len(self._buf) < n:
             chunk = self._sock.recv(65536)
             if not chunk:
-                raise OperationalError("the server closed the connection")
+                raise OperationalError("the server closed the connection", "08006")
             self._buf += chunk
 
     def _read(self):
@@ -723,9 +858,54 @@ class Connection:
         """Runs ``sql`` (several statements allowed without parameters).
         Returns a list with each statement's ``Result``; a failing
         statement raises its error, whose ``results`` holds the statements
-        before it."""
-        self._send_query(sql, params, 1 if text else 0, 0)
-        results, error = self._replies()
+        before it.
+
+        With several servers (``hosts``), outside a transaction block: a
+        statement a former primary refused (25006) or whose connection
+        failed before it was sent runs again on the server found anew; one
+        whose connection died while it ran raises (its outcome unknown),
+        and the next statement connects anew.  Inside a transaction block,
+        a failed connection took the transaction with it: the next
+        statement connects anew but is refused (08007, its work is gone) —
+        but a ROLLBACK, which has nothing left to undo — and the one after
+        runs."""
+        fmt = 1 if text else 0
+        if self._again is None:
+            self._send_query(sql, params, fmt, 0)
+            results, error = self._replies()
+        else:
+            if self._lost:
+                # Its transaction went with the connection: not run alone
+                # on the new server (but a ROLLBACK).
+                self.reconnect()
+                if not _is_rollback(sql):
+                    raise OperationalError(
+                        "the connection was lost inside a transaction block: its work is gone",
+                        "08007")
+            if self._broken:
+                self.reconnect()
+            idle = self.status == 0
+            try:
+                self._send_query(sql, params, fmt, 0)
+            except OSError as e:
+                if not idle:
+                    raise self._failed(e, idle) from e
+                # Not sent: nothing ran.
+                self.reconnect()
+                self._send_query(sql, params, fmt, 0)
+            try:
+                results, error = self._replies()
+            except (OSError, OperationalError) as e:
+                lost = self._failed(e, idle)
+                if lost is e:
+                    raise
+                raise lost from e
+            if (error is not None and idle and not results and error.code == "25006"
+                    and (self._again["target"] or "primary") == "primary"):
+                # The first statement refused by a former primary.
+                self.reconnect()
+                self._send_query(sql, params, fmt, 0)
+                results, error = self._replies()
         if error is not None:
             error.results = results
             raise error
@@ -819,7 +999,7 @@ class Connection:
             elif kind == b"I":
                 self._refuse_copy()
             elif kind == b"R":
-                self.status = payload[0]
+                self._ready(payload)
                 return results, error
             else:
                 raise InterfaceError(f"unexpected message {kind!r}")
@@ -927,7 +1107,7 @@ class Connection:
             elif kind == b"E":
                 error = _server_error(r)
             elif kind == b"R":
-                self.status = payload[0]
+                self._ready(payload)
                 if error is not None:
                     raise error
                 return count
@@ -1112,7 +1292,7 @@ class Connection:
             if kind == b"E":
                 error = _server_error(_Reader(reply))
             elif kind == b"R":
-                self.status = reply[0]
+                self._ready(reply)
                 if error is not None:
                     raise error
                 return
@@ -1635,7 +1815,7 @@ class Stream:
             elif kind == b"I":
                 conn._refuse_copy()
             elif kind == b"R":
-                conn.status = payload[0]
+                conn._ready(payload)
                 self._ready = True
                 if self._error is not None:
                     raise self._error
@@ -1680,7 +1860,7 @@ class Stream:
         raise StopIteration
 
     def _end(self, payload):
-        self._conn.status = payload[0]
+        self._conn._ready(payload)
         self._ready = True
         if self._conn._active is self:
             self._conn._active = None
@@ -2482,14 +2662,18 @@ def _target(s):
     if s.startswith("nucleus://"):
         u = urlsplit(s)
         out = {}
-        if u.hostname:
-            out["host"] = u.hostname
-        if u.port:
-            out["port"] = u.port
-        if u.username is not None:
-            out["user"] = unquote(u.username)
-        if u.password is not None:
-            out["password"] = unquote(u.password)
+        # Several servers (libpq's form): user:password@a:1,b:2.
+        userinfo, at, servers = u.netloc.rpartition("@")
+        servers = [x for x in servers.split(",") if x]
+        if servers:
+            out["host"], out["port"] = _server(servers[0])
+            if len(servers) > 1:
+                out["hosts"] = ",".join(servers[1:])
+        if at:
+            user, colon, password = userinfo.partition(":")
+            out["user"] = unquote(user)
+            if colon:
+                out["password"] = unquote(password)
         if u.path.strip("/"):
             out["database"] = unquote(u.path.strip("/"))
         for k, v in parse_qsl(u.query):
@@ -2497,8 +2681,12 @@ def _target(s):
                 out[k] = v.lower() in ("1", "true", "yes", "on")
             elif k in ("tls_ca", "tls_cert", "tls_key", "token"):
                 out[k] = v
-            elif k == "timeout":
+            elif k in ("timeout", "failover_timeout"):
                 out[k] = float(v)
+            elif k == "target":
+                out[k] = v
+            elif k == "load_balance":
+                out[k] = v.lower() in ("1", "true", "yes", "on", "random")
             else:
                 raise InterfaceError(f"unknown connection option {k!r}")
         return ("net", out)
@@ -2507,7 +2695,8 @@ def _target(s):
 
 def connect(host="127.0.0.1", port=None, user=None, password=_UNSET,
             database=None, timeout=None, tls=None, tls_ca=None, tls_verify=None,
-            tls_cert=None, tls_key=None, token=None, options=""):
+            tls_cert=None, tls_key=None, token=None, options="", hosts=None, target=None,
+            load_balance=None, failover_timeout=None):
     """Opens a connection (the defaults reach a local server as it starts).
 
     ``host`` may instead be a connection string, so a program moves
@@ -2529,11 +2718,20 @@ def connect(host="127.0.0.1", port=None, user=None, password=_UNSET,
     files) show the server a client certificate: one naming the user logs
     it in without a password, if the server accepts its CA.  ``token`` (an
     OpenID Connect identity token) logs in instead of the password: it
-    names the user."""
+    names the user.
+
+    A cluster: several servers — ``"nucleus://u:p@a:1,b:2,c:3/db"`` or
+    ``hosts="b:2,c:3"`` — and a ``target``: ``"primary"`` (the default),
+    ``"any"``, ``"replica"``, ``"prefer-replica"``; ``load_balance=True``
+    shuffles them first; ``failover_timeout`` (seconds) is how long to
+    look for a server again after a failover (``Connection.query``)."""
     given = {k: v for k, v in (("port", port), ("user", user), ("password", password),
                                ("database", database), ("timeout", timeout), ("tls", tls),
                                ("tls_ca", tls_ca), ("tls_verify", tls_verify),
-                               ("tls_cert", tls_cert), ("tls_key", tls_key), ("token", token))
+                               ("tls_cert", tls_cert), ("tls_key", tls_key), ("token", token),
+                               ("hosts", hosts), ("target", target),
+                               ("load_balance", load_balance),
+                               ("failover_timeout", failover_timeout))
              if v is not None and v is not _UNSET}
     target = _target(host) if isinstance(host, str) else None
     if target is not None and target[0] == "file":
@@ -2541,7 +2739,8 @@ def connect(host="127.0.0.1", port=None, user=None, password=_UNSET,
                     database=given.get("database", "nucleus"))
     s = {"host": host, "port": DEFAULT_PORT, "user": "nucleus", "password": "nucleus",
          "database": "nucleus", "timeout": 10.0, "tls": False, "tls_ca": None,
-         "tls_verify": True, "tls_cert": None, "tls_key": None, "token": None}
+         "tls_verify": True, "tls_cert": None, "tls_key": None, "token": None,
+         "hosts": None, "target": "primary", "load_balance": False, "failover_timeout": 30.0}
     if target is not None:
         s["host"] = "127.0.0.1"
         s.update(target[1])
@@ -2551,4 +2750,6 @@ def connect(host="127.0.0.1", port=None, user=None, password=_UNSET,
     return Connection(s["host"], s["port"], s["user"], s["password"], s["database"],
                       s["timeout"], tls=s["tls"], tls_ca=s["tls_ca"],
                       tls_verify=s["tls_verify"], tls_cert=s["tls_cert"],
-                      tls_key=s["tls_key"], token=s["token"])
+                      tls_key=s["tls_key"], token=s["token"], hosts=s["hosts"],
+                      target=s["target"], load_balance=s["load_balance"],
+                      failover_timeout=s["failover_timeout"])

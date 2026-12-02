@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Clients of a cluster (nucleus PLAN.md §M17.5 R5b): `connect(hosts:,
+  target:, loadBalance:, failoverTimeoutMs:)`; `role`, `serverPort`,
+  `lastCommit`, `waitCommit(_:timeoutMs:)` — the C driver's failover
+  rules.
 - Sync (nucleus PLAN.md §M16.7 Y6): `device.sync(with: server, waitMs:)`
   — one round (the device's `SYNC REQUEST`, the server's `SYNC $1`, the
   answer's `SYNC APPLY $1`); `syncSettle(with:rounds:)`, `syncPending()`.

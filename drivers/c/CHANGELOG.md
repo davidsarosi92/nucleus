@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Clients of a cluster (nucleus PLAN.md §M17.5 R5b, protocol version
+  12): `nc_config.hosts` (more servers, `"host:port,…"`), `target`
+  (`"primary"`, `"any"`, `"replica"`, `"prefer-replica"`),
+  `load_balance`, `failover_timeout_ms`; `nc_role`, `nc_server_host`,
+  `nc_server_port`, `nc_last_commit` (the commit token each Ready
+  brings), `nc_wait_commit`, `nc_reconnect`.  After a failover a
+  refused or unsent statement outside a transaction block runs again on
+  the new primary; a transaction block cut off has its next statement
+  refused (`08007`).  A connection that cannot be made is `08001` (was
+  no SQLSTATE).
+- Fixed: a write to a server that had died raised `SIGPIPE`, ending the
+  program — sends use `MSG_NOSIGNAL` (`SO_NOSIGPIPE` on Apple's systems;
+  `SIGPIPE` blocked around a TLS write elsewhere).
 - Live queries (nucleus PLAN.md §M16.6 S3): `nc_subscribe(c, name, sql,
   params, n, err)`, `nc_changes(c, name, timeout_ms, err)` — results of
   `(nc_ts, nc_diff, columns...)`, the first result and then each batch of

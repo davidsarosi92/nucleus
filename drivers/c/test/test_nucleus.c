@@ -13,7 +13,9 @@
 
 #ifndef _WIN32
 #include <netdb.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
 #endif
 
@@ -1240,7 +1242,207 @@ static void live_queries(void) {
     nc_close(db);
 }
 
+/* Targets against the one server (a primary): a replica asked for is
+ * refused, preferred falls back to the primary, any takes it. */
+static void targets(void) {
+    nc_config cfg = config();
+    nc_error err;
+    nc_conn *c;
+    cfg.target = "replica";
+    c = nc_connect(&cfg, &err);
+    CHECK(c == NULL && strstr(err.message, "is a primary") != NULL);
+    cfg.target = "prefer-replica";
+    c = nc_connect(&cfg, &err);
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(nc_role(c) == NC_ROLE_PRIMARY);
+        nc_close(c);
+    }
+    cfg.target = "any";
+    c = nc_connect(&cfg, &err);
+    CHECK(c != NULL);
+    if (c) {
+        nc_result_free(must(c, "SELECT 1", NULL, 0));
+        nc_close(c);
+    }
+    cfg.target = "neither";
+    CHECK(nc_connect(&cfg, &err) == NULL && strcmp(err.code, "22023") == 0);
+}
+
+/* A cluster (scripts/cluster-tests.sh: NUCLEUS_CLUSTER, the primary first,
+ * and its process NUCLEUS_CLUSTER_PRIMARY_PID): settling on the target
+ * whatever the order, reading one's writes on a replica by the commit
+ * token, and finding the new primary after the primary is killed. */
+static int cluster(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    const char *list = getenv("NUCLEUS_CLUSTER"), *pid = getenv("NUCLEUS_CLUSTER_PRIMARY_PID");
+    char first[256], host[256], name[64], sql[256];
+    const char *comma, *colon;
+    nc_config cfg = nc_default_config();
+    nc_conn *writer, *reader, *stale, *txn, *undo;
+    nc_config one = nc_default_config();
+    nc_error err;
+    nc_result *r;
+    uint64_t token;
+    uint16_t primary_port;
+    int i, ok = 0;
+    if (!list || !pid) return 0;
+    /* The primary is the first; start from the last. */
+    comma = strchr(list, ',');
+    snprintf(first, sizeof first, "%.*s", (int)(comma - list), list);
+    colon = strrchr(first, ':');
+    primary_port = (uint16_t)atoi(colon + 1);
+    snprintf(host, sizeof host, "%s", strrchr(list, ',') + 1);
+    colon = strrchr(host, ':');
+    cfg.port = (uint16_t)atoi(colon + 1);
+    host[colon - host] = 0;
+    cfg.host = host;
+    cfg.hosts = list;
+    cfg.failover_timeout_ms = 30000;
+    writer = nc_connect(&cfg, &err);
+    if (!writer) {
+        fprintf(stderr, "cluster: %s\n", err.message);
+        return 1;
+    }
+    CHECK(nc_server_port(writer) == primary_port);
+    CHECK(nc_role(writer) == NC_ROLE_PRIMARY);
+    txn = nc_connect(&cfg, &err);
+    undo = nc_connect(&cfg, &err);
+    CHECK(txn != NULL && undo != NULL);
+    if (!txn || !undo) return 1;
+    /* The reader from the primary (all on 127.0.0.1 here): passed by. */
+    cfg.target = "replica";
+    cfg.port = primary_port;
+    reader = nc_connect(&cfg, &err);
+    CHECK(reader != NULL);
+    if (!reader) return 1;
+    CHECK(nc_role(reader) == NC_ROLE_REPLICA);
+    CHECK(nc_server_port(reader) != primary_port);
+    table(name, sizeof name);
+    snprintf(sql, sizeof sql, "CREATE TABLE %s (id bigint PRIMARY KEY)", name);
+    nc_result_free(must(writer, sql, NULL, 0));
+    snprintf(sql, sizeof sql, "INSERT INTO %s VALUES (1)", name);
+    nc_result_free(must(writer, sql, NULL, 0));
+    token = nc_last_commit(writer);
+    CHECK(token > 0);
+    CHECK(nc_wait_commit(reader, token, 5000, &err) == 1);
+    snprintf(sql, sizeof sql, "SELECT count(*) FROM %s", name);
+    r = must(reader, sql, NULL, 0);
+    if (r) CHECK(strcmp(text_of(r, 0, 0), "1") == 0);
+    nc_result_free(r);
+    /* The token outlives the session (a new one's starts at 0). */
+    token = nc_last_commit(reader);
+    CHECK(nc_reconnect(reader, &err) == 0);
+    CHECK(nc_last_commit(reader) == token);
+    /* Two inside a transaction block when the primary dies. */
+    nc_result_free(must(txn, "BEGIN", NULL, 0));
+    nc_result_free(must(undo, "BEGIN", NULL, 0));
+    snprintf(sql, sizeof sql, "INSERT INTO %s VALUES (100)", name);
+    nc_result_free(must(txn, sql, NULL, 0));
+    token = nc_last_commit(writer);
+    /* A connection to the primary alone, left behind by the failover. */
+    one.host = "127.0.0.1";
+    one.port = primary_port;
+    stale = nc_connect(&one, &err);
+    CHECK(stale != NULL);
+    /* The primary killed: a statement fails (its outcome unknown) or
+     * runs on the new primary; the next does. */
+    kill((pid_t)atoi(pid), SIGKILL);
+    for (i = 2; i < 5 && !ok; i++) {
+        snprintf(sql, sizeof sql, "INSERT INTO %s VALUES (%d)", name, i);
+        r = nc_query(writer, sql, NULL, 0, &err);
+        ok = r != NULL;
+        if (!r) fprintf(stderr, "cluster: after the kill: %s (%s)\n", err.message, err.code);
+        nc_result_free(r);
+    }
+    CHECK(ok);
+    CHECK(nc_server_port(writer) != primary_port);
+    CHECK(nc_role(writer) == NC_ROLE_PRIMARY);
+    CHECK(nc_last_commit(writer) > token);
+    /* The transaction block went with its connection: the statement that
+     * finds it gone fails, the next is refused (not run alone on the new
+     * primary), the one after runs there.  A ROLLBACK passes. */
+    snprintf(sql, sizeof sql, "INSERT INTO %s VALUES (101)", name);
+    CHECK(nc_query(txn, sql, NULL, 0, &err) == NULL && strcmp(err.code, "08006") == 0);
+    snprintf(sql, sizeof sql, "INSERT INTO %s VALUES (102)", name);
+    CHECK(nc_query(txn, sql, NULL, 0, &err) == NULL && strcmp(err.code, "08007") == 0);
+    snprintf(sql, sizeof sql, "INSERT INTO %s VALUES (103)", name);
+    nc_result_free(must(txn, sql, NULL, 0));
+    CHECK(nc_server_port(txn) == nc_server_port(writer));
+    snprintf(sql, sizeof sql, "INSERT INTO %s VALUES (104)", name);
+    CHECK(nc_query(undo, sql, NULL, 0, &err) == NULL && strcmp(err.code, "08006") == 0);
+    nc_result_free(must(undo, " rollback", NULL, 0));
+    snprintf(sql, sizeof sql, "SELECT count(*) FROM %s WHERE id >= 100", name);
+    r = must(writer, sql, NULL, 0);
+    if (r) CHECK(strcmp(text_of(r, 0, 0), "1") == 0);
+    nc_result_free(r);
+    nc_close(txn);
+    nc_close(undo);
+    /* The new primary alone: the last replica killed, it loses its lease
+     * and refuses writes (25006). A statement refused so is run again on
+     * the primary looked for anew — there is none, so after the failover
+     * timeout the error says that, not the refusal. */
+    {
+        const char *pids = getenv("NUCLEUS_CLUSTER_PIDS"), *at = list;
+        long pid_of[3] = {0, 0, 0};
+        int port_of[3] = {0, 0, 0}, n = 0, other = -1, refused = 0;
+        nc_conn *lone;
+        while (n < 3 && at) {
+            port_of[n++] = atoi(strchr(at, ':') + 1);
+            at = strchr(at, ',');
+            if (at) at++;
+        }
+        for (n = 0, at = pids; n < 3 && at; n++) {
+            pid_of[n] = atol(at);
+            at = strchr(at, ',');
+            if (at) at++;
+        }
+        for (n = 1; n < 3; n++)
+            if (port_of[n] != nc_server_port(writer)) other = n;
+        cfg.target = "primary";
+        cfg.failover_timeout_ms = 1500;
+        lone = nc_connect(&cfg, &err);
+        CHECK(lone != NULL && other > 0 && pid_of[other] > 0);
+        if (lone && other > 0 && pid_of[other] > 0) {
+            CHECK(nc_server_port(lone) == nc_server_port(writer));
+            kill((pid_t)pid_of[other], SIGKILL);
+            for (i = 0; i < 100 && !refused; i++) {
+                struct timespec pause = {0, 100000000L};
+                snprintf(sql, sizeof sql, "INSERT INTO %s VALUES (%d)", name, 1000 + i);
+                r = nc_query(lone, sql, NULL, 0, &err);
+                if (!r) refused = 1;
+                nc_result_free(r);
+                if (!refused) nanosleep(&pause, NULL);
+            }
+            CHECK(refused && strcmp(err.code, "25006") != 0);
+            if (refused) fprintf(stderr, "cluster: alone: %s (%s)\n", err.message, err.code);
+        }
+        if (lone) nc_close(lone);
+    }
+    /* The stale connection: its statement fails, and closing it (a Bye
+     * sent to a reset connection) raises no SIGPIPE, which would end the
+     * program. */
+    if (stale) {
+        struct timespec settle = {0, 200000000L};
+        CHECK(nc_query(stale, "SELECT 1", NULL, 0, &err) == NULL);
+        nanosleep(&settle, NULL); /* the server's reset arrives */
+        nc_close(stale);
+    }
+    nc_close(reader);
+    nc_close(writer);
+    if (failures) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    printf("libnucleus: the cluster checks passed\n");
+    return 0;
+#endif
+}
+
 int main(void) {
+    if (getenv("NUCLEUS_CLUSTER")) return cluster();
     types_both_ways();
     errors_and_transactions();
     uuids();
@@ -1264,6 +1466,7 @@ int main(void) {
     streams();
     queues();
     live_queries();
+    targets();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

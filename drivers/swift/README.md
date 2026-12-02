@@ -156,6 +156,28 @@ try device.query("UPDATE todos SET done = true WHERE id = 1")  // offline too
 try device.syncSettle(with: server)  // rounds until nothing is left to send
 ```
 
+## A cluster
+
+Several servers named, the one wanted found among them by the role each
+says it has (protocol version 12), and found again after a failover:
+
+```swift
+let db = try Connection.connect(host: "db1", hosts: "db2:20035,db3:20035", target: "primary")
+let reader = try Connection.connect(host: "db1", hosts: "db2:20035,db3:20035", target: "prefer-replica")
+_ = try reader.waitCommit(db.lastCommit, timeoutMs: 5000)   // true: the replica has it
+```
+
+`role`, `serverPort`; `loadBalance: true` shuffles the servers first.  Outside a transaction block, a statement a former primary refused
+(`25006`) or one not sent because the connection had closed runs again on
+the primary found anew (looked for up to the failover timeout, 30 s);
+one whose connection died while it ran fails with `08006` (its outcome
+unknown) and the next statement connects anew.  Inside a transaction
+block the transaction went with the connection: the next statement is
+refused with `08007` — a `ROLLBACK` passes — and the one after runs on
+the new primary.  What the session set (`SET`, prepared statements) does
+not come along; the commit token does (nucleus DOCS.md §9 "Clients of a
+cluster").
+
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  `NucleusEmbedded` (its XCFramework) is the database,

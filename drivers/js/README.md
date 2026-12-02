@@ -238,6 +238,33 @@ await device.query("UPDATE todos SET done = true WHERE id = 1"); // offline too
 await device.syncSettle(server);      // rounds until nothing is left to send
 ```
 
+## A cluster
+
+Several servers named, the one wanted found among them by the role each
+says it has (protocol version 12), and found again after a failover:
+
+```ts
+const db = await connect("nucleus://user:pw@db1,db2,db3/app");          // the primary
+const reader = await connect("nucleus://user:pw@db1,db2,db3/app?target=prefer-replica");
+await db.query("INSERT INTO t VALUES (1)");
+await reader.waitCommit(db.lastCommit, 5000);   // true: the replica has it
+```
+
+`target` is `primary` (the default), `any`, `replica` or
+`prefer-replica`; `load_balance=random` (`loadBalance`) shuffles the
+servers first; `{ host, hosts: "b:20035,c:20035", target }` the same as
+options.  `role`, `serverHost`, `serverPort`, `reconnect()`.  Over TCP
+only: the WebSocket and HTTP transports reach one server.  Outside a transaction block, a statement a former primary refused
+(`25006`) or one not sent because the connection had closed runs again on
+the primary found anew (looked for up to the failover timeout, 30 s);
+one whose connection died while it ran fails with `08006` (its outcome
+unknown) and the next statement connects anew.  Inside a transaction
+block the transaction went with the connection: the next statement is
+refused with `08007` — a `ROLLBACK` passes — and the one after runs on
+the new primary.  What the session set (`SET`, prepared statements) does
+not come along; the commit token does (nucleus DOCS.md §9 "Clients of a
+cluster").
+
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  The edition in WebAssembly (`wasm/nucleus.wasm`)

@@ -128,9 +128,17 @@ public final class Connection {
 
     /// Connects and logs in.  TLS is not in this package's build of the C
     /// driver: a server over TLS is reached with another driver for now.
+    ///
+    /// A cluster: `hosts` names more servers (`"host:port,host:port"`),
+    /// `target` which to settle on (`"primary"`, `"any"`, `"replica"`,
+    /// `"prefer-replica"`); after a failover a statement a former primary
+    /// refused, or whose connection failed before it was sent, runs on the
+    /// server found anew (the C driver's `nc_config`).
     public static func connect(host: String = "127.0.0.1", port: UInt16 = 20035, user: String = "nucleus",
                                password: String = "nucleus", database: String = "nucleus",
-                               clientName: String = "nucleus-swift", token: String? = nil) throws -> Connection
+                               clientName: String = "nucleus-swift", token: String? = nil,
+                               hosts: String? = nil, target: String? = nil, loadBalance: Bool = false,
+                               failoverTimeoutMs: Int32 = 0) throws -> Connection
     {
         let arena = Arena()
         var cfg = nc_default_config()
@@ -141,6 +149,10 @@ public final class Connection {
         cfg.database = arena.cString(database)
         cfg.client_name = arena.cString(clientName)
         cfg.token = token.map { arena.cString($0) }
+        cfg.hosts = hosts.map { arena.cString($0) }
+        cfg.target = target.map { arena.cString($0) }
+        cfg.load_balance = loadBalance ? 1 : 0
+        cfg.failover_timeout_ms = failoverTimeoutMs
         var err = nc_error()
         guard let c = nc_connect(&cfg, &err) else { throw NucleusError(err) }
         return Connection(adopting: c)
@@ -314,6 +326,26 @@ public final class Connection {
 
     /// The server's version.
     public var serverVersion: String { c.flatMap { nc_server_version($0) }.map { String(cString: $0) } ?? "" }
+
+    /// The server's role: `NC_ROLE_PRIMARY`, `NC_ROLE_REPLICA`,
+    /// `NC_ROLE_READ_ONLY` (-1 from an older server).
+    public var role: Int32 { c.map(nc_role) ?? -1 }
+
+    /// The server settled on.
+    public var serverPort: UInt16 { c.map(nc_server_port) ?? 0 }
+
+    /// The newest commit token seen (kept across reconnects).
+    public var lastCommit: UInt64 { c.map(nc_last_commit) ?? 0 }
+
+    /// Waits until this server's snapshot has commit `token`, at most
+    /// `timeoutMs`: whether it does.
+    public func waitCommit(_ token: UInt64, timeoutMs: UInt32) throws -> Bool {
+        let c = try handle()
+        var err = nc_error()
+        let r = nc_wait_commit(c, token, timeoutMs, &err)
+        if r < 0 { throw NucleusError(err) }
+        return r == 1
+    }
 
     /// Says Bye and frees the connection (also when it is released).
     public func close() {

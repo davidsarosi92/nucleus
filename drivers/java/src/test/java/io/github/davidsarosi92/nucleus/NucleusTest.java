@@ -778,7 +778,125 @@ public final class NucleusTest {
         return passed;
     }
 
+    /** Targets against the one server (a primary): a replica refused, preferred falls back, any takes it. */
+    static void targets() {
+        NucleusException e = error(() -> NucleusClient.connect(config().target("replica")));
+        check(e.getMessage().contains("is a primary"), "a replica asked of a primary: " + e.getMessage());
+        try (NucleusClient db = NucleusClient.connect(config().target("prefer-replica"))) {
+            equal(db.role(), NucleusClient.ROLE_PRIMARY, "preferring a replica, the primary");
+        }
+        try (NucleusClient db = NucleusClient.connect(config().target("any"))) {
+            equal(db.query("SELECT 1").rows().get(0).get(0), 1, "any");
+        }
+        equal(errorCode(() -> NucleusClient.connect(config().target("neither"))), "22023", "an unknown target");
+    }
+
+    /**
+     * A cluster (scripts/cluster-tests.sh: NUCLEUS_CLUSTER, the primary first, its process
+     * NUCLEUS_CLUSTER_PRIMARY_PID): the target settled on whatever the order, one's writes read
+     * on a replica by the commit token, the new primary found after the primary is killed, and a
+     * transaction block the kill cut off not continued there.
+     */
+    static void cluster(String list, long pid) {
+        String[] servers = list.split(",");
+        Object[] first = NucleusClient.parseServer(servers[0]);
+        Object[] last = NucleusClient.parseServer(servers[servers.length - 1]);
+        int primaryPort = (Integer) first[1];
+        Config cfg = config().host((String) last[0]).port((Integer) last[1]).hosts(list);
+        try (NucleusClient writer = NucleusClient.connect(cfg);
+                NucleusClient txn = NucleusClient.connect(cfg);
+                NucleusClient undo = NucleusClient.connect(cfg);
+                // The reader from the primary: passed by.
+                NucleusClient reader = NucleusClient.connect(config().host((String) first[0])
+                        .port(primaryPort).hosts(list).target("replica"))) {
+            equal(writer.serverPort(), primaryPort, "the primary, whatever the order");
+            equal(writer.role(), NucleusClient.ROLE_PRIMARY, "its role");
+            equal(reader.role(), NucleusClient.ROLE_REPLICA, "a replica");
+            String t = table();
+            writer.query("CREATE TABLE " + t + " (id bigint PRIMARY KEY)");
+            writer.query("INSERT INTO " + t + " VALUES (1)");
+            long token = writer.lastCommit();
+            check(token > 0, "a token");
+            check(reader.waitCommit(token, 5000), "the replica has it");
+            equal(reader.query("SELECT count(*) FROM " + t).rows().get(0).get(0), 1L, "read on the replica");
+            long had = reader.lastCommit();
+            reader.reconnect();
+            equal(reader.lastCommit(), had, "the token outlives the session");
+            txn.query("BEGIN");
+            undo.query("BEGIN");
+            txn.query("INSERT INTO " + t + " VALUES (100)");
+            token = writer.lastCommit();
+            ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+            boolean ok = false;
+            for (int i = 2; i < 5 && !ok; i++) {
+                try {
+                    writer.query("INSERT INTO " + t + " VALUES (" + i + ")");
+                    ok = true;
+                } catch (NucleusException e) {
+                    System.out.println("after the kill: " + e.getMessage());
+                }
+            }
+            check(ok, "a write on the new primary");
+            check(writer.serverPort() != primaryPort, "another server");
+            equal(writer.role(), NucleusClient.ROLE_PRIMARY, "the new primary");
+            check(writer.lastCommit() > token, "a newer token");
+            // The transaction block went with its connection: the statement that finds it gone
+            // fails, the next is refused (not run alone on the new primary), the one after runs.
+            equal(code(() -> txn.query("INSERT INTO " + t + " VALUES (101)")), "08006", "the block's end");
+            equal(code(() -> txn.query("INSERT INTO " + t + " VALUES (102)")), "08007", "the block gone");
+            txn.query("INSERT INTO " + t + " VALUES (103)");
+            equal(txn.serverPort(), writer.serverPort(), "on the new primary");
+            // A ROLLBACK passes.
+            equal(code(() -> undo.query("INSERT INTO " + t + " VALUES (104)")), "08006", "the other's end");
+            undo.query(" rollback");
+            equal(writer.query("SELECT count(*) FROM " + t + " WHERE id >= 100").rows().get(0).get(0), 1L,
+                    "only what ran after");
+            // The new primary alone: the last replica killed, it loses its lease and refuses
+            // writes (25006). A statement refused so runs again on the primary looked for anew
+            // — there is none, so after the failover timeout the error says that.
+            String[] pids = System.getenv("NUCLEUS_CLUSTER_PIDS").split(",");
+            int other = 0;
+            for (int n = 1; n < 3; n++) {
+                if ((Integer) NucleusClient.parseServer(servers[n])[1] != writer.serverPort()) other = n;
+            }
+            try (NucleusClient lone = NucleusClient.connect(config().host((String) last[0])
+                    .port((Integer) last[1]).hosts(list).failoverTimeoutMillis(1500))) {
+                equal(lone.serverPort(), writer.serverPort(), "the new primary");
+                ProcessHandle.of(Long.parseLong(pids[other])).ifPresent(ProcessHandle::destroyForcibly);
+                String code = null;
+                for (int i = 0; i < 100 && code == null; i++) {
+                    int id = 1000 + i;
+                    code = code(() -> lone.query("INSERT INTO " + t + " VALUES (" + id + ")"));
+                    if (code == null) {
+                        try {
+                            Thread.sleep(100);
+                        } catch (InterruptedException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                }
+                check(code != null && !code.equals("25006"), "no primary found, not the refusal: " + code);
+            }
+        }
+        System.out.println("ok a cluster");
+    }
+
+    /** The SQLSTATE {@code work} fails with (null: it did not). */
+    static String code(Runnable work) {
+        try {
+            work.run();
+            return null;
+        } catch (NucleusException e) {
+            return e.code();
+        }
+    }
+
     public static void main(String[] args) {
+        String list = System.getenv("NUCLEUS_CLUSTER");
+        if (list != null) {
+            cluster(list, Long.parseLong(System.getenv("NUCLEUS_CLUSTER_PRIMARY_PID")));
+            return;
+        }
         int cases = runCases();
         run("authentication", NucleusTest::authentication);
         run("a Unix socket", NucleusTest::unixSocket);
@@ -790,7 +908,8 @@ public final class NucleusTest {
         run("a subject's key", NucleusTest::subjectKey);
         run("a stream's wait wakes", NucleusTest::streamWaitWakes);
         run("a live query wakes", NucleusTest::liveQueryWakes);
-        check(cases == 17 && passed == 27, "all tests ran");
+        run("targets", NucleusTest::targets);
+        check(cases == 17 && passed == 28, "all tests ran");
         System.out.println(passed + " tests passed");
     }
 }

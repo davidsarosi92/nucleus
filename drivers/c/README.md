@@ -139,6 +139,38 @@ nc_result_free(r);
 nc_unsubscribe(db, "open_tasks", &err);
 ```
 
+## A cluster
+
+Several servers named, the one wanted found among them by the role each
+says it has (protocol version 12), and found again after a failover:
+
+```c
+nc_config cfg = nc_default_config();
+cfg.host = "db1"; cfg.port = 20035;
+cfg.hosts = "db2:20035,db3:20035";      /* tried after host, in turn */
+cfg.target = "primary";                 /* or "any", "replica", "prefer-replica" */
+nc_conn *db = nc_connect(&cfg, &err);
+/* ... writes ... */
+uint64_t token = nc_last_commit(db);    /* the newest commit seen */
+cfg.target = "prefer-replica";
+nc_conn *reader = nc_connect(&cfg, &err);
+nc_wait_commit(reader, token, 5000, &err);   /* 1: the replica has it */
+```
+
+`nc_role(db)` says what the server is (`NC_ROLE_PRIMARY`,
+`NC_ROLE_REPLICA`, `NC_ROLE_READ_ONLY`); `cfg.load_balance = 1` shuffles
+the servers first (reads spread over replicas); `nc_reconnect` connects
+anew.  Outside a transaction block, a statement a former primary refused
+(`25006`) or one not sent because the connection had closed runs again on
+the primary found anew (looked for up to the failover timeout, 30 s);
+one whose connection died while it ran fails with `08006` (its outcome
+unknown) and the next statement connects anew.  Inside a transaction
+block the transaction went with the connection: the next statement is
+refused with `08007` — a `ROLLBACK` passes — and the one after runs on
+the new primary.  What the session set (`SET`, prepared statements) does
+not come along; the commit token does (nucleus DOCS.md §9 "Clients of a
+cluster").
+
 ## Licence
 
 MIT — see [LICENSE](LICENSE).  The database itself is AGPL-3.0-only; a

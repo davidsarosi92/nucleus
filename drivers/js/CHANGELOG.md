@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Clients of a cluster (nucleus PLAN.md §M17.5 R5e, protocol version
+  12), over TCP: several servers in the URL (`nucleus://u:p@a:1,b:2/db`,
+  `?target=`, `load_balance=random`, `failover_timeout=`) or `hosts`,
+  `target`, `loadBalance`, `failoverTimeoutMs`; `role`, `serverHost`,
+  `serverPort`, `lastCommit` (a bigint), `waitCommit(token, ms)`,
+  `reconnect()`.  After a failover a refused or unsent statement outside
+  a transaction block runs again on the new primary; a transaction block
+  cut off has its next statement refused (`08007`).  A connection lost
+  is `08006`, one that cannot be made `08001`.
 - Sync (nucleus PLAN.md §M16.7 Y6): `await device.sync(server, waitMs?)`
   — one round (the device's `SYNC REQUEST`, the server's `SYNC $1`, the
   answer's `SYNC APPLY $1`), the request and the answer as text so no

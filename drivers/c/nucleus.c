@@ -1,4 +1,8 @@
 /* libnucleus: see nucleus.h. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+/* SO_NOSIGPIPE, which strict POSIX hides there. */
+#define _DARWIN_C_SOURCE
+#endif
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200112L
 #endif
@@ -33,8 +37,13 @@ typedef SOCKET nc_socket;
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <signal.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
+#if defined(NC_WITH_OPENSSL) && !defined(SO_NOSIGPIPE)
+#include <pthread.h>
+#endif
 typedef int nc_socket;
 #define NC_BAD_SOCKET (-1)
 #define nc_closesocket close
@@ -62,6 +71,15 @@ struct nc_conn {
     /* What was received and not yet read: one recv for many frames. */
     unsigned char in[NC_READ_BUFFER];
     size_t in_at, in_len;
+    /* A cluster (protocol version 12). */
+    int role;             /* NC_ROLE_*, -1 unknown */
+    uint64_t last_commit; /* the newest commit token a Ready brought */
+    size_t answered;      /* statements the last Q ran ('K's) */
+    int broken;           /* the connection failed: reconnect first */
+    int lost_txn;         /* ...inside a transaction block: refuse the next */
+    nc_config *again;     /* the configuration kept, with several hosts */
+    char at_host[256];    /* the server settled on */
+    uint16_t at_port;
 };
 
 typedef struct {
@@ -767,12 +785,49 @@ static int memmem_word(const unsigned char *list, size_t n, const char *word) {
 
 /* ---------------------------------------------------------------- network */
 
+#if defined(NC_WITH_OPENSSL) && !defined(_WIN32) && !defined(SO_NOSIGPIPE)
+/* SSL_write on a connection the server closed raises SIGPIPE, which would
+ * end the program (Linux has no SO_NOSIGPIPE, and OpenSSL's socket BIO no
+ * MSG_NOSIGNAL): blocked for this thread around it, and one it raised
+ * taken back (libpq's way). */
+static int ssl_write_quiet(SSL *ssl, const void *p, int n) {
+    sigset_t pipe, old;
+    int pending, k;
+    sigemptyset(&pipe);
+    sigaddset(&pipe, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe, &old);
+    {
+        sigset_t now;
+        sigpending(&now);
+        pending = sigismember(&now, SIGPIPE);
+    }
+    k = SSL_write(ssl, p, n);
+    if (k <= 0 && !pending) {
+        struct timespec zero = {0, 0};
+        sigtimedwait(&pipe, NULL, &zero);
+    }
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return k;
+}
+#define NC_SSL_WRITE ssl_write_quiet
+#else
+#define NC_SSL_WRITE SSL_write
+#endif
+
+/* No SIGPIPE from a send to a closed connection (a failover's): an error
+ * instead. */
+#ifdef MSG_NOSIGNAL
+#define NC_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define NC_SEND_FLAGS 0
+#endif
+
 static int send_all(nc_conn *c, const unsigned char *p, size_t n) {
     if (c->io.send) return c->io.send(c->io.context, p, n) == 0 ? 0 : -1;
     while (n > 0) {
 #ifdef NC_WITH_OPENSSL
         if (c->ssl) {
-            int k = SSL_write(c->ssl, p, n > INT_MAX ? INT_MAX : (int)n);
+            int k = NC_SSL_WRITE(c->ssl, p, n > INT_MAX ? INT_MAX : (int)n);
             if (k <= 0) return -1;
             p += k;
             n -= (size_t)k;
@@ -782,7 +837,7 @@ static int send_all(nc_conn *c, const unsigned char *p, size_t n) {
 #ifdef _WIN32
         int k = send(c->sock, (const char *)p, (int)n, 0);
 #else
-        ssize_t k = send(c->sock, p, n, 0);
+        ssize_t k = send(c->sock, p, n, NC_SEND_FLAGS);
 #endif
         if (k <= 0) return -1;
         p += k;
@@ -894,7 +949,20 @@ static void drop_conn(nc_conn *c) {
 #endif
     if (c->sock != NC_BAD_SOCKET) nc_closesocket(c->sock);
     if (c->io.close) c->io.close(c->io.context);
+    free(c->again);
     free(c);
+}
+
+/* A Ready: the transaction status — and, from version 12, the session's
+ * commit token. */
+static void on_ready(nc_conn *c, const unsigned char *body, size_t len) {
+    c->status = len ? body[0] : 0;
+    if (len >= 9) {
+        uint64_t t = 0;
+        int i;
+        for (i = 8; i >= 1; i--) t = (t << 8) | body[i];
+        if (t > c->last_commit) c->last_commit = t;
+    }
 }
 
 /* The TLS session's tls-server-end-point value (RFC 5929: the server's
@@ -1017,7 +1085,24 @@ static void server_error(nc_error *err, const unsigned char *body, size_t len) {
 
 static nc_conn *login(nc_conn *c, const nc_config *cfg, nc_error *err);
 
+static nc_conn *connect_one(const nc_config *cfg, nc_error *err);
+static nc_conn *connect_cluster(const nc_config *cfg, nc_error *err);
+
 nc_conn *nc_connect(const nc_config *cfg, nc_error *err) {
+    nc_config d = nc_default_config();
+    nc_conn *c;
+    if (cfg && ((cfg->hosts && cfg->hosts[0]) || (cfg->target && strcmp(cfg->target, "primary") != 0)))
+        return connect_cluster(cfg, err);
+    c = connect_one(cfg, err);
+    if (c) {
+        if (!cfg) cfg = &d;
+        snprintf(c->at_host, sizeof c->at_host, "%s", cfg->host ? cfg->host : d.host);
+        c->at_port = cfg->port ? cfg->port : NC_DEFAULT_PORT;
+    }
+    return c;
+}
+
+static nc_conn *connect_one(const nc_config *cfg, nc_error *err) {
     nc_config d = nc_default_config();
     struct addrinfo hints, *res = NULL, *ai;
     char port[16];
@@ -1055,8 +1140,11 @@ nc_conn *nc_connect(const nc_config *cfg, nc_error *err) {
         local.sun_family = AF_UNIX;
         memcpy(local.sun_path, cfg->host, strlen(cfg->host) + 1);
         c->sock = socket(AF_UNIX, SOCK_STREAM, 0);
+#ifdef SO_NOSIGPIPE
+        if (c->sock != NC_BAD_SOCKET) setsockopt(c->sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
         if (c->sock == NC_BAD_SOCKET || connect(c->sock, (struct sockaddr *)&local, sizeof local) != 0) {
-            set_error(err, "", "cannot connect to %s", cfg->host);
+            set_error(err, "08001", "cannot connect to %s", cfg->host);
             if (c->sock != NC_BAD_SOCKET) nc_closesocket(c->sock);
             free(c);
             return NULL;
@@ -1083,13 +1171,16 @@ nc_conn *nc_connect(const nc_config *cfg, nc_error *err) {
     for (ai = res; ai; ai = ai->ai_next) {
         c->sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (c->sock == NC_BAD_SOCKET) continue;
+#ifdef SO_NOSIGPIPE
+        setsockopt(c->sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
         if (connect(c->sock, ai->ai_addr, (int)ai->ai_addrlen) == 0) break;
         nc_closesocket(c->sock);
         c->sock = NC_BAD_SOCKET;
     }
     freeaddrinfo(res);
     if (c->sock == NC_BAD_SOCKET) {
-        set_error(err, "", "cannot connect to %s:%s", cfg->host ? cfg->host : d.host, port);
+        set_error(err, "08001", "cannot connect to %s:%s", cfg->host ? cfg->host : d.host, port);
         free(c);
         return NULL;
     }
@@ -1123,6 +1214,7 @@ nc_conn *nc_connect_io(const nc_config *cfg, const nc_io *io, nc_error *err) {
 /* Says hello and logs in on c's transport: c, or NULL (c freed). */
 static nc_conn *login(nc_conn *c, const nc_config *cfg, nc_error *err) {
     nc_config d = nc_default_config();
+    c->role = -1;
     buf hello = {0};
     int rc, scram_started = 0;
     scram_state scram;
@@ -1232,8 +1324,9 @@ static nc_conn *login(nc_conn *c, const nc_config *cfg, nc_error *err) {
             snprintf(c->server, sizeof c->server, "%s", server ? server : "");
             free(server);
             c->session = (uint32_t)get_le(&r, 4);
+            if (c->version >= 12) c->role = (int)get_le(&r, 1);
         } else if (kind == 'R') {
-            c->status = len ? body[0] : 0;
+            on_ready(c, body, len);
             free(body);
             return c;
         } else if (kind == 'E') {
@@ -1398,6 +1491,7 @@ static nc_result *read_replies(nc_conn *c, nc_error *err, int *lost) {
             if (cur && read_row(cur, &r) != 0) r.bad = 1;
             break;
         case 'K':
+            c->answered++;
             if (!cur) cur = calloc(1, sizeof *cur);
             if (cur) {
                 cur->command = get_str(&r);
@@ -1416,7 +1510,7 @@ static nc_result *read_replies(nc_conn *c, nc_error *err, int *lost) {
             refuse_copy(c);
             break;
         case 'R':
-            c->status = len ? body[0] : 0;
+            on_ready(c, body, len);
             free(body);
             nc_result_free(cur);
             if (failed) {
@@ -1439,10 +1533,76 @@ static nc_result *read_replies(nc_conn *c, nc_error *err, int *lost) {
     }
 }
 
+/* The connection failed: the next statement connects anew — refused
+ * (08007) when a transaction block went with it. */
+static void failed(nc_conn *c, int idle) {
+    c->broken = 1;
+    c->lost_txn = !idle;
+}
+
+/* Whether sql is a ROLLBACK (or ABORT): what a lost transaction block's
+ * next statement may be. */
+static int is_rollback(const char *sql) {
+    char word[9];
+    size_t n = 0;
+    while (*sql == ' ' || *sql == '\t' || *sql == '\n' || *sql == '\r') sql++;
+    while (n < 8 && ((*sql >= 'a' && *sql <= 'z') || (*sql >= 'A' && *sql <= 'Z'))) word[n++] = (char)(*sql++ | 0x20);
+    word[n] = 0;
+    if ((*sql >= 'a' && *sql <= 'z') || (*sql >= 'A' && *sql <= 'Z')) return 0;
+    return strcmp(word, "rollback") == 0 || strcmp(word, "abort") == 0;
+}
+
 nc_result *nc_query(nc_conn *c, const char *sql, const nc_value *params, size_t nparams, nc_error *err) {
-    int lost;
-    if (send_query(c, sql, params, nparams, 0, 0, err) != 0) return NULL;
-    return read_replies(c, err, &lost);
+    int lost, idle;
+    nc_result *r;
+    nc_error scratch;
+    if (!err) err = &scratch;
+    if (!c->again) {
+        if (send_query(c, sql, params, nparams, 0, 0, err) != 0) return NULL;
+        return read_replies(c, err, &lost);
+    }
+    /* A cluster: the failover's rules (nc_config's hosts). */
+    if (c->lost_txn) {
+        /* Its transaction went with the connection: not run alone on the
+         * new server (but a ROLLBACK, which has nothing left to undo). */
+        if (nc_reconnect(c, err) != 0) return NULL;
+        c->lost_txn = 0;
+        if (!is_rollback(sql)) {
+            set_error(err, "08007", "the connection was lost inside a transaction block: its work is gone");
+            return NULL;
+        }
+    }
+    if (c->broken && nc_reconnect(c, err) != 0) return NULL;
+    idle = c->status == 0;
+    c->answered = 0;
+    if (send_query(c, sql, params, nparams, 0, 0, err) != 0) {
+        if (strcmp(err->code, "08006") != 0) return NULL;
+        if (!idle) {
+            failed(c, idle);
+            return NULL;
+        }
+        /* Not sent: nothing ran. */
+        if (nc_reconnect(c, err) != 0) return NULL;
+        c->answered = 0;
+        if (send_query(c, sql, params, nparams, 0, 0, err) != 0) {
+            failed(c, idle);
+            return NULL;
+        }
+    }
+    r = read_replies(c, err, &lost);
+    if (lost) failed(c, idle);
+    if (!r && !lost && idle && c->answered == 0 && strcmp(err->code, "25006") == 0 &&
+        (!c->again->target || strcmp(c->again->target, "primary") == 0)) {
+        /* The first statement refused by a former primary: nothing ran. */
+        if (nc_reconnect(c, err) != 0) return NULL;
+        if (send_query(c, sql, params, nparams, 0, 0, err) != 0) {
+            failed(c, idle);
+            return NULL;
+        }
+        r = read_replies(c, err, &lost);
+        if (lost) failed(c, idle);
+    }
+    return r;
 }
 
 int nc_pipeline(nc_conn *c, const nc_statement *stmts, size_t n, nc_result **results, nc_error *errors,
@@ -1621,7 +1781,7 @@ static int read_batch(nc_cursor *cur, unsigned char *body, size_t len) {
 
 /* Ready: the statement and the cursor's hold on the connection end. */
 static void cursor_end(nc_cursor *cur, const unsigned char *body, size_t len) {
-    cur->c->status = len ? body[0] : 0;
+    on_ready(cur->c, body, len);
     cur->ready = 1;
     cur->c->active = NULL;
 }
@@ -1938,7 +2098,7 @@ int64_t nc_copy_end(nc_conn *c, const char *fail, nc_error *err) {
             server_error(err, body, len);
             failed = 1;
         } else if (kind == 'R') {
-            c->status = len ? body[0] : 0;
+            on_ready(c, body, len);
             free(body);
             return failed ? -1 : count;
         }
@@ -1954,6 +2114,252 @@ int64_t nc_copy(nc_conn *c, const char *sql, const void *data, size_t len, nc_er
 }
 
 int nc_status(const nc_conn *c) { return c->status; }
+int nc_role(const nc_conn *c) { return c->role; }
+uint64_t nc_last_commit(const nc_conn *c) { return c->last_commit; }
+const char *nc_server_host(const nc_conn *c) { return c->at_host; }
+uint16_t nc_server_port(const nc_conn *c) { return c->at_port; }
+
+/* ------------------------------------------------------------- a cluster */
+
+/* A copy of cfg that owns its strings (one block, freed with free). */
+static nc_config *config_keep(const nc_config *cfg) {
+    const char **f[11];
+    nc_config *k;
+    size_t n = sizeof *k, i;
+    char *at;
+    k = malloc(sizeof *k);
+    if (!k) return NULL;
+    *k = *cfg;
+    f[0] = &k->host, f[1] = &k->user, f[2] = &k->password, f[3] = &k->database;
+    f[4] = &k->client_name, f[5] = &k->tls_ca, f[6] = &k->tls_cert, f[7] = &k->tls_key;
+    f[8] = &k->token, f[9] = &k->hosts, f[10] = &k->target;
+    for (i = 0; i < 11; i++)
+        if (*f[i]) n += strlen(*f[i]) + 1;
+    free(k);
+    k = malloc(n);
+    if (!k) return NULL;
+    *k = *cfg;
+    f[0] = &k->host, f[1] = &k->user, f[2] = &k->password, f[3] = &k->database;
+    f[4] = &k->client_name, f[5] = &k->tls_ca, f[6] = &k->tls_cert, f[7] = &k->tls_key;
+    f[8] = &k->token, f[9] = &k->hosts, f[10] = &k->target;
+    at = (char *)(k + 1);
+    for (i = 0; i < 11; i++) {
+        if (*f[i]) {
+            size_t len = strlen(*f[i]) + 1;
+            memcpy(at, *f[i], len);
+            *f[i] = at;
+            at += len;
+        }
+    }
+    return k;
+}
+
+#define NC_MAX_SERVERS 32
+
+typedef struct {
+    char host[256];
+    uint16_t port;
+} nc_server;
+
+/* "host", "host:port", "[v6]", "[v6]:port" (len bytes of p). */
+static int parse_server(const char *p, size_t len, nc_server *out) {
+    const char *colon = NULL;
+    size_t i, hl;
+    out->port = NC_DEFAULT_PORT;
+    if (len && p[0] == '[') {
+        const char *end = memchr(p, ']', len);
+        if (!end) return -1;
+        hl = (size_t)(end - p - 1);
+        if (hl >= sizeof out->host) return -1;
+        memcpy(out->host, p + 1, hl);
+        out->host[hl] = 0;
+        if ((size_t)(end - p) + 1 < len) {
+            if (end[1] != ':') return -1;
+            out->port = (uint16_t)atoi(end + 2);
+        }
+        return 0;
+    }
+    for (i = 0; i < len; i++)
+        if (p[i] == ':') colon = p + i;
+    hl = colon ? (size_t)(colon - p) : len;
+    if (hl == 0 || hl >= sizeof out->host) return -1;
+    memcpy(out->host, p, hl);
+    out->host[hl] = 0;
+    if (colon) out->port = (uint16_t)atoi(colon + 1);
+    return 0;
+}
+
+/* The target as a number: 0 primary, 1 any, 2 replica, 3 prefer-replica;
+ * -1 unknown. */
+static int target_of(const char *t) {
+    if (!t || !strcmp(t, "primary")) return 0;
+    if (!strcmp(t, "any")) return 1;
+    if (!strcmp(t, "replica")) return 2;
+    if (!strcmp(t, "prefer-replica")) return 3;
+    return -1;
+}
+
+static void sleep_ms(unsigned ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    struct timespec t;
+    t.tv_sec = ms / 1000;
+    t.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&t, NULL);
+#endif
+}
+
+static uint64_t now_ms(void) {
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+#endif
+}
+
+/* The first of cfg's servers that is what its target asks for. */
+static nc_conn *connect_cluster(const nc_config *cfg, nc_error *err) {
+    nc_server servers[NC_MAX_SERVERS];
+    size_t n = 0, i;
+    int target = target_of(cfg->target);
+    const char *p = cfg->hosts;
+    nc_conn *fallback = NULL;
+    nc_error scratch;
+    if (!err) err = &scratch;
+    if (target < 0) {
+        set_error(err, "22023", "target %s: primary, any, replica or prefer-replica", cfg->target);
+        return NULL;
+    }
+    snprintf(servers[0].host, sizeof servers[0].host, "%s", cfg->host ? cfg->host : "127.0.0.1");
+    servers[0].port = cfg->port ? cfg->port : NC_DEFAULT_PORT;
+    n = 1;
+    while (p && *p) {
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len) {
+            if (n == NC_MAX_SERVERS || parse_server(p, len, &servers[n]) != 0) {
+                set_error(err, "22023", "hosts: not host:port,…");
+                return NULL;
+            }
+            n++;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    if (cfg->load_balance) {
+        uint64_t x = now_ms() ^ (uint64_t)(uintptr_t)&x;
+        for (i = n - 1; i > 0; i--) {
+            nc_server t;
+            size_t j;
+            x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+            j = (size_t)(x % (i + 1));
+            t = servers[i], servers[i] = servers[j], servers[j] = t;
+        }
+    }
+    set_error(err, "08006", "no server to connect to");
+    for (i = 0; i < n; i++) {
+        nc_config one = *cfg;
+        nc_conn *c;
+        int role;
+        one.host = servers[i].host;
+        one.port = servers[i].port;
+        c = connect_one(&one, err);
+        if (!c) continue;
+        memcpy(c->at_host, servers[i].host, sizeof c->at_host); /* both 256, NUL-ended */
+        c->at_port = servers[i].port;
+        /* Without a role (an older server): taken for a primary. */
+        role = c->role < 0 ? NC_ROLE_PRIMARY : c->role;
+        if (target == 1 || (target == 0 && role == NC_ROLE_PRIMARY) ||
+            (target >= 2 && role == NC_ROLE_REPLICA)) {
+            nc_close(fallback);
+            c->again = config_keep(cfg);
+            if (!c->again) {
+                nc_close(c);
+                set_error(err, "", "out of memory");
+                return NULL;
+            }
+            return c;
+        }
+        if (target == 3 && role == NC_ROLE_PRIMARY && !fallback) {
+            fallback = c;
+            continue;
+        }
+        set_error(err, "08006", "%s:%u is %s", servers[i].host, (unsigned)servers[i].port,
+                  role == NC_ROLE_REPLICA   ? "a replica"
+                  : role == NC_ROLE_PRIMARY ? "a primary"
+                                            : "a primary taking no writes");
+        nc_close(c);
+    }
+    if (fallback) {
+        fallback->again = config_keep(cfg);
+        if (!fallback->again) {
+            nc_close(fallback);
+            set_error(err, "", "out of memory");
+            return NULL;
+        }
+    }
+    return fallback;
+}
+
+int nc_reconnect(nc_conn *c, nc_error *err) {
+    nc_config d = nc_default_config();
+    const nc_config *cfg = c->again ? c->again : &d;
+    uint64_t until = now_ms() + (uint64_t)(cfg->failover_timeout_ms > 0 ? cfg->failover_timeout_ms : 30000);
+    unsigned wait = 50;
+    nc_conn *n;
+    nc_config *again;
+    uint64_t token;
+    for (;;) {
+        n = c->again ? connect_cluster(c->again, err) : NULL;
+        if (n) break;
+        if (!c->again) {
+            set_error(err, "", "nc_reconnect: the connection was made with one host");
+            return -1;
+        }
+        if (now_ms() + wait >= until) return -1;
+        sleep_ms(wait);
+        wait = wait * 2 > 1000 ? 1000 : wait * 2;
+    }
+    /* The old connection's transport closed; the new one in its place,
+     * the configuration and the token kept. */
+    if (c->active) {
+        c->active->ready = 1;
+        c->active->c = NULL;
+    }
+#ifdef NC_WITH_OPENSSL
+    if (c->ssl) SSL_free(c->ssl);
+    if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);
+#endif
+    if (c->sock != NC_BAD_SOCKET) nc_closesocket(c->sock);
+    if (c->io.close) c->io.close(c->io.context);
+    free(c->copy_body);
+    free(n->again);
+    again = c->again;
+    token = c->last_commit;
+    *c = *n;
+    c->again = again;
+    if (token > c->last_commit) c->last_commit = token;
+    free(n);
+    return 0;
+}
+
+int nc_wait_commit(nc_conn *c, uint64_t token, uint32_t timeout_ms, nc_error *err) {
+    nc_value p[2];
+    nc_result *r;
+    const nc_value *v;
+    int seen;
+    p[0] = nc_int((int64_t)token);
+    p[1] = nc_int((int64_t)timeout_ms);
+    r = nc_query(c, "SELECT nc_wait_commit($1, $2)", p, 2, err);
+    if (!r) return -1;
+    v = nc_rows(r) > 0 ? nc_value_at(r, 0, 0) : NULL;
+    seen = v && v->type == NC_BOOL ? (v->as.boolean ? 1 : 0) : -1;
+    nc_result_free(r);
+    if (seen < 0) set_error(err, "08P01", "nc_wait_commit gave no answer");
+    return seen;
+}
 const char *nc_server_version(const nc_conn *c) { return c->server; }
 uint32_t nc_session_id(const nc_conn *c) { return c->session; }
 
@@ -2497,7 +2903,7 @@ static int subject_key(nc_conn *c, int action, const char *subject, const uint8_
             server_error(err, body, len);
             failed = 1;
         } else if (kind == 'R') {
-            c->status = len ? body[0] : 0;
+            on_ready(c, body, len);
             free(body);
             return failed ? -1 : 0;
         }

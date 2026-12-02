@@ -235,6 +235,13 @@ struct Config {
     std::string tls_key;
     // An OpenID Connect identity token, instead of the password.
     std::string token;
+    // A cluster (nc_config's hosts): more servers "host:port,…", the
+    // target ("primary", "any", "replica", "prefer-replica"), shuffled
+    // first or not, how long to look for a server after a failover (ms).
+    std::string hosts;
+    std::string target;
+    bool load_balance = false;
+    int failover_timeout_ms = 0;
 };
 
 struct Column {
@@ -538,6 +545,10 @@ public:
         c.tls_cert = config.tls_cert.empty() ? nullptr : config.tls_cert.c_str();
         c.tls_key = config.tls_key.empty() ? nullptr : config.tls_key.c_str();
         c.token = config.token.empty() ? nullptr : config.token.c_str();
+        c.hosts = config.hosts.empty() ? nullptr : config.hosts.c_str();
+        c.target = config.target.empty() ? nullptr : config.target.c_str();
+        c.load_balance = config.load_balance ? 1 : 0;
+        c.failover_timeout_ms = config.failover_timeout_ms;
         nc_error err;
         conn_ = nc_connect(&c, &err);
         if (!conn_) throw Error(err.message, err.code, err.hint);
@@ -765,6 +776,27 @@ public:
     /// 0 idle, 1 in a transaction block, 2 in a failed block.
     int status() const { return nc_status(conn_); }
     std::string server_version() const { return nc_server_version(conn_); }
+    /// The server's role: NC_ROLE_PRIMARY, NC_ROLE_REPLICA,
+    /// NC_ROLE_READ_ONLY (-1 from an older server).
+    int role() const { return nc_role(conn_); }
+    /// The server settled on.
+    std::string server_host() const { return nc_server_host(conn_); }
+    uint16_t server_port() const { return nc_server_port(conn_); }
+    /// The newest commit token seen (kept across reconnects).
+    uint64_t last_commit() const { return nc_last_commit(conn_); }
+    /// Waits until this server's snapshot has commit `token`, at most
+    /// `timeout_ms`: whether it does.
+    bool wait_commit(uint64_t token, uint32_t timeout_ms) {
+        nc_error err;
+        int r = nc_wait_commit(conn_, token, timeout_ms, &err);
+        if (r < 0) throw Error(err.message, err.code, err.hint);
+        return r == 1;
+    }
+    /// Connects anew to the server the target asks for.
+    void reconnect() {
+        nc_error err;
+        if (nc_reconnect(conn_, &err) != 0) throw Error(err.message, err.code, err.hint);
+    }
 
 private:
     nc_conn* conn_ = nullptr;

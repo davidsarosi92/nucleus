@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Clients of a cluster (nucleus PLAN.md §M17.5 R5b): `Config::hosts`,
+  `target`, `load_balance`, `failover_timeout_ms`; `role()`,
+  `server_host()`, `server_port()`, `last_commit()`, `wait_commit()`,
+  `reconnect()` — the C driver's failover rules.
 - Live queries (nucleus PLAN.md §M16.6 S3): `db.subscribe(sql, params)`
   → `Subscription` — `rows()` (the result, kept on this side), `at()`,
   `changes(timeout_ms)` (the next batch as `Change{diff, row}`, applied),

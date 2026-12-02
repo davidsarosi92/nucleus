@@ -137,6 +137,33 @@ device.query("UPDATE todos SET done = true WHERE id = 1");   // offline too
 device.syncSettle(server, 10);       // rounds until nothing is left to send
 ```
 
+## A cluster
+
+Several servers named, the one wanted found among them by the role each
+says it has (protocol version 12), and found again after a failover:
+
+```java
+Config cfg = new Config().host("db1").hosts("db2:20035,db3:20035")   // tried after host, in turn
+        .target("primary");                // or "any", "replica", "prefer-replica"
+NucleusClient db = NucleusClient.connect(cfg);
+long token = db.lastCommit();              // the newest commit seen
+NucleusClient reader = NucleusClient.connect(new Config().host("db1")
+        .hosts("db2:20035,db3:20035").target("prefer-replica"));
+reader.waitCommit(token, 5000);            // true: the replica has it
+```
+
+`role()`, `serverHost()`, `serverPort()`, `reconnect()`;
+`loadBalance(true)` shuffles the servers first.  Outside a transaction block, a statement a former primary refused
+(`25006`) or one not sent because the connection had closed runs again on
+the primary found anew (looked for up to the failover timeout, 30 s);
+one whose connection died while it ran fails with `08006` (its outcome
+unknown) and the next statement connects anew.  Inside a transaction
+block the transaction went with the connection: the next statement is
+refused with `08007` — a `ROLLBACK` passes — and the one after runs on
+the new primary.  What the session set (`SET`, prepared statements) does
+not come along; the commit token does (nucleus DOCS.md §9 "Clients of a
+cluster").
+
 ## Licence
 
 MIT — see [LICENSE](LICENSE).  The database itself is AGPL-3.0-only; a

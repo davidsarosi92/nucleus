@@ -23,6 +23,11 @@ A session syncs with a server through the Java driver's `sync(server)`
 (nucleus DOCS.md §8.48): the database in the app holds the server's rows
 in shapes and writes them offline.
 
+A server's cluster — a primary and its replicas — is reached the Java
+driver's way (`Config.hosts`, `target`; its README's "A cluster"): the
+primary found by the role each server says it has, and found again after
+a failover.
+
 ## Building
 
 ```sh

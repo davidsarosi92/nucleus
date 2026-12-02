@@ -984,5 +984,121 @@ class Sync(unittest.TestCase):
             self.assertEqual(device.query(f"SELECT * FROM {t} ORDER BY id")[-1].rows, want)
             self.assertEqual(device.query("SELECT code FROM nc_sync_refused")[-1].rows, [("23N01",)])
 
+@server_only
+class Targets(unittest.TestCase):
+    """Targets against the one server (a primary)."""
+
+    def test_a_target_settles_or_refuses(self):
+        with self.assertRaises(nucleus.OperationalError) as e:
+            connect(target="replica")
+        self.assertIn("is a primary", str(e.exception))
+        with connect(target="prefer-replica") as c:
+            self.assertEqual(c.role, nucleus.ROLE_PRIMARY)
+        with connect(target="any") as c:
+            self.assertEqual(c.execute("SELECT 1").rows, [(1,)])
+        with self.assertRaises(nucleus.Error) as e:
+            connect(target="neither")
+        self.assertEqual(e.exception.code, "22023")
+
+    def test_a_rollback_is_told_apart(self):
+        for yes in ("ROLLBACK", "  rollback;", "Abort", "\nROLLBACK WORK"):
+            self.assertTrue(nucleus._is_rollback(yes), yes)
+        for no in ("INSERT INTO t VALUES (1)", "rollbacks", "COMMIT", "", "SELECT 'rollback'"):
+            self.assertFalse(nucleus._is_rollback(no), no)
+
+    def test_a_connection_string_names_several_servers(self):
+        self.assertEqual(
+            nucleus._target("nucleus://u:p@a:1,b:2,[::1]:3/db?target=replica&load_balance=random"),
+            ("net", {"host": "a", "port": 1, "hosts": "b:2,[::1]:3", "user": "u",
+                     "password": "p", "database": "db", "target": "replica",
+                     "load_balance": True}))
+
+
+CLUSTER = os.environ.get("NUCLEUS_CLUSTER")
+
+
+@unittest.skipUnless(CLUSTER, "no cluster (scripts/cluster-tests.sh)")
+class Cluster(unittest.TestCase):
+    """A primary and two replicas (scripts/cluster-tests.sh): the target
+    settled on whatever the order, one's writes read on a replica by the
+    commit token, the new primary found after the primary is killed, and a
+    transaction block the kill cut off not continued there."""
+
+    def test_a_failover(self):
+        import signal
+        servers = CLUSTER.split(",")
+        primary_port = nucleus._server(servers[0])[1]
+        url = "nucleus://nucleus:nucleus@" + ",".join(reversed(servers)) + "/nucleus"
+        # The reader from the primary: passed by.
+        forwards = "nucleus://nucleus:nucleus@" + CLUSTER + "/nucleus?target=replica"
+        with nucleus.connect(url) as writer, nucleus.connect(forwards) as reader, \
+                nucleus.connect(url) as txn, nucleus.connect(url) as undo:
+            self.assertEqual(writer.server_port, primary_port)
+            self.assertEqual(writer.role, nucleus.ROLE_PRIMARY)
+            self.assertEqual(reader.role, nucleus.ROLE_REPLICA)
+            t = table()
+            writer.execute(f"CREATE TABLE {t} (id bigint PRIMARY KEY)")
+            writer.execute(f"INSERT INTO {t} VALUES (1)")
+            token = writer.last_commit
+            self.assertGreater(token, 0)
+            self.assertTrue(reader.wait_commit(token, 5000))
+            self.assertEqual(reader.execute(f"SELECT count(*) FROM {t}").rows, [(1,)])
+            had = reader.last_commit
+            reader.reconnect()
+            self.assertEqual(reader.last_commit, had, "the token outlives the session")
+            txn.execute("BEGIN")
+            undo.execute("BEGIN")
+            txn.execute(f"INSERT INTO {t} VALUES (100)")
+            token = writer.last_commit
+            os.kill(int(os.environ["NUCLEUS_CLUSTER_PRIMARY_PID"]), signal.SIGKILL)
+            ok = False
+            for i in range(2, 5):
+                try:
+                    writer.execute(f"INSERT INTO {t} VALUES ({i})")
+                    ok = True
+                    break
+                except nucleus.OperationalError as e:
+                    print("after the kill:", e)
+            self.assertTrue(ok)
+            self.assertNotEqual(writer.server_port, primary_port)
+            self.assertEqual(writer.role, nucleus.ROLE_PRIMARY)
+            self.assertGreater(writer.last_commit, token)
+            # The transaction block went with its connection: the statement
+            # that finds it gone fails, the next is refused (not run alone
+            # on the new primary), the one after runs there.
+            for i, code in ((101, "08006"), (102, "08007")):
+                with self.assertRaises(nucleus.OperationalError) as e:
+                    txn.execute(f"INSERT INTO {t} VALUES ({i})")
+                self.assertEqual(e.exception.code, code)
+            txn.execute(f"INSERT INTO {t} VALUES (103)")
+            self.assertEqual(txn.server_port, writer.server_port)
+            # A ROLLBACK passes.
+            with self.assertRaises(nucleus.OperationalError) as e:
+                undo.execute(f"INSERT INTO {t} VALUES (104)")
+            self.assertEqual(e.exception.code, "08006")
+            undo.execute(" rollback")
+            self.assertEqual(writer.execute(f"SELECT count(*) FROM {t} WHERE id >= 100").rows, [(1,)])
+            # The new primary alone: the last replica killed, it loses its
+            # lease and refuses writes (25006). A statement refused so runs
+            # again on the primary looked for anew — there is none, so
+            # after the failover timeout the error says that.
+            pids = os.environ["NUCLEUS_CLUSTER_PIDS"].split(",")
+            other = next(n for n in (1, 2) if nucleus._server(servers[n])[1] != writer.server_port)
+            with nucleus.connect(url + "?failover_timeout=1.5") as lone:
+                self.assertEqual(lone.server_port, writer.server_port)
+                os.kill(int(pids[other]), signal.SIGKILL)
+                code = None
+                for i in range(100):
+                    try:
+                        lone.execute(f"INSERT INTO {t} VALUES ({1000 + i})")
+                    except nucleus.Error as e:
+                        code = e.code
+                        print("alone:", e)
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(code)
+                self.assertNotEqual(code, "25006")
+
+
 if __name__ == "__main__":
     unittest.main()

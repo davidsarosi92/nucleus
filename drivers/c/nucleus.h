@@ -38,7 +38,7 @@ extern "C" {
  * 8: a subject's key presented (nc_present_subject_key); 9: requests on a
  * collection's documents (nc_document); 10: waiting on a stream
  * (nc_wait_stream). */
-#define NC_PROTOCOL_VERSION 10
+#define NC_PROTOCOL_VERSION 12
 /* Rows a cursor asks the server for at a time. */
 #define NC_DEFAULT_FETCH 1000
 /* Rows a columnar batch holds when none is given. */
@@ -129,6 +129,21 @@ typedef struct nc_config {
     /* An OpenID Connect identity token to log in with instead of the
      * password: it names the user (OAUTHBEARER). */
     const char *token;
+    /* A cluster (protocol version 12): more servers, "host:port,host:port"
+     * ([v6]:port for IPv6), tried after host:port in turn; target which
+     * to settle on — "primary" (NULL: the default), "any", "replica",
+     * "prefer-replica"; load_balance = 1 shuffles them first (spreading
+     * reads over replicas); failover_timeout_ms how long to look for a
+     * server again after a failover (0: 30 000).  With hosts set, outside
+     * a transaction block, a statement a former primary refused (25006)
+     * or whose connection failed before it was sent runs again on the
+     * server found anew; one whose connection died while it ran fails
+     * (its outcome unknown), and the next statement connects anew.  What
+     * the session set (prepared statements, SET) does not come along. */
+    const char *hosts;
+    const char *target;
+    int load_balance;
+    int failover_timeout_ms;
 } nc_config;
 
 /* An error: SQLSTATE (empty for a driver or network error), message, and
@@ -265,6 +280,27 @@ int64_t nc_copy(nc_conn *c, const char *sql, const void *data, size_t len, nc_er
 /* 0 idle, 1 in a transaction block, 2 in a failed block. */
 int nc_status(const nc_conn *c);
 const char *nc_server_version(const nc_conn *c);
+
+/* The server's role (protocol version 12): NC_ROLE_PRIMARY (taking
+ * writes), NC_ROLE_REPLICA, NC_ROLE_READ_ONLY (a primary taking none: no
+ * lease, stepped down; a witness) — or -1 from an older server. */
+#define NC_ROLE_PRIMARY 0
+#define NC_ROLE_REPLICA 1
+#define NC_ROLE_READ_ONLY 2
+int nc_role(const nc_conn *c);
+/* The server settled on (of cfg's host and hosts). */
+const char *nc_server_host(const nc_conn *c);
+uint16_t nc_server_port(const nc_conn *c);
+/* The newest commit token seen — each Ready brings the session's
+ * (nc_last_commit()), kept across reconnects: a replica's connection
+ * waits for it to read this session's writes. */
+uint64_t nc_last_commit(const nc_conn *c);
+/* Waits until this server's snapshot has commit token, at most
+ * timeout_ms: 1 if it does, 0 if not, -1 (err filled) on failure. */
+int nc_wait_commit(nc_conn *c, uint64_t token, uint32_t timeout_ms, nc_error *err);
+/* Connects anew to the server cfg's target asks for (looking for up to
+ * failover_timeout_ms): 0, or -1 (err filled; c unchanged). */
+int nc_reconnect(nc_conn *c, nc_error *err);
 uint32_t nc_session_id(const nc_conn *c);
 
 /* Says Bye and frees the connection. */

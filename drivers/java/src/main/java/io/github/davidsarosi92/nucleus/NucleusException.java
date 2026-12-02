@@ -26,6 +26,23 @@ public class NucleusException extends RuntimeException {
         this.hint = null;
     }
 
+    /** The connection failed (08006): {@code cause}, the network's. */
+    static NucleusException lost(Throwable cause) {
+        String why = cause.getMessage() != null ? cause.getMessage() : "the server closed it";
+        return new NucleusException(cause, "connection lost: " + why, "08006");
+    }
+
+    /** No connection could be made to {@code where} (08001). */
+    static NucleusException unreachable(String where, Throwable cause) {
+        return new NucleusException(cause, "cannot connect to " + where + ": " + cause.getMessage(), "08001");
+    }
+
+    private NucleusException(Throwable cause, String message, String code) {
+        super(message + " (" + code + ")", cause);
+        this.code = code;
+        this.hint = null;
+    }
+
     /** The SQLSTATE, or null for a driver-side error. */
     public String code() {
         return code;

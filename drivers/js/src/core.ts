@@ -42,7 +42,13 @@ export type { PlainValue } from "./columns.ts";
 // subject's key presented (presentSubjectKey); 9: requests on a
 // collection's documents (collection); 10: waiting on a stream
 // (waitStream, streamOf).
-export const PROTOCOL_VERSION = 10;
+export const PROTOCOL_VERSION = 12;
+
+/** A server's role, from the Welcome (protocol version 12). */
+export const ROLE_PRIMARY = 0;
+export const ROLE_REPLICA = 1;
+/** A primary taking no writes (no lease, stepped down; a witness). */
+export const ROLE_READ_ONLY = 2;
 /** Rows a stream asks the server for at a time. */
 export const DEFAULT_FETCH = 1000;
 /** Rows a columnar batch holds when none is given. */
@@ -482,6 +488,22 @@ export interface ConnectOptions {
    *  `ws://host:20039/ncp` or `wss://…` — from a browser, Node 22+, Deno
    *  or Bun.  `host`, `port` and `tls` are not used then. */
   webSocket?: string;
+  /** A cluster: more servers, `"host:port,host:port"` (`[v6]:port`), tried
+   *  after `host` in turn.  With them, outside a transaction block, a
+   *  statement a former primary refused (25006) or sent on a connection
+   *  that had closed runs again on the server found anew; one whose
+   *  connection died while it ran rejects (its outcome unknown) and the
+   *  next statement connects anew — inside a transaction block, the next
+   *  statement is refused (08007: the transaction is gone) and the one
+   *  after connects anew.  What the session set does not come along. */
+  hosts?: string;
+  /** Which server to settle on: `"primary"` (the default), `"any"`,
+   *  `"replica"`, `"prefer-replica"`. */
+  target?: string;
+  /** Shuffles the servers first: reads spread over the replicas. */
+  loadBalance?: boolean;
+  /** How long to look for a server again after a failover. */
+  failoverTimeoutMs?: number;
   /** A server reached a request at a time over HTTP (the `web` front end):
    *  its URL, `http://host:20039/ncp` or `https://…` — with `fetch`, where
    *  even a WebSocket cannot stay open (serverless and edge functions).
@@ -920,7 +942,7 @@ export function openWebSocket(url: string, timeoutMs = 10_000): Promise<Socket> 
     let open = false;
     const timer = setTimeout(() => {
       ws.close();
-      reject(new NucleusError(`cannot connect to ${url}: timed out`));
+      reject(new NucleusError(`cannot connect to ${url}: timed out`, "08001"));
     }, timeoutMs);
     const socket: Socket = {
       write(b: Uint8Array) {
@@ -955,7 +977,7 @@ export function openWebSocket(url: string, timeoutMs = 10_000): Promise<Socket> 
     ws.onerror = () => {
       if (!open) {
         clearTimeout(timer);
-        reject(new NucleusError(`cannot connect to ${url}`));
+        reject(new NucleusError(`cannot connect to ${url}`, "08001"));
       } else for (const f of on.error) f(new NucleusError(`the WebSocket to ${url} failed`));
     };
     ws.onclose = () => {
@@ -1158,23 +1180,43 @@ export class Client {
   collected: Buffer[] | null = null;
   /** Over HTTP: each request a session of its own (no live query). */
   stateless = false;
+  /** The server's role (`ROLE_*`; null before protocol version 12). */
+  role: number | null = null;
+  /** The newest commit token a Ready brought (kept across reconnects). */
+  lastCommit = 0n;
+  /** The server settled on. */
+  serverHost = "";
+  serverPort = 0;
+  /** A cluster's settings (several servers), for reconnecting. */
+  again: ConnectOptions | null = null;
+  /** It failed inside a transaction block: the next statement is refused
+   *  (08007), not run alone on another server. */
+  lostTransaction = false;
 
   constructor(socket: Socket) {
     this.socket = socket;
     this.eager = socket.eager === true;
+    this.attach(socket);
+  }
+
+  /** Takes `socket`'s events (those of a socket no longer its own are
+   *  dropped: a reconnect's). */
+  private attach(socket: Socket): void {
     socket.on("data", (chunk: Buffer) => {
+      if (this.socket !== socket) return;
       this.chunks.push(chunk);
       this.received += chunk.length;
       this.deliver();
     });
     const fail = (e: Error) => {
+      if (this.socket !== socket) return;
       this.closedError = e;
       const w = this.waiting;
       this.waiting = null;
       w?.(e);
     };
-    socket.on("error", fail);
-    socket.on("close", () => fail(new NucleusError("the server closed the connection")));
+    socket.on("error", (e: Error) => fail(e instanceof NucleusError ? e : new NucleusError(e.message, "08006")));
+    socket.on("close", () => fail(new NucleusError("the server closed the connection", "08006")));
   }
 
   /** The first chunk holding at least `n` bytes (the chunks joined if
@@ -1211,9 +1253,112 @@ export class Client {
 
   setStatus(body: Buffer): void {
     this.status = body[0] === 1 ? "transaction" : body[0] === 2 ? "failed" : "idle";
+    // Version 12: the session's commit token.
+    if (body.length >= 9) {
+      const t = body.readBigUInt64LE(1);
+      if (t > this.lastCommit) this.lastCommit = t;
+    }
+  }
+
+  /** The first of the servers (`hosts`) that is what `target` asks for. */
+  static async connectCluster(options: ConnectOptions): Promise<Client> {
+    const target = options.target ?? "primary";
+    if (!["primary", "any", "replica", "prefer-replica"].includes(target)) {
+      throw new NucleusError(`target ${target}: primary, any, replica or prefer-replica`, "22023");
+    }
+    const servers: [string, number][] = [[options.host ?? "127.0.0.1", options.port ?? DEFAULT_PORT]];
+    for (const one of (options.hosts ?? "").split(",")) if (one.trim()) servers.push(parseServer(one.trim()));
+    if (options.loadBalance) {
+      for (let i = servers.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [servers[i], servers[j]] = [servers[j], servers[i]];
+      }
+    }
+    let last: Error = new NucleusError("no server to connect to", "08006");
+    let fallback: Client | null = null;
+    for (const [host, port] of servers) {
+      let c: Client;
+      try {
+        c = await Client.connect({ ...options, host, port, hosts: undefined, target: undefined });
+      } catch (e) {
+        last = e as Error;
+        continue;
+      }
+      // Without a role (an older server): taken for a primary.
+      const role = c.role ?? ROLE_PRIMARY;
+      if (target === "any" || (target === "primary" && role === ROLE_PRIMARY) || (target.endsWith("replica") && role === ROLE_REPLICA)) {
+        await fallback?.close();
+        c.again = options;
+        return c;
+      }
+      if (target === "prefer-replica" && role === ROLE_PRIMARY && fallback === null) {
+        fallback = c;
+        continue;
+      }
+      const what = role === ROLE_REPLICA ? "a replica" : role === ROLE_PRIMARY ? "a primary" : "a primary taking no writes";
+      last = new NucleusError(`${host}:${port} is ${what}`, "08006");
+      await c.close();
+    }
+    if (fallback !== null) {
+      fallback.again = options;
+      return fallback;
+    }
+    throw last;
+  }
+
+  /** Connects anew to the server the target asks for, looking for up to
+   *  `failoverTimeoutMs` (a replica being elected).  What the session set
+   *  does not come along; the commit token does. */
+  async reconnect(): Promise<void> {
+    const options = this.again;
+    if (options === null) throw new NucleusError("reconnect: the connection was made with one host");
+    const until = Date.now() + (options.failoverTimeoutMs ?? 30_000);
+    let wait = 50;
+    let n: Client;
+    for (;;) {
+      try {
+        n = await Client.connectCluster(options);
+        break;
+      } catch (e) {
+        if (Date.now() + wait >= until) throw e;
+        await new Promise((r) => setTimeout(r, wait));
+        wait = Math.min(wait * 2, 1000);
+      }
+    }
+    // Its socket made this one's; the old one closed.
+    const old = this.socket;
+    const socket = n.socket;
+    n.socket = old;
+    this.socket = socket;
+    old.destroy();
+    this.chunks = n.chunks;
+    this.received = n.received;
+    this.closedError = n.closedError;
+    this.waiting = null;
+    this.attach(socket);
+    this.status = n.status;
+    this.version = n.version;
+    this.serverVersion = n.serverVersion;
+    this.sessionId = n.sessionId;
+    this.role = n.role;
+    this.serverHost = n.serverHost;
+    this.serverPort = n.serverPort;
+    this.eager = n.eager;
+    this.active = null;
+    if (n.lastCommit > this.lastCommit) this.lastCommit = n.lastCommit;
+    this.lostTransaction = false;
+  }
+
+  /** Waits until this server's snapshot has commit `token`, at most
+   *  `timeoutMs`: whether it does. */
+  async waitCommit(token: bigint, timeoutMs: number): Promise<boolean> {
+    return (await this.query("SELECT nc_wait_commit($1, $2)", [token, timeoutMs])).rows[0][0] === true;
   }
 
   static async connect(options: ConnectOptions = {}): Promise<Client> {
+    if (options.http === undefined && options.webSocket === undefined && (options.hosts || (options.target ?? "primary") !== "primary")) {
+      return Client.connectCluster(options);
+    }
     if (options.http !== undefined) {
       // No Hello: each request logs in by its Authorization; an empty one
       // first, so a wrong password fails here as anywhere.
@@ -1228,7 +1373,10 @@ export class Client {
     if (transport === null) {
       throw new NucleusError("no network here: a browser reaches a database in the page (file:, :memory:), not a server");
     }
-    return Client.hello(await transport(options), options);
+    const c = await Client.hello(await transport(options), options);
+    c.serverHost = options.host ?? "127.0.0.1";
+    c.serverPort = options.port ?? DEFAULT_PORT;
+    return c;
   }
 
   /** Says Hello over `socket`, a connection already made (a server's, or
@@ -1281,6 +1429,7 @@ export class Client {
         c.version = r.u16();
         c.serverVersion = r.str();
         c.sessionId = r.u32();
+        if (c.version >= 12) c.role = r.u8();
       } else if (m.kind === "R") {
         c.setStatus(m.body);
         return c;
@@ -1300,8 +1449,41 @@ export class Client {
     // A stream left unfinished is closed first: one result at a time.
     void this.active?.close();
     const run = async (): Promise<Result[]> => {
+      if (this.again === null) {
+        this.sendQuery(sql, params, 0, 0);
+        const [results, error] = await this.replies();
+        if (error) throw error;
+        return results;
+      }
+      // A cluster: the failover's rules (`hosts`).
+      if (this.lostTransaction) {
+        // Its transaction went with the connection: not run alone on the
+        // new server (but a ROLLBACK, which has nothing left to do).
+        await this.reconnect();
+        if (!/^\s*(rollback|abort)\b/i.test(sql)) {
+          throw new NucleusError("the connection was lost inside a transaction block: its work is gone", "08007");
+        }
+      }
+      const idle = this.status === "idle";
+      // Closed while idle — before this statement was sent (nothing ran)
+      // or under the one before (which failed): connect anew.  A failed
+      // read always leaves the socket closed, so this is the whole rule.
+      if (idle && this.closedError !== null) await this.reconnect();
       this.sendQuery(sql, params, 0, 0);
-      const [results, error] = await this.replies();
+      let results: Result[];
+      let error: NucleusError | null;
+      try {
+        [results, error] = await this.replies();
+      } catch (e) {
+        if (!idle) this.lostTransaction = true;
+        throw e;
+      }
+      if (error !== null && error.code === "25006" && idle && results.length === 0 && (this.again.target ?? "primary") === "primary") {
+        // The first statement refused by a former primary: nothing ran.
+        await this.reconnect();
+        this.sendQuery(sql, params, 0, 0);
+        [results, error] = await this.replies();
+      }
       if (error) throw error;
       return results;
     };
@@ -2893,8 +3075,14 @@ export function parseTarget(s: string): { file: string; options: string } | Conn
     return o;
   }
   if (!s.startsWith("nucleus://")) throw new NucleusError(`not a connection string: ${s}`);
-  const u = new URL(s);
+  // Several servers (libpq's form): nucleus://u:p@a:1,b:2/db — the URL
+  // parser takes one, so the others are cut out first.
+  const authority = /^nucleus:\/\/([^/?#]*)/.exec(s)![1];
+  const at = authority.lastIndexOf("@");
+  const list = authority.slice(at + 1).split(",").filter((x) => x);
+  const u = new URL("nucleus://" + authority.slice(0, at + 1) + (list[0] ?? "") + s.slice(10 + authority.length));
   const o: ConnectOptions = {};
+  if (list.length > 1) o.hosts = list.slice(1).join(",");
   if (u.hostname) o.host = u.hostname.replace(/^\[|\]$/g, "");
   if (u.port) o.port = Number(u.port);
   if (u.username) o.user = decodeURIComponent(u.username);
@@ -2910,7 +3098,21 @@ export function parseTarget(s: string): { file: string; options: string } | Conn
     else if (k === "tls_key") o.tlsKey = v;
     else if (k === "token") o.token = v;
     else if (k === "timeout") o.timeoutMs = Number(v) * 1000;
+    else if (k === "target") o.target = v;
+    else if (k === "load_balance") o.loadBalance = flag(v) || v === "random";
+    else if (k === "failover_timeout") o.failoverTimeoutMs = Number(v) * 1000;
     else throw new NucleusError(`unknown connection option ${k}`);
   }
   return o;
+}
+
+/** `host`, `host:port`, `[v6]`, `[v6]:port`. */
+export function parseServer(s: string): [string, number] {
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    const rest = s.slice(end + 1);
+    return [s.slice(1, end), rest.startsWith(":") ? Number(rest.slice(1)) : DEFAULT_PORT];
+  }
+  const colon = s.lastIndexOf(":");
+  return colon < 0 ? [s, DEFAULT_PORT] : [s.slice(0, colon), Number(s.slice(colon + 1))];
 }

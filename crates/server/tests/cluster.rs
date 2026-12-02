@@ -640,9 +640,18 @@ fn a_client_follows_the_primary_through_a_failover() {
     cut_off
         .execute("INSERT INTO t VALUES (501, 'p')", &[])
         .unwrap();
+    // And one inside a transaction block when it is cut.
+    let txn_way = Proxy::new(p);
+    let mut txn = connect(Target::Primary, txn_way.addr, &[r, w]);
+    let mut undo = connect(Target::Primary, txn_way.addr, &[r, w]);
+    txn.execute("BEGIN", &[]).unwrap();
+    undo.execute("BEGIN", &[]).unwrap();
+    txn.execute("INSERT INTO t VALUES (505, 'lost')", &[])
+        .unwrap();
     // The failover.
     c.isolate(0, true);
     way.set_cut(true);
+    txn_way.set_cut(true);
     wait("the primary stepping down", || !writes(c.db(0)));
     // Refused by the old primary (it takes no writes): run on the new one
     // once it is elected.
@@ -665,6 +674,36 @@ fn a_client_follows_the_primary_through_a_failover() {
         .unwrap();
     assert_eq!(at(&cut_off), r);
     assert!(ids(c.db(1)).contains(&504));
+    // The transaction block went with its connection: the statement that
+    // finds it gone fails, the next is refused (not run alone on the new
+    // primary), the one after runs there.
+    let code = |e: nucleus_client::Error| match e {
+        nucleus_client::Error::Server(e) => e.code,
+        e => panic!("{e}"),
+    };
+    assert!(matches!(
+        txn.execute("INSERT INTO t VALUES (506, 'lost')", &[]),
+        Err(nucleus_client::Error::Io(_))
+    ));
+    assert_eq!(
+        code(
+            txn.execute("INSERT INTO t VALUES (507, 'lost')", &[])
+                .unwrap_err()
+        ),
+        "08007"
+    );
+    txn.execute("INSERT INTO t VALUES (508, 'r')", &[]).unwrap();
+    assert_eq!(at(&txn), r);
+    // A ROLLBACK passes.
+    assert!(matches!(
+        undo.execute("INSERT INTO t VALUES (509, 'lost')", &[]),
+        Err(nucleus_client::Error::Io(_))
+    ));
+    undo.execute(" rollback", &[]).unwrap();
+    assert_eq!(at(&undo), r);
+    let held = ids(c.db(1));
+    assert!(!held.contains(&505) && !held.contains(&506) && !held.contains(&507));
+    assert!(held.contains(&508));
     // No replica left: preferring one, the primary.
     assert_eq!(at(&connect(Target::PreferReplica, w, &[p, r])), r);
     assert!(!ids(c.db(0)).contains(&502));

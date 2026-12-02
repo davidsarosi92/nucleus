@@ -10132,11 +10132,36 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   `failover_timeout` (30 s); one whose connection failed while it ran
   gives that error — its outcome is unknown, as nucleus does not
   deduplicate a retried write (MongoDB's retryable writes do) — and the
-  next statement connects anew. What the session set (prepared
-  statements, `SET`, temporary tables) does not come along; the commit
-  token does: each Ready brings it (`Client::last_commit`), and
-  `Client::wait_commit(token, ms)` on a replica's connection reads one's
-  writes there. A witness's sessions read only (it holds no data).
+  next statement connects anew. Inside a transaction block, a failed
+  connection took the transaction with it: the next statement connects
+  anew but is refused with `08007` ("the connection was lost inside a
+  transaction block: its work is gone") — run alone on the new primary,
+  it would autocommit what was meant as part of the block — but a
+  `ROLLBACK`, which has nothing left to undo, passes; the statement after
+  runs. A connection lost is `08006` in every driver, one that cannot be
+  made `08001`. What the session
+  set (prepared statements, `SET`, temporary tables) does not come
+  along; the commit token does: each Ready brings it
+  (`Client::last_commit`), and `Client::wait_commit(token, ms)` on a
+  replica's connection reads one's writes there. A witness's sessions
+  read only (it holds no data). The drivers do the same: C
+  (`nc_config.hosts`, `target`, `load_balance`, `failover_timeout_ms`;
+  `nc_role`, `nc_last_commit`, `nc_wait_commit`, `nc_reconnect`) and C++
+  and Swift over it; Java (`Config.hosts(...)`, `target`, `loadBalance`,
+  `failoverTimeoutMillis`; Android with it); Python (`hosts=`,
+  `target=`, the URL's servers and `?target=`, `load_balance`,
+  `failover_timeout`); JavaScript over TCP (`hosts`, `target`,
+  `loadBalance`, `failoverTimeoutMs`; the WebSocket and HTTP transports
+  reach one server). `scripts/cluster-tests.sh` runs each against a
+  primary and two replicas: the target settled on whatever the order,
+  one's writes read on a replica by the token, the primary killed
+  (`SIGKILL`) and the new one found, a transaction block cut off refused
+  as above; then the last replica killed, the new primary loses its
+  lease and refuses writes, and the statement it refused, run again on
+  the primary looked for anew, ends with there being none (not with the
+  refusal). The C driver sends with `MSG_NOSIGNAL` (`SO_NOSIGPIPE` on
+  Apple's systems, `SIGPIPE` blocked around a TLS write elsewhere, as
+  libpq does): a write to a server that died ends no program.
 
 `crates/server/tests/replication.rs` runs a primary server and a
 replica under SQL work: a large transaction whose commit crosses in

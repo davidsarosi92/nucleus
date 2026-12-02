@@ -78,7 +78,7 @@ public final class NucleusClient implements AutoCloseable {
      * requests on a collection's documents ({@link #collection}); 10: waiting on a stream
      * ({@link #waitStream}, {@link #streamOf}).
      */
-    public static final int PROTOCOL_VERSION = 10;
+    public static final int PROTOCOL_VERSION = 12;
     /** Rows a cursor asks the server for at a time. */
     public static final int DEFAULT_FETCH = 1000;
     /** Rows a columnar batch holds when none is given. */
@@ -104,11 +104,24 @@ public final class NucleusClient implements AutoCloseable {
     public enum Status { IDLE, IN_TRANSACTION, FAILED }
 
     /** What carries the bytes, closed with the client. */
-    private final Closeable transport;
+    private Closeable transport;
     /** The TLS session's socket, or null. */
-    private final javax.net.ssl.SSLSocket tls;
-    private final DataInputStream in;
-    private final OutputStream out;
+    private javax.net.ssl.SSLSocket tls;
+    private DataInputStream in;
+    private OutputStream out;
+    /** The server's role (ROLE_*; -1 before protocol version 12). */
+    private int role = -1;
+    /** The newest commit token a Ready brought. */
+    private long lastCommit;
+    /** The connection failed: the next statement connects anew. */
+    private boolean broken;
+    /** It failed inside a transaction block: the next statement is refused (08007). */
+    private boolean lostTransaction;
+    /** The configuration, with several servers (a cluster). */
+    private Config again;
+    /** The server settled on. */
+    private String serverHost = "";
+    private int serverPort;
     private Status status = Status.IDLE;
     private String serverVersion = "";
     private long sessionId;
@@ -170,6 +183,177 @@ public final class NucleusClient implements AutoCloseable {
      * the host is a path ({@code nucleus server --socket}; no TLS there).
      */
     public static NucleusClient connect(Config config) {
+        if ((config.hosts != null && !config.hosts.isEmpty()) || !"primary".equals(config.target)) {
+            return connectCluster(config);
+        }
+        NucleusClient c = connectOne(config);
+        c.serverHost = config.host;
+        c.serverPort = config.port;
+        return c;
+    }
+
+    /** A primary taking writes (the role in the Welcome, protocol version 12). */
+    public static final int ROLE_PRIMARY = 0;
+    /** A replica. */
+    public static final int ROLE_REPLICA = 1;
+    /** A primary taking no writes (no lease, stepped down; a witness). */
+    public static final int ROLE_READ_ONLY = 2;
+
+    /** "host", "host:port", "[v6]", "[v6]:port". */
+    static Object[] parseServer(String s) {
+        s = s.trim();
+        int port = DEFAULT_PORT;
+        if (s.startsWith("[")) {
+            int end = s.indexOf(']');
+            if (end < 0) throw new NucleusException("hosts: " + s + " is not host:port", "22023");
+            if (end + 1 < s.length()) port = Integer.parseInt(s.substring(end + 2));
+            return new Object[] {s.substring(1, end), port};
+        }
+        int colon = s.lastIndexOf(':');
+        if (colon < 0) return new Object[] {s, port};
+        return new Object[] {s.substring(0, colon), Integer.parseInt(s.substring(colon + 1))};
+    }
+
+    /** The first of the servers that is what the target asks for. */
+    private static NucleusClient connectCluster(Config config) {
+        int target = switch (config.target == null ? "primary" : config.target) {
+            case "primary" -> 0;
+            case "any" -> 1;
+            case "replica" -> 2;
+            case "prefer-replica" -> 3;
+            default -> throw new NucleusException("target " + config.target
+                    + ": primary, any, replica or prefer-replica", "22023");
+        };
+        List<Object[]> servers = new ArrayList<>();
+        servers.add(new Object[] {config.host, config.port});
+        if (config.hosts != null) {
+            for (String s : config.hosts.split(",")) {
+                if (!s.isBlank()) servers.add(parseServer(s));
+            }
+        }
+        if (config.loadBalance) java.util.Collections.shuffle(servers);
+        NucleusClient fallback = null;
+        NucleusException last = new NucleusException("no server to connect to", "08006");
+        for (Object[] s : servers) {
+            Config one = copy(config);
+            one.host = (String) s[0];
+            one.port = (Integer) s[1];
+            NucleusClient c;
+            try {
+                c = connectOne(one);
+            } catch (NucleusException e) {
+                last = e;
+                continue;
+            }
+            c.serverHost = one.host;
+            c.serverPort = one.port;
+            // Without a role (an older server): taken for a primary.
+            int role = c.role < 0 ? ROLE_PRIMARY : c.role;
+            if (target == 1 || (target == 0 && role == ROLE_PRIMARY) || (target >= 2 && role == ROLE_REPLICA)) {
+                if (fallback != null) fallback.close();
+                c.again = config;
+                return c;
+            }
+            if (target == 3 && role == ROLE_PRIMARY && fallback == null) {
+                fallback = c;
+                continue;
+            }
+            last = new NucleusException(one.host + ":" + one.port + " is " + (role == ROLE_REPLICA ? "a replica"
+                    : role == ROLE_PRIMARY ? "a primary" : "a primary taking no writes"), "08006");
+            c.close();
+        }
+        if (fallback != null) {
+            fallback.again = config;
+            return fallback;
+        }
+        throw last;
+    }
+
+    private static Config copy(Config c) {
+        Config k = new Config();
+        k.host = c.host;
+        k.port = c.port;
+        k.user = c.user;
+        k.password = c.password;
+        k.database = c.database;
+        k.clientName = c.clientName;
+        k.timeoutMillis = c.timeoutMillis;
+        k.tls = c.tls;
+        k.tlsCa = c.tlsCa;
+        k.tlsVerify = c.tlsVerify;
+        k.tlsCert = c.tlsCert;
+        k.tlsKey = c.tlsKey;
+        k.token = c.token;
+        k.hosts = c.hosts;
+        k.target = c.target;
+        k.loadBalance = c.loadBalance;
+        k.failoverTimeoutMillis = c.failoverTimeoutMillis;
+        return k;
+    }
+
+    /**
+     * Connects anew to the server the target asks for, looking for up to the configuration's
+     * failover timeout (a replica being elected). What the session set does not come along;
+     * the commit token does.
+     */
+    public void reconnect() {
+        if (again == null) throw new NucleusException("reconnect: the connection was made with one host", "");
+        long until = System.nanoTime() + again.failoverTimeoutMillis * 1_000_000L;
+        long wait = 50;
+        NucleusClient n;
+        for (;;) {
+            try {
+                n = connectCluster(again);
+                break;
+            } catch (NucleusException e) {
+                if (System.nanoTime() + wait * 1_000_000L >= until) throw e;
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException i) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+                wait = Math.min(wait * 2, 1000);
+            }
+        }
+        if (active != null) active.close();
+        closeTransport();
+        transport = n.transport;
+        tls = n.tls;
+        in = n.in;
+        out = n.out;
+        status = n.status;
+        serverVersion = n.serverVersion;
+        sessionId = n.sessionId;
+        version = n.version;
+        role = n.role;
+        serverHost = n.serverHost;
+        serverPort = n.serverPort;
+        lastCommit = Math.max(lastCommit, n.lastCommit);
+        active = null;
+        broken = false;
+        lostTransaction = false;
+    }
+
+    /** The server's role: ROLE_PRIMARY, ROLE_REPLICA, ROLE_READ_ONLY (-1 from an older server). */
+    public int role() { return role; }
+
+    /** The server settled on. */
+    public String serverHost() { return serverHost; }
+
+    /** Its port. */
+    public int serverPort() { return serverPort; }
+
+    /** The newest commit token seen (kept across reconnects). */
+    public long lastCommit() { return lastCommit; }
+
+    /** Waits until this server's snapshot has commit {@code token}, at most {@code timeoutMillis}: whether it does. */
+    public boolean waitCommit(long token, int timeoutMillis) {
+        Object v = query("SELECT nc_wait_commit($1, $2)", token, (long) timeoutMillis).rows().get(0).get(0);
+        return Boolean.TRUE.equals(v);
+    }
+
+    private static NucleusClient connectOne(Config config) {
         if (config.host.startsWith("/")) {
             if (config.tls) {
                 throw new NucleusException("TLS is not offered on a Unix socket", "");
@@ -180,7 +364,7 @@ public final class NucleusClient implements AutoCloseable {
                         java.nio.channels.Channels.newOutputStream(ch), null);
                 return c.login(config);
             } catch (IOException e) {
-                throw new NucleusException("cannot connect to " + config.host + ": " + e.getMessage(), e);
+                throw NucleusException.unreachable(config.host, e);
             }
         }
         try {
@@ -195,7 +379,7 @@ public final class NucleusClient implements AutoCloseable {
                     s instanceof javax.net.ssl.SSLSocket ssl ? ssl : null);
             return c.login(config);
         } catch (IOException e) {
-            throw new NucleusException("cannot connect to " + config.host + ":" + config.port + ": " + e.getMessage(), e);
+            throw NucleusException.unreachable(config.host + ":" + config.port, e);
         }
     }
 
@@ -278,6 +462,7 @@ public final class NucleusClient implements AutoCloseable {
                         c.version = r.u16();
                         c.serverVersion = r.str();
                         c.sessionId = r.u32();
+                        if (c.version >= 12) c.role = r.u8();
                     }
                     case 'R' -> {
                         c.setStatus(m.body);
@@ -313,16 +498,79 @@ public final class NucleusClient implements AutoCloseable {
     }
 
     /** Runs {@code sql}; the result of each statement. A failing statement throws its error. */
+    /** The connection failed: the next statement connects anew — refused when a transaction block went with it. */
+    private NucleusException failed(IOException e, boolean idle) {
+        broken = true;
+        lostTransaction = !idle;
+        return NucleusException.lost(e);
+    }
+
+    /** Whether {@code sql} is a ROLLBACK (or ABORT): what a lost transaction block's next statement may be. */
+    static boolean isRollback(String sql) {
+        int i = 0;
+        while (i < sql.length() && Character.isWhitespace(sql.charAt(i))) i++;
+        int j = i;
+        while (j < sql.length() && ((sql.charAt(j) | 0x20) >= 'a' && (sql.charAt(j) | 0x20) <= 'z')) j++;
+        String word = sql.substring(i, j);
+        return word.equalsIgnoreCase("rollback") || word.equalsIgnoreCase("abort");
+    }
+
     public List<Result> queryAll(String sql, Object... params) {
+        if (again == null) {
+            try {
+                sendQuery(sql, params, 0, 0);
+                List<Result> results = new ArrayList<>();
+                NucleusException error = replies(results);
+                if (error != null) throw error;
+                return results;
+            } catch (IOException e) {
+                throw NucleusException.lost(e);
+            }
+        }
+        // A cluster: the failover's rules (Config.hosts).
+        if (lostTransaction) {
+            // Its transaction went with the connection: not run alone on the new server
+            // (but a ROLLBACK, which has nothing left to undo).
+            reconnect();
+            if (!isRollback(sql)) {
+                throw new NucleusException(
+                        "the connection was lost inside a transaction block: its work is gone", "08007");
+            }
+        }
+        if (broken) reconnect();
+        boolean idle = status == Status.IDLE;
         try {
             sendQuery(sql, params, 0, 0);
-            List<Result> results = new ArrayList<>();
-            NucleusException error = replies(results);
-            if (error != null) throw error;
-            return results;
         } catch (IOException e) {
-            throw new NucleusException("connection lost: " + e.getMessage(), e);
+            if (!idle) throw failed(e, idle);
+            // Not sent: nothing ran.
+            reconnect();
+            try {
+                sendQuery(sql, params, 0, 0);
+            } catch (IOException again) {
+                throw failed(again, idle);
+            }
         }
+        List<Result> results = new ArrayList<>();
+        NucleusException error;
+        try {
+            error = replies(results);
+        } catch (IOException e) {
+            throw failed(e, idle);
+        }
+        if (error != null && idle && results.isEmpty() && "25006".equals(error.code())
+                && "primary".equals(again.target)) {
+            // The first statement refused by a former primary: nothing ran.
+            reconnect();
+            try {
+                sendQuery(sql, params, 0, 0);
+                error = replies(results);
+            } catch (IOException e) {
+                throw failed(e, idle);
+            }
+        }
+        if (error != null) throw error;
+        return results;
     }
 
     /** A statement of a pipeline: its SQL and parameters. */
@@ -371,7 +619,7 @@ public final class NucleusClient implements AutoCloseable {
             }
             return answers;
         } catch (IOException e) {
-            throw new NucleusException("connection lost: " + e.getMessage(), e);
+            throw NucleusException.lost(e);
         }
     }
 
@@ -511,7 +759,7 @@ public final class NucleusClient implements AutoCloseable {
                 }
             }
         } catch (IOException e) {
-            throw new NucleusException("connection lost: " + e.getMessage(), e);
+            throw NucleusException.lost(e);
         }
     }
 
@@ -608,7 +856,7 @@ public final class NucleusClient implements AutoCloseable {
                 return null;
             } catch (IOException e) {
                 ready = true;
-                throw new NucleusException("connection lost: " + e.getMessage(), e);
+                throw NucleusException.lost(e);
             }
         }
 
@@ -638,7 +886,7 @@ public final class NucleusClient implements AutoCloseable {
                 }
             } catch (IOException e) {
                 ready = true;
-                throw new NucleusException("connection lost: " + e.getMessage(), e);
+                throw NucleusException.lost(e);
             }
         }
     }
@@ -991,7 +1239,7 @@ public final class NucleusClient implements AutoCloseable {
                 }
             }
         } catch (IOException e) {
-            throw new NucleusException("connection lost: " + e.getMessage(), e);
+            throw NucleusException.lost(e);
         }
     }
 
@@ -1203,7 +1451,7 @@ public final class NucleusClient implements AutoCloseable {
                 }
             }
         } catch (IOException e) {
-            throw new NucleusException("connection lost: " + e.getMessage(), e);
+            throw NucleusException.lost(e);
         }
     }
 
@@ -1305,7 +1553,7 @@ public final class NucleusClient implements AutoCloseable {
             if (error != null) throw error;
             return ((Number) results.get(results.size() - 1).rows().get(0).get(0)).longValue();
         } catch (IOException e) {
-            throw new NucleusException("connection lost: " + e.getMessage(), e);
+            throw NucleusException.lost(e);
         }
     }
 
@@ -1327,7 +1575,7 @@ public final class NucleusClient implements AutoCloseable {
             if (error != null) throw error;
             return results.get(results.size() - 1);
         } catch (IOException e) {
-            throw new NucleusException("connection lost: " + e.getMessage(), e);
+            throw NucleusException.lost(e);
         }
     }
 
@@ -1389,6 +1637,11 @@ public final class NucleusClient implements AutoCloseable {
     private void setStatus(byte[] body) {
         status = body.length > 0 && body[0] == 1 ? Status.IN_TRANSACTION
                 : body.length > 0 && body[0] == 2 ? Status.FAILED : Status.IDLE;
+        // Version 12: the session's commit token.
+        if (body.length >= 9) {
+            long t = ByteBuffer.wrap(body, 1, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
+            if (Long.compareUnsigned(t, lastCommit) > 0) lastCommit = t;
+        }
     }
 
     private static String typeName(int tag) {

@@ -211,6 +211,10 @@ jobs:
             echo "::error title=driver tests failed::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' failures.txt)"
             exit 1
           fi
+      # Each driver against a primary and two replicas, the primary killed
+      # (PLAN.md §M17.5 R5).
+      - name: Cluster tests
+        run: scripts/cluster-tests.sh target/release/nucleus c java python js
       # The embedded edition's addon (built by the driver tests) under Bun
       # and Deno, which load Node-API addons too (PLAN.md §M14.23).
       - uses: oven-sh/setup-bun@v2

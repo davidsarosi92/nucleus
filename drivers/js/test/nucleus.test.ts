@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 
 import { readFileSync } from "node:fs";
-import { ColumnKey, Cidr, connect as connectNode, Decimal, Inet, Interval, Json, NucleusError, SparseVector, Time } from "../src/index.ts";
+import { ColumnKey, Cidr, connect as connectNode, ROLE_PRIMARY, ROLE_REPLICA, parseTarget, Decimal, Inet, Interval, Json, NucleusError, SparseVector, Time } from "../src/index.ts";
 import type { ConnectOptions, Value } from "../src/index.ts";
 
 const options = {
@@ -859,4 +859,101 @@ test("sync: a device in the process and a server", { skip: !embedded && "the dev
     await device.close();
     await server.close();
   }
+});
+
+test("a target settles or refuses", { skip: url !== undefined && "over TCP to one server" }, async () => {
+  await assert.rejects(connect({ ...options, target: "replica" }), (e: NucleusError) => e.message.includes("is a primary"));
+  const p = await connect({ ...options, target: "prefer-replica" });
+  assert.equal(p.role, ROLE_PRIMARY);
+  await p.close();
+  const any = await connect({ ...options, target: "any" });
+  assert.deepEqual((await any.query("SELECT 1")).rows, [[1]]);
+  await any.close();
+  await assert.rejects(connect({ ...options, target: "neither" }), (e: NucleusError) => e.code === "22023");
+  assert.deepEqual(parseTarget("nucleus://u:p@a:1,b:2,[::1]:3/db?target=replica&load_balance=random"), {
+    host: "a", port: 1, hosts: "b:2,[::1]:3", user: "u", password: "p", database: "db", target: "replica", loadBalance: true,
+  });
+});
+
+const cluster = process.env.NUCLEUS_CLUSTER;
+
+// A primary and two replicas (scripts/cluster-tests.sh): the target settled
+// on whatever the order, one's writes read on a replica by the commit token,
+// the new primary found after the primary is killed, and a transaction the
+// kill cut off not continued there.
+test("a failover", { skip: cluster === undefined && "no cluster (scripts/cluster-tests.sh)" }, async () => {
+  const servers = cluster!.split(",");
+  const [primaryHost, primaryPort] = [servers[0].split(":")[0], Number(servers[0].split(":")[1])];
+  const at = { host: primaryHost, user: "nucleus", password: "nucleus", database: "nucleus" };
+  const backwards = [...servers].reverse();
+  const first = Number(backwards[0].split(":")[1]);
+  const writer = await connectNode({ ...at, port: first, hosts: backwards.slice(1).join(",") });
+  // The reader from the primary: passed by.
+  const reader = await connectNode({ ...at, port: primaryPort, hosts: servers.slice(1).join(","), target: "replica" });
+  const txn = await connectNode({ ...at, port: first, hosts: backwards.slice(1).join(",") });
+  const undo = await connectNode({ ...at, port: first, hosts: backwards.slice(1).join(",") });
+  assert.equal(writer.serverPort, primaryPort);
+  assert.equal(writer.role, ROLE_PRIMARY);
+  assert.equal(reader.role, ROLE_REPLICA);
+  const t = table();
+  await writer.query(`CREATE TABLE ${t} (id bigint PRIMARY KEY)`);
+  await writer.query(`INSERT INTO ${t} VALUES (1)`);
+  let token = writer.lastCommit;
+  assert.ok(token > 0n);
+  assert.equal(await reader.waitCommit(token, 5000), true);
+  assert.equal(Number((await reader.query(`SELECT count(*) FROM ${t}`)).rows[0][0]), 1);
+  const had = reader.lastCommit;
+  await reader.reconnect();
+  assert.equal(reader.lastCommit, had, "the token outlives the session");
+  await txn.query("BEGIN");
+  await undo.query("BEGIN");
+  await txn.query(`INSERT INTO ${t} VALUES (100)`);
+  token = writer.lastCommit;
+  process.kill(Number(process.env.NUCLEUS_CLUSTER_PRIMARY_PID), "SIGKILL");
+  let ok = false;
+  for (let i = 2; i < 5 && !ok; i++) {
+    try {
+      await writer.query(`INSERT INTO ${t} VALUES (${i})`);
+      ok = true;
+    } catch (e) {
+      console.log("after the kill:", (e as Error).message);
+    }
+  }
+  assert.ok(ok);
+  assert.notEqual(writer.serverPort, primaryPort);
+  assert.equal(writer.role, ROLE_PRIMARY);
+  assert.ok(writer.lastCommit > token);
+  // The transaction the kill cut off: the statement that found it gone
+  // fails, the next is refused (its work is gone), the one after runs.
+  await assert.rejects(txn.query(`INSERT INTO ${t} VALUES (101)`), (e: NucleusError) => e.code === "08006");
+  await assert.rejects(txn.query(`INSERT INTO ${t} VALUES (102)`), (e: NucleusError) => e.code === "08007");
+  assert.equal(txn.status, "idle");
+  await txn.query(`INSERT INTO ${t} VALUES (103)`);
+  assert.equal(txn.serverPort, writer.serverPort);
+  // A ROLLBACK passes.
+  await assert.rejects(undo.query(`INSERT INTO ${t} VALUES (104)`), (e: NucleusError) => e.code === "08006");
+  await undo.query(" rollback");
+  assert.deepEqual((await writer.query(`SELECT id FROM ${t} WHERE id >= 100 ORDER BY id`)).rows.map((r) => Number(r[0])), [103]);
+  // The new primary alone: the last replica killed, it loses its lease and
+  // refuses writes (25006). A statement refused so runs again on the
+  // primary looked for anew — there is none, so after the failover timeout
+  // the error says that.
+  const pids = process.env.NUCLEUS_CLUSTER_PIDS!.split(",");
+  const other = [1, 2].find((n) => Number(servers[n].split(":")[1]) !== writer.serverPort)!;
+  const lone = await connectNode({ ...at, port: first, hosts: backwards.slice(1).join(","), failoverTimeoutMs: 1500 });
+  assert.equal(lone.serverPort, writer.serverPort);
+  process.kill(Number(pids[other]), "SIGKILL");
+  let code: string | null | undefined;
+  for (let i = 0; i < 100 && code === undefined; i++) {
+    try {
+      await lone.query(`INSERT INTO ${t} VALUES (${1000 + i})`);
+      await new Promise((r) => setTimeout(r, 100));
+    } catch (e) {
+      code = (e as NucleusError).code;
+      console.log("alone:", (e as Error).message);
+    }
+  }
+  assert.ok(code !== undefined && code !== "25006", `no primary found, not the refusal: ${code}`);
+  await lone.close();
+  await Promise.all([writer.close(), reader.close(), txn.close(), undo.close()]);
 });

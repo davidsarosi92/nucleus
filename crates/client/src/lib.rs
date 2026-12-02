@@ -971,6 +971,20 @@ pub struct Client {
     last_commit: u64,
     /// The connection failed: the next statement connects anew.
     broken: bool,
+    /// It failed inside a transaction block: the next statement is
+    /// refused (`08007`), not run alone on another server.
+    lost: bool,
+}
+
+/// Whether `sql` is a `ROLLBACK` (or `ABORT`): what a lost transaction
+/// block's next statement may be.
+fn is_rollback(sql: &str) -> bool {
+    let word: String = sql
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    word.eq_ignore_ascii_case("rollback") || word.eq_ignore_ascii_case("abort")
 }
 
 /// A replica's stream of its primary's database ([`Client::replicate`]):
@@ -1175,6 +1189,7 @@ impl Client {
             role: None,
             last_commit: 0,
             broken: false,
+            lost: false,
         };
         // Version 4: no password in Hello; the server asks for a proof.
         let mut hello = PROTOCOL_VERSION.to_le_bytes().to_vec();
@@ -1354,7 +1369,10 @@ impl Client {
     /// was sent runs again on the server found anew
     /// ([`Client::reconnect`]); one whose connection failed while it ran
     /// gives that error (its outcome unknown) and the next statement
-    /// connects anew.
+    /// connects anew.  Inside a transaction block, a failed connection
+    /// took the transaction with it: the next statement connects anew
+    /// but is refused (`08007`, its work is gone) — but a `ROLLBACK`,
+    /// which has nothing left to undo — and the one after runs.
     pub fn query(
         &mut self,
         sql: &str,
@@ -1362,22 +1380,32 @@ impl Client {
         format: Format,
     ) -> Result<Vec<Result<Reply, ServerError>>, Error> {
         let fails_over = !self.config.hosts.is_empty();
+        if fails_over && self.lost {
+            // Reconnected, `lost` is false again.
+            self.reconnect()?;
+            if !is_rollback(sql) {
+                return Err(Error::Server(ServerError {
+                    code: "08007".into(),
+                    message: "the connection was lost inside a transaction block: its work is gone"
+                        .into(),
+                    hint: None,
+                }));
+            }
+        }
         if fails_over && self.broken {
             self.reconnect()?;
         }
         let idle = self.status == TxnStatus::Idle;
         if let Err(e) = self.send_query(sql, params, format, 0) {
             if !(fails_over && idle && matches!(e, Error::Io(_))) {
-                self.broken = matches!(e, Error::Io(_));
+                self.failed(&e, idle);
                 return Err(e);
             }
             // Not sent: nothing ran.
             self.reconnect()?;
             self.send_query(sql, params, format, 0)?;
         }
-        let replies = self.replies().inspect_err(|e| {
-            self.broken = matches!(e, Error::Io(_));
-        })?;
+        let replies = self.replies().inspect_err(|e| self.failed(e, idle))?;
         let refused = matches!(replies.as_slice(), [Err(e)] if e.code == "25006");
         if fails_over && idle && refused && self.config.target == Target::Primary {
             // The first statement refused: nothing ran.
@@ -1386,6 +1414,13 @@ impl Client {
             return self.replies();
         }
         Ok(replies)
+    }
+
+    /// The connection failed (`e`, the network's): the next statement
+    /// connects anew — refused, when a transaction block went with it.
+    fn failed(&mut self, e: &Error, idle: bool) {
+        self.broken = matches!(e, Error::Io(_));
+        self.lost = self.broken && !idle;
     }
 
     /// Connects anew to the server [`Config::target`] asks for, looking
@@ -3235,5 +3270,26 @@ fn shuffle<T>(v: &mut [T]) {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
         v.swap(i, (z % (i as u64 + 1)) as usize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rollback;
+
+    #[test]
+    fn a_rollback_is_told_apart() {
+        for yes in ["ROLLBACK", "  rollback;", "Abort", "\nROLLBACK WORK"] {
+            assert!(is_rollback(yes), "{yes}");
+        }
+        for no in [
+            "INSERT INTO t VALUES (1)",
+            "rollbacks",
+            "COMMIT",
+            "",
+            "SELECT 'rollback'",
+        ] {
+            assert!(!is_rollback(no), "{no}");
+        }
     }
 }

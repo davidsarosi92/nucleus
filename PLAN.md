@@ -16929,6 +16929,58 @@ simpler than per-range Raft (§M19), which later replaces it.
       Not checked by a mutant: a statement whose connection failed
       before it was sent (the test cannot choose which way a cut
       connection fails; it accepts both).
+    **R5b–R5e ✅ (2026-12-02).**  As built (DOCS §9 "Clients of a
+    cluster"; each driver's README "A cluster"):
+    - C (`nc_config.hosts`, `target`, `load_balance`,
+      `failover_timeout_ms`; `nc_role`, `nc_last_commit`,
+      `nc_wait_commit`, `nc_reconnect`), C++ and Swift over it; Java
+      (Android with it); Python and JavaScript, each with its own
+      protocol code and the same rules as the Rust client. In the URL,
+      libpq's form (`nucleus://u:p@a:1,b:2/db?target=…`); JavaScript's
+      WebSocket and HTTP transports reach one server.
+    - Decided on the way: a transaction block cut off by the failover.
+      Its next statement, run alone on the new primary, would have
+      autocommitted what was meant as part of the block; it is refused
+      with `08007` instead ("the connection was lost inside a
+      transaction block: its work is gone"), a `ROLLBACK` passes, and the
+      statement after runs (pgjdbc and libpq leave the connection dead
+      instead; here it is found again, so the refusal is explicit). All
+      five clients; a connection lost is `08006` in each.
+    - Found on the way: the C driver wrote to a dead server's socket
+      with `SIGPIPE` on, which ends a program — the kill test caught it
+      (exit 141). Sends use `MSG_NOSIGNAL`, `SO_NOSIGPIPE` on Apple's
+      systems (`_DARWIN_C_SOURCE`), and a TLS write elsewhere blocks
+      `SIGPIPE` and takes a pending one back (`sigtimedwait`), as libpq
+      does.
+    - Tests: `scripts/cluster-tests.sh` (CI, Linux) starts a primary and
+      two replicas for each driver — C, Java, Python, JavaScript — whose
+      test connects from the last server to the first (the primary found
+      whatever the order), reads its write on a replica by the token,
+      keeps the token across a reconnect, kills the primary (`SIGKILL`)
+      and writes on the new one; two connections inside a transaction
+      block meanwhile: one's next statements fail (`08006`), are refused
+      (`08007`), then run; the other's `ROLLBACK` passes. Then the last
+      replica is killed: the new primary, its lease lost, refuses writes
+      (`25006`), and the statement it refused is run again on the
+      primary looked for anew — none, so the error says that (each
+      driver's `25006` rerun mutant needed this). A connection that
+      cannot be made is `08001` in every driver now (C had no SQLSTATE,
+      Java and Python none). The C test also
+      closes a connection to the dead primary (no `SIGPIPE`). The driver
+      tests check the targets against one server (a primary: `replica`
+      refused, `prefer-replica` falls back, an unknown target `22023`)
+      and the URL's servers. The Rust test gained the transaction block
+      cut off. Forty mutants over the five clients (the transaction rule
+      in each; the targets, the token, the refused rerun, the reconnect
+      in Python and JavaScript; the `25006` rerun and the replica target
+      in C and Java), all killed but one: C's send failing inside a
+      block (the kernel takes the bytes; the read finds the loss — which
+      way a dead connection fails is not the test's to choose). Two JS
+      survivors showed its "broken" flag doubling the closed-socket
+      check (a failed read always leaves the socket closed): the flag
+      went. In Java (run before this pass) two survive as equivalent:
+      without the broken flag, the dead socket's send fails and the
+      not-sent rule reconnects the same way.
   - **R6 — management:** `nucleus cluster status`, the admin endpoint,
     metrics (lag, slots, epochs) and alert rules.
   - **R7 — crash and partition tests, measured:** the simulator with a

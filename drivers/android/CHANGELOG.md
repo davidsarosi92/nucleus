@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A server's cluster through the Java driver's `Config.hosts` and
+  `target` (nucleus PLAN.md §M17.5 R5c).
 - Sync with a server (nucleus PLAN.md §M16.7 Y6): the Java driver's
   `sync(server)`, `syncSettle`, `syncPending` on a session of the
   database in the app; tested on a device (`aDeviceSyncsWithAServer`).

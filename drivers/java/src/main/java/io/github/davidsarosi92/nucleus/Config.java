@@ -18,6 +18,12 @@ public final class Config {
     java.nio.file.Path tlsCert = null;
     java.nio.file.Path tlsKey = null;
     String token = null;
+    /** More servers, "host:port,host:port" (a cluster, protocol version 12). */
+    String hosts = null;
+    /** Which server to settle on: primary, any, replica, prefer-replica. */
+    String target = "primary";
+    boolean loadBalance = false;
+    int failoverTimeoutMillis = 30_000;
 
     public Config host(String host) { this.host = host; return this; }
     public Config port(int port) { this.port = port; return this; }
@@ -38,6 +44,20 @@ public final class Config {
      */
     /** An OpenID Connect identity token to log in with instead of the password: it names the user. */
     public Config token(String token) { this.token = token; return this; }
+    /**
+     * A cluster: more servers ({@code "host:port,host:port"}, {@code [v6]:port}), tried after
+     * host and port in turn. With them, outside a transaction block, a statement a former
+     * primary refused (25006) or whose connection failed before it was sent runs again on the
+     * server found anew; one whose connection died while it ran throws (its outcome unknown)
+     * and the next statement connects anew. What the session set does not come along.
+     */
+    public Config hosts(String hosts) { this.hosts = hosts; return this; }
+    /** Which server to settle on: {@code primary} (the default), {@code any}, {@code replica}, {@code prefer-replica}. */
+    public Config target(String target) { this.target = target; return this; }
+    /** Shuffles the servers first: reads spread over the replicas. */
+    public Config loadBalance(boolean on) { this.loadBalance = on; return this; }
+    /** How long to look for a server again after a failover. */
+    public Config failoverTimeoutMillis(int ms) { this.failoverTimeoutMillis = ms; return this; }
     public Config tlsCertificate(java.nio.file.Path cert, java.nio.file.Path key) {
         this.tlsCert = cert;
         this.tlsKey = key;

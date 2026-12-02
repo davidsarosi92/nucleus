@@ -200,6 +200,32 @@ device.sync_settle(server)           # rounds until nothing is left to send
 device.query("SELECT * FROM nc_sync_refused")  # what the server refused
 ```
 
+## A cluster
+
+Several servers named, the one wanted found among them by the role each
+says it has (protocol version 12), and found again after a failover:
+
+```python
+db = nucleus.connect("nucleus://user:pw@db1,db2,db3/app")          # the primary
+reader = nucleus.connect("nucleus://user:pw@db1,db2,db3/app?target=prefer-replica")
+db.execute("INSERT INTO t VALUES (1)")
+reader.wait_commit(db.last_commit, 5000)    # True: the replica has it
+```
+
+`target=` is `primary` (the default), `any`, `replica` or
+`prefer-replica`; `load_balance=random` shuffles the servers first;
+`connect(host=..., hosts="b:20035,c:20035", ...)` the same as
+arguments.  `role`, `server_host`, `server_port`, `reconnect()`.  Outside a transaction block, a statement a former primary refused
+(`25006`) or one not sent because the connection had closed runs again on
+the primary found anew (looked for up to the failover timeout, 30 s);
+one whose connection died while it ran fails with `08006` (its outcome
+unknown) and the next statement connects anew.  Inside a transaction
+block the transaction went with the connection: the next statement is
+refused with `08007` — a `ROLLBACK` passes — and the one after runs on
+the new primary.  What the session set (`SET`, prepared statements) does
+not come along; the commit token does (nucleus DOCS.md §9 "Clients of a
+cluster").
+
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's library in the wheel is the database,

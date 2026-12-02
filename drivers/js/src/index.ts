@@ -69,13 +69,13 @@ setTransport(
         : net.createConnection({ host, port });
       if (!local) s.setNoDelay(true);
       s.setTimeout(options.timeoutMs ?? 10_000, () =>
-        s.destroy(new NucleusError(`cannot connect to ${host}:${port}: timed out`)),
+        s.destroy(new NucleusError(`cannot connect to ${host}:${port}: timed out`, "08001")),
       );
       s.once(secure ? "secureConnect" : "connect", () => {
         s.setTimeout(0);
         resolve(s);
       });
-      s.once("error", (e) => reject(new NucleusError(`cannot connect to ${host}:${port}: ${e.message}`)));
+      s.once("error", (e) => reject(e instanceof NucleusError ? e : new NucleusError(`cannot connect to ${host}:${port}: ${e.message}`, "08001")));
     }),
 );
 
