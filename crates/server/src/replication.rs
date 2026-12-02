@@ -20,7 +20,10 @@
 //!   replica names its epoch when it asks to follow: a primary of an
 //!   older one steps down (it was replaced) and serves it nothing; one
 //!   whose last commit is past the fork of the epoch after its own is
-//!   told to be seeded again.
+//!   told to be seeded again.  A replica keeps its own log for the other
+//!   replicas of its primary (their slots come with each heartbeat), so
+//!   that promoted it serves them from where they are (R4b; PostgreSQL's
+//!   failover slots).
 
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, Read, Write};
@@ -80,6 +83,49 @@ fn epochs_in(txn: &nucleus_txn::Transaction) -> Result<Vec<(u64, u64)>, String> 
         None => Ok(Vec::new()),
         Some(v) => read_epochs(&v),
     }
+}
+
+/// The database's identity (`00 25 02`): 8 random bytes, made when a
+/// primary first serves replicas, copied to its replicas by their seed.
+/// A replica of another database is refused (PostgreSQL's system
+/// identifier).
+pub const SYSTEM_KEY: &[u8] = &[0x00, 0x25, 0x02];
+
+/// The database's identity (0: none yet).
+pub fn system_id(db: &Database) -> Result<u64, String> {
+    let t = db
+        .engine()
+        .begin_with(TxnOptions {
+            read_only: true,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    match t.get(SYSTEM_KEY).map_err(|e| e.to_string())? {
+        None => Ok(0),
+        Some(v) => v
+            .as_slice()
+            .try_into()
+            .map(u64::from_le_bytes)
+            .map_err(|_| "the database's identity is unreadable".to_string()),
+    }
+}
+
+/// Makes the database's identity if it has none.
+fn ensure_system_id(db: &Database) -> Result<u64, String> {
+    let id = system_id(db)?;
+    if id != 0 {
+        return Ok(id);
+    }
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(micros(SystemTime::now()).into());
+    h.write_u32(std::process::id());
+    let id = h.finish().max(1);
+    let mut t = db.engine().begin();
+    t.put(SYSTEM_KEY, &id.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    t.commit().map_err(|e| e.to_string())?;
+    Ok(id)
 }
 
 /// The newest of `epochs`.
@@ -239,6 +285,9 @@ impl Primary {
             engine.hold_log(s.id, Some(s.restart));
         }
         engine.hold_log(RESTORED_SLOT, None);
+        if !engine.is_replica() {
+            ensure_system_id(&db).map_err(io::Error::other)?;
+        }
         Ok(Arc::new(Self {
             db,
             path,
@@ -323,6 +372,66 @@ impl Primary {
         slots.saved_at = Some(Instant::now());
         slots.dirty = false;
         Ok(true)
+    }
+
+    /// A replica's copy of its primary's other slots (§M17.5 R4b): each
+    /// with where this database's own log holds what that replica lacks
+    /// (`name`, restart, applied); slots not named are dropped.  Serving
+    /// nothing while a replica, these are what its siblings resume from
+    /// once it is promoted.
+    pub fn mirror_slots(&self, mirrored: &[(String, u64, u64)]) {
+        let engine = self.db.engine();
+        let mut slots = lock(&self.slots);
+        let mut changed = false;
+        let gone: Vec<String> = slots
+            .by_name
+            .keys()
+            .filter(|n| !mirrored.iter().any(|(m, _, _)| m == *n))
+            .cloned()
+            .collect();
+        for name in gone {
+            if let Some(s) = slots.by_name.remove(&name) {
+                engine.hold_log(s.id, None);
+                changed = true;
+            }
+        }
+        for (name, restart, applied) in mirrored {
+            if !valid_slot(name) {
+                continue;
+            }
+            if let Some(s) = slots.by_name.get_mut(name) {
+                if (s.restart, s.applied) != (*restart, *applied) {
+                    s.restart = *restart;
+                    s.applied = *applied;
+                    s.sent = *applied;
+                    changed = true;
+                }
+                continue;
+            }
+            let id = slots.by_name.values().map(|s| s.id).max().unwrap_or(0) + 1;
+            slots.by_name.insert(
+                name.clone(),
+                Slot {
+                    name: name.clone(),
+                    id,
+                    restart: *restart,
+                    applied: *applied,
+                    peer: None,
+                    sent: *applied,
+                    acked_at: None,
+                },
+            );
+            changed = true;
+        }
+        for s in slots.by_name.values() {
+            engine.hold_log(s.id, Some(s.restart));
+        }
+        if changed {
+            slots.dirty = true;
+        }
+        if slots.dirty && slots.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
+            let _ = self.save(&mut slots);
+        }
     }
 
     /// A replica said what it applied: the log held from there.
@@ -490,7 +599,19 @@ impl Primary {
                 restart,
                 after,
                 epoch,
+                system,
             } => {
+                let ours_system = system_id(&self.db).unwrap_or(0);
+                if system != ours_system {
+                    return failed(
+                        out,
+                        "55000",
+                        format!(
+                            "the replica is of another database ({system:016x}, this one is {ours_system:016x})"
+                        ),
+                        "seed the replica from this primary",
+                    );
+                }
                 if !self.db.engine().is_replicating() {
                     return failed(
                         out,
@@ -529,6 +650,17 @@ impl Primary {
                         "seed the replica again",
                     );
                 }
+                // A replica of the primary this one was a replica of: its
+                // restart point is in that server's log, and where it is
+                // in this one's is the slot this one kept for it (R4b).
+                let restart = if epoch < epoch_of(&ours) && !new {
+                    lock(&self.slots)
+                        .by_name
+                        .get(name)
+                        .map_or(restart, |s| s.restart)
+                } else {
+                    restart
+                };
                 if new {
                     // Its restart point is in another server's log.
                     return failed(
@@ -613,10 +745,17 @@ impl Primary {
             if !sent && quiet_since.elapsed() < HEARTBEAT {
                 continue;
             }
+            let others = lock(&self.slots)
+                .by_name
+                .values()
+                .filter(|s| s.name != name)
+                .map(|s| (s.name.clone(), s.applied))
+                .collect();
             let (k, b) = wire::encode(&Message::Heartbeat {
                 ts: engine.last_commit().into(),
                 now: micros(SystemTime::now()),
                 epoch: epoch_of(&ours),
+                slots: others,
             });
             out.write_all(&frame(k, &b))?;
             out.flush()?;
@@ -758,6 +897,13 @@ pub struct Replica {
     state: Mutex<ReplicaState>,
     /// [`Replica::stop`] was called.
     stopping: std::sync::atomic::AtomicBool,
+    /// This server's replication side, where it keeps its primary's other
+    /// slots ([`Replica::keep_slots`]).
+    mirror: Mutex<Option<Arc<Primary>>>,
+    /// Each commit applied lately and where this database's log was
+    /// before it: a sibling replica that applied that commit reads this
+    /// log from there (its records come after, the applier being one).
+    lsns: Mutex<std::collections::VecDeque<(u64, u64)>>,
 }
 
 impl std::fmt::Debug for Replica {
@@ -806,6 +952,8 @@ impl Replica {
             config,
             state: Mutex::new(ReplicaState::default()),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            mirror: Mutex::new(None),
+            lsns: Mutex::new(std::collections::VecDeque::new()),
         });
         match me.position()? {
             Some((_, ts, slot)) => {
@@ -836,6 +984,64 @@ impl Replica {
             }
         }
         Ok(me)
+    }
+
+    /// Keeps its primary's other replicas' slots in `primary` (this
+    /// server's replication side, serving nothing while a replica), with
+    /// this database's log held for them: once promoted, it serves them
+    /// from where they are (§M17.5 R4b).
+    pub fn keep_slots(&self, primary: Arc<Primary>) {
+        *lock(&self.mirror) = Some(primary);
+    }
+
+    /// Where its log was before applying commit `ts`.
+    fn note_lsn(&self, ts: u64, lsn: u64) {
+        let mut l = lock(&self.lsns);
+        if l.back().is_none_or(|&(t, _)| t < ts) {
+            l.push_back((ts, lsn));
+        }
+    }
+
+    /// The siblings' slots the primary told of, kept with where this log
+    /// holds what each lacks.
+    fn mirror(&self, siblings: &[(String, u64)]) {
+        let Some(p) = lock(&self.mirror).clone() else {
+            // Kept for no one: only the last.
+            let mut lsns = lock(&self.lsns);
+            while lsns.len() > 1 {
+                lsns.pop_front();
+            }
+            return;
+        };
+        let kept: BTreeMap<String, (u64, u64)> = p
+            .slots()
+            .into_iter()
+            .map(|s| (s.name, (s.restart, s.applied)))
+            .collect();
+        let mut lsns = lock(&self.lsns);
+        let mut mirrored = Vec::new();
+        for (name, applied) in siblings {
+            // The last commit here at or before what it applied: its
+            // records, and every later commit's, are past that point.
+            let at = lsns.iter().rev().find(|(t, _)| t <= applied).copied();
+            match (at, kept.get(name)) {
+                (Some((_, lsn)), _) => mirrored.push((name.clone(), lsn, *applied)),
+                (None, Some(&(restart, was))) => mirrored.push((name.clone(), restart, was)),
+                (None, None) => {}
+            }
+        }
+        // Nothing older than the oldest sibling is needed any more.
+        if let Some(oldest) = siblings.iter().map(|s| s.1).min() {
+            while lsns.len() > 1 && lsns[1].0 <= oldest {
+                lsns.pop_front();
+            }
+        } else {
+            while lsns.len() > 1 {
+                lsns.pop_front();
+            }
+        }
+        drop(lsns);
+        p.mirror_slots(&mirrored);
     }
 
     /// The database it applies into.
@@ -883,6 +1089,7 @@ impl Replica {
             other => return Err(format!("the primary sent {other:?} for a seed")),
         };
         let engine = self.db.engine();
+        let lsn = engine.log_span().1;
         let mut t = engine.begin_replicated();
         loop {
             match stream.receive().map_err(client_error)? {
@@ -902,6 +1109,7 @@ impl Replica {
         .map_err(|e| e.to_string())?;
         t.commit_replicated(Timestamp::from(ts), time)
             .map_err(|e| e.to_string())?;
+        self.note_lsn(ts, lsn);
         {
             let mut s = lock(&self.state);
             s.applied = ts;
@@ -971,10 +1179,12 @@ impl Replica {
                     .position()?
                     .ok_or_else(|| "the replica has no position".to_string())?;
                 let epoch = epoch_of(&epochs(&self.db)?);
+                let system = system_id(&self.db)?;
                 let mut stream = self.connect(&Start::Resume {
                     restart,
                     after,
                     epoch,
+                    system,
                 })?;
                 wait = Duration::from_millis(100);
                 self.apply(&mut stream)
@@ -1047,6 +1257,8 @@ impl Replica {
         lock(&self.state).error = None;
         let engine = self.db.engine();
         let mut open: Option<nucleus_txn::Transaction> = None;
+        // Where the log was when the open transaction began.
+        let mut open_lsn = 0;
         // What it answers a heartbeat with: its last commit's position.
         let mut at = self
             .position()?
@@ -1060,6 +1272,9 @@ impl Replica {
             let heard = micros(SystemTime::now());
             match m {
                 Message::CommitPart(writes) => {
+                    if open.is_none() {
+                        open_lsn = engine.log_span().1;
+                    }
                     let t = open.get_or_insert_with(|| engine.begin_replicated());
                     write_all(t, writes)?;
                 }
@@ -1070,6 +1285,11 @@ impl Replica {
                     writes,
                     ..
                 } => {
+                    let lsn = if open.is_some() {
+                        open_lsn
+                    } else {
+                        engine.log_span().1
+                    };
                     let mut t = open.take().unwrap_or_else(|| engine.begin_replicated());
                     write_all(&mut t, writes)?;
                     t.put(
@@ -1079,6 +1299,7 @@ impl Replica {
                     .map_err(|e| e.to_string())?;
                     t.commit_replicated(Timestamp::from(ts), time)
                         .map_err(|e| e.to_string())?;
+                    self.note_lsn(ts, lsn);
                     let mut s = lock(&self.state);
                     s.applied = ts;
                     s.applied_time = time;
@@ -1087,7 +1308,8 @@ impl Replica {
                     drop(s);
                     at = (restart, ts);
                 }
-                Message::Heartbeat { ts, now, .. } => {
+                Message::Heartbeat { ts, now, slots, .. } => {
+                    self.mirror(&slots);
                     let mut s = lock(&self.state);
                     s.primary_last = s.primary_last.max(ts);
                     s.primary_now = Some(now);

@@ -525,6 +525,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    // A replica keeps its primary's other slots, so that promoted it
+    // serves those replicas from where they are (§M17.5 R4b).
+    if let (Some(r), Some(p)) = (&replica, &primary) {
+        r.keep_slots(Arc::clone(p));
+    }
     nucleus_server::replication::publish(primary.clone(), replica.clone());
     let config = Config {
         replication: primary,

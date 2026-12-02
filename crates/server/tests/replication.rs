@@ -645,3 +645,93 @@ fn a_promoted_replica_is_the_primary_of_a_new_epoch() {
 fn s_err(db: &Database, sql: &str) -> String {
     session(db).execute(sql).unwrap_err().code.to_string()
 }
+
+/// Failover slots (§M17.5 R4b): a replica keeps its primary's other
+/// replicas' slots, its own log held for them; promoted, it serves them
+/// from where they are — no seed — though its log moved on meanwhile.  A
+/// replica of another database is refused.
+#[test]
+fn the_other_replicas_follow_the_promoted_one_from_where_they_are() {
+    let d = dir("siblings");
+    let (addr, pdb, _p) = primary(&d.join("p"));
+    let mut s = session(&pdb);
+    s.execute("CREATE TABLE t (id bigint PRIMARY KEY, v text)")
+        .unwrap();
+    let mut n = 0;
+    let mut write = |s: &mut nucleus_sql::Session, rows: usize, what: &str| {
+        s.execute(&format!(
+            "INSERT INTO t SELECT g + {n}, repeat('{what}', 1000) FROM generate_series(1, {rows}) g"
+        ))
+        .unwrap();
+        n += rows;
+    };
+    write(&mut s, 100, "p");
+    let replica = |name: &str| {
+        let rd = d.join(name);
+        std::fs::create_dir_all(&rd).unwrap();
+        (open(&rd, true), rd)
+    };
+    let (adb, ad) = replica("a");
+    let (bdb, bd) = replica("b");
+    let (a, af) = following(&adb, addr, "a");
+    let (aaddr, ap) = serve(&adb, &ad);
+    a.keep_slots(Arc::clone(&ap));
+    let seeded = adb.engine().log_span().1;
+    let (b, bf) = following(&bdb, addr, "b");
+    let (_baddr, bp) = serve(&bdb, &bd);
+    b.keep_slots(bp);
+    for _ in 0..5 {
+        write(&mut s, 50, "q");
+    }
+    caught_up(&pdb, &a);
+    let at = caught_up(&pdb, &b);
+    // a keeps b's slot at what b applied.
+    let started = Instant::now();
+    while !ap
+        .slots()
+        .iter()
+        .any(|s| s.name == "b" && s.applied >= u64::from(at))
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            ap.slots()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Held from where b is, not from a's start.
+    assert!(ap.slots()[0].restart > seeded, "{:?}", ap.slots());
+    b.stop();
+    bf.join().unwrap();
+    drop(b);
+    // The primary goes on: a's log moves well past where b is.
+    for _ in 0..8 {
+        write(&mut s, 500, "r");
+        adb.checkpoint().unwrap();
+    }
+    let fork = caught_up(&pdb, &a);
+    adb.checkpoint().unwrap();
+    // (Without the hold, a's log would start past b.)
+    assert!(adb.engine().log_start() <= ap.slots()[0].restart);
+    a.promote().unwrap();
+    af.join().unwrap();
+    let mut asess = session(&adb);
+    write(&mut asess, 10, "a");
+    // b follows a from where it was.
+    let (b, bf) = following(&bdb, aaddr, "b");
+    let last = caught_up(&adb, &b);
+    assert_eq!(b.state().error, None);
+    same(&adb, &bdb, u64::from(at), last);
+    assert!(u64::from(fork) < u64::from(last));
+    b.stop();
+    bf.join().unwrap();
+
+    // Another database's primary: refused.
+    let (qaddr, _qdb, _q) = primary(&d.join("q"));
+    let (b, bf) = following(&bdb, qaddr, "b");
+    let e = refused(&b);
+    assert!(e.contains("another database"), "{e}");
+    b.stop();
+    bf.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

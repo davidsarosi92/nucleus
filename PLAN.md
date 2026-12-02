@@ -306,7 +306,7 @@ are marked ✅.
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
-| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote` |
+| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
@@ -16727,6 +16727,33 @@ simpler than per-range Raft (§M19), which later replaces it.
       promote` tried against two real servers.
     - Left: R4b–R4d; the promoted server starts the embedding jobs only
       after a restart (they start with the server on a primary).
+    **R4b ✅ (2026-12-02).**  As built (DOCS §9 "Failover"):
+    - Failover slots (PostgreSQL 17's `sync_replication_slots`, from its
+      documentation): each heartbeat names the primary's other slots and
+      what each applied. A replica keeps them in its own slots file
+      (`Replica::keep_slots`, `Primary::mirror_slots`), each held in its
+      own log from where the log was before the commit that sibling
+      applied — the applier is one, so every later commit's records come
+      after. Promoted, it resumes such a sibling from that slot, not
+      from the old primary's position the sibling sends.
+    - The database's identity (`00 25 02`, PostgreSQL's system
+      identifier): made when a primary first serves replicas, copied by a
+      seed, named in `L`; a replica of another database is refused. (R2
+      would have read a foreign replica's restart LSN in its own log.)
+    - Not taken: resuming a replica unknown here from the start of this
+      log, checking that it holds a commit at or before the replica's.
+      On a primary with concurrent writers a spilled transaction's
+      intents may lie before that start while it commits after, and the
+      decoder cannot tell its status record from one whose intents were
+      rewritten. So the old primary returns by a seed, and so does a
+      replica no heartbeat told of.
+    - Tests: `the_other_replicas_follow_the_promoted_one_from_where_they_are`
+      (a sibling stopped while the promoted replica's log moves past it
+      through checkpoints, then following it, snapshot for snapshot; a
+      primary of another database refusing it); seven mutants killed.
+      One first lived because its pattern matched the same loop in
+      `Primary::open`: the mutation script now insists on exactly one
+      match.
   - **R5 — clients:** several hosts, where to send what (`target`:
     primary, any, prefer a replica), reconnecting after a failover, a
     commit's token waited for — in the Rust client and every driver.

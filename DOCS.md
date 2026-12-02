@@ -2409,6 +2409,7 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 1F <id u64>` | a sequence's reservation: the furthest value it may have handed out, and whether one was; `00 1F` alone the next sequence id |
 | `00 25 00` | a replica's position in its primary's log, in each commit it applies: version, restart LSN, commit, slot (§9, §M17.5) |
 | `00 25 01` | the database's epochs: version, then each epoch after the first and the last commit before it (§9 "Failover", §M17.5 R4) |
+| `00 25 02` | the database's identity: 8 random bytes, made when a primary first serves replicas (§9 "Failover", §M17.5 R4b) |
 | `01 <table id> 00000000 <pk>` | the row |
 | `01 <table id> <index id> <index values> [<pk>]` | index entry → encoded pk |
 | `01 <table id> FFFFFFFF <pk> <column u16> <chunk u32>` | a chunk of a value stored out of line |
@@ -10024,9 +10025,24 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   - A replica whose last commit is past the fork of the epoch after its
     own has commits the new primary never had (its old primary's, after
     the promotion): it is told to be seeded again.
-  - A replica new to the primary's slots — another replica of the old
-    primary — is told to be seeded again too: its position is in the old
-    primary's log (R4b will let it follow from its last commit).
+  - **The other replicas of the old primary** follow the promoted one
+    from where they are, without a seed (§M17.5 R4b, PostgreSQL's
+    failover slots). Each heartbeat names the primary's other slots and
+    what each applied. A replica keeps them in its own slots file, each
+    with where its own log was before the commit that replica applied
+    (it applies one commit after another, so every later commit's
+    records come after), and holds its log from there. Promoted, it
+    resumes such a replica from that point of its own log rather than
+    the old primary's position the replica sends. A replica in no such
+    slot — unknown here, or new to the old primary after the last
+    heartbeat — is told to be seeded again: its position is in another
+    server's log.
+  - The old primary itself comes back as a replica by a seed: emptied,
+    started with `--replica-of` the new primary.
+  - **A replica of another database** is refused: a primary gives its
+    database an identity when it first serves replicas (`00 25 02`, 8
+    random bytes; PostgreSQL's system identifier), a seed copies it, and
+    `L` names it.
   - A replica serves no replicas: `--replica-of` opens its database with
     the whole log and its replication side ready, and it serves them once
     promoted.
@@ -10074,7 +10090,10 @@ fork. Another replica of the old primary is told to be seeded again,
 first as new to the promoted primary, then — having taken the old
 primary's write after the fork — as past the fork. A replica of epoch 1
 sent to the old primary makes it step down: its writes then fail with
-`25006`.
+`25006`. A fourth checks failover slots: a replica stopped while its
+sibling's log moves on past it (checkpoints) follows the sibling, once
+promoted, from where it was, its every snapshot the promoted one's; a
+primary of another database refuses it.
 
 **MongoDB compatibility** (optional, §M16 Q5): `--mongo-compat` also
 listens for MongoDB's wire protocol (`nucleus_mongo_compat::Mongo`, default
@@ -10272,7 +10291,8 @@ message of their own.
 `nucleus_wire::replication`).  After a login as a superuser, `L` turns
 the connection into a replica's stream. Its body is the slot's name,
 then `0` (seed me) or `1` with the restart LSN, the last commit the
-replica has and the newest epoch it knows (`u64` each, §M17.5 R4). From
+replica has, the newest epoch it knows and its database's identity
+(`u64` each, §M17.5 R4). From
 then on only these messages cross it:
 
 - **The seed:** `Y` the snapshot's commit (`u64` timestamp, its time,
@@ -10287,7 +10307,9 @@ then on only these messages cross it:
   4 MiB (the count and writes alone), so no frame holds it whole.
 - **Heartbeats:** `h` comes after each batch of commits, and once a
   second when there are none. It carries the primary's last commit, its
-  clock (µs since the Unix epoch) and its epoch. The replica answers each with
+  clock (µs since the Unix epoch), its epoch, and its other slots (`u32`
+  count, then each name and the last commit it applied), which the
+  replica keeps for a failover. The replica answers each with
   `p`: the restart LSN and timestamp of its last commit applied and
   durable. The primary holds its log from that LSN, and reads the
   answers once more than 4 are outstanding: a replica that applies
@@ -10877,6 +10899,9 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-02 — failover slots (§M17.5 R4b):** a replica keeps its
+  primary's other slots with its own log held for them, so a promotion
+  needs no seed for them; a replica of another database is refused (§9).
 - **2026-12-02 — failover: epochs, `nucleus promote` (§M17.5 R4a):** a
   promoted replica is the primary of a new epoch; an older epoch's
   primary steps down, a replica past the fork is seeded again (§9, §10).

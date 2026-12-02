@@ -764,6 +764,9 @@ pub mod replication {
             /// The newest epoch it knows (§M17.5 R4: a primary of an older
             /// one was replaced).
             epoch: u64,
+            /// Its database's identity (§M17.5 R4b: a replica of another
+            /// database is refused).
+            system: u64,
         },
     }
 
@@ -811,6 +814,10 @@ pub mod replication {
             now: u64,
             /// Its epoch.
             epoch: u64,
+            /// Its other replicas' slots and the last commit each applied:
+            /// the replica keeps its own log for them, so that promoted it
+            /// can serve them from where they are (§M17.5 R4b).
+            slots: Vec<(String, u64)>,
         },
     }
 
@@ -864,11 +871,13 @@ pub mod replication {
                 restart,
                 after,
                 epoch,
+                system,
             } => {
                 out.push(1);
                 put::u64(&mut out, *restart);
                 put::u64(&mut out, *after);
                 put::u64(&mut out, *epoch);
+                put::u64(&mut out, *system);
             }
         }
         out
@@ -884,6 +893,7 @@ pub mod replication {
                 restart: r.u64()?,
                 after: r.u64()?,
                 epoch: r.u64()?,
+                system: r.u64()?,
             },
             _ => return Err(Malformed("a replication start neither seed nor resume")),
         };
@@ -933,10 +943,20 @@ pub mod replication {
                 put_writes(&mut out, writes);
                 kind::COMMIT_PART
             }
-            Message::Heartbeat { ts, now, epoch } => {
+            Message::Heartbeat {
+                ts,
+                now,
+                epoch,
+                slots,
+            } => {
                 put::u64(&mut out, *ts);
                 put::u64(&mut out, *now);
                 put::u64(&mut out, *epoch);
+                put::u32(&mut out, slots.len() as u32);
+                for (name, applied) in slots {
+                    put::str(&mut out, name);
+                    put::u64(&mut out, *applied);
+                }
                 kind::HEARTBEAT
             }
         };
@@ -980,11 +1000,22 @@ pub mod replication {
                 }
             }
             kind::COMMIT_PART => Message::CommitPart(writes(&mut r)?),
-            kind::HEARTBEAT => Message::Heartbeat {
-                ts: r.u64()?,
-                now: r.u64()?,
-                epoch: r.u64()?,
-            },
+            kind::HEARTBEAT => {
+                let ts = r.u64()?;
+                let now = r.u64()?;
+                let epoch = r.u64()?;
+                let n = r.u32()? as usize;
+                let mut slots = Vec::with_capacity(n.min(1 << 10));
+                for _ in 0..n {
+                    slots.push((r.str()?, r.u64()?));
+                }
+                Message::Heartbeat {
+                    ts,
+                    now,
+                    epoch,
+                    slots,
+                }
+            }
             _ => return Ok(None),
         };
         if !r.is_empty() {
@@ -1040,6 +1071,13 @@ pub mod replication {
                     ts: 8,
                     now: 12,
                     epoch: 3,
+                    slots: vec![("b".into(), 7), ("c_2".into(), 0)],
+                },
+                Message::Heartbeat {
+                    ts: 8,
+                    now: 12,
+                    epoch: 0,
+                    slots: vec![],
                 },
             ];
             for m in all {
@@ -1055,6 +1093,7 @@ pub mod replication {
                     restart: 5,
                     after: 6,
                     epoch: 1,
+                    system: 9,
                 },
             ] {
                 assert_eq!(read_start(&start_body("r1", &s)).unwrap(), ("r1".into(), s));
