@@ -398,3 +398,119 @@ fn a_transaction_cut_short_by_a_crash_is_held_no_longer() {
         assert_eq!(reader.decoder().pending().count(), 0, "seed {seed}");
     }
 }
+
+/// A replica (§M17.5 R2): seeded from a snapshot while a large
+/// transaction spills, then fed the commits after it, each applied at the
+/// primary's timestamp and time — every snapshot there the primary's,
+/// `AS OF` any of them, and no other writer there.
+#[test]
+fn a_replica_applies_each_commit_at_the_primarys_timestamp() {
+    let keep = || EngineOptions {
+        history: 1 << 20,
+        history_time: u64::MAX / 2,
+        ..opts()
+    };
+    let scan = |e: &Engine, at: Timestamp| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        e.begin_with(nucleus_txn::TxnOptions {
+            at: Some(at),
+            read_only: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .scan(Bound::Unbounded, Bound::Unbounded)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    for seed in 1..=6 {
+        let p = Arc::new(SimPlatform::new(seed));
+        let rng = SplitMix64::new(seed);
+        let primary =
+            Engine::open(Arc::clone(&p) as Arc<dyn Platform>, Path::new("/p"), keep()).unwrap();
+        // Its clock its own, a day ahead: its times are the primary's.
+        let rp = Arc::new(SimPlatform::new(seed + 100));
+        rp.sim_clock().advance(Duration::from_secs(86_400));
+        let replica = Engine::open(
+            Arc::clone(&rp) as Arc<dyn Platform>,
+            Path::new("/r"),
+            keep(),
+        )
+        .unwrap();
+        replica.set_replica(true);
+        for n in 0..20 {
+            transaction(&primary, &rng, n);
+        }
+        let mut big = primary.begin();
+        for i in 0..100 {
+            big.put(format!("big{i:03}").as_bytes(), b"b").unwrap();
+        }
+        let (s, l) = primary.replication_start(1).unwrap();
+        // The seed: the snapshot, one commit at its timestamp.
+        let mut seed_txn = replica.begin_replicated();
+        for (k, v) in scan(&primary, s) {
+            seed_txn.put(&k, &v).unwrap();
+        }
+        seed_txn
+            .commit_replicated(s, primary.commit_time(s).unwrap())
+            .unwrap();
+        let mut reader = primary.read_commits(l, s);
+        let mut applied = vec![s];
+        for n in 20..80 {
+            transaction(&primary, &rng, n);
+            if n == 50 {
+                big.commit().unwrap();
+                big = primary.begin();
+            }
+            if rng.below(4) == 0 {
+                for r in drain(&mut reader) {
+                    let mut t = replica.begin_replicated();
+                    for (k, v) in &r.commit.writes {
+                        match v {
+                            Some(v) => t.put(k, v).unwrap(),
+                            None => t.delete(k).unwrap(),
+                        }
+                    }
+                    assert_eq!(
+                        t.commit_replicated(r.commit.ts, r.commit.time).unwrap(),
+                        r.commit.ts
+                    );
+                    applied.push(r.commit.ts);
+                    primary.hold_log(1, Some(r.restart));
+                }
+            }
+            if rng.below(10) == 0 {
+                replica.vacuum().unwrap();
+                replica.checkpoint().unwrap();
+            }
+        }
+        drop(big);
+        assert!(applied.len() > 20, "seed {seed}");
+        assert_eq!(replica.visible(), *applied.last().unwrap(), "seed {seed}");
+        for &ts in &applied {
+            assert_eq!(
+                scan(&replica, ts),
+                scan(&primary, ts),
+                "seed {seed} at {ts:?}"
+            );
+            assert_eq!(
+                replica.commit_time(ts).unwrap(),
+                primary.commit_time(ts).unwrap(),
+                "seed {seed} at {ts:?}"
+            );
+        }
+        // No other writer on a replica; the applier only after the last.
+        let mut t = replica.begin();
+        assert!(matches!(
+            t.put(b"x", b"y"),
+            Err(nucleus_txn::Error::ReadOnly)
+        ));
+        let mut t = replica.begin_replicated();
+        t.put(b"x", b"y").unwrap();
+        assert!(t.commit_replicated(s, None).is_err(), "seed {seed}");
+        // Promoted, it writes.
+        replica.set_replica(false);
+        let mut t = replica.begin();
+        t.put(b"x", b"y").unwrap();
+        assert!(t.commit().unwrap() > *applied.last().unwrap());
+    }
+}

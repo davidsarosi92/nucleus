@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use nucleus_platform::Platform;
@@ -187,6 +187,9 @@ pub(crate) struct Inner {
     /// from — the log held from the oldest (PLAN.md §M17.5 R1).  Changed
     /// under the commit lock.
     holds: Mutex<Holds>,
+    /// A replica's: no transaction writes but the applier's
+    /// ([`Engine::set_replica`], §M17.5 R2).
+    replica: AtomicBool,
     /// Committed transactions with intents vacuum has not made versions
     /// yet: id → commit timestamp and the span of the intents' keys (`None`
     /// after a restart: unknown, so everywhere).  Readers resolve the
@@ -926,6 +929,7 @@ impl Engine {
                 recent: Mutex::new(Recent::default()),
                 next_id: AtomicU64::new(1),
                 spilling: RwLock::new(BTreeMap::new()),
+                replica: AtomicBool::new(false),
                 holds: Mutex::new(Holds {
                     spills: BTreeMap::new(),
                     // The hold the log kept through a restart, until the
@@ -1380,6 +1384,29 @@ impl Engine {
         (self.inner.store.log_start(), self.inner.store.log_end())
     }
 
+    /// Makes this database a replica, whose transactions all read only but
+    /// the applier's ([`begin_replicated`](Self::begin_replicated)), or a
+    /// primary again (§M17.5 R2).  Transactions already begun keep what
+    /// they were.
+    pub fn set_replica(&self, replica: bool) {
+        self.inner.replica.store(replica, Ordering::Release);
+    }
+
+    /// Whether this database is a replica.
+    pub fn is_replica(&self) -> bool {
+        self.inner.replica.load(Ordering::Acquire)
+    }
+
+    /// The transaction a replica applies a primary's commit in
+    /// ([`Transaction::commit_replicated`]): it writes on a replica too.
+    pub fn begin_replicated(&self) -> Transaction {
+        let mut t = self
+            .begin_with(TxnOptions::default())
+            .expect("a current snapshot is always available");
+        t.read_only = false;
+        t
+    }
+
     /// The first record the log still holds.
     pub fn log_start(&self) -> nucleus_storage::Lsn {
         self.inner.store.log_start()
@@ -1488,7 +1515,9 @@ impl Engine {
             spilled: None,
             span: None,
             spans: Spans::default(),
-            read_only: opts.read_only || opts.at.is_some(),
+            read_only: opts.read_only
+                || opts.at.is_some()
+                || self.inner.replica.load(Ordering::Acquire),
             isolation: opts.isolation,
             done: false,
             reads: Mutex::new(ReadSet::default()),
@@ -1501,6 +1530,7 @@ impl Engine {
             savepoints: Vec::new(),
             restoring: false,
             appends: Vec::new(),
+            replicated: None,
         })
     }
 
@@ -3054,6 +3084,9 @@ pub struct Transaction {
     restoring: bool,
     /// Its appends ([`Transaction::append`]), in order.
     appends: Vec<Append>,
+    /// A primary's commit applied: its timestamp and time
+    /// ([`Transaction::commit_replicated`]).
+    replicated: Option<(u64, Option<u64>)>,
 }
 
 /// A savepoint: for each key written since, this transaction's own write
@@ -4044,6 +4077,20 @@ impl Transaction {
         r
     }
 
+    /// Commits as a primary's commit at `ts` — after every commit here,
+    /// not necessarily the next — and at the primary's `time` (µs) when it
+    /// had one, kept with a retention by time (§M17.5 R2).  A replica's
+    /// timestamps are its primary's, so a snapshot there is one there.
+    pub fn commit_replicated(mut self, ts: Timestamp, time: Option<u64>) -> Result<Timestamp> {
+        self.replicated = Some((ts.0, time));
+        let r = self.commit_counted();
+        match r {
+            Ok(_) => crate::metrics::COMMITS.inc(),
+            Err(_) => crate::metrics::ROLLBACKS.inc(),
+        }
+        r
+    }
+
     fn commit_counted(mut self) -> Result<Timestamp> {
         self.done = true;
         let unlogged = self.fresh.iter().any(|f| f.mode == FreshMode::Unlogged);
@@ -4082,7 +4129,15 @@ impl Transaction {
             // Serializable transactions record every read; others only
             // their validated ones.
             self.validate_reads(&engine)?;
-            let ts = *last + 1;
+            let ts = match self.replicated {
+                None => *last + 1,
+                Some((ts, _)) if ts > *last => ts,
+                Some(_) => {
+                    return Err(Error::Corrupt(
+                        "a replicated commit not after the last one here",
+                    ));
+                }
+            };
             if self.wrote_watched() {
                 // Before the commit is visible: a snapshot that sees it
                 // sees the mark.
@@ -4106,9 +4161,11 @@ impl Transaction {
             // (measured: 8 threads' one-row commits 28% slower with one).
             let mut deferred = Vec::new();
             let time = (engine.opts.history_time > 0).then(|| {
-                let time = engine
-                    .wall_micros()
-                    .max(engine.last_time.load(Ordering::Acquire));
+                let time = match self.replicated {
+                    Some((_, Some(time))) => time,
+                    _ => engine.wall_micros(),
+                }
+                .max(engine.last_time.load(Ordering::Acquire));
                 deferred.push((time_key(ts), time.to_be_bytes().to_vec()));
                 time
             });

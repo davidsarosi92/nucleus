@@ -1454,6 +1454,12 @@ impl Database {
         (pager.page_count(), pager.free_count())
     }
 
+    /// The transaction engine under it: what replication reads the log
+    /// of and applies commits through (PLAN.md §M17.5).
+    pub fn engine(&self) -> &nucleus_txn::Engine {
+        &self.engine
+    }
+
     /// How many batches of the WAL opening the database replayed (0: it
     /// was closed with a checkpoint — or nothing was written since one).
     pub fn replayed(&self) -> u64 {

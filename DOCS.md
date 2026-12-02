@@ -1631,6 +1631,21 @@ which turns `wal_minimal` off: a fresh range written without the WAL
   memory until its commit (`Decoder::pending_bytes`); bounding that
   (writing them out, as PostgreSQL's reorder buffer does) is left for
   when a replica serves (R2).
+- **Applying on a replica** (R2).  `Engine::set_replica(true)` makes
+  every transaction begun after it read only, so a write fails with
+  `ReadOnly` at once; `set_replica(false)` is a promotion.  The applier
+  writes in `Engine::begin_replicated()` and commits with
+  `Transaction::commit_replicated(ts, time)`.  That is the ordinary commit,
+  so watches, the catalog cache and live queries see it, but at the
+  primary's timestamp: after the last one here, not necessarily the
+  next, so a seed lands at the snapshot's `S`.  With a retention by time,
+  the commit takes the primary's commit time when it had one (its own
+  clock otherwise), never before the last.  Snapshots, `AS OF` and
+  `snapshot_at` on a replica are the primary's.  Its history and vacuum
+  are its own.  Stream heads are cached at append time only and read
+  from the store otherwise, so a promoted replica's first append finds
+  them.  A demoted primary reopens its engine.  `nucleus_kv::Database::engine()`
+  gives the engine to the server's replication.
 - **Not in the log, so not decoded:** branches (§M14.13); a replica
   follows `main`.
 
@@ -1646,9 +1661,14 @@ restarts. The tests cover:
 - a transaction cut short by a crash, let go by the reader without a
   vacuum, while one that began to spill after the horizon keeps its
   intents.
+- a replica seeded while a large transaction spills, then fed the
+  commits: at every applied timestamp its snapshot and commit time are
+  the primary's, its own transactions cannot write, and the applier
+  cannot write at or before its last commit.
 
 Each was mutation-checked: restart ignoring held intents, spills not
-holding the log, the sweep and each of its conditions.
+holding the log, the sweep and each of its conditions; the applied
+timestamp, the primary's time and the replica's refusal.
 `crates/storage/tests/store.rs` checks a reader following the log
 through checkpoints while it holds it, and a hold outliving a restart.
 

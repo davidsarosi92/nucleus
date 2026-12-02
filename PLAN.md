@@ -16597,6 +16597,13 @@ simpler than per-range Raft (§M19), which later replaces it.
     sessions, live queries and `AS OF` on it; restarted, it resumes
     where it applied (the primary's position kept in its own commits);
     `nc_catalog.replication` on both sides (lag in commits and time).
+    Parts: **R2a ✅ (2026-12-02)** the engine applies a primary's commit at
+    its timestamp and time (`begin_replicated`, `commit_replicated`) and
+    refuses every other write on a replica (`set_replica`), checked
+    against the primary's snapshots and commit times at every applied
+    timestamp (each mechanism mutation-checked); R2b the protocol and
+    the primary's slots; R2c the replica server; R2d a server pair under
+    SQL work.
   - **R3 — synchronous replication and reading one's writes:**
     `--sync-replicas k`; a commit answered and seen once `k` replicas
     applied it durably; a commit's token, and a replica's wait for it.
