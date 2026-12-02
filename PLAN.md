@@ -16850,6 +16850,16 @@ simpler than per-range Raft (§M19), which later replaces it.
     - Tried with three real processes, no witness: the primary killed
       under load, a replica elected after 4 s (lease 1 s), every
       answered commit there, the other replica following it.
+    - Added while writing R5's driver tests (2026-12-02): a primary
+      taking no writes ends its replicas' streams once all is sent and
+      answered, so they look for the one that does
+      (`a_primary_without_its_lease_lets_its_replicas_go`: the primary
+      cut off from one replica, which is promoted by hand; the other
+      replica, kept on the old primary's stream before, follows the new
+      one; its mutant killed). Promoting by hand while the old primary
+      still holds its lease remains the operator's risk: what it commits
+      in between — its own audit records of the new primary's logins
+      included — puts its replicas past the fork (seeded again).
   - **R5 — clients:** several hosts, where to send what (`target`:
     primary, any, prefer a replica), reconnecting after a failover, a
     commit's token waited for — in the Rust client and every driver.

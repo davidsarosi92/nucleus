@@ -10094,6 +10094,10 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
     writes, and serves seeds, only under a majority's lease, which may
     need this member's answer — so a member whose database has no
     identity yet answers any primary, and never stands.
+  - A primary that takes no writes now (its lease lost, or stepped
+    down) sends what it has, then ends its replicas' streams: they look
+    for the member that does — following it, a replica would go on
+    hearing a primary and never vote.
   - `--sync-replicas` holds on a replica only once it is promoted: until
     then its commits are its primary's, and wait for nobody.
   - A failover under load (`crates/server/tests/cluster.rs`): four

@@ -755,6 +755,19 @@ impl Primary {
                 }
                 continue;
             }
+            if !sent && engine.is_replica() {
+                // Taking no writes any more (its lease lost, or a newer
+                // epoch's replica came): all sent and answered, the
+                // replica is let go to find the primary that does
+                // (§M17.5 R5) — following this one, it would hear a
+                // primary and never vote.
+                return failed(
+                    out,
+                    "55000",
+                    "this primary takes no writes now".into(),
+                    "follow the primary that does",
+                );
+            }
             if !sent && quiet_since.elapsed() < HEARTBEAT {
                 continue;
             }
