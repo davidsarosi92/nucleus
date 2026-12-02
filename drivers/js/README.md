@@ -224,6 +224,20 @@ for (;;) {
 }
 ```
 
+## Sync
+
+A database in the process (or the browser's) as a device that holds a
+server's rows and writes them offline (nucleus DOCS.md §8.48):
+
+```ts
+const device = await connect("file:app.db");
+const server = await connect("nucleus://user:pw@host/db");
+await device.query("SYNC SHAPE mine AS SELECT * FROM todos WHERE list = 1");
+await device.sync(server);            // one round; sync(server, 30000) waits for a change
+await device.query("UPDATE todos SET done = true WHERE id = 1"); // offline too
+await device.syncSettle(server);      // rounds until nothing is left to send
+```
+
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  The edition in WebAssembly (`wasm/nucleus.wasm`)

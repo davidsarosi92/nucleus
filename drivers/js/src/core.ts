@@ -1519,6 +1519,55 @@ export class Client {
     return s;
   }
 
+  /**
+   * One round of sync (nucleus DOCS.md section 8.48), this client the
+   * device — usually a database in this process — and `server` the
+   * server: the device's request (`SYNC REQUEST`), the server's answer
+   * (`SYNC $1`), the answer applied here (`SYNC APPLY $1`).  With
+   * `waitMs`, a server with nothing to send waits up to that long for a
+   * change to the device's shapes.  Both go as their text, so no number
+   * passes through a JavaScript number.  A failure on the way loses
+   * nothing: run the round again.
+   */
+  async sync(server: Client, waitMs?: number): Promise<void> {
+    const req = waitMs == null ? "SYNC REQUEST" : `SYNC REQUEST WAIT ${Math.max(0, Math.trunc(waitMs))}`;
+    const request = await this.textValue(req, []);
+    const answer = await server.textValue("SYNC $1", [request]);
+    await this.query("SYNC APPLY $1", [answer]);
+  }
+
+  /** Rounds of `sync` until this device has nothing left to send (at
+   * most `rounds`); whether it got there. */
+  async syncSettle(server: Client, rounds = 10): Promise<boolean> {
+    for (let i = 0; i < rounds; i++) {
+      await this.sync(server);
+      if ((await this.syncPending()) === 0) return true;
+    }
+    return false;
+  }
+
+  /** This device's writes not yet answered by the server. */
+  async syncPending(): Promise<number> {
+    const r = await this.query("SELECT count(*)::int FROM nc_catalog.sync_outbox");
+    return Number(r.rows[0][0]);
+  }
+
+  /** The one value of a one-row statement, as its text. */
+  private textValue(sql: string, params: Value[]): Promise<string> {
+    void this.active?.close();
+    const run = async (): Promise<string> => {
+      this.sendQuery(sql, params, 1, 0);
+      const [results, error] = await this.replies();
+      if (error) throw error;
+      const v = results[results.length - 1]?.rows[0]?.[0];
+      if (typeof v !== "string") throw new NucleusError(`${sql}: no text`);
+      return v;
+    };
+    const next = this.queue.then(run, run);
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
   /** Waits until stream `stream` has an entry after `after`, or
    * `timeoutMs` has passed — one message, the server waiting without
    * holding a transaction.  The stream's newest `seq`. */

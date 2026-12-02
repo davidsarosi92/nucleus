@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Sync with a server (nucleus PLAN.md §M16.7 Y6): the Java driver's
+  `sync(server)`, `syncSettle`, `syncPending` on a session of the
+  database in the app; tested on a device (`aDeviceSyncsWithAServer`).
 - The shared Java conformance cases include live queries (17 cases).
 - The size budget is 10 MiB on arm64-v8a (was 9 MiB, at first 8 MiB):
   encryption at rest, JSON Schema, backups, the native protocol's server

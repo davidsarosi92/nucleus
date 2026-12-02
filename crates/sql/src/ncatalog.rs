@@ -438,6 +438,27 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
         ],
     ),
     (
+        "sync_shapes",
+        &[
+            ("name", T),
+            ("query", T),
+            ("table_name", T),
+            ("position", I),
+        ],
+    ),
+    (
+        "sync_outbox",
+        &[
+            ("seq", I),
+            ("table_name", T),
+            ("op", T),
+            ("key", T),
+            ("after", T),
+            ("before", T),
+            ("clock", I),
+        ],
+    ),
+    (
         "embedding_jobs",
         &[
             ("table_name", T),
@@ -1162,6 +1183,8 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 }
             }
         }
+        "sync_shapes" => out.extend(crate::sync::device::shape_rows(txn)?),
+        "sync_outbox" => out.extend(crate::sync::device::outbox_rows(txn)?),
         "collections" => {
             for t in tables.iter().filter(|t| t.collection) {
                 out.push(vec![

@@ -19,6 +19,10 @@ database.close()
 Run it off the main thread, as any I/O.  `Database.engineVersion` is
 the engine's version.
 
+A session syncs with a server through the Java driver's `sync(server)`
+(nucleus DOCS.md §8.48): the database in the app holds the server's rows
+in shapes and writes them offline.
+
 ## Building
 
 ```sh

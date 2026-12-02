@@ -28,6 +28,8 @@ use crate::live::{Asked, Context};
 use crate::session::{OutColumn, Output};
 use crate::types::{DataType, Row, Value};
 
+pub mod device;
+
 /// The most shapes one request may name.
 pub const SHAPES: usize = 64;
 
@@ -46,7 +48,11 @@ fn wall_micros(kv: &dyn Kv) -> i64 {
 
 /// The clock's next value: the wall clock, or one past the last.
 pub(crate) fn tick(kv: &dyn Kv) -> i64 {
-    let wall = wall_micros(kv);
+    advance(wall_micros(kv))
+}
+
+/// The clock moved to `wall`, or one past its last value.
+fn advance(wall: i64) -> i64 {
     let mut last = CLOCK.load(Ordering::Relaxed);
     loop {
         let next = wall.max(last.saturating_add(1));
@@ -57,9 +63,19 @@ pub(crate) fn tick(kv: &dyn Kv) -> i64 {
     }
 }
 
-/// The clock raised to a clock seen (a device's).
-pub(crate) fn seen(clock: i64) {
-    CLOCK.fetch_max(clock, Ordering::Relaxed);
+/// How far a clock seen may be ahead of this wall clock: 5 minutes, the
+/// skew Kerberos allows.  A hybrid logical clock is only as good as the
+/// bound on its drift (Kulkarni et al.'s ε, CockroachDB's maximum
+/// offset): without one, a device whose clock said the year 2300 would
+/// carry every later clock there, and its writes would win every row
+/// under last writer wins for as long.
+pub(crate) const MOST_AHEAD: i64 = 5 * 60 * 1_000_000;
+
+/// The clock raised to a clock seen (a device's, or the server's on a
+/// device), up to [`MOST_AHEAD`] past the wall clock.
+pub(crate) fn seen(kv: &dyn Kv, clock: i64) {
+    let most = wall_micros(kv).saturating_add(MOST_AHEAD);
+    CLOCK.fetch_max(clock.min(most), Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------ json
@@ -445,6 +461,8 @@ fn past_rows(
 struct Request {
     shapes: Vec<Shape>,
     wait: Duration,
+    /// The device's clock.
+    clock: Option<i64>,
     device: Option<String>,
     acked: u64,
     writes: Vec<Write>,
@@ -502,9 +520,7 @@ fn request(b: &[u8]) -> Result<Request> {
         Some(ms) if ms >= 0 => Duration::from_millis(ms as u64).min(crate::live::MOST_WAIT),
         Some(_) => return Err(Error::invalid_parameter("SYNC: \"wait\" is not below 0")),
     };
-    if let Some(c) = int(b, "clock")? {
-        seen(c);
-    }
+    let clock = int(b, "clock")?;
     let device = text(b, "device")?;
     if device
         .as_ref()
@@ -524,6 +540,7 @@ fn request(b: &[u8]) -> Result<Request> {
     Ok(Request {
         shapes,
         wait,
+        clock,
         device,
         acked,
         writes,
@@ -546,6 +563,9 @@ pub(crate) fn out_columns() -> Vec<OutColumn> {
 pub(crate) fn exchange(cx: &Context<'_>, request_value: &Value) -> Result<Output> {
     let b = document(request_value)?;
     let req = request(&b)?;
+    if let Some(c) = req.clock {
+        seen(cx.kv, c);
+    }
     let outcomes = match &req.device {
         Some(d) if !req.writes.is_empty() || req.acked > 0 => {
             for w in &req.writes {
@@ -650,6 +670,150 @@ fn answer(
     })
 }
 
+// ------------------------------------------------------------ the rules
+
+/// `sync_conflict`'s value for the last writer by clock winning.
+pub const LAST_WRITER_WINS: &str = "last_writer_wins";
+/// `sync_conflict`'s prefix naming a merge function.
+pub const MERGE: &str = "merge:";
+/// The reserved index a row's clock is kept under, by the row's key.
+pub const CLOCK_INDEX: u32 = u32::MAX - 8;
+
+/// `ALTER TABLE … SET (sync_conflict = v)`'s rule: `server_wins` (the
+/// default: `None`), `last_writer_wins`, or `merge:f` with `f` a function.
+pub(crate) fn rule_named(reg: &crate::ext::Registry, v: &str) -> Result<Option<String>> {
+    match v {
+        "server_wins" => Ok(None),
+        LAST_WRITER_WINS => Ok(Some(v.to_string())),
+        _ => match v.strip_prefix(MERGE) {
+            Some(f) if reg.function(f).is_some() => Ok(Some(v.to_string())),
+            Some(f) => Err(Error::undefined_function(format!(
+                "function {f}(json, json, json) does not exist"
+            ))),
+            None => Err(Error::invalid_parameter(format!(
+                "sync_conflict is server_wins, last_writer_wins or merge:<function>, not \"{v}\""
+            ))),
+        },
+    }
+}
+
+/// Sets table `name`'s rule, in a transaction of its own.
+pub(crate) fn set_rule(
+    kv: &std::sync::Arc<dyn Kv>,
+    name: &str,
+    rule: Option<String>,
+) -> Result<()> {
+    for _ in 0..TRIES {
+        let mut txn = kv.begin(TxnOptions::serializable())?;
+        let mut t = crate::catalog::table(&*txn, name)?;
+        t.sync_conflict = rule.clone();
+        crate::catalog::update_table(&mut *txn, &t)?;
+        match txn.commit() {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_retryable() => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::serialization(
+        "ALTER TABLE … SET (sync_conflict) met other writers",
+    ))
+}
+
+/// Whether `t`'s writes are followed: its rows' clocks kept, or its
+/// writes sent from a device.
+pub(crate) fn follows_writes(t: &Table) -> bool {
+    t.synced || t.sync_conflict.as_deref() == Some(LAST_WRITER_WINS)
+}
+
+thread_local! {
+    /// The device whose write is being applied, and its clock.
+    static WRITER: std::cell::RefCell<Option<(i64, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A device's write being applied, until dropped.
+struct Writer;
+
+impl Writer {
+    fn set(clock: i64, device: &str) -> Writer {
+        WRITER.with(|w| *w.borrow_mut() = Some((clock, device.to_string())));
+        Writer
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        WRITER.with(|w| *w.borrow_mut() = None);
+    }
+}
+
+/// The clock of a write not a device's: the server's, now.
+pub(crate) fn local_clock() -> i64 {
+    advance(
+        crate::datetime::clock()
+            .map(|t| t.saturating_add(crate::datetime::UNIX_TO_PG_MICROS))
+            .unwrap_or(0),
+    )
+}
+
+fn clock_key(t: &Table, row_key: &[u8]) -> Vec<u8> {
+    let mut k = t.index_prefix(CLOCK_INDEX);
+    k.extend_from_slice(
+        row_key
+            .get(crate::catalog::INDEX_PREFIX_LEN..)
+            .unwrap_or_default(),
+    );
+    k
+}
+
+/// A row's clock and the device that wrote it (`""`: the server); `(0,
+/// "")` for a row written before its table's rule was set.
+fn read_clock(txn: &dyn KvTxn, t: &Table, row_key: &[u8]) -> Result<(i64, String)> {
+    match txn.get(&clock_key(t, row_key))? {
+        None => Ok((0, String::new())),
+        Some(b) => {
+            let mut r = crate::encoding::Reader::new(&b);
+            Ok((r.u64()? as i64, r.str()?))
+        }
+    }
+}
+
+fn put_clock(
+    txn: &mut dyn KvTxn,
+    t: &Table,
+    row_key: &[u8],
+    clock: i64,
+    device: &str,
+    deleted: bool,
+) -> Result<()> {
+    let mut w = crate::encoding::Writer::default();
+    w.u64(clock as u64).str(device).u8(u8::from(deleted));
+    txn.put(&clock_key(t, row_key), &w.0)?;
+    Ok(())
+}
+
+/// A row of `t` written (`after`; `None`: deleted) — called for every
+/// write of a table [`follows_writes`]: under `last_writer_wins` its
+/// clock is set (the device's being applied, else the server's now; a
+/// delete keeps it as a tombstone).
+pub(crate) fn written(
+    txn: &mut dyn KvTxn,
+    t: &Table,
+    key: &[u8],
+    after: Option<&Row>,
+    before: Option<&Row>,
+) -> Result<()> {
+    if t.sync_conflict.as_deref() == Some(LAST_WRITER_WINS) {
+        let (clock, device) = WRITER
+            .with(|w| w.borrow().clone())
+            .unwrap_or_else(|| (local_clock(), String::new()));
+        put_clock(txn, t, key, clock, &device, after.is_none())?;
+    }
+    if t.synced {
+        device::capture(txn, t, key, after, before)?;
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------ the writes
 
 /// A device's record on the server, per user: the last write applied
@@ -664,7 +828,7 @@ const DEVICE_ID: usize = 200;
 
 /// How often a request's writes are tried again after a serialization
 /// failure before it is answered with it.
-const TRIES: usize = 20;
+pub(crate) const TRIES: usize = 20;
 
 fn device_key(user: &str, device: &str) -> Vec<u8> {
     let mut k = DEVICES.to_vec();
@@ -799,7 +963,7 @@ pub(crate) struct Outcome {
 
 /// The columns of an object's members among `t`'s, with their values
 /// read by the column's type.
-fn values(txn: &dyn KvTxn, t: &Table, object: &[u8]) -> Result<Vec<(String, Value)>> {
+pub(crate) fn values(txn: &dyn KvTxn, t: &Table, object: &[u8]) -> Result<Vec<(String, Value)>> {
     let Node::Object(o) = form::root(object)? else {
         return Err(Error::invalid_parameter("SYNC: a row is an object"));
     };
@@ -896,25 +1060,293 @@ fn count_of(out: &Output) -> u64 {
     }
 }
 
-/// Applies write `w` in `txn` (under a savepoint the caller holds).
-fn apply_write(cx: &Context<'_>, txn: &mut dyn KvTxn, w: &Write) -> Result<()> {
+/// Applies write `w` of `device` in `txn` (under a savepoint the caller
+/// holds), under its table's rule.
+fn apply_write(cx: &Context<'_>, txn: &mut dyn KvTxn, w: &Write, device: &str) -> Result<()> {
     let Some(t) = crate::catalog::get_table(&*txn, &w.table)? else {
         return Err(Error::undefined_table(format!(
             "relation \"{}\" does not exist",
             w.table
         )));
     };
-    let (sql, params) = statement_of(&*txn, &t, w)?;
-    let stmt = crate::parser::parse(&sql)?.remove(0);
+    match t.sync_conflict.as_deref() {
+        None => server_wins(cx, txn, &t, w),
+        Some(LAST_WRITER_WINS) => last_writer_wins(cx, txn, &t, w, device),
+        Some(rule) => match rule.strip_prefix(MERGE) {
+            Some(f) => merge(cx, txn, &t, w, f),
+            None => Err(Error::internal(format!("an unknown sync rule \"{rule}\""))),
+        },
+    }
+}
+
+/// Runs `sql` with `params` in `txn`: its output and rows.
+fn execute(
+    cx: &Context<'_>,
+    txn: &mut dyn KvTxn,
+    sql: &str,
+    params: &[Value],
+) -> Result<(Output, crate::session::Collect)> {
+    let stmt = parsed(sql)?;
     let mut sink = crate::session::Collect::default();
-    let out = crate::session::execute(txn, cx.reg, &stmt, &params, &mut sink)?;
+    let out = crate::session::execute(txn, cx.reg, &stmt, params, &mut sink)?;
+    Ok((out, sink))
+}
+
+thread_local! {
+    /// The statements sync writes with, parsed once: a round's writes
+    /// to one table are the same few texts with other parameters.
+    static PARSED: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<crate::ast::Statement>>> =
+        Default::default();
+}
+
+/// `sql`'s one statement, from the thread's cache of up to 256.
+fn parsed(sql: &str) -> Result<std::rc::Rc<crate::ast::Statement>> {
+    if let Some(s) = PARSED.with(|c| c.borrow().get(sql).cloned()) {
+        return Ok(s);
+    }
+    let stmt = std::rc::Rc::new(crate::parser::parse(sql)?.remove(0));
+    PARSED.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 256 {
+            c.clear();
+        }
+        c.insert(sql.to_string(), stmt.clone());
+    });
+    Ok(stmt)
+}
+
+/// The server wins: an insert as it is, an update or a delete only of
+/// the row as the device saw it.
+fn server_wins(cx: &Context<'_>, txn: &mut dyn KvTxn, t: &Table, w: &Write) -> Result<()> {
+    let (sql, params) = statement_of(&*txn, t, w)?;
+    let (out, _) = execute(cx, txn, &sql, &params)?;
     match (w.op, count_of(&out)) {
         (_, 1) => Ok(()),
         // Deleted already: as the device wanted.
-        (Op::Delete, 0) if !row_exists(cx, txn, &t, w)? => Ok(()),
+        (Op::Delete, 0) if !row_exists(cx, txn, t, w)? => Ok(()),
         _ => Err(Error::sync_conflict(format!(
             "the row of \"{}\" is not as the device saw it",
             t.name
+        ))),
+    }
+}
+
+/// `w`'s key, by the primary key's columns in order.
+fn key_values(txn: &dyn KvTxn, t: &Table, w: &Write) -> Result<Vec<Value>> {
+    let named = values(txn, t, &w.key)?;
+    t.primary_key
+        .iter()
+        .map(|&c| {
+            named
+                .iter()
+                .find(|(n, _)| n == &t.columns[c].name)
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| {
+                    Error::invalid_parameter(format!(
+                        "SYNC: a write's key is \"{}\"'s primary key",
+                        t.name
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// `INSERT … ON CONFLICT (key) DO UPDATE` of `object`'s columns.
+pub(crate) fn upsert(
+    cx: &Context<'_>,
+    txn: &mut dyn KvTxn,
+    t: &Table,
+    object: &[u8],
+) -> Result<()> {
+    use crate::definitions::ident;
+    let named = values(&*txn, t, object)?;
+    let is_key = |n: &str| t.primary_key.iter().any(|&c| t.columns[c].name == n);
+    if !t
+        .primary_key
+        .iter()
+        .all(|&c| named.iter().any(|(n, _)| n == &t.columns[c].name))
+    {
+        return Err(Error::invalid_parameter(format!(
+            "SYNC: a row written holds \"{}\"'s primary key",
+            t.name
+        )));
+    }
+    let names: Vec<String> = named.iter().map(|(n, _)| ident(n)).collect();
+    let marks: Vec<String> = (1..=named.len()).map(|i| format!("${i}")).collect();
+    let keys: Vec<String> = t
+        .primary_key
+        .iter()
+        .map(|&c| ident(&t.columns[c].name))
+        .collect();
+    let set: Vec<String> = named
+        .iter()
+        .filter(|(n, _)| !is_key(n))
+        .map(|(n, _)| format!("{0} = excluded.{0}", ident(n)))
+        .collect();
+    let then = if set.is_empty() {
+        "DO NOTHING".to_string()
+    } else {
+        format!("DO UPDATE SET {}", set.join(", "))
+    };
+    let sql = format!(
+        "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) {then}",
+        ident(&t.name),
+        names.join(", "),
+        marks.join(", "),
+        keys.join(", ")
+    );
+    let params: Vec<Value> = named.into_iter().map(|(_, v)| v).collect();
+    execute(cx, txn, &sql, &params)?;
+    Ok(())
+}
+
+/// `DELETE` of the row under `key` (none there: nothing).
+pub(crate) fn delete(
+    cx: &Context<'_>,
+    txn: &mut dyn KvTxn,
+    t: &Table,
+    key: &[Value],
+) -> Result<()> {
+    use crate::definitions::ident;
+    let cond: Vec<String> = t
+        .primary_key
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| format!("{} = ${}", ident(&t.columns[c].name), i + 1))
+        .collect();
+    let sql = format!(
+        "DELETE FROM {} WHERE {}",
+        ident(&t.name),
+        cond.join(" AND ")
+    );
+    execute(cx, txn, &sql, key)?;
+    Ok(())
+}
+
+/// The last writer wins: the write is applied (an upsert, or a delete)
+/// when its `(clock, device)` is past the row's; the row keeps it.
+fn last_writer_wins(
+    cx: &Context<'_>,
+    txn: &mut dyn KvTxn,
+    t: &Table,
+    w: &Write,
+    device: &str,
+) -> Result<()> {
+    let key = key_values(&*txn, t, w)?;
+    let row_key = crate::catalog::row_key(t, &key);
+    let (clock, by) = read_clock(&*txn, t, &row_key)?;
+    if w.clock > wall_micros(cx.kv).saturating_add(MOST_AHEAD) {
+        return Err(Error::invalid_parameter(
+            "the device's clock is more than 5 minutes ahead of the server's: \
+             its write cannot be ordered by it",
+        ));
+    }
+    if (w.clock, device) <= (clock, by.as_str()) {
+        return Err(Error::sync_conflict(format!(
+            "a later write of the row of \"{}\" holds",
+            t.name
+        )));
+    }
+    let _writer = Writer::set(w.clock, device);
+    match &w.after {
+        Some(after) if w.op != Op::Delete => upsert(cx, txn, t, after),
+        _ => {
+            delete(cx, txn, t, &key)?;
+            // A row already gone keeps the delete's clock too.
+            put_clock(txn, t, &row_key, w.clock, device, true)
+        }
+    }
+}
+
+/// The row under `w`'s key as a `json` object of all its columns, as the
+/// session's user reads it (`None`: none).
+fn current_row(
+    cx: &Context<'_>,
+    txn: &mut dyn KvTxn,
+    t: &Table,
+    w: &Write,
+) -> Result<Option<Vec<u8>>> {
+    use crate::definitions::ident;
+    let key = key_values(&*txn, t, w)?;
+    let cond: Vec<String> = t
+        .primary_key
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| format!("{} = ${}", ident(&t.columns[c].name), i + 1))
+        .collect();
+    let sql = format!(
+        "SELECT * FROM {} WHERE {}",
+        ident(&t.name),
+        cond.join(" AND ")
+    );
+    let (_, got) = execute(cx, txn, &sql, &key)?;
+    match (got.rows.first(), &got.columns) {
+        (Some(r), Some(cols)) => Ok(Some(row_object(cols, r)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Whether `server` (a row's object) holds `before`'s values.
+fn as_seen(txn: &dyn KvTxn, t: &Table, before: &[u8], server: &[u8]) -> Result<bool> {
+    let now = values(txn, t, server)?;
+    for (n, v) in values(txn, t, before)? {
+        match now.iter().find(|(m, _)| m == &n) {
+            Some((_, u)) if u == &v => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// A merge function's: a write that conflicts — its row not as the device
+/// saw it — goes to `f(before, server, device)`, whose answer is the row
+/// to write (an object), `NULL` to delete it, or an error to refuse.
+fn merge(cx: &Context<'_>, txn: &mut dyn KvTxn, t: &Table, w: &Write, f: &str) -> Result<()> {
+    let server = current_row(cx, txn, t, w)?;
+    let agrees = match (&w.before, &server) {
+        (None, None) => true,
+        (Some(b), Some(s)) => as_seen(&*txn, t, b, s)?,
+        _ => false,
+    };
+    if agrees {
+        return server_wins(cx, txn, t, w);
+    }
+    // An absent row as json's `null` (not SQL's `NULL`, which a strict
+    // function would answer without being called).
+    let json = |b: &Option<Vec<u8>>| crate::json::value(b.clone().unwrap_or_else(j_null));
+    let device = if w.op == Op::Delete {
+        None
+    } else {
+        w.after.clone()
+    };
+    let sql = format!(
+        "SELECT {}($1::json, $2::json, $3::json)",
+        crate::definitions::ident(f)
+    );
+    let (_, got) = execute(
+        cx,
+        txn,
+        &sql,
+        &[json(&w.before), json(&server), json(&device)],
+    )?;
+    let answer = got
+        .rows
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next());
+    let key = key_values(&*txn, t, w)?;
+    match answer {
+        Some(Value::Ext(ty, b))
+            if ty.name() == "json" && matches!(form::root(&b)?, Node::Object(_)) =>
+        {
+            upsert(cx, txn, t, &b)
+        }
+        Some(Value::Null) | None => delete(cx, txn, t, &key),
+        Some(Value::Ext(ty, b)) if ty.name() == "json" && matches!(form::root(&b)?, Node::Null) => {
+            delete(cx, txn, t, &key)
+        }
+        Some(_) => Err(Error::type_mismatch(format!(
+            "the merge function {f} answers a json object or NULL"
         ))),
     }
 }
@@ -968,10 +1400,11 @@ fn push(cx: &Context<'_>, device: &str, acked: u64, ws: &[Write]) -> Result<Vec<
                     });
                     continue;
                 }
-                seen(w.clock);
+                seen(cx.kv, w.clock);
                 txn.savepoint()?;
                 let budget = (cx.budget)()?;
-                let r = crate::budget::with_budget(budget, || apply_write(cx, &mut *txn, w));
+                let r =
+                    crate::budget::with_budget(budget, || apply_write(cx, &mut *txn, w, device));
                 match r {
                     Ok(()) => {
                         txn.release_savepoint();
@@ -1085,6 +1518,23 @@ pub(crate) fn run(cx: &Context<'_>, s: &crate::ast::Sync, params: &[Value]) -> R
     use crate::ast::Sync;
     match s {
         Sync::Exchange(a) => exchange(cx, &arg(a, params)?),
-        _ => Err(Error::feature("this form of SYNC is not built yet")),
+        Sync::Shape { name, query } => device::shape(cx, name, query),
+        Sync::DropShape(name) => device::drop_shape(cx, name),
+        Sync::Request(wait) => {
+            let ms = match wait {
+                None => 0,
+                Some(crate::ast::Wait::Ms(ms)) => *ms,
+                Some(crate::ast::Wait::Param(n)) => match params.get(n.wrapping_sub(1)) {
+                    Some(Value::Int(ms)) if *ms >= 0 => *ms as u64,
+                    _ => {
+                        return Err(Error::invalid_parameter(format!(
+                            "WAIT ${n}: milliseconds, a whole number not below 0"
+                        )));
+                    }
+                },
+            };
+            device::request(cx, ms)
+        }
+        Sync::Apply(a) => device::apply(cx, &arg(a, params)?),
     }
 }

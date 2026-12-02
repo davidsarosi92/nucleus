@@ -2968,6 +2968,7 @@ fn deletes_by_key(txn: &dyn KvTxn, t: &Table) -> Result<bool> {
         || !t.building.is_empty()
         || !t.referenced_by.is_empty()
         || !t.changefeeds.is_empty()
+        || crate::sync::follows_writes(t)
         || crate::embedding::columns_of(t).next().is_some()
     {
         return Ok(false);

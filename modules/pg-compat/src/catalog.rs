@@ -628,6 +628,8 @@ fn def_table(k: usize) -> Table {
             })
             .collect(),
         next_column: 0,
+        sync_conflict: None,
+        synced: false,
         primary_key: Vec::new(),
         indexes: Vec::new(),
         checks: Vec::new(),

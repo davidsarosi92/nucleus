@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Sync (nucleus PLAN.md §M16.7 Y6): `await device.sync(server, waitMs?)`
+  — one round (the device's `SYNC REQUEST`, the server's `SYNC $1`, the
+  answer's `SYNC APPLY $1`), the request and the answer as text so no
+  value passes through a JavaScript number; `syncSettle(server, rounds)`,
+  `syncPending()`.  Node's database in the process and the browser's
+  WebAssembly edition alike.
 - A server over HTTP, a request at a time (nucleus PLAN.md §M16.6b W2):
   `connect("https://user:pw@host:20039/ncp")` or `http://` — with
   `fetch`, for serverless and edge functions; `ConnectOptions.http`,

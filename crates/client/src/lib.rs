@@ -24,6 +24,7 @@
 //! ```
 
 pub mod columns;
+pub mod sync;
 
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};

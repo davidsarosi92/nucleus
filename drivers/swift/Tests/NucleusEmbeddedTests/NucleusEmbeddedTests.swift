@@ -32,6 +32,33 @@ final class NucleusEmbeddedTests: XCTestCase {
     func testCursors() throws { try Conformance.cursors(connect()) }
     func testCopyAndPipelines() throws { try Conformance.copyAndPipelines(connect()) }
 
+    /// A device in the app syncs with a server (here another database in
+    /// the process, with the history that sends only the changes).
+    func testSync() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nucleus-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let serverDb = try Database.open(dir.path, options: "history=1h")
+        let server = try serverDb.connect()
+        let device = try connect()
+        try server.query("CREATE TABLE todos (id INT PRIMARY KEY, title TEXT, done BOOLEAN)")
+        try server.query("INSERT INTO todos VALUES (1, 'milk', false), (2, 'eggs', false)")
+        try device.query("SYNC SHAPE todos AS SELECT * FROM todos")
+        try device.sync(with: server)
+        XCTAssertEqual(try device.query("SELECT title FROM todos ORDER BY id").rows.map { $0[0] }, ["milk", "eggs"])
+        // Offline on both sides: the server's write wins the row both changed.
+        try device.query("UPDATE todos SET done = true WHERE id = 1")
+        try device.query("UPDATE todos SET title = 'mine' WHERE id = 2")
+        try server.query("UPDATE todos SET title = 'theirs' WHERE id = 2")
+        XCTAssertEqual(try device.syncPending(), 2)
+        XCTAssertTrue(try device.syncSettle(with: server))
+        let sql = "SELECT id, title, done FROM todos ORDER BY id"
+        XCTAssertEqual(try device.query(sql).rows.map(\.values), try server.query(sql).rows.map(\.values))
+        XCTAssertEqual(try device.query("SELECT code FROM nc_sync_refused").rows[0][0], "23N01")
+        device.close()
+        server.close()
+        try serverDb.close()
+    }
+
     /// A directory keeps what was committed: closed, opened again.
     func testDirectoryKeepsData() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nucleus-\(UUID().uuidString)")

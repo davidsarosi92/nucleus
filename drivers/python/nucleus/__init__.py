@@ -1182,6 +1182,32 @@ class Connection:
             raise error
         return results[-1].rows[0][0]
 
+    def sync(self, server, wait_ms=None):
+        """One round of sync (nucleus DOCS.md section 8.48) with this
+        connection as the device — usually a database in this process — and
+        ``server`` as the server: the device's request (``SYNC REQUEST``),
+        the server's answer (``SYNC $1``), the answer applied here (``SYNC
+        APPLY $1``).  With ``wait_ms``, a server with nothing to send waits
+        up to that long for a change to the device's shapes.  A failure on
+        the way loses nothing: run the round again."""
+        req = "SYNC REQUEST" if wait_ms is None else f"SYNC REQUEST WAIT {int(wait_ms)}"
+        request = self.query(req, text=True)[-1].rows[0][0]
+        answer = server.query("SYNC $1", (request,), text=True)[-1].rows[0][0]
+        self.execute("SYNC APPLY $1", (answer,))
+
+    def sync_settle(self, server, rounds=10):
+        """Rounds of ``sync`` until this device has nothing left to send
+        (at most ``rounds``); whether it got there."""
+        for _ in range(rounds):
+            self.sync(server)
+            if self.sync_pending() == 0:
+                return True
+        return False
+
+    def sync_pending(self):
+        """This device's writes not yet answered by the server."""
+        return self.query("SELECT count(*) FROM nc_catalog.sync_outbox")[-1].rows[0][0]
+
     def cursor(self):
         return Cursor(self)
 

@@ -303,7 +303,7 @@ are marked ✅.
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
 | | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`). MCP over HTTP (D19) not among its steps; §M16.7 on the user's word |
-| | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ⬜ |
+| | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's engine 37 KB over its 11 MiB budget: the user's word. Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ⬜ |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
@@ -16078,7 +16078,7 @@ subscribe with the database's permissions, each request one statement.
 over HTTP" (§M14.10's "left for later") — still open, on the user's
 word.
 
-### §M16.7 — Sync: devices and a server ⬜
+### §M16.7 — Sync: devices and a server ✅
 
 Embedded databases (§M14.23) on phones, browsers and laptops, kept in sync
 with a server — offline first: the application reads and writes its local
@@ -16228,6 +16228,32 @@ only rows its policies allow.
   - `merge:f`: on a conflict the module's function `f(before, server,
     device)` gives the row to write, `NULL` to delete, or an error to
     refuse.
+  - *Done (2026-12-02).*
+    - Table record version 34 (`Table::sync_conflict`, and
+      `Table::synced` for Y4). `ALTER TABLE … SET (sync_conflict = …)`
+      checks the rule (`sync::rule_named`), and the dump writes it.
+    - The clocks are written through the changefeed's wrap:
+      `changefeed::wrap` also wraps a table that `sync::follows_writes`,
+      and `changed` calls `sync::written` first. So every path that
+      writes a row sets its clock. The key-only fast delete is not used
+      for such a table.
+    - A device's write sets a thread-local `Writer` (its clock and
+      device) while it runs. Any other write gets `advance(now)`, the
+      server's hybrid logical clock.
+    - Last writer wins: compare `(clock, device)` with the row's, then
+      run an `INSERT … ON CONFLICT DO UPDATE` or a `DELETE`. A delete of
+      a row already gone writes its tombstone itself.
+    - Merge: the current row as the user reads it, compared with
+      `before` column by column. On a difference, `SELECT f($1, $2, $3)`.
+    - Found on the way: an absent row passed as SQL `NULL` made a strict
+      function answer `NULL` uncalled, which deleted the row. It now
+      goes as json `null`.
+    - Tests (`crates/sql/tests/sync.rs`, 2 more):
+      - last writer wins in both orders of arrival: tombstones, a delete
+        of a row never there, equal clocks, the server's own statement,
+        and the rule set back;
+      - a merge function from a test module: no conflict, a merged
+        conflict, a losing delete, a refusal.
 - **Y4 — the device:**
   - `SYNC SHAPE name AS <query>` and `SYNC DROP SHAPE name`. The local
     table is made from the first answer's columns.
@@ -16238,6 +16264,34 @@ only rows its policies allow.
     applies the answer in one transaction. It keeps refusals in
     `nc_sync.refused` for the application, and it trims the outbox.
   - The Rust API: `nucleus_client::sync`.
+  - *Done (2026-12-02).*
+    - `crates/sql/src/sync/device.rs`; `sync.rs` became `sync/mod.rs`.
+      The shapes are under keys `00 21`, the device's state (its id, the
+      last `seq` acknowledged, the server's last clock) under `00 22`.
+    - The outbox is a stream's layout under `00 23` (head `00 24`):
+      `txn.append` numbers each write at commit, so writers of the same
+      table never conflict over it and the order is the commits'.
+    - Capture goes through the changefeed's wrap (`sync::written` →
+      `device::capture`) for a table marked `Table::synced`, so every
+      statement's write is caught. A thread-local `APPLYING` keeps the
+      answer's own writes out.
+    - The refusals are a real table, `nc_sync_refused`, not a view
+      (`nc_sync.refused` above): the application deletes what it
+      handled. `nc_catalog.sync_shapes` and `nc_catalog.sync_outbox`
+      show the rest.
+    - `SYNC APPLY` skips every row a write still in the outbox changed
+      (the keys of its remaining entries). So an answer that crossed a
+      newer local write never undoes it, and the write's own answer
+      brings the server's row.
+    - A table made again from new columns waits while writes to it are
+      pending (`55000`), so no captured write meets a table of another
+      form.
+    - `nucleus_client::sync` came with Y6, with the other drivers.
+    - Tests (`crates/sql/tests/sync_device.rs`, 6): a device's table made
+      from the shape, writes both ways, a refusal undone and kept, a lost
+      and a doubled answer, a write made while an exchange was on its
+      way, a table altered on the server, and shapes kept, started
+      again, dropped and refused.
 - **Y5 — convergence under failures:** a model test.
   - Several devices write offline and reconnect in any order. Requests
     and answers are lost or doubled, and devices and the server crash
@@ -16247,10 +16301,85 @@ only rows its policies allow.
   - A device holds only the rows its policies allow.
   - Measured: a round with nothing to send, 1,000 changed rows, a
     reconnect after 10,000 writes.
+  - *Done (2026-12-02).*
+    - `crates/sql/tests/sync_converge.rs`: three devices and a server on
+      the simulation's file system, 400 random steps a run. A device
+      writes a row of `t` and a row of its own log in one transaction.
+      The server writes too. An exchange may lose its request or its
+      answer, or apply the answer twice. Either side may crash now or
+      within its next 60 file operations.
+    - After the network heals, each device holds its shapes of the
+      server's state. The server's log holds every write a device saw
+      committed, and none it never made. No log row was refused as a
+      duplicate, so none was applied twice.
+    - Under `server_wins` and `last_writer_wins`. A third run keeps a
+      history of three commits, so about half the rounds are resets.
+      The first version kept twenty, which never reached a reset: the
+      counts showed it, so the number was lowered and a test now checks
+      the reset directly (`a_device_behind_the_history_gets_its_shape_whole`).
+    - Row-level security: a device of alice holds only alice's rows, and
+      a row it wrote for bob is refused (`42501`) and leaves.
+    - `NUCLEUS_SIM_CASES=500`: 1,500 runs pass, in 47 s.
+    - Measured (`bench/sync.py`, `bash bench/all.sh sync`, numbers in
+      docs/benchmarks.md): a round with nothing to send over 10,000 rows
+      4.2 ms; a round after 1,000 rows changed 22 ms; capture adds
+      1.2 µs a row to an insert; a reconnect after 10,000 writes 539 ms.
+    - The first measurement found the reconnect at 1,046 ms, and an idle
+      round growing round after round. Four causes, all fixed:
+      - `SYNC APPLY` found each answered write by a linear search of
+        the outbox (1,000 × 10,000); now a map by `seq`.
+      - Each write's statement was parsed again; a thread's cache of the
+        few texts sync runs now parses each once.
+      - An answered row was written twice: from the shape's change and
+        from its result. The change is skipped; the result is of the
+        same snapshot.
+      - The outbox was scanned from its start, over every entry already
+        answered and deleted: the device's request went from 0.02 to
+        3.8 ms after 40,000 writes. It now starts past the last `seq`
+        answered (`stream_key`), as a stream's consumer does.
+      Together: 1,046 → 539 ms, and the device's part of a round flat.
+    - Found by the WebAssembly run of the tests (debug, so overflow
+      panics): a device's clock of `i64::MAX` was taken by the server's
+      clock, which then stayed there. Every later write would be no
+      later than that device's, and under last writer wins its write
+      would hold the row for good. A clock seen now counts only up to 5
+      minutes past the wall clock (Kerberos's skew; the bound ε of
+      Kulkarni et al., CockroachDB's maximum offset), and a write past
+      it under last writer wins is refused (`22023`).
+      `crates/sql/tests/sync_clock.rs`, a binary of its own, since the
+      clock is the process's.
+    - Left: the server's part of an idle round grows with the versions
+      the history keeps (3.7 → 5.3 ms after 60,000 writes). A cheaper
+      idle round would read the commit log since the position instead
+      of the shape twice (ElectricSQL's way), which needs the log kept
+      as long as the history: a later step.
 - **Y6 — every embedded edition:**
   - `sync` helpers in Python, JavaScript (Node and the browser's
     WebAssembly), Swift and Kotlin, over their remote drivers.
   - `examples/sync`, the documentation, and the benchmarks.
+  - *Done (2026-12-02).*
+    - `nucleus_client::sync` (`round`, `settle`, `pending`); Python
+      `sync`, `sync_settle`, `sync_pending`; JavaScript `sync`,
+      `syncSettle`, `syncPending`; Swift `sync(with:)`, `syncSettle`,
+      `syncPending`; Java (and so Kotlin on Android) `sync`,
+      `syncSettle`, `syncPending`.
+    - The request and the answer go between the connections as text.
+      In JavaScript a `json` value is parsed into numbers, which would
+      lose a `bigint` past 2^53: the JavaScript test keys a row by
+      2^62 + 1.
+    - Found: a server without `--history` answers every round with the
+      shapes whole, and a whole shape is never quiet, so `WAIT` never
+      waits. Documented (DOCS §8.48): a server that devices sync with
+      keeps a history covering their time offline.
+    - Tests: `editions/embedded/tests/sync.rs` (Rust: a directory closed
+      with writes waiting, a round that waits), and the Python,
+      JavaScript (Node, WebAssembly), Swift (macOS) and Android (the
+      emulator) suites, each a device in the process against a server.
+    - `examples/sync` (Python, TypeScript): a phone and a laptop, last
+      writer wins, a refusal kept; run by `scripts/driver-tests.sh`.
+    - Android's engine is 11,571,240 bytes on arm64-v8a, 175 KB more
+      than before sync, and 37 KB over the 11 MiB budget that
+      `build-native.sh` checks: the budget waits for the user's word.
 
 ### §M17 — Further models ⏸
 

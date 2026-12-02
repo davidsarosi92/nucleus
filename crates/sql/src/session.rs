@@ -126,7 +126,7 @@ pub trait Sink {
 /// A sink keeping the whole result: what [`Session::run`] returns.
 #[derive(Default)]
 pub(crate) struct Collect {
-    columns: Option<Vec<OutColumn>>,
+    pub(crate) columns: Option<Vec<OutColumn>>,
     pub(crate) rows: Vec<Row>,
 }
 
@@ -1147,12 +1147,16 @@ impl Session {
                     ));
                 }
                 let mut engine = None;
+                let mut sync_conflict = None;
                 for (key, value) in options {
                     match key.to_ascii_lowercase().as_str() {
                         "engine" => engine = Some(catalog::TableEngine::named(value)?),
+                        "sync_conflict" => {
+                            sync_conflict = Some(crate::sync::rule_named(&self.registry, value)?)
+                        }
                         other => {
                             return Err(Error::invalid_parameter(format!(
-                                "unrecognized parameter \"{other}\" (ALTER TABLE … SET takes engine)"
+                                "unrecognized parameter \"{other}\" (ALTER TABLE … SET takes engine, sync_conflict)"
                             )));
                         }
                     }
@@ -1162,6 +1166,9 @@ impl Session {
                     crate::privileges::authorize_ddl(&*txn, &self.registry, stmt)?;
                     crate::stream::refuse_change(&*txn, stmt)?;
                     catalog::table(&*txn, table)?;
+                }
+                if let Some(rule) = sync_conflict {
+                    crate::sync::set_rule(&self.kv, table, rule)?;
                 }
                 if let Some(engine) = engine {
                     let now = crate::datetime::from_system(self.kv.wall_clock());
@@ -5027,6 +5034,8 @@ pub(crate) fn create_table(
         id: 0,
         name: name.to_string(),
         next_column: 0,
+        sync_conflict: None,
+        synced: false,
         columns,
         primary_key: pk,
         indexes: Vec::new(),

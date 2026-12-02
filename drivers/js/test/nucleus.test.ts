@@ -832,3 +832,31 @@ test("a script as text", async () => {
   assert.deepEqual((await db.query("SELECT 3")).rows, [[3]]);
   await db.close();
 });
+
+test("sync: a device in the process and a server", { skip: !embedded && "the device is a database in the process" }, async () => {
+  const server = await connect(options);
+  const device = await connectTo(":memory:");
+  try {
+  const t = table();
+  // A key past 2^53: the request and the answer go as text.
+  await server.query(`CREATE TABLE ${t} (id BIGINT PRIMARY KEY, title TEXT, done BOOLEAN)`);
+  await server.query(`INSERT INTO ${t} VALUES ($1, 'milk', false), (2, 'eggs', false)`, [2n ** 62n + 1n]);
+  await device.query(`SYNC SHAPE s AS SELECT * FROM ${t}`);
+  await device.sync(server);
+  assert.deepEqual((await device.query(`SELECT * FROM ${t} ORDER BY id`)).rows,
+    [[2, "eggs", false], [2n ** 62n + 1n, "milk", false]]);
+  // Offline on both sides; the server's write wins the row both changed.
+  await device.query(`UPDATE ${t} SET done = true WHERE id = $1`, [2n ** 62n + 1n]);
+  await device.query(`UPDATE ${t} SET title = 'mine' WHERE id = 2`);
+  await server.query(`UPDATE ${t} SET title = 'theirs' WHERE id = 2`);
+  assert.equal(await device.syncPending(), 2);
+  assert.equal(await device.syncSettle(server), true);
+  const want = [[2, "theirs", false], [2n ** 62n + 1n, "milk", true]];
+  assert.deepEqual((await server.query(`SELECT * FROM ${t} ORDER BY id`)).rows, want);
+  assert.deepEqual((await device.query(`SELECT * FROM ${t} ORDER BY id`)).rows, want);
+  assert.deepEqual((await device.query("SELECT code FROM nc_sync_refused")).rows, [["23N01"]]);
+  } finally {
+    await device.close();
+    await server.close();
+  }
+});

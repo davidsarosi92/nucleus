@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Sync (nucleus PLAN.md §M16.7 Y6): `device.sync(server, wait_ms=None)`
+  — one round (the device's `SYNC REQUEST`, the server's `SYNC $1`, the
+  answer's `SYNC APPLY $1`), the request and the answer as text;
+  `device.sync_settle(server, rounds=10)` (rounds until nothing is left
+  to send), `device.sync_pending()`.  The device is usually a database in
+  the process (`connect("file:app.db")`).
 - Live queries (nucleus PLAN.md §M16.6 S3): `conn.subscribe(sql,
   params)` → `Subscription` — `rows` (the result, kept on this side: the
   first in the query's order, rows that come appended, rows gone taken

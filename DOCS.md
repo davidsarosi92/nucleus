@@ -8524,6 +8524,10 @@ SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos W
 - **The clock** is the server's hybrid logical clock, in microseconds
   since 1970 (Kulkarni et al.). It is never below the last given or a
   device's `clock` seen. Devices order their writes by it (§M16.7 Y3).
+  A clock seen counts only up to 5 minutes past the server's wall clock
+  (the skew Kerberos allows; Kulkarni et al.'s bound ε, CockroachDB's
+  maximum offset), so one device's wrong clock cannot carry every later
+  clock with it.
 - The server keeps nothing per shape. Each request carries its
   positions, so the cost of a request is that of reading its shapes
   twice.
@@ -8555,6 +8559,139 @@ SYNC '{"shapes": [{"name": "mine", "query": "SELECT id, title, done FROM todos W
     holds it. With it the device sets the row to the server's, whatever
     came of its write, as Realm's compensating writes do.
   - With writes, the server does not wait.
+- **The rules** (§M16.7 Y3): `ALTER TABLE t SET (sync_conflict = …)`
+  chooses how a device's write that conflicts is resolved. `nucleus
+  dump --schema` writes it back.
+  - `server_wins` is the default, as above.
+  - `last_writer_wins` decides by clock.
+    - Each row keeps the clock of its last write, and the device that
+      made it (`""` for the server), under the table's reserved index
+      `u32::MAX − 8`, by the row's key.
+    - Every write of the table sets it. A device's write sets its own
+      `clock`. Any other write, a statement on the server, sets the
+      server's clock, so a statement is later than whatever a device
+      wrote before it reached the server.
+    - A delete keeps its clock as a tombstone, so an older write does
+      not bring the row back.
+    - A device's write is applied when its `(clock, device)` is past the
+      row's, in that order. A write whose clock is more than 5 minutes
+      past the server's wall clock is refused (`22023`): it would win the
+      row for as long. An insert or an update is applied as an
+      upsert of `after`, a delete as a delete. Otherwise it is refused
+      with `23N01`.
+    - So the same writes reach the same row whatever order the devices
+      reconnect in. A row written before the rule was set has no clock,
+      and any device's write is later.
+  - `merge:f` calls a function on a conflict. A write whose row is not
+    as `before` holds it is a conflict, and the function `f(before,
+    server, device)` decides.
+    - `f` is a module's function (§8.12), taking three `json` values and
+      answering `json`. An absent row is json's `null`, not SQL's `NULL`,
+      so a strict function is still called.
+    - An object is the row to write (an upsert), `null` deletes the row,
+      and an error refuses the write with its SQLSTATE.
+    - A write that does not conflict is applied as under `server_wins`.
+  - The rule is checked when it is set: `22023` for another word, and
+    `42883` for a function that is not there.
+
+**On the device** (§M16.7 Y4). The device's statements, each run as a
+statement of its own, outside a transaction block:
+
+```sql
+SYNC SHAPE mine AS SELECT id, title, done FROM todos WHERE list = 1;
+SYNC REQUEST WAIT 30000;     -- one json value: the request for the server
+SYNC APPLY $1;               -- the server's answer
+SELECT * FROM todos;          -- local reads and writes, offline or not
+SELECT * FROM nc_sync_refused; -- the writes the server refused
+```
+
+- **`SYNC SHAPE name AS query`** keeps a shape (keys `00 21`). Its form
+  is checked as on the server, and each table is one shape's.
+  - It marks the table of the same name, if it is here, as a shape's
+    (`Table::synced`, record version 34). The first answer makes the
+    table otherwise, from the server's columns, types and key.
+  - Its first use gives the device an id: 16 random bytes, in hex.
+  - It makes `nc_sync_refused`.
+  - The same name with another query starts the shape again: it is sent
+    whole and the rows it no longer selects leave.
+- **`SYNC DROP SHAPE name`** forgets the shape and the writes of its
+  table not yet sent. The table stays, and its writes are no longer
+  captured.
+- **The outbox.** Every write of a shape's table, by any statement, is
+  captured in its own transaction through the changefeed's wrap (§8.44):
+  - the table, `op`, key, `after` and `before` as `json`;
+  - the device's clock: its wall clock, never below the last given or
+    the server's last seen, plus one;
+  - a number the commit gives (a stream's append, §8.43, under keys
+    `00 23`, head `00 24`), so the writes go in commit order, with no
+    gap and no conflict between writers.
+
+  A rolled-back write is not there. `nc_catalog.sync_outbox` shows it:
+  `seq`, `table_name`, `op`, `key`, `after`, `before`, `clock`.
+- **`SYNC REQUEST [WAIT ms]`** answers one row with one `json` value:
+  the device's id, its last acknowledged `seq`, its clock, its shapes
+  with their positions, and the outbox's first 1,000 writes. `wait`
+  goes only when there are none. Before any `SYNC SHAPE` it is `55000`.
+- **`SYNC APPLY <answer>`** applies the server's answer in one
+  serializable transaction, run again on a serialization failure. The
+  answer's own writes are not captured.
+  1. Each answered write leaves the outbox. A refused one goes into
+     `nc_sync_refused` (`seq`, `table_name`, `op`, `key`, `after`,
+     `code`, `message`), and the application reads and deletes it there.
+  2. Each shape's changes are applied by key. A reset first deletes the
+     rows the answer does not hold. A table whose columns changed on the
+     server is made again, unless writes to it wait to be sent (`55000`).
+  3. Each answered write's row is set to the server's (`null`: deleted).
+  4. The shapes' positions and the device's state are stored.
+
+  A row that a write still in the outbox changed is left as the device
+  wrote it, both by the shapes' changes and by the rows. Its own
+  answer brings the server's row later. So the application always reads
+  its own writes, and every row ends as the server's (Firestore's
+  latency compensation, Replicache's rebase of pending writes).
+- `nc_catalog.sync_shapes` shows the shapes (`name`, `query`,
+  `table_name`, `position`).
+- A device may also be a server's table: these are statements of any
+  database. They are not limited to the embedded editions.
+
+**The server's history** decides how long a device may be away and still
+get only the changes. A shape is compared with itself `AS OF` the
+device's position, which the server keeps only as far as its `--history`
+reaches (`history=` for a database in the process, §11). Past it, or with
+none (the default), every round sends the shapes whole, and a round with
+nothing to send cannot wait, since a whole shape is never quiet. A
+server that devices sync with runs with a history that covers how long
+they are usually offline, as a Postgres replication slot needs its
+WAL kept. A device away for longer gets its shapes whole, and loses
+nothing.
+
+**The drivers** carry a round as the three statements. The device is a
+connection like any other, usually to a database in the application's
+process:
+
+```python
+device = nucleus.connect("file:app.db")               # a database in the process
+server = nucleus.connect("nucleus://user:pw@host/db")
+device.execute("SYNC SHAPE mine AS SELECT * FROM todos WHERE list = 1")
+device.sync(server)                 # one round; device.sync(server, wait_ms=30000)
+device.sync_settle(server)          # rounds until nothing is left to send
+device.sync_pending()               # writes not yet answered
+```
+
+| Driver | One round | Until settled | Writes waiting |
+|---|---|---|---|
+| Rust (`nucleus_client::sync`) | `round(&mut device, &mut server, wait)` | `settle(…, rounds)` | `pending(&mut device)` |
+| Python | `device.sync(server, wait_ms=None)` | `device.sync_settle(server)` | `device.sync_pending()` |
+| JavaScript (Node, the browser) | `await device.sync(server, waitMs?)` | `device.syncSettle(server)` | `device.syncPending()` |
+| Swift | `try device.sync(with: server, waitMs:)` | `device.syncSettle(with:)` | `device.syncPending()` |
+| Java, Kotlin (Android) | `device.sync(server[, waitMs])` | `device.syncSettle(server, rounds)` | `device.syncPending()` |
+
+The request and the answer pass between the connections as text, so no
+value goes through a JavaScript number. A round that fails on the way
+loses nothing: the device keeps its writes until an answer it applied
+says what became of them, and the server applies a write sent twice only
+once. So an application simply runs the round again: on a timer, when
+the network comes back, or in a loop with `wait`.
 
 Tests: `crates/sql/tests/sync.rs`:
 
@@ -8572,6 +8709,40 @@ Tests: `crates/sql/tests/sync.rs`:
 - four devices writing at once, each request sent twice: every insert
   applied once, and the shared row's value the number of its updates
   applied.
+- the last writer by clock, arriving in either order: tombstones, a
+  row never there, equal clocks, the server's own write, and the rule
+  set back;
+- a merge function (a test module adding to a counter): no conflict, a
+  conflict merged, a delete that loses, and the function's refusal.
+
+`crates/sql/tests/sync_device.rs`, the device against a server:
+
+- a table made from the shape's columns, writes both ways, a row moved
+  out on the server;
+- a refused write undone and kept in `nc_sync_refused`;
+- a lost answer asked again and a doubled answer, with nothing applied
+  twice;
+- a write made while an exchange is on its way, kept until its answer;
+- a table the server altered, made again;
+- shapes kept, started again, dropped and refused.
+
+`crates/sql/tests/sync_converge.rs`, a model test on the simulation
+(§M16.7 Y5): three devices write offline and exchange in any order, as
+requests and answers are lost or doubled and the devices and the server
+crash (now, or within their next operations). Each write also logs a
+row of its device. When the network heals, every device holds its shapes
+of the server's state, and the server holds every committed write once:
+none lost, none made up, none applied twice. It runs under
+`server_wins` and `last_writer_wins`, and with a history of three
+commits, so that most rounds send their shapes whole. A device behind
+the history gets its shape whole, keeping its own write. A device of a
+user under row-level security holds only that user's rows. With
+`NUCLEUS_SIM_CASES=500`, 1,500 runs pass.
+
+The drivers' tests run a device in the process against a server:
+`editions/embedded/tests/sync.rs` (Rust, a directory closed and opened
+again with writes waiting, and a round that waits), and the Python,
+JavaScript (Node and WebAssembly), Swift and Android suites.
 
 ## 9. Server (`nucleus-server`)
 

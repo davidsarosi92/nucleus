@@ -144,6 +144,18 @@ print(s.rows)  // kept on this side
 try s.close()
 ```
 
+## Sync
+
+A `NucleusEmbedded` database as a device that holds a server's rows and
+writes them offline (nucleus DOCS.md §8.48):
+
+```swift
+try device.query("SYNC SHAPE mine AS SELECT * FROM todos WHERE list = 1")
+try device.sync(with: server)        // one round; waitMs: 30000 waits for a change
+try device.query("UPDATE todos SET done = true WHERE id = 1")  // offline too
+try device.syncSettle(with: server)  // rounds until nothing is left to send
+```
+
 ## Licence
 
 The driver: MIT — see [LICENSE](LICENSE).  `NucleusEmbedded` (its XCFramework) is the database,

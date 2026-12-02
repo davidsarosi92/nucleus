@@ -953,5 +953,36 @@ class Conformance(unittest.TestCase):
                 self.assertEqual(c.execute("SELECT current_user").rows, [("nucleus",)])
 
 
+
+def _has_embedded():
+    try:
+        nucleus.open(":memory:").close()
+        return True
+    except Exception:
+        return False
+
+
+class Sync(unittest.TestCase):
+    @unittest.skipUnless(_has_embedded(), "no embedded library")
+    def test_a_device_in_the_process_syncs_with_the_server(self):
+        t = table()
+        with connect() as server, nucleus.open(":memory:") as device:
+            server.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, title text, done bool)")
+            server.execute(f"INSERT INTO {t} VALUES (1, 'milk', false), (2, 'eggs', false)")
+            device.execute(f"SYNC SHAPE s AS SELECT * FROM {t}")
+            device.sync(server)
+            self.assertEqual(device.query(f"SELECT * FROM {t} ORDER BY id")[-1].rows,
+                             [(1, "milk", False), (2, "eggs", False)])
+            # Offline writes on both sides; a write the server refuses.
+            device.execute(f"UPDATE {t} SET done = true WHERE id = 1")
+            device.execute(f"UPDATE {t} SET title = 'mine' WHERE id = 2")
+            server.execute(f"UPDATE {t} SET title = 'theirs' WHERE id = 2")
+            self.assertEqual(device.sync_pending(), 2)
+            self.assertTrue(device.sync_settle(server))
+            want = [(1, "milk", True), (2, "theirs", False)]
+            self.assertEqual(server.query(f"SELECT * FROM {t} ORDER BY id")[-1].rows, want)
+            self.assertEqual(device.query(f"SELECT * FROM {t} ORDER BY id")[-1].rows, want)
+            self.assertEqual(device.query("SELECT code FROM nc_sync_refused")[-1].rows, [("23N01",)])
+
 if __name__ == "__main__":
     unittest.main()

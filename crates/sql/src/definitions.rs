@@ -821,6 +821,14 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
                 }),
             );
         }
+        if let Some(rule) = &t.sync_conflict {
+            def(
+                "sync",
+                &t.name,
+                Some(&t.name),
+                alter(format!("SET (sync_conflict = {})", literal(rule))),
+            );
+        }
         if t.row_security {
             def(
                 "row security",

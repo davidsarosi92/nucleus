@@ -211,7 +211,7 @@ pub fn source_of(txn: &dyn KvTxn, t: &Table) -> Result<Option<String>> {
 /// `storage` of table `t` — wrapped, where `t` has changefeeds, so that
 /// each row it writes is appended to them too.
 pub(crate) fn wrap(t: &Table, storage: Arc<dyn TableStorage>) -> Arc<dyn TableStorage> {
-    if t.changefeeds.is_empty() {
+    if t.changefeeds.is_empty() && !crate::sync::follows_writes(t) {
         return storage;
     }
     Arc::new(Feeding { inner: storage })
@@ -224,7 +224,7 @@ struct Feeding {
 
 /// A row as a `json` object of `t`'s columns (beyond them: a column being
 /// retyped's hidden values, left out).
-fn object(t: &Table, row: &[Value]) -> Result<Value> {
+pub(crate) fn object(t: &Table, row: &[Value]) -> Result<Value> {
     let mut pairs = Vec::with_capacity(t.columns.len());
     for (c, v) in t.columns.iter().zip(row) {
         pairs.push((c.name.as_str(), crate::json::ops::from_value(v)?));
@@ -234,7 +234,7 @@ fn object(t: &Table, row: &[Value]) -> Result<Value> {
 
 /// A row's key as a `json` object: its primary key's columns, or the
 /// hidden row id its key ends with.
-fn key(t: &Table, key: &[u8], row: &[Value]) -> Result<Value> {
+pub(crate) fn key(t: &Table, key: &[u8], row: &[Value]) -> Result<Value> {
     if t.primary_key.is_empty() {
         let id = key
             .get(t.index_prefix(0).len()..)
@@ -269,6 +269,11 @@ fn changed(
         (Some(_), Some(_)) => "update",
         (None, _) => "delete",
     };
+    // Sync's own: a row's clock, a device's outbox (PLAN.md §M16.7).
+    crate::sync::written(txn, t, k, after, before)?;
+    if t.changefeeds.is_empty() {
+        return Ok(());
+    }
     let Some(either) = after.or(before) else {
         return Ok(());
     };

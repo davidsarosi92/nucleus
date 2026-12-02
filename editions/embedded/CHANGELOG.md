@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Sync's device (nucleus PLAN.md §M16.7): `SYNC SHAPE`, `SYNC REQUEST`,
+  `SYNC APPLY` and the server's `SYNC` are statements of the engine, so
+  every edition holds shapes, writes offline and syncs through its
+  driver (`tests/sync.rs`: a directory closed with writes waiting, a
+  round that waits).  A database that devices sync with keeps a
+  `history` that covers how long they are away.
 - The option `history` (`history=1h`): how long every snapshot stays
   readable for `AS OF` and branches of the past, as the server's
   `--history` (PLAN.md §M14.17 E4: the playground keeps an hour).

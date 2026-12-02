@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Sync (nucleus PLAN.md §M16.7 Y6): `device.sync(server)`, `sync(server,
+  waitMs)` — one round (the device's `SYNC REQUEST`, the server's `SYNC
+  $1`, the answer's `SYNC APPLY $1`); `syncSettle(server, rounds)`,
+  `syncPending()`.  The device is usually Android's database in the app.
 - Live queries (nucleus PLAN.md §M16.6 S3): `db.subscribe(sql,
   params...)` → `Subscription` (`AutoCloseable`) — `rows()` (the result,
   kept on this side), `records()`, `at()`, `changes(timeoutMs)` (the next

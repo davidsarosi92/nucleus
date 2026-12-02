@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Sync (nucleus PLAN.md §M16.7 Y6): `device.sync(with: server, waitMs:)`
+  — one round (the device's `SYNC REQUEST`, the server's `SYNC $1`, the
+  answer's `SYNC APPLY $1`); `syncSettle(with:rounds:)`, `syncPending()`.
+  The device is usually a `NucleusEmbedded` database.
 - Live queries (nucleus PLAN.md §M16.6 S3): `db.subscribe(sql, params)`
   → `Subscription` — `rows` (the result, kept on this side), `at`,
   `changes(timeoutMs:)` (the next batch as `Change(diff:row:)`, applied),

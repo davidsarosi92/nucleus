@@ -58,6 +58,17 @@ python3 examples/live/live.py
 node examples/live/live.ts file:live.db
 ```
 
+**Sync:** [`sync/`](sync) — a phone and a laptop, each a database in the
+process, hold a server's to-do list, write it offline, and reach the same
+rows when they sync: the last writer by its clock wins a row both
+changed, and a write the server refuses goes back and is kept for the
+application:
+
+```sh
+python3 examples/sync/sync.py
+node examples/sync/sync.ts file:server.db
+```
+
 **Without a server:** `anywhere` (Python and JavaScript) runs one program
 on a database inside the process — in a directory or in memory — or on a
 server, the connection string its only difference (PLAN.md §M14.23):

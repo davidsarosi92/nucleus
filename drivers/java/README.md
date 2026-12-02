@@ -125,6 +125,18 @@ try (Subscription s = db.subscribe("SELECT id, title FROM tasks WHERE done = $1"
 }
 ```
 
+## Sync
+
+A database in the app (Android's edition) as a device that holds a
+server's rows and writes them offline (nucleus DOCS.md §8.48):
+
+```java
+device.query("SYNC SHAPE mine AS SELECT * FROM todos WHERE list = 1");
+device.sync(server);                 // one round; sync(server, 30000) waits for a change
+device.query("UPDATE todos SET done = true WHERE id = 1");   // offline too
+device.syncSettle(server, 10);       // rounds until nothing is left to send
+```
+
 ## Licence
 
 MIT — see [LICENSE](LICENSE).  The database itself is AGPL-3.0-only; a

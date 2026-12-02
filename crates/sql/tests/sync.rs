@@ -196,6 +196,8 @@ fn only_one_tables_plain_columns_with_its_key_are_a_shape() {
          CREATE TABLE nokey (v int)",
     );
     for q in [
+        "SELECT * FROM nc_catalog.t",
+        "SELECT * FROM t AS x (id, w)",
         "SELECT v FROM t",
         "SELECT id, v + 1 FROM t",
         "SELECT id AS k FROM t",
@@ -213,6 +215,53 @@ fn only_one_tables_plain_columns_with_its_key_are_a_shape() {
         let err = s.run(&stmt, &[Value::Text(req)]).unwrap_err();
         assert_eq!(err.code, "0A000", "{q}: {err:?}");
     }
+    // The schema named: public's.
+    let stmt = parse("SYNC $1").unwrap().remove(0);
+    let req = r#"{"shapes": [{"name": "s", "query": "SELECT * FROM public.t"}]}"#;
+    s.run(&stmt, &[Value::Text(req.into())]).unwrap();
+    // A stream, a table with subject columns.
+    run(
+        &mut s,
+        "CREATE STREAM st (x int); CREATE TABLE people (id int PRIMARY KEY, who text); \
+         ALTER TABLE people SET SUBJECT (who)",
+    );
+    for q in ["SELECT * FROM st", "SELECT * FROM people"] {
+        let stmt = parse("SYNC $1").unwrap().remove(0);
+        let req = format!(r#"{{"shapes": [{{"name": "s", "query": "{q}"}}]}}"#);
+        let err = s.run(&stmt, &[Value::Text(req)]).unwrap_err();
+        assert_eq!(err.code, "0A000", "{q}: {err:?}");
+    }
+    // At most 64 shapes.
+    let mut shapes = Vec::new();
+    for i in 0..65 {
+        run(&mut s, &format!("CREATE TABLE m{i} (id int PRIMARY KEY)"));
+        shapes.push(format!(
+            r#"{{"name": "m{i}", "query": "SELECT * FROM m{i}"}}"#
+        ));
+    }
+    let stmt = parse("SYNC $1").unwrap().remove(0);
+    let req = format!(r#"{{"shapes": [{}]}}"#, shapes[..64].join(", "));
+    s.run(&stmt, &[Value::Text(req)]).unwrap();
+    let req = format!(r#"{{"shapes": [{}]}}"#, shapes.join(", "));
+    assert_eq!(s.run(&stmt, &[Value::Text(req)]).unwrap_err().code, "54000");
+    // A position of 0, a wait below 0.
+    for req in [
+        r#"{"shapes": [{"name": "s", "query": "SELECT * FROM t", "position": 0}]}"#,
+        r#"{"shapes": [], "wait": -1}"#,
+    ] {
+        assert_eq!(
+            s.run(&stmt, &[Value::Text(req.into())]).unwrap_err().code,
+            "22023",
+            "{req}"
+        );
+    }
+    // Two shapes of one table, two of one name.
+    let req = r#"{"shapes": [{"name": "a", "query": "SELECT * FROM t"},
+                             {"name": "a", "query": "SELECT * FROM u"}]}"#;
+    assert_eq!(
+        s.run(&stmt, &[Value::Text(req.into())]).unwrap_err().code,
+        "0A000"
+    );
     // Two shapes of one table.
     let stmt = parse("SYNC $1").unwrap().remove(0);
     let req = r#"{"shapes": [{"name": "a", "query": "SELECT * FROM t"},
@@ -231,6 +280,7 @@ fn only_one_tables_plain_columns_with_its_key_are_a_shape() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn a_quiet_shape_waits_for_a_commit_to_its_table() {
     let kv = db(1_000_000);
     let mut s = Session::new(kv.clone());
@@ -549,6 +599,7 @@ fn a_devices_writes_go_through_its_privileges_and_policies() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn devices_writing_at_once_apply_each_write_once() {
     const DEVICES: u64 = 4;
     const ROUNDS: u64 = 30;
@@ -616,4 +667,238 @@ fn devices_writing_at_once_apply_each_write_once() {
         ),
         [format!("{} {n}", DEVICES * ROUNDS)]
     );
+}
+
+/// A write with its clock, to table `t` with columns `(id, v, note)`.
+fn clocked(seq: u64, op: &str, id: i64, v: i64, before: Option<i64>, clock: i64) -> String {
+    let mut w = format!(
+        r#"{{"seq": {seq}, "table": "t", "op": "{op}", "key": {{"id": {id}}}, "clock": {clock}"#
+    );
+    if op != "delete" {
+        w += &format!(r#", "after": {{"id": {id}, "v": {v}, "note": "x"}}"#);
+    }
+    if let Some(b) = before {
+        w += &format!(r#", "before": {{"id": {id}, "v": {b}, "note": "x"}}"#);
+    }
+    w + "}"
+}
+
+fn outcome(s: &mut Session, device: &str, seq: u64, w: String) -> String {
+    let a = push(s, device, "SELECT * FROM t", &[w], seq - 1);
+    let r = results(s, &a).remove(0);
+    let words: Vec<&str> = r.split(' ').collect();
+    let n = if words[1] == "refused" { 3 } else { 2 };
+    words[..n].join(" ")
+}
+
+#[test]
+fn the_last_writer_by_its_clock_wins_whatever_the_order_of_arrival() {
+    let lww = || {
+        let kv = db(1_000_000);
+        let mut w = Session::new(kv.clone());
+        run(
+            &mut w,
+            "CREATE TABLE t (id int PRIMARY KEY, v int, note text); INSERT INTO t VALUES (1, 0, 'x'); \
+             ALTER TABLE t SET (sync_conflict = 'last_writer_wins')",
+        );
+        (Session::new(kv), w)
+    };
+    // Two devices wrote the row offline: a at 100, b at 200.
+    for (first, second) in [("a", "b"), ("b", "a")] {
+        let (mut s, mut w) = lww();
+        let write = |d: &str| {
+            let (v, clock) = if d == "a" { (1, 100) } else { (2, 200) };
+            clocked(1, "update", 1, v, Some(0), clock)
+        };
+        let one = outcome(&mut s, first, 1, write(first));
+        let two = outcome(&mut s, second, 1, write(second));
+        if first == "a" {
+            assert_eq!((one.as_str(), two.as_str()), ("1 applied", "1 applied"));
+        } else {
+            assert_eq!(
+                (one.as_str(), two.as_str()),
+                ("1 applied", "1 refused 23N01")
+            );
+        }
+        assert_eq!(texts(&mut w, "SELECT v FROM t", &[]), ["2"]);
+    }
+    let (mut s, mut w) = lww();
+    assert_eq!(
+        outcome(&mut s, "a", 1, clocked(1, "delete", 1, 0, Some(0), 300)),
+        "1 applied"
+    );
+    // Older than the delete: the tombstone holds.
+    assert_eq!(
+        outcome(&mut s, "b", 1, clocked(1, "update", 1, 5, Some(0), 250)),
+        "1 refused 23N01"
+    );
+    assert!(texts(&mut w, "SELECT v FROM t", &[]).is_empty());
+    // Newer: the row is back.
+    assert_eq!(
+        outcome(&mut s, "b", 2, clocked(2, "insert", 1, 7, None, 400)),
+        "2 applied"
+    );
+    // The same clock: the device's id decides.
+    assert_eq!(
+        outcome(&mut s, "z", 1, clocked(1, "update", 1, 8, Some(7), 500)),
+        "1 applied"
+    );
+    assert_eq!(
+        outcome(&mut s, "y", 1, clocked(1, "update", 1, 9, Some(7), 500)),
+        "1 refused 23N01"
+    );
+    // A row deleted that was never there keeps the delete too.
+    assert_eq!(
+        outcome(&mut s, "a", 2, clocked(2, "delete", 2, 0, Some(0), 600)),
+        "2 applied"
+    );
+    assert_eq!(
+        outcome(&mut s, "b", 3, clocked(3, "insert", 2, 1, None, 550)),
+        "3 refused 23N01"
+    );
+    // A write on the server is later than the devices' older clocks.
+    run(&mut w, "UPDATE t SET v = 10 WHERE id = 1");
+    assert_eq!(
+        outcome(&mut s, "a", 3, clocked(3, "update", 1, 11, Some(10), 700)),
+        "3 refused 23N01"
+    );
+    let a = sync(&mut s, "SELECT * FROM t", 0, 0);
+    let now: i64 = at(&mut s, &a, "clock").parse().unwrap();
+    assert_eq!(
+        outcome(
+            &mut s,
+            "a",
+            4,
+            clocked(4, "update", 1, 12, Some(10), now + 1_000_000)
+        ),
+        "4 applied"
+    );
+    assert_eq!(texts(&mut w, "SELECT v FROM t", &[]), ["12"]);
+    // The rule's names.
+    for (sql, code) in [
+        ("ALTER TABLE t SET (sync_conflict = 'newest')", "22023"),
+        (
+            "ALTER TABLE t SET (sync_conflict = 'merge:no_such')",
+            "42883",
+        ),
+    ] {
+        assert_eq!(w.execute(sql).unwrap_err().code, code);
+    }
+    run(&mut w, "ALTER TABLE t SET (sync_conflict = 'server_wins')");
+    assert_eq!(
+        outcome(
+            &mut s,
+            "a",
+            5,
+            clocked(5, "update", 1, 13, Some(0), i64::MAX)
+        ),
+        "5 refused 23N01"
+    );
+}
+
+/// `counts(before, server, device)`: the device's row with `v` moved by
+/// what the device added to it; a delete loses to the server's row; a
+/// note `'bad'` refused.
+struct Counts;
+
+impl nucleus_sql::ext::ScalarFunction for Counts {
+    fn name(&self) -> &str {
+        "counts"
+    }
+    fn arity(&self) -> std::ops::RangeInclusive<usize> {
+        3..=3
+    }
+    fn resolve(
+        &self,
+        _: &[nucleus_sql::ext::ArgInfo],
+    ) -> nucleus_sql::Result<nucleus_sql::ext::Signature> {
+        let json = nucleus_sql::json::data_type();
+        Ok(nucleus_sql::ext::Signature::new(
+            vec![nucleus_sql::ext::Arg::Untyped(json); 3],
+            nucleus_sql::ext::Returns::Type(Some(json)),
+        ))
+    }
+    fn call(
+        &self,
+        _: &nucleus_sql::ext::CallContext<'_>,
+        args: &[Value],
+    ) -> nucleus_sql::Result<Value> {
+        use nucleus_sql::json::{bytes, ops, value};
+        // An absent row is json's null.
+        let n = |v: &Value| -> i64 {
+            ops::field(bytes(v).unwrap(), "v")
+                .unwrap()
+                .and_then(|b| ops::as_text(b).unwrap())
+                .map_or(0, |t| t.parse().unwrap())
+        };
+        let (before, server, device) = (&args[0], &args[1], &args[2]);
+        if ops::as_text(bytes(device)?)?.is_none() {
+            return Ok(server.clone());
+        }
+        let d = bytes(device)?;
+        if ops::field(d, "note")?
+            .and_then(|b| ops::as_text(b).unwrap())
+            .as_deref()
+            == Some("bad")
+        {
+            return Err(nucleus_sql::Error::check_violation("counts: a bad note"));
+        }
+        let total = n(server) + n(device) - n(before);
+        let set = ops::set(
+            d,
+            &[Some("v".to_string())],
+            &ops::from_value(&Value::Int(total))?,
+            false,
+        )?;
+        Ok(value(set))
+    }
+}
+
+struct CountsModule;
+
+impl nucleus_sql::ext::Module for CountsModule {
+    fn name(&self) -> &str {
+        "counts"
+    }
+    fn register(&self, r: &mut nucleus_sql::ext::Registry) -> nucleus_sql::Result<()> {
+        r.add_function(&["counts"], Arc::new(Counts))
+    }
+}
+
+#[test]
+fn a_merge_function_resolves_what_conflicts() {
+    let mut registry = nucleus_sql::ext::Registry::builtin();
+    registry.add(&CountsModule).unwrap();
+    let registry = Arc::new(registry);
+    let kv = db(1_000_000);
+    let mut w = Session::with_registry(kv.clone(), registry.clone());
+    let mut s = Session::with_registry(kv, registry);
+    run(
+        &mut w,
+        "CREATE TABLE t (id int PRIMARY KEY, v int, note text); INSERT INTO t VALUES (1, 10, 'x'); \
+         ALTER TABLE t SET (sync_conflict = 'merge:counts')",
+    );
+    // No conflict: applied as it is.
+    assert_eq!(
+        outcome(&mut s, "a", 1, clocked(1, "update", 1, 12, Some(10), 1)),
+        "1 applied"
+    );
+    // The server added 5 meanwhile, the device 3 to what it saw.
+    run(&mut w, "UPDATE t SET v = v + 5");
+    assert_eq!(
+        outcome(&mut s, "a", 2, clocked(2, "update", 1, 15, Some(12), 2)),
+        "2 applied"
+    );
+    assert_eq!(texts(&mut w, "SELECT v FROM t", &[]), ["20"]);
+    // A delete that conflicts keeps the server's row.
+    assert_eq!(
+        outcome(&mut s, "a", 3, clocked(3, "delete", 1, 0, Some(15), 3)),
+        "3 applied"
+    );
+    assert_eq!(texts(&mut w, "SELECT v FROM t", &[]), ["20"]);
+    // The function refuses: the write is refused with its code.
+    let bad = clocked(4, "update", 1, 1, Some(0), 4)
+        .replace(r#""note": "x"}, "before""#, r#""note": "bad"}, "before""#);
+    assert_eq!(outcome(&mut s, "a", 4, bad), "4 refused 23514");
+    assert_eq!(texts(&mut w, "SELECT v FROM t", &[]), ["20"]);
 }

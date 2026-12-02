@@ -105,9 +105,10 @@ pub const INDEX_PREFIX_LEN: usize = 1 + 4 + 4;
 /// ([`Table::changefeeds`]); version 32 a queue ([`Table::queue`]) and
 /// the queue a stream holds the dead letters of ([`StreamSpec::queue`]);
 /// version 33 the columns' numbers ([`Column::number`]) and the next
-/// (before it, a column's number is its place, 1 first); older versions
-/// still read.
-const TABLE_VERSION: u8 = 33;
+/// (before it, a column's number is its place, 1 first); version 34 the
+/// sync rule ([`Table::sync_conflict`]) and whether a device's writes
+/// are sent ([`Table::synced`]); older versions still read.
+const TABLE_VERSION: u8 = 34;
 
 /// The version of the keyspace layout above (PLAN.md principle 6).
 pub const KEYSPACE_VERSION: u16 = 1;
@@ -563,6 +564,13 @@ pub struct Table {
     /// The number the next column gets ([`Column::number`]), past every
     /// one given, dropped columns' too.
     pub next_column: u32,
+    /// How a device's write that conflicts is resolved on this server
+    /// (`ALTER TABLE … SET (sync_conflict = …)`, [`crate::sync`]):
+    /// `None` the server wins, else `last_writer_wins` or `merge:f`.
+    pub sync_conflict: Option<String>,
+    /// On a device, a shape's table: its writes go to the outbox
+    /// ([`crate::sync::device`]).
+    pub synced: bool,
 }
 
 /// The engine holding a table's keys — its rows and its indexes (PLAN.md
@@ -1315,6 +1323,11 @@ impl Table {
         for n in numbers {
             w.u32(n);
         }
+        match &self.sync_conflict {
+            None => w.u8(0),
+            Some(rule) => w.u8(1).str(rule),
+        };
+        w.u8(u8::from(self.synced));
         w.0
     }
 
@@ -1681,6 +1694,12 @@ impl Table {
         for (c, n) in columns.iter_mut().zip(numbers) {
             c.number = n;
         }
+        let (sync_conflict, synced) = if version >= 34 {
+            let rule = if r.u8()? == 1 { Some(r.str()?) } else { None };
+            (rule, r.u8()? == 1)
+        } else {
+            (None, false)
+        };
         let building = if version >= 24 {
             let n = building_n;
             if n > indexes.len() {
@@ -1728,6 +1747,8 @@ impl Table {
             engine,
             relative_directory,
             next_column,
+            sync_conflict,
+            synced,
         })
     }
 
@@ -2621,6 +2642,8 @@ mod tests {
             id: 7,
             name: "people".into(),
             next_column: 6,
+            sync_conflict: None,
+            synced: false,
             columns: vec![
                 Column {
                     name: "id".into(),

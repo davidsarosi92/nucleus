@@ -166,6 +166,8 @@ for lang in "${langs[@]}"; do
       python3 "$root/examples/python/branches.py" "file:$work/py-branches"
       python3 "$root/examples/agents/agents.py" "file:$work/py-agents"
       python3 "$root/examples/live/live.py" "file:$work/py-live"
+      python3 "$root/examples/sync/sync.py" "file:$work/py-sync"
+      python3 "$root/examples/sync/sync.py" "nucleus://nucleus:nucleus@127.0.0.1:$port/nucleus"
       python3 "$root/examples/python/anywhere.py" "nucleus://nucleus:nucleus@127.0.0.1:$port/nucleus" ;;
     js-embedded)
       "$root/drivers/js/native/build.sh"
@@ -175,6 +177,7 @@ for lang in "${langs[@]}"; do
       node "$root/examples/js/memory.ts" ":memory:"
       node "$root/examples/agents/agents.ts" "file:$work/js-agents"
       node "$root/examples/live/live.ts" "file:$work/js-live"
+      node "$root/examples/sync/sync.ts" "file:$work/js-sync"
       node "$root/examples/js/anywhere.ts" "nucleus://nucleus:nucleus@127.0.0.1:$port/nucleus" ;;
     js-wasm)
       "$root/drivers/js/wasm/build.sh"

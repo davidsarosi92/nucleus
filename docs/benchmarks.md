@@ -2136,6 +2136,41 @@ comes later than ten's; not yet explained).  A hundred
 subscribers cost 3.1 ms and 3.6 ms a commit, against 216 ms and 218 ms
 for each to poll by running the query once.
 
+## Sync
+
+`bash bench/all.sh sync` (PLAN.md §M16.7 Y5, `bench/sync.py`): a server
+(`--history 1h`) with `t (id int PRIMARY KEY, g int, n int, v text)` of
+10,000 rows and an empty `w` of the same columns; a device, a database
+in the Python process (the embedded edition), holding both as shapes
+(`SELECT * FROM t`, `SELECT * FROM w`).  "Round" is a whole round
+(`SYNC REQUEST` on the device, `SYNC $1` on the server, `SYNC APPLY $1`
+on the device): with nothing to send (the median of 200), and after one
+server commit that updated 1,000 of `t`'s rows (of 5).  "Inserts" is one
+statement inserting 10,000 rows on the device, into a plain table and
+into `w`, whose writes go into the outbox.  "Reconnect" is the rounds
+until those 10,000 writes are answered (1,000 a request).  Each round of
+five on a server and a device of its own; every result checked:
+
+| sync | nucleus (ms) |
+|---|---:|
+| round, nothing to send | 4.20 [4.19–4.22] ±0% |
+| round, 1,000 rows changed | 22.3 [22.0–22.8] ±2% |
+| 10,000 inserts, a plain table | 16.1 [16.0–16.2] ±2% |
+| 10,000 inserts, shape's table | 27.6 [27.3–28.0] ±2% |
+| reconnect after 10,000 writes | 539 [536–542] ±1% |
+
+Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS-27.2.1-arm64-arm-64bit-Mach-O — nucleus 10dfa0499+changes — 2026-12-02T07:52:44+00:00
+
+A round with nothing to send costs reading its shapes twice, now and
+`AS OF` the device's position (10,000 rows: 4.2 ms); the server keeps
+nothing per device.  Capturing writes into the outbox adds 1.2 µs a row
+(27.6 against 16.1 ms).  A reconnect costs about 54 µs a write, all
+told: the server's savepoint and statement for each, its answered row,
+and the device's apply.  With the history kept, the versions of rows
+written earlier stay in what the server reads: on one server, four
+rounds of 15,000 writes each took the server's part of an idle round
+from 3.7 to 5.3 ms.
+
 ## Embedded editions
 
 PLAN.md §M14.23.  Python's in the process and over TCP are under *Local

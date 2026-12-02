@@ -45,7 +45,8 @@ inside a program, a browser page or a phone app.
   with KMS or HSM keys.  Also Prometheus metrics, SCRAM, TLS, OIDC and
   LDAP logins, and a hash-chained audit log.
 - **Everywhere**: a server, an embedded library (Python, JavaScript,
-  Rust), WebAssembly in the browser (OPFS), and iOS and Android.  Over
+  Rust), WebAssembly in the browser (OPFS), and iOS and Android, each
+  able to hold a server's rows offline and sync them back.  Over
   the web it serves `ncp` over WebSocket and HTTP, plus GraphQL, REST and
   gRPC.
 - **Modular**: types, operators, protocols and front ends are modules
@@ -106,13 +107,14 @@ WebAssembly in the page, with a guided tour.
 - [docs/llm.md](docs/llm.md): the SQL dialect in brief, for people and
   models.
 - [examples/](examples): every language, plus
-  [agents](examples/agents) and [live queries](examples/live).
+  [agents](examples/agents), [live queries](examples/live) and
+  [sync](examples/sync).
 - [PLAN.md](PLAN.md): the roadmap and its principles.
 
 **Status:** the single-node database is built and tested.  Its
 transaction histories are checked by Jepsen's Elle, and it builds for
-Linux, macOS, Windows, WASI, iOS and Android.  Sync between devices,
-read replicas and a distributed layer come next.  It is not yet meant
+Linux, macOS, Windows, WASI, iOS and Android, with devices kept in sync
+with a server.  Read replicas and a distributed layer come next.  It is not yet meant
 for production.
 
 ## Building

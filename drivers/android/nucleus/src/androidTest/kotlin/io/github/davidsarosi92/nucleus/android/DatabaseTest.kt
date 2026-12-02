@@ -73,4 +73,34 @@ class DatabaseTest {
         }
         assertTrue(Database.engineVersion.isNotEmpty())
     }
+
+    /** A device in the app syncs with a server (here another database in the app). */
+    @Test
+    fun aDeviceSyncsWithAServer() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "server-${UUID.randomUUID()}"
+        Database.open(context, name, "history=1h").use { serverDb ->
+            Database.open().use { deviceDb ->
+                val server = serverDb.connect()
+                val device = deviceDb.connect()
+                server.query("CREATE TABLE todos (id INT PRIMARY KEY, title TEXT, done BOOLEAN)")
+                server.query("INSERT INTO todos VALUES (1, 'milk', false), (2, 'eggs', false)")
+                device.query("SYNC SHAPE todos AS SELECT * FROM todos")
+                device.sync(server)
+                assertEquals(listOf<Any>(listOf<Any>("milk"), listOf<Any>("eggs")), device.query("SELECT title FROM todos ORDER BY id").rows())
+                // Offline on both sides: the server's write wins the row both changed.
+                device.query("UPDATE todos SET done = true WHERE id = 1")
+                device.query("UPDATE todos SET title = 'mine' WHERE id = 2")
+                server.query("UPDATE todos SET title = 'theirs' WHERE id = 2")
+                assertEquals(2L, device.syncPending())
+                assertTrue(device.syncSettle(server, 10))
+                val sql = "SELECT id, title, done FROM todos ORDER BY id"
+                assertEquals(server.query(sql).rows(), device.query(sql).rows())
+                assertEquals("23N01", device.query("SELECT code FROM nc_sync_refused").rows()[0][0])
+                device.close()
+                server.close()
+            }
+        }
+        File(File(context.filesDir, "nucleus"), name).deleteRecursively()
+    }
 }

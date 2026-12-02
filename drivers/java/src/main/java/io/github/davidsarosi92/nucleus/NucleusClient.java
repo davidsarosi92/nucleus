@@ -1242,6 +1242,51 @@ public final class NucleusClient implements AutoCloseable {
     }
 
     /**
+     * One round of sync (nucleus DOCS.md §8.48), this client the device — usually a database in
+     * the app (the Android edition's {@code Database}) — and {@code server} the server: the
+     * device's request ({@code SYNC REQUEST}), the server's answer ({@code SYNC $1}), the answer
+     * applied here ({@code SYNC APPLY $1}). A failure on the way loses nothing: run the round
+     * again.
+     */
+    public void sync(NucleusClient server) {
+        sync(server, -1);
+    }
+
+    /**
+     * {@link #sync(NucleusClient)}, a server with nothing to send waiting up to {@code waitMs}
+     * (none if negative) for a change to the device's shapes.
+     */
+    public void sync(NucleusClient server, int waitMs) {
+        String request = jsonText(query(waitMs < 0 ? "SYNC REQUEST" : "SYNC REQUEST WAIT " + waitMs));
+        String answer = jsonText(server.query("SYNC $1", request));
+        query("SYNC APPLY $1", answer);
+    }
+
+    /**
+     * Rounds of {@link #sync(NucleusClient)} until this device has nothing left to send (at most
+     * {@code rounds}); whether it got there.
+     */
+    public boolean syncSettle(NucleusClient server, int rounds) {
+        for (int i = 0; i < rounds; i++) {
+            sync(server);
+            if (syncPending() == 0) return true;
+        }
+        return false;
+    }
+
+    /** This device's writes not yet answered by the server. */
+    public long syncPending() {
+        return ((Number) query("SELECT count(*) FROM nc_catalog.sync_outbox").rows().get(0).get(0)).longValue();
+    }
+
+    private static String jsonText(Result r) {
+        Object v = r.rows().isEmpty() ? null : r.rows().get(0).get(0);
+        if (v instanceof Json) return ((Json) v).text();
+        if (v instanceof String) return (String) v;
+        throw new NucleusException("sync: no json in the reply", "XX000");
+    }
+
+    /**
      * Waits until stream {@code stream} has an entry after {@code after}, or {@code timeoutMs} has
      * passed — one message, the server waiting without holding a transaction. The stream's newest
      * {@code seq}.
