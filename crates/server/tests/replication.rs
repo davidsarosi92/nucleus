@@ -143,6 +143,7 @@ fn a_replica_follows_its_primary_and_starts_again_where_it_was() {
     let config = ReplicaConfig {
         primary: client(addr),
         slot: "r1".into(),
+        alternates: Vec::new(),
     };
     let rd = d.join("r");
     std::fs::create_dir_all(&rd).unwrap();
@@ -312,6 +313,7 @@ fn a_synchronous_commit_returns_once_its_replica_has_it() {
     let config = ReplicaConfig {
         primary: client(addr),
         slot: "r1".into(),
+        alternates: Vec::new(),
     };
     let r = Replica::start(rdb.clone(), config.clone()).unwrap();
     let follower = {
@@ -487,6 +489,7 @@ fn following(
         ReplicaConfig {
             primary: client(addr),
             slot: slot.into(),
+            alternates: Vec::new(),
         },
     )
     .unwrap();
@@ -562,6 +565,7 @@ fn a_promoted_replica_is_the_primary_of_a_new_epoch() {
         ReplicaConfig {
             primary: client(aaddr),
             slot: "c".into(),
+            alternates: Vec::new(),
         },
     )
     .unwrap_err();

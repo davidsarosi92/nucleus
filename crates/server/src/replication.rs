@@ -306,7 +306,10 @@ impl Primary {
     pub fn set_sync_replicas(&self, k: usize) {
         self.sync_replicas
             .store(k, std::sync::atomic::Ordering::Release);
-        self.db.engine().require_replicas(k > 0);
+        // A replica's commits are its primary's: they wait for nobody
+        // (a promotion turns it on, [`Replica::promote`]).
+        let engine = self.db.engine();
+        engine.require_replicas(k > 0 && !engine.is_replica());
         self.note_replicated(&lock(&self.slots));
     }
 
@@ -875,6 +878,11 @@ pub struct ReplicaConfig {
     pub primary: nucleus_client::Config,
     /// Its slot there.
     pub slot: String,
+    /// The other members it may follow (§M17.5 R4d): when the one it
+    /// follows fails or refuses it (a replica, a primary that stepped
+    /// down), it tries the next — after a failover, the new primary,
+    /// which kept its slot (R4b).
+    pub alternates: Vec<nucleus_client::Config>,
 }
 
 /// What a replica knows of its primary and itself
@@ -917,6 +925,8 @@ pub struct Replica {
     /// The thread following on the seed's connection, joined by
     /// [`Replica::follow`] (it holds the database open).
     seeded: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The member it follows: 0 the primary named, then each alternate.
+    at: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Replica {
@@ -956,6 +966,17 @@ impl Replica {
     /// when it is new (it must hold nothing then), its transactions read
     /// only from now on.  [`Replica::follow`] then follows the primary.
     pub fn start(db: Database, config: ReplicaConfig) -> Result<Arc<Self>, String> {
+        let me = Self::open(db, config)?;
+        if me.position()?.is_none() {
+            me.seed()?;
+        }
+        Ok(me)
+    }
+
+    /// [`Replica::start`] without the seed: [`Replica::follow`] seeds it,
+    /// from whichever member serves (a cluster's replica, whose member
+    /// must answer before its primary takes writes, §M17.5 R4d).
+    pub fn open(db: Database, config: ReplicaConfig) -> Result<Arc<Self>, String> {
         if !valid_slot(&config.slot) {
             return Err(format!("{:?} is not a slot's name", config.slot));
         }
@@ -968,6 +989,7 @@ impl Replica {
             mirror: Mutex::new(None),
             lsns: Mutex::new(std::collections::VecDeque::new()),
             seeded: Mutex::new(None),
+            at: std::sync::atomic::AtomicUsize::new(0),
         });
         match me.position()? {
             Some((_, ts, slot)) => {
@@ -994,7 +1016,6 @@ impl Replica {
                             .into(),
                     );
                 }
-                me.seed()?;
             }
         }
         Ok(me)
@@ -1086,8 +1107,24 @@ impl Replica {
         }
     }
 
+    /// The member it follows now.
+    fn source(&self) -> &nucleus_client::Config {
+        match self.at.load(std::sync::atomic::Ordering::Acquire) {
+            0 => &self.config.primary,
+            i => &self.config.alternates[i - 1],
+        }
+    }
+
+    /// Tries the next member: whether a whole round was tried.
+    fn next_source(&self) -> bool {
+        let n = 1 + self.config.alternates.len();
+        let at = (self.at.load(std::sync::atomic::Ordering::Acquire) + 1) % n;
+        self.at.store(at, std::sync::atomic::Ordering::Release);
+        at == 0
+    }
+
     fn connect(&self, start: &Start) -> Result<nucleus_client::ReplicationStream, String> {
-        nucleus_client::Client::connect(self.config.primary.clone())
+        nucleus_client::Client::connect(self.source().clone())
             .and_then(|c| c.replicate(&self.config.slot, start))
             .map_err(client_error)
     }
@@ -1095,6 +1132,22 @@ impl Replica {
     /// Seeds it: the primary's snapshot, one commit at its timestamp; then
     /// it follows from there on that connection.
     fn seed(self: &Arc<Self>) -> Result<(), String> {
+        let mut stream = self.take_seed()?;
+        // Following on the same connection.
+        let me = Arc::clone(self);
+        let h = std::thread::Builder::new()
+            .name("replica seeded".into())
+            .spawn(move || {
+                let r = me.apply(&mut stream);
+                me.note_end(r);
+            })
+            .map_err(|e| e.to_string())?;
+        *lock(&self.seeded) = Some(h);
+        Ok(())
+    }
+
+    /// The seed, applied: the connection to follow on.
+    fn take_seed(&self) -> Result<nucleus_client::ReplicationStream, String> {
         let mut stream = self.connect(&Start::Seed)?;
         let (ts, time, restart) = match stream.receive().map_err(client_error)? {
             Message::Seed {
@@ -1129,17 +1182,7 @@ impl Replica {
             s.applied = ts;
             s.applied_time = time;
         }
-        // Following on the same connection.
-        let me = Arc::clone(self);
-        let h = std::thread::Builder::new()
-            .name("replica seeded".into())
-            .spawn(move || {
-                let r = me.apply(&mut stream);
-                me.note_end(r);
-            })
-            .map_err(|e| e.to_string())?;
-        *lock(&self.seeded) = Some(h);
-        Ok(())
+        Ok(stream)
     }
 
     fn note_end(&self, r: Result<(), String>) {
@@ -1172,7 +1215,9 @@ impl Replica {
     }
 
     /// Follows the primary until [`Replica::stop`]: from where it is,
-    /// again after each failure (waiting longer each time, up to 5 s).  A
+    /// again after each failure — from the next member
+    /// ([`ReplicaConfig::alternates`]), waiting longer after each round
+    /// of them, up to 5 s.  A
     /// replica seeded at [`Replica::start`] follows already: this waits
     /// for that connection to end first.
     pub fn follow(self: &Arc<Self>) {
@@ -1193,24 +1238,33 @@ impl Replica {
                 return;
             }
             let r = (|| {
-                let (restart, after, _) = self
-                    .position()?
-                    .ok_or_else(|| "the replica has no position".to_string())?;
-                let epoch = epoch_of(&epochs(&self.db)?);
-                let system = system_id(&self.db)?;
-                let mut stream = self.connect(&Start::Resume {
-                    restart,
-                    after,
-                    epoch,
-                    system,
-                })?;
+                let mut stream = match self.position()? {
+                    None => self.take_seed()?,
+                    Some((restart, after, _)) => {
+                        let epoch = epoch_of(&epochs(&self.db)?);
+                        let system = system_id(&self.db)?;
+                        self.connect(&Start::Resume {
+                            restart,
+                            after,
+                            epoch,
+                            system,
+                        })?
+                    }
+                };
                 wait = Duration::from_millis(100);
                 self.apply(&mut stream)
             })();
             if let Err(e) = &r {
-                crate::log!("nucleus: replica: {e}");
+                let c = self.source();
+                crate::log!("nucleus: replica: {}:{}: {e}", c.host, c.port);
             }
             self.note_end(r);
+            if !self.next_source() {
+                if self.wait(Duration::from_millis(20)) {
+                    return;
+                }
+                continue;
+            }
             if self.wait(wait) {
                 return;
             }
@@ -1271,6 +1325,10 @@ impl Replica {
         match r {
             Ok(epoch) => {
                 lock(&self.state).promoted = Some(epoch);
+                // Synchronous from now on, if it was asked to be.
+                if let Some(p) = lock(&self.mirror).clone() {
+                    p.set_sync_replicas(p.sync_replicas.load(std::sync::atomic::Ordering::Acquire));
+                }
                 crate::log!(
                     "nucleus: promoted: the primary of epoch {epoch} (slot {} left)",
                     self.config.slot
@@ -1473,7 +1531,7 @@ impl nucleus_sql::ext::CatalogView for View {
                 (_, Some(at), Some(now)) => V::Float(now.saturating_sub(at) as f64 / 1e6),
                 _ => V::Null,
             };
-            let c = &r.config.primary;
+            let c = r.source();
             rows.push(vec![
                 V::Text("replica".into()),
                 V::Text(r.config.slot.clone()),

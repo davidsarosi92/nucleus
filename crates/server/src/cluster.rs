@@ -178,8 +178,15 @@ impl Member {
         }))
     }
 
-    /// Its replication sides (a data member's).
+    /// Its replication sides (a data member's).  A primary takes no
+    /// writes from now until a majority grants its lease ([`Member::run`]).
     pub fn attach(&self, primary: Option<Arc<Primary>>, replica: Option<Arc<Replica>>) {
+        if let Some(db) = &self.db
+            && primary.is_some()
+            && replica.is_none()
+        {
+            db.engine().set_replica(true);
+        }
         *lock(&self.primary) = primary;
         *lock(&self.replica) = replica;
     }
@@ -264,7 +271,9 @@ impl Member {
             // A witness learns whose it is.
             s.system = req_system;
             let _ = self.save(&s);
-        } else if req_system != system {
+        } else if req_system != system && !(self.db.is_some() && system == 0) {
+            // (A replica not yet seeded answers any: its primary needs
+            // its lease to serve the seed, §M17.5 R4d.)
             return no(known);
         }
         match req {
@@ -407,7 +416,12 @@ impl Member {
                 let silence = heard.map_or(Duration::MAX, |at| {
                     Duration::from_micros(micros(SystemTime::now()).saturating_sub(at))
                 });
-                if silence > silent_for && !self.heard_lately(&lock(&self.state)) {
+                let seeded = lock(&self.replica)
+                    .as_ref()
+                    .is_some_and(|r| r.state().applied > 0);
+                if stands(seeded, silence, silent_for, || {
+                    self.heard_lately(&lock(&self.state))
+                }) {
                     self.stand(&db);
                     silent_for = 2 * lease + lease.mul_f64(jitter.unit());
                 }
@@ -529,6 +543,18 @@ fn grants(b: &Ballot) -> bool {
     b.epoch > b.known && b.epoch > b.own_epoch && !b.leased && !b.heard && b.applied >= b.has
 }
 
+/// Whether a replica stands for the next epoch: seeded (one not yet has
+/// nothing to be the primary with, §M17.5 R4d), its primary silent for
+/// longer than `silent_for`, and no lease granted lately.
+fn stands(
+    seeded: bool,
+    silence: Duration,
+    silent_for: Duration,
+    heard: impl FnOnce() -> bool,
+) -> bool {
+    seeded && silence > silent_for && !heard()
+}
+
 /// Whether a primary was heard from within `lease`: a lease granted
 /// `granted` ago, or (a replica's) its stream `stream` µs ago.
 fn heard_within(granted: Option<Duration>, stream: Option<u64>, lease: Duration) -> bool {
@@ -590,6 +616,15 @@ mod tests {
             "a candidate behind it"
         );
         assert!(grants(&Ballot { applied: 11, ..ok }));
+    }
+
+    #[test]
+    fn a_replica_stands_seeded_when_its_primary_is_silent() {
+        let (s, l) = (Duration::from_secs(2), Duration::from_secs(1));
+        assert!(stands(true, s, l, || false));
+        assert!(!stands(false, s, l, || false), "not seeded");
+        assert!(!stands(true, l, s, || false), "not silent long enough");
+        assert!(!stands(true, s, l, || true), "a lease granted lately");
     }
 
     #[test]

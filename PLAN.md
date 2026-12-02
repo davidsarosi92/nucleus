@@ -306,7 +306,7 @@ are marked ✅.
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
-| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections) |
+| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
@@ -16808,6 +16808,48 @@ simpler than per-range Raft (§M19), which later replaces it.
     - Left for R4d: a replica following whichever member serves
       (now: only its `--replica-of`); TLS between members (R6);
       the old primary rejoining (by a seed, by hand).
+    **R4d ✅ (2026-12-02).**  As built (DOCS §9 "Automatic failover"):
+    - `ReplicaConfig::alternates`: the other members (the edition's
+      `--cluster` list). A replica whose member fails or refuses it tries
+      the next one at once and backs off only after a whole round
+      (`Replica::follow`); `nc_catalog.replication` names the one it
+      follows.
+    - Found by the test with a primary and two replicas (no witness): the
+      cluster could not start. The primary serves seeds only under its
+      lease, the lease needed a replica's answer, and a replica not yet
+      seeded refused every request (its database had no identity). Now
+      `Replica::open` leaves the seed to `follow` (from whichever member
+      serves); a member whose database has no identity answers any, and
+      a replica not yet seeded never stands (it would be an empty
+      primary — a primary not yet leased votes for anyone).
+    - Found by the same test: `--sync-replicas` on a replica held its
+      applier's commits back (the visibility gate waits for replicas it
+      has none of). It holds only once promoted, as the promotion turns
+      it on.
+    - Found by the full run: `Replica::follow` returned while the seed's
+      thread still held the database open; it joins it now.
+    - Tests: `a_failover_under_load_loses_no_answered_commit` — four
+      writers on a synchronous primary (one replica of two), the primary
+      cut off mid-load: 2 677 commits answered, the primary stepping down
+      after 0.37 s and a replica elected after 1.05 s (lease 0.4 s), not
+      one answered commit missing there, the other replica following the
+      new primary (whose next commit, synchronous too, waits for it),
+      never two members writing. Seven mutants killed — the
+      seventh only after the next fix and an assertion of its own.
+    - Found by a mutant that lived (a replica not yet seeded refusing
+      leases): a primary member took writes until the end of its first
+      lease round, though it "starts without its lease" — long enough to
+      serve the seeds. `Member::attach` makes it read only at once.
+    - Left for R7: a primary that lost its lease keeps asking for it, and
+      granting counts as having heard a primary (it must, for the
+      lease's safety). With four members or more a primary cut off from
+      all but one keeps that one from voting, so nobody is elected until
+      the partition heals — Raft's CheckQuorum steps the leader down to
+      silence it; here it would be a backed-off request after a lost
+      lease. The partition tests will show it.
+    - Tried with three real processes, no witness: the primary killed
+      under load, a replica elected after 4 s (lease 1 s), every
+      answered commit there, the other replica following it.
   - **R5 — clients:** several hosts, where to send what (`target`:
     primary, any, prefer a replica), reconnecting after a failover, a
     commit's token waited for — in the Rust client and every driver.

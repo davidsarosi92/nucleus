@@ -502,8 +502,38 @@ pub fn run(args: &[String]) -> Result<(), String> {
             opening.elapsed().as_secs_f64()
         );
     }
+    // The other members of its cluster (§M17.5 R4c).
+    let mut peers: Vec<(String, nucleus_client::Config)> = Vec::new();
+    for m in cluster
+        .iter()
+        .flat_map(|l| l.split(','))
+        .filter(|m| !m.is_empty())
+    {
+        let (name, at) = m
+            .split_once('@')
+            .ok_or_else(|| format!("--cluster {m}: not name@host:port"))?;
+        let (host, port) = at
+            .rsplit_once(':')
+            .and_then(|(h, p)| Some((h.trim_matches(['[', ']']), p.parse().ok()?)))
+            .ok_or_else(|| format!("--cluster {m}: not name@host:port"))?;
+        peers.push((
+            name.to_string(),
+            nucleus_client::Config {
+                host: host.to_string(),
+                port,
+                user: replica_user.clone(),
+                password: replica_password
+                    .clone()
+                    .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
+                client_name: "nucleus cluster".into(),
+                connect_timeout: lease / 2,
+                ..Default::default()
+            },
+        ));
+    }
     // A replica: seeded first when new (before anything else touches the
-    // database), then following its primary (PLAN.md §M17.5).
+    // database), then following its primary (PLAN.md §M17.5) — or, in a
+    // cluster, whichever member serves it (R4d).
     let replica = match &replica_of {
         None => None,
         Some(primary) => {
@@ -515,6 +545,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 ),
                 None => (primary.clone(), nucleus_server::DEFAULT_PORT),
             };
+            let alternates = peers
+                .iter()
+                .filter(|(_, c)| (c.host.as_str(), c.port) != (host.as_str(), port))
+                .map(|(_, c)| nucleus_client::Config {
+                    client_name: "nucleus replica".into(),
+                    ..c.clone()
+                })
+                .collect();
             let config = nucleus_server::replication::ReplicaConfig {
                 primary: nucleus_client::Config {
                     host,
@@ -527,9 +565,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     ..Default::default()
                 },
                 slot: replica_slot.clone(),
+                alternates,
             };
-            let r = nucleus_server::replication::Replica::start(db.clone(), config)
-                .map_err(|e| format!("replica of {primary}: {e}"))?;
+            // In a cluster, seeded once following: the primary takes
+            // writes — and serves seeds — only after a majority of the
+            // members answered it, this one perhaps among them (R4d).
+            let r = if peers.is_empty() {
+                nucleus_server::replication::Replica::start(db.clone(), config)
+            } else {
+                nucleus_server::replication::Replica::open(db.clone(), config)
+            }
+            .map_err(|e| format!("replica of {primary}: {e}"))?;
             nucleus_platform::log!(
                 "nucleus: a replica of {primary} (slot {replica_slot}), at commit {}",
                 r.state().applied
@@ -558,31 +604,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     nucleus_server::replication::publish(primary.clone(), replica.clone());
     let member = match &cluster {
         None => None,
-        Some(list) => {
-            let mut peers = Vec::new();
-            for m in list.split(',').filter(|m| !m.is_empty()) {
-                let (name, at) = m
-                    .split_once('@')
-                    .ok_or_else(|| format!("--cluster {m}: not name@host:port"))?;
-                let (host, port) = at
-                    .rsplit_once(':')
-                    .and_then(|(h, p)| Some((h.trim_matches(['[', ']']), p.parse().ok()?)))
-                    .ok_or_else(|| format!("--cluster {m}: not name@host:port"))?;
-                peers.push((
-                    name.to_string(),
-                    nucleus_client::Config {
-                        host: host.to_string(),
-                        port,
-                        user: replica_user.clone(),
-                        password: replica_password
-                            .clone()
-                            .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
-                        client_name: "nucleus cluster".into(),
-                        connect_timeout: lease / 2,
-                        ..Default::default()
-                    },
-                ));
-            }
+        Some(_) => {
+            let peers = peers.clone();
             let name = member.clone().unwrap_or_else(|| {
                 if replica.is_some() {
                     replica_slot.clone()

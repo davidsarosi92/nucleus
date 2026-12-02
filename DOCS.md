@@ -10084,9 +10084,27 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
     (`--sync-replicas k`, with `k` at least the members a majority can
     lack); otherwise what the old primary committed that the elected
     replica lacked is lost, as in asynchronous replication.
-  - Not yet: a replica finds a new primary only through `--replica-of`
-    (R4d: following any member that serves); members talk without TLS
-    (R6).
+  - **Following whichever member serves** (R4d). A replica in a cluster
+    follows its `--replica-of` and, when that one fails or refuses it (a
+    replica, a primary that stepped down or holds no lease), the other
+    members in turn, waiting longer only after a whole round of them.
+    After a failover it so reaches the new primary, which serves it from
+    the slot it kept (R4b). In a cluster a new replica is seeded only
+    once following, from the member that serves: the primary takes
+    writes, and serves seeds, only under a majority's lease, which may
+    need this member's answer — so a member whose database has no
+    identity yet answers any primary, and never stands.
+  - `--sync-replicas` holds on a replica only once it is promoted: until
+    then its commits are its primary's, and wait for nobody.
+  - A failover under load (`crates/server/tests/cluster.rs`): four
+    writers on a synchronous primary with two replicas, the primary cut
+    off; one replica elected within about two and a half leases, every
+    commit a writer was answered there, the other replica following it.
+  - Not yet: members talk without TLS (R6); a primary that lost its
+    lease still asks for it, and a member that grants it counts as
+    having heard a primary — with four members or more, a primary cut
+    off from all but one of them can keep that one from voting (R7's
+    partition tests).
 - **Reading one's writes on a replica.** `nc_last_commit()` is the
   session's newest commit (a `bigint`, 0 before any). A commit has the
   same timestamp on the primary and its replicas, so that is a token:
@@ -10952,6 +10970,11 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-02 — a replica follows whichever member serves (§M17.5
+  R4d):** a cluster's replica turns to the other members when its
+  primary fails or refuses it; a cluster of a primary and two replicas
+  starts without a witness; `--sync-replicas` waits on a replica only
+  once promoted (§9).
 - **2026-12-02 — automatic failover (§M17.5 R4c):** `--cluster`,
   `--lease`, `nucleus witness`: a primary writes only under a majority's
   lease, a silent primary's replica is elected (pre-vote, one vote per
