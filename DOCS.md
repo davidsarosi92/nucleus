@@ -1574,6 +1574,84 @@ own way after, the engine one per branch, both through a crash;
 transactions running at the branch point (spilled, unlogged) not in
 it; drop and reset failing the old handles.
 
+### 5.4 The log decoded into commits (`decode`, §M17.5 R1, D25)
+
+What a replica applies: the primary's own WAL, read beside the writer
+and turned back into commits of user keys (PostgreSQL's logical
+decoding).  Only with `EngineOptions::replication` (`kv::Options` too),
+which turns `wal_minimal` off: a fresh range written without the WAL
+(D16) would not be in it.
+
+- **The store's side.**  `Wal::read(from, until, f)` reads records from
+  a record's start across segments, up to the durable end only (a torn
+  tail's LSNs are reused after a crash).  `Wal::hold(lsn)` keeps
+  segments from `lsn` through checkpoints; the hold is persisted in the
+  log's `hold` file (an LSN and a CRC-32C, written and renamed at the
+  truncation that needs it), so a restarted database keeps what a
+  replica will read.  `Wal::wait_durable` lets a reader wait for more.
+  The store passes these on (`read_log`, `hold_log`, `wait_log`,
+  `log_start`, `log_end`, `log_durable`); `decode_logged` turns a
+  record into its batch (meta, ops, deferred writes, covered ranges).
+- **What a record is.**  A batch whose `meta` passes every one before it
+  is a commit at that timestamp; every other batch carries the last
+  commit's (a spill's intents, a savepoint's or an abort's undoing of
+  them, the vacuum's rewrites and deletes).  A commit's writes are its
+  versions at its timestamp, and for a transaction that spilled, its
+  intents (`ts = u64::MAX - id`), gathered by id in the `Decoder` until
+  its status record (`00 02 | id → ts`) comes with the commit; an intent
+  deleted before then is dropped.  A key written again after it spilled
+  is in the commit as a version, with its intent's delete.  A version
+  deleted is the vacuum's: passed over.  The commit-time record gives
+  `Commit::time`.  A batch that moves values is an error (no transaction
+  makes one).
+- **Where decoding starts again.**  The decoder holds a spilled
+  transaction's intents from its first one; `Decoder::restart(at)` is
+  the oldest such first intent, or `at` (PostgreSQL's `restart_lsn`).
+  Each `Read` carries it: a replica keeps the last one with its last
+  commit and starts there again, passing over the commits it had.
+- **Where a replica starts.**  `Engine::replication_start(slot)` gives a
+  snapshot `S` (the last commit, visible) and the record `L` to read
+  from: the log's end, or a spilling transaction's first intent before
+  it.  Under the commit lock, so no commit after `S` began to be logged
+  before `L`.  The engine keeps where each spilling transaction began
+  (`Holds::spills`, from its first spill to its end) for this.
+- **Slots.**  `Engine::hold_log(slot, lsn)` holds the log for a replica
+  from where it reads again; the log is held from the oldest slot or
+  spill.  After a restart the persisted hold stands for every slot as
+  `RESTORED_SLOT`, until the slots are given again and it is dropped.
+- **Transactions that end without committing.**  An abort deletes its
+  intents in logged batches; one cut short by a crash leaves them to the
+  next vacuum.  Until then the reader would hold them and the log from
+  them, so `LogReader` takes a horizon while it holds any (under the
+  commit lock: the log's end, the next transaction id, the spilling
+  ones). Once past its end, it drops a held transaction below that id
+  and not spilling then. A commit's record is logged before its
+  transaction stops spilling, so such a transaction never committed.
+- **Memory.**  The decoder keeps a spilled transaction's intents in
+  memory until its commit (`Decoder::pending_bytes`); bounding that
+  (writing them out, as PostgreSQL's reorder buffer does) is left for
+  when a replica serves (R2).
+- **Not in the log, so not decoded:** branches (§M14.13); a replica
+  follows `main`.
+
+`tests/replication.rs` checks the decoded commits against what each
+transaction wrote. The workloads are random: big spilling transactions,
+savepoints rolled back, aborts, deletes, vacuums, checkpoints and
+restarts. The tests cover:
+
+- a reader starting while a big transaction spills: its snapshot and
+  the commits after it make the database now;
+- a reader that stops and starts again from its restart point,
+  across the primary's restarts;
+- a transaction cut short by a crash, let go by the reader without a
+  vacuum, while one that began to spill after the horizon keeps its
+  intents.
+
+Each was mutation-checked: restart ignoring held intents, spills not
+holding the log, the sweep and each of its conditions.
+`crates/storage/tests/store.rs` checks a reader following the log
+through checkpoints while it holds it, and a hold outliving a restart.
+
 ## 6. KV contract (`nucleus-kv`) and the CLI
 
 ### 6.1 The contract
@@ -10604,6 +10682,11 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-02 — the log decoded into commits (§M17.5 R1, D25):** a
+  reader of the WAL beside the writer, a hold kept through checkpoints
+  and restarts, the decoder of commits (spilled transactions' intents
+  gathered until their commits), where a replica starts and starts
+  again (§5.4).
 - **2026-11-25 — reads by key (the perf phase, steps 1–2):** the store's
   lock striped, the page table read without a lock, the root read from
   the thread's own copy (ten threads' reads by key 1.95 → 7 M a

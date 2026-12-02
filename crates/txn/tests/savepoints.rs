@@ -25,6 +25,7 @@ fn opts(txn_memory: usize) -> EngineOptions {
         history_time: 0,
         txn_memory,
         wal_minimal: true,
+        replication: false,
     }
 }
 

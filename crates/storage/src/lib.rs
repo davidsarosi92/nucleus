@@ -30,7 +30,7 @@ pub use error::{Error, Result};
 pub use page::{PAGE_SIZE, PAYLOAD_SIZE, Page, PageId, PageType};
 pub use pager::{Pager, Rekey};
 pub use store::{
-    Batch, BranchInfo, Checkpoint, DEFERRED_MAX, Deferred, MAIN, MAIN_NAME, Recovery, Rekeying,
-    Scrubbed, Store, StoreOptions, WriteBatch, valid_branch_name,
+    Batch, BranchInfo, Checkpoint, DEFERRED_MAX, Deferred, Logged, MAIN, MAIN_NAME, Recovery,
+    Rekeying, Scrubbed, Store, StoreOptions, WriteBatch, decode_logged, valid_branch_name,
 };
 pub use wal::{Lsn, Wal};

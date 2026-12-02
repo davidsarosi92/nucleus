@@ -50,6 +50,7 @@ fn opts() -> EngineOptions {
         history_time: 0,
         txn_memory: 64 << 20,
         wal_minimal: true,
+        replication: false,
     }
 }
 

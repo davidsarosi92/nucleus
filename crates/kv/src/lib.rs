@@ -1113,6 +1113,9 @@ pub struct Options {
     /// keys) skip the WAL, made durable by a checkpoint at the commit
     /// (PLAN.md D16; the default).  Off, every write is logged.
     pub wal_minimal: bool,
+    /// Replicas may follow the database (PLAN.md §M17.5): every write
+    /// logged, the log held for them ([`nucleus_txn::EngineOptions::replication`]).
+    pub replication: bool,
     /// The key the data file's pages (PLAN.md §M14.30 K2b) and the WAL's
     /// records (K2c) are sealed under: a new database is created
     /// encrypted, an existing one must have been made under it; its
@@ -1163,6 +1166,7 @@ impl Default for Options {
             txn_memory_bytes: 64 << 20,
             sync: SyncPolicy::default(),
             wal_minimal: true,
+            replication: false,
             encryption_key: None,
             previous_encryption_key: None,
         }
@@ -1377,6 +1381,7 @@ impl Database {
                 history_time: u64::try_from(opts.history_time.as_micros()).unwrap_or(u64::MAX),
                 txn_memory: opts.txn_memory_bytes,
                 wal_minimal: opts.wal_minimal,
+                replication: opts.replication,
             },
         )?;
         // Scratch files a crash left behind.

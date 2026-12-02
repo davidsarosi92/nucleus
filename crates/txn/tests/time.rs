@@ -27,6 +27,7 @@ fn opts(history_time: Duration) -> EngineOptions {
         history_time: history_time.as_micros() as u64,
         txn_memory: 64 << 20,
         wal_minimal: true,
+        replication: false,
     }
 }
 

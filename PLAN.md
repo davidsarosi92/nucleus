@@ -246,6 +246,7 @@ are marked ✅.
 | D22 | Document query language (§M16) | ✅ **SQL/JSON the core, a filter document a front end compiled to it** (2026-11-27, after a prototype): a MongoDB-style filter (`{"age": {"$gt": 30}, "tags": "vip"}`) compiles to lax SQL/JSON path predicates over `doc` (`doc @? '$ ? (@.age > 30)'`) — the same `Expr`, the same planner, no second language inside.  Its semantics are MongoDB's, which are lax mode's (arrays unwrapped, no comparison across types, a missing field matches `null` and `$ne`), so nucleus adds no rule of its own.  On a collection a path index is multi-valued (its entries unwrap arrays along the path, as every MongoDB index does), so a filter's conditions are served by it.  The filter is everywhere: `ncp` messages, the drivers' `find`, `ncsql`, and in SQL `doc @? json_filter('…')`, folded to a constant when bound.  The prototype, on 22 tasks over 3,000 irregular documents: the filter compiled answered as MongoDB 8 in all 22; the SQL developers and models write (`->>`, `::int`) differed in 12 (5 errors, 7 silently wrong) | SQL/JSON only (the filter syntax only in `--mongo-compat`: the form models and document developers write fluently left out); the filter only on collections (two languages for one table); strict semantics (not what the filter's users expect); an exact path index beside a separate lax one (two notions to learn) |
 | D23 | How a stream is stored and read (§M16.5) | ✅ **A stream is an append-only table whose key the commit gives** (2026-11-27, taken under "the whole of F2" without a question, as recommended): an entry's offset is its stream's next sequence number, assigned by the engine under the commit lock — dense from 1, in commit order, so every snapshot sees a gap-free prefix of the stream and a consumer that read to offset n never later finds an n−1 (an offset taken at write time, as a sequence's, commits out of order and is lost to a consumer already past it: the outbox's known flaw).  Appenders never conflict.  Its columns are declared as a table's, with `offset` and `time` (the commit's, nanoseconds) added; rows only appended, removed only from the head (retention).  A consumer group's offset is a row written in the consumer's transaction, so the work and the offset commit together (exactly once).  A changefeed is such a stream that a table's writes append to in their own transaction — not a reading of the MVCC versions, which would need an index by time over every key and lose what vacuum and the history's retention remove | offsets from a sequence (out of order); FoundationDB's versionstamps (a commit's timestamp and an index: ordered but not dense, so no gap detection, D21); changefeeds from MVCC versions or the WAL (a separate retention and an index by time to build; the WAL's records are physical) |
 | D24 | How devices sync with a server (§M16.7) | ✅ **One `SYNC` exchange, the device's state and the rules in the engine, the network the driver's** (2026-12-02, taken on the user's word to do §M16.7, as recommended): a device's database (§M14.23) holds *shapes* — one table's rows a query selects, read on the server as the device's user, so row-level security decides what it holds — and an *outbox* of its own writes, captured as a changefeed captures them.  The driver asks its local database for a request (`SYNC REQUEST`), runs it on the server (`SYNC $1`) and gives the answer back (`SYNC APPLY $1`): three statements, so every driver and transport carries sync as it is, and the browser's engine needs no network of its own.  The server applies the outbox's writes in one transaction, exactly once per device (Replicache's last mutation id), under the table's rule — the server wins unless the row is as the device saw it, the last writer by hybrid logical clocks, or a module's merge function — and answers, in the same snapshot, each write's outcome with the row as the shape now reads it (Realm's compensating writes) and each shape's changes since the device's position, read as the difference between the shape at that commit and now (time travel, §M14.14); past the history's retention the shape is sent whole | the server keeping each device's copy (memory per device); changes read from changefeeds (a feed per table, and rows that leave a shape by a policy or another table's write are missed); CRDTs for every table (convergence without the server's constraints and policies) |
+| D25 | How replicas follow a primary (§M17.5) | ✅ **Logical: the primary's WAL decoded into commits of user keys, applied by the replica's own engine at the same commit timestamps** (2026-12-02, taken on the user's word to do §M17.5, as recommended): the store's WAL already logs key batches, so a decoder on the primary turns them into each commit's writes (a big transaction's spilled intents gathered until its commit record, the vacuum's rewrites and deletes passed over) and streams them over `ncp`; the replica applies each as a commit at the primary's timestamp, so snapshots, `AS OF`, live queries and the catalog cache work there as they do on the primary, its history and vacuum are its own (no feedback, no reader cancelled), its storage engines and keys may differ, and it starts from a snapshot (§M14.18's backup form) and the decoded commits after it (prior art: PostgreSQL's logical decoding and its reorder buffer, MySQL's row-based binary log, Debezium) | physical: the WAL's records replayed into a copy of the data file (PostgreSQL's streaming replication) — rejected: fresh ranges written without the WAL (D16) would be missing, the primary's vacuum would delete versions the replica's readers need (PostgreSQL's `hot_standby_feedback` and query cancellations), branches are not in the WAL, and the engine's state that commits keep in memory (spilled transactions, watches, streams' heads) would have to be rebuilt record by record |
 
 ---
 
@@ -305,7 +306,7 @@ are marked ✅.
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
-| | M17.5 | Read replicas, failover, cluster management | ⬜ |
+| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
@@ -16449,7 +16450,7 @@ only rows its policies allow.
 Decided later: wide-column, time series, graph (vectors are §M14.12).  All follow the same
 pattern: a mapping onto the ordered KV + operators in the shared executor.
 
-### §M17.5 — Read replicas, failover, management ⬜
+### §M17.5 — Read replicas, failover, management 🔄
 
 Several servers on one database before the distributed layer: one writes,
 the others serve reads.  Most deployments need exactly this, and it is far
@@ -16472,6 +16473,148 @@ simpler than per-range Raft (§M19), which later replaces it.
   overwritten (copy-on-write), so extra read-only servers could read
   snapshots straight from shared storage, if the writer leases freed pages
   until no reader needs them (Aurora-style compute/storage separation).
+
+- *Study (2026-12-02).*  What the engine gives a replica, read from the
+  code: the store's WAL logs key batches (`Batch`, versions 1–6), each
+  with the commit timestamp as its `meta`, in commit order (one writer).
+  Not in it: what a transaction writes into a range it declared fresh
+  (D16, `wal_minimal`, on by default: only the range's mark is logged),
+  branches (made, dropped and reset inside a checkpoint; a WAL each),
+  the LSM engines' routes, and what commits keep in memory — the
+  committed spilled transactions a reader sees (`unresolved`), the
+  watches (live queries, the catalog cache, streams' heads).  The
+  vacuum's work is logged: intents rewritten into versions, old
+  versions deleted below the primary's horizon.  Segments are deleted
+  (or recycled) at each checkpoint; nothing keeps them for a reader.
+  - *Physical or logical (D25).*  PostgreSQL ships its WAL's records
+    and replays them into a copy of the files (streaming replication,
+    hot standby); a reader there conflicts with the replay of a vacuum
+    and is cancelled unless the primary is told to keep the versions
+    (`hot_standby_feedback`).  MySQL ships a row-based binary log of
+    committed changes; PostgreSQL's logical decoding turns its WAL into
+    committed changes, with a reorder buffer gathering a transaction's
+    changes until its commit (spilled to disk past a limit).  Here the
+    physical way would miss D16's fresh ranges, the branches and the
+    engine's in-memory state, and give replicas the primary's vacuum;
+    the logical way decodes the WAL the primary writes anyway into each
+    commit's user keys and values, and the replica applies each through
+    its own engine at the primary's timestamp — the same snapshots,
+    `AS OF`, live queries, catalog cache and stream waits as on the
+    primary, a history and vacuum of its own, its own storage engines
+    and keys.  Its cost: decoding on the primary, and a bulk load sent
+    as data (D16 is turned off while a replica follows).
+  - *Where a replica starts.*  A snapshot at a commit `S` (§M14.18's
+    backup form: rows, the indexes rebuilt) and the decoded commits
+    after `S`.  A transaction that spilled before `S`'s WAL position
+    and commits after it has intents the decoder did not see: the
+    decoder starts at the oldest running spill's first record instead
+    (the engine notes it), and skips commits at or before `S`.
+  - *Keeping the WAL for a replica.*  PostgreSQL's replication slots:
+    a slot per replica holds the segments it has not confirmed, up to
+    a cap (`max_slot_wal_keep_size`), past which the replica is dropped
+    and starts again from a snapshot.
+  - *Synchronous.*  PostgreSQL's `synchronous_standby_names` (`FIRST` /
+    `ANY k`) and `synchronous_commit` (`remote_write`, `on`,
+    `remote_apply`); MySQL's semi-synchronous replication waits
+    `AFTER_SYNC` (lossless) rather than `AFTER_COMMIT` (a commit seen
+    before a replica has it).  Here: a commit is answered once it is
+    durable here and applied and durable on `k` replicas; it is not
+    visible to other sessions on the primary before (AFTER_SYNC's
+    point), or a promotion could lose a write someone read.
+  - *Failover and fencing.*  A promotion must make the old primary
+    unable to accept writes that would be lost: epochs (Viewstamped
+    Replication's view numbers, Raft's terms, PostgreSQL's timelines),
+    and fencing tokens (Kleppmann: a lease alone does not fence a
+    paused process).  In synchronous mode an old primary cut off from
+    its replicas cannot answer a commit (no one acknowledges it); in
+    asynchronous mode it can, and its commits after the promotion are
+    lost — said, as PostgreSQL and MySQL say it.  Automatic promotion
+    needs a majority to decide (Patroni over etcd, MongoDB's replica
+    sets, Redis Sentinel's quorum): a witness and the replicas vote,
+    and a primary that cannot reach a majority within its lease stops
+    accepting writes.  Jepsen's analyses (MongoDB, Redis Sentinel,
+    stolon, Patroni-like setups) found lost writes where a step-down
+    trailed the promotion or a "majority" was not one: the tests below
+    look for exactly that.
+  - *An old primary coming back.*  PostgreSQL rewinds it to the fork
+    (`pg_rewind`); here, where the old pages are not kept, it starts
+    again from a snapshot of the new primary when its last commit is
+    past the fork, and simply follows when it is not.
+  - *Clients.*  libpq's several hosts, `target_session_attrs`
+    (`read-write`, `read-only`, `prefer-standby`) and
+    `load_balance_hosts`; MongoDB's read preferences; a commit's token
+    waited for on a replica for reading one's own writes (MySQL's
+    `WAIT_FOR_EXECUTED_GTID_SET`, PostgreSQL 19's `WAIT FOR LSN`,
+    CockroachDB's causality tokens).
+- **Steps.**
+  - **R1 — decoding on the primary:** a WAL reader beside the writer
+    (segments read as they are written, never cut), the decoder (each
+    commit's user keys and values, a spilled transaction's intents
+    gathered until its commit, the vacuum's records passed over), slots
+    keeping segments up to a cap, `wal_minimal` off while one exists.
+    Checked against the engine's own history under random workloads
+    (big transactions, aborts, vacuums, DDL, crashes).
+    **R1 ✅ (2026-12-02).**  As built (DOCS §5.4):
+    - The store's side: `Wal::read` (from a record across segments, the
+      durable end only), `Wal::hold` with its persisted `hold` file and
+      `wait_durable`, the store's `read_log` / `hold_log` and
+      `decode_logged`.
+    - `nucleus_txn::decode`: the `Decoder`, `LogReader`,
+      `Engine::replication_start` / `hold_log` / `read_commits`,
+      `EngineOptions::replication`, and the slots and spills holding
+      the log.
+    - Not taken from the step's words: slots are not capped yet (a
+      replica's slot holds the log until R6's management drops it);
+      R2 decides the cap with the replica's catch-up by snapshot.
+    - Found on the way:
+      - A spilling transaction's first intents must hold the log
+        before any replica exists, since a replica starting later
+        reads from there. So the engine records where each spill
+        began, and `replication_start` gives `L` before them.
+      - A transaction cut short by a crash leaves intents only the
+        next vacuum deletes. The reader would hold the log from them
+        until then, so it drops them once past a horizon where they
+        no longer ran (spill ids are logged and never reused).
+    - Tests: four in `crates/txn/tests/replication.rs` and two in the
+      store's, each mechanism mutation-checked (restart ignoring held
+      intents, spills not holding the log, the start ignoring spills,
+      `meta ≥`, intents not merged, the sweep and both its
+      conditions).
+    - Two of the first tests let mutants live: a big transaction that
+      rewrote the same keys every round put all of them in its
+      commit, so intents lost before a stop never showed. Lesson: a
+      test of "nothing lost" needs writes that only the lost part
+      carries.
+    - Left for R2: bounding the decoder's memory for a huge
+      transaction (spilling it out, as PostgreSQL's reorder buffer
+      does).
+    - Prior art: PostgreSQL's logical decoding, reorder buffer,
+      replication slots and `restart_lsn`, from its documentation;
+      MySQL's row-based binary log; Debezium.
+  - **R2 — a replica:** `nucleus server <dir> --replica-of <primary>`:
+    a snapshot over `ncp`, then the commits, each applied at the
+    primary's timestamp (`Engine::apply_replicated`); read-only
+    sessions, live queries and `AS OF` on it; restarted, it resumes
+    where it applied (the primary's position kept in its own commits);
+    `nc_catalog.replication` on both sides (lag in commits and time).
+  - **R3 — synchronous replication and reading one's writes:**
+    `--sync-replicas k`; a commit answered and seen once `k` replicas
+    applied it durably; a commit's token, and a replica's wait for it.
+  - **R4 — failover:** epochs; `nucleus promote`; a replica refusing an
+    older epoch's stream, a primary stepping down on a newer one; an old
+    primary following again (or from a snapshot, past the fork); a
+    witness (`nucleus witness`) and leases for automatic promotion.
+  - **R5 — clients:** several hosts, where to send what (`target`:
+    primary, any, prefer a replica), reconnecting after a failover, a
+    commit's token waited for — in the Rust client and every driver.
+  - **R6 — management:** `nucleus cluster status`, the admin endpoint,
+    metrics (lag, slots, epochs) and alert rules.
+  - **R7 — crash and partition tests, measured:** the simulator with a
+    network of its own (lost, late and doubled messages, partitions,
+    crashes) checking that no acknowledged commit is lost in
+    synchronous mode and that a replica's every snapshot is one the
+    primary had; real processes killed; the lag and a synchronous
+    commit's cost measured.
 
 **Done when:** replicas follow the primary under load, a promotion loses no
 committed write in synchronous mode (crash and partition tests), and

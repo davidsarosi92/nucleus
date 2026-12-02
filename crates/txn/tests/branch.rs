@@ -26,6 +26,7 @@ fn opts() -> EngineOptions {
         history_time: 0,
         txn_memory: 4096, // so a large transaction spills intents
         wal_minimal: true,
+        replication: false,
     }
 }
 

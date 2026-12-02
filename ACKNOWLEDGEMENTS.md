@@ -110,6 +110,7 @@ checked against.
 - **Benchmarking method: Raasveldt, Holanda, Gubner & Mühleisen, "Fair Benchmarking Considered Difficult" (DBTest 2018); Georges, Buytaert & Eeckhout (OOPSLA 2007); Mytkowicz et al. (ASPLOS 2009); Uta et al. (NSDI 2020); Kalibera & Jones (ISMM 2013); pyperf and hyperfine** — §M14.31; §M27.
 - **YCSB's scrambled Zipfian** — LSM read workloads. §M14.28 L5.
 - **PostgreSQL's subtransactions; InnoDB's undo records by savepoint** — savepoints as an undo note per savepoint, kept per key. Issue #24.
+- **PostgreSQL's logical decoding, its reorder buffer, replication slots and `restart_lsn` (as its documentation describes them); MySQL's row-based binary log; Debezium** — replicas follow the primary's WAL decoded into commits (a spilled transaction's intents gathered until its commit), slots holding the log, where decoding starts again. Written fresh in `nucleus_txn::decode` and the WAL's hold. §M17.5 R1 (D25).
 - **PostgreSQL's sequences (`SEQ_LOG_VALS`, values logged ahead and skipped after a crash); Oracle's sequence `CACHE`** — a sequence's value outside transactions, a reservation written ahead and grown while it is fast. Issue #23.
 
 ## Compression and encodings

@@ -28,6 +28,7 @@ fn engine() -> Engine {
         // the store.
         txn_memory: 4096,
         wal_minimal: true,
+        replication: false,
     };
     Engine::open(p as Arc<dyn Platform>, Path::new("/db"), opts).unwrap()
 }

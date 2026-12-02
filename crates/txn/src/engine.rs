@@ -111,6 +111,12 @@ pub struct EngineOptions {
     /// is logged — what anything replaying the whole WAL needs (a replica,
     /// a point-in-time restore).
     pub wal_minimal: bool,
+    /// Replicas may follow this database (PLAN.md §M17.5, D25): every
+    /// write logged (`wal_minimal` off), the log kept from where each
+    /// spilling transaction began to spill and from where each replica
+    /// must read again ([`Engine::hold_log`]), so a replica can start
+    /// from a snapshot and the commits after it ([`Engine::replication_start`]).
+    pub replication: bool,
 }
 
 impl Default for EngineOptions {
@@ -128,6 +134,7 @@ impl Default for EngineOptions {
             history_time: 0,
             txn_memory: 64 << 20,
             wal_minimal: true,
+            replication: false,
         }
     }
 }
@@ -141,8 +148,8 @@ const TIME_FLOOR_EVERY: u64 = 1_000_000;
 /// branch, whoever asks (two would hand out the same timestamps).
 type Registry = Arc<Mutex<BTreeMap<u32, std::sync::Weak<Inner>>>>;
 
-struct Inner {
-    store: Arc<Store>,
+pub(crate) struct Inner {
+    pub(crate) store: Arc<Store>,
     opts: EngineOptions,
     /// Every branch's engine (PLAN.md §M14.13), shared by them all.
     branches: Registry,
@@ -175,6 +182,11 @@ struct Inner {
     /// its keys inside a span against their intents.  Changed under the
     /// commit lock.
     spilling: RwLock<BTreeMap<u64, Spans>>,
+    /// With replication: where each spilling transaction's first intents
+    /// begin in the log, and where each replica's slot must read again
+    /// from — the log held from the oldest (PLAN.md §M17.5 R1).  Changed
+    /// under the commit lock.
+    holds: Mutex<Holds>,
     /// Committed transactions with intents vacuum has not made versions
     /// yet: id → commit timestamp and the span of the intents' keys (`None`
     /// after a restart: unknown, so everywhere).  Readers resolve the
@@ -431,6 +443,31 @@ fn unlogged_limit(wal: u64) -> u64 {
 }
 
 impl Inner {
+    /// Where the log ends now, the next transaction id to spill and the
+    /// spilling ones, at one instant (under the commit lock): a decoder
+    /// past that end that holds intents of a transaction below that id and
+    /// not among them holds those of one ended without committing — a
+    /// commit's record is in the log before it stops spilling
+    /// ([`crate::decode::LogReader`]).
+    pub(crate) fn spill_horizon(&self) -> crate::decode::Horizon {
+        let _last = lock(&self.commit);
+        crate::decode::Horizon {
+            end: self.store.log_end(),
+            next: self.next_id.load(Ordering::Acquire),
+            running: read(&self.spilling).keys().copied().collect(),
+        }
+    }
+
+    /// A spilling transaction committed or ended: the log need not be
+    /// held for a replica to come any more (§M17.5 R1).
+    fn spill_ended(&self, id: u64) {
+        if self.opts.replication {
+            let mut holds = lock(&self.holds);
+            holds.spills.remove(&id);
+            self.store.hold_log(holds.oldest());
+        }
+    }
+
     /// The one checkpoint trigger (§M14.20 W4), after every write to the
     /// store: past `checkpoint_wal_bytes` of WAL since the last checkpoint,
     /// or [`unlogged_limit`] of writes without it, the checkpointer is
@@ -807,6 +844,29 @@ fn write<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The slot the log's hold after a restart stands for until the slots
+/// are given again ([`Engine::hold_log`]).
+pub const RESTORED_SLOT: u64 = 0;
+
+/// What the log is held for (§M17.5 R1).
+#[derive(Debug, Default)]
+struct Holds {
+    /// Spilling transactions: where their intents begin.
+    spills: BTreeMap<u64, nucleus_storage::Lsn>,
+    /// Replicas' slots: where each reads again from.
+    slots: BTreeMap<u64, nucleus_storage::Lsn>,
+}
+
+impl Holds {
+    fn oldest(&self) -> Option<nucleus_storage::Lsn> {
+        self.spills
+            .values()
+            .chain(self.slots.values())
+            .min()
+            .copied()
+    }
+}
+
 impl Engine {
     /// Opens (or creates) the database in `dir` and recovers it.
     pub fn open(platform: Arc<dyn Platform>, dir: &Path, opts: EngineOptions) -> Result<Self> {
@@ -824,6 +884,16 @@ impl Engine {
     ) -> Result<Self> {
         let threads = platform.parallelism();
         let id = store.info().id;
+        let mut opts = opts;
+        if opts.replication {
+            // A replica reads every write in the log (D16 is not).
+            opts.wal_minimal = false;
+        }
+        let store_hold = if opts.replication {
+            store.log_held()
+        } else {
+            None
+        };
         // A branch made at a past snapshot, not yet rolled back to it (or
         // a crash interrupted that): first of all, as its tag says.
         if store.tag() != 0 {
@@ -856,6 +926,12 @@ impl Engine {
                 recent: Mutex::new(Recent::default()),
                 next_id: AtomicU64::new(1),
                 spilling: RwLock::new(BTreeMap::new()),
+                holds: Mutex::new(Holds {
+                    spills: BTreeMap::new(),
+                    // The hold the log kept through a restart, until the
+                    // slots are given again.
+                    slots: store_hold.into_iter().map(|h| (RESTORED_SLOT, h)).collect(),
+                }),
                 unresolved: RwLock::new(BTreeMap::new()),
                 side_users: AtomicUsize::new(0),
                 begun: AtomicU64::new(0),
@@ -1245,6 +1321,80 @@ impl Engine {
         self.inner.store.wait_durable(lsn)?;
         self.inner.visible.fetch_max(ts, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Where a replica starts (PLAN.md §M17.5 R1): a snapshot `S` it
+    /// copies — every commit up to it visible — and the record of the
+    /// log `L` its reading starts at, with the commits after `S`
+    /// ([`Engine::read_commits`]`(L, S)`): no commit after `S` began to
+    /// be logged before `L` (a spilling transaction's first intents are
+    /// after it).  The log is held from `L` for `slot` until
+    /// [`hold_log`](Self::hold_log) moves or drops it.  Needs
+    /// [`EngineOptions::replication`].
+    pub fn replication_start(&self, slot: u64) -> Result<(Timestamp, nucleus_storage::Lsn)> {
+        if !self.inner.opts.replication {
+            return Err(Error::Corrupt(
+                "replicas follow a database opened for replication only",
+            ));
+        }
+        self.settle()?;
+        let last = lock(&self.inner.commit);
+        // Every commit up to `last` is logged before the log's end now —
+        // and visible once durable (a commit becomes visible after its
+        // record's sync, under no lock: wait for it).
+        let at = *last;
+        let mut holds = lock(&self.inner.holds);
+        let start = holds
+            .spills
+            .values()
+            .copied()
+            .chain([self.inner.store.log_end()])
+            .min()
+            .unwrap_or_default();
+        holds.slots.insert(slot, start);
+        self.inner.store.hold_log(holds.oldest());
+        drop(holds);
+        drop(last);
+        let lsn = self.inner.last_lsn.load(Ordering::Acquire);
+        self.inner.store.wait_durable(lsn)?;
+        self.inner.visible.fetch_max(at, Ordering::AcqRel);
+        Ok((Timestamp(at), start))
+    }
+
+    /// Holds the log for replica `slot` from `lsn` (where it must read
+    /// again from: [`crate::decode::LogReader::restart`]), or no longer (`None`); the
+    /// log is held from the oldest hold.  [`RESTORED_SLOT`] holds what the
+    /// log kept through a restart, until it is dropped.
+    pub fn hold_log(&self, slot: u64, lsn: Option<nucleus_storage::Lsn>) {
+        let mut holds = lock(&self.inner.holds);
+        match lsn {
+            Some(l) => holds.slots.insert(slot, l),
+            None => holds.slots.remove(&slot),
+        };
+        self.inner.store.hold_log(holds.oldest());
+    }
+
+    /// The first record the log still holds, and where its next goes
+    /// (§M17.5: how far behind a replica is, in bytes).
+    pub fn log_span(&self) -> (nucleus_storage::Lsn, nucleus_storage::Lsn) {
+        (self.inner.store.log_start(), self.inner.store.log_end())
+    }
+
+    /// The first record the log still holds.
+    pub fn log_start(&self) -> nucleus_storage::Lsn {
+        self.inner.store.log_start()
+    }
+
+    /// The commits after `after`, read from the log from `from`
+    /// ([`replication_start`](Self::replication_start)'s, or a reader's
+    /// [`crate::decode::LogReader::restart`] with the last commit it
+    /// gave).
+    pub fn read_commits(
+        &self,
+        from: nucleus_storage::Lsn,
+        after: Timestamp,
+    ) -> crate::decode::LogReader {
+        crate::decode::LogReader::new(&self.inner, from, after)
     }
 
     /// The snapshot of time `time` — that of the last commit at or before
@@ -3032,6 +3182,7 @@ impl Drop for Transaction {
         // them), then deleted (on a failure here, by vacuum).
         if let Some(id) = self.spilled.take() {
             write(&self.engine.spilling).remove(&id);
+            self.engine.spill_ended(id);
             self.engine.side_users.fetch_sub(1, Ordering::AcqRel);
             if let Some((lo, hi)) = self.span.take() {
                 let _ = self.engine.drop_intents(id, &lo, &hi);
@@ -3726,6 +3877,13 @@ impl Transaction {
         if self.spilled.is_none() {
             engine.side_users.fetch_add(1, Ordering::AcqRel);
             self.spilled = Some(id);
+            if engine.opts.replication {
+                // Its intents from here on: a replica starting now reads
+                // the log from here (§M17.5 R1).
+                let mut holds = lock(&engine.holds);
+                holds.spills.insert(id, engine.store.log_end());
+                engine.store.hold_log(holds.oldest());
+            }
         }
         if let (Some(lo), Some(hi)) = (self.writes.first_key(), self.writes.last_key()) {
             self.span = Some(match self.span.take() {
@@ -4024,6 +4182,7 @@ impl Transaction {
                 // its intents neither (a reader at `ts` starts after both).
                 write(&engine.unresolved).insert(id, (ts, Some(std::mem::take(&mut self.spans))));
                 write(&engine.spilling).remove(&id);
+                engine.spill_ended(id);
                 self.spilled = None; // its intents are the commit's now
             }
             let mut recent = lock(&engine.recent);

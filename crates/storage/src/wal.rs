@@ -141,6 +141,12 @@ pub struct Wal {
     state: Mutex<State>,
     /// Serialises `fsync`s; holds the LSN known durable.
     durable: Mutex<Lsn>,
+    /// Woken when `durable` moves ([`Wal::wait_durable`]).
+    synced: std::sync::Condvar,
+    /// The first record a reader still needs ([`Wal::hold`]): segments
+    /// holding it or later records are not dropped; and what the hold
+    /// file says, so it is written when it changes.
+    hold: Mutex<(Option<Lsn>, Option<Lsn>)>,
     /// The key its records are sealed under, if it is encrypted — and,
     /// while the data file's pages are sealed again under a new key, the
     /// one before, a record opened under either (PLAN.md §M14.30 K3f).
@@ -155,6 +161,54 @@ impl std::fmt::Debug for Wal {
             .field("end", &self.end())
             .finish_non_exhaustive()
     }
+}
+
+/// The file keeping a [`Wal::hold`] across a restart, in the log's
+/// directory: the LSN (8 bytes) and its CRC-32C, written at a
+/// checkpoint's truncation, before anything is dropped.
+const HOLD_FILE: &str = "hold";
+
+/// The hold the log's directory keeps, if any.
+fn read_hold(fs: &dyn nucleus_platform::FileSystem, dir: &Path) -> Result<Option<Lsn>> {
+    let path = dir.join(HOLD_FILE);
+    if !fs.exists(&path)? {
+        return Ok(None);
+    }
+    let f = fs.open(&path, OpenMode::ReadOnly)?;
+    let mut b = [0u8; 12];
+    f.read_exact_at(&mut b, 0)?;
+    let (lsn, sum) = b.split_at(8);
+    if crc32c(lsn).to_le_bytes() != sum {
+        return Err(corrupt("the log's hold file fails its checksum"));
+    }
+    Ok(Some(u64::from_le_bytes(lsn.try_into().unwrap())))
+}
+
+/// Writes (or, `None`, removes) the hold file, durably.
+fn write_hold(fs: &dyn nucleus_platform::FileSystem, dir: &Path, hold: Option<Lsn>) -> Result<()> {
+    let path = dir.join(HOLD_FILE);
+    match hold {
+        None => {
+            if fs.exists(&path)? {
+                fs.remove_file(&path)?;
+            }
+        }
+        Some(lsn) => {
+            let tmp = dir.join("hold.tmp");
+            if fs.exists(&tmp)? {
+                fs.remove_file(&tmp)?;
+            }
+            let f = fs.open(&tmp, OpenMode::CreateNew)?;
+            let mut b = lsn.to_le_bytes().to_vec();
+            b.extend_from_slice(&crc32c(&b).to_le_bytes());
+            f.write_all_at(&b, 0)?;
+            f.sync()?;
+            drop(f);
+            fs.rename(&tmp, &path)?;
+        }
+    }
+    fs.sync_dir(dir)?;
+    Ok(())
 }
 
 fn segment_name(start: Lsn) -> String {
@@ -232,7 +286,10 @@ impl Wal {
             }
         }
         starts.sort_unstable();
-        if let Some(keep) = starts.iter().rposition(|&s| s <= from)
+        // A reader's hold keeps what it has not read (§M17.5 R1).
+        let held = read_hold(fs, dir)?;
+        let keep_from = held.map_or(from, |h| h.min(from));
+        if let Some(keep) = starts.iter().rposition(|&s| s <= keep_from)
             && keep > 0
         {
             for &start in &starts[..keep] {
@@ -296,6 +353,8 @@ impl Wal {
                 spares,
             }),
             durable: Mutex::new(end),
+            synced: std::sync::Condvar::new(),
+            hold: Mutex::new((held, held)),
             cipher: std::sync::RwLock::new(cipher.map(Arc::new)),
         };
         if wal.lock().segments.is_empty() {
@@ -468,7 +527,87 @@ impl Wal {
         }
         crate::metrics::WAL_SYNCS.inc();
         *durable = end;
+        self.synced.notify_all();
         Ok(())
+    }
+
+    /// Waits until the durable LSN is past `lsn`, at most `timeout`;
+    /// returns it (PLAN.md §M17.5 R1: a reader following the log).
+    pub fn wait_durable(&self, lsn: Lsn, timeout: std::time::Duration) -> Lsn {
+        let durable = self.durable.lock().unwrap_or_else(|e| e.into_inner());
+        let (durable, _) = self
+            .synced
+            .wait_timeout_while(durable, timeout, |d| *d <= lsn)
+            .unwrap_or_else(|e| e.into_inner());
+        *durable
+    }
+
+    /// Keeps the segments holding records at or after `lsn` (`None`: as
+    /// a checkpoint drops them): a reader that has not read them yet —
+    /// a replica's slot (PLAN.md §M17.5 R1; PostgreSQL's replication
+    /// slots).  The segment being written is always kept.
+    pub fn hold(&self, lsn: Option<Lsn>) {
+        self.hold.lock().unwrap_or_else(|e| e.into_inner()).0 = lsn;
+    }
+
+    /// The LSN [`hold`](Self::hold) keeps from, if any — after a restart,
+    /// the one the last checkpoint kept (its file).
+    pub fn held(&self) -> Option<Lsn> {
+        self.hold.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Calls `f(lsn, next, payload)` for each record — its LSN, the one
+    /// after it, its payload — from `from` (a record
+    /// boundary) up to `until` (the durable LSN at most: a record past it
+    /// may still be lost), in order, while `f` returns `true`; returns
+    /// the LSN after the last record read.  The log is read beside its
+    /// writer and its checkpoints: the segments read must be held
+    /// ([`hold`](Self::hold)), or a checkpoint may drop them —
+    /// [`Error::Corrupt`] if `from` is no longer in the log.
+    pub fn read(
+        &self,
+        from: Lsn,
+        until: Lsn,
+        mut f: impl FnMut(Lsn, Lsn, &[u8]) -> Result<bool>,
+    ) -> Result<Lsn> {
+        let until = until.min(self.durable());
+        let segments: Vec<(Lsn, Arc<dyn File>)> = {
+            let s = self.lock();
+            s.segments
+                .iter()
+                .map(|g| (g.start, Arc::clone(&g.file)))
+                .collect()
+        };
+        if segments.first().is_none_or(|g| from < g.0) {
+            return Err(corrupt("the log no longer holds the records asked for"));
+        }
+        let keys = self.keys();
+        let form = Form {
+            cipher: keys.as_deref(),
+        };
+        let mut at = from;
+        let mut i = segments.iter().rposition(|g| g.0 <= from).unwrap_or(0);
+        while at < until {
+            let (start, file) = &segments[i];
+            let len = file.size()?;
+            match record(file.as_ref(), *start, at - start, len, form)? {
+                Some(payload) => {
+                    let next = at + form.header() + payload.len() as u64;
+                    if next > until {
+                        break;
+                    }
+                    if !f(at, next, &payload)? {
+                        return Ok(next);
+                    }
+                    at = next;
+                }
+                None => match segments.get(i + 1) {
+                    Some((next, _)) if *next == at => i += 1,
+                    _ => return Err(corrupt("a durable record of the log cannot be read")),
+                },
+            }
+        }
+        Ok(at)
     }
 
     /// The LSN known durable.
@@ -575,6 +714,16 @@ impl Wal {
 
     fn truncate(&self, lsn: Lsn, zeroed: bool) -> Result<u64> {
         let fs = self.platform.fs();
+        // The hold, durable before anything it keeps could be dropped: a
+        // restart keeps it too.
+        let lsn = {
+            let mut hold = self.hold.lock().unwrap_or_else(|e| e.into_inner());
+            if hold.0 != hold.1 {
+                write_hold(fs, &self.dir, hold.0)?;
+                hold.1 = hold.0;
+            }
+            hold.0.map_or(lsn, |h| h.min(lsn))
+        };
         // The segment holding `lsn` may be new, its directory entry not yet
         // durable: it must be before any older one leaves, or a crash could
         // keep an older segment and lose it — a log ending before the

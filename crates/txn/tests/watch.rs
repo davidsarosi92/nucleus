@@ -75,6 +75,7 @@ fn spilled_writes_into_a_watched_range_count() {
         history_time: 0,
         txn_memory: 2048,
         wal_minimal: true,
+        replication: false,
     });
     e.watch(b"c", b"d");
     let at = e.begin().read_ts();

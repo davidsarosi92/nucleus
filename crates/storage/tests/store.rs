@@ -1400,3 +1400,128 @@ fn a_rekeying_rewrites_key_tails_now_and_on_replay() {
         store.read().unwrap().check().unwrap();
     }
 }
+
+/// A reader of the log beside its writer (PLAN.md §M17.5 R1): every
+/// batch read back in order, decoded as written, across segments and
+/// checkpoints — the segments it has not read held, recycled or not, in
+/// the clear and encrypted; past a checkpoint without a hold, refused.
+#[test]
+fn a_reader_follows_the_log_through_checkpoints_while_it_holds_it() {
+    for (in_place, seed) in [(true, 1), (false, 2), (true, 3), (false, 4)] {
+        let _clear = encrypt_if_odd(seed);
+        let p = sim(seed);
+        p.sim_fs().set_writes_in_place(in_place);
+        let (store, _) = open(&p).unwrap();
+        let rng = SplitMix64::new(seed);
+        let mut written = Vec::new();
+        let mut read = Vec::new();
+        let mut at = store.log_start();
+        store.hold_log(Some(at));
+        for round in 0..6 {
+            for _ in 0..40 {
+                let b = random_batch(&rng, written.len() as u64 + 1);
+                store.commit(&b).unwrap();
+                written.push(b);
+            }
+            store.checkpoint().unwrap();
+            // Every other round the reader catches up, a few records at
+            // a time, then moves its hold.
+            if round % 2 == 1 {
+                loop {
+                    let mut n = 0;
+                    let next = store
+                        .read_log(at, store.log_durable(), |_, _, payload| {
+                            let l = nucleus_storage::decode_logged(payload).unwrap();
+                            read.push(Batch {
+                                meta: l.meta,
+                                ops: l.ops,
+                            });
+                            n += 1;
+                            Ok(n < 7)
+                        })
+                        .unwrap();
+                    if next == at {
+                        break;
+                    }
+                    at = next;
+                }
+                assert_eq!(at, store.log_durable());
+                store.hold_log(Some(at));
+            }
+        }
+        assert_eq!(read, written, "seed {seed}");
+        // A reader that let go: the next checkpoint drops what it had not
+        // read, and reading there is refused.
+        store.hold_log(None);
+        let from = store.log_durable();
+        for _ in 0..80 {
+            let b = random_batch(&rng, written.len() as u64 + 1);
+            store.commit(&b).unwrap();
+            written.push(b);
+        }
+        store.checkpoint().unwrap();
+        assert!(store.log_start() > from);
+        assert!(matches!(
+            store.read_log(from, store.log_durable(), |_, _, _| Ok(true)),
+            Err(Error::Corrupt { .. })
+        ));
+        // Nothing past the durable end is read; waiting for it returns at
+        // once when it has moved, and after the time otherwise.
+        let end = store.log_durable();
+        assert_eq!(
+            store.wait_log(end - 1, std::time::Duration::from_secs(5)),
+            end
+        );
+        assert_eq!(
+            store.wait_log(end, std::time::Duration::from_millis(1)),
+            end
+        );
+    }
+}
+
+/// A hold kept across a restart (and a crash): the log a reader had not
+/// read is still there for it after the store reopens and checkpoints;
+/// let go, it goes with the next checkpoint.
+#[test]
+fn a_hold_outlives_a_restart() {
+    let p = sim(5);
+    let (store, _) = open(&p).unwrap();
+    let rng = SplitMix64::new(5);
+    let mut written = Vec::new();
+    for _ in 0..30 {
+        let b = random_batch(&rng, written.len() as u64 + 1);
+        store.commit(&b).unwrap();
+        written.push(b);
+    }
+    let from = store.log_start();
+    store.hold_log(Some(from));
+    store.checkpoint().unwrap();
+    for _ in 0..30 {
+        let b = random_batch(&rng, written.len() as u64 + 1);
+        store.commit(&b).unwrap();
+        written.push(b);
+    }
+    drop(store);
+    p.sim_fs().crash();
+    let (store, rec) = open(&p).unwrap();
+    assert!(rec.replayed > 0);
+    store.checkpoint().unwrap();
+    let mut read = Vec::new();
+    store
+        .read_log(from, store.log_durable(), |_, _, payload| {
+            let l = nucleus_storage::decode_logged(payload).unwrap();
+            read.push(Batch {
+                meta: l.meta,
+                ops: l.ops,
+            });
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(read, written);
+    store.hold_log(None);
+    store.checkpoint().unwrap();
+    assert!(store.log_start() > from);
+    drop(store);
+    let (store, _) = open(&p).unwrap();
+    assert!(store.log_start() > from);
+}

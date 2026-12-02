@@ -258,6 +258,39 @@ struct Decoded {
     rekeying: Option<Rekeying>,
 }
 
+/// A batch as the log holds it, for a reader of the log
+/// ([`Store::read_log`], [`decode_logged`]; PLAN.md §M17.5 R1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Logged {
+    /// Its meta.
+    pub meta: u64,
+    /// Its puts and deletes, in order.
+    pub ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// Its deferred puts (logged, kept out of the tree a while).
+    pub deferred: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The ranges it covered ([`Store::write_covering`]): their entries
+    /// no op names may have been left out of the tree too.
+    pub covered: Vec<(Vec<u8>, Vec<u8>)>,
+    /// It rewrote keys in place ([`Store::write_rekeying`]).
+    pub rekeyed: bool,
+    /// It moved values ([`Store::write_moving`]): its ops at these
+    /// indexes take their values from these keys, as the tree held them.
+    pub moves: Vec<(usize, Vec<u8>)>,
+}
+
+/// A record of the log, decoded.
+pub fn decode_logged(payload: &[u8]) -> Result<Logged> {
+    let d = Batch::decode_full(payload)?;
+    Ok(Logged {
+        meta: d.batch.meta,
+        ops: d.batch.ops,
+        deferred: d.deferred,
+        covered: d.covered,
+        rekeyed: d.rekeying.is_some(),
+        moves: d.moves,
+    })
+}
+
 /// Keys rewritten in place by a batch ([`Store::write_rekeying`]): in each
 /// range `[start, end)` (`None`: the end), each key that ends with one of
 /// the tails' old ends, to end with its new one, its value kept.
@@ -1774,6 +1807,62 @@ impl Store {
     pub fn wait_durable(&self, lsn: Lsn) -> Result<()> {
         self.check()?;
         self.b.wal.sync_to(lsn).inspect_err(|_| self.poison())
+    }
+
+    /// The first record this branch's log still holds (PLAN.md §M17.5
+    /// R1: a reader of the log).
+    pub fn log_start(&self) -> Lsn {
+        self.b.wal.start()
+    }
+
+    /// Where the log's next record goes.
+    pub fn log_end(&self) -> Lsn {
+        self.b.wal.end()
+    }
+
+    /// The LSN the log is held from ([`Store::hold_log`]; after a
+    /// restart, the hold the last checkpoint kept).
+    pub fn log_held(&self) -> Option<Lsn> {
+        self.b.wal.held()
+    }
+
+    /// The log's end known durable: a reader reads up to it.
+    pub fn log_durable(&self) -> Lsn {
+        self.b.wal.durable()
+    }
+
+    /// Where the last checkpoint left the log: recovery replays from it.
+    pub fn checkpoint_lsn(&self) -> Lsn {
+        self.b.checkpoint_lsn.load(Ordering::Acquire)
+    }
+
+    /// Waits, at most `timeout`, for the log's durable end to pass `lsn`;
+    /// returns it.
+    pub fn wait_log(&self, lsn: Lsn, timeout: std::time::Duration) -> Lsn {
+        self.b.wal.wait_durable(lsn, timeout)
+    }
+
+    /// Keeps this branch's log from `lsn` on through checkpoints (`None`:
+    /// no longer): [`Wal::hold`].
+    pub fn hold_log(&self, lsn: Option<Lsn>) {
+        self.b.wal.hold(lsn)
+    }
+
+    /// Reads this branch's log from `from` (a record boundary the log
+    /// still holds) to `until` (at most its durable end): `f(lsn, next,
+    /// payload)` for each record while it returns `true`
+    /// ([`decode_logged`] reads a payload); the LSN after the last record
+    /// read.  [`Wal::read`].
+    pub fn read_log(
+        &self,
+        from: Lsn,
+        until: Lsn,
+        mut f: impl FnMut(Lsn, Lsn, &[u8]) -> Result<bool>,
+    ) -> Result<Lsn> {
+        self.check()?;
+        self.b
+            .wal
+            .read(from, until, |lsn, next, payload| f(lsn, next, payload))
     }
 
     /// [`Store::write`] then [`Store::wait_durable`].

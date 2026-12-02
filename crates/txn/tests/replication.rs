@@ -1,0 +1,400 @@
+//! The log decoded into commits (PLAN.md §M17.5 R1): under random work —
+//! small and spilling transactions, savepoints rolled back, aborts,
+//! deletes, the vacuum, checkpoints, a restart — the commits read from
+//! the log are exactly what each commit wrote, in order; a reader
+//! starting where `replication_start` says, while a large transaction
+//! spills, gets every commit after its snapshot and nothing before; one
+//! that stops and starts again from its restart point loses nothing.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nucleus_platform::sim::SimPlatform;
+use nucleus_platform::{Platform, Rng, SplitMix64};
+use nucleus_storage::StoreOptions;
+use nucleus_txn::decode::{Commit, Read};
+use nucleus_txn::{Engine, EngineOptions, Timestamp};
+
+fn opts() -> EngineOptions {
+    EngineOptions {
+        store: StoreOptions {
+            cache_pages: 64,
+            wal_segment_size: 1 << 14,
+            ..Default::default()
+        },
+        checkpoint_wal_bytes: 1 << 16,
+        history: 0,
+        history_time: 0,
+        // A few dozen writes spill.
+        txn_memory: 2048,
+        wal_minimal: true,
+        replication: true,
+    }
+}
+
+fn open(p: &Arc<SimPlatform>) -> Engine {
+    Engine::open(Arc::clone(p) as Arc<dyn Platform>, Path::new("/db"), opts()).unwrap()
+}
+
+type Writes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+/// One random transaction: committed (what it wrote, by key, last write
+/// winning), or not.
+fn transaction(e: &Engine, rng: &SplitMix64, n: usize) -> Option<(Timestamp, Writes)> {
+    let mut t = e.begin();
+    let mut writes = Writes::new();
+    let big = rng.below(6) == 0;
+    let count = if big {
+        60 + rng.below(200) as usize
+    } else {
+        1 + rng.below(5) as usize
+    };
+    let mut saved: Option<Writes> = None;
+    for i in 0..count {
+        let k = format!("k{:04}", rng.below(300)).into_bytes();
+        if rng.below(5) == 0 {
+            t.delete(&k).unwrap();
+            writes.insert(k, None);
+        } else {
+            let v = format!("v{n}.{i}").into_bytes();
+            t.put(&k, &v).unwrap();
+            writes.insert(k, Some(v));
+        }
+        // A savepoint now and then, rolled back or released.
+        if saved.is_none() && rng.below(40) == 0 {
+            t.savepoint().unwrap();
+            saved = Some(writes.clone());
+        } else if saved.is_some() && rng.below(20) == 0 {
+            if rng.below(2) == 0 {
+                t.rollback_to_savepoint().unwrap();
+                writes = saved.take().unwrap();
+            } else {
+                t.release_savepoint();
+                saved = None;
+            }
+        }
+    }
+    if rng.below(8) == 0 {
+        t.rollback();
+        return None;
+    }
+    match t.commit() {
+        Ok(ts) => Some((ts, writes)),
+        Err(nucleus_txn::Error::Conflict { .. }) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Every commit there is to read now.
+fn drain(r: &mut nucleus_txn::decode::LogReader) -> Vec<Read> {
+    let mut all = Vec::new();
+    loop {
+        let got = r.next(7, Duration::from_millis(1)).unwrap();
+        if got.is_empty() {
+            return all;
+        }
+        all.extend(got);
+    }
+}
+
+fn commits(reads: &[Read]) -> Vec<(Timestamp, Writes)> {
+    reads
+        .iter()
+        .map(|r| {
+            let Commit { ts, writes, .. } = &r.commit;
+            (*ts, writes.iter().cloned().collect())
+        })
+        .collect()
+}
+
+#[test]
+fn the_log_decodes_into_what_each_commit_wrote() {
+    for seed in 1..=12 {
+        let p = Arc::new(SimPlatform::new(seed));
+        let rng = SplitMix64::new(seed);
+        let e = open(&p);
+        let (start_ts, start_lsn) = e.replication_start(1).unwrap();
+        let mut expected = Vec::new();
+        let mut reader = e.read_commits(start_lsn, start_ts);
+        let mut read = Vec::new();
+        for n in 0..120 {
+            if let Some(c) = transaction(&e, &rng, n) {
+                expected.push(c);
+            }
+            match rng.below(20) {
+                0 => {
+                    e.vacuum().unwrap();
+                }
+                1 => e.checkpoint().unwrap(),
+                2 => {
+                    // The reader catches up and moves its hold.
+                    read.extend(drain(&mut reader));
+                    e.hold_log(1, Some(reader.restart()));
+                }
+                _ => {}
+            }
+        }
+        read.extend(drain(&mut reader));
+        assert_eq!(commits(&read), expected, "seed {seed}");
+        // Every commit's timestamp one past the one before.
+        for w in read.windows(2) {
+            assert_eq!(u64::from(w[1].commit.ts), u64::from(w[0].commit.ts) + 1);
+        }
+    }
+}
+
+/// A replica starting while a large transaction spills: its snapshot,
+/// then every commit after it — the large one's intents logged before
+/// the start included.
+#[test]
+fn a_reader_starting_mid_transaction_gets_every_commit_after_its_snapshot() {
+    for seed in 1..=8 {
+        let p = Arc::new(SimPlatform::new(seed));
+        let rng = SplitMix64::new(seed);
+        let e = open(&p);
+        let mut expected = Vec::new();
+        for n in 0..30 {
+            if let Some(c) = transaction(&e, &rng, n) {
+                expected.push(c);
+            }
+        }
+        e.checkpoint().unwrap();
+        // A large transaction spills, then the replica starts.
+        let mut big = e.begin();
+        let mut big_writes = Writes::new();
+        for i in 0..150 {
+            let k = format!("big{i:04}").into_bytes();
+            let v = format!("b{i}").into_bytes();
+            big.put(&k, &v).unwrap();
+            big_writes.insert(k, Some(v));
+        }
+        assert!(e.intent_count().unwrap() > 0, "it spilled");
+        // Checkpoints while it spills, the log moving well past its
+        // intents' segments: they are kept for a replica to come.
+        for n in 100..110 {
+            let mut t = e.begin();
+            for i in 0..40 {
+                t.put(format!("fill{n}.{i}").as_bytes(), &[n as u8; 200])
+                    .unwrap();
+            }
+            t.commit().unwrap();
+            e.checkpoint().unwrap();
+        }
+        let (snapshot, from) = e.replication_start(1).unwrap();
+        // What the replica copies: the snapshot.
+        let copied: BTreeMap<Vec<u8>, Vec<u8>> = e
+            .begin_with(nucleus_txn::TxnOptions {
+                at: Some(snapshot),
+                read_only: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .scan(Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        // More commits, checkpoints dropping what they can, then the
+        // large one commits.
+        let mut after = Vec::new();
+        for n in 30..60 {
+            if let Some(c) = transaction(&e, &rng, n) {
+                after.push(c);
+            }
+            if n % 10 == 0 {
+                e.checkpoint().unwrap();
+            }
+        }
+        for i in 150..200 {
+            let k = format!("big{i:04}").into_bytes();
+            let v = format!("b{i}").into_bytes();
+            big.put(&k, &v).unwrap();
+            big_writes.insert(k, Some(v));
+        }
+        let ts = big.commit().unwrap();
+        after.push((ts, big_writes));
+        e.checkpoint().unwrap();
+        let mut reader = e.read_commits(from, snapshot);
+        let read = drain(&mut reader);
+        assert_eq!(commits(&read), after, "seed {seed}");
+        // The snapshot and the commits after it make the database now.
+        let mut replica = copied;
+        for (_, writes) in commits(&read) {
+            for (k, v) in writes {
+                match v {
+                    Some(v) => replica.insert(k, v),
+                    None => replica.remove(&k),
+                };
+            }
+        }
+        let now: BTreeMap<Vec<u8>, Vec<u8>> = e
+            .begin()
+            .scan(Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(replica, now, "seed {seed}");
+        let _ = expected;
+    }
+}
+
+/// A reader that stops after any commit and starts again from that
+/// commit's restart point — with the primary restarted between — reads
+/// the same commits as one that never stopped.
+#[test]
+fn a_reader_starting_again_from_its_restart_point_loses_nothing() {
+    for seed in 1..=8 {
+        let p = Arc::new(SimPlatform::new(seed));
+        let rng = SplitMix64::new(seed);
+        let mut e = open(&p);
+        let (s, l) = e.replication_start(1).unwrap();
+        let mut expected = Vec::new();
+        let mut reader = e.read_commits(l, s);
+        let mut read: Vec<Read> = Vec::new();
+        // A large transaction spilling across the reader's stops (not
+        // across the primary's restarts, which end it).
+        let mut big: Option<(nucleus_txn::Transaction, Writes)> = None;
+        let mut bigs = 0;
+        let mut stops_mid_spill = 0;
+        for n in 0..150 {
+            if let Some(c) = transaction(&e, &rng, n) {
+                expected.push(c);
+            }
+            if big.is_none() && rng.below(15) == 0 {
+                big = Some((e.begin(), Writes::new()));
+            }
+            if let Some((t, w)) = &mut big {
+                // Keys of its own each round: what it wrote before a stop
+                // is only in intents logged before it.
+                for i in 0..80 {
+                    let k = format!("big{bigs}.{n:03}.{i:03}").into_bytes();
+                    let v = format!("b{n}").into_bytes();
+                    t.put(&k, &v).unwrap();
+                    w.insert(k, Some(v));
+                }
+                if rng.below(6) == 0 {
+                    let (t, w) = big.take().unwrap();
+                    expected.push((t.commit().unwrap(), w));
+                    bigs += 1;
+                }
+            }
+            if n % 7 == 0 {
+                e.checkpoint().unwrap();
+            }
+            if rng.below(10) == 0 {
+                // Stop after some commit read, hold from its restart, and
+                // maybe restart the primary too.
+                if big.is_some() && e.intent_count().unwrap() > 0 {
+                    stops_mid_spill += 1;
+                }
+                read.extend(drain(&mut reader));
+                let (ts, restart) = read.last().map_or((s, l), |r| (r.commit.ts, r.restart));
+                e.hold_log(1, Some(restart));
+                if rng.below(3) == 0 && big.is_none() {
+                    drop(reader);
+                    drop(e);
+                    e = open(&p);
+                    // The slot given again.
+                    e.hold_log(1, Some(restart));
+                    e.hold_log(nucleus_txn::RESTORED_SLOT, None);
+                }
+                reader = e.read_commits(restart, ts);
+            }
+        }
+        if let Some((t, w)) = big.take() {
+            expected.push((t.commit().unwrap(), w));
+        }
+        read.extend(drain(&mut reader));
+        assert_eq!(commits(&read), expected, "seed {seed}");
+        assert!(bigs > 0, "seed {seed}: a large transaction across stops");
+        assert!(stops_mid_spill > 0, "seed {seed}: a stop while one spilled");
+    }
+}
+
+/// A large transaction cut short by a crash leaves intents no commit
+/// claims and only a vacuum deletes: the reader drops them once past where
+/// it no longer ran, and holds the log from them no longer — while one
+/// that began to spill after it looked keeps its own.
+#[test]
+fn a_transaction_cut_short_by_a_crash_is_held_no_longer() {
+    let big = |e: &Engine, name: &str, writes: &mut Writes| {
+        let mut t = e.begin();
+        for i in 0..100 {
+            let k = format!("{name}{i:03}").into_bytes();
+            t.put(&k, b"x").unwrap();
+            writes.insert(k, Some(b"x".to_vec()));
+        }
+        t
+    };
+    let small = |e: &Engine, n: usize| {
+        let k = format!("k{n}").into_bytes();
+        let mut c = e.begin();
+        c.put(&k, b"v").unwrap();
+        (
+            c.commit().unwrap(),
+            Writes::from([(k, Some(b"v".to_vec()))]),
+        )
+    };
+    for seed in 1..=4 {
+        let p = Arc::new(SimPlatform::new(seed));
+        let rng = SplitMix64::new(seed);
+        let e = open(&p);
+        let (s, l) = e.replication_start(1).unwrap();
+        let mut reader = e.read_commits(l, s);
+        let mut expected = Vec::new();
+        let mut read = Vec::new();
+        std::mem::forget(big(&e, "lost", &mut Writes::new()));
+        // Commits after it make its intents durable.
+        for n in 0..5 {
+            expected.push(small(&e, n));
+        }
+        read.extend(drain(&mut reader));
+        assert!(reader.decoder().pending().count() > 0, "held while it runs");
+        let last = read.last().unwrap();
+        let (restart, ts) = (last.restart, last.commit.ts);
+        assert!(restart < last.end, "read again from its intents");
+        drop(reader);
+        drop(e);
+        p.sim_fs().crash();
+        let e = open(&p);
+        e.hold_log(1, Some(restart));
+        e.hold_log(nucleus_txn::RESTORED_SLOT, None);
+        let mut reader = e.read_commits(restart, ts);
+        // One spills (its intents not yet durable) as the reader reads the
+        // lost one's: it looks while the log runs past where it is ...
+        let (mut a_writes, mut b_writes) = (Writes::new(), Writes::new());
+        let a = big(&e, "a", &mut a_writes);
+        read.extend(drain(&mut reader));
+        // ... and another begins to spill after that: read in the same
+        // pass as where it looked, it is no ended one's.
+        let b = big(&e, "b", &mut b_writes);
+        expected.push(small(&e, 100));
+        read.extend(drain(&mut reader));
+        expected.push((b.commit().unwrap(), b_writes));
+        expected.push((a.commit().unwrap(), a_writes));
+        // No vacuum: only the reader lets the lost one go.
+        for n in 0..40 {
+            if let Some(c) = transaction(&e, &rng, n) {
+                expected.push(c);
+            }
+            if n % 10 == 0 {
+                e.checkpoint().unwrap();
+            }
+            read.extend(drain(&mut reader));
+            e.hold_log(1, Some(reader.restart()));
+        }
+        read.extend(drain(&mut reader));
+        assert_eq!(reader.decoder().pending().count(), 0, "seed {seed}");
+        assert_eq!(reader.restart(), reader.at(), "seed {seed}");
+        e.checkpoint().unwrap();
+        assert!(e.log_start() > restart, "seed {seed}: the log let go");
+        // The vacuum's deletes of them later: nothing.
+        e.vacuum().unwrap();
+        expected.push(small(&e, 200));
+        read.extend(drain(&mut reader));
+        assert_eq!(commits(&read), expected, "seed {seed}");
+        assert_eq!(reader.decoder().pending().count(), 0, "seed {seed}");
+    }
+}
