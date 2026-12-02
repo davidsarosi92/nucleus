@@ -376,6 +376,43 @@ fn serve(
 
     loop {
         let (kind, body) = read_message(&mut input)?;
+        if kind == nucleus_wire::kind::VOTE || kind == nucleus_wire::kind::LEASE {
+            // Another member of the cluster (PLAN.md §M17.5 R4c).
+            let refused = if version < 11 {
+                Some(protocol("a cluster needs protocol version 11"))
+            } else if !session.who().superuser {
+                Some(nucleus_sql::access::denied(
+                    "a cluster's member needs a superuser",
+                ))
+            } else if config.cluster.is_none() {
+                Some(Error {
+                    code: "55000",
+                    message: "this server is no cluster's member".into(),
+                    hint: Some("start it with --cluster".into()),
+                })
+            } else {
+                None
+            };
+            match (refused, &config.cluster) {
+                (None, Some(member)) => match nucleus_wire::cluster::decode(kind, &body) {
+                    Ok(Some(req)) => {
+                        let reply = member.answer(&req);
+                        out.write_all(&nucleus_wire::frame(
+                            nucleus_wire::kind::CLUSTER_REPLY,
+                            &nucleus_wire::cluster::reply_body(reply),
+                        ))?;
+                    }
+                    _ => out.write_all(&error_msg(
+                        &protocol("a malformed cluster request"),
+                        version,
+                    ))?,
+                },
+                (Some(e), _) => out.write_all(&error_msg(&e, version))?,
+                (None, None) => out.write_all(&error_msg(&protocol("no cluster"), version))?,
+            }
+            out.flush()?;
+            continue;
+        }
         if kind == nucleus_wire::kind::REPLICATE {
             // The connection becomes a replica's stream (PLAN.md §M17.5).
             let refused = if version < 11 {

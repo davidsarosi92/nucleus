@@ -99,6 +99,12 @@ pub mod kind {
     pub const HEARTBEAT: u8 = b'h';
     /// What the replica has applied and made durable (client).
     pub const APPLIED: u8 = b'p';
+    /// A cluster member asks for a vote (version 11, §M17.5 R4c).
+    pub const VOTE: u8 = b'V';
+    /// A primary asks for its lease (version 11, §M17.5 R4c).
+    pub const LEASE: u8 = b'U';
+    /// A member's answer to `V` or `U`.
+    pub const CLUSTER_REPLY: u8 = b'v';
 }
 
 /// Value and type tags.
@@ -719,6 +725,151 @@ mod tests {
         assert_eq!(columnar::width(tag::NUMERIC, None), 17);
         assert_eq!(columnar::width(tag::EXT, Some("uuid")), 16);
         assert_eq!(columnar::width(tag::TEXT, None), 0);
+    }
+}
+
+/// The messages between a cluster's members (PLAN.md §M17.5 R4c, DOCS
+/// §10): votes for a new primary and a primary's lease.
+pub mod cluster {
+    use super::{Malformed, Reader, kind, put};
+
+    /// What a member asks another.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Request {
+        /// A vote for `candidate` as the primary of `epoch`.
+        Vote {
+            /// The database's identity.
+            system: u64,
+            /// The epoch it stands for.
+            epoch: u64,
+            /// Its name.
+            candidate: String,
+            /// Its last commit.
+            applied: u64,
+            /// Only asking whether it would get it (Raft's pre-vote):
+            /// nothing is kept.
+            pre: bool,
+        },
+        /// The lease of the primary of `epoch`.
+        Lease {
+            /// The database's identity.
+            system: u64,
+            /// The primary's epoch.
+            epoch: u64,
+            /// Its name.
+            primary: String,
+        },
+    }
+
+    /// A member's answer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Reply {
+        /// Yes or no.
+        pub granted: bool,
+        /// The newest epoch the member knows.
+        pub epoch: u64,
+    }
+
+    /// A request's kind and body.
+    pub fn encode(r: &Request) -> (u8, Vec<u8>) {
+        let mut out = Vec::new();
+        match r {
+            Request::Vote {
+                system,
+                epoch,
+                candidate,
+                applied,
+                pre,
+            } => {
+                put::u64(&mut out, *system);
+                put::u64(&mut out, *epoch);
+                put::str(&mut out, candidate);
+                put::u64(&mut out, *applied);
+                out.push(u8::from(*pre));
+                (kind::VOTE, out)
+            }
+            Request::Lease {
+                system,
+                epoch,
+                primary,
+            } => {
+                put::u64(&mut out, *system);
+                put::u64(&mut out, *epoch);
+                put::str(&mut out, primary);
+                (kind::LEASE, out)
+            }
+        }
+    }
+
+    /// The request a frame holds; `None` for another kind.
+    pub fn decode(k: u8, body: &[u8]) -> Result<Option<Request>, Malformed> {
+        let mut r = Reader::new(body);
+        let req = match k {
+            kind::VOTE => Request::Vote {
+                system: r.u64()?,
+                epoch: r.u64()?,
+                candidate: r.str()?,
+                applied: r.u64()?,
+                pre: r.u8()? == 1,
+            },
+            kind::LEASE => Request::Lease {
+                system: r.u64()?,
+                epoch: r.u64()?,
+                primary: r.str()?,
+            },
+            _ => return Ok(None),
+        };
+        if !r.is_empty() {
+            return Err(Malformed("a cluster request longer than its fields"));
+        }
+        Ok(Some(req))
+    }
+
+    /// The body of a [`kind::CLUSTER_REPLY`].
+    pub fn reply_body(r: Reply) -> Vec<u8> {
+        let mut out = vec![u8::from(r.granted)];
+        put::u64(&mut out, r.epoch);
+        out
+    }
+
+    /// A [`kind::CLUSTER_REPLY`]'s answer.
+    pub fn read_reply(body: &[u8]) -> Result<Reply, Malformed> {
+        let mut r = Reader::new(body);
+        let granted = r.u8()? == 1;
+        let epoch = r.u64()?;
+        Ok(Reply { granted, epoch })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn requests_round_trip() {
+            for req in [
+                Request::Vote {
+                    system: 1,
+                    epoch: 2,
+                    candidate: "b".into(),
+                    applied: 3,
+                    pre: true,
+                },
+                Request::Lease {
+                    system: 4,
+                    epoch: 5,
+                    primary: "p".into(),
+                },
+            ] {
+                let (k, b) = encode(&req);
+                assert_eq!(decode(k, &b).unwrap(), Some(req));
+                assert!(decode(k, &b[..b.len() - 1]).is_err());
+            }
+            let r = Reply {
+                granted: true,
+                epoch: 7,
+            };
+            assert_eq!(read_reply(&reply_body(r)).unwrap(), r);
+        }
     }
 }
 

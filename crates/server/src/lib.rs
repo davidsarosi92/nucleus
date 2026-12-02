@@ -12,6 +12,7 @@
 //!   front ends negotiate it ([`transport`]).
 
 pub mod backups;
+pub mod cluster;
 mod columnar;
 pub mod keyfile;
 pub mod keyring;
@@ -359,6 +360,9 @@ pub struct Config {
     /// Replicas served ([`replication::Primary`]; `None`: a replica that
     /// asks is refused).
     pub replication: Option<Arc<replication::Primary>>,
+    /// Its cluster membership: votes and leases answered (PLAN.md
+    /// §M17.5 R4c).
+    pub cluster: Option<Arc<cluster::Member>>,
 }
 
 impl Default for Config {
@@ -386,6 +390,7 @@ impl Config {
             max_connections: None,
             throttle: Arc::default(),
             replication: None,
+            cluster: None,
         }
     }
 

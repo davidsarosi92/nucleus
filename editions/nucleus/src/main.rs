@@ -46,6 +46,11 @@ usage:
                                     with its SELECT and a function reading a row;
                                     or a typed function per named query;
                                     proto: the tables' gRPC services
+  nucleus witness <dir> --cluster <name>@<host:port>,… --member <name>
+                 [--listen <addr>] [--lease <ms>]
+                                    a cluster member without data: it votes
+                                    when a primary is to be elected and grants
+                                    the primary its lease (DOCS §9, Failover)
   nucleus promote [connection options of nucleus sql]
                                     makes the replica server it connects to
                                     the primary of a new epoch (nc_promote());
@@ -86,6 +91,7 @@ usage:
                       [--backup-full-every <n>] [--backup-keep <n>]
                       [--restore-test-every <duration> [--restore-test-dir <dir>]]]
                      [--replication [--sync-replicas <k>]]
+                     [--cluster <name>@<host:port>,… [--member <name>] [--lease <ms>]]
                      [--replica-of <host:port> [--replica-slot <name>]
                       [--replica-user <name>] [--replica-password <pw> (or
                       NUCLEUS_REPLICA_PASSWORD)]]
@@ -194,6 +200,12 @@ usage:
                                     replicas have it (nc_last_commit()
                                     and nc_wait_commit(token, ms) read
                                     one's own writes on a replica);
+                                    --cluster names the other members
+                                    (with a witness): a primary takes
+                                    writes while a majority grants its
+                                    lease (default 5000 ms), a replica
+                                    whose primary is silent is elected
+                                    and promoted;
                                     --replica-of makes this server a
                                     read-only replica of that primary:
                                     a new directory seeded from its
@@ -309,6 +321,12 @@ fn main() -> ExitCode {
         Some("codegen") => codegen::run(&args[1..]),
         Some("status") => status::run(&args[1..]),
         Some("promote") => promote::run(&args[1..]),
+        Some("witness") => {
+            // A server whose cluster membership is all it does.
+            let mut a: Vec<String> = args[1..].to_vec();
+            a.push("--witness".into());
+            server::run(&a)
+        }
         Some("help" | "--help" | "-h") => {
             print!("{USAGE}");
             Ok(())

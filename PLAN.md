@@ -306,7 +306,7 @@ are marked ✅.
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
-| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots |
+| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections) |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
@@ -16754,6 +16754,60 @@ simpler than per-range Raft (§M19), which later replaces it.
       One first lived because its pattern matched the same loop in
       `Primary::open`: the mutation script now insists on exactly one
       match.
+    *R4c, the design (2026-12-02).*  The members — the primary, its
+    replicas and a witness (`nucleus witness <dir>`, a member without
+    data) — are named on each (`--cluster name@host:port,…`, `--lease`).
+    Over `ncp`, after a superuser's login, a member asks another for a
+    **vote** (`V`: the database's identity, an epoch, the candidate, its
+    last commit) or a **lease** (`U`: the identity, the primary's epoch);
+    the answer (`v`) says yes or no and the newest epoch the member knows.
+    - A member votes once per epoch (kept in `<dir>/cluster-vote`), for a
+      candidate whose last commit is at least its own (a replica's), and
+      never within a lease of hearing from a primary (Raft's leader
+      stickiness and leases; the witness hears by the lease requests).
+    - The primary asks every member for its lease each quarter-lease and
+      takes writes only while a majority (itself one) said yes within the
+      last lease; without, its transactions read only — and with again,
+      it takes writes again, which cannot happen once a newer epoch won,
+      since a member that knows a newer epoch says no (MongoDB's and
+      Raft's leader leases; Kleppmann: the lease is what fences).  A
+      member saying yes to an epoch knows it from then on.  It starts
+      read-only until its first majority.
+    - A replica that has not heard from its primary for two leases (and
+      a random part of one) stands for the next epoch; with a majority's
+      votes it promotes itself (`Replica::promote`). Two candidates of
+      one epoch cannot both win.
+    - A replica follows whichever member serves it: refused by one that
+      is a replica, or that stepped down, it tries the next.
+    - Lossless only when every majority holds a synchronous replica
+      (`--sync-replicas k` with `k` at least the members a majority can
+      lack); otherwise asynchronous replication's loss, said.
+    - Tested through a proxy between each pair of members, cut and
+      healed: the primary stepping down before a replica is promoted, no
+      two members taking writes at once, the old primary refused a lease.
+    **R4c ✅ (2026-12-02).**  As built (DOCS §9 "Automatic failover",
+    `crates/server/src/cluster.rs`):
+    - As designed, with Raft's pre-vote added (from the Raft thesis,
+      §9.6): without it, a replica cut off alone raised the epoch it
+      knew and from then on refused the living primary its lease. And a
+      candidate stands for the epoch after every epoch it knows, not
+      after its database's only: having lost an election it could
+      otherwise never stand again.
+    - Members ask each other on a thread per member, so one that does
+      not answer holds up no round; the client got `Client::cluster`.
+    - Tests: two scenarios through proxies (the primary cut off: it
+      stops writing within two leases, the replica is elected after,
+      never both writing, the old primary refused after healing; the
+      replica cut off alone: no election, the epoch unraised), unit
+      tests of the vote's rules, the hearing, the next epoch and a
+      witness's memory. Fifteen mutants, all killed — three only after
+      their rules were made functions of their own, since three members
+      never exercise a replica voting for another.
+      `nucleus witness` and `--cluster` tried with three processes: the
+      primary killed, the replica elected and writing.
+    - Left for R4d: a replica following whichever member serves
+      (now: only its `--replica-of`); TLS between members (R6);
+      the old primary rejoining (by a seed, by hand).
   - **R5 — clients:** several hosts, where to send what (`target`:
     primary, any, prefer a replica), reconnecting after a failover, a
     commit's token waited for — in the Rust client and every driver.

@@ -1780,6 +1780,32 @@ impl Client {
         Ok(ReplicationStream { client: self })
     }
 
+    /// Asks the server, a member of a cluster, for a vote or a lease
+    /// (protocol version 11; a superuser's login; nucleus PLAN.md §M17.5
+    /// R4c): its answer.  The connection serves the next request too.
+    pub fn cluster(
+        &mut self,
+        request: &nucleus_wire::cluster::Request,
+    ) -> Result<nucleus_wire::cluster::Reply, Error> {
+        if self.version < 11 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}: a cluster needs 11",
+                self.version
+            )));
+        }
+        let (kind, body) = nucleus_wire::cluster::encode(request);
+        self.send(kind, &body)?;
+        let (kind, body) = self.read()?;
+        match kind {
+            b'E' => Err(Error::Server(Input::new(&body).server_error()?)),
+            nucleus_wire::kind::CLUSTER_REPLY => Ok(nucleus_wire::cluster::read_reply(&body)?),
+            k => Err(Error::Protocol(format!(
+                "unexpected message {:?} for a cluster request",
+                k as char
+            ))),
+        }
+    }
+
     /// Says Bye and closes.
     pub fn close(mut self) -> io::Result<()> {
         self.conn.get_mut().write_all(&frame(b'X', &[]))?;

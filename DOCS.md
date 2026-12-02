@@ -10049,8 +10049,44 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   The old primary must not take writes after a promotion: stop it first.
   In asynchronous replication what it committed that the promoted replica
   did not have is lost, as on PostgreSQL and MySQL; in synchronous
-  replication it could not have answered such a commit. Automatic
-  promotion (a witness and leases) is R4c's.
+  replication it could not have answered such a commit.
+- **Automatic failover** (§M17.5 R4c; `cluster.rs`). `--cluster
+  <name>@<host:port>,…` names a server's fellow members, `--member` its
+  own name (a replica's default: its slot), `--lease <ms>` the lease
+  (default 5000). `nucleus witness <dir> --cluster … --member <name>` is
+  a member without data, which only votes and grants leases (a third
+  member for a primary and one replica). Members ask each other over
+  `ncp` as a superuser (`--replica-user`, `--replica-password`):
+  - **The lease.** The primary asks every member for its lease each
+    quarter-lease (`U`). It takes writes only while a majority —
+    itself one — said yes within the last lease. Without, its
+    transactions read only. It starts without one: a restarted primary
+    writes nothing until a majority grants it. A member says no to an
+    epoch older than the newest it voted for or granted, and learns a
+    newer one from a lease it grants. So once a newer epoch is elected
+    — or promoted by hand and leased — the old primary never gets its
+    lease again.
+  - **The election.** A replica that has not heard from its primary for
+    two leases and a random part of one first asks whether a majority
+    would vote for it (`V` with `pre`, Raft's pre-vote: nothing is kept,
+    so a replica cut off alone does not raise the epoch). Then it asks
+    for the votes of the epoch after every epoch it knows. A member
+    votes once per epoch (kept in `<dir>/cluster-vote`), never within a
+    lease of hearing from a primary (a lease it granted, or a replica's
+    stream), never while it is a leased primary, and only for a
+    candidate whose last commit is at least its own. With a majority —
+    itself one — it promotes itself to that epoch. A primary cut off
+    therefore stops writing within a lease, and a replica is elected
+    only after the members it needs stopped hearing from it for a lease:
+    the two never take writes at once (on clocks that run at the same
+    rate, as every lease assumes).
+  - Lossless when every majority includes a synchronous replica
+    (`--sync-replicas k`, with `k` at least the members a majority can
+    lack); otherwise what the old primary committed that the elected
+    replica lacked is lost, as in asynchronous replication.
+  - Not yet: a replica finds a new primary only through `--replica-of`
+    (R4d: following any member that serves); members talk without TLS
+    (R6).
 - **Reading one's writes on a replica.** `nc_last_commit()` is the
   session's newest commit (a `bigint`, 0 before any). A commit has the
   same timestamp on the primary and its replicas, so that is a token:
@@ -10094,6 +10130,15 @@ sent to the old primary makes it step down: its writes then fail with
 sibling's log moves on past it (checkpoints) follows the sibling, once
 promoted, from where it was, its every snapshot the promoted one's; a
 primary of another database refuses it.
+
+`crates/server/tests/cluster.rs` runs a primary, a replica and a
+witness, each one's way to each other through a proxy the test cuts
+and heals (lease 400 ms). Cut off from both, the primary stops writing
+(within two leases), and only then is the replica elected; a watcher
+sampling both every 0.2 ms never sees two writing; healed, the old
+primary gets no lease again. The replica cut off alone starts no
+election, does not raise the epoch, and follows again once healed.
+Unit tests check the vote's rules and a witness's memory of its votes.
 
 **MongoDB compatibility** (optional, §M16 Q5): `--mongo-compat` also
 listens for MongoDB's wire protocol (`nucleus_mongo_compat::Mongo`, default
@@ -10318,6 +10363,14 @@ then on only these messages cross it:
 
 A time is a `u8` (1: there is one) and a `u64` (µs since the Unix
 epoch). An `E` ends the stream; so does closing the connection.
+
+**A cluster's members** (version 11, PLAN.md §M17.5 R4c;
+`nucleus_wire::cluster`). After a superuser's login a member asks
+another, on a connection it keeps: `V` a vote (the database's identity,
+the epoch, the candidate's name, its last commit, `u8` 1 for a pre-vote)
+or `U` a lease (the identity, the primary's epoch, its name). The answer
+is `v`: `u8` yes or no, and the newest epoch the member knows. A server
+that is no cluster's member answers `55000`.
 
 **Pipelining.**  A client may send Queries without waiting for the
 replies to those before: the server reads and answers them in order,
@@ -10899,6 +10952,10 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-02 — automatic failover (§M17.5 R4c):** `--cluster`,
+  `--lease`, `nucleus witness`: a primary writes only under a majority's
+  lease, a silent primary's replica is elected (pre-vote, one vote per
+  epoch) and promoted (§9, §10).
 - **2026-12-02 — failover slots (§M17.5 R4b):** a replica keeps its
   primary's other slots with its own log held for them, so a promotion
   needs no seed for them; a replica of another database is refused (§9).

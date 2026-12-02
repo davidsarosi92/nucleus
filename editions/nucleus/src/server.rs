@@ -72,6 +72,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut replica_of = None::<String>;
     let mut replica_slot = "replica".to_string();
     let mut sync_replicas = 0usize;
+    // A cluster (§M17.5 R4c): its other members, this one's name, the
+    // lease; a witness holds no data of its own.
+    let mut cluster = None::<String>;
+    let mut member = None::<String>;
+    let mut lease = std::time::Duration::from_secs(5);
+    let mut witness = false;
     let mut replica_user = DEFAULT_USER.to_string();
     let mut replica_password = std::env::var("NUCLEUS_REPLICA_PASSWORD")
         .ok()
@@ -194,6 +200,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--insecure" => insecure = true,
             "--replication" => replication = true,
+            "--cluster" => {
+                cluster = Some(
+                    rest.next()
+                        .ok_or("--cluster needs name@host:port,…")?
+                        .clone(),
+                )
+            }
+            "--member" => member = Some(rest.next().ok_or("--member needs a name")?.clone()),
+            "--lease" => {
+                let ms = rest.next().ok_or("--lease needs milliseconds")?;
+                lease = std::time::Duration::from_millis(
+                    ms.parse()
+                        .ok()
+                        .filter(|&n: &u64| n >= 100)
+                        .ok_or_else(|| format!("--lease {ms}: milliseconds, at least 100"))?,
+                );
+            }
+            "--witness" => witness = true,
             "--sync-replicas" => {
                 let n = rest.next().ok_or("--sync-replicas needs a number")?;
                 sync_replicas = n
@@ -411,6 +435,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         max_connections,
         throttle: Default::default(),
         replication: None,
+        cluster: None,
     };
     let defaults = Options::default();
     // A database with slots keeps serving them (its replicas would lose
@@ -531,8 +556,70 @@ pub fn run(args: &[String]) -> Result<(), String> {
         r.keep_slots(Arc::clone(p));
     }
     nucleus_server::replication::publish(primary.clone(), replica.clone());
+    let member = match &cluster {
+        None => None,
+        Some(list) => {
+            let mut peers = Vec::new();
+            for m in list.split(',').filter(|m| !m.is_empty()) {
+                let (name, at) = m
+                    .split_once('@')
+                    .ok_or_else(|| format!("--cluster {m}: not name@host:port"))?;
+                let (host, port) = at
+                    .rsplit_once(':')
+                    .and_then(|(h, p)| Some((h.trim_matches(['[', ']']), p.parse().ok()?)))
+                    .ok_or_else(|| format!("--cluster {m}: not name@host:port"))?;
+                peers.push((
+                    name.to_string(),
+                    nucleus_client::Config {
+                        host: host.to_string(),
+                        port,
+                        user: replica_user.clone(),
+                        password: replica_password
+                            .clone()
+                            .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
+                        client_name: "nucleus cluster".into(),
+                        connect_timeout: lease / 2,
+                        ..Default::default()
+                    },
+                ));
+            }
+            let name = member.clone().unwrap_or_else(|| {
+                if replica.is_some() {
+                    replica_slot.clone()
+                } else {
+                    "primary".into()
+                }
+            });
+            let m = nucleus_server::cluster::Member::open(
+                Path::new(dir),
+                nucleus_server::cluster::ClusterConfig {
+                    name: name.clone(),
+                    peers,
+                    lease,
+                },
+                (!witness).then(|| db.clone()),
+            )
+            .map_err(|e| format!("cluster: {e}"))?;
+            m.attach(primary.clone(), replica.clone());
+            nucleus_platform::log!(
+                "nucleus: cluster member {name}{} (lease {} ms)",
+                if witness { ", a witness" } else { "" },
+                lease.as_millis()
+            );
+            let run = Arc::clone(&m);
+            std::thread::Builder::new()
+                .name("cluster".into())
+                .spawn(move || run.run())
+                .map_err(|e| e.to_string())?;
+            Some(m)
+        }
+    };
+    if witness && member.is_none() {
+        return Err("--witness needs --cluster".into());
+    }
     let config = Config {
         replication: primary,
+        cluster: member,
         ..config
     };
     if let Some(r) = &replica {

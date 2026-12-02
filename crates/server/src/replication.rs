@@ -225,6 +225,8 @@ pub struct Primary {
     /// How many replicas must have a commit before it is visible and
     /// answered ([`Primary::set_sync_replicas`]; 0: none).
     sync_replicas: std::sync::atomic::AtomicUsize,
+    /// A replica of a newer epoch reached it (§M17.5 R4).
+    stepped_down: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Primary {
@@ -293,6 +295,7 @@ impl Primary {
             path,
             slots: Mutex::new(slots),
             sync_replicas: std::sync::atomic::AtomicUsize::new(0),
+            stepped_down: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -305,6 +308,11 @@ impl Primary {
             .store(k, std::sync::atomic::Ordering::Release);
         self.db.engine().require_replicas(k > 0);
         self.note_replicated(&lock(&self.slots));
+    }
+
+    /// Whether a replica of a newer epoch made it step down.
+    pub fn stepped_down(&self) -> bool {
+        self.stepped_down.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The last commit `k` replicas have: what may be visible.
@@ -624,6 +632,8 @@ impl Primary {
                     // Replaced: a replica of a newer primary came here.
                     // Writes taken now would be lost (PLAN.md §M17.5 R4).
                     engine.set_replica(true);
+                    self.stepped_down
+                        .store(true, std::sync::atomic::Ordering::Release);
                     crate::log!(
                         "nucleus: replication: a replica of epoch {epoch} came (slot {name}); this primary, of epoch {}, was replaced and takes no more writes",
                         epoch_of(&ours)
@@ -904,6 +914,9 @@ pub struct Replica {
     /// before it: a sibling replica that applied that commit reads this
     /// log from there (its records come after, the applier being one).
     lsns: Mutex<std::collections::VecDeque<(u64, u64)>>,
+    /// The thread following on the seed's connection, joined by
+    /// [`Replica::follow`] (it holds the database open).
+    seeded: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Replica {
@@ -954,6 +967,7 @@ impl Replica {
             stopping: std::sync::atomic::AtomicBool::new(false),
             mirror: Mutex::new(None),
             lsns: Mutex::new(std::collections::VecDeque::new()),
+            seeded: Mutex::new(None),
         });
         match me.position()? {
             Some((_, ts, slot)) => {
@@ -1117,13 +1131,14 @@ impl Replica {
         }
         // Following on the same connection.
         let me = Arc::clone(self);
-        std::thread::Builder::new()
+        let h = std::thread::Builder::new()
             .name("replica seeded".into())
             .spawn(move || {
                 let r = me.apply(&mut stream);
                 me.note_end(r);
             })
             .map_err(|e| e.to_string())?;
+        *lock(&self.seeded) = Some(h);
         Ok(())
     }
 
@@ -1171,6 +1186,9 @@ impl Replica {
             while lock(&self.state).connected {
                 std::thread::sleep(Duration::from_millis(20));
             }
+            if let Some(h) = lock(&self.seeded).take() {
+                let _ = h.join();
+            }
             if self.stopped() {
                 return;
             }
@@ -1210,6 +1228,12 @@ impl Replica {
     /// the old primary) follow it after being seeded from it.  The new
     /// epoch.
     pub fn promote(&self) -> Result<u64, String> {
+        self.promote_to(None)
+    }
+
+    /// [`Replica::promote`] to `epoch` (above the database's newest; an
+    /// election's), or the next.
+    pub fn promote_to(&self, epoch: Option<u64>) -> Result<u64, String> {
         if lock(&self.state).promoted.is_some() {
             return Err("this server was promoted already".into());
         }
@@ -1226,7 +1250,16 @@ impl Replica {
         let r = (|| {
             let mut t = engine.begin();
             let mut history = epochs_in(&t)?;
-            let epoch = epoch_of(&history) + 1;
+            let epoch = match epoch {
+                Some(e) if e > epoch_of(&history) => e,
+                Some(e) => {
+                    return Err(format!(
+                        "epoch {e} is not after the database's {}",
+                        epoch_of(&history)
+                    ));
+                }
+                None => epoch_of(&history) + 1,
+            };
             let fork = u64::from(engine.last_commit());
             history.push((epoch, fork));
             t.put(EPOCHS_KEY, &epochs_value(&history))

@@ -1,0 +1,665 @@
+//! A cluster's members (PLAN.md §M17.5 R4c): automatic failover.
+//!
+//! The members — a primary, its replicas and a witness (a member without
+//! data) — are named on each.  A member votes once per epoch, for a
+//! candidate at least as far as itself, and never within a lease of
+//! hearing from a primary; the primary takes writes only while a majority
+//! granted it its lease within the last lease; a replica that has not
+//! heard from its primary for two leases stands for the next epoch and,
+//! with a majority's votes, promotes itself (Raft's elections and leader
+//! leases over the epochs of [`crate::replication`]).
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nucleus_kv::Database;
+use nucleus_wire::cluster::{Reply, Request};
+
+use crate::replication::{self, Primary, Replica};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a member's vote is kept in, beside its database.
+pub const VOTE_FILE: &str = "cluster-vote";
+
+/// The members and the lease.
+#[derive(Clone, Debug)]
+pub struct ClusterConfig {
+    /// This member's name (a replica's: its slot).
+    pub name: String,
+    /// The other members: each name and how to reach it (a superuser).
+    pub peers: Vec<(String, nucleus_client::Config)>,
+    /// How long a majority's yes lets a primary take writes.
+    pub lease: Duration,
+}
+
+/// What a member knows.
+#[derive(Clone, Debug, Default)]
+struct State {
+    /// The newest epoch it voted for or granted a lease in.
+    epoch: u64,
+    /// The database's identity (a witness learns it from the first
+    /// request).
+    system: u64,
+    /// When it last granted a primary its lease.
+    heard: Option<Instant>,
+}
+
+/// A member's view of itself, for tests and `nc_catalog`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberStatus {
+    /// `primary`, `replica`, `witness`, `candidate` or `stepped down`.
+    pub role: String,
+    /// The newest epoch it knows.
+    pub epoch: u64,
+    /// A primary: whether it holds its lease (takes writes).
+    pub leased: bool,
+}
+
+/// One cluster member's side.
+pub struct Member {
+    config: ClusterConfig,
+    db: Option<Database>,
+    path: PathBuf,
+    state: Mutex<State>,
+    primary: Mutex<Option<Arc<Primary>>>,
+    replica: Mutex<Option<Arc<Replica>>>,
+    /// A primary holding its lease.
+    leased: AtomicBool,
+    /// Standing for an epoch now.
+    standing: AtomicBool,
+    stopping: AtomicBool,
+    peers: Vec<Peer>,
+}
+
+impl std::fmt::Debug for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Member")
+            .field("name", &self.config.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Another member, asked on a thread of its own: a member that does not
+/// answer holds up no one (its requests time out; while it is busy, the
+/// next ones are not sent).
+struct Peer {
+    jobs: Mutex<mpsc::Sender<(Request, mpsc::Sender<Reply>)>>,
+    busy: Arc<AtomicBool>,
+}
+
+impl Peer {
+    fn new(config: nucleus_client::Config) -> Self {
+        let (tx, rx) = mpsc::channel::<(Request, mpsc::Sender<Reply>)>();
+        let busy = Arc::new(AtomicBool::new(false));
+        let b = Arc::clone(&busy);
+        let _ = std::thread::Builder::new()
+            .name("cluster peer".into())
+            .spawn(move || {
+                let mut client: Option<nucleus_client::Client> = None;
+                for (req, answer) in rx {
+                    let r = (|| {
+                        if client.is_none() {
+                            client = Some(nucleus_client::Client::connect(config.clone())?);
+                        }
+                        client.as_mut().map(|c| c.cluster(&req)).transpose()
+                    })();
+                    match r {
+                        Ok(Some(reply)) => {
+                            let _ = answer.send(reply);
+                        }
+                        _ => client = None,
+                    }
+                    b.store(false, Ordering::Release);
+                }
+            });
+        Self {
+            jobs: Mutex::new(tx),
+            busy,
+        }
+    }
+
+    /// Sends `req` unless the last is still out: where its answer comes.
+    fn ask(&self, req: Request) -> Option<mpsc::Receiver<Reply>> {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        if lock(&self.jobs).send((req, tx)).is_err() {
+            self.busy.store(false, Ordering::Release);
+            return None;
+        }
+        Some(rx)
+    }
+}
+
+impl Member {
+    /// A member keeping its vote in `dir`; `db` is `None` for a witness.
+    pub fn open(dir: &Path, config: ClusterConfig, db: Option<Database>) -> io::Result<Arc<Self>> {
+        let path = dir.join(VOTE_FILE);
+        let mut state = State::default();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let mut f = text.split_whitespace();
+                let bad = || {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: not a vote", path.display()),
+                    )
+                };
+                state.epoch = f.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+                state.system = f.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let peers = config
+            .peers
+            .iter()
+            .map(|(_, c)| Peer::new(c.clone()))
+            .collect();
+        Ok(Arc::new(Self {
+            config,
+            db,
+            path,
+            state: Mutex::new(state),
+            primary: Mutex::new(None),
+            replica: Mutex::new(None),
+            leased: AtomicBool::new(false),
+            standing: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            peers,
+        }))
+    }
+
+    /// Its replication sides (a data member's).
+    pub fn attach(&self, primary: Option<Arc<Primary>>, replica: Option<Arc<Replica>>) {
+        *lock(&self.primary) = primary;
+        *lock(&self.replica) = replica;
+    }
+
+    /// How many make a majority of the members.
+    fn majority(&self) -> usize {
+        let members = self.config.peers.len() + 1;
+        members / 2 + 1
+    }
+
+    /// Keeps the vote (and the epoch it knows) before answering.
+    fn save(&self, s: &State) -> io::Result<()> {
+        let tmp = self.path.with_extension("tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(format!("{} {}\n", s.epoch, s.system).as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        if let Some(dir) = self.path.parent()
+            && let Ok(d) = std::fs::File::open(dir)
+        {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Its database's identity (a witness: what it learnt).
+    fn system(&self) -> u64 {
+        match &self.db {
+            Some(db) => replication::system_id(db).unwrap_or(0),
+            None => lock(&self.state).system,
+        }
+    }
+
+    /// A replica's last commit applied (or a primary's last commit).
+    fn applied(&self) -> u64 {
+        if let Some(r) = lock(&self.replica).as_ref()
+            && r.state().promoted.is_none()
+        {
+            return r.state().applied;
+        }
+        self.db
+            .as_ref()
+            .map_or(0, |db| u64::from(db.engine().last_commit()))
+    }
+
+    /// Whether it is a replica following (not promoted).
+    fn is_following(&self) -> bool {
+        lock(&self.replica)
+            .as_ref()
+            .is_some_and(|r| r.state().promoted.is_none())
+    }
+
+    /// Whether it heard from a primary within a lease: as a replica, its
+    /// stream; as any member, a lease it granted.
+    fn heard_lately(&self, s: &State) -> bool {
+        let stream = lock(&self.replica)
+            .as_ref()
+            .filter(|r| r.state().promoted.is_none())
+            .and_then(|r| r.state().heard_at);
+        heard_within(
+            s.heard.map(|t| t.elapsed()),
+            stream.map(|at| micros(SystemTime::now()).saturating_sub(at)),
+            self.config.lease,
+        )
+    }
+
+    /// Answers another member.
+    pub fn answer(&self, req: &Request) -> Reply {
+        let system = self.system();
+        let mut s = lock(&self.state);
+        let known = s.epoch;
+        let no = |epoch| Reply {
+            granted: false,
+            epoch,
+        };
+        let req_system = match req {
+            Request::Vote { system, .. } | Request::Lease { system, .. } => *system,
+        };
+        if self.db.is_none() && s.system == 0 && req_system != 0 {
+            // A witness learns whose it is.
+            s.system = req_system;
+            let _ = self.save(&s);
+        } else if req_system != system {
+            return no(known);
+        }
+        match req {
+            Request::Vote {
+                epoch,
+                applied,
+                pre,
+                ..
+            } => {
+                let own_epoch = self
+                    .db
+                    .as_ref()
+                    .and_then(|db| replication::epochs(db).ok())
+                    .and_then(|e| e.last().map(|e| e.0))
+                    .unwrap_or(0);
+                let granted = grants(&Ballot {
+                    epoch: *epoch,
+                    known,
+                    own_epoch,
+                    leased: self.leased.load(Ordering::Acquire),
+                    heard: self.heard_lately(&s),
+                    applied: *applied,
+                    has: self.applied_for_vote(),
+                });
+                if granted && !pre {
+                    s.epoch = *epoch;
+                    if self.save(&s).is_err() {
+                        return no(known);
+                    }
+                }
+                Reply {
+                    granted,
+                    epoch: s.epoch,
+                }
+            }
+            Request::Lease { epoch, .. } => {
+                if *epoch < known {
+                    return no(known);
+                }
+                if *epoch > known {
+                    s.epoch = *epoch;
+                    if self.save(&s).is_err() {
+                        return no(known);
+                    }
+                }
+                s.heard = Some(Instant::now());
+                Reply {
+                    granted: true,
+                    epoch: s.epoch,
+                }
+            }
+        }
+    }
+
+    /// What a candidate must have at least for this member's vote: a
+    /// replica's last commit (a witness or a primary: nothing).
+    fn applied_for_vote(&self) -> u64 {
+        if self.is_following() {
+            self.applied()
+        } else {
+            0
+        }
+    }
+
+    /// What it is now.
+    pub fn status(&self) -> MemberStatus {
+        let epoch = lock(&self.state).epoch;
+        let role = if self.db.is_none() {
+            "witness"
+        } else if self.standing.load(Ordering::Acquire) {
+            "candidate"
+        } else if self.is_following() {
+            "replica"
+        } else if lock(&self.primary)
+            .as_ref()
+            .is_some_and(|p| p.stepped_down())
+        {
+            "stepped down"
+        } else {
+            "primary"
+        };
+        MemberStatus {
+            role: role.into(),
+            epoch,
+            leased: self.leased.load(Ordering::Acquire),
+        }
+    }
+
+    /// Stops [`Member::run`].
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    /// Asks every peer; the yes answers that came within `wait`, and the
+    /// newest epoch heard.
+    fn ask_all(&self, req: &Request, wait: Duration) -> (usize, u64) {
+        let asked: Vec<_> = self
+            .peers
+            .iter()
+            .filter_map(|p| p.ask(req.clone()))
+            .collect();
+        let until = Instant::now() + wait;
+        let mut yes = 0;
+        let mut newest = 0;
+        for rx in asked {
+            let left = until.saturating_duration_since(Instant::now());
+            if let Ok(r) = rx.recv_timeout(left) {
+                newest = newest.max(r.epoch);
+                if r.granted {
+                    yes += 1;
+                }
+            }
+        }
+        (yes, newest)
+    }
+
+    /// The member's work until [`Member::stop`]: a primary keeps its lease
+    /// (taking writes only while it holds it), a replica stands for the
+    /// next epoch when its primary is silent; a witness only answers.
+    pub fn run(self: &Arc<Self>) {
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        let lease = self.config.lease;
+        let tick = lease / 4;
+        // A primary starts without its lease: no writes until a majority
+        // says yes (a restarted old primary must not write in an epoch
+        // already replaced).
+        let mut held_since: Option<Instant> = None;
+        let mut jitter = SplitMix(micros(SystemTime::now()) ^ u64::from(std::process::id()));
+        let mut silent_for = 2 * lease + lease.mul_f64(jitter.unit());
+        while !self.stopping.load(Ordering::Acquire) {
+            let round = Instant::now();
+            if self.is_following() {
+                self.leased.store(false, Ordering::Release);
+                held_since = None;
+                let heard = lock(&self.replica)
+                    .as_ref()
+                    .and_then(|r| r.state().heard_at);
+                let silence = heard.map_or(Duration::MAX, |at| {
+                    Duration::from_micros(micros(SystemTime::now()).saturating_sub(at))
+                });
+                if silence > silent_for && !self.heard_lately(&lock(&self.state)) {
+                    self.stand(&db);
+                    silent_for = 2 * lease + lease.mul_f64(jitter.unit());
+                }
+            } else {
+                let primary = lock(&self.primary).clone();
+                let stepped_down = primary.as_ref().is_some_and(|p| p.stepped_down());
+                if stepped_down {
+                    self.leased.store(false, Ordering::Release);
+                    db.engine().set_replica(true);
+                } else {
+                    let epoch = replication::epochs(&db)
+                        .ok()
+                        .and_then(|e| e.last().map(|e| e.0))
+                        .unwrap_or(0);
+                    let req = Request::Lease {
+                        system: self.system(),
+                        epoch,
+                        primary: self.config.name.clone(),
+                    };
+                    // Its own yes: unless it knows a newer epoch.
+                    let own = self.answer(&req).granted;
+                    let (yes, _) = self.ask_all(&req, tick);
+                    if own && yes + 1 >= self.majority() {
+                        held_since = Some(round);
+                    }
+                    let holds = held_since.is_some_and(|t| t.elapsed() < lease);
+                    if holds != self.leased.load(Ordering::Acquire) {
+                        crate::log!(
+                            "nucleus: cluster: {} {} its lease (epoch {epoch})",
+                            self.config.name,
+                            if holds { "holds" } else { "lost" }
+                        );
+                    }
+                    self.leased.store(holds, Ordering::Release);
+                    db.engine().set_replica(!holds);
+                }
+            }
+            let spent = round.elapsed();
+            if spent < tick {
+                std::thread::sleep(tick - spent);
+            }
+        }
+    }
+
+    /// Stands for the next epoch — when a majority would vote for it
+    /// (Raft's pre-vote: a replica cut off alone does not raise the epoch
+    /// the others know, and so cost the primary its lease) — and is
+    /// promoted with a majority's votes.
+    fn stand(&self, db: &Database) {
+        let epoch = next_epoch(
+            replication::epochs(db)
+                .ok()
+                .and_then(|e| e.last().map(|e| e.0))
+                .unwrap_or(0),
+            lock(&self.state).epoch,
+        );
+        let applied = self.applied();
+        let ask = |pre| Request::Vote {
+            system: self.system(),
+            epoch,
+            candidate: self.config.name.clone(),
+            applied,
+            pre,
+        };
+        let (yes, _) = self.ask_all(&ask(true), self.config.lease);
+        if yes + 1 < self.majority() {
+            return;
+        }
+        {
+            let mut s = lock(&self.state);
+            if s.epoch >= epoch {
+                return;
+            }
+            s.epoch = epoch;
+            if self.save(&s).is_err() {
+                return;
+            }
+        }
+        self.standing.store(true, Ordering::Release);
+        let (yes, _) = self.ask_all(&ask(false), self.config.lease);
+        if yes + 1 >= self.majority() {
+            let replica = lock(&self.replica).clone();
+            if let Some(r) = replica {
+                match r.promote_to(Some(epoch)) {
+                    Ok(e) => crate::log!(
+                        "nucleus: cluster: {} elected, the primary of epoch {e}",
+                        self.config.name
+                    ),
+                    Err(e) => crate::log!("nucleus: cluster: elected, but {e}"),
+                }
+            }
+        }
+        self.standing.store(false, Ordering::Release);
+    }
+}
+
+/// What a member weighs a vote by.
+struct Ballot {
+    /// The epoch asked for.
+    epoch: u64,
+    /// The newest it voted for or granted a lease in.
+    known: u64,
+    /// Its database's newest.
+    own_epoch: u64,
+    /// It is a primary holding its lease.
+    leased: bool,
+    /// It heard from a primary within a lease.
+    heard: bool,
+    /// The candidate's last commit.
+    applied: u64,
+    /// Its own (a replica's; else 0).
+    has: u64,
+}
+
+/// A vote: once per epoch, for one after every epoch it knows, never
+/// while a primary is heard from (or is itself, leased), for a candidate
+/// that has at least what it has (Raft's election restriction).
+fn grants(b: &Ballot) -> bool {
+    b.epoch > b.known && b.epoch > b.own_epoch && !b.leased && !b.heard && b.applied >= b.has
+}
+
+/// Whether a primary was heard from within `lease`: a lease granted
+/// `granted` ago, or (a replica's) its stream `stream` µs ago.
+fn heard_within(granted: Option<Duration>, stream: Option<u64>, lease: Duration) -> bool {
+    granted.is_some_and(|d| d < lease)
+        || stream.is_some_and(|us| us < u64::try_from(lease.as_micros()).unwrap_or(u64::MAX))
+}
+
+/// The epoch a candidate stands for: after its database's and after any
+/// it voted for (a lost election's included, or it could never stand
+/// again).
+fn next_epoch(database: u64, known: u64) -> u64 {
+    database.max(known) + 1
+}
+
+fn micros(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+}
+
+/// A small generator for the election's random wait.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn unit(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vote_is_given_by_the_rules() {
+        let ok = Ballot {
+            epoch: 3,
+            known: 2,
+            own_epoch: 1,
+            leased: false,
+            heard: false,
+            applied: 10,
+            has: 10,
+        };
+        assert!(grants(&ok));
+        assert!(
+            !grants(&Ballot { known: 3, ..ok }),
+            "a second vote in an epoch"
+        );
+        assert!(!grants(&Ballot { own_epoch: 3, ..ok }), "an epoch it has");
+        assert!(!grants(&Ballot { leased: true, ..ok }), "against itself");
+        assert!(!grants(&Ballot { heard: true, ..ok }), "within a lease");
+        assert!(
+            !grants(&Ballot { applied: 9, ..ok }),
+            "a candidate behind it"
+        );
+        assert!(grants(&Ballot { applied: 11, ..ok }));
+    }
+
+    #[test]
+    fn a_primary_is_heard_by_a_lease_or_a_stream() {
+        let lease = Duration::from_millis(100);
+        assert!(!heard_within(None, None, lease));
+        assert!(heard_within(Some(Duration::from_millis(50)), None, lease));
+        assert!(!heard_within(Some(Duration::from_millis(150)), None, lease));
+        assert!(heard_within(None, Some(50_000), lease));
+        assert!(!heard_within(None, Some(150_000), lease));
+        assert!(heard_within(
+            Some(Duration::from_millis(150)),
+            Some(50_000),
+            lease
+        ));
+    }
+
+    #[test]
+    fn a_candidate_stands_after_every_epoch_it_knows() {
+        assert_eq!(next_epoch(0, 0), 1);
+        assert_eq!(next_epoch(2, 0), 3);
+        // Having lost epoch 3's election, it stands for 4.
+        assert_eq!(next_epoch(2, 3), 4);
+    }
+
+    #[test]
+    fn a_witness_votes_once_per_epoch_and_learns_whose_it_is() {
+        let d = std::env::temp_dir().join(format!("nucleus-witness-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let config = ClusterConfig {
+            name: "w".into(),
+            peers: vec![],
+            lease: Duration::from_millis(100),
+        };
+        let w = Member::open(&d, config.clone(), None).unwrap();
+        let vote = |system, epoch, pre| Request::Vote {
+            system,
+            epoch,
+            candidate: "r".into(),
+            applied: 0,
+            pre,
+        };
+        assert!(w.answer(&vote(7, 1, true)).granted);
+        assert!(w.answer(&vote(7, 1, false)).granted);
+        assert!(!w.answer(&vote(7, 1, false)).granted);
+        assert!(!w.answer(&vote(8, 2, false)).granted, "another database's");
+        // A lease of an older epoch: no; of the newest: yes, and then no
+        // vote within the lease.
+        let lease = |epoch| Request::Lease {
+            system: 7,
+            epoch,
+            primary: "p".into(),
+        };
+        assert!(!w.answer(&lease(0)).granted);
+        assert!(w.answer(&lease(1)).granted);
+        assert!(!w.answer(&vote(7, 2, true)).granted);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(w.answer(&vote(7, 2, true)).granted);
+        // Kept: opened again, it knows.
+        drop(w);
+        let w = Member::open(&d, config, None).unwrap();
+        assert!(!w.answer(&vote(7, 1, false)).granted);
+        assert!(!w.answer(&vote(8, 3, false)).granted);
+        assert_eq!(w.status().epoch, 1);
+        // A lease of a newer epoch (a primary promoted by hand) teaches it:
+        // the older primary's lease is refused from then on.
+        assert!(w.answer(&lease(3)).granted);
+        assert!(!w.answer(&lease(1)).granted);
+        assert_eq!(w.status().epoch, 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
