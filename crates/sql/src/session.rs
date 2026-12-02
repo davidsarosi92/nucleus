@@ -352,6 +352,9 @@ pub struct Session {
     settings: BTreeMap<String, String>,
     /// The database's format record has been checked (or written).
     format_checked: bool,
+    /// Its newest commit, or snapshot read: `nc_last_commit()`, a token a
+    /// replica waits for (PLAN.md §M17.5 R3).
+    last_commit: u64,
     /// Who its statements run as.
     who: Arc<crate::access::Who>,
     /// Who it logged in as (`SET ROLE` changes `who`, not this).
@@ -484,6 +487,7 @@ impl Session {
             default_isolation: IsolationLevel::Snapshot,
             settings: BTreeMap::new(),
             format_checked: false,
+            last_commit: 0,
             who: Arc::new(crate::access::Who::system()),
             login: Arc::new(crate::access::Who::system()),
             listed: None,
@@ -930,7 +934,9 @@ impl Session {
         }
         let mut attempt = 0;
         loop {
-            let mut txn = self.kv.begin(TxnOptions::default())?;
+            // Not waiting for synchronous replicas: a replica's own login
+            // writes one (PLAN.md §M17.5 R3).
+            let mut txn = self.kv.begin_local()?;
             let r = crate::audit::append(txn.as_mut(), record.clone()).and_then(|()| {
                 txn.commit()?;
                 Ok(())
@@ -1031,10 +1037,13 @@ impl Session {
         sink: &mut dyn Sink,
     ) -> Result<String> {
         crate::budget::refuse_if_stopping()?;
-        self.with_catalog(|s| {
-            s.run_statement(stmt, params, sink)
-                .and_then(|out| deliver(stmt, out, sink))
-                .map_err(crate::hint::complete)
+        let last = self.last_commit;
+        crate::tokens_commit::with_last(last, || {
+            self.with_catalog(|s| {
+                s.run_statement(stmt, params, sink)
+                    .and_then(|out| deliver(stmt, out, sink))
+                    .map_err(crate::hint::complete)
+            })
         })
     }
 
@@ -1099,7 +1108,8 @@ impl Session {
                     return Ok(Output::Command("ROLLBACK".into()));
                 }
                 if let Some(txn) = block.txn {
-                    txn.commit()?;
+                    let committed = txn.commit()?;
+                    self.last_commit = self.last_commit.max(committed.into());
                     if block.dropped {
                         crate::online_index::mark_dropped();
                     }
@@ -2121,6 +2131,7 @@ impl Session {
             // once it has committed, so a retried one sends them once.
             let r = decided.and(r).and_then(|out| {
                 let committed = txn.commit()?;
+                self.last_commit = self.last_commit.max(committed.into());
                 let out = self.after_commit(stmt, out, committed)?;
                 deliver(stmt, out, sink).map(Output::Command)
             });

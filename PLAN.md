@@ -16641,6 +16641,55 @@ simpler than per-range Raft (§M19), which later replaces it.
   - **R3 — synchronous replication and reading one's writes:**
     `--sync-replicas k`; a commit answered and seen once `k` replicas
     applied it durably; a commit's token, and a replica's wait for it.
+    **R3 ✅ (2026-12-02).**  As built (DOCS §9 "Read replicas"):
+    - The engine's visibility gate (`Engine::require_replicas`,
+      `set_replicated`): a durable commit is made visible — and its
+      `commit` returns — once the replicas have it, so no reader sees
+      a commit a promoted replica could lack (MySQL's `AFTER_SYNC`, not
+      `AFTER_COMMIT`). `Primary::set_sync_replicas(k)` /
+      `--sync-replicas k` feeds it the k-th highest commit the slots
+      applied (PostgreSQL's `ANY k`).
+    - A replica seeded while commits wait reads past the visible
+      snapshot (`Engine::begin_seed`); the resume check and heartbeats use
+      `last_commit`, since a replica may be ahead of what its primary
+      shows.
+    - The primary reads the replica's answers as soon as its log goes
+      quiet (before: with the next idle heartbeat, a second on), so a
+      synchronous commit costs about a round trip.
+    - Tokens: `nc_last_commit()` (the session's newest commit) and
+      `nc_wait_commit(token, ms)` (`Engine::wait_visible`): a commit's
+      timestamp is the same on primary and replica, so it is the token.
+    - Found on the way:
+      - A replica could not connect under synchronous replication: its
+        login writes an audit record, which waited for a replica — the
+        one logging in. The server's own records now commit without
+        waiting (`Engine::begin_local`, `synchronous_commit = local`),
+        visible once replicated.
+      - Its next login deadlocked anyway: its audit record conflicted
+        with the previous, still unseen one (the chain's head), and the
+        retry's `settle` waited for the replicas. A local transaction
+        now reads from the last commit, visible or not (what it reads
+        becomes visible before it does, and is lost with it), and
+        `settle` waits at most 100 ms under synchronous replication.
+    - Tests: `crates/txn/tests/replication.rs` (the gate, the seed past
+      it, local commits one after another, turning it off) and
+      `crates/server/tests/replication.rs` (no replica: the commit waits
+      unseen; a replica seeded meanwhile lets it go; each commit back
+      with the replica having it; two required with one there; the
+      replica restarted ahead of its primary's visible snapshot; tokens
+      waited for, through autocommit and `COMMIT`). Every mechanism
+      mutation-checked; three mutants first lived (the explicit
+      `COMMIT`'s token; the resume check, whose refusal healed by itself
+      once the commit was let go; `settle`'s bounded wait, which no
+      conflict reached) and the tests were made to see them.
+    - Left: the answer read while commits keep streaming waits for the
+      window of 4 heartbeats (R7 measures the cost under load); a
+      commit with too few replicas waits without a time limit, as on
+      PostgreSQL (R6 shows it).
+    - Prior art: MySQL's semi-synchronous replication (`AFTER_SYNC`),
+      PostgreSQL's `synchronous_standby_names`, `synchronous_commit`;
+      CockroachDB's causality tokens, PostgreSQL 19's `WAIT FOR LSN`,
+      MySQL's `WAIT_FOR_EXECUTED_GTID_SET` — from their documentation.
   - **R4 — failover:** epochs; `nucleus promote`; a replica refusing an
     older epoch's stream, a primary stepping down on a newer one; an old
     primary following again (or from a snapshot, past the fork); a

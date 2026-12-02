@@ -104,6 +104,9 @@ pub struct Primary {
     db: Database,
     path: PathBuf,
     slots: Mutex<Slots>,
+    /// How many replicas must have a commit before it is visible and
+    /// answered ([`Primary::set_sync_replicas`]; 0: none).
+    sync_replicas: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Primary {
@@ -168,7 +171,34 @@ impl Primary {
             db,
             path,
             slots: Mutex::new(slots),
+            sync_replicas: std::sync::atomic::AtomicUsize::new(0),
         }))
+    }
+
+    /// Synchronous replication (§M17.5 R3): a commit is visible, and its
+    /// client answered, once `k` replicas have applied it durably — any
+    /// `k` of the slots (PostgreSQL's `ANY k`); 0 turns it off.  With
+    /// fewer than `k` replicas, commits wait.
+    pub fn set_sync_replicas(&self, k: usize) {
+        self.sync_replicas
+            .store(k, std::sync::atomic::Ordering::Release);
+        self.db.engine().require_replicas(k > 0);
+        self.note_replicated(&lock(&self.slots));
+    }
+
+    /// The last commit `k` replicas have: what may be visible.
+    fn note_replicated(&self, slots: &Slots) {
+        let k = self
+            .sync_replicas
+            .load(std::sync::atomic::Ordering::Acquire);
+        if k == 0 {
+            return;
+        }
+        let mut applied: Vec<u64> = slots.by_name.values().map(|s| s.applied).collect();
+        applied.sort_unstable_by(|a, b| b.cmp(a));
+        if let Some(&ts) = applied.get(k - 1) {
+            self.db.engine().set_replicated(Timestamp::from(ts));
+        }
     }
 
     /// Whether `dir` has slots (a database with them must be opened for
@@ -234,6 +264,7 @@ impl Primary {
         s.acked_at = Some(SystemTime::now());
         self.db.engine().hold_log(s.id, Some(restart));
         slots.dirty = true;
+        self.note_replicated(&slots);
         if slots.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
             let _ = self.save(&mut slots);
         }
@@ -367,13 +398,13 @@ impl Primary {
                         "start the server with --replication",
                     );
                 }
-                if after > u64::from(engine.visible()) {
+                if after > u64::from(engine.last_commit()) {
                     return failed(
                         out,
                         "55000",
                         format!(
                             "the replica has commit {after}, past this primary's last ({})",
-                            u64::from(engine.visible())
+                            u64::from(engine.last_commit())
                         ),
                         "seed the replica again",
                     );
@@ -409,7 +440,15 @@ impl Primary {
         let mut unanswered = 0;
         let mut quiet_since = Instant::now();
         loop {
-            let reads = match reader.next(256, Duration::from_millis(200)) {
+            // With answers due, a short look for more commits: when there
+            // are none, the answers are read at once (a synchronous
+            // commit waits for them).
+            let wait = if unanswered > 0 {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(200)
+            };
+            let reads = match reader.next(256, wait) {
                 Ok(r) => r,
                 Err(e) => {
                     return failed(out, "XX000", format!("reading the log: {e}"), "");
@@ -419,11 +458,21 @@ impl Primary {
             for r in reads {
                 self.send_commit(name, r, out)?;
             }
+            if !sent && unanswered > 0 {
+                out.flush()?;
+                while unanswered > 0 {
+                    if !self.answer(name, input)? {
+                        return Ok(());
+                    }
+                    unanswered -= 1;
+                }
+                continue;
+            }
             if !sent && quiet_since.elapsed() < HEARTBEAT {
                 continue;
             }
             let (k, b) = wire::encode(&Message::Heartbeat {
-                ts: engine.visible().into(),
+                ts: engine.last_commit().into(),
                 now: micros(SystemTime::now()),
             });
             out.write_all(&frame(k, &b))?;
@@ -469,13 +518,7 @@ impl Primary {
             restart: l,
         });
         out.write_all(&frame(k, &b))?;
-        let txn = engine
-            .begin_with(TxnOptions {
-                at: Some(s),
-                read_only: true,
-                ..Default::default()
-            })
-            .map_err(to_io)?;
+        let txn = engine.begin_seed(s).map_err(to_io)?;
         let mut pairs = Vec::new();
         let mut bytes = 0;
         for e in txn

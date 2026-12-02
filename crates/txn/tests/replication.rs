@@ -514,3 +514,115 @@ fn a_replica_applies_each_commit_at_the_primarys_timestamp() {
         assert!(t.commit().unwrap() > *applied.last().unwrap());
     }
 }
+
+/// Synchronous replication (§M17.5 R3): a commit is visible, and
+/// returns, once the replicas have it — not before, to no reader; a
+/// replica being seeded meanwhile gets it; a reader told of it (its
+/// token) waits for it.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn a_synchronous_commit_is_seen_once_its_replicas_have_it() {
+    let deadline = || std::time::Instant::now() + Duration::from_secs(10);
+    let p = Arc::new(SimPlatform::new(7));
+    let e = open(&p);
+    let mut t = e.begin();
+    t.put(b"a", b"1").unwrap();
+    let first = t.commit().unwrap();
+    e.require_replicas(true);
+    let writer = {
+        let e = e.clone();
+        std::thread::spawn(move || {
+            let mut t = e.begin();
+            t.put(b"b", b"2").unwrap();
+            t.commit().unwrap()
+        })
+    };
+    let until = deadline();
+    while e.last_commit() <= first {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let ts = e.last_commit();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !writer.is_finished(),
+        "a synchronous commit returned unreplicated"
+    );
+    assert!(e.visible() < ts);
+    assert_eq!(e.begin().get(b"b").unwrap(), None);
+    assert!(!e.wait_visible(ts, Duration::from_millis(20)));
+    // A retry after losing to it waits for it a while, not for good.
+    let at = std::time::Instant::now();
+    e.settle().unwrap();
+    assert!(at.elapsed() < Duration::from_secs(5));
+    // A replica seeded now: its snapshot has the commit (no waiting for
+    // itself).
+    let (s, _) = e.replication_start(1).unwrap();
+    assert_eq!(s, ts);
+    assert_eq!(
+        e.begin_seed(s).unwrap().get(b"b").unwrap(),
+        Some(b"2".to_vec())
+    );
+    assert!(e.begin_seed(Timestamp::from(u64::from(ts) + 1)).is_err());
+    let waiter = {
+        let e = e.clone();
+        std::thread::spawn(move || e.wait_visible(ts, Duration::from_secs(10)))
+    };
+    // Replicated up to the one before: still waiting.
+    e.set_replicated(first);
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!writer.is_finished() && !waiter.is_finished());
+    e.set_replicated(ts);
+    assert_eq!(writer.join().unwrap(), ts);
+    assert!(waiter.join().unwrap());
+    assert_eq!(e.begin().get(b"b").unwrap(), Some(b"2".to_vec()));
+    // One not waiting: back at once, seen once replicated.
+    let local = |key: &[u8]| {
+        let mut t = e.begin_local();
+        t.put(key, b"5").unwrap();
+        let l = t.commit().unwrap();
+        assert!(e.visible() < l);
+        assert_eq!(e.begin().get(key).unwrap(), None);
+        l
+    };
+    let l = local(b"l1");
+    // Another after it reads it, unseen, and commits without a conflict
+    // (the audit chain's next record).
+    let mut t = e.begin_local();
+    assert_eq!(t.get(b"l1").unwrap(), Some(b"5".to_vec()));
+    t.put(b"l1", b"6").unwrap();
+    let l2 = t.commit().unwrap();
+    assert!(l2 > l && e.visible() < l);
+    e.set_replicated(l);
+    assert!(e.visible() >= l && e.visible() < l2);
+    e.set_replicated(l2);
+    assert_eq!(e.begin().get(b"l1").unwrap(), Some(b"6".to_vec()));
+    // Turned off, a commit waits for no one; turning it off lets the
+    // waiting ones go, and shows the ones that did not wait.
+    let l = local(b"l2");
+    e.require_replicas(false);
+    assert!(e.visible() >= l);
+    let mut t = e.begin();
+    t.put(b"c", b"3").unwrap();
+    let c = t.commit().unwrap();
+    assert!(e.visible() >= c);
+    e.require_replicas(true);
+    let writer = {
+        let e = e.clone();
+        std::thread::spawn(move || {
+            let mut t = e.begin();
+            t.put(b"d", b"4").unwrap();
+            t.commit().unwrap()
+        })
+    };
+    let until = deadline();
+    while e.last_commit() <= c {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!writer.is_finished());
+    e.require_replicas(false);
+    let d = writer.join().unwrap();
+    assert!(e.visible() >= d);
+}

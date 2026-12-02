@@ -80,7 +80,8 @@ usage:
                      [--backup-to <repository> --backup-every <duration>
                       [--backup-full-every <n>] [--backup-keep <n>]
                       [--restore-test-every <duration> [--restore-test-dir <dir>]]]
-                     [--replication] [--replica-of <host:port> [--replica-slot <name>]
+                     [--replication [--sync-replicas <k>]]
+                     [--replica-of <host:port> [--replica-slot <name>]
                       [--replica-user <name>] [--replica-password <pw> (or
                       NUCLEUS_REPLICA_PASSWORD)]]
                                     the server: the nucleus protocol (default
@@ -183,6 +184,11 @@ usage:
                                     (a superuser's login; a slot each,
                                     kept in <dir>/replication-slots,
                                     holds the log for its replica);
+                                    --sync-replicas k: a commit is
+                                    visible and answered once k
+                                    replicas have it (nc_last_commit()
+                                    and nc_wait_commit(token, ms) read
+                                    one's own writes on a replica);
                                     --replica-of makes this server a
                                     read-only replica of that primary:
                                     a new directory seeded from its

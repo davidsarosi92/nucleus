@@ -126,6 +126,7 @@ pub mod subject_keys;
 pub mod summarize;
 pub mod sync;
 pub mod tokens;
+pub mod tokens_commit;
 pub mod topk;
 pub mod types;
 pub mod unnest;

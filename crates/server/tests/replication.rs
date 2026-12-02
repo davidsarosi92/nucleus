@@ -256,3 +256,209 @@ fn a_replica_follows_its_primary_and_starts_again_where_it_was() {
     follower.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The first value of a statement's rows.
+fn one(s: &mut nucleus_sql::Session, text: &str) -> nucleus_sql::types::Value {
+    match s.execute(text).unwrap().pop() {
+        Some(nucleus_sql::Output::Rows { mut rows, .. }) => rows.remove(0).remove(0),
+        other => panic!("{text}: {other:?}"),
+    }
+}
+
+fn session(db: &Database) -> nucleus_sql::Session {
+    let kv: Arc<dyn Kv> = Arc::new(db.clone());
+    nucleus_sql::Session::new(kv)
+}
+
+fn token(s: &mut nucleus_sql::Session) -> i64 {
+    match one(s, "SELECT nc_last_commit()") {
+        nucleus_sql::types::Value::Int(t) => t,
+        v => panic!("{v:?}"),
+    }
+}
+
+/// Synchronous replication and commit tokens (§M17.5 R3): with no replica
+/// a commit waits, unseen; a replica seeded meanwhile lets it go, and from
+/// then on each commit returns with the replica having it.  And without:
+/// a token read on the primary, waited for on the replica, gives one's
+/// own writes there.
+#[test]
+fn a_synchronous_commit_returns_once_its_replica_has_it() {
+    let d = dir("sync");
+    let (addr, pdb, p) = primary(&d.join("p"));
+    let mut s = session(&pdb);
+    s.execute("CREATE TABLE t (id bigint PRIMARY KEY, v text)")
+        .unwrap();
+    p.set_sync_replicas(1);
+    let writer = {
+        let pdb = pdb.clone();
+        std::thread::spawn(move || {
+            let mut s = session(&pdb);
+            s.execute("INSERT INTO t VALUES (1, 'waits')").unwrap();
+            token(&mut s)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!writer.is_finished(), "a commit with no replica returned");
+    assert_eq!(
+        one(&mut s, "SELECT count(*) FROM t"),
+        nucleus_sql::types::Value::Int(0),
+        "a commit no replica has is seen"
+    );
+    // A replica: seeded with that commit, it lets it go.
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let config = ReplicaConfig {
+        primary: client(addr),
+        slot: "r1".into(),
+    };
+    let r = Replica::start(rdb.clone(), config.clone()).unwrap();
+    let follower = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || r.follow())
+    };
+    let started = Instant::now();
+    while !writer.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            p.slots()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let first = writer.join().unwrap();
+    assert!(r.state().applied >= first as u64);
+    // Each commit back with the replica having it: read there at once.
+    let mut rs = session(&rdb);
+    // (Answered at once, not with the next idle heartbeat a second on.)
+    let started = Instant::now();
+    for i in 2..40 {
+        s.execute(&format!("INSERT INTO t VALUES ({i}, 'sync')"))
+            .unwrap();
+        let t = token(&mut s);
+        assert!(
+            u64::from(rdb.engine().visible()) >= t as u64,
+            "commit {t} returned, the replica at {}",
+            rdb.engine().visible()
+        );
+        assert_eq!(
+            one(&mut rs, &format!("SELECT v FROM t WHERE id = {i}")),
+            nucleus_sql::types::Value::Text("sync".into())
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "38 synchronous commits took {:?}",
+        started.elapsed()
+    );
+    // Asynchronous: the token waited for.
+    p.set_sync_replicas(0);
+    let mut missed = 0;
+    for i in 40..100 {
+        // Half in a transaction block: its COMMIT's token.
+        if i % 2 == 0 {
+            s.execute("BEGIN").unwrap();
+            s.execute(&format!("INSERT INTO t VALUES ({i}, 'async')"))
+                .unwrap();
+            s.execute("COMMIT").unwrap();
+        } else {
+            s.execute(&format!("INSERT INTO t VALUES ({i}, 'async')"))
+                .unwrap();
+        }
+        let t = token(&mut s);
+        if u64::from(rdb.engine().visible()) < t as u64 {
+            missed += 1;
+        }
+        assert_eq!(
+            one(&mut rs, &format!("SELECT nc_wait_commit({t}, 10000)")),
+            nucleus_sql::types::Value::Bool(true)
+        );
+        assert_eq!(
+            one(&mut rs, &format!("SELECT v FROM t WHERE id = {i}")),
+            nucleus_sql::types::Value::Text("async".into())
+        );
+    }
+    eprintln!("tokens waited for: {missed} of 60");
+    // A token not reached in time: false, after the wait.
+    let far = token(&mut s) + 1_000_000;
+    let at = Instant::now();
+    assert_eq!(
+        one(&mut rs, &format!("SELECT nc_wait_commit({far}, 50)")),
+        nucleus_sql::types::Value::Bool(false)
+    );
+    assert!(at.elapsed() >= Duration::from_millis(50));
+    assert!(rs.execute("SELECT nc_wait_commit(-1, 0)").is_err());
+    drop(rs);
+
+    // Two replicas needed, one there: it has the commit, which waits.
+    p.set_sync_replicas(2);
+    let before = pdb.engine().last_commit();
+    let insert = |id: i64| {
+        let pdb = pdb.clone();
+        std::thread::spawn(move || {
+            let mut s = session(&pdb);
+            s.execute(&format!("INSERT INTO t VALUES ({id}, 'two')"))
+                .unwrap();
+            token(&mut s) as u64
+        })
+    };
+    let done = |w: &std::thread::JoinHandle<u64>| {
+        let started = Instant::now();
+        while !w.is_finished() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                p.slots()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let writer = insert(200);
+    let started = Instant::now();
+    while pdb.engine().last_commit() <= before
+        || r.state().applied < u64::from(pdb.engine().last_commit())
+    {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !writer.is_finished(),
+        "a commit one of two replicas has returned"
+    );
+    // The replica started again — ahead of what its primary shows — picks
+    // up where it was.
+    r.stop();
+    follower.join().unwrap();
+    drop(r);
+    drop(rdb);
+    let rdb = open(&rd, false);
+    let r = Replica::start(rdb.clone(), config).unwrap();
+    let follower = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || r.follow())
+    };
+    // (Following again while its commit is still unseen there.)
+    let started = Instant::now();
+    while !r.state().connected {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            r.state()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!writer.is_finished());
+    p.set_sync_replicas(1);
+    done(&writer);
+    writer.join().unwrap();
+    let writer = insert(201);
+    done(&writer);
+    let t = writer.join().unwrap();
+    assert!(u64::from(rdb.engine().visible()) >= t);
+    assert_eq!(r.state().error, None);
+    r.stop();
+    follower.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -71,6 +71,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut replication = false;
     let mut replica_of = None::<String>;
     let mut replica_slot = "replica".to_string();
+    let mut sync_replicas = 0usize;
     let mut replica_user = DEFAULT_USER.to_string();
     let mut replica_password = std::env::var("NUCLEUS_REPLICA_PASSWORD")
         .ok()
@@ -193,6 +194,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--insecure" => insecure = true,
             "--replication" => replication = true,
+            "--sync-replicas" => {
+                let n = rest.next().ok_or("--sync-replicas needs a number")?;
+                sync_replicas = n
+                    .parse()
+                    .map_err(|_| format!("--sync-replicas {n}: a number"))?;
+                replication |= sync_replicas > 0;
+            }
             "--replica-of" => {
                 replica_of = Some(rest.next().ok_or("--replica-of needs host:port")?.clone())
             }
@@ -502,10 +510,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     };
     let primary = if replication {
-        Some(
-            nucleus_server::replication::Primary::open(db.clone(), Path::new(dir))
-                .map_err(|e| format!("replication: {e}"))?,
-        )
+        let p = nucleus_server::replication::Primary::open(db.clone(), Path::new(dir))
+            .map_err(|e| format!("replication: {e}"))?;
+        if sync_replicas > 0 {
+            p.set_sync_replicas(sync_replicas);
+            eprintln!(
+                "nucleus: synchronous replication: a commit waits for {sync_replicas} replica(s)"
+            );
+        }
+        Some(p)
     } else {
         None
     };

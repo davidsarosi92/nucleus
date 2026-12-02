@@ -328,6 +328,13 @@ pub trait Kv: Send + Sync {
     /// Starts a transaction.
     fn begin(&self, opts: TxnOptions) -> Result<Box<dyn KvTxn>>;
 
+    /// Starts a transaction whose commit does not wait for synchronous
+    /// replicas: for records of the server's own (PLAN.md §M17.5 R3,
+    /// `nucleus_txn::Engine::begin_local`).  The default: there are none.
+    fn begin_local(&self) -> Result<Box<dyn KvTxn>> {
+        self.begin(TxnOptions::default())
+    }
+
     /// Whether this database is a replica, whose transactions only read
     /// (PLAN.md §M17.5): what writes on its own (expiry, policies, jobs)
     /// does not run there.
@@ -963,6 +970,15 @@ pub trait KvTxn: Send {
         Err(Error::Storage("this store has no streams".into()))
     }
 
+    /// Waits until a snapshot of this transaction's database sees commit
+    /// `ts`, or `timeout`: whether it does (a replica's reader waiting for
+    /// a commit made on its primary, PLAN.md §M17.5).  Its own snapshot
+    /// does not move.  The default: it cannot wait.
+    fn wait_commit(&self, ts: u64, timeout: Duration) -> Result<bool> {
+        let _ = (ts, timeout);
+        Err(Error::Storage("this store cannot wait for a commit".into()))
+    }
+
     /// [`Kv::wait_appended`] on this transaction's database: its snapshot
     /// does not move, so what it finds is for a transaction begun after.
     fn wait_appended(&self, head: &[u8], after: u64, timeout: Duration) -> Result<u64> {
@@ -1541,6 +1557,10 @@ impl Kv for Database {
         Ok(Box::new(LocalTxn(txn, self.instance)))
     }
 
+    fn begin_local(&self) -> Result<Box<dyn KvTxn>> {
+        Ok(Box::new(LocalTxn(self.engine.begin_local(), self.instance)))
+    }
+
     fn instance(&self) -> u64 {
         self.instance
     }
@@ -1910,6 +1930,12 @@ impl KvTxn for LocalTxn {
 
     fn wait_appended(&self, head: &[u8], after: u64, timeout: Duration) -> Result<u64> {
         Ok(self.0.wait_appended(head, after, timeout)?)
+    }
+
+    fn wait_commit(&self, ts: u64, timeout: Duration) -> Result<bool> {
+        Ok(self
+            .0
+            .wait_visible(nucleus_txn::Timestamp::from(ts), timeout))
     }
 
     fn delete(&mut self, key: &[u8]) -> Result<()> {

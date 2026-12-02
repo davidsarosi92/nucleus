@@ -9987,6 +9987,36 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   replica: from its last commit's time to the primary's clock when it
   last heard; `NULL` without commit times), the restart LSN, when it was
   last heard from, and the error that stopped it.
+- **Synchronous replication** (§M17.5 R3). `--sync-replicas <k>` (it
+  implies `--replication`) makes a commit wait until `k` replicas —
+  any `k` of the slots, PostgreSQL's `ANY k` — have applied it
+  durably. Until then its client gets no answer *and no other session
+  sees it*: the commit is durable here but not yet visible (the engine's
+  visible snapshot waits, `Engine::require_replicas` /
+  `set_replicated`; MySQL's semi-synchronous `AFTER_SYNC`). So nothing
+  any client read can be missing from a replica promoted later. With
+  fewer than `k` replicas, commits wait, as on PostgreSQL. A replica
+  seeded meanwhile gets the waiting commits in its snapshot (it reads
+  past the visible one, `Engine::begin_seed`). The primary reads a
+  replica's answers at once when its log goes quiet, so a commit waits
+  about one round trip and the replica's sync. The server's own records
+  — a login's audit record — do not wait (`Engine::begin_local`, as
+  `synchronous_commit = local`; a replica's login writes one): they are
+  visible once replicated, and a failover before that can lose them.
+  Such a transaction reads from the last commit, visible or not, so the
+  next audit record does not conflict with the one before it that still
+  waits; what it reads is visible before it is. A transaction that lost
+  a conflict to a waiting commit waits for it at most 100 ms before it
+  tries again (`Engine::settle`).
+- **Reading one's writes on a replica.** `nc_last_commit()` is the
+  session's newest commit (a `bigint`, 0 before any). A commit has the
+  same timestamp on the primary and its replicas, so that is a token:
+  `SELECT nc_wait_commit(token, ms)` on a replica waits until its
+  snapshot has that commit, at most `ms` milliseconds (an hour at most),
+  and says whether it does. A transaction begun after it reads at least
+  what the token's session wrote (CockroachDB's causality tokens,
+  PostgreSQL 19's `WAIT FOR LSN`, MySQL's
+  `WAIT_FOR_EXECUTED_GTID_SET`). On the primary it returns at once.
 
 `crates/server/tests/replication.rs` runs a primary server and a
 replica under SQL work: a large transaction whose commit crosses in
@@ -9998,6 +10028,16 @@ dropped while its replica was away, with the log moved on, gets the
 replica told to be seeded again. Each mechanism was mutation-checked:
 the position in the replica's commits, the commit parts, the primary's
 time, and the hold moved by the answers.
+
+A second test checks synchronous replication. With no replica, a commit
+waits and no session sees it. A replica seeded meanwhile lets it go,
+and from then on each commit returns with the replica already having
+it. With two replicas required and one there, a commit waits while its
+replica has it; that replica, restarted ahead of what its primary shows,
+picks up. Asynchronous again, each token is waited for on the replica
+before reading the row. `crates/txn/tests/replication.rs` checks the
+engine's gate, the seed past it, the commits that do not wait (one
+after another on the same key) and `wait_visible`.
 
 **MongoDB compatibility** (optional, §M16 Q5): `--mongo-compat` also
 listens for MongoDB's wire protocol (`nucleus_mongo_compat::Mongo`, default
@@ -10798,6 +10838,10 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-02 — synchronous replication, commit tokens (§M17.5 R3):**
+  `--sync-replicas k` makes a commit visible and answered once `k`
+  replicas have it; `nc_last_commit()` and `nc_wait_commit(token, ms)`
+  read one's own writes on a replica (§9).
 - **2026-12-02 — read replicas (§M17.5 R2):** `nucleus server
   --replication` serves replicas over protocol version 11, each in a slot
   that holds its log. `--replica-of` makes a read-only replica, seeded

@@ -198,6 +198,16 @@ pub(crate) struct Inner {
     /// A replica's: no transaction writes but the applier's
     /// ([`Engine::set_replica`], §M17.5 R2).
     replica: AtomicBool,
+    /// Synchronous replication (§M17.5 R3): a commit is visible once the
+    /// replicas have it ([`Engine::require_replicas`]).
+    sync_required: AtomicBool,
+    /// What the replicas have, and what is durable but waits for them.
+    sync: Mutex<SyncState>,
+    sync_cv: Condvar,
+    /// Waiters for the visible snapshot ([`Engine::wait_visible`]).
+    visible_waiters: AtomicUsize,
+    visible_lock: Mutex<()>,
+    visible_cv: Condvar,
     /// Committed transactions with intents vacuum has not made versions
     /// yet: id → commit timestamp and the span of the intents' keys (`None`
     /// after a restart: unknown, so everywhere).  Readers resolve the
@@ -453,7 +463,70 @@ fn unlogged_limit(wal: u64) -> u64 {
     wal / 8
 }
 
+/// Synchronous replication's state (§M17.5 R3).
+#[derive(Default)]
+struct SyncState {
+    /// The last commit enough replicas applied
+    /// ([`Engine::set_replicated`]); commits past it wait, unseen.
+    replicated: u64,
+    /// The last commit made without waiting for them
+    /// ([`Engine::begin_local`]): durable, visible once they have it.
+    unseen: u64,
+}
+
+impl SyncState {
+    /// Up to where the commits are visible now: durable (a later one is)
+    /// and replicated.
+    fn visible(&self) -> u64 {
+        self.unseen.min(self.replicated)
+    }
+}
+
 impl Inner {
+    /// Makes visible what is replicated of the commits made without
+    /// waiting (under the `sync` lock).
+    fn publish_unseen(&self, sync: &SyncState, all: bool) {
+        let upto = if all { sync.unseen } else { sync.visible() };
+        if upto > self.visible.load(Ordering::Acquire) {
+            self.visible.fetch_max(upto, Ordering::AcqRel);
+            self.notify_visible();
+        }
+    }
+
+    fn notify_visible(&self) {
+        if self.visible_waiters.load(Ordering::Acquire) > 0 {
+            drop(lock(&self.visible_lock));
+            self.visible_cv.notify_all();
+        }
+    }
+
+    /// [`make_visible`](Self::make_visible) for a commit that does not wait
+    /// for the replicas: visible now if they have it, else once they do.
+    fn make_visible_local(&self, ts: u64) {
+        if self.sync_required.load(Ordering::Acquire) {
+            let mut sync = lock(&self.sync);
+            if self.sync_required.load(Ordering::Acquire) && sync.replicated < ts {
+                sync.unseen = sync.unseen.max(ts);
+                return;
+            }
+        }
+        self.make_visible(ts);
+    }
+
+    /// Makes the commits up to `ts` (durable) visible — with synchronous
+    /// replication once the replicas have them, so no reader here sees a
+    /// commit a promoted replica could lack (MySQL's `AFTER_SYNC`).
+    fn make_visible(&self, ts: u64) {
+        if self.sync_required.load(Ordering::Acquire) {
+            let mut sync = lock(&self.sync);
+            while self.sync_required.load(Ordering::Acquire) && sync.replicated < ts {
+                sync = self.sync_cv.wait(sync).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        self.visible.fetch_max(ts, Ordering::AcqRel);
+        self.notify_visible();
+    }
+
     /// Where the log ends now, the next transaction id to spill and the
     /// spilling ones, at one instant (under the commit lock): a decoder
     /// past that end that holds intents of a transaction below that id and
@@ -938,6 +1011,12 @@ impl Engine {
                 next_id: AtomicU64::new(1),
                 spilling: RwLock::new(BTreeMap::new()),
                 replica: AtomicBool::new(false),
+                sync_required: AtomicBool::new(false),
+                sync: Mutex::new(SyncState::default()),
+                sync_cv: Condvar::new(),
+                visible_waiters: AtomicUsize::new(0),
+                visible_lock: Mutex::new(()),
+                visible_cv: Condvar::new(),
                 holds: Mutex::new(Holds {
                     spills: BTreeMap::new(),
                     // The hold the log kept through a restart, until the
@@ -1331,7 +1410,15 @@ impl Engine {
         // (under the commit lock, in order) and was applied there: durable
         // up to it, they are all visible.
         self.inner.store.wait_durable(lsn)?;
-        self.inner.visible.fetch_max(ts, Ordering::AcqRel);
+        if self.inner.sync_required.load(Ordering::Acquire) {
+            // With synchronous replication the commit is seen once the
+            // replicas have it: waited for a while, never for good (the
+            // commit lost to may wait for a replica that is not there —
+            // or that is logging in, its audit record the loser).
+            self.wait_visible(Timestamp(ts), std::time::Duration::from_millis(100));
+            return Ok(());
+        }
+        self.inner.make_visible(ts);
         Ok(())
     }
 
@@ -1369,7 +1456,9 @@ impl Engine {
         drop(last);
         let lsn = self.inner.last_lsn.load(Ordering::Acquire);
         self.inner.store.wait_durable(lsn)?;
-        self.inner.visible.fetch_max(at, Ordering::AcqRel);
+        if !self.inner.sync_required.load(Ordering::Acquire) {
+            self.inner.visible.fetch_max(at, Ordering::AcqRel);
+        }
         Ok((Timestamp(at), start))
     }
 
@@ -1390,6 +1479,126 @@ impl Engine {
     /// (§M17.5: how far behind a replica is, in bytes).
     pub fn log_span(&self) -> (nucleus_storage::Lsn, nucleus_storage::Lsn) {
         (self.inner.store.log_start(), self.inner.store.log_end())
+    }
+
+    /// Synchronous replication (§M17.5 R3): from now on a commit is
+    /// visible — and its `commit` returns — once
+    /// [`set_replicated`](Self::set_replicated) says the replicas have it;
+    /// `false` lets every commit waiting go.  It waits for as long as no
+    /// replica says so, as PostgreSQL's synchronous commit does.
+    pub fn require_replicas(&self, on: bool) {
+        let sync = lock(&self.inner.sync);
+        self.inner.sync_required.store(on, Ordering::Release);
+        if !on {
+            self.inner.publish_unseen(&sync, true);
+        }
+        drop(sync);
+        self.inner.sync_cv.notify_all();
+    }
+
+    /// The replicas have every commit up to `ts`, durable: those commits
+    /// may be visible ([`require_replicas`](Self::require_replicas)).
+    pub fn set_replicated(&self, ts: Timestamp) {
+        let mut sync = lock(&self.inner.sync);
+        if ts.0 > sync.replicated {
+            sync.replicated = ts.0;
+            self.inner.publish_unseen(&sync, false);
+            drop(sync);
+            self.inner.sync_cv.notify_all();
+        }
+    }
+
+    /// The last commit made here, visible or not yet (a synchronous one
+    /// waiting for its replicas, one waiting for the log).
+    pub fn last_commit(&self) -> Timestamp {
+        Timestamp(*lock(&self.inner.commit))
+    }
+
+    /// Waits until a snapshot sees commit `ts`, or `timeout`: whether it
+    /// does (a replica's reader waiting for a commit it was told of, its
+    /// token, §M17.5 R3).
+    pub fn wait_visible(&self, ts: Timestamp, timeout: std::time::Duration) -> bool {
+        let seen = || self.inner.visible.load(Ordering::Acquire) >= ts.0;
+        if seen() {
+            return true;
+        }
+        let until = std::time::Instant::now() + timeout;
+        self.inner.visible_waiters.fetch_add(1, Ordering::AcqRel);
+        let mut g = lock(&self.inner.visible_lock);
+        let done = loop {
+            if seen() {
+                break true;
+            }
+            let now = std::time::Instant::now();
+            if now >= until {
+                break false;
+            }
+            g = self
+                .inner
+                .visible_cv
+                .wait_timeout(g, until - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        };
+        drop(g);
+        self.inner.visible_waiters.fetch_sub(1, Ordering::AcqRel);
+        done
+    }
+
+    /// A read-only transaction at `at`, a durable commit not yet visible
+    /// here (with synchronous replication, one waiting for its replicas):
+    /// the snapshot [`replication_start`](Self::replication_start) gives a
+    /// replica to copy.
+    pub fn begin_seed(&self, at: Timestamp) -> Result<Transaction> {
+        let durable_last = *lock(&self.inner.commit);
+        if at.0 > durable_last {
+            return Err(Error::SnapshotTooOld);
+        }
+        let visible = self.inner.visible.load(Ordering::Acquire);
+        if at.0 <= visible {
+            return self.begin_with(TxnOptions {
+                at: Some(at),
+                read_only: true,
+                ..Default::default()
+            });
+        }
+        // Registered as any snapshot is, so nothing it needs is vacuumed.
+        *lock(&self.inner.active).entry(at.0).or_insert(0) += 1;
+        let mut t = self.begin_registered(at.0);
+        t.read_only = true;
+        Ok(t)
+    }
+
+    /// A transaction whose commit returns once durable here, not waiting
+    /// for the replicas of synchronous replication
+    /// ([`require_replicas`](Self::require_replicas); PostgreSQL's
+    /// `synchronous_commit = local`): visible once they have it — and
+    /// lost, as an asynchronous commit is, if this database fails over
+    /// before.  For records of the server's own: a replica's login writes
+    /// an audit record, and waiting for a replica it would wait for
+    /// itself.  With synchronous replication it reads from the last
+    /// commit, visible or not: the records before it (the audit chain's
+    /// head) may still wait for the replicas, and from a snapshot before
+    /// them it would conflict with them until they are seen.  What it
+    /// reads is visible before it is, and lost with it.
+    pub fn begin_local(&self) -> Transaction {
+        let start = if self.inner.sync_required.load(Ordering::Acquire) {
+            let last = *lock(&self.inner.commit);
+            let mut active = lock(&self.inner.active);
+            // (Registered at or past the visible snapshot: nothing it
+            // reads can have been collected.)
+            let start = last.max(self.inner.visible.load(Ordering::Acquire));
+            *active.entry(start).or_insert(0) += 1;
+            start
+        } else {
+            let mut active = lock(&self.inner.active);
+            let start = self.inner.visible.load(Ordering::Acquire);
+            *active.entry(start).or_insert(0) += 1;
+            start
+        };
+        let mut t = self.begin_registered(start);
+        t.local = true;
+        t
     }
 
     /// Makes this database a replica, whose transactions all read only but
@@ -1514,13 +1723,21 @@ impl Engine {
             *active.entry(start).or_insert(0) += 1;
             start
         };
+        let mut t = self.begin_registered(start);
+        t.read_only |= opts.read_only || opts.at.is_some();
+        t.isolation = opts.isolation;
+        Ok(t)
+    }
+
+    /// A transaction at `start`, already counted in `active`.
+    fn begin_registered(&self, start: u64) -> Transaction {
         self.inner.begun.fetch_add(1, Ordering::Relaxed);
         let began = (
             self.inner.wall_micros(),
             self.inner.began_seq.fetch_add(1, Ordering::Relaxed),
         );
         lock(&self.inner.began).insert(began);
-        Ok(Transaction {
+        Transaction {
             engine: Arc::clone(&self.inner),
             start,
             began,
@@ -1529,10 +1746,8 @@ impl Engine {
             spilled: None,
             span: None,
             spans: Spans::default(),
-            read_only: opts.read_only
-                || opts.at.is_some()
-                || self.inner.replica.load(Ordering::Acquire),
-            isolation: opts.isolation,
+            read_only: self.inner.replica.load(Ordering::Acquire),
+            isolation: Isolation::default(),
             done: false,
             reads: Mutex::new(ReadSet::default()),
             fresh: Vec::new(),
@@ -1545,7 +1760,8 @@ impl Engine {
             restoring: false,
             appends: Vec::new(),
             replicated: None,
-        })
+            local: false,
+        }
     }
 
     /// Makes the database file current (see `Store::checkpoint`); commits
@@ -3101,6 +3317,8 @@ pub struct Transaction {
     /// A primary's commit applied: its timestamp and time
     /// ([`Transaction::commit_replicated`]).
     replicated: Option<(u64, Option<u64>)>,
+    /// Its commit does not wait for the replicas ([`Engine::begin_local`]).
+    local: bool,
 }
 
 /// A savepoint: for each key written since, this transaction's own write
@@ -3494,6 +3712,16 @@ impl Transaction {
             fill,
         });
         Ok(())
+    }
+
+    /// [`Engine::wait_visible`] on this transaction's database (its
+    /// snapshot does not move: what it waits for is for a transaction
+    /// begun after).
+    pub fn wait_visible(&self, ts: Timestamp, timeout: std::time::Duration) -> bool {
+        Engine {
+            inner: Arc::clone(&self.engine),
+        }
+        .wait_visible(ts, timeout)
     }
 
     /// [`Engine::wait_appended`] on this transaction's database (its
@@ -4294,7 +4522,11 @@ impl Transaction {
             (ts, lsn, appended, hit)
         };
         engine.store.wait_durable(lsn)?;
-        engine.visible.fetch_max(ts, Ordering::AcqRel);
+        if self.local {
+            engine.make_visible_local(ts);
+        } else {
+            engine.make_visible(ts);
+        }
         if !hit.is_empty() {
             for w in &hit {
                 w.last.fetch_max(ts, Ordering::AcqRel);
