@@ -44,13 +44,16 @@ The service is defined in [`proto/nucleus/v1/nucleus.proto`](proto/nucleus/v1/nu
   synchronous, no async runtime — a connection's calls run on its
   threads, an answer's frames written together; cleartext with prior
   knowledge, or TLS offering `h2` (ALPN).  Calls on one connection run
-  at once (100 at most), each in its own session.
+  at once (100 at most), each in its own session; a call done gives
+  its session back for the connection's next call of the same login,
+  logged in on again with every check (issue #28).
 
 Measured on one machine (Rust clients that decode every row, `tonic` and
-`nucleus-client`): a row by key 99.5 µs (`ncp` 27.1 µs), 1,000 rows 492
-µs (313), 100,000 rows 22.0 ms (18.3).  A table's `Get` 177 µs (`Query`
-100 µs): a call reads its database's schema first, 73 µs in a fresh
-session (issue #28); a table's `List` of 1,000 rows 769 µs (605).
+`nucleus-client`): a row by key 91.6 µs (`ncp` 27.2 µs), 1,000 rows 498
+µs (315), 100,000 rows 22.3 ms (18.1).  A table's `Get` 105.7 µs
+(`Query` 89.2 µs): a call reads its database's schema first, in the
+session the connection's last call of the same login gave back (issue
+#28); a table's `List` of 1,000 rows 722 µs (606).
 
 - **A service per table** (`nucleus.tables.v1.<Table>Service`): `Get`,
   `List`, `Insert`, `Update`, `Delete`, `Watch` on the table's row

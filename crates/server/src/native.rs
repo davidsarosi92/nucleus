@@ -643,7 +643,7 @@ impl Exchange {
         id: u32,
         caller: Caller,
     ) -> Result<Self, Error> {
-        let session = login_once(&kv, &config, caller, &logger(&config, id))?;
+        let session = login_once(&kv, &config, caller, &logger(&config, id), None)?;
         Ok(Self {
             kv,
             config,
@@ -801,7 +801,7 @@ fn login(
         }
     }
     Ok(admitted(
-        kv, config, &user, &database, identity, peer, tls, method, false, "ncp",
+        kv, config, &user, &database, identity, peer, tls, method, false, "ncp", None,
     )
     .map(|s| (version, s)))
 }
@@ -864,12 +864,26 @@ fn admitted(
     method: &str,
     recorded: bool,
     front_end: &str,
+    kept: Option<Session>,
 ) -> Result<Session, Error> {
     // The branch it names (PLAN.md §M14.13) — told only to who logged
     // in: the login is the main database's, the data and the privileges
     // the branch's.
     let data = crate::branch_of(kv, database)?;
-    let mut session = Session::with_registry(data, config.registry.clone());
+    // A session the front end kept from this caller's last request, if it
+    // serves this database and is as a login left it: logged in again
+    // below, every check made again, its parsed statements and catalog
+    // reads kept (issue #28).
+    let mut session = match kept {
+        Some(mut s) if s.is_over(&data) => {
+            if s.reuse() {
+                s
+            } else {
+                Session::with_registry(data, config.registry.clone())
+            }
+        }
+        _ => Session::with_registry(data, config.registry.clone()),
+    };
     match &identity {
         Some(id) => session.login_as(id),
         None => session.login(user),
@@ -939,7 +953,22 @@ pub fn session_for(
     id: u32,
     caller: Caller,
 ) -> Result<Session, Error> {
-    login_once(&kv, config, caller, &logger(config, id)).map(|(_, s)| s)
+    login_once(&kv, config, caller, &logger(config, id), None).map(|(_, s)| s)
+}
+
+/// [`session_for`] on `kept`, the session of the same caller's last
+/// request on this connection, when it can be reused
+/// ([`Session::reuse`]): the same checks — the proof, the role, the
+/// access rules — with what it parsed and read of the catalog kept, so a
+/// request a front end answers at a time does not start cold (issue #28).
+pub fn session_for_reusing(
+    kv: Arc<dyn Kv>,
+    config: &Config,
+    id: u32,
+    caller: Caller,
+    kept: Option<Session>,
+) -> Result<Session, Error> {
+    login_once(&kv, config, caller, &logger(config, id), kept).map(|(_, s)| s)
 }
 
 /// Logs `caller` in at once: the checks a login over a connection makes —
@@ -950,6 +979,7 @@ fn login_once(
     config: &Config,
     caller: Caller,
     log: &dyn Fn(&str, &str),
+    kept: Option<Session>,
 ) -> Result<(u16, Session), Error> {
     let Caller {
         user,
@@ -1038,7 +1068,7 @@ fn login_once(
         }
     }
     admitted(
-        kv, config, &user, &database, identity, peer, tls, method, recorded, &front_end,
+        kv, config, &user, &database, identity, peer, tls, method, recorded, &front_end, kept,
     )
     .map(|s| (version, s))
 }

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A connection's session kept between its requests (gh #28):
+  `Call::done` and `Logins::done` give a request's session back, and the
+  connection's next request of the same login logs in on it again
+  (`nucleus_server::session_for_reusing`, every check made again) with
+  what it parsed and read of the catalog kept.  The preflight lets a page
+  send `MCP-Protocol-Version` too.
+
 - `Logins`: a login per request for a front end outside `web` (gRPC) —
   `Logins::new` (the connection's peer, TLS and defaults) and
   `session_for` (a request's `Authorization`, `?database=`, `?user=`),

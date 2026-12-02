@@ -361,7 +361,9 @@ impl Grpc {
         let message = check!(proto::unframe(&req.body).map_err(Status::invalid));
         if let Route::Table(service, method) = route {
             let (mut session, deadline) = check!(self.begin(logins, req, started));
-            return self.table(&mut session, &service, &method, message, deadline, out);
+            let r = self.table(&mut session, &service, &method, message, deadline, out);
+            give_back(logins, session, deadline);
+            return r;
         }
         let (sql, params) = check!(proto::query_request(message).map_err(Status::invalid));
         let (mut session, deadline) = check!(self.begin(logins, req, started));
@@ -376,7 +378,9 @@ impl Grpc {
             ));
         }
         if route == Route::Query {
-            return self.query(&mut session, &parsed[0].0, &params, out);
+            let r = self.query(&mut session, &parsed[0].0, &params, out);
+            give_back(logins, session, deadline);
+            return r;
         }
         let rows = &|w: &mut Writer, field: u32, row: &[Value]| proto::put_row(w, field, row);
         self.subscribe(
@@ -712,6 +716,16 @@ impl Sink for TableRows<'_> {
 
 /// How a live query's rows are written: into a message, as a field.
 type Rows<'a> = &'a dyn Fn(&mut Writer, u32, &[Value]);
+
+/// Gives a call's session back to the connection, for its next call of
+/// the same login to log in on again (issue #28): the deadline's
+/// `statement_timeout` reset first, so that it is as a login left it.
+fn give_back(logins: &Logins, mut session: Session, deadline: Option<Instant>) {
+    if deadline.is_some() && run(&mut session, "RESET statement_timeout", &[]).is_err() {
+        return;
+    }
+    logins.done(session);
+}
 
 /// One statement of `sql` run.
 fn run(session: &mut Session, sql: &str, params: &[Value]) -> nucleus_sql::ext::Result<Output> {

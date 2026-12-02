@@ -32,7 +32,7 @@ nucleus-grpc.workspace = true
 nucleus-tls.workspace = true
 nucleus-oidc.workspace = true
 nucleus-ldap.workspace = true
-nucleus-mcp.workspace = true
+nucleus-mcp = { workspace = true, features = ["http"] }
 nucleus-console.workspace = true
 nucleus-prometheus.workspace = true
 nucleus-signals.workspace = true

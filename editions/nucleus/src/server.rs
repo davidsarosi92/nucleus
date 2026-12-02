@@ -3,7 +3,7 @@
 //! which this edition includes) and MongoDB's (`mongo-compat`) on request,
 //! the sample protocol adapter (`--front-end ndjson`, newline-delimited
 //! JSON onto streams), and the nucleus protocol over WebSocket and HTTP
-//! (`--web`, the `web` module), gRPC (`--grpc`, the `grpc` module); TLS
+//! (`--web`, the `web` module; MCP over HTTP at its `/mcp`), gRPC (`--grpc`, the `grpc` module); TLS
 //! (the `tls` module) for clients that ask, given a
 //! certificate and its key.
 
@@ -24,12 +24,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     fronts.add(Arc::new(nucleus_mongo_compat::Mongo))?;
     fronts.add(Arc::new(nucleus_ndjson::Ndjson))?;
     fronts.add(Arc::new(nucleus_console::Console::new()))?;
-    fronts.add(Arc::new(
-        nucleus_web::Web::new()
-            .with(Arc::new(nucleus_graphql::Graphql::default()))
-            .with(Arc::new(nucleus_rest::Rest::default())),
-    ))?;
     fronts.add(Arc::new(nucleus_grpc::Grpc::default()))?;
+    // MCP over HTTP on the web front end (`/mcp`): read-only tools unless
+    // the flags offer more.
+    let mut mcp_options = nucleus_mcp::Options::default();
+    let mut mcp_origins = Vec::new();
     // (front end, address): ncp always, on `--listen`'s address.
     let mut listen: Option<String> = None;
     let mut extra: Vec<(String, Option<String>)> = Vec::new();
@@ -82,6 +81,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--console" => extra.push(("console".into(), addr(&mut rest))),
             "--web" => extra.push(("web".into(), addr(&mut rest))),
             "--grpc" => extra.push(("grpc".into(), addr(&mut rest))),
+            "--mcp-allow-writes" => mcp_options.allow_writes = true,
+            "--mcp-memory" => mcp_options.memory = true,
+            "--mcp-allow-erasure" => mcp_options.erasure = true,
+            "--mcp-origin" => {
+                mcp_origins.push(rest.next().ok_or("--mcp-origin needs an origin")?.clone())
+            }
             "--otlp" => otlp = Some(rest.next().ok_or("--otlp needs an endpoint")?.clone()),
             "--metrics" => {
                 metrics =
@@ -436,6 +441,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         secrets_key.map(Into::into),
         subject_keys.map(Into::into),
     )?;
+    let mcp = mcp_origins
+        .iter()
+        .fold(nucleus_mcp::http::Mcp::new(mcp_options), |m, o| {
+            m.allow_origin(o)
+        });
+    fronts.add(Arc::new(
+        nucleus_web::Web::new()
+            .with(Arc::new(nucleus_graphql::Graphql::default()))
+            .with(Arc::new(nucleus_rest::Rest::default()))
+            .with(Arc::new(mcp)),
+    ))?;
     let mut plan = vec![("ncp".to_string(), listen)];
     plan.extend(extra);
     let mut listeners = Vec::new();

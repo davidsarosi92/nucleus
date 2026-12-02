@@ -37,7 +37,7 @@ inside a program, a browser page or a phone app.
   commit changed.
 - **Memory for AI models**: memory stores with `REMEMBER`, `recall()` and
   citations, provable erasure (`FORGET SUBJECT`, backups included), and an
-  MCP server (`nucleus mcp`).  See [`docs/memory.md`](docs/memory.md).
+  MCP server (`nucleus mcp`, or remote at the server's `/mcp`).  See [`docs/memory.md`](docs/memory.md).
 - **Time and branches**: reading the whole database as of a past time,
   and copy-on-write branches made in constant time.
 - **Operations**: online schema changes, migrations, incremental and

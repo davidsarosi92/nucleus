@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A read's or a write's session is given back to the connection for its
+  next request of the same login (gh #28).
+
 - Changes as server-sent events (nucleus PLAN.md §M16.6b R2): `GET` with
   `Accept: text/event-stream` answers `snapshot`, then a `change` per
   commit (`deleted`, `inserted`), `: keep-alive` every

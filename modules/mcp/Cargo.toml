@@ -7,11 +7,29 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
 readme = "README.md"
 
-# The protocol only: the database is behind a trait (`Database`), which
-# the edition implements for a local directory and for a server.
+# The protocol: the database is behind a trait (`Database`), which the
+# edition implements for a local directory and for a server.  With `http`,
+# MCP's Streamable HTTP transport as a service of the `web` front end, the
+# database a caller's session.
 [dependencies]
 # MCP is JSON-RPC 2.0.
 serde_json = "1"
+nucleus-http-serve = { version = "0.1.0", path = "../http-serve", optional = true }
+nucleus-sql = { version = "0.1.0", path = "../../crates/sql", optional = true }
+nucleus-web = { version = "0.1.0", path = "../web", optional = true }
+
+[features]
+http = ["dep:nucleus-http-serve", "dep:nucleus-sql", "dep:nucleus-web"]
+
+[dev-dependencies]
+nucleus-crypto = { version = "0.1.0", path = "../../crates/crypto" }
+nucleus-kv = { version = "0.1.0", path = "../../crates/kv" }
+nucleus-server = { version = "0.1.0", path = "../../crates/server" }
+nucleus-web = { version = "0.1.0", path = "../web" }
+
+[[test]]
+name = "http"
+required-features = ["http"]
 
 [lints.rust]
 unsafe_code = "forbid"

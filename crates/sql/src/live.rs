@@ -862,6 +862,11 @@ impl Subscription {
 }
 
 impl Subscriptions {
+    /// Whether it has none.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
     /// `SUBSCRIBE name AS query`.
     pub(crate) fn subscribe(
         &mut self,

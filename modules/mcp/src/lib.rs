@@ -4,14 +4,19 @@
 //! runs read-only queries under a row and time limit, explains and lints
 //! them, and, when allowed, writes.
 //!
-//! The protocol only: JSON-RPC 2.0 over a line-delimited stream (MCP's
-//! stdio transport), the tools, and the SQL they run.  The database is a
+//! The protocol: JSON-RPC 2.0 over a line-delimited stream (MCP's stdio
+//! transport), the tools, and the SQL they run; with the `http` feature,
+//! MCP's Streamable HTTP transport too, as a service of the `web` front
+//! end ([`http::Mcp`]).  The database is a
 //! [`Database`] — the edition gives a local directory or a server.  A read
 //! tool's SQL goes to the database marked read-only, which refuses
 //! anything but reads (so `COMMIT; INSERT …` cannot slip out), and runs in
 //! a `BEGIN READ ONLY` transaction rolled back after it.
 
 use std::io::{self, BufRead, Write};
+
+#[cfg(feature = "http")]
+pub mod http;
 
 use serde_json::{Value as Json, json};
 
@@ -180,6 +185,11 @@ fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+/// The answer to a message that is not JSON.
+pub fn parse_error(e: &serde_json::Error) -> Json {
+    error(Json::Null, -32700, &format!("parse error: {e}"))
+}
+
 /// The server's state.
 pub struct Server<'a> {
     db: &'a mut dyn Database,
@@ -228,10 +238,14 @@ impl<'a> Server<'a> {
 
     /// One message in, its answer out (`None` for a notification).
     pub fn handle(&mut self, line: &str) -> Option<Json> {
-        let msg: Json = match serde_json::from_str(line) {
-            Ok(m) => m,
-            Err(e) => return Some(error(Json::Null, -32700, &format!("parse error: {e}"))),
-        };
+        match serde_json::from_str(line) {
+            Ok(msg) => self.handle_json(msg),
+            Err(e) => Some(parse_error(&e)),
+        }
+    }
+
+    /// [`handle`](Self::handle) for a message read already.
+    pub fn handle_json(&mut self, msg: Json) -> Option<Json> {
         // A batch (2025-03-26): each in turn.
         if let Json::Array(items) = msg {
             let replies: Vec<Json> = items.iter().filter_map(|m| self.message(m)).collect();

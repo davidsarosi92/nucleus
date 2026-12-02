@@ -978,6 +978,12 @@ dependencies = [
 name = "nucleus-mcp"
 version = "0.1.0"
 dependencies = [
+ "nucleus-crypto",
+ "nucleus-http-serve",
+ "nucleus-kv",
+ "nucleus-server",
+ "nucleus-sql",
+ "nucleus-web",
  "serde_json",
 ]
 

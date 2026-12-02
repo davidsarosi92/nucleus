@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A call's session is given back to the connection (gh #28), its
+  deadline's `statement_timeout` reset: the next call of the same login
+  logs in on it again, every check made again.  A row by key 106.5 →
+  91.6 µs, a table's `Get` 177 → 105.7 µs.
+
 - A service per table, `nucleus.tables.v1` (nucleus PLAN.md §M16.6b P2):
   `Get`, `List`, `Insert`, `Update`, `Delete`, `Watch`, fields numbered
   as the columns; server reflection (`grpc.reflection.v1`, `v1alpha`);

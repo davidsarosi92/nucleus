@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A request's session is given back to the connection for its next
+  request of the same login (gh #28).
+
 - `compile::compile_rows`: a query of one root field, a table's rows,
   compiled to a flat statement answering a row of JSON text per row
   (REST's changes, §M16.6b R2); `values` and `rows` are public.

@@ -723,3 +723,112 @@ async fn over_tls_with_alpn() {
     let r = query(&ch, "SELECT x FROM generate_series(1, 20000) x").await;
     assert_eq!(r.iter().map(|m| m.rows.len()).sum::<usize>(), 20_000);
 }
+
+/// The first column of the last reply's first row, as text.
+fn first_text(r: &[QueryReply]) -> Option<String> {
+    match r.last()?.rows.first()?.values.first()?.kind.as_ref()? {
+        Kind::TextValue(t) => Some(t.clone()),
+        Kind::IntValue(i) => Some(i.to_string()),
+        Kind::NullValue(_) => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A connection's calls of one login run in one session, logged in again
+/// for each (issue #28): what a call leaves in it — a setting, a role, a
+/// transaction, a `currval`, a deadline's timeout — is not the next
+/// call's, and a login refused since is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_s_session_is_left_as_a_login_leaves_it() {
+    let addr = start(Grpc::default(), None);
+    let ch = ready(addr).await;
+    query(&ch, "CREATE TABLE t (id INT PRIMARY KEY)").await;
+    query(&ch, "CREATE SEQUENCE s").await;
+    query(&ch, "CREATE USER alice PASSWORD 'pw'").await;
+    let show = |name: &'static str| {
+        let ch = ch.clone();
+        // The setting, or that it is unset (42704).
+        async move {
+            query_as(&ch, ADMIN, &format!("SHOW {name}"), Vec::new())
+                .await
+                .map(|r| first_text(&r))
+                .map_err(|e| e.code())
+        }
+    };
+    let timeout = show("statement_timeout").await;
+    let name = show("application_name").await;
+
+    query(&ch, "SET application_name = 'left'").await;
+    assert_eq!(show("application_name").await, name);
+    query(&ch, "SET ROLE alice").await;
+    assert_eq!(
+        first_text(&query(&ch, "SELECT current_user").await).as_deref(),
+        Some("admin")
+    );
+    // A transaction a call began ends with it: the next call's insert is
+    // committed, seen from another connection.
+    query(&ch, "BEGIN").await;
+    query(&ch, "INSERT INTO t VALUES (1)").await;
+    let other = channel(addr).await;
+    assert_eq!(
+        first_text(&query(&other, "SELECT count(*) FROM t").await).as_deref(),
+        Some("1")
+    );
+    query(&ch, "SELECT nextval('s')").await;
+    let e = query_as(&ch, ADMIN, "SELECT currval('s')", Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.metadata()
+            .get("nucleus-sqlstate")
+            .map(|v| v.to_str().unwrap()),
+        Some("55000"),
+        "{e:?}"
+    );
+    // A deadline's statement_timeout is the call's.
+    let mut client = tonic::client::Grpc::new(ch.clone());
+    client.ready().await.unwrap();
+    let mut req = request(
+        QueryRequest {
+            sql: "SELECT 1".into(),
+            params: Vec::new(),
+        },
+        ADMIN,
+    );
+    req.set_timeout(Duration::from_secs(60));
+    let mut stream: Streaming<QueryReply> = client
+        .server_streaming(
+            req,
+            "/nucleus.v1.Nucleus/Query".parse().unwrap(),
+            ProstCodec::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    while stream.next().await.is_some() {}
+    assert_eq!(show("statement_timeout").await, timeout);
+
+    // A login refused since its last call: refused.
+    let alice = ("alice", "pw");
+    query_as(&ch, alice, "SELECT 1", Vec::new()).await.unwrap();
+    query_as(&ch, alice, "SELECT 1", Vec::new()).await.unwrap();
+    query(&ch, "ALTER USER alice PASSWORD 'new'").await;
+    let e = query_as(&ch, alice, "SELECT 1", Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::Unauthenticated, "{e:?}");
+    let alice = ("alice", "new");
+    query_as(&ch, alice, "SELECT 1", Vec::new()).await.unwrap();
+    query(&ch, "ALTER USER alice NOLOGIN").await;
+    let e = query_as(&ch, alice, "SELECT 1", Vec::new())
+        .await
+        .unwrap_err();
+    assert_ne!(e.code(), Code::Ok, "{e:?}");
+    query(&ch, "ALTER USER alice LOGIN").await;
+    query_as(&ch, alice, "SELECT 1", Vec::new()).await.unwrap();
+    query(&ch, "REVOKE CONNECT ON DATABASE nucleus FROM PUBLIC").await;
+    let e = query_as(&ch, alice, "SELECT 1", Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied, "{e:?}");
+}

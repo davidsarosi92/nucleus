@@ -238,6 +238,10 @@ pub struct Logins {
     from: Context,
     name: String,
     admitted: Mutex<Option<String>>,
+    /// The session a request was answered in and gave back
+    /// ([`Logins::done`]), with its login: the next request of the same
+    /// login logs in on it again (issue #28).
+    kept: Mutex<Option<(String, Session)>>,
 }
 
 impl Logins {
@@ -262,6 +266,7 @@ impl Logins {
             from: Context { peer, tls },
             name: name.into(),
             admitted: Mutex::new(None),
+            kept: Mutex::new(None),
         }
     }
 
@@ -278,7 +283,14 @@ impl Logins {
             nucleus_server::PROTOCOL_VERSION,
             &self.name,
         )?;
-        match nucleus_server::session_for(self.kv.clone(), &self.config, self.id, caller) {
+        let kept = self.kept_for(&login);
+        match nucleus_server::session_for_reusing(
+            self.kv.clone(),
+            &self.config,
+            self.id,
+            caller,
+            kept,
+        ) {
             Ok(session) => {
                 *admitted = Some(login);
                 Ok(session)
@@ -286,6 +298,31 @@ impl Logins {
             Err(e) => {
                 *admitted = None;
                 Err(refusal(e.code, &e.message, &self.config))
+            }
+        }
+    }
+
+    /// Gives back the session a request was answered in, for the next
+    /// request of the same login to log in on again: its parsed statements
+    /// and catalog reads kept ([`nucleus_server::session_for_reusing`]).
+    /// Only a session a request is done with; one a stream or subscription
+    /// still holds is not given back.
+    pub fn done(&self, session: Session) {
+        let admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(login) = admitted.as_ref() {
+            *self.kept.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((login.clone(), session));
+        }
+    }
+
+    /// The kept session, if it is `login`'s.
+    fn kept_for(&self, login: &str) -> Option<Session> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        match kept.take() {
+            Some((l, s)) if l == login => Some(s),
+            other => {
+                *kept = other;
+                None
             }
         }
     }
@@ -305,7 +342,14 @@ impl Logins {
             nucleus_server::PROTOCOL_VERSION,
             &self.name,
         )?;
-        match nucleus_server::session_for(self.kv.clone(), &self.config, self.id, caller) {
+        let kept = self.kept_for(&login);
+        match nucleus_server::session_for_reusing(
+            self.kv.clone(),
+            &self.config,
+            self.id,
+            caller,
+            kept,
+        ) {
             Ok(session) => {
                 *admitted = Some(login);
                 Ok(session)
@@ -329,6 +373,9 @@ pub struct Call<'a> {
     id: u32,
     from: &'a Context,
     admitted: &'a mut Option<String>,
+    /// The session the connection's last request gave back, with its
+    /// login ([`Call::done`]).
+    kept: &'a mut Option<(String, Session)>,
     name: &'a str,
 }
 
@@ -345,7 +392,19 @@ impl Call<'_> {
             nucleus_server::PROTOCOL_VERSION,
             self.name,
         )?;
-        match nucleus_server::session_for(self.kv.clone(), self.config, self.id, caller) {
+        // The connection's last session, if it was this login's: logged
+        // in on again, every check made again (issue #28).
+        let kept = match self.kept.take() {
+            Some((l, s)) if l == login => Some(s),
+            _ => None,
+        };
+        match nucleus_server::session_for_reusing(
+            self.kv.clone(),
+            self.config,
+            self.id,
+            caller,
+            kept,
+        ) {
             Ok(session) => {
                 *self.admitted = Some(login);
                 Ok(session)
@@ -354,6 +413,16 @@ impl Call<'_> {
                 *self.admitted = None;
                 Err(refusal(e.code, &e.message, self.config))
             }
+        }
+    }
+
+    /// Gives back the session the request was answered in, for the
+    /// connection's next request of the same login to log in on again:
+    /// what it parsed and read of the catalog kept.  Only a session the
+    /// request is done with — not one a streamed answer still holds.
+    pub fn done(&mut self, session: Session) {
+        if let Some(login) = self.admitted.as_ref() {
+            *self.kept = Some((login.clone(), session));
         }
     }
 
@@ -476,6 +545,8 @@ impl FrontEnd for Web {
         // The login this connection's requests made, once admitted: the
         // same again is not recorded again in the audit log.
         let mut admitted = None;
+        // The session its last request gave back, with its login.
+        let mut kept = None;
         loop {
             let req = match read_request(&mut r, LIMITS) {
                 Ok(Some(req)) => req,
@@ -551,6 +622,7 @@ impl FrontEnd for Web {
                             from: Context { peer, tls },
                             name: s.name().into(),
                             admitted: Mutex::new(None),
+                            kept: Mutex::new(None),
                         };
                         return s.socket(socket, logins);
                     }
@@ -569,6 +641,7 @@ impl FrontEnd for Web {
                             id,
                             from: &from,
                             admitted: &mut admitted,
+                            kept: &mut kept,
                             name: s.name(),
                         };
                         let mut reply = s.serve(&req, &mut call);
@@ -748,7 +821,8 @@ fn connection(keep: bool) -> &'static str {
 fn preflight(w: &mut dyn Stream, methods: &str, keep: bool) -> io::Result<()> {
     let head = format!(
         "HTTP/1.1 204 No Content\r\n{COMMON}Access-Control-Allow-Methods: {methods}\r\n\
-         Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Prefer, Range\r\n\
+         Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Prefer, Range, \
+         MCP-Protocol-Version\r\n\
          Access-Control-Max-Age: 86400\r\n{}\r\n",
         connection(keep)
     );

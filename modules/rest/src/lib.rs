@@ -486,6 +486,7 @@ impl Rest {
             let schema =
                 nucleus_graphql::read_schema(&mut session, false).map_err(|e| refused(&e))?;
             let doc = openapi::document(&schema).to_string();
+            call.done(session);
             return Ok(Reply::new(
                 200,
                 "application/openapi+json",
@@ -525,8 +526,18 @@ impl Rest {
             {
                 self.changes(req, session, &schema, table, &q)
             }
-            "GET" => self.read(req, &mut session, &schema, table, &q),
-            "POST" | "PATCH" | "DELETE" => self.write(req, &mut session, &schema, table, &q, &pref),
+            // The session given back for the connection's next request
+            // (issue #28); a stream of changes keeps its own.
+            "GET" => {
+                let r = self.read(req, &mut session, &schema, table, &q);
+                call.done(session);
+                r
+            }
+            "POST" | "PATCH" | "DELETE" => {
+                let r = self.write(req, &mut session, &schema, table, &q, &pref);
+                call.done(session);
+                r
+            }
             other => Err(fail(
                 405,
                 "PGRST117",

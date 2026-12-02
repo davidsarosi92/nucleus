@@ -302,7 +302,7 @@ are marked ✅.
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
 | | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
-| | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`). MCP over HTTP (D19) not among its steps; §M16.7 on the user's word |
+| | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's engine 37 KB over its 11 MiB budget: the user's word. Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ⬜ |
@@ -1210,9 +1210,9 @@ with row and time limits, explain, lint, writes when allowed; for a
 directory or a server; end to end in the edition's tests); B4
 `docs/llm.md` ✅ (the dialect, what is missing and what to use instead,
 the catalog, hints, `EXPLAIN` and the linter, the common codes).  Left
-for later: MCP over HTTP (Streamable HTTP) for remote clients, resources
-and prompts, typed parameters (they are bound as literals), hints for
-syntax errors.
+for later: resources and prompts, typed parameters (they are bound as
+literals), hints for syntax errors.  MCP over HTTP (Streamable HTTP) for
+remote clients ✅ 2026-12-02, at the web front end's `/mcp` (§M16.6b).
 
 ### §M14.11 — Large data foundations ✅ (DOCS §5.2, §8.5, §8.7, §10, `docs/benchmarks.md`)
 
@@ -16068,15 +16068,74 @@ server's login, roles, row-level security and statement budgets
       (`Kv::watch`, `KvTxn::watched_as_at`), through `nucleus_sql::ext`
       — is recorded on issue #28 with the session-per-request cost, on
       the user's word.
+- **gh #28 — a connection's session kept between its requests** ✅
+  2026-12-02 (on the user's word, after §M16.7).
+  - *Design.*  A request a web front end answers (GraphQL, REST, gRPC,
+    MCP) gives its session back to the connection when it is done with
+    it (`Call::done`, `Logins::done`); the connection's next request of
+    the same login (user, database, front end, `Authorization`) logs in
+    on it again (`nucleus_server::session_for_reusing`): the throttle,
+    the proof, the role's `LOGIN` and `VALID UNTIL`, `CONNECT`, the
+    access rules, `max_connections` — every check made again, so a
+    password changed or a login revoked between two requests is refused
+    at the second.  What it keeps is what it parsed and what it read of
+    the catalog: the catalog cache now compares the identity by value,
+    not by address, so a login as the same role keeps it.
+  - A session is taken again only as a login leaves it
+    (`Session::reuse`): no open transaction, no setting (`SET`, the
+    default isolation), no `SET ROLE`, no subscription, no subject key
+    presented; else a fresh one.  Reused, its `currval`s, its statement
+    rate window, its audit text and its `nc_catalog.sessions` entry are
+    cleared.  gRPC resets a deadline's `statement_timeout` before giving
+    it back, MCP runs `RESET ALL` (its tools set the timeout); a stream
+    (REST's changes, subscriptions) keeps its own.  `POST /ncp` is left
+    as it is: a client that sends many requests takes the WebSocket.
+  - Prior art: connection poolers' session reset (PgBouncer's
+    `server_reset_query`, `DISCARD ALL`), with the login checked again
+    as a pool does not.
+  - Tests: `modules/grpc/tests/grpc.rs`
+    `a_call_s_session_is_left_as_a_login_leaves_it` (a setting, a
+    role, a transaction, a `currval`, a deadline, a password changed,
+    `NOLOGIN`, `CONNECT` revoked); checked by making `reuse` take every
+    session (it fails at once).
+  - Measured (release, the P1/P2 harness, ABBA, best median of five):
+    a row by key over `Query` 106.5 → 91.6 µs (reuse off, on); a
+    table's `Get` 177 → 105.7 µs, its schema read now in a warm
+    session; 1,000 and 100,000 rows unchanged within noise.  `ncp`
+    27.0 µs; of the rest, 51 µs is the `tonic` client's own round trip.
+- **D19's MCP over HTTP** ✅ 2026-12-02 (§M14.10's "left for later").
+  - *Study.*  MCP's Streamable HTTP transport (2025-03-26, 2025-06-18):
+    one endpoint; a `POST` of JSON-RPC messages answered as JSON or as
+    a server-sent stream, notifications and responses `202`; a `GET`
+    opens the server's own stream or is `405`; an optional
+    `Mcp-Session-Id`; `MCP-Protocol-Version` on every request after the
+    first; the `Origin` checked against DNS rebinding.  None of the
+    tools sends progress or asks the client anything, so the answer is
+    JSON and there is no stream; and no MCP session — each request
+    logs in on its own, so any request may go to any connection.
+  - *Built.*  `nucleus_mcp::http::Mcp` (the `mcp` module's `http`
+    feature), a service of the web front end at `/mcp`: `nucleus mcp`'s
+    tools over the caller's session (its roles, row-level security,
+    budgets), reads read-only.  Origins taken: none (not a browser),
+    the loopback's pages, and those named (`--mcp-origin`).  The
+    server's flags `--mcp-allow-writes`, `--mcp-memory`,
+    `--mcp-allow-erasure`.  OAuth's discovery (RFC 9728's resource
+    metadata) is not served: a client gives `Basic` or a `Bearer` token
+    the server's issuer signed.
+  - Tests: `modules/mcp/tests/http.rs` (initialize, a notification's
+    `202`, tools, a batch, privileges, the login's `401`, a session left
+    clean, origins, versions, `415`, `406`, a parse error, `GET` and
+    `DELETE`); and against the official TypeScript SDK's
+    `StreamableHTTPClientTransport` (1.32.2) on a real server: connect,
+    protocol 2025-06-18, tools listed, a query answered.
 - Each step: DOCS, the module's README and CHANGELOG, README, a mutation
   check, and its cost measured beside `ncp`'s.
 
 **Done when:** a browser reaches nucleus over WebSocket and HTTP with the
 same login, and GraphQL, REST and gRPC clients query, write and
 subscribe with the database's permissions, each request one statement.
-✅ 2026-11-30 (W1–P2).  Not among its steps: D19's "it also carries MCP
-over HTTP" (§M14.10's "left for later") — still open, on the user's
-word.
+✅ 2026-11-30 (W1–P2).  D19's "it also carries MCP over HTTP"
+(§M14.10's "left for later") ✅ 2026-12-02, with gh #28.
 
 ### §M16.7 — Sync: devices and a server ✅
 

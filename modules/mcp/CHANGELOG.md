@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- MCP over HTTP (nucleus PLAN.md §M16.6b, D19): the `http` feature's
+  `http::Mcp`, MCP's Streamable HTTP transport as a service of the `web`
+  front end at `/mcp` — JSON answers, `202` for notifications, no
+  session, `GET` `405`, the `Origin` checked (`allow_origin`), the
+  protocol version checked; the tools over the caller's session.
+  `Server::handle_json` (a message parsed already) and `parse_error`.
+
 - `json` cells are JSON (nucleus PLAN.md §M14.15 J5): a document comes
   back as the object or array it is, not its text — as its text only
   where a number in it would lose digits.

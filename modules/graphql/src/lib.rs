@@ -88,7 +88,10 @@ impl Service for Graphql {
         } else {
             Over::Post
         };
-        match run(&mut session, &body, self.limits, over) {
+        let ran = run(&mut session, &body, self.limits, over);
+        // Given back for the connection's next request (issue #28).
+        call.done(session);
+        match ran {
             Ok(answer) => Reply::json(200, answer.into_bytes()),
             Err(reply) => reply,
         }

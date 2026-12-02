@@ -1895,6 +1895,28 @@ or method is a JSON-RPC error.  The module is the protocol over a
 `Database` trait (SQL text in, answers with column types out); the
 edition implements it for `nucleus sql`'s backends.
 
+**Over HTTP** (the module's `http` feature, `nucleus_mcp::http::Mcp`;
+§M16.6b, D19): `nucleus server --web` serves the same tools at `/mcp`,
+MCP's Streamable HTTP transport, for a client that cannot start
+`nucleus mcp` on the database's machine (`{"url":
+"https://db.example:20039/mcp", "headers": {"Authorization": "Basic
+…"}}`).  A `POST` of JSON-RPC (one message or a batch) is answered as
+JSON; one of notifications and responses only is `202`.  Each request
+logs in as the web front end's services do (`Basic` or `Bearer`,
+`?database=`, the roles, access rules and budgets) and runs the tools in
+that session, reads read-only as above.  No MCP session is kept (no
+`Mcp-Session-Id`) and no stream opened: `GET` and `DELETE` are `405`.
+Refused: an `Origin` that is not the loopback's (`http://localhost:…`,
+`127.0.0.1`, `[::1]`) nor named by `--mcp-origin` (`403`, against DNS
+rebinding; a request without one is not a browser's and is taken); an
+`MCP-Protocol-Version` not spoken (`400`); a body not
+`application/json` (`415`) or not JSON (`400`, `-32700`); an `Accept`
+without JSON (`406`).  The tools offered: `--mcp-allow-writes`,
+`--mcp-memory`, `--mcp-allow-erasure` (as `nucleus mcp`'s flags);
+`--max-rows` and `--timeout` keep their defaults.  OAuth's discovery
+(resource metadata) is not served.  Checked with the official
+TypeScript SDK's Streamable HTTP client.
+
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
 `nucleus-dos-settings`: `Layer` (`machine`, `user/<uid>`), `Settings` over
@@ -9509,7 +9531,18 @@ requests at a path of its own (and below it) on the same listener —
 caller (`Call::session`, `nucleus_server::session_for`): the same
 `Authorization` as `POST /ncp`, the throttle, the access rules, the
 audit (a connection's same proof recorded once), and the service's name
-as `nucleus.front_end`.  The preflight is answered with its methods; a
+as `nucleus.front_end`.  A request done with its session gives it back
+(`Call::done`, `Logins::done`; gh #28): the connection's next request of
+the same login (user, database, front end, `Authorization`) logs in on
+it again (`nucleus_server::session_for_reusing`), every check made again
+— a password changed or a login revoked meanwhile is refused — and
+keeps what it parsed and read of the catalog.  Only a session as a login
+leaves it is taken again (`Session::reuse`: no open transaction, no
+setting, no `SET ROLE`, no subscription, no subject key presented; its
+`currval`s and statement rate cleared); any other is replaced by a fresh
+one.  GraphQL, REST's reads and writes, gRPC's calls (a deadline's
+`statement_timeout` reset first) and MCP (`RESET ALL` first) give theirs
+back; streams keep their own.  The preflight is answered with its methods; a
 path no one serves is `404`, naming the services.  A service may take a
 WebSocket at its path too (§M16.6b G3: `Service::subprotocol`,
 `Service::socket`): an upgrade there must offer its subprotocol (`400`
@@ -9769,12 +9802,13 @@ defined in `modules/grpc/proto/nucleus/v1/nucleus.proto`.
 - Not taken: compression, client streaming (but reflection's),
   gRPC-Web.
 - Measured on one machine (Rust clients that decode every row, `tonic`
-  and `nucleus-client`): a row by key 99.5 µs (`ncp` 27.1 µs); 1,000
-  rows 492 µs (313); 100,000 rows 22.0 ms (18.3).  Of a call by a key,
-  51 µs is the `tonic` client's round trip (to any server), 11 µs the
-  login and 26 µs the statement in a fresh session (issue #28).  A
-  table's `Get` 177 µs (`Query` 100 µs; its schema read first, 73 µs
-  in a fresh session), its `List` of 1,000 rows 769 µs (605).
+  and `nucleus-client`): a row by key 91.6 µs (`ncp` 27.2 µs); 1,000
+  rows 498 µs (315); 100,000 rows 22.3 ms (18.1).  Of a call by a key,
+  51 µs is the `tonic` client's round trip (to any server); the
+  connection's session kept between calls took it from 106.5 µs
+  (gh #28).  A table's `Get` 105.7 µs (`Query` 89.2 µs; 177 µs while
+  each call's schema read ran in a fresh session), its `List` of 1,000
+  rows 722 µs (606).
 
 **The web console** (`modules/console`, §M14.17 E3): `--console`
 (`--front-end console`, default `127.0.0.1:20036`) serves a page to

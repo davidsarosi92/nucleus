@@ -558,6 +558,42 @@ impl Session {
         Ok(())
     }
 
+    /// Readies the session for its caller's next request, if it is as a
+    /// login left it — no transaction open, no `SET`, no `SET ROLE`, no
+    /// live query, no subject's key presented — so a front end that
+    /// answers a request at a time (GraphQL, REST, gRPC; issue #28) logs
+    /// the same caller in again on it ([`login`](Self::login) and
+    /// [`admit_again`](Self::admit_again), every check made again), and
+    /// keeps what it parsed and read of the catalog.  What belongs to one
+    /// request goes: its place in `nc_catalog.sessions` (taken again at
+    /// the admission), its `currval`s, its statement-rate window.
+    /// `false`: not to be reused.
+    pub fn reuse(&mut self) -> bool {
+        let clean = self.block.is_none()
+            && self.settings.is_empty()
+            && self.default_isolation == IsolationLevel::Snapshot
+            && Arc::ptr_eq(&self.who, &self.login)
+            && self.live.is_empty()
+            && self.presented.is_empty();
+        if clean {
+            self.listed = None;
+            self.recent.clear();
+            self.text = None;
+            *self
+                .sequences
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+        }
+        clean
+    }
+
+    /// Whether the session is over the store `kv` (a branch's, or the
+    /// main one): a session kept for reuse serves only the database it
+    /// was made for.
+    pub fn is_over(&self, kv: &Arc<dyn Kv>) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.kv), Arc::as_ptr(kv))
+    }
+
     /// Admits the logged-in session as connected in `context`, if an
     /// access rule does ([`crate::rules`], `28000` otherwise), under the
     /// rule's ceiling; the context is the session's from then on.
@@ -999,7 +1035,12 @@ impl Session {
     /// Runs `f` with the session's catalog cache lent to this thread.
     fn with_catalog<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         if !Arc::ptr_eq(&self.catalog_who, &self.who) {
-            self.catalog = Default::default();
+            // Another identity: what was read for the last one is not
+            // this one's.  The same identity again (a login repeated on
+            // a session a front end reuses, [`Session::reuse`]) keeps it.
+            if *self.catalog_who != *self.who {
+                self.catalog = Default::default();
+            }
             self.catalog_who = self.who.clone();
         }
         // Whether a transaction would be read-only as declared: there

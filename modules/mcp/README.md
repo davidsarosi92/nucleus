@@ -7,10 +7,22 @@ lists and describes its tables (with their comments, `COMMENT ON`), samples
 rows, runs read-only queries, explains and lints them, and, when allowed,
 writes (nucleus PLAN.md §M14.10).
 
-The protocol only — JSON-RPC 2.0 over a line-delimited stream (MCP's stdio
+The protocol — JSON-RPC 2.0 over a line-delimited stream (MCP's stdio
 transport; protocol versions 2025-06-18, 2025-03-26 and 2024-11-05) — with
 the database behind a trait, `Database`, which runs SQL text.  The `nucleus`
 edition gives it a local directory or a server: `nucleus mcp`.
+
+With the `http` feature, MCP's Streamable HTTP transport too:
+`http::Mcp`, a service of the `web` front end at `/mcp`
+(`nucleus server --web`), for remote clients.  Each `POST` of JSON-RPC
+logs in as the web front end's other services do (`Basic` or `Bearer`,
+`?database=`, the database's roles and privileges) and is answered as
+JSON (notifications only: `202`); no MCP session is kept and no stream
+opened (`GET` is `405`).  A browser page's `Origin` is taken from the
+loopback and from those `Mcp::allow_origin` names (`--mcp-origin`), else
+`403`; an unknown `MCP-Protocol-Version` is `400`.  The server's
+`--mcp-allow-writes`, `--mcp-memory` and `--mcp-allow-erasure` offer the
+tools below that need them.
 
 | Tool | Does |
 |------|------|

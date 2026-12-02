@@ -35,7 +35,7 @@ pub use native::VERSION as PROTOCOL_VERSION;
 pub use native::handle as handle_native;
 pub use native::handle_carried as handle_native_carried;
 pub use native::handle_stream as handle_native_stream;
-pub use native::{Caller, Credential, Exchange, session_for};
+pub use native::{Caller, Credential, Exchange, session_for, session_for_reusing};
 /// SCRAM-SHA-256 (RFC 5802 / 7677), for front ends and their clients.
 pub use nucleus_crypto::{ScramClient, ScramError, ScramServer};
 /// A log line to stderr that never fails (for front-end modules).
