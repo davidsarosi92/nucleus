@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `h2`: a stream answered is let go before its last frame is written, so
+  a client that opens its next stream the moment it reads the end is not
+  refused (`REFUSED_STREAM`) at the stream limit.
+- `hpack`: an integer is summed in 64 bits; one past `usize` (on a
+  32-bit target) is refused as too large instead of overflowing.
 - `h2`: a request reaches its handler at its headers, its body a `Body`
   read as it comes (`part`) or whole (`whole`) — bidirectional streams;
   the stream's window given back as the handler reads.  `Handler` takes

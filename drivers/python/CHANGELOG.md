@@ -10,7 +10,9 @@
   unsent statement outside a transaction block runs again on the new
   primary; a transaction block cut off has its next statement refused
   (`08007`).  The server closing the connection is `08006`; a
-  connection that cannot be made `08001`.
+  connection that cannot be made `08001`.  The URL is split by hand:
+  newer Pythons' `urlsplit` refuses several servers with an IPv6 one
+  among them.
 - Sync (nucleus PLAN.md §M16.7 Y6): `device.sync(server, wait_ms=None)`
   — one round (the device's `SYNC REQUEST`, the server's `SYNC $1`, the
   answer's `SYNC APPLY $1`), the request and the answer as text;

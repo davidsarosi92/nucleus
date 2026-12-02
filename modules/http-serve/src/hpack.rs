@@ -143,7 +143,9 @@ fn integer(block: &[u8], i: &mut usize, n: u8) -> Result<usize, Error> {
     if first < mask {
         return Ok(first);
     }
-    let mut value = mask;
+    // Summed in 64 bits: at most five continuation bytes give < 2^36,
+    // which a 32-bit usize may not hold (a peer's value, not a panic).
+    let mut value = mask as u64;
     let mut shift = 0u32;
     loop {
         let b = *block.get(*i).ok_or("a block cut short")?;
@@ -151,10 +153,10 @@ fn integer(block: &[u8], i: &mut usize, n: u8) -> Result<usize, Error> {
         if shift > 28 {
             return Err("an integer too large");
         }
-        value += ((b & 0x7f) as usize) << shift;
+        value += u64::from(b & 0x7f) << shift;
         shift += 7;
         if b & 0x80 == 0 {
-            return Ok(value);
+            return usize::try_from(value).map_err(|_| "an integer too large");
         }
     }
 }
@@ -636,6 +638,15 @@ mod tests {
         assert!(integer(&[0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01], &mut i, 5).is_err());
         let mut i = 0;
         assert!(integer(&[0x1f, 0x9a], &mut i, 5).is_err());
+        // The largest five bytes allow: 2^35 + 30 on 64 bits, too large
+        // (not an overflow) on 32.
+        let mut i = 0;
+        let largest = integer(&[0x1f, 0xff, 0xff, 0xff, 0xff, 0x7f], &mut i, 5);
+        if usize::BITS == 64 {
+            assert_eq!(largest.unwrap() as u64, 31 + (1u64 << 35) - 1);
+        } else {
+            assert!(largest.is_err());
+        }
     }
 
     #[test]

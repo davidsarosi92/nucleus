@@ -609,8 +609,10 @@ test("streams", async () => {
     (e: NucleusError) => e.code === "22012",
   );
   assert.equal(got.length, 299);
-  // A stream left unread is closed by the next statement.
-  await db.stream(wasm ? "SELECT i FROM generate_series(1, 100000) i" : big);
+  // A stream left unread is closed by the next statement.  (Over HTTP the
+  // whole result comes in the reply, so the ten billion rows would be
+  // sent up to the reply's bound, 256 MB: not there either.)
+  await db.stream(wasm || overHttp ? "SELECT i FROM generate_series(1, 100000) i" : big);
   assert.deepEqual((await db.query("SELECT 2")).rows, [[2]]);
   await assert.rejects(db.stream("SELECT 1; SELECT 2"), (e: NucleusError) => e.code === "42601");
   assert.equal(db.status, "idle");

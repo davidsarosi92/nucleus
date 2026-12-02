@@ -2649,7 +2649,7 @@ _UNSET = object()
 def _target(s):
     """A connection string's parts: ("file", path, options) or ("net",
     settings), or None for a host name."""
-    from urllib.parse import parse_qsl, unquote, urlsplit
+    from urllib.parse import parse_qsl, unquote
     if s == ":memory:":
         return ("file", s, "")
     if s.startswith("file:"):
@@ -2660,10 +2660,15 @@ def _target(s):
         options = "; ".join(f"{k}={v}" for k, v in parse_qsl(query))
         return ("file", unquote(path), options)
     if s.startswith("nucleus://"):
-        u = urlsplit(s)
+        # Split by hand: urlsplit refuses a netloc of several servers
+        # with an IPv6 one among them (a:1,[::1]:2) on newer Pythons.
+        rest = s[len("nucleus://"):]
+        cut = min([i for i in (rest.find(c) for c in "/?#") if i >= 0], default=len(rest))
+        netloc, tail = rest[:cut], rest[cut:].partition("#")[0]
+        path, _, query = tail.partition("?")
         out = {}
         # Several servers (libpq's form): user:password@a:1,b:2.
-        userinfo, at, servers = u.netloc.rpartition("@")
+        userinfo, at, servers = netloc.rpartition("@")
         servers = [x for x in servers.split(",") if x]
         if servers:
             out["host"], out["port"] = _server(servers[0])
@@ -2674,9 +2679,9 @@ def _target(s):
             out["user"] = unquote(user)
             if colon:
                 out["password"] = unquote(password)
-        if u.path.strip("/"):
-            out["database"] = unquote(u.path.strip("/"))
-        for k, v in parse_qsl(u.query):
+        if path.strip("/"):
+            out["database"] = unquote(path.strip("/"))
+        for k, v in parse_qsl(query):
             if k in ("tls", "tls_verify"):
                 out[k] = v.lower() in ("1", "true", "yes", "on")
             elif k in ("tls_ca", "tls_cert", "tls_key", "token"):

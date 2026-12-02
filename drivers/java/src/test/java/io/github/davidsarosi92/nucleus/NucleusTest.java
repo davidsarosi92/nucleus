@@ -826,7 +826,7 @@ public final class NucleusTest {
             undo.query("BEGIN");
             txn.query("INSERT INTO " + t + " VALUES (100)");
             token = writer.lastCommit();
-            ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+            kill(pid);
             boolean ok = false;
             for (int i = 2; i < 5 && !ok; i++) {
                 try {
@@ -862,7 +862,7 @@ public final class NucleusTest {
             try (NucleusClient lone = NucleusClient.connect(config().host((String) last[0])
                     .port((Integer) last[1]).hosts(list).failoverTimeoutMillis(1500))) {
                 equal(lone.serverPort(), writer.serverPort(), "the new primary");
-                ProcessHandle.of(Long.parseLong(pids[other])).ifPresent(ProcessHandle::destroyForcibly);
+                kill(Long.parseLong(pids[other]));
                 String code = null;
                 for (int i = 0; i < 100 && code == null; i++) {
                     int id = 1000 + i;
@@ -879,6 +879,17 @@ public final class NucleusTest {
             }
         }
         System.out.println("ok a cluster");
+    }
+
+    /** Process {@code pid} killed outright, as a crash would end it
+     *  ({@code kill -9}: ProcessHandle is not on Android, which compiles
+     *  these tests too). */
+    static void kill(long pid) {
+        try {
+            new ProcessBuilder("kill", "-9", Long.toString(pid)).inheritIO().start().waitFor();
+        } catch (java.io.IOException | InterruptedException e) {
+            throw new RuntimeException("kill " + pid, e);
+        }
     }
 
     /** The SQLSTATE {@code work} fails with (null: it did not). */

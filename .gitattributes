@@ -1,3 +1,6 @@
 # The format test vectors every driver reads byte for byte: LF on every
 # checkout, Windows too.
 drivers/encrypted-columns.txt text eol=lf
+# The gRPC service's definition is served and checked byte for byte
+# against the model it is written from: LF on every checkout too.
+*.proto text eol=lf

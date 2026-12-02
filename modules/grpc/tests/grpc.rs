@@ -433,7 +433,13 @@ async fn what_fails_is_a_status() {
         Err(e) => e,
         Ok(r) => r.into_inner().next().await.unwrap().unwrap_err(),
     };
-    assert_eq!(e.code(), Code::DeadlineExceeded, "{e:?}");
+    // The server ends the statement at the deadline and says
+    // DEADLINE_EXCEEDED; the client's own clock, started a moment
+    // earlier, may run out first on a slow machine: tonic 0.12 calls
+    // that CANCELLED ("Timeout expired").  Either way the call ends at
+    // the deadline, not when the count would.
+    let own_clock = e.code() == Code::Cancelled && e.message() == "Timeout expired";
+    assert!(e.code() == Code::DeadlineExceeded || own_clock, "{e:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
     // A method not there.
     let mut client = tonic::client::Grpc::new(ch.clone());

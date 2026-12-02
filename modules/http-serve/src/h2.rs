@@ -299,10 +299,12 @@ impl Response {
             return Err(gone());
         }
         self.conn.headers(self.id, fields, end, &mut self.held);
-        self.put(end)?;
         if end {
+            // Let go before the last frame is written: a peer that has
+            // read it may open its next stream at once, within the limit.
             self.end();
         }
+        self.put(end)?;
         Ok(())
     }
 
@@ -355,6 +357,10 @@ impl Response {
             let flags = if end && last { END_STREAM } else { 0 };
             put_header(&mut self.held, take, kind::DATA, flags, self.id);
             self.held.extend_from_slice(&bytes[..take]);
+            if end && last {
+                // As for headers: let go before the last frame goes.
+                self.end();
+            }
             self.put(end && last)?;
             bytes = &bytes[take..];
             if last {

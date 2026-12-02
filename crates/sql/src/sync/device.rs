@@ -280,6 +280,7 @@ fn in_txn<T>(cx: &Context<'_>, mut f: impl FnMut(&mut dyn KvTxn) -> Result<T>) -
         if e.code != "40001" || tries >= TRIES {
             return Err(e);
         }
+        cx.kv.back_off(tries as u32);
     }
 }
 

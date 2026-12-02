@@ -381,6 +381,40 @@ fn a_reset_reaches_the_handler() {
     }
 }
 
+#[test]
+fn a_stream_answered_is_let_go_before_its_end_is_read() {
+    // One stream at a time: the next, opened the moment the last one's
+    // END_STREAM is read, is never refused (an answer with a body, and
+    // one of headers alone).
+    let addr = start(
+        Limits {
+            streams: 1,
+            ..Limits::default()
+        },
+        Arc::default(),
+    );
+    let mut c = Client::connect(addr, &[]);
+    for i in 0..400u32 {
+        let id = 2 * i + 1;
+        if i % 2 == 0 {
+            c.request(id, &[], b"x");
+        } else {
+            c.request(id, &[("x-big", "1")], b"");
+        }
+        loop {
+            let f = c.next().unwrap();
+            assert!(
+                !(f.kind == 3 && f.id == id),
+                "stream {id} refused: {:?}",
+                f.payload
+            );
+            if f.id == id && f.flags & 0x1 != 0 && (f.kind == 0 || f.kind == 1) {
+                break;
+            }
+        }
+    }
+}
+
 /// What a client sends, and the GOAWAY's code it brings.
 type Case = (&'static str, Box<dyn Fn(&mut Client)>, u32);
 

@@ -13,7 +13,11 @@ nucleus-wire.workspace = true
 [dev-dependencies]
 nucleus-kv.workspace = true
 nucleus-platform.workspace = true
-nucleus-server.workspace = true
+# Path only: the server uses this crate (its members' traffic), so a
+# versioned dev-dependency would be a cycle `cargo package` cannot order;
+# without a version it is left out of the package (its tests need the
+# repository).
+nucleus-server = { path = "../server" }
 nucleus-sql.workspace = true
 nucleus-testkit.workspace = true
 

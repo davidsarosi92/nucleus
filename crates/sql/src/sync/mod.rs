@@ -703,14 +703,14 @@ pub(crate) fn set_rule(
     name: &str,
     rule: Option<String>,
 ) -> Result<()> {
-    for _ in 0..TRIES {
+    for attempt in 1..=TRIES as u32 {
         let mut txn = kv.begin(TxnOptions::serializable())?;
         let mut t = crate::catalog::table(&*txn, name)?;
         t.sync_conflict = rule.clone();
         crate::catalog::update_table(&mut *txn, &t)?;
         match txn.commit() {
             Ok(_) => return Ok(()),
-            Err(e) if e.is_retryable() => continue,
+            Err(e) if e.is_retryable() => kv.back_off(attempt),
             Err(e) => return Err(e.into()),
         }
     }
@@ -1449,6 +1449,9 @@ fn push(cx: &Context<'_>, device: &str, acked: u64, ws: &[Write]) -> Result<Vec<
                 }
             }
         }
+        // Devices writing the same rows at once: spread out, or they
+        // collide again each time (the retries all spent at once).
+        cx.kv.back_off(tries as u32);
     }
 }
 
