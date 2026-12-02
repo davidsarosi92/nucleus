@@ -626,3 +626,61 @@ fn a_synchronous_commit_is_seen_once_its_replicas_have_it() {
     let d = writer.join().unwrap();
     assert!(e.visible() >= d);
 }
+
+/// A primary that stops taking writes (a replica now: its lease lost,
+/// stepped down) lets go of its commits waiting for the replicas (§M17.5
+/// R4, issue #29): each fails as of unknown outcome and stays unseen
+/// here; taking writes again, a later commit, once replicated, shows it.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn commits_waiting_for_replicas_are_let_go_unseen() {
+    let p = Arc::new(SimPlatform::new(11));
+    let e = open(&p);
+    let mut t = e.begin();
+    t.put(b"a", b"1").unwrap();
+    let first = t.commit().unwrap();
+    e.require_replicas(true);
+    let writer = {
+        let e = e.clone();
+        std::thread::spawn(move || {
+            let mut t = e.begin();
+            t.put(b"b", b"2").unwrap();
+            t.commit()
+        })
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while e.last_commit() <= first {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let b = e.last_commit();
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!writer.is_finished());
+    e.set_replica(true);
+    assert!(matches!(
+        writer.join().unwrap(),
+        Err(nucleus_txn::Error::OutcomeUnknown)
+    ));
+    assert!(e.visible() < b);
+    assert_eq!(e.begin().get(b"b").unwrap(), None);
+    // A commit after it waits as before; replicated, both are seen.
+    e.set_replica(false);
+    let writer = {
+        let e = e.clone();
+        std::thread::spawn(move || {
+            let mut t = e.begin();
+            t.put(b"c", b"3").unwrap();
+            t.commit()
+        })
+    };
+    while e.last_commit() <= b {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!writer.is_finished(), "a later commit was let go too");
+    e.set_replicated(e.last_commit());
+    let c = writer.join().unwrap().unwrap();
+    assert!(e.visible() >= c);
+    assert_eq!(e.begin().get(b"b").unwrap(), Some(b"2".to_vec()));
+}

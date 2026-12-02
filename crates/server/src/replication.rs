@@ -1313,9 +1313,12 @@ impl Replica {
             std::thread::sleep(Duration::from_millis(10));
         }
         let engine = self.db.engine();
-        engine.set_replica(false);
+        // The new epoch written while still a replica, and writes taken
+        // only after: a replica of the old primary asking to follow in
+        // between would be served as one of this epoch — from where it
+        // is in the old primary's log, read in this one's (issue #29).
         let r = (|| {
-            let mut t = engine.begin();
+            let mut t = engine.begin_replicated();
             let mut history = epochs_in(&t)?;
             let epoch = match epoch {
                 Some(e) if e > epoch_of(&history) => e,
@@ -1337,6 +1340,7 @@ impl Replica {
         })();
         match r {
             Ok(epoch) => {
+                engine.set_replica(false);
                 lock(&self.state).promoted = Some(epoch);
                 // Synchronous from now on, if it was asked to be.
                 if let Some(p) = lock(&self.mirror).clone() {
@@ -1348,10 +1352,7 @@ impl Replica {
                 );
                 Ok(epoch)
             }
-            Err(e) => {
-                engine.set_replica(true);
-                Err(format!("promoting: {e}"))
-            }
+            Err(e) => Err(format!("promoting: {e}")),
         }
     }
 

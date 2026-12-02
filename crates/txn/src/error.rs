@@ -20,6 +20,10 @@ pub enum Error {
     KeyTooLarge(usize),
     /// Stored data that does not decode.
     Corrupt(&'static str),
+    /// A commit waiting for its replicas was let go without them: this
+    /// server stopped taking writes (a primary that lost its lease), so
+    /// whether the commit survives is unknown — it is not visible here.
+    OutcomeUnknown,
 }
 
 impl Error {
@@ -43,6 +47,9 @@ impl fmt::Display for Error {
             Error::ReadOnly => f.write_str("write in a read-only transaction"),
             Error::KeyTooLarge(n) => write!(f, "key of {n} bytes is too large"),
             Error::Corrupt(why) => write!(f, "corrupt version data: {why}"),
+            Error::OutcomeUnknown => f.write_str(
+                "the commit waited for its replicas when this server stopped taking writes: whether it survives is unknown",
+            ),
         }
     }
 }

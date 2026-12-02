@@ -3,11 +3,14 @@
 //! The members — a primary, its replicas and a witness (a member without
 //! data) — are named on each.  A member votes once per epoch, for a
 //! candidate at least as far as itself, and never within a lease of
-//! hearing from a primary; the primary takes writes only while a majority
-//! granted it its lease within the last lease; a replica that has not
-//! heard from its primary for two leases stands for the next epoch and,
-//! with a majority's votes, promotes itself (Raft's elections and leader
-//! leases over the epochs of [`crate::replication`]).
+//! hearing from a primary — a vote it gave counts as hearing one, as does
+//! standing itself; the primary takes writes only while a majority
+//! granted it its lease within the last lease (a member elected asks at
+//! once), and lets go of the commits waiting for replicas once it does
+//! not; a replica that has not heard from its primary for two leases
+//! stands for the next epoch and, with a majority's votes, promotes
+//! itself (Raft's elections and leader leases over the epochs of
+//! [`crate::replication`]).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -242,7 +245,9 @@ impl Member {
     }
 
     /// Whether it heard from a primary within a lease: as a replica, its
-    /// stream; as any member, a lease it granted.
+    /// stream; as any member, a lease or a vote it granted (a vote is a
+    /// promise to the candidate, which takes writes from then on for a
+    /// lease), or its own standing.
     fn heard_lately(&self, s: &State) -> bool {
         let stream = lock(&self.replica)
             .as_ref()
@@ -303,6 +308,7 @@ impl Member {
                     if self.save(&s).is_err() {
                         return no(known);
                     }
+                    s.heard = Some(Instant::now());
                 }
                 Reply {
                     granted,
@@ -422,7 +428,11 @@ impl Member {
                 if stands(seeded, silence, silent_for, || {
                     self.heard_lately(&lock(&self.state))
                 }) {
-                    self.stand(&db);
+                    if self.stand(&db) {
+                        // Elected: its first lease round at once (the
+                        // voters hold off other candidates meanwhile).
+                        continue;
+                    }
                     silent_for = 2 * lease + lease.mul_f64(jitter.unit());
                 }
             } else {
@@ -456,6 +466,8 @@ impl Member {
                         );
                     }
                     self.leased.store(holds, Ordering::Release);
+                    // Without, its commits waiting for replicas are let
+                    // go: the next primary may lack them.
                     db.engine().set_replica(!holds);
                 }
             }
@@ -469,8 +481,8 @@ impl Member {
     /// Stands for the next epoch — when a majority would vote for it
     /// (Raft's pre-vote: a replica cut off alone does not raise the epoch
     /// the others know, and so cost the primary its lease) — and is
-    /// promoted with a majority's votes.
-    fn stand(&self, db: &Database) {
+    /// promoted with a majority's votes: whether it was.
+    fn stand(&self, db: &Database) -> bool {
         let epoch = next_epoch(
             replication::epochs(db)
                 .ok()
@@ -488,33 +500,40 @@ impl Member {
         };
         let (yes, _) = self.ask_all(&ask(true), self.config.lease);
         if yes + 1 < self.majority() {
-            return;
+            return false;
         }
         {
             let mut s = lock(&self.state);
             if s.epoch >= epoch {
-                return;
+                return false;
             }
             s.epoch = epoch;
             if self.save(&s).is_err() {
-                return;
+                return false;
             }
+            // Its own vote: no other candidate's within a lease.
+            s.heard = Some(Instant::now());
         }
         self.standing.store(true, Ordering::Release);
         let (yes, _) = self.ask_all(&ask(false), self.config.lease);
+        let mut elected = false;
         if yes + 1 >= self.majority() {
             let replica = lock(&self.replica).clone();
             if let Some(r) = replica {
                 match r.promote_to(Some(epoch)) {
-                    Ok(e) => crate::log!(
-                        "nucleus: cluster: {} elected, the primary of epoch {e}",
-                        self.config.name
-                    ),
+                    Ok(e) => {
+                        crate::log!(
+                            "nucleus: cluster: {} elected, the primary of epoch {e}",
+                            self.config.name
+                        );
+                        elected = true;
+                    }
                     Err(e) => crate::log!("nucleus: cluster: elected, but {e}"),
                 }
             }
         }
         self.standing.store(false, Ordering::Release);
+        elected
     }
 }
 
@@ -651,6 +670,37 @@ mod tests {
     }
 
     #[test]
+    fn a_member_that_stood_votes_for_no_other_within_a_lease() {
+        // Standing is its own vote: within a lease it gives no other
+        // candidate one — not while promoting itself, before its first
+        // lease round (issue #29).
+        let d = std::env::temp_dir().join(format!("nucleus-stood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let db = nucleus_kv::Database::open_in_memory(nucleus_kv::Options::default()).unwrap();
+        let config = ClusterConfig {
+            name: "m".into(),
+            peers: vec![],
+            lease: Duration::from_millis(100),
+        };
+        let m = Member::open(&d, config, Some(db.clone())).unwrap();
+        // Alone, it wins (no replica to promote: not elected).
+        assert!(!m.stand(&db));
+        assert_eq!(m.status().epoch, 1);
+        let vote = |pre| Request::Vote {
+            system: 0,
+            epoch: 2,
+            candidate: "other".into(),
+            applied: 0,
+            pre,
+        };
+        assert!(!m.answer(&vote(true)).granted, "a vote within its lease");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(m.answer(&vote(true)).granted);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_witness_votes_once_per_epoch_and_learns_whose_it_is() {
         let d = std::env::temp_dir().join(format!("nucleus-witness-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -672,6 +722,13 @@ mod tests {
         assert!(w.answer(&vote(7, 1, false)).granted);
         assert!(!w.answer(&vote(7, 1, false)).granted);
         assert!(!w.answer(&vote(8, 2, false)).granted, "another database's");
+        // The vote is a promise: no other candidate's within a lease (the
+        // one elected takes writes from its election, issue #29).
+        assert!(
+            !w.answer(&vote(7, 2, true)).granted,
+            "a vote within the lease"
+        );
+        std::thread::sleep(Duration::from_millis(150));
         // A lease of an older epoch: no; of the newest: yes, and then no
         // vote within the lease.
         let lease = |epoch| Request::Lease {

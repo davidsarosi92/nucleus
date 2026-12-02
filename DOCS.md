@@ -10072,10 +10072,15 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
     so a replica cut off alone does not raise the epoch). Then it asks
     for the votes of the epoch after every epoch it knows. A member
     votes once per epoch (kept in `<dir>/cluster-vote`), never within a
-    lease of hearing from a primary (a lease it granted, or a replica's
-    stream), never while it is a leased primary, and only for a
-    candidate whose last commit is at least its own. With a majority —
-    itself one — it promotes itself to that epoch. A primary cut off
+    lease of hearing from a primary (a lease it granted, a vote it gave,
+    its own standing, or a replica's stream), never while it is a leased
+    primary, and only for a candidate whose last commit is at least its
+    own. With a majority — itself one — it promotes itself to that epoch
+    and asks for its lease at once. A vote is a promise not to vote for
+    another candidate within a lease (Raft's leader lease), so no other
+    is elected meanwhile. Promoted, it takes writes only after its
+    database shows the new epoch: a replica of the old primary asking to
+    follow in between would be served as one of the same epoch. A primary cut off
     therefore stops writing within a lease, and a replica is elected
     only after the members it needs stopped hearing from it for a lease:
     the two never take writes at once (on clocks that run at the same
@@ -10097,7 +10102,11 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   - A primary that takes no writes now (its lease lost, or stepped
     down) sends what it has, then ends its replicas' streams: they look
     for the member that does — following it, a replica would go on
-    hearing a primary and never vote.
+    hearing a primary and never vote. Its commits waiting for
+    synchronous replicas are let go: each fails with `40003` ("whether
+    it survives is unknown": the next primary may lack it) and stays
+    unseen there (`Engine::set_replica` lets them go) — they had waited
+    for good. Read back on the primary what such a commit wrote.
   - `--sync-replicas` holds on a replica only once it is promoted: until
     then its commits are its primary's, and wait for nobody.
   - A failover under load (`crates/server/tests/cluster.rs`): four
@@ -11018,6 +11027,19 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-02 — failover fixes (issue #29):** a vote given, and
+  standing oneself, count as hearing a primary for a lease, so a member
+  just elected is not replaced at once; a promoted replica takes writes
+  only once its database shows the new epoch (a sibling asking to follow
+  in between was served from a place in the wrong log); a primary that
+  stops taking writes lets go of its commits waiting for replicas
+  (`40003`, outcome unknown) instead of keeping them waiting for good.
+- **2026-12-02 — drivers of a cluster (§M17.5 R5b–R5e):** C, C++, Swift,
+  Java, Android, Python and JavaScript settle on the target among several
+  servers and fail over as the Rust client does; a transaction block cut
+  off by the failover has its next statement refused (`08007`); `08006`
+  for a lost connection and `08001` for one not made in every driver;
+  `scripts/cluster-tests.sh`.
 - **2026-12-02 — clients of a cluster (§M17.5 R5a):** protocol version
   12 (the server's role in Welcome, the commit token in Ready); the Rust
   client and `nucleus sql` take several hosts and a target, find the new

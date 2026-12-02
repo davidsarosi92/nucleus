@@ -60,6 +60,9 @@ pub enum Error {
     ReadOnly,
     /// A key longer than the implementation accepts.
     KeyTooLarge(usize),
+    /// A commit whose outcome is unknown: it waited for replicas when the
+    /// server stopped taking writes.
+    OutcomeUnknown,
     /// Anything else from the implementation (I/O, corruption, …).  Not
     /// retryable; the database may need reopening.
     Storage(Box<dyn std::error::Error + Send + Sync>),
@@ -81,6 +84,9 @@ impl std::fmt::Display for Error {
             Error::SnapshotTooOld => f.write_str("snapshot too old"),
             Error::ReadOnly => f.write_str("write in a read-only transaction"),
             Error::KeyTooLarge(n) => write!(f, "key of {n} bytes is too large"),
+            Error::OutcomeUnknown => f.write_str(
+                "the commit waited for its replicas when this server stopped taking writes: whether it survives is unknown",
+            ),
             Error::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -102,6 +108,7 @@ impl From<nucleus_txn::Error> for Error {
             nucleus_txn::Error::SnapshotTooOld => Error::SnapshotTooOld,
             nucleus_txn::Error::ReadOnly => Error::ReadOnly,
             nucleus_txn::Error::KeyTooLarge(n) => Error::KeyTooLarge(n),
+            nucleus_txn::Error::OutcomeUnknown => Error::OutcomeUnknown,
             e => Error::Storage(Box::new(e)),
         }
     }

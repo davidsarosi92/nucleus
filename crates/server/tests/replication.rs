@@ -573,7 +573,34 @@ fn a_promoted_replica_is_the_primary_of_a_new_epoch() {
 
     // a promoted: epoch 1, forked at its last commit, its position gone,
     // writable.
+    // Watched throughout: it takes writes only once its database shows
+    // the new epoch — in between, a replica of the old primary asking to
+    // follow would be served from a place in the wrong log (issue #29).
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watcher = {
+        let (db, w) = (adb.clone(), Arc::clone(&watching));
+        std::thread::spawn(move || {
+            let mut early = 0;
+            while w.load(std::sync::atomic::Ordering::Acquire) {
+                if !db.engine().is_replica()
+                    && nucleus_server::replication::epochs(&db)
+                        .unwrap()
+                        .last()
+                        .is_none_or(|e| e.0 == 0)
+                {
+                    early += 1;
+                }
+            }
+            early
+        })
+    };
     assert_eq!(a.promote().unwrap(), 1);
+    watching.store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        watcher.join().unwrap(),
+        0,
+        "writes taken before the new epoch"
+    );
     af.join().unwrap();
     assert!(a.promote().is_err());
     assert_eq!(

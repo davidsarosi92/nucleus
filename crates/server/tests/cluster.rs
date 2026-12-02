@@ -473,15 +473,17 @@ fn a_failover_under_load_loses_no_answered_commit() {
     let lease = c.lease;
     let alone = c.watch();
     let answered: Arc<Mutex<Vec<i64>>> = Arc::default();
+    let refused: Arc<Mutex<std::collections::BTreeSet<String>>> = Arc::default();
     let (stop, released) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
     let writers: Vec<_> = (0..4i64)
         .map(|w| {
-            let (db, answered, stop, released) = (
+            let (db, answered, refused, stop, released) = (
                 c.db(0).clone(),
                 Arc::clone(&answered),
+                Arc::clone(&refused),
                 Arc::clone(&stop),
                 Arc::clone(&released),
             );
@@ -492,10 +494,15 @@ fn a_failover_under_load_loses_no_answered_commit() {
                 while !stop.load(Ordering::Acquire) {
                     id += 1;
                     let r = s.execute(&format!("INSERT INTO t VALUES ({id}, 'w')"));
-                    if r.is_ok() && !released.load(Ordering::Acquire) {
-                        answered.lock().unwrap().push(id);
-                    } else if r.is_err() {
-                        std::thread::sleep(Duration::from_millis(2));
+                    match r {
+                        Ok(_) if !released.load(Ordering::Acquire) => {
+                            answered.lock().unwrap().push(id);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            refused.lock().unwrap().insert(e.code.to_string());
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
                     }
                 }
             })
@@ -520,8 +527,13 @@ fn a_failover_under_load_loses_no_answered_commit() {
     wait("the new primary's role", || {
         c.m(new).status().role == "primary"
     });
-    // The commits left waiting on the old primary are let go (and not
-    // counted: nobody was answered for them before).
+    // The commits left waiting on the old primary were let go once it
+    // lost its lease: their outcome unknown (40003), not hanging (#29).
+    wait("the old primary's waiting commits let go", || {
+        refused.lock().unwrap().contains("40003")
+    });
+    // Any still waiting are let go (and not counted: nobody was answered
+    // for them before).
     released.store(true, Ordering::Release);
     c.db(0).engine().require_replicas(false);
     stop.store(true, Ordering::Release);
@@ -529,7 +541,7 @@ fn a_failover_under_load_loses_no_answered_commit() {
         w.join().unwrap();
     }
     let answered = answered.lock().unwrap().clone();
-    assert!(answered.len() > before);
+    assert!(answered.len() >= before);
     // Every answered commit is on the new primary.
     let there = ids(c.db(new));
     let lost: Vec<_> = answered.iter().filter(|id| !there.contains(id)).collect();

@@ -16981,6 +16981,39 @@ simpler than per-range Raft (§M19), which later replaces it.
       went. In Java (run before this pass) two survive as equivalent:
       without the broken flag, the dead socket's send fails and the
       not-sent rule reconnects the same way.
+    **Issue #29 ✅ (2026-12-02): the failover under load hung.**  The R4d
+    test hung in about one run in five (5 of 15 at 587c7f8; 13 of 75 run
+    three at a time), on two bugs of R4 and one gap:
+    - *Elected, then replaced at once.* The member elected took writes at
+      its promotion but asked for its first lease only a round later;
+      meanwhile the other replica — which had voted for it, but a vote
+      did not count as hearing a primary — stood for the next epoch, and
+      the one just elected voted for it (not leased yet, it heard no
+      primary). For a moment two members took writes, and a synchronous
+      commit made on the first waited for good. Now a vote given, and
+      standing oneself, count as hearing a primary for a lease (the
+      vote is a promise, Raft's leader lease), and the member elected
+      asks for its lease at once.
+    - *A failover slot read from the wrong log.* `promote_to` took
+      writes before it wrote the new epoch; a sibling asking to follow in
+      that window was served as a replica of the same epoch — from its
+      restart point in the old primary's log, read in this one's (in the
+      middle of a record: "a durable record of the log cannot be read"),
+      and that point was kept in the slot, so every retry failed. The
+      epoch is now written first (in a replicated transaction), writes
+      taken after. A watcher in `a_promoted_replica_is_the_primary_of_a_new_epoch`
+      catches the old order every time.
+    - *Commits waiting for replicas waited for good* on a primary that
+      lost its lease. They are let go now with `40003` (outcome
+      unknown), unseen there: `Engine::set_replica(true)` — whatever
+      stops a primary taking writes — lets them go; the load test waits
+      for that before it lets the rest go.
+    After the fixes, 0 of 115 runs failed (40 alone, 75 three at a time).
+    Seven mutants killed (the vote and the standing as hearing a
+    primary, the letting go and its bound, the commit's error, the
+    promotion's order); a first pass showed the elected member's early
+    lease doubled the standing's promise (dropped) and the letting go
+    missing where a primary steps down (moved into `set_replica`).
   - **R6 — management:** `nucleus cluster status`, the admin endpoint,
     metrics (lag, slots, epochs) and alert rules.
   - **R7 — crash and partition tests, measured:** the simulator with a

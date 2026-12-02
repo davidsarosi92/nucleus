@@ -77,6 +77,7 @@ codes! {
     dependent_objects => "2BP01",
     cardinality => "21000",
     serialization => "40001",
+    completion_unknown => "40003",
     in_failed_txn => "25P02",
     active_txn => "25001",
     no_active_txn => "25P01",
@@ -149,6 +150,10 @@ impl From<nucleus_kv::Error> for Error {
             nucleus_kv::Error::KeyTooLarge(n) => {
                 Error::out_of_range(format!("index row of {n} bytes is too large"))
             }
+            nucleus_kv::Error::OutcomeUnknown => Error::completion_unknown(
+                "the commit waited for its replicas when this server stopped taking writes: whether it survives is unknown",
+            )
+            .with_hint("read it back on the primary"),
             nucleus_kv::Error::Storage(e) => Error::io(e.to_string()),
         }
     }

@@ -472,6 +472,10 @@ struct SyncState {
     /// The last commit made without waiting for them
     /// ([`Engine::begin_local`]): durable, visible once they have it.
     unseen: u64,
+    /// The commits up to here that waited for the replicas were let go
+    /// without them ([`Engine::abandon_waiting`]): their commits fail
+    /// (outcome unknown), not made visible by it.
+    abandoned: u64,
 }
 
 impl SyncState {
@@ -516,15 +520,21 @@ impl Inner {
     /// Makes the commits up to `ts` (durable) visible — with synchronous
     /// replication once the replicas have them, so no reader here sees a
     /// commit a promoted replica could lack (MySQL's `AFTER_SYNC`).
-    fn make_visible(&self, ts: u64) {
+    /// `false`: let go without the replicas ([`Engine::abandon_waiting`]),
+    /// the commit is not made visible.
+    fn make_visible(&self, ts: u64) -> bool {
         if self.sync_required.load(Ordering::Acquire) {
             let mut sync = lock(&self.sync);
             while self.sync_required.load(Ordering::Acquire) && sync.replicated < ts {
+                if sync.abandoned >= ts {
+                    return false;
+                }
                 sync = self.sync_cv.wait(sync).unwrap_or_else(|e| e.into_inner());
             }
         }
         self.visible.fetch_max(ts, Ordering::AcqRel);
         self.notify_visible();
+        true
     }
 
     /// Where the log ends now, the next transaction id to spill and the
@@ -1496,6 +1506,23 @@ impl Engine {
         self.inner.sync_cv.notify_all();
     }
 
+    /// Lets go of the commits waiting for the replicas (made so far): each
+    /// fails with [`Error::OutcomeUnknown`] and stays unseen here — this
+    /// server stopped taking writes (a primary that lost its lease, or
+    /// stepped down), and the replica that will be the primary may lack
+    /// them.  A later commit made visible here shows them too (its
+    /// snapshot is past them): a primary that holds its lease again had
+    /// them replicated meanwhile or will.
+    pub fn abandon_waiting(&self) {
+        let last = *lock(&self.inner.commit);
+        let mut sync = lock(&self.inner.sync);
+        if last > sync.abandoned {
+            sync.abandoned = last;
+            drop(sync);
+            self.inner.sync_cv.notify_all();
+        }
+    }
+
     /// The replicas have every commit up to `ts`, durable: those commits
     /// may be visible ([`require_replicas`](Self::require_replicas)).
     pub fn set_replicated(&self, ts: Timestamp) {
@@ -1604,9 +1631,14 @@ impl Engine {
     /// Makes this database a replica, whose transactions all read only but
     /// the applier's ([`begin_replicated`](Self::begin_replicated)), or a
     /// primary again (§M17.5 R2).  Transactions already begun keep what
-    /// they were.
+    /// they were.  A primary that stops taking writes so — its lease
+    /// lost, stepped down — lets go of its commits waiting for replicas
+    /// ([`abandon_waiting`](Self::abandon_waiting)).
     pub fn set_replica(&self, replica: bool) {
         self.inner.replica.store(replica, Ordering::Release);
+        if replica {
+            self.abandon_waiting();
+        }
     }
 
     /// Whether it was opened to serve replicas
@@ -4524,8 +4556,8 @@ impl Transaction {
         engine.store.wait_durable(lsn)?;
         if self.local {
             engine.make_visible_local(ts);
-        } else {
-            engine.make_visible(ts);
+        } else if !engine.make_visible(ts) {
+            return Err(Error::OutcomeUnknown);
         }
         if !hit.is_empty() {
             for w in &hit {
