@@ -436,6 +436,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         throttle: Default::default(),
         replication: None,
         cluster: None,
+        replica: None,
     };
     let defaults = Options::default();
     // A database with slots keeps serving them (its replicas would lose
@@ -640,9 +641,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if witness && member.is_none() {
         return Err("--witness needs --cluster".into());
     }
+    if witness {
+        // It holds no data: its sessions read only, and say so (a client
+        // looking for the primary passes it by, §M17.5 R5).
+        db.engine().set_replica(true);
+    }
     let config = Config {
         replication: primary,
         cluster: member,
+        replica: replica.clone(),
         ..config
     };
     if let Some(r) = &replica {

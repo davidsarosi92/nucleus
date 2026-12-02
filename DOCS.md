@@ -10114,6 +10114,25 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   what the token's session wrote (CockroachDB's causality tokens,
   PostgreSQL 19's `WAIT FOR LSN`, MySQL's
   `WAIT_FOR_EXECUTED_GTID_SET`). On the primary it returns at once.
+- **Clients of a cluster** (§M17.5 R5). A connection names several
+  servers — in the Rust client `Config::hosts`, in the shell `nucleus
+  sql -h a:1,b:2,c:3`, in the drivers' URLs `nucleus://u:p@a:1,b:2/db`
+  (libpq's form) — and a `target`: `primary` (the default), `any`,
+  `replica`, `prefer-replica` (libpq's `target_session_attrs`).
+  `load_balance` shuffles them first (`load_balance_hosts=random`). The
+  Welcome says each server's role (protocol version 12), so one that is
+  not wanted is left without a query. With several servers, outside a
+  transaction block, a statement refused because the server takes no
+  writes (`25006`: a former primary) or whose connection failed before
+  it was sent runs again on the server found anew, for up to
+  `failover_timeout` (30 s); one whose connection failed while it ran
+  gives that error — its outcome is unknown, as nucleus does not
+  deduplicate a retried write (MongoDB's retryable writes do) — and the
+  next statement connects anew. What the session set (prepared
+  statements, `SET`, temporary tables) does not come along; the commit
+  token does: each Ready brings it (`Client::last_commit`), and
+  `Client::wait_commit(token, ms)` on a replica's connection reads one's
+  writes there. A witness's sessions read only (it holds no data).
 
 `crates/server/tests/replication.rs` runs a primary server and a
 replica under SQL work: a large transaction whose commit crosses in
@@ -10265,7 +10284,7 @@ header bytes not included; at most 1 GiB), then the body.
 | `H` Hello | client → server, first | `u16` version (10; 1–9 still accepted), string user, string database (a branch's name, §8.32; `nucleus` the main one), string password (version 4: empty — it is proved, not sent; before 4: the password, empty for none), string client name |
 | `A` Authentication | server → client | string: the mechanisms, space-separated (`SCRAM-SHA-256`; over TLS with a channel binding `SCRAM-SHA-256-PLUS SCRAM-SHA-256`), then SCRAM's server-first and server-final messages |
 | `a` Authentication response | client → server | string: SCRAM's client-first, then client-final message — or OAUTHBEARER's initial response, or PLAIN's |
-| `W` Welcome | server → client | `u16` version (the lower of the client's and the server's), string server (`nucleus 0.1.0`), `u32` session id |
+| `W` Welcome | server → client | `u16` version (the lower of the client's and the server's), string server (`nucleus 0.1.0`), `u32` session id; from version 12 `u8` role: 0 a primary taking writes, 1 a replica, 2 a primary taking none (no lease, stepped down; a witness) |
 | `Q` Query | client → server | string SQL, `u8` result format (0 typed, 1 text, 2 columnar — version 7), version 6: `u32` fetch size (rows per batch; 0: the whole result at once), `u16` parameter count, the parameters as values |
 | `C` Columns | server → client | `u16` count, then per column: string name, type |
 | `D` Row | server → client | one value per column |
@@ -10276,7 +10295,7 @@ header bytes not included; at most 1 GiB), then the body.
 | `f` Copy fail | client → server | string: why the client gives up (the statement fails, `57014`) |
 | `K` Done | server → client | string command (`SELECT`, `INSERT`, `CREATE TABLE`, `BEGIN`, …), `u64` rows returned or affected (0 when it does not apply) |
 | `E` Error | server → client | string SQLSTATE (5 characters), string message; version 5: string hint (what to do about it; empty: none) |
-| `R` Ready | server → client | `u8` transaction status: 0 idle, 1 in a transaction block, 2 in a failed block |
+| `R` Ready | server → client | `u8` transaction status: 0 idle, 1 in a transaction block, 2 in a failed block; from version 12 `u64` the session's last commit (its commit token, `nc_last_commit()`) |
 | `S` Suspended | server → client | empty (version 6): a batch is sent; the server waits for `F` or `c` |
 | `F` Fetch | client → server | `u32` the next batch's size (0: the rest at once), after `S` |
 | `c` Close | client → server | empty, after `S`: no more rows — the statement ends there |
@@ -10970,6 +10989,10 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-02 — clients of a cluster (§M17.5 R5a):** protocol version
+  12 (the server's role in Welcome, the commit token in Ready); the Rust
+  client and `nucleus sql` take several hosts and a target, find the new
+  primary after a failover and keep the token (§9, §10).
 - **2026-12-02 — a replica follows whichever member serves (§M17.5
   R4d):** a cluster's replica turns to the other members when its
   primary fails or refuses it; a cluster of a primary and two replicas

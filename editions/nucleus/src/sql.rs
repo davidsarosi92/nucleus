@@ -41,7 +41,10 @@ const USAGE: &str = "\
 usage: ncsql [<dir>] [options]          (also: nucleus sql …)
   <dir>                     open a local database directory
   :memory:                  a database in memory, gone when the shell ends
-  -h, --host <host[:port]>  connect to a nucleus server (default 127.0.0.1:20035)
+  -h, --host <host[:port]>  connect to a nucleus server (default 127.0.0.1:20035);
+                            several, comma-separated: a primary and its replicas
+      --target <t>          with several: primary (default), any, replica,
+                            prefer-replica
   -p, --port <port>
   -U, --user <name>         (default nucleus)
   -d, --database <name>     (default nucleus; a branch's name for a branch)
@@ -1005,26 +1008,22 @@ impl Target {
     ) -> Result<bool> {
         match a {
             "-h" | "--host" => {
+                // Several, comma-separated: a primary and its replicas
+                // (PLAN.md §M17.5 R5).
                 let h = value("a host")?;
-                // An IPv6 address in brackets, a port after them or not.
-                if let Some(rest) = h.strip_prefix('[')
-                    && let Some((host, after)) = rest.split_once(']')
-                {
-                    self.cfg.host = host.to_string();
-                    if let Some(port) = after.strip_prefix(':') {
-                        self.cfg.port = port.parse().map_err(|_| "bad port".to_string())?;
-                    }
-                    self.remote = true;
-                    return Ok(true);
+                let mut servers = h.split(',').filter(|p| !p.is_empty()).map(host_port);
+                let (host, port) = servers.next().ok_or("a host")??;
+                self.cfg.host = host;
+                if let Some(port) = port {
+                    self.cfg.port = port;
                 }
-                match h.rsplit_once(':') {
-                    Some((host, port)) if port.parse::<u16>().is_ok() && !host.contains(':') => {
-                        self.cfg.host = host.to_string();
-                        self.cfg.port = port.parse().expect("checked");
-                    }
-                    _ => self.cfg.host = h,
-                }
+                self.cfg.hosts = servers
+                    .map(|r| r.map(|(h, p)| (h, p.unwrap_or(nucleus_client::DEFAULT_PORT))))
+                    .collect::<Result<_>>()?;
                 self.remote = true;
+            }
+            "--target" => {
+                self.cfg.target = value("a target")?.parse()?;
             }
             "-p" | "--port" => {
                 self.cfg.port = value("a port")?
@@ -1195,4 +1194,23 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
         std::sync::Arc::new(r)
     })
     .clone()
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port`.
+fn host_port(h: &str) -> Result<(String, Option<u16>)> {
+    if let Some(rest) = h.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let port = match after.strip_prefix(':') {
+            Some(p) => Some(p.parse().map_err(|_| "bad port".to_string())?),
+            None => None,
+        };
+        return Ok((host.to_string(), port));
+    }
+    Ok(match h.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() && !host.contains(':') => {
+            (host.to_string(), port.parse().ok())
+        }
+        _ => (h.to_string(), None),
+    })
 }

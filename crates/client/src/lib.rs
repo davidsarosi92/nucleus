@@ -43,8 +43,10 @@ use nucleus_wire::{
 /// fetches them in batches; 7: columnar results, [`Client::batches`]; 8:
 /// subject keys; 9: requests on a collection's documents,
 /// [`Client::collection`]; 10: waiting on a stream, [`Client::stream_of`];
-/// 11: replication, [`Client::replicate`]).
-pub const PROTOCOL_VERSION: u16 = 11;
+/// 11: replication, [`Client::replicate`]; 12: the server's role in the
+/// Welcome, [`Client::role`], and the session's commit token in each
+/// Ready, [`Client::last_commit`]).
+pub const PROTOCOL_VERSION: u16 = 12;
 /// A [`Cursor`]'s batch when none is given: rows the server sends before
 /// it waits for the client.
 pub const DEFAULT_FETCH: u32 = 1000;
@@ -74,6 +76,48 @@ pub struct Config {
     /// A bearer token (an OpenID Connect identity token) to log in with
     /// instead of the password: it names the user (OAUTHBEARER).
     pub token: Option<String>,
+    /// More servers, tried after `host`/`port` in turn (PLAN.md §M17.5
+    /// R5): a primary and its replicas.  With any, a statement refused by
+    /// a server that no longer takes writes, or whose connection failed
+    /// before it was sent, is run again on the server found anew
+    /// ([`Client::query`]).
+    pub hosts: Vec<(String, u16)>,
+    /// Which server to settle on ([`Target`]).
+    pub target: Target,
+    /// Shuffles the servers before trying them: reads spread over the
+    /// replicas (libpq's `load_balance_hosts=random`).
+    pub load_balance: bool,
+    /// How long to look for a server again after a failover.
+    pub failover_timeout: Duration,
+}
+
+/// Which server a connection settles on (libpq's `target_session_attrs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Target {
+    /// The primary taking writes.
+    #[default]
+    Primary,
+    /// The first that answers.
+    Any,
+    /// A replica.
+    Replica,
+    /// A replica, else the primary.
+    PreferReplica,
+}
+
+impl std::str::FromStr for Target {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "primary" => Ok(Self::Primary),
+            "any" => Ok(Self::Any),
+            "replica" => Ok(Self::Replica),
+            "prefer-replica" => Ok(Self::PreferReplica),
+            _ => Err(format!(
+                "target {s:?}: primary, any, replica or prefer-replica"
+            )),
+        }
+    }
 }
 
 /// A byte stream to the server.
@@ -113,6 +157,10 @@ impl Default for Config {
             connect_timeout: Duration::from_secs(10),
             tls: None,
             token: None,
+            hosts: Vec::new(),
+            target: Target::Primary,
+            load_balance: false,
+            failover_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -915,6 +963,14 @@ pub struct Client {
     /// A message read while starting a `COPY` that did not begin.
     copy_pending: Option<(u8, Vec<u8>)>,
     config: Config,
+    /// The server settled on, when `config` names several.
+    server_at: Option<(String, u16)>,
+    /// The server's role ([`nucleus_wire::role`]; `None` before version 12).
+    role: Option<u8>,
+    /// The newest commit token a Ready brought.
+    last_commit: u64,
+    /// The connection failed: the next statement connects anew.
+    broken: bool,
 }
 
 /// A replica's stream of its primary's database ([`Client::replicate`]):
@@ -972,8 +1028,78 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    /// Connects and says Hello.
+    /// Connects and says Hello — to the first of the servers
+    /// ([`Config::hosts`]) that is what [`Config::target`] asks for.
     pub fn connect(config: Config) -> Result<Self, Error> {
+        if config.hosts.is_empty() && config.target == Target::Primary {
+            return Self::connect_to(config);
+        }
+        let mut servers = vec![(config.host.clone(), config.port)];
+        servers.extend(config.hosts.iter().cloned());
+        if config.load_balance {
+            shuffle(&mut servers);
+        }
+        let mut last = None;
+        let mut fallback = None;
+        for (host, port) in servers {
+            let one = Config {
+                host,
+                port,
+                ..config.clone()
+            };
+            let c = match Self::connect_to(one) {
+                Ok(c) => c,
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            };
+            // Without a role (an older server): taken for a primary.
+            let role = c.role.unwrap_or(nucleus_wire::role::PRIMARY);
+            match (config.target, role) {
+                (Target::Any, _)
+                | (Target::Primary, nucleus_wire::role::PRIMARY)
+                | (Target::Replica | Target::PreferReplica, nucleus_wire::role::REPLICA) => {
+                    return Ok(c.with_config(&config));
+                }
+                (Target::PreferReplica, nucleus_wire::role::PRIMARY) if fallback.is_none() => {
+                    fallback = Some(c);
+                }
+                _ => {
+                    let what = match role {
+                        nucleus_wire::role::REPLICA => "a replica",
+                        nucleus_wire::role::PRIMARY => "a primary",
+                        _ => "a primary taking no writes",
+                    };
+                    last = Some(Error::Protocol(format!(
+                        "{}:{} is {what}",
+                        c.config.host, c.config.port
+                    )));
+                    let _ = c.close();
+                }
+            }
+        }
+        if let Some(c) = fallback {
+            return Ok(c.with_config(&config));
+        }
+        Err(last.unwrap_or_else(|| Error::Protocol("no server to connect to".into())))
+    }
+
+    /// The whole configuration kept (hosts and all), its address the
+    /// server's settled on.
+    fn with_config(mut self, config: &Config) -> Self {
+        let (host, port) = (self.config.host.clone(), self.config.port);
+        self.config = Config {
+            host: config.host.clone(),
+            port: config.port,
+            ..config.clone()
+        };
+        self.server_at = Some((host, port));
+        self
+    }
+
+    /// Connects to the server `config` names alone.
+    fn connect_to(config: Config) -> Result<Self, Error> {
         use std::net::ToSocketAddrs;
         // A path: the server's Unix socket, on this machine — no TLS to
         // ask for there.
@@ -1045,6 +1171,10 @@ impl Client {
             version: PROTOCOL_VERSION,
             copy_pending: None,
             config,
+            server_at: None,
+            role: None,
+            last_commit: 0,
+            broken: false,
         };
         // Version 4: no password in Hello; the server asks for a proof.
         let mut hello = PROTOCOL_VERSION.to_le_bytes().to_vec();
@@ -1139,6 +1269,9 @@ impl Client {
                     c.version = b.u16()?;
                     c.server = b.str()?;
                     c.session = b.u32()?;
+                    if c.version >= 12 {
+                        c.role = Some(b.u8()?);
+                    }
                 }
                 b'R' => {
                     c.set_status(&body);
@@ -1168,6 +1301,11 @@ impl Client {
             Some(2) => TxnStatus::Failed,
             _ => TxnStatus::Idle,
         };
+        // Version 12: the session's commit token.
+        if let Some(t) = body.get(1..9) {
+            let t = u64::from_le_bytes(t.try_into().unwrap_or_default());
+            self.last_commit = self.last_commit.max(t);
+        }
     }
 
     fn send(&mut self, kind: u8, body: &[u8]) -> Result<(), Error> {
@@ -1209,14 +1347,107 @@ impl Client {
     /// Runs `sql` (statements separated by `;`; with parameters, one
     /// statement).  Returns each statement's result; a failing statement
     /// ends the list with its error.  `Err` is for the connection.
+    ///
+    /// With several servers ([`Config::hosts`]), outside a transaction
+    /// block: a statement refused because the server takes no writes
+    /// (`25006`, a former primary) or whose connection failed before it
+    /// was sent runs again on the server found anew
+    /// ([`Client::reconnect`]); one whose connection failed while it ran
+    /// gives that error (its outcome unknown) and the next statement
+    /// connects anew.
     pub fn query(
         &mut self,
         sql: &str,
         params: &[Value],
         format: Format,
     ) -> Result<Vec<Result<Reply, ServerError>>, Error> {
-        self.send_query(sql, params, format, 0)?;
-        self.replies()
+        let fails_over = !self.config.hosts.is_empty();
+        if fails_over && self.broken {
+            self.reconnect()?;
+        }
+        let idle = self.status == TxnStatus::Idle;
+        if let Err(e) = self.send_query(sql, params, format, 0) {
+            if !(fails_over && idle && matches!(e, Error::Io(_))) {
+                self.broken = matches!(e, Error::Io(_));
+                return Err(e);
+            }
+            // Not sent: nothing ran.
+            self.reconnect()?;
+            self.send_query(sql, params, format, 0)?;
+        }
+        let replies = self.replies().inspect_err(|e| {
+            self.broken = matches!(e, Error::Io(_));
+        })?;
+        let refused = matches!(replies.as_slice(), [Err(e)] if e.code == "25006");
+        if fails_over && idle && refused && self.config.target == Target::Primary {
+            // The first statement refused: nothing ran.
+            self.reconnect()?;
+            self.send_query(sql, params, format, 0)?;
+            return self.replies();
+        }
+        Ok(replies)
+    }
+
+    /// Connects anew to the server [`Config::target`] asks for, looking
+    /// for up to [`Config::failover_timeout`] (a failover: a replica is
+    /// being elected).  What the session set (prepared statements, `SET`,
+    /// temporary tables) is not carried over; the commit token is.
+    pub fn reconnect(&mut self) -> Result<(), Error> {
+        let until = std::time::Instant::now() + self.config.failover_timeout;
+        let mut wait = Duration::from_millis(50);
+        loop {
+            match Self::connect(self.config.clone()) {
+                Ok(mut c) => {
+                    c.last_commit = c.last_commit.max(self.last_commit);
+                    let old = std::mem::replace(self, c);
+                    drop(old);
+                    return Ok(());
+                }
+                Err(e) if std::time::Instant::now() + wait >= until => return Err(e),
+                Err(_) => {
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+
+    /// The server's role, from protocol version 12
+    /// ([`nucleus_wire::role`]).
+    pub fn role(&self) -> Option<u8> {
+        self.role
+    }
+
+    /// The newest commit token seen (the session's `nc_last_commit()`,
+    /// kept across [`Client::reconnect`]): a replica's connection waits
+    /// for it with [`Client::wait_commit`] to read this session's writes.
+    pub fn last_commit(&self) -> u64 {
+        self.last_commit
+    }
+
+    /// Waits until this server's snapshot has commit `token`, at most
+    /// `timeout_ms`: whether it does (`nc_wait_commit`).
+    pub fn wait_commit(&mut self, token: u64, timeout_ms: u32) -> Result<bool, Error> {
+        let token = i64::try_from(token).map_err(|_| Error::Value("token out of range".into()))?;
+        match self
+            .rows(
+                "SELECT nc_wait_commit($1, $2)",
+                &[Value::Int(token), Value::Int(i64::from(timeout_ms))],
+            )?
+            .first()
+            .and_then(|r| r.first())
+        {
+            Some(Value::Bool(b)) => Ok(*b),
+            other => Err(Error::Protocol(format!("nc_wait_commit gave {other:?}"))),
+        }
+    }
+
+    /// The server settled on (`host`, `port`), when several were named.
+    pub fn server_at(&self) -> (&str, u16) {
+        match &self.server_at {
+            Some((h, p)) => (h, *p),
+            None => (&self.config.host, self.config.port),
+        }
     }
 
     /// Runs each of `statements` as [`Client::execute`] would — its
@@ -2987,5 +3218,22 @@ impl ColumnBatch {
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {
         let _ = self.drain();
+    }
+}
+
+/// Shuffles `v` (Fisher–Yates on a clock-seeded SplitMix64: spreading
+/// connections, not secrecy).
+fn shuffle<T>(v: &mut [T]) {
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+        ^ u64::from(std::process::id()).rotate_left(32);
+    for i in (1..v.len()).rev() {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        v.swap(i, (z % (i as u64 + 1)) as usize);
     }
 }

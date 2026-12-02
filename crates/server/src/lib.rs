@@ -363,6 +363,9 @@ pub struct Config {
     /// Its cluster membership: votes and leases answered (PLAN.md
     /// §M17.5 R4c).
     pub cluster: Option<Arc<cluster::Member>>,
+    /// Its replica side, when it follows a primary: told to clients in
+    /// the Welcome (§M17.5 R5).
+    pub replica: Option<Arc<replication::Replica>>,
 }
 
 impl Default for Config {
@@ -391,6 +394,7 @@ impl Config {
             throttle: Arc::default(),
             replication: None,
             cluster: None,
+            replica: None,
         }
     }
 

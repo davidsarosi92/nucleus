@@ -34,7 +34,8 @@ const WIRE_BUFFER: usize = 64 << 10;
 /// the client's data (`d` bytes, `B` batches of typed rows) to `e` (or
 /// `f`).  Version 8 a subject's key (`k`); version 9 requests on a
 /// collection's documents (`O`), compiled to one statement each
-/// (`nucleus_sql::documents`).
+/// (`nucleus_sql::documents`).  Version 12 adds the server's role to `W`
+/// and the session's commit token to `R` (PLAN.md §M17.5 R5).
 pub const VERSION: u16 = nucleus_wire::VERSION;
 /// The oldest it still speaks.
 pub const MIN_VERSION: u16 = nucleus_wire::MIN_VERSION;
@@ -248,14 +249,34 @@ fn error_msg(e: &Error, version: u16) -> Vec<u8> {
     }
 }
 
-fn ready_msg(s: TxnStatus) -> Vec<u8> {
-    Msg::new(b'R')
-        .u8(match s {
-            TxnStatus::Idle => 0,
-            TxnStatus::InBlock => 1,
-            TxnStatus::Failed => 2,
-        })
-        .finish()
+/// Ready: the transaction status — and, from version 12, the session's
+/// last commit (its commit token, `nc_last_commit()`).
+fn ready_msg(session: &Session, version: u16) -> Vec<u8> {
+    let m = Msg::new(b'R').u8(match session.status() {
+        TxnStatus::Idle => 0,
+        TxnStatus::InBlock => 1,
+        TxnStatus::Failed => 2,
+    });
+    if version >= 12 {
+        m.u64(session.last_commit()).finish()
+    } else {
+        m.finish()
+    }
+}
+
+/// What the server is, for the Welcome ([`nucleus_wire::role`]).
+fn role(config: &Config, kv: &dyn Kv) -> u8 {
+    if !kv.is_replica() {
+        nucleus_wire::role::PRIMARY
+    } else if config
+        .replica
+        .as_ref()
+        .is_some_and(|r| r.state().promoted.is_none())
+    {
+        nucleus_wire::role::REPLICA
+    } else {
+        nucleus_wire::role::READ_ONLY
+    }
 }
 
 /// `INSERT 0 3` → (`INSERT`, 3); `CREATE TABLE` → (`CREATE TABLE`, 0).
@@ -371,7 +392,7 @@ fn serve(
             return out.flush();
         }
     };
-    welcome(&mut out, version, id, &session)?;
+    welcome(&mut out, version, id, &session, role(config, kv.as_ref()))?;
     out.flush()?;
 
     loop {
@@ -465,15 +486,19 @@ fn serve(
 
 /// Welcome (the version agreed, the server, the session's id) and the
 /// first Ready.
-fn welcome(out: &mut impl Write, version: u16, id: u32, session: &Session) -> io::Result<()> {
-    out.write_all(
-        &Msg::new(b'W')
-            .u16(version)
-            .str(&format!("nucleus {}", env!("CARGO_PKG_VERSION")))
-            .u32(id)
-            .finish(),
-    )?;
-    out.write_all(&ready_msg(session.status()))
+fn welcome(
+    out: &mut impl Write,
+    version: u16,
+    id: u32,
+    session: &Session,
+    role: u8,
+) -> io::Result<()> {
+    let m = Msg::new(b'W')
+        .u16(version)
+        .str(&format!("nucleus {}", env!("CARGO_PKG_VERSION")))
+        .u32(id);
+    out.write_all(&if version >= 12 { m.u8(role) } else { m }.finish())?;
+    out.write_all(&ready_msg(session, version))
 }
 
 /// What the session does after a message.
@@ -545,7 +570,7 @@ fn message<R: Read, W: Write>(
                 }
                 Err(e) => out.write_all(&error_msg(&e, version))?,
             }
-            out.write_all(&ready_msg(session.status()))?;
+            out.write_all(&ready_msg(session, version))?;
             Ok(Next::Go)
         }
         b'O' if version >= 9 => {
@@ -577,7 +602,7 @@ fn message<R: Read, W: Write>(
                 }
                 Err(e) => out.write_all(&error_msg(&e, version))?,
             }
-            out.write_all(&ready_msg(session.status()))?;
+            out.write_all(&ready_msg(session, version))?;
             Ok(Next::Go)
         }
         b'w' if version >= 10 => {
@@ -620,7 +645,7 @@ fn message<R: Read, W: Write>(
                     out.write_all(&error_msg(&e, version))?;
                 }
             }
-            out.write_all(&ready_msg(session.status()))?;
+            out.write_all(&ready_msg(session, version))?;
             Ok(Next::Go)
         }
         b'k' if version >= 8 => {
@@ -645,7 +670,7 @@ fn message<R: Read, W: Write>(
             if let Err(e) = done {
                 out.write_all(&error_msg(&e, version))?;
             }
-            out.write_all(&ready_msg(session.status()))?;
+            out.write_all(&ready_msg(session, version))?;
             Ok(Next::Go)
         }
         b'X' => Ok(Next::End),
@@ -768,7 +793,8 @@ impl Exchange {
         let Some((version, session)) = self.session.as_mut() else {
             match login(input, out, &self.kv, &self.config, None, None, &log)? {
                 Ok((version, session)) => {
-                    welcome(out, version, self.id, &session)?;
+                    let role = role(&self.config, self.kv.as_ref());
+                    welcome(out, version, self.id, &session, role)?;
                     self.session = Some((version, session));
                     return Ok(Next::Go);
                 }

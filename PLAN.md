@@ -16853,6 +16853,72 @@ simpler than per-range Raft (§M19), which later replaces it.
   - **R5 — clients:** several hosts, where to send what (`target`:
     primary, any, prefer a replica), reconnecting after a failover, a
     commit's token waited for — in the Rust client and every driver.
+    *R5, the design (2026-12-02).*  Read from: libpq's multi-host
+    connection strings, `target_session_attrs` and `load_balance_hosts`
+    (and PostgreSQL 14's `in_hot_standby` reported at login, which saves
+    the `SHOW` query older clients sent); pgjdbc's `targetServerType`;
+    the MongoDB drivers' server selection (`readPreference`), their
+    "retryable writes" (retried once, deduplicated by a transaction
+    number) and causal sessions (`afterClusterTime`) — all from their
+    documentation.
+    - **Protocol version 12.** Welcome adds the server's role — a
+      primary taking writes, a replica, a primary taking none (no lease,
+      stepped down) — and its epoch; Ready adds the session's last
+      commit, so the commit token costs no query (Mongo returns
+      `operationTime` on every reply the same way).
+    - **Hosts and target.** A connection names several hosts
+      (`nucleus://u:p@a:1,b:2/db?target=primary`, libpq's form; in the
+      Rust `Config`, `hosts`). `target`: `primary` (the default: the one
+      taking writes), `any`, `replica`, `prefer-replica`. Tried in order
+      (`load_balance=random` shuffles them first, for spreading reads
+      over replicas); the role comes with the Welcome, so a wrong one is
+      left at once, without a query.
+    - **After a failover.** A statement refused because the server took
+      no writes (`25006` from a former primary), or whose connection
+      failed before it was sent, is run again on the server found anew —
+      only outside a transaction block, where nothing else was lost.  A
+      connection lost while a statement ran gives that statement's error
+      (its outcome is unknown: nucleus has no deduplication of retried
+      writes, unlike Mongo's transaction numbers); the next statement
+      connects anew. Looking for the server again takes up to
+      `failover_timeout` (default 30 s), backing off.  What a session set
+      (prepared statements, `SET`) does not come with it — said.
+    - **Reading one's writes on a replica.** The client keeps the newest
+      commit token it saw (Ready); `wait_commit(token, ms)` on a replica
+      connection; a pair of connections (`target=primary` and
+      `prefer-replica`) that waits for the writer's token before each
+      read is an example, not an API: the application chooses.
+    - **Where.** The Rust client (and `nucleus sql -h a,b`), then each
+      driver with its own protocol code: C (C++ and Swift over it),
+      Java (Android over it), Python, JavaScript (its WebSocket and HTTP
+      transports: hosts only — a browser cannot tell a failed host from
+      a refused one any better). Parts: **R5a** the protocol and the Rust
+      client; **R5b** C, C++, Swift; **R5c** Java, Android; **R5d**
+      Python; **R5e** JavaScript. Each tested against real servers with
+      a failover between them.
+    **R5a ✅ (2026-12-02).**  As built (DOCS §9 "Clients of a cluster",
+    §10):
+    - Protocol version 12: `W` carries the role (`nucleus_wire::role`:
+      primary, replica, a primary taking no writes), `R` the session's
+      commit token. The epoch was left out of `W`: a client has no use
+      for it while the lease fences an old primary.
+    - The Rust client: `Config::hosts`, `target`, `load_balance`,
+      `failover_timeout`; `Client::role`, `last_commit`, `wait_commit`,
+      `reconnect`, `server_at`; the failover rules in `Client::query` (so
+      `execute` and `rows`); a client made with one host behaves as
+      before (no reconnecting). `nucleus sql -h a,b,c --target …`.
+    - Found on the way: a witness's server took sessions on an empty,
+      writable database — a client looking for the primary would have
+      settled there. It reads only now, and says so.
+    - Tests: `a_client_follows_the_primary_through_a_failover`
+      (`crates/server/tests/cluster.rs`): the target settled on whatever
+      the order, the token read on a replica and kept across a
+      reconnect, the order shuffled, a refused statement run on the new
+      primary, a dead connection's next statement on the new primary,
+      prefer-replica falling back to the primary. Eleven mutants killed.
+      Not checked by a mutant: a statement whose connection failed
+      before it was sent (the test cannot choose which way a cut
+      connection fails; it accepts both).
   - **R6 — management:** `nucleus cluster status`, the admin endpoint,
     metrics (lag, slots, epochs) and alert rules.
   - **R7 — crash and partition tests, measured:** the simulator with a

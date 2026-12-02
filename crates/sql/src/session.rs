@@ -1047,6 +1047,12 @@ impl Session {
         })
     }
 
+    /// The session's newest commit, or snapshot read: its commit token
+    /// (`nc_last_commit()`, sent in Ready from protocol version 12).
+    pub fn last_commit(&self) -> u64 {
+        self.last_commit
+    }
+
     /// Runs `f` with the session's catalog cache lent to this thread.
     fn with_catalog<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         if !Arc::ptr_eq(&self.catalog_who, &self.who) {

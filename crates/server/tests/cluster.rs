@@ -98,9 +98,16 @@ fn client(addr: SocketAddr) -> nucleus_client::Config {
     }
 }
 
-fn serve(listener: TcpListener, db: &Database, primary: Option<Arc<Primary>>, member: Arc<Member>) {
+fn serve(
+    listener: TcpListener,
+    db: &Database,
+    primary: Option<Arc<Primary>>,
+    replica: Option<Arc<Replica>>,
+    member: Arc<Member>,
+) {
     let config = nucleus_server::Config {
         replication: primary,
+        replica,
         cluster: Some(member),
         ..Default::default()
     };
@@ -171,6 +178,8 @@ struct Node {
 struct Cluster {
     d: PathBuf,
     lease: Duration,
+    /// Where each member serves (clients).
+    addrs: Vec<SocketAddr>,
     nodes: Vec<Node>,
     proxies: Vec<Vec<Option<Proxy>>>,
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -216,7 +225,7 @@ impl Cluster {
                     let m = Member::open(&md, config(i), Some(db.clone())).unwrap();
                     m.attach(Some(Arc::clone(&p)), None);
                     assert!(!writes(&db), "a primary writing before its lease");
-                    serve(listener, &db, Some(Arc::clone(&p)), Arc::clone(&m));
+                    serve(listener, &db, Some(Arc::clone(&p)), None, Arc::clone(&m));
                     threads.push({
                         let m = Arc::clone(&m);
                         std::thread::spawn(move || m.run())
@@ -246,7 +255,13 @@ impl Cluster {
                     r.keep_slots(Arc::clone(&p));
                     let m = Member::open(&md, config(i), Some(db.clone())).unwrap();
                     m.attach(Some(Arc::clone(&p)), Some(Arc::clone(&r)));
-                    serve(listener, &db, Some(Arc::clone(&p)), Arc::clone(&m));
+                    serve(
+                        listener,
+                        &db,
+                        Some(Arc::clone(&p)),
+                        Some(Arc::clone(&r)),
+                        Arc::clone(&m),
+                    );
                     threads.push({
                         let r = Arc::clone(&r);
                         std::thread::spawn(move || r.follow())
@@ -264,7 +279,9 @@ impl Cluster {
                 }
                 Role::Witness => {
                     let m = Member::open(&md, config(i), None).unwrap();
-                    serve(listener, &db, None, Arc::clone(&m));
+                    // No data: its sessions read only (as the edition's).
+                    db.engine().set_replica(true);
+                    serve(listener, &db, None, None, Arc::clone(&m));
                     Node {
                         db,
                         m,
@@ -298,6 +315,7 @@ impl Cluster {
         Self {
             d,
             lease,
+            addrs,
             nodes,
             proxies,
             threads,
@@ -538,5 +556,117 @@ fn a_failover_under_load_loses_no_answered_commit() {
     std::thread::sleep(lease * 4);
     assert_eq!(c.writing(), [new]);
     assert!(alone(), "two members took writes at once");
+    c.end();
+}
+
+fn connect(
+    target: nucleus_client::Target,
+    first: SocketAddr,
+    more: &[SocketAddr],
+) -> nucleus_client::Client {
+    nucleus_client::Client::connect(nucleus_client::Config {
+        hosts: more
+            .iter()
+            .map(|a| (a.ip().to_string(), a.port()))
+            .collect(),
+        target,
+        failover_timeout: Duration::from_secs(20),
+        ..client(first)
+    })
+    .unwrap()
+}
+
+fn at(c: &nucleus_client::Client) -> SocketAddr {
+    let (h, p) = c.server_at();
+    format!("{h}:{p}").parse().unwrap()
+}
+
+/// A client naming every member (PLAN.md §M17.5 R5): it settles on the
+/// one its target asks for, whatever the order, by the role the Welcome
+/// gives; reads its writes on a replica by the commit token each Ready
+/// brings; and after a failover finds the new primary — a statement the
+/// old one refused is run there, one whose connection died gives its
+/// error, and the next connects anew.
+#[test]
+fn a_client_follows_the_primary_through_a_failover() {
+    use nucleus_client::{Target, Value};
+    let c = Cluster::new("client", &PRW, 0);
+    let (p, r, w) = (c.addrs[0], c.addrs[1], c.addrs[2]);
+    // The witness first: passed by (it reads only, holding nothing).
+    let mut writer = connect(Target::Primary, w, &[r, p]);
+    assert_eq!(at(&writer), p);
+    assert_eq!(writer.role(), Some(nucleus_wire::role::PRIMARY));
+    let mut reader = connect(Target::Replica, p, &[w, r]);
+    assert_eq!(at(&reader), r);
+    assert_eq!(reader.role(), Some(nucleus_wire::role::REPLICA));
+    assert_eq!(at(&connect(Target::PreferReplica, p, &[r])), r);
+    assert_eq!(at(&connect(Target::Any, w, &[p])), w);
+    // Read one's writes on the replica: the token came with the Ready.
+    let before = writer.last_commit();
+    writer
+        .execute("INSERT INTO t VALUES (500, 'token')", &[])
+        .unwrap();
+    let token = writer.last_commit();
+    assert!(token > before, "no token: {before} → {token}");
+    assert_eq!(token, u64::from(c.db(0).engine().last_commit()));
+    assert!(reader.wait_commit(token, 5000).unwrap());
+    let seen = reader.rows("SELECT v FROM t WHERE id = 500", &[]).unwrap();
+    assert_eq!(seen, [[Value::Text("token".into())]]);
+    // The token outlives the session (a new one's starts at 0).
+    let had = reader.last_commit();
+    assert!(had >= token);
+    reader.reconnect().unwrap();
+    assert_eq!(reader.last_commit(), had);
+    // Spread: the order shuffled each time.
+    let spread: std::collections::BTreeSet<SocketAddr> = (0..20)
+        .map(|_| {
+            at(&nucleus_client::Client::connect(nucleus_client::Config {
+                hosts: [r, w]
+                    .iter()
+                    .map(|a| (a.ip().to_string(), a.port()))
+                    .collect(),
+                target: Target::Any,
+                load_balance: true,
+                ..client(p)
+            })
+            .unwrap())
+        })
+        .collect();
+    assert!(spread.len() > 1, "always {spread:?}");
+    // A second writer reaching the primary through a way the test cuts.
+    let way = Proxy::new(p);
+    let mut cut_off = connect(Target::Primary, way.addr, &[r, w]);
+    assert_eq!(at(&cut_off), way.addr);
+    cut_off
+        .execute("INSERT INTO t VALUES (501, 'p')", &[])
+        .unwrap();
+    // The failover.
+    c.isolate(0, true);
+    way.set_cut(true);
+    wait("the primary stepping down", || !writes(c.db(0)));
+    // Refused by the old primary (it takes no writes): run on the new one
+    // once it is elected.
+    writer
+        .execute("INSERT INTO t VALUES (502, 'after')", &[])
+        .unwrap();
+    assert_eq!(at(&writer), r);
+    assert_eq!(writer.role(), Some(nucleus_wire::role::PRIMARY));
+    assert!(writer.last_commit() > token);
+    assert!(ids(c.db(1)).contains(&502));
+    // Its connection died: an error (or, not sent, run anew) — then the
+    // next statement on the new primary.
+    match cut_off.execute("INSERT INTO t VALUES (503, 'unknown')", &[]) {
+        Err(nucleus_client::Error::Io(_)) => {}
+        Ok(_) => assert_eq!(at(&cut_off), r),
+        Err(e) => panic!("{e}"),
+    }
+    cut_off
+        .execute("INSERT INTO t VALUES (504, 'r')", &[])
+        .unwrap();
+    assert_eq!(at(&cut_off), r);
+    assert!(ids(c.db(1)).contains(&504));
+    // No replica left: preferring one, the primary.
+    assert_eq!(at(&connect(Target::PreferReplica, w, &[p, r])), r);
+    assert!(!ids(c.db(0)).contains(&502));
     c.end();
 }

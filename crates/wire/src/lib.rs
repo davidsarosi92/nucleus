@@ -17,8 +17,21 @@ use std::io::{self, Read};
 /// `COPY … FROM STDIN` (`I`, `d`, `e`, `f`); 8 a subject's key presented
 /// or given into its user's keeping (`k`); 9 requests on a collection's
 /// documents (`O`); 10 waiting on a stream (`w`); 11 replication (`L`:
-/// the connection becomes a replica's stream, [`replication`]).
-pub const VERSION: u16 = 11;
+/// the connection becomes a replica's stream, [`replication`]); 12 the
+/// server's role in `W` (a [`role`]) and the session's last commit in
+/// `R` (its commit token).
+pub const VERSION: u16 = 12;
+
+/// A server's role, in `W` from version 12 (PLAN.md §M17.5 R5).
+pub mod role {
+    /// A primary taking writes.
+    pub const PRIMARY: u8 = 0;
+    /// A replica: it reads only, following its primary.
+    pub const REPLICA: u8 = 1;
+    /// A primary taking no writes: without its cluster's lease, or
+    /// replaced by a newer epoch's.
+    pub const READ_ONLY: u8 = 2;
+}
 /// The oldest still spoken.
 pub const MIN_VERSION: u16 = 1;
 /// The largest body a frame may have.
