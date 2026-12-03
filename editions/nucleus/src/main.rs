@@ -95,7 +95,8 @@ usage:
                      [--backup-to <repository> --backup-every <duration>
                       [--backup-full-every <n>] [--backup-keep <n>]
                       [--restore-test-every <duration> [--restore-test-dir <dir>]]]
-                     [--replication [--sync-replicas <k>] [--max-slot-log <MiB>]]
+                     [--replication [--sync-replicas <k>] [--max-slot-log <MiB>]
+                      [--replication-timeout <s>]] [--peer-tls-ca <file>]
                      [--cluster <name>@<host:port>,… [--member <name>] [--lease <ms>]]
                      [--replica-of <host:port> [--replica-slot <name>]
                       [--replica-user <name>] [--replica-password <pw> (or
@@ -202,7 +203,13 @@ usage:
                                     holds the log for its replica;
                                     --max-slot-log drops a slot holding
                                     more, its replica seeded again;
-                                    nc_drop_slot(name) drops one);
+                                    nc_drop_slot(name) drops one;
+                                    --replication-timeout: a replica's
+                                    stream silent that long is cut, on
+                                    either side (default 60);
+                                    --peer-tls-ca: members reach each
+                                    other over TLS, checked against it,
+                                    showing --tls-cert as theirs);
                                     --sync-replicas k: a commit is
                                     visible and answered once k
                                     replicas have it (nc_last_commit()

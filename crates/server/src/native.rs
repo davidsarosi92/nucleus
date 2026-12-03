@@ -317,6 +317,8 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
         return Ok(());
     }
     let mut tls_info = None;
+    // The socket itself, for a replica's stream's timeout (TLS or not).
+    let socket = stream.try_clone().ok();
     let stream: Box<dyn crate::Stream> = if first[0] == crate::transport::TLS_HANDSHAKE {
         let Some(tls) = &config.tls else {
             log("tls", "refused: this server has no TLS configured");
@@ -332,7 +334,7 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
     } else {
         Box::new(stream)
     };
-    serve(stream, kv, config, id, peer, tls_info)
+    serve(stream, kv, config, id, peer, tls_info, socket)
 }
 
 /// Serves one client over any byte stream until it says Bye or goes
@@ -344,7 +346,7 @@ pub fn handle_stream(
     config: &Config,
     id: u32,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, None, None)
+    serve(stream, kv, config, id, None, None, None)
 }
 
 /// Serves one client over a byte stream a front end opened — `ncp`
@@ -359,7 +361,7 @@ pub fn handle_carried(
     peer: Option<std::net::IpAddr>,
     tls_info: Option<crate::TlsInfo>,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, peer, tls_info)
+    serve(stream, kv, config, id, peer, tls_info, None)
 }
 
 fn serve(
@@ -369,6 +371,7 @@ fn serve(
     id: u32,
     peer: Option<std::net::IpAddr>,
     tls_info: Option<crate::TlsInfo>,
+    socket: Option<TcpStream>,
 ) -> io::Result<()> {
     let log = logger(config, id);
     let (r, w) = crate::transport::split(stream);
@@ -455,6 +458,11 @@ fn serve(
                 ))?,
                 (None, Some(primary)) => {
                     log("replication", "a replica connected");
+                    // A replica fallen silent is let go (§M17.5 R6c).
+                    if let Some(s) = &socket {
+                        s.set_read_timeout(Some(primary.timeout()))?;
+                        s.set_write_timeout(Some(primary.timeout()))?;
+                    }
                     let r = primary.serve(&body, &mut input, &mut out, peer);
                     log("replication", "a replica went");
                     return r;

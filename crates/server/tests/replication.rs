@@ -994,3 +994,125 @@ fn the_metrics_show_each_end_and_the_commits_waiting() {
     assert_eq!(mr("nucleus_replica_connected"), Some(0.0));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A TCP relay to `target` that can fall silent: the connections stay
+/// open, nothing goes either way (a peer cut off without a reset — a
+/// cable pulled, a firewall dropping packets).
+struct Silent {
+    addr: SocketAddr,
+    silent: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Silent {
+    fn new(target: SocketAddr) -> Self {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let silent = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&silent);
+        std::thread::spawn(move || {
+            for inbound in listener.incoming() {
+                let (Ok(inbound), Ok(outbound)) = (inbound, std::net::TcpStream::connect(target))
+                else {
+                    continue;
+                };
+                for (mut from, mut to) in [
+                    (inbound.try_clone().unwrap(), outbound.try_clone().unwrap()),
+                    (outbound, inbound),
+                ] {
+                    let s = Arc::clone(&s);
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 16 << 10];
+                        loop {
+                            while s.load(Ordering::Acquire) {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            match from.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    // (Fallen silent meanwhile: held, never sent.)
+                                    while s.load(Ordering::Acquire) {
+                                        std::thread::sleep(Duration::from_millis(10));
+                                    }
+                                    if to.write_all(&buf[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // (Nor does a close get through while silent.)
+                        while s.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Self { addr, silent }
+    }
+
+    fn silence(&self, on: bool) {
+        self.silent.store(on, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A peer fallen silent is seen by a timeout (§M17.5 R6c; PostgreSQL's
+/// `wal_receiver_timeout` and `wal_sender_timeout`): through a relay that
+/// stops passing anything but keeps the connection, the replica stops
+/// waiting for its primary and the primary lets go of the slot's
+/// connection; heard again, the replica follows from where it was.
+#[test]
+fn a_silent_peer_is_seen_by_a_timeout() {
+    let d = dir("silent");
+    let (addr, pdb, p) = primary(&d.join("p"));
+    p.set_timeout(Duration::from_millis(1500));
+    let relay = Silent::new(addr);
+    let mut c = Client::connect(client(addr)).unwrap();
+    sql(&mut c, "CREATE TABLE t (id bigint PRIMARY KEY, v text)");
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let r = Replica::start(
+        rdb.clone(),
+        ReplicaConfig {
+            primary: Config {
+                read_timeout: Some(Duration::from_millis(1500)),
+                ..client(relay.addr)
+            },
+            slot: "r1".into(),
+            alternates: Vec::new(),
+        },
+    )
+    .unwrap();
+    let f = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || r.follow())
+    };
+    sql(&mut c, "INSERT INTO t VALUES (1, 'before')");
+    caught_up(&pdb, &r);
+    relay.silence(true);
+    let cut = Instant::now();
+    let connected = |p: &Arc<Primary>| p.slots().iter().any(|s| s.peer.is_some());
+    while r.state().connected || connected(&p) {
+        assert!(
+            cut.elapsed() < Duration::from_secs(10),
+            "still connected: {:?}, {:?}",
+            r.state(),
+            p.slots()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        cut.elapsed() >= Duration::from_secs(1),
+        "{:?}",
+        cut.elapsed()
+    );
+    sql(&mut c, "INSERT INTO t VALUES (2, 'meanwhile')");
+    relay.silence(false);
+    caught_up(&pdb, &r);
+    r.stop();
+    f.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

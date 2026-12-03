@@ -270,10 +270,17 @@ impl Member {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        // A member fallen silent, its connection open, fails a request
+        // within a lease (§M17.5 R6c): its thread is free for the next.
         let peers = config
             .peers
             .iter()
-            .map(|(_, c)| Peer::new(c.clone()))
+            .map(|(_, c)| {
+                Peer::new(nucleus_client::Config {
+                    read_timeout: c.read_timeout.or(Some(config.lease)),
+                    ..c.clone()
+                })
+            })
             .collect();
         Ok(Arc::new(Self {
             config,

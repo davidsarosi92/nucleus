@@ -73,6 +73,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut replica_slot = "replica".to_string();
     let mut sync_replicas = 0usize;
     let mut max_slot_log: Option<u64> = None;
+    let mut replication_timeout = nucleus_server::replication::DEFAULT_TIMEOUT;
+    let mut peer_tls_ca: Option<String> = None;
     // A cluster (§M17.5 R4c): its other members, this one's name, the
     // lease; a witness holds no data of its own.
     let mut cluster = None::<String>;
@@ -226,6 +228,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("--sync-replicas {n}: a number"))?;
                 replication |= sync_replicas > 0;
             }
+            "--replication-timeout" => {
+                let n = rest.next().ok_or("--replication-timeout needs seconds")?;
+                replication_timeout = std::time::Duration::from_secs(
+                    n.parse::<u64>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| format!("--replication-timeout {n}: seconds, above 0"))?,
+                );
+            }
+            "--peer-tls-ca" => {
+                peer_tls_ca = Some(rest.next().ok_or("--peer-tls-ca needs a file")?.clone())
+            }
             "--max-slot-log" => {
                 let n = rest.next().ok_or("--max-slot-log needs MiB")?;
                 max_slot_log = Some(
@@ -366,6 +380,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let weak_password = password.as_deref() == Some(DEFAULT_PASSWORD);
     let no_auth = password.is_none();
     let shown_user = user.clone();
+    // The members' connections to each other over TLS (§M17.5 R6c): their
+    // certificates checked against --peer-tls-ca; this server's own
+    // certificate shown as the client's, for servers asking for one.
+    let peer_tls: Option<Arc<dyn nucleus_client::Tls>> = match &peer_tls_ca {
+        None => None,
+        Some(ca) => {
+            let t = nucleus_tls::ClientTls::with_ca_file(ca.as_ref())
+                .map_err(|e| format!("server: --peer-tls-ca: {e}"))?;
+            let t = match (&tls_cert, &tls_key) {
+                (Some(cert), Some(key)) => t
+                    .with_client_certificate_files(cert.as_ref(), key.as_ref())
+                    .map_err(|e| format!("server: --peer-tls-ca with --tls-cert: {e}"))?,
+                _ => t,
+            };
+            Some(Arc::new(t))
+        }
+    };
     let config = Config {
         auth: match password {
             Some(password) => Arc::new(Password { user, password }),
@@ -539,6 +570,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
                 client_name: "nucleus cluster".into(),
                 connect_timeout: lease / 2,
+                read_timeout: Some(lease),
+                tls: peer_tls.clone(),
                 ..Default::default()
             },
         ));
@@ -562,6 +595,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .filter(|(_, c)| (c.host.as_str(), c.port) != (host.as_str(), port))
                 .map(|(_, c)| nucleus_client::Config {
                     client_name: "nucleus replica".into(),
+                    read_timeout: Some(replication_timeout),
                     ..c.clone()
                 })
                 .collect();
@@ -574,6 +608,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         .clone()
                         .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
                     client_name: "nucleus replica".into(),
+                    read_timeout: Some(replication_timeout),
+                    tls: peer_tls.clone(),
                     ..Default::default()
                 },
                 slot: replica_slot.clone(),
@@ -599,6 +635,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let p = nucleus_server::replication::Primary::open(db.clone(), Path::new(dir))
             .map_err(|e| format!("replication: {e}"))?;
         p.set_max_retained(max_slot_log);
+        p.set_timeout(replication_timeout);
         if sync_replicas > 0 {
             p.set_sync_replicas(sync_replicas);
             eprintln!(

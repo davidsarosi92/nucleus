@@ -9979,6 +9979,23 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   written as one commit at the snapshot's timestamp. Then it follows the
   primary on a thread of its own, reconnecting after a failure (waiting
   longer each time, up to 5 s).
+- **A silent peer** (§M17.5 R6c). A stream silent for
+  `--replication-timeout <s>` (default 60, PostgreSQL's
+  `wal_sender_timeout` and `wal_receiver_timeout`) is cut on either
+  side: the replica's reads wait that long at most (heartbeats come each
+  second), and the primary's reads of its answers and writes to it too,
+  so a peer cut off without a reset (a cable pulled, packets dropped) is
+  let go; the replica reconnects and resumes. A cluster member's request
+  to another waits a lease at most, so one that falls silent holds up
+  no later request (`nucleus_client::Config::read_timeout`).
+- **Members over TLS** (§M17.5 R6c). `--peer-tls-ca <file>`: a replica
+  reaches its primary, and a member the others, over TLS, checking their
+  certificates against that CA (each server's own `--tls-cert`, which
+  must name the host the others reach it by); a server with `--tls-cert`
+  and `--tls-key` shows its certificate as the client's, so servers
+  started with `--tls-client-ca` log their members in by certificate —
+  a certificate whose common name is the replica's user needs no
+  password.
 - **Applying.** Each commit is applied at the primary's timestamp and
   time (§5.4), with the replica's position in the primary's log in the
   same commit (`00 25 00`: the restart LSN, the commit, the slot). A
@@ -10088,7 +10105,8 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   (default 5000). `nucleus witness <dir> --cluster … --member <name>` is
   a member without data, which only votes and grants leases (a third
   member for a primary and one replica). Members ask each other over
-  `ncp` as a superuser (`--replica-user`, `--replica-password`):
+  `ncp` as a superuser (`--replica-user`, `--replica-password`; over TLS
+with `--peer-tls-ca`, see "Members over TLS"):
   - **The lease.** The primary asks every member for its lease each
     quarter-lease (`U`). It takes writes only while a majority —
     itself one — said yes within the last lease. Without, its

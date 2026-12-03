@@ -89,6 +89,11 @@ pub struct Config {
     pub load_balance: bool,
     /// How long to look for a server again after a failover.
     pub failover_timeout: Duration,
+    /// How long a read may wait for the server before it fails (`None`:
+    /// for ever) — a server fallen silent without closing the connection
+    /// is seen so (PLAN.md §M17.5 R6c: a replica's stream, a cluster
+    /// member's requests).
+    pub read_timeout: Option<Duration>,
 }
 
 /// Which server a connection settles on (libpq's `target_session_attrs`).
@@ -161,6 +166,7 @@ impl Default for Config {
             target: Target::Primary,
             load_balance: false,
             failover_timeout: Duration::from_secs(30),
+            read_timeout: None,
         }
     }
 }
@@ -1155,6 +1161,7 @@ impl Client {
             }
         };
         stream.set_nodelay(true)?;
+        stream.set_read_timeout(config.read_timeout)?;
         let (stream, binding): (Box<dyn Stream>, _) = match &config.tls {
             Some(tls) => {
                 let s = tls.connect(stream, &config.host)?;

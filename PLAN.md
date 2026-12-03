@@ -306,7 +306,7 @@ are marked ✅.
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
-| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load |
+| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
@@ -17105,6 +17105,27 @@ simpler than per-range Raft (§M19), which later replaces it.
       status from each member, `nc_drop_slot`; the primary killed, the
       replica elected and seen so), the alert rules' metrics against
       those served.
+      **R6c ✅ (2026-12-03).**  As built (DOCS §9 "A silent peer",
+      "Members over TLS"):
+      - `nucleus_client::Config::read_timeout` (the socket's, under TLS
+        too). A replica's stream: `--replication-timeout` (60 s by
+        default, PostgreSQL's `wal_receiver_timeout`) on the replica's
+        reads, and `Primary::set_timeout` on the primary's reads and
+        writes of the stream (`wal_sender_timeout`; the connection's
+        socket kept by `native::handle` for it). A cluster member's
+        requests: a lease, by default (`Member::open`), so a member
+        fallen silent no longer keeps its peer thread busy for good —
+        before, such a member was never asked again, even healed.
+      - `--peer-tls-ca`: the replica's and the members' connections
+        over TLS, the server's own certificate as their client's.
+      - Tests: `a_silent_peer_is_seen_by_a_timeout` (a relay that falls
+        silent, closes held back too: both ends let go within the
+        timeout, then the replica resumes) and the TLS module's
+        `members_reach_each_other_over_tls` (a replica logged in by its
+        certificate, a member's request answered). Mutants: the
+        replica's and the primary's read timeouts killed; the primary's
+        write timeout lives (a heartbeat fits in the socket's buffer:
+        it matters only for a long write blocked).
   - **R7 — crash and partition tests, measured:** the simulator with a
     network of its own (lost, late and doubled messages, partitions,
     crashes) checking that no acknowledged commit is lost in

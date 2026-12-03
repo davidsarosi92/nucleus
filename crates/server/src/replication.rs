@@ -166,6 +166,10 @@ const WINDOW: usize = 4;
 /// (at once when a slot is made or dropped).
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
+/// How long a peer of a replica's stream may be silent, by default
+/// (PostgreSQL's `wal_sender_timeout` and `wal_receiver_timeout`).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How often the slots' cap is looked at.
 const CAP_EVERY: Duration = Duration::from_secs(1);
 
@@ -247,6 +251,8 @@ pub struct Primary {
     max_retained: std::sync::atomic::AtomicU64,
     /// Slots dropped for the cap since the server started.
     lost_total: std::sync::atomic::AtomicU64,
+    /// How long a replica may stay silent, in ms ([`Primary::set_timeout`]).
+    timeout_ms: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Primary {
@@ -318,6 +324,7 @@ impl Primary {
             stepped_down: std::sync::atomic::AtomicBool::new(false),
             max_retained: std::sync::atomic::AtomicU64::new(0),
             lost_total: std::sync::atomic::AtomicU64::new(0),
+            timeout_ms: std::sync::atomic::AtomicU64::new(DEFAULT_TIMEOUT.as_millis() as u64),
         });
         // The cap looked at every second, while the primary lives.
         let weak = Arc::downgrade(&p);
@@ -380,6 +387,23 @@ impl Primary {
             let _ = self.save(&mut slots);
         }
         over.into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// How long a replica's stream may be silent — no answer read, or a
+    /// write not taken — before it is let go (§M17.5 R6c; PostgreSQL's
+    /// `wal_sender_timeout`, 60 s by default as there).  Heartbeats go
+    /// each second, so only a replica cut off, or applying one commit for
+    /// longer, is silent that long.  For streams that start after.
+    pub fn set_timeout(&self, t: Duration) {
+        self.timeout_ms.store(
+            u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// How long a replica may be silent ([`Primary::set_timeout`]).
+    pub fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Slots dropped for the cap since the server started.

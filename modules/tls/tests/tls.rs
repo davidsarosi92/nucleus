@@ -182,3 +182,142 @@ fn a_client_certificate_logs_its_user_in() {
         .unwrap();
     assert!(login(other, "alice", "alice-pw").is_err());
 }
+
+/// The members of a cluster over TLS (PLAN.md §M17.5 R6c): a replica
+/// follows its primary over a connection whose certificate it checks,
+/// logging in with a certificate of its own (no password); a member asks
+/// another over TLS and is answered.
+#[test]
+fn members_reach_each_other_over_tls() {
+    use nucleus_server::cluster::{ClusterConfig, Member};
+    use nucleus_server::replication::{Primary, Replica, ReplicaConfig};
+    let d = std::env::temp_dir().join(format!("nucleus-tls-members-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for sub in ["p", "r", "w"] {
+        std::fs::create_dir_all(d.join(sub)).unwrap();
+    }
+    let ca = Ca::new("nucleus cluster CA");
+    let (chain, key) = ca.sign(&["localhost"], "localhost");
+    let (member_cert, member_key) = ca.sign(&[], "nucleus");
+    let server_tls = || {
+        ServerTls::from_pem(chain.as_bytes(), key.as_bytes())
+            .unwrap()
+            .accepting_client_certificates(ca.cert.pem().as_bytes())
+            .unwrap()
+    };
+    let member_tls = || -> Arc<dyn nucleus_client::Tls> {
+        Arc::new(
+            ClientTls::with_ca_pem(ca.cert.pem().as_bytes())
+                .unwrap()
+                .with_client_certificate(member_cert.as_bytes(), member_key.as_bytes())
+                .unwrap(),
+        )
+    };
+    let options = Options {
+        replication: true,
+        ..Options::default()
+    };
+    // The primary, serving replicas over TLS only to a certificate's user.
+    let pdb = Database::open(d.join("p").join("db"), options.clone()).unwrap();
+    let primary = Primary::open(pdb.clone(), &d.join("p")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = nucleus_server::Config {
+        replication: Some(Arc::clone(&primary)),
+        ..nucleus_server::Config::default()
+    }
+    .with_tls(Arc::new(server_tls()));
+    let kv: Arc<dyn Kv> = Arc::new(pdb.clone());
+    std::thread::spawn(move || nucleus_server::serve(listener, kv, config));
+    let over_tls = |password: Option<&str>| Config {
+        host: "localhost".into(),
+        port: addr.port(),
+        password: password.map(str::to_string),
+        tls: Some(member_tls()),
+        read_timeout: Some(std::time::Duration::from_secs(10)),
+        ..Config::default()
+    };
+    let mut c = Client::connect(over_tls(Some("nucleus"))).unwrap();
+    c.execute("CREATE TABLE t (id bigint PRIMARY KEY)", &[])
+        .unwrap();
+    c.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    let rdb = Database::open(d.join("r").join("db"), options).unwrap();
+    let r = Replica::start(
+        rdb.clone(),
+        ReplicaConfig {
+            primary: over_tls(None),
+            slot: "r1".into(),
+            alternates: Vec::new(),
+        },
+    )
+    .unwrap();
+    let f = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || r.follow())
+    };
+    c.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    let last = u64::from(pdb.engine().visible());
+    let started = std::time::Instant::now();
+    while r.state().applied < last {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            r.state()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(primary.slots()[0].peer.as_deref(), Some("127.0.0.1"));
+    // A member asking the primary's server (as a cluster's would) over
+    // TLS is answered: a witness of its own here, asked by another.
+    let wdb = Database::open(d.join("w").join("db"), Options::default()).unwrap();
+    let witness = Member::open(
+        &d.join("w"),
+        ClusterConfig {
+            name: "w".into(),
+            peers: Vec::new(),
+            lease: std::time::Duration::from_millis(500),
+        },
+        None,
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let waddr = listener.local_addr().unwrap();
+    let config = nucleus_server::Config {
+        cluster: Some(Arc::clone(&witness)),
+        ..nucleus_server::Config::default()
+    }
+    .with_tls(Arc::new(server_tls()));
+    let kv: Arc<dyn Kv> = Arc::new(wdb);
+    std::thread::spawn(move || nucleus_server::serve(listener, kv, config));
+    let asker = Member::open(
+        &d.join("p"),
+        ClusterConfig {
+            name: "p".into(),
+            peers: vec![(
+                "w".into(),
+                Config {
+                    host: "localhost".into(),
+                    port: waddr.port(),
+                    password: None,
+                    tls: Some(member_tls()),
+                    ..Config::default()
+                },
+            )],
+            lease: std::time::Duration::from_millis(500),
+        },
+        Some(pdb.clone()),
+    )
+    .unwrap();
+    asker.attach(Some(Arc::clone(&primary)), None);
+    let run = Arc::clone(&asker);
+    std::thread::spawn(move || run.run());
+    let started = std::time::Instant::now();
+    while asker.members()[1].answered_at.is_none() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    asker.stop();
+    r.stop();
+    f.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

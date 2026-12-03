@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Tested: a replica following its primary, and a cluster member asking
+  another, over TLS with client certificates (PLAN.md §M17.5 R6c).
 - `accept_offering`: a handshake offering ALPN protocols (`h2` for
   gRPC), the one chosen returned; a configuration kept per list offered
   (nucleus PLAN.md §M16.6b P1).

@@ -8,6 +8,8 @@
   `nc_drop_slot(name)`, `nc_catalog.cluster`, and the replication's
   metrics (`nucleus_replication_*`, `nucleus_replica_*`,
   `nucleus_cluster_*`); alert rules in `docs/alerts/replication.yml`.
+  `--replication-timeout <s>`: a replica's stream silent that long is cut;
+  `--peer-tls-ca <file>`: the members reach each other over TLS.
 - `nucleus server --console [addr]`: the web console (the `console` module).
 - `:memory:` for `nucleus sql` and `nucleus kv`: a database in the process.
 - `nucleus init`: given no password, makes one and shows it once; says how
