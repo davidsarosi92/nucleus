@@ -24,6 +24,9 @@ if [ -z "${MONGOSH:-}" ]; then
   if command -v mongosh >/dev/null; then
     MONGOSH=mongosh
   elif command -v docker >/dev/null && [ "$(uname)" = Linux ]; then
+    # Pulled first: docker run would print the pull's progress among the
+    # output compared below.
+    docker pull -q mongo:8 >/dev/null
     MONGOSH="docker run --rm -i --network host mongo:8 mongosh"
   else
     echo "mongosh: not installed, skipped"
