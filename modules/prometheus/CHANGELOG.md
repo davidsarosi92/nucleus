@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `/health/primary` and `/health/replica[?lag=<commits>][&lag_seconds=<s>]`:
+  the checks a load balancer polls to send writes to a cluster's primary
+  and reads to its replicas (PLAN.md §M17.5 R6).
 - The Prometheus exporter: `GET /metrics` (text format and OpenMetrics),
   `/health/live` and `/health/ready`, over TLS with the server's
   certificate (PLAN.md §M14.18).

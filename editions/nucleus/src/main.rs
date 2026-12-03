@@ -1,6 +1,7 @@
 //! The `nucleus` command-line tool.
 
 mod branch;
+mod cluster;
 mod codegen;
 mod dump;
 mod init;
@@ -55,6 +56,10 @@ usage:
                                     makes the replica server it connects to
                                     the primary of a new epoch (nc_promote());
                                     stop the old primary first
+  nucleus cluster status [connection options of nucleus sql]
+                                    every member of the server's cluster, each
+                                    asked: role, epoch, lease, lag or replicas
+                                    (nc_catalog.cluster, nc_catalog.replication)
   nucleus status [<dir>] [connection options of nucleus sql]
                                     a server's health for people: ready or not,
                                     sessions, transactions, statements and their
@@ -90,7 +95,7 @@ usage:
                      [--backup-to <repository> --backup-every <duration>
                       [--backup-full-every <n>] [--backup-keep <n>]
                       [--restore-test-every <duration> [--restore-test-dir <dir>]]]
-                     [--replication [--sync-replicas <k>]]
+                     [--replication [--sync-replicas <k>] [--max-slot-log <MiB>]]
                      [--cluster <name>@<host:port>,… [--member <name>] [--lease <ms>]]
                      [--replica-of <host:port> [--replica-slot <name>]
                       [--replica-user <name>] [--replica-password <pw> (or
@@ -194,7 +199,10 @@ usage:
                                     --replication serves read replicas
                                     (a superuser's login; a slot each,
                                     kept in <dir>/replication-slots,
-                                    holds the log for its replica);
+                                    holds the log for its replica;
+                                    --max-slot-log drops a slot holding
+                                    more, its replica seeded again;
+                                    nc_drop_slot(name) drops one);
                                     --sync-replicas k: a commit is
                                     visible and answered once k
                                     replicas have it (nc_last_commit()
@@ -321,6 +329,7 @@ fn main() -> ExitCode {
         Some("codegen") => codegen::run(&args[1..]),
         Some("status") => status::run(&args[1..]),
         Some("promote") => promote::run(&args[1..]),
+        Some("cluster") => cluster::run(&args[1..]),
         Some("witness") => {
             // A server whose cluster membership is all it does.
             let mut a: Vec<String> = args[1..].to_vec();

@@ -166,6 +166,9 @@ const WINDOW: usize = 4;
 /// (at once when a slot is made or dropped).
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
+/// How often the slots' cap is looked at.
+const CAP_EVERY: Duration = Duration::from_secs(1);
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -210,11 +213,23 @@ pub struct Slot {
     pub acked_at: Option<SystemTime>,
 }
 
+impl Slot {
+    /// Whether it holds the log: a slot made for a replica not seeded yet
+    /// (its restart 0) holds none.
+    pub fn holds(&self) -> bool {
+        self.restart != 0 || self.applied != 0
+    }
+}
+
 #[derive(Debug, Default)]
 struct Slots {
     by_name: BTreeMap<String, Slot>,
     saved_at: Option<Instant>,
     dirty: bool,
+    /// Slots dropped for holding more of the log than the cap
+    /// ([`Primary::set_max_retained`]), with what they held: a connected
+    /// one stays in `by_name` until its stream ends (unheld, unsaved).
+    lost: BTreeMap<String, u64>,
 }
 
 /// A primary's side of replication: its slots and the streams it serves.
@@ -227,6 +242,11 @@ pub struct Primary {
     sync_replicas: std::sync::atomic::AtomicUsize,
     /// A replica of a newer epoch reached it (§M17.5 R4).
     stepped_down: std::sync::atomic::AtomicBool,
+    /// The most of the log a slot may hold, in bytes (0: no cap, §M17.5
+    /// R6).
+    max_retained: std::sync::atomic::AtomicU64,
+    /// Slots dropped for the cap since the server started.
+    lost_total: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Primary {
@@ -290,13 +310,86 @@ impl Primary {
         if !engine.is_replica() {
             ensure_system_id(&db).map_err(io::Error::other)?;
         }
-        Ok(Arc::new(Self {
+        let p = Arc::new(Self {
             db,
             path,
             slots: Mutex::new(slots),
             sync_replicas: std::sync::atomic::AtomicUsize::new(0),
             stepped_down: std::sync::atomic::AtomicBool::new(false),
-        }))
+            max_retained: std::sync::atomic::AtomicU64::new(0),
+            lost_total: std::sync::atomic::AtomicU64::new(0),
+        });
+        // The cap looked at every second, while the primary lives.
+        let weak = Arc::downgrade(&p);
+        let _ = std::thread::Builder::new()
+            .name("replication slots".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(CAP_EVERY);
+                    let Some(p) = weak.upgrade() else {
+                        return;
+                    };
+                    p.enforce_cap();
+                }
+            });
+        Ok(p)
+    }
+
+    /// The most of the log a slot may hold (`--max-slot-log`, PostgreSQL's
+    /// `max_slot_wal_keep_size`; `None`: no cap, the default there too).
+    /// A slot past it is dropped — its replica must be seeded again — so
+    /// that a replica gone for good does not fill the disk.
+    pub fn set_max_retained(&self, bytes: Option<u64>) {
+        self.max_retained
+            .store(bytes.unwrap_or(0), std::sync::atomic::Ordering::Release);
+        self.enforce_cap();
+    }
+
+    /// Drops the slots holding more of the log than the cap; their names.
+    /// A connected replica's stream ends at its next round.
+    pub fn enforce_cap(&self) -> Vec<String> {
+        let cap = self.max_retained.load(std::sync::atomic::Ordering::Acquire);
+        let engine = self.db.engine();
+        // (A replica's copies of its primary's slots follow that primary's.)
+        if cap == 0 || engine.is_replica() {
+            return Vec::new();
+        }
+        let end = engine.log_span().1;
+        let mut slots = lock(&self.slots);
+        let over: Vec<(String, u64)> = slots
+            .by_name
+            .values()
+            .filter(|s| s.holds() && !slots.lost.contains_key(&s.name))
+            .map(|s| (s.name.clone(), end.saturating_sub(s.restart)))
+            .filter(|&(_, held)| held > cap)
+            .collect();
+        for (name, held) in &over {
+            let s = &slots.by_name[name];
+            engine.hold_log(s.id, None);
+            if s.peer.is_none() {
+                slots.by_name.remove(name);
+            }
+            slots.lost.insert(name.clone(), *held);
+            self.lost_total
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            crate::log!(
+                "nucleus: replication: slot {name} dropped: it held {held} bytes of the log, past the cap of {cap} (--max-slot-log); its replica must be seeded again"
+            );
+        }
+        if !over.is_empty() {
+            let _ = self.save(&mut slots);
+        }
+        over.into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// Slots dropped for the cap since the server started.
+    pub fn lost_total(&self) -> u64 {
+        self.lost_total.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether slot `name` was dropped for the cap.
+    fn is_lost(&self, name: &str) -> bool {
+        lock(&self.slots).lost.contains_key(name)
     }
 
     /// Synchronous replication (§M17.5 R3): a commit is visible, and its
@@ -348,16 +441,15 @@ impl Primary {
     /// held for it no longer.  Whether there was one.
     pub fn drop_slot(&self, name: &str) -> io::Result<bool> {
         let mut slots = lock(&self.slots);
-        match slots.by_name.get(name) {
-            None => return Ok(false),
-            Some(s) if s.peer.is_some() => {
-                return Err(io::Error::other(format!(
-                    "slot {name} is in use by a connected replica"
-                )));
-            }
-            Some(_) => {}
+        if slots.by_name.get(name).is_some_and(|s| s.peer.is_some()) {
+            return Err(io::Error::other(format!(
+                "slot {name} is in use by a connected replica"
+            )));
         }
-        let s = slots.by_name.remove(name).expect("there");
+        let was_lost = slots.lost.remove(name).is_some();
+        let Some(s) = slots.by_name.remove(name) else {
+            return Ok(was_lost);
+        };
         self.db.engine().hold_log(s.id, None);
         self.save(&mut slots)
     }
@@ -366,6 +458,9 @@ impl Primary {
     fn save(&self, slots: &mut Slots) -> io::Result<bool> {
         let mut text = String::new();
         for s in slots.by_name.values() {
+            if slots.lost.contains_key(&s.name) {
+                continue;
+            }
             text.push_str(&format!("{} {} {}\n", s.name, s.restart, s.applied));
         }
         let tmp = self.path.with_extension("tmp");
@@ -448,6 +543,9 @@ impl Primary {
     /// A replica said what it applied: the log held from there.
     fn applied(&self, name: &str, restart: u64, ts: u64) {
         let mut slots = lock(&self.slots);
+        if slots.lost.contains_key(name) {
+            return;
+        }
         let Some(s) = slots.by_name.get_mut(name) else {
             return;
         };
@@ -479,6 +577,8 @@ impl Primary {
             Slot {
                 name: name.to_string(),
                 id,
+                // (Nothing held until it is seeded: 0, which no resume
+                // reads from — see [`Slot::holds`].)
                 restart: 0,
                 applied: 0,
                 peer: Some(peer.to_string()),
@@ -491,7 +591,11 @@ impl Primary {
 
     fn release(&self, name: &str) {
         let mut slots = lock(&self.slots);
-        if let Some(s) = slots.by_name.get_mut(name) {
+        if slots.lost.contains_key(name) {
+            if let Some(s) = slots.by_name.remove(name) {
+                self.db.engine().hold_log(s.id, None);
+            }
+        } else if let Some(s) = slots.by_name.get_mut(name) {
             s.peer = None;
         }
         if slots.dirty {
@@ -596,6 +700,8 @@ impl Primary {
                 };
                 {
                     let mut slots = lock(&self.slots);
+                    // Seeded again: no longer lost.
+                    slots.lost.remove(name);
                     if let Some(slot) = slots.by_name.get_mut(name) {
                         slot.restart = l;
                         slot.applied = s.into();
@@ -674,6 +780,16 @@ impl Primary {
                 } else {
                     restart
                 };
+                if let Some(held) = lock(&self.slots).lost.get(name).copied() {
+                    return failed(
+                        out,
+                        "55000",
+                        format!(
+                            "slot {name} was dropped: it held {held} bytes of the log, past the cap (--max-slot-log)"
+                        ),
+                        "seed the replica again",
+                    );
+                }
                 if new {
                     // Its restart point is in another server's log.
                     return failed(
@@ -754,6 +870,16 @@ impl Primary {
                     unanswered -= 1;
                 }
                 continue;
+            }
+            if self.is_lost(name) {
+                return failed(
+                    out,
+                    "55000",
+                    format!(
+                        "slot {name} was dropped: it held more of the log than the cap (--max-slot-log)"
+                    ),
+                    "seed the replica again",
+                );
             }
             if !sent && engine.is_replica() {
                 // Taking no writes any more (its lease lost, or a newer
@@ -1442,19 +1568,324 @@ fn write_all(t: &mut nucleus_txn::Transaction, writes: Vec<wire::Write>) -> Resu
 /// This server's replication, for [`View`]: set once it starts.
 static PUBLISHED: Mutex<(Option<Arc<Primary>>, Option<Arc<Replica>>)> = Mutex::new((None, None));
 
+/// The collector of the replication's metrics, once published.
+static COLLECTOR: Mutex<Option<nucleus_platform::metrics::Collector>> = Mutex::new(None);
+
 /// Makes this server's primary and replica sides seen in
-/// `nc_catalog.replication`.
+/// `nc_catalog.replication` and in the metrics (`nucleus_replication_*`,
+/// `nucleus_replica_*`, `nucleus_cluster_*` with
+/// [`crate::cluster::publish`]).
 pub fn publish(primary: Option<Arc<Primary>>, replica: Option<Arc<Replica>>) {
+    let any = primary.is_some() || replica.is_some();
     *lock(&PUBLISHED) = (primary, replica);
+    if any {
+        collect();
+    }
+}
+
+/// The replication's metrics collected from now on (once).
+pub(crate) fn collect() {
+    let mut c = lock(&COLLECTOR);
+    if c.is_none() {
+        *c = Some(nucleus_platform::metrics::global().collector(|s| {
+            let (primary, replica) = lock(&PUBLISHED).clone();
+            let member = crate::cluster::published();
+            metrics(s, primary.as_ref(), replica.as_ref(), member.as_ref());
+        }));
+    }
+}
+
+/// A replica's link as one end sees it: a row of `nc_catalog.replication`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    /// `primary` (a slot this server keeps), `stepped down` (one it keeps
+    /// unserved) or `replica` (this server following).
+    pub role: &'static str,
+    /// The slot.
+    pub slot: String,
+    /// The other end: the replica's address, or the primary's.
+    pub peer: Option<String>,
+    /// Whether the replica is connected.
+    pub connected: bool,
+    /// The last commit the replica applied.
+    pub applied: u64,
+    /// The primary's last commit (as last heard, on a replica).
+    pub last: u64,
+    /// `last` − `applied`.
+    pub lag_commits: u64,
+    /// The lag in seconds, when known (0 caught up).
+    pub lag_seconds: Option<f64>,
+    /// Where the replica reads the primary's log again from (a slot's).
+    pub restart_lsn: Option<u64>,
+    /// How much of the log the slot holds, in bytes (a slot's).
+    pub retained_bytes: Option<u64>,
+    /// When the other end was last heard (µs since the Unix epoch).
+    pub heard_at: Option<u64>,
+    /// Why the replica is not following, if it is not.
+    pub error: Option<String>,
+    /// The database's epoch here.
+    pub epoch: Option<u64>,
+}
+
+/// The links of `primary`'s slots and of `replica` (§M17.5 R2, R6).  The
+/// lag is in commits (`last` − `applied`) and in seconds: on a replica,
+/// from its last commit's time on the primary to the primary's clock when
+/// it last heard from it (`None` without commit times); on a primary,
+/// since the replica last said what it applied while it is behind.
+pub fn links(primary: Option<&Arc<Primary>>, replica: Option<&Arc<Replica>>) -> Vec<Link> {
+    let mut out = Vec::new();
+    if let Some(p) = primary {
+        let engine = p.db.engine();
+        let last = u64::from(engine.visible());
+        let end = engine.log_span().1;
+        let epoch = epochs(&p.db).ok().map(|e| epoch_of(&e));
+        // (A primary that stepped down keeps its slots, unserved.)
+        let role = if engine.is_replica() {
+            "stepped down"
+        } else {
+            "primary"
+        };
+        let slots = lock(&p.slots);
+        for s in slots.by_name.values() {
+            let behind = last.saturating_sub(s.applied);
+            let lag = match (behind, s.acked_at) {
+                (0, _) => Some(0.0),
+                (_, Some(t)) => Some(t.elapsed().map_or(0.0, |d| d.as_secs_f64())),
+                (_, None) => None,
+            };
+            let lost = slots.lost.get(&s.name).map(|held| {
+                format!("dropped: it held {held} bytes of the log, past the cap (--max-slot-log)")
+            });
+            out.push(Link {
+                role,
+                slot: s.name.clone(),
+                peer: s.peer.clone(),
+                connected: s.peer.is_some(),
+                applied: s.applied,
+                last,
+                lag_commits: behind,
+                lag_seconds: lag,
+                restart_lsn: Some(s.restart),
+                retained_bytes: Some(if lost.is_some() || !s.holds() {
+                    0
+                } else {
+                    end.saturating_sub(s.restart)
+                }),
+                heard_at: s.acked_at.map(micros),
+                error: lost,
+                epoch,
+            });
+        }
+    }
+    if let Some(r) = replica.filter(|r| r.state().promoted.is_none()) {
+        let s = r.state();
+        let behind = s.primary_last.saturating_sub(s.applied);
+        let lag = match (behind, s.applied_time, s.primary_now) {
+            (0, _, _) => Some(0.0),
+            (_, Some(at), Some(now)) => Some(now.saturating_sub(at) as f64 / 1e6),
+            _ => None,
+        };
+        let c = r.source();
+        out.push(Link {
+            role: "replica",
+            slot: r.config.slot.clone(),
+            peer: Some(format!("{}:{}", c.host, c.port)),
+            connected: s.connected,
+            applied: s.applied,
+            last: s.primary_last,
+            lag_commits: behind,
+            lag_seconds: lag,
+            restart_lsn: None,
+            retained_bytes: None,
+            heard_at: s.heard_at,
+            error: s.error,
+            epoch: epochs(&r.db).ok().map(|e| epoch_of(&e)),
+        });
+    }
+    out
+}
+
+/// The replication's metrics (§M17.5 R6) into `s`: this server's role
+/// and epoch, whether it takes writes; each slot's link, the slots
+/// dropped for the cap, the commits waiting for replicas (a primary's);
+/// its own link (a replica's); its lease (a cluster member's).
+pub fn metrics(
+    s: &mut nucleus_platform::metrics::Snapshot,
+    primary: Option<&Arc<Primary>>,
+    replica: Option<&Arc<Replica>>,
+    member: Option<&Arc<crate::cluster::Member>>,
+) {
+    let db = primary
+        .map(|p| &p.db)
+        .or(replica.map(|r| &r.db))
+        .or(member.and_then(|m| m.database()));
+    if let Some(m) = member {
+        let st = m.status();
+        s.gauge(
+            "nucleus_cluster_epoch",
+            "The newest epoch this cluster member knows.",
+            &[],
+            st.epoch as f64,
+        );
+        for r in m.members().into_iter().filter(|r| !r.itself) {
+            s.gauge(
+                "nucleus_cluster_member_answered_seconds",
+                "Seconds since the member last answered this one (+Inf: never).",
+                &[("member", &r.name)],
+                r.answered_at.map_or(f64::INFINITY, |t| {
+                    t.elapsed().map_or(0.0, |d| d.as_secs_f64())
+                }),
+            );
+        }
+    }
+    let Some(db) = db else {
+        if let Some(m) = member {
+            // A witness: no data, a vote.
+            s.gauge(
+                "nucleus_replication_role",
+                "This server's role (1 for the one it has).",
+                &[("role", &m.status().role)],
+                1.0,
+            );
+        }
+        return;
+    };
+    let engine = db.engine();
+    let following = replica.is_some_and(|r| r.state().promoted.is_none());
+    let role = match member {
+        Some(m) => m.status().role,
+        None if following => "replica".into(),
+        None if engine.is_replica() => "stepped down".into(),
+        None => "primary".into(),
+    };
+    s.gauge(
+        "nucleus_replication_role",
+        "This server's role (1 for the one it has).",
+        &[("role", &role)],
+        1.0,
+    );
+    s.gauge(
+        "nucleus_replication_writable",
+        "1 while this server takes writes (a primary, leased in a cluster).",
+        &[],
+        if engine.is_replica() { 0.0 } else { 1.0 },
+    );
+    if let Ok(e) = epochs(db) {
+        s.gauge(
+            "nucleus_replication_epoch",
+            "The database's epoch: the promotions in its history.",
+            &[],
+            epoch_of(&e) as f64,
+        );
+    }
+    for l in links(primary, replica) {
+        if l.role == "replica" {
+            s.gauge(
+                "nucleus_replica_connected",
+                "1 while this replica is connected to its primary.",
+                &[],
+                f64::from(u8::from(l.connected)),
+            );
+            s.gauge(
+                "nucleus_replica_lag_commits",
+                "The commits the primary has that this replica has not applied.",
+                &[],
+                l.lag_commits as f64,
+            );
+            if let Some(v) = l.lag_seconds {
+                s.gauge(
+                    "nucleus_replica_lag_seconds",
+                    "How far behind its primary this replica is, in time.",
+                    &[],
+                    v,
+                );
+            }
+            if let Some(at) = l.heard_at {
+                s.gauge(
+                    "nucleus_replica_heard_seconds",
+                    "Seconds since this replica last heard from its primary.",
+                    &[],
+                    micros(SystemTime::now()).saturating_sub(at) as f64 / 1e6,
+                );
+            }
+            continue;
+        }
+        let labels = [("slot", l.slot.as_str())];
+        s.gauge(
+            "nucleus_replication_slot_connected",
+            "1 while the slot's replica is connected.",
+            &labels,
+            f64::from(u8::from(l.connected)),
+        );
+        s.gauge(
+            "nucleus_replication_slot_lag_commits",
+            "The commits the slot's replica has not applied.",
+            &labels,
+            l.lag_commits as f64,
+        );
+        if let Some(v) = l.lag_seconds {
+            s.gauge(
+                "nucleus_replication_slot_lag_seconds",
+                "Seconds since the slot's replica, behind, last said what it applied.",
+                &labels,
+                v,
+            );
+        }
+        s.gauge(
+            "nucleus_replication_slot_retained_bytes",
+            "The bytes of the log the slot holds.",
+            &labels,
+            l.retained_bytes.unwrap_or(0) as f64,
+        );
+    }
+    if let Some(p) = primary {
+        s.gauge(
+            "nucleus_replication_slot_cap_bytes",
+            "The most of the log a slot may hold (--max-slot-log; 0: no cap).",
+            &[],
+            p.max_retained.load(std::sync::atomic::Ordering::Acquire) as f64,
+        );
+        s.counter(
+            "nucleus_replication_slots_lost_total",
+            "Slots dropped for holding more of the log than the cap (--max-slot-log).",
+            &[],
+            p.lost_total(),
+        );
+        let k = p.sync_replicas.load(std::sync::atomic::Ordering::Acquire);
+        s.gauge(
+            "nucleus_replication_sync_replicas",
+            "The replicas a commit waits for (0: asynchronous).",
+            &[],
+            k as f64,
+        );
+        let (waiting, oldest) = engine.waiting_for_replicas();
+        s.gauge(
+            "nucleus_replication_sync_waiting_commits",
+            "Commits waiting for replicas now.",
+            &[],
+            waiting as f64,
+        );
+        s.gauge(
+            "nucleus_replication_sync_wait_seconds",
+            "How long the oldest commit waiting for replicas has waited (0: none).",
+            &[],
+            oldest.map_or(0.0, |d| d.as_secs_f64()),
+        );
+    }
+    if let Some(m) = member {
+        let st = m.status();
+        s.gauge(
+            "nucleus_cluster_leased",
+            "1 while this member, a primary, holds its lease.",
+            &[],
+            f64::from(u8::from(st.leased)),
+        );
+    }
 }
 
 /// `nc_catalog.replication`: a row for each slot this server keeps as a
 /// primary (`role` `primary`), and one for itself when it is a replica
-/// (`role` `replica`).  The lag is in commits (`last` − `applied`) and in
-/// seconds: on a replica, from its last commit's time on the primary to
-/// the primary's clock when it last heard from it (`NULL` without commit
-/// times); on a primary, since the replica last said what it applied
-/// while it is behind.
+/// (`role` `replica`) — [`links`].
 #[derive(Debug)]
 pub struct View;
 
@@ -1482,6 +1913,7 @@ impl nucleus_sql::ext::CatalogView for View {
             ("heard_at", T::TimestampTz),
             ("error", T::Text),
             ("epoch", T::BigInt),
+            ("retained_bytes", T::BigInt),
         ]
         .into_iter()
         .map(|(n, t)| (n.to_string(), t))
@@ -1495,7 +1927,7 @@ impl nucleus_sql::ext::CatalogView for View {
         use nucleus_sql::Value as V;
         let (primary, replica) = lock(&PUBLISHED).clone();
         let int = |n: u64| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
-        let text = |s: Option<String>| s.map_or(V::Null, V::Text);
+        let opt = |n: Option<u64>| n.map_or(V::Null, int);
         let tstz = |us: Option<u64>| {
             us.map_or(V::Null, |us| {
                 V::TimestampTz(
@@ -1504,64 +1936,72 @@ impl nucleus_sql::ext::CatalogView for View {
                 )
             })
         };
-        let mut rows = Vec::new();
-        if let Some(p) = primary {
-            let last = u64::from(p.db.engine().visible());
-            let epoch = epochs(&p.db).map_or(V::Null, |e| int(epoch_of(&e)));
-            // (A primary that stepped down keeps its slots, unserved.)
-            let role = if p.db.engine().is_replica() {
-                "stepped down"
-            } else {
-                "primary"
-            };
-            for s in p.slots() {
-                let behind = last.saturating_sub(s.applied);
-                let lag = match (behind, s.acked_at) {
-                    (0, _) => V::Float(0.0),
-                    (_, Some(t)) => V::Float(t.elapsed().map_or(0.0, |d| d.as_secs_f64())),
-                    (_, None) => V::Null,
-                };
-                rows.push(vec![
-                    V::Text(role.into()),
-                    V::Text(s.name.clone()),
-                    text(s.peer.clone()),
-                    V::Bool(s.peer.is_some()),
-                    int(s.applied),
-                    int(last),
-                    int(behind),
-                    lag,
-                    int(s.restart),
-                    tstz(s.acked_at.map(micros)),
-                    V::Null,
-                    epoch.clone(),
-                ]);
-            }
-        }
-        if let Some(r) = replica.filter(|r| r.state().promoted.is_none()) {
-            let s = r.state();
-            let behind = s.primary_last.saturating_sub(s.applied);
-            let lag = match (behind, s.applied_time, s.primary_now) {
-                (0, _, _) => V::Float(0.0),
-                (_, Some(at), Some(now)) => V::Float(now.saturating_sub(at) as f64 / 1e6),
-                _ => V::Null,
-            };
-            let c = r.source();
-            rows.push(vec![
-                V::Text("replica".into()),
-                V::Text(r.config.slot.clone()),
-                V::Text(format!("{}:{}", c.host, c.port)),
-                V::Bool(s.connected),
-                int(s.applied),
-                int(s.primary_last),
-                int(behind),
-                lag,
-                V::Null,
-                tstz(s.heard_at),
-                text(s.error),
-                epochs(&r.db).map_or(V::Null, |e| int(epoch_of(&e))),
-            ]);
-        }
-        Ok(rows)
+        Ok(links(primary.as_ref(), replica.as_ref())
+            .into_iter()
+            .map(|l| {
+                vec![
+                    V::Text(l.role.into()),
+                    V::Text(l.slot),
+                    l.peer.map_or(V::Null, V::Text),
+                    V::Bool(l.connected),
+                    int(l.applied),
+                    int(l.last),
+                    int(l.lag_commits),
+                    l.lag_seconds.map_or(V::Null, V::Float),
+                    opt(l.restart_lsn),
+                    tstz(l.heard_at),
+                    l.error.map_or(V::Null, V::Text),
+                    opt(l.epoch),
+                    opt(l.retained_bytes),
+                ]
+            })
+            .collect())
+    }
+}
+
+/// `nc_drop_slot(name)`: drops a replica's slot on this primary — the log
+/// held for it no longer (PostgreSQL's `pg_drop_replication_slot`) — not
+/// while its replica is connected; whether there was one.  Its replica, if
+/// it comes back, must be seeded again.  A superuser's.
+pub struct DropSlot;
+
+impl nucleus_sql::ext::ScalarFunction for DropSlot {
+    fn name(&self) -> &str {
+        "nc_drop_slot"
+    }
+
+    fn arity(&self) -> std::ops::RangeInclusive<usize> {
+        1..=1
+    }
+
+    fn resolve(
+        &self,
+        _: &[nucleus_sql::ext::ArgInfo],
+    ) -> nucleus_sql::Result<nucleus_sql::ext::Signature> {
+        Ok(nucleus_sql::ext::Signature::new(
+            vec![nucleus_sql::ext::Arg::Convert(nucleus_sql::DataType::Text)],
+            nucleus_sql::ext::Returns::Type(Some(nucleus_sql::DataType::Bool)),
+        ))
+    }
+
+    fn call(
+        &self,
+        _: &nucleus_sql::ext::CallContext<'_>,
+        args: &[nucleus_sql::Value],
+    ) -> nucleus_sql::Result<nucleus_sql::Value> {
+        nucleus_sql::ext::require_superuser("nc_drop_slot()")?;
+        let name = match args.first() {
+            Some(nucleus_sql::Value::Text(t)) => t.clone(),
+            _ => return Ok(nucleus_sql::Value::Null),
+        };
+        let Some(p) = lock(&PUBLISHED).0.clone() else {
+            return Err(nucleus_sql::Error::prerequisite(
+                "this server keeps no replicas' slots (start it with --replication)",
+            ));
+        };
+        p.drop_slot(&name)
+            .map(nucleus_sql::Value::Bool)
+            .map_err(|e| nucleus_sql::Error::prerequisite(e.to_string()))
     }
 }
 

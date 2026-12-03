@@ -1,0 +1,117 @@
+# Prometheus alerting rules for nucleus's replicas and clusters
+# (PLAN.md §M17.5 R6; DOCS.md §9 "Read replicas", "Metrics").
+#
+# Load with `rule_files: [replication.yml]`.  Each server is scraped at
+# its `--metrics` listener.  The thresholds are starting points: set them
+# to what the deployment can bear.  "Without (instance)" sums over the
+# members of one job, so give each cluster a job (or a label) of its own.
+# Every metric named here is checked against the ones a primary and a
+# replica serve (editions/nucleus/tests/cli.rs).
+groups:
+  - name: nucleus-replication
+    rules:
+      - alert: NucleusNoPrimary
+        expr: sum without (instance) (nucleus_replication_writable) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No member of {{ $labels.job }} takes writes"
+          description: >-
+            No server of the job takes writes for a minute: the primary is
+            down or lost its lease, and no replica was elected (a cluster
+            without a majority, or no cluster: promote one with
+            `nucleus promote`).
+
+      - alert: NucleusMoreThanOnePrimary
+        expr: sum without (instance) (nucleus_replication_writable) > 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than one member of {{ $labels.job }} takes writes"
+          description: >-
+            Two servers took writes for 30 s.  With leases this should not
+            last past a failover; in asynchronous replication without a
+            cluster, what the old primary commits is lost.
+
+      - alert: NucleusReplicaNotFollowing
+        expr: nucleus_replica_connected == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Replica {{ $labels.instance }} is not following its primary"
+          description: >-
+            Not connected for a minute: see the error in
+            nc_catalog.replication on it ("seed the replica again" needs a
+            new directory).
+
+      - alert: NucleusReplicaLagging
+        expr: nucleus_replica_lag_seconds > 30
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Replica {{ $labels.instance }} is {{ $value }} s behind"
+
+      - alert: NucleusSlotAway
+        expr: nucleus_replication_slot_connected == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Slot {{ $labels.slot }} on {{ $labels.instance }} has no replica"
+          description: >-
+            The slot holds the log for a replica away ten minutes.  Drop
+            it (`SELECT nc_drop_slot('{{ $labels.slot }}')`) if the replica
+            will not come back, or cap the slots (`--max-slot-log`).
+
+      - alert: NucleusSlotNearItsCap
+        expr: >-
+          nucleus_replication_slot_retained_bytes
+          > on (instance, job) group_left ()
+          (0.8 * nucleus_replication_slot_cap_bytes > 0)
+        labels:
+          severity: warning
+        annotations:
+          summary: "Slot {{ $labels.slot }} on {{ $labels.instance }} holds 80% of its cap"
+          description: >-
+            Past the cap the slot is dropped and its replica must be
+            seeded again.
+
+      - alert: NucleusSlotHoldsMuchLog
+        expr: nucleus_replication_slot_retained_bytes > 10 * 1024 * 1024 * 1024
+        labels:
+          severity: warning
+        annotations:
+          summary: "Slot {{ $labels.slot }} on {{ $labels.instance }} holds over 10 GiB of log"
+
+      - alert: NucleusSlotDropped
+        expr: increase(nucleus_replication_slots_lost_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A slot on {{ $labels.instance }} was dropped for its cap"
+          description: Its replica must be seeded again (a new directory).
+
+      - alert: NucleusCommitsWaitingForReplicas
+        expr: nucleus_replication_sync_wait_seconds > 5
+        labels:
+          severity: critical
+        annotations:
+          summary: "Commits on {{ $labels.instance }} wait {{ $value }} s for replicas"
+          description: >-
+            With --sync-replicas, a commit waits until enough replicas have
+            it, without a time limit: fewer replicas are following than
+            the commits need.
+
+      - alert: NucleusClusterMemberSilent
+        expr: nucleus_cluster_member_answered_seconds > 30
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.member }} has not answered {{ $labels.instance }} for {{ $value }} s"
+          description: >-
+            A cluster member that does not answer counts against the
+            majority an election and a lease need.

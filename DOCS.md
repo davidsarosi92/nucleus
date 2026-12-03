@@ -48,7 +48,7 @@
 | `modules/local-models` | `nucleus-local-models` | the `local` model provider: models run inside nucleus — WordPiece and Unigram tokenizers, BERT and XLM-RoBERTa encoders on `ext::kernels`, files from Hugging Face or a directory kept in the database (§8.23) | §M14.22 |
 | `modules/mcp` | `nucleus-mcp` | a Model Context Protocol server: AI models list, describe and query a database (§6.5) | §M14.10 |
 | `modules/console` | `nucleus-console` | the web console: a front end serving a page to browse tables, run SQL, see plans drawn and the linter's findings (§9) | §M14.17 |
-| `modules/prometheus` | `nucleus-prometheus` | Prometheus: the metrics as `GET /metrics` (text format, OpenMetrics) and the health checks `/health/live`, `/health/ready` (§8.38) | §M14.18 |
+| `modules/prometheus` | `nucleus-prometheus` | Prometheus: the metrics as `GET /metrics` (text format, OpenMetrics) and the health checks `/health/live`, `/health/ready`, `/health/primary`, `/health/replica` (§8.38, §9) | §M14.18, §M17.5 |
 | `modules/otlp` | `nucleus-otlp` | OpenTelemetry: the metrics pushed to a collector over OTLP/HTTP (§8.38) | §M14.18 |
 | `modules/signals` | `nucleus-signals` | stop requests: `SIGTERM`, `SIGINT`, `SIGHUP` (Ctrl-C, Ctrl-Break, a console closing on Windows) handed to the server as a call, through the `ctrlc` crate — the core has no signal handling (§9) | issue #17 |
 | `modules/aws` | `nucleus-aws` | what the AWS modules share: Signature Version 4, credentials, region and endpoint from the AWS SDKs' variables | §M14.18, §M14.30 |
@@ -7590,7 +7590,10 @@ files' sizes, refused logins.
 exposition format 0.0.4, or OpenMetrics 1.0 when the scraper's `Accept`
 asks; `GET /health/live` (200 while the process answers) and `GET
 /health/ready` (200 once recovery is done, the store open and the
-listeners up; 503 before).  Its listener starts before the database
+listeners up; 503 before); and, for a load balancer sending writes
+to the primary and reads to replicas (§9 "Managing a cluster"), `GET
+/health/primary` and `GET /health/replica[?lag=<commits>][&lag_seconds=
+<s>]`.  Its listener starts before the database
 opens, so an orchestrator sees a long recovery as alive and not ready.
 Over TLS when the server has a certificate; beyond loopback over plain
 HTTP only with `--insecure`.
@@ -9957,9 +9960,17 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   slot (`55006` otherwise).
 - **Gone positions.** A replica whose position the log no longer holds
   (its slot was dropped, `Primary::drop_slot`, and the log moved on) is
-  told so (`55000`, "seed the replica again"). Slots are not capped yet,
-  so one whose replica never comes back holds the log until it is
-  dropped (§M17.5 R6).
+  told so (`55000`, "seed the replica again").
+- **The slots' cap** (§M17.5 R6). `--max-slot-log <MiB>` (PostgreSQL's
+  `max_slot_wal_keep_size`; no cap by default, as there) bounds the log
+  a slot may hold: looked at every second, a slot holding more is
+  dropped, its hold let go and the server's log told. A replica
+  connected is cut off at its stream's next round; one away is told
+  when it comes back (`55000`, "slot … was dropped: it held … bytes of
+  the log, past the cap"). Either must be seeded again (a new
+  directory); seeded under the same name, the slot is made anew.
+  `nc_drop_slot(name)` drops a slot by hand (a superuser's; not while
+  its replica is connected; PostgreSQL's `pg_drop_replication_slot`).
 - **Being a replica.** `nucleus server <dir> --replica-of <host:port>
   [--replica-slot <name>] [--replica-user <name>] [--replica-password
   <pw>]` (or `NUCLEUS_REPLICA_PASSWORD`; the user and password default to
@@ -9988,7 +9999,28 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   applied, the last commit, the lag in commits and in seconds (on a
   replica: from its last commit's time to the primary's clock when it
   last heard; `NULL` without commit times), the restart LSN, when it was
-  last heard from, the error that stopped it, and the epoch.
+  last heard from, the error that stopped it (a slot dropped for the
+  cap, too), the epoch, and the bytes of the log a slot holds
+  (`retained_bytes`).
+- **Metrics** (§M17.5 R6), with the server's others (§M14.18:
+  `--metrics`, `nc_catalog.metrics`):
+  - every server that replicates: `nucleus_replication_role{role}` (1
+    for its role: `primary`, `replica`, `stepped down`, and in a
+    cluster `candidate` or `witness`), `nucleus_replication_writable`
+    (1 while it takes writes), `nucleus_replication_epoch`;
+  - a primary, per slot: `nucleus_replication_slot_connected`,
+    `…_slot_lag_commits`, `…_slot_lag_seconds`,
+    `…_slot_retained_bytes`; and `nucleus_replication_slot_cap_bytes`
+    (0: no cap), `nucleus_replication_slots_lost_total` (dropped for the
+    cap), `nucleus_replication_sync_replicas`,
+    `…_sync_waiting_commits` and `…_sync_wait_seconds` (how long the
+    oldest commit waiting for replicas has waited: a commit with too
+    few replicas waits without a time limit, as on PostgreSQL, and this
+    is where that shows);
+  - a replica: `nucleus_replica_connected`, `…_lag_commits`,
+    `…_lag_seconds`, `…_heard_seconds` (since its primary was last
+    heard);
+  - a cluster member: see "Managing a cluster".
 - **Synchronous replication** (§M17.5 R3). `--sync-replicas <k>` (it
   implies `--replication`) makes a commit wait until `k` replicas —
   any `k` of the slots, PostgreSQL's `ANY k` — have applied it
@@ -10127,6 +10159,39 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   what the token's session wrote (CockroachDB's causality tokens,
   PostgreSQL 19's `WAIT FOR LSN`, MySQL's
   `WAIT_FOR_EXECUTED_GTID_SET`). On the primary it returns at once.
+- **Managing a cluster** (§M17.5 R6; `nucleus cluster status`,
+  `modules/prometheus`, `docs/alerts/replication.yml`).
+  - **`nc_catalog.cluster`**: the members as the server asked knows
+    them — its own row (`self`, with its `role`, `epoch` and, a
+    primary's, `leased`) and one per other member (`host`, `port`, the
+    epoch it last answered with and when, `answered_at`). Empty outside
+    a cluster.
+  - **`nucleus cluster status [connection options]`** reads it from the
+    server it connects to, then asks every member over a connection of
+    its own (the same options, the member's address): its role, epoch,
+    lease, its lag (a replica: in commits and seconds, and whom it
+    follows) or its replicas (a primary: each slot's lag, or why it is
+    away). A member that does not answer is shown `unreachable`, with
+    why. The last line names the member taking writes ("taking writes:
+    a"), or says none or more than one does. A server not in a cluster
+    is shown alone with its replicas. As Patroni's `patronictl list`.
+  - **Health checks for load balancers**, on the metrics listener
+    (`--metrics`): `/health/primary` answers 200 on a ready server
+    taking writes — a primary, leased in a cluster, or a server that
+    does not replicate — and 503 with its role otherwise;
+    `/health/replica` answers 200 on a ready replica connected to its
+    primary, `?lag=<commits>` and `&lag_seconds=<s>` bounding how far
+    behind (Patroni's `/primary`, `/replica?lag=`). They are read from
+    the metrics below.
+  - **Metrics of a member**: `nucleus_cluster_epoch`,
+    `nucleus_cluster_leased`, and per other member
+    `nucleus_cluster_member_answered_seconds{member}` (+Inf before its
+    first answer). A witness serves its role and these.
+  - **Alert rules**: `docs/alerts/replication.yml` (Prometheus): no
+    primary, more than one, a replica not following or lagging, a slot
+    away, near its cap, holding much log or dropped, commits waiting for
+    replicas, a member silent. A test checks that every metric they name
+    is served.
 - **Clients of a cluster** (§M17.5 R5). A connection names several
   servers — in the Rust client `Config::hosts`, in the shell `nucleus
   sql -h a:1,b:2,c:3`, in the drivers' URLs `nucleus://u:p@a:1,b:2/db`

@@ -2222,3 +2222,213 @@ fn a_stop_request_checkpoints() {
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A cluster managed (PLAN.md §M17.5 R6): a primary, a replica and a
+/// witness as processes; the checks a load balancer polls, the
+/// replication's metrics, `nucleus cluster status` from any member,
+/// `nc_drop_slot`; the primary killed, the same checks show the replica
+/// elected.
+#[test]
+fn a_cluster_seen_whole_and_by_its_checks() {
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = temp_dir("cluster");
+    std::fs::create_dir_all(&dir).unwrap();
+    let free: Vec<u16> = {
+        let ls: Vec<_> = (0..5)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
+    };
+    let at = |i: usize| format!("127.0.0.1:{}", free[i]);
+    let (a, b, w, ma, mb) = (at(0), at(1), at(2), at(3), at(4));
+    let start = |args: Vec<String>, log: &str| {
+        Kill(
+            Command::new(env!("CARGO_BIN_EXE_nucleus"))
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(dir.join(log)).unwrap())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let d = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let mut primary = start(
+        s(&[
+            "server",
+            &d("a"),
+            "--listen",
+            &a,
+            "--metrics",
+            &ma,
+            "--replication",
+            "--cluster",
+            &format!("b@{b},w@{w}"),
+            "--member",
+            "a",
+            "--lease",
+            "500",
+        ]),
+        "a.log",
+    );
+    let _replica = start(
+        s(&[
+            "server",
+            &d("b"),
+            "--listen",
+            &b,
+            "--metrics",
+            &mb,
+            "--replica-of",
+            &a,
+            "--replica-slot",
+            "b",
+            "--cluster",
+            &format!("a@{a},w@{w}"),
+            "--member",
+            "b",
+            "--lease",
+            "500",
+        ]),
+        "b.log",
+    );
+    let _witness = start(
+        s(&[
+            "witness",
+            &d("w"),
+            "--listen",
+            &w,
+            "--cluster",
+            &format!("a@{a},b@{b}"),
+            "--member",
+            "w",
+            "--lease",
+            "500",
+        ]),
+        "w.log",
+    );
+    let get = |addr: &str, path: &str| {
+        std::net::TcpStream::connect(addr)
+            .ok()
+            .map(|_| http_get(addr, path, None))
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !f() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "waiting for {what}: {}",
+                ["a.log", "b.log", "w.log"]
+                    .map(|l| std::fs::read_to_string(dir.join(l)).unwrap_or_default())
+                    .join("\n---\n")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let ok = |addr: &str, path: &str| {
+        get(addr, path).is_some_and(|(status, _)| status == "HTTP/1.1 200 OK")
+    };
+    until("the primary leased", &|| ok(&ma, "/health/primary"));
+    until("the replica following", &|| ok(&mb, "/health/replica"));
+    // Each check passes on its own role only.
+    assert_eq!(
+        get(&mb, "/health/primary").unwrap(),
+        (
+            "HTTP/1.1 503 Service Unavailable".to_string(),
+            "not the primary: replica\n".to_string()
+        )
+    );
+    assert_eq!(
+        get(&ma, "/health/replica").unwrap().1,
+        "not a replica: primary\n"
+    );
+    until("the replica caught up", &|| {
+        ok(&mb, "/health/replica?lag=0")
+    });
+    let (_, m) = get(&ma, "/metrics").unwrap();
+    assert_eq!(
+        sample(&m, "nucleus_replication_role{role=\"primary\"}"),
+        1.0
+    );
+    assert_eq!(sample(&m, "nucleus_replication_writable"), 1.0);
+    assert_eq!(sample(&m, "nucleus_cluster_leased"), 1.0);
+    for member in ["b", "w"] {
+        let answered = sample(
+            &m,
+            &format!("nucleus_cluster_member_answered_seconds{{member=\"{member}\"}}"),
+        );
+        assert!(answered < 5.0, "{member} answered {answered} s ago");
+    }
+    assert_eq!(
+        sample(&m, "nucleus_replication_slot_connected{slot=\"b\"}"),
+        1.0
+    );
+    let (_, mr) = get(&mb, "/metrics").unwrap();
+    assert_eq!(
+        sample(&mr, "nucleus_replication_role{role=\"replica\"}"),
+        1.0
+    );
+    assert_eq!(sample(&mr, "nucleus_replica_connected"), 1.0);
+    // Every metric the alert rules name is served by a primary or a replica.
+    let rules = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/alerts/replication.yml"),
+    )
+    .unwrap();
+    let names: std::collections::BTreeSet<&str> = rules
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| w.starts_with("nucleus_"))
+        .collect();
+    assert!(names.len() >= 9, "{names:?}");
+    for name in names {
+        let typed = format!("# TYPE {name} ");
+        assert!(
+            m.contains(&typed) || mr.contains(&typed),
+            "{name}, in docs/alerts/replication.yml, is not served"
+        );
+    }
+    // The whole, from any member.
+    for from in [&a, &b, &w] {
+        let (ok, out) = nucleus(&["cluster", "status", "-h", from], "");
+        assert!(ok, "{out}");
+        let line = |name: &str| {
+            out.lines()
+                .find(|l| l.starts_with(&format!("{name} ")))
+                .unwrap_or_else(|| panic!("no {name} in\n{out}"))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        // (Each login writes an audit record: the lag moves.)
+        assert!(
+            line("a").contains(&format!("{a} primary 0 held replicas: b ")),
+            "{out}"
+        );
+        assert!(line("b").contains(&format!("{b} replica 0")), "{out}");
+        assert!(line("b").ends_with(&format!("following {a}")), "{out}");
+        assert!(line("w").contains(&format!("{w} witness 0")), "{out}");
+        assert!(out.ends_with("taking writes: a\n"), "{out}");
+    }
+    // A slot in use is not dropped; one unknown is not there.
+    let (_, out) = nucleus(&["sql", "-h", &a, "-c", "SELECT nc_drop_slot('b')"], "");
+    assert!(out.contains("in use by a connected replica"), "{out}");
+    let (_, out) = nucleus(&["sql", "-h", &a, "-c", "SELECT nc_drop_slot('nope')"], "");
+    assert!(out.contains('f'), "{out}");
+    // The primary killed: the replica elected, its checks say so.
+    let _ = primary.0.kill();
+    let _ = primary.0.wait();
+    until("the replica elected", &|| ok(&mb, "/health/primary"));
+    assert!(!ok(&mb, "/health/replica"));
+    let (ok, out) = nucleus(&["cluster", "status", "-h", &b], "");
+    assert!(ok, "{out}");
+    assert!(out.contains("unreachable"), "{out}");
+    assert!(out.ends_with("taking writes: b\n"), "{out}");
+    drop(_replica);
+    drop(_witness);
+    let _ = std::fs::remove_dir_all(&dir);
+}

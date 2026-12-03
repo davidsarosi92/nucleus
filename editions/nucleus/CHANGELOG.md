@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `nucleus cluster status`: every member of a cluster, each asked — role,
+  epoch, lease, lag or replicas, and who takes writes (PLAN.md §M17.5 R6).
+  `--max-slot-log <MiB>` caps the log a replica's slot may hold;
+  `nc_drop_slot(name)`, `nc_catalog.cluster`, and the replication's
+  metrics (`nucleus_replication_*`, `nucleus_replica_*`,
+  `nucleus_cluster_*`); alert rules in `docs/alerts/replication.yml`.
 - `nucleus server --console [addr]`: the web console (the `console` module).
 - `:memory:` for `nucleus sql` and `nucleus kv`: a database in the process.
 - `nucleus init`: given no password, makes one and shows it once; says how

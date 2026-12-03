@@ -72,6 +72,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut replica_of = None::<String>;
     let mut replica_slot = "replica".to_string();
     let mut sync_replicas = 0usize;
+    let mut max_slot_log: Option<u64> = None;
     // A cluster (§M17.5 R4c): its other members, this one's name, the
     // lease; a witness holds no data of its own.
     let mut cluster = None::<String>;
@@ -224,6 +225,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| format!("--sync-replicas {n}: a number"))?;
                 replication |= sync_replicas > 0;
+            }
+            "--max-slot-log" => {
+                let n = rest.next().ok_or("--max-slot-log needs MiB")?;
+                max_slot_log = Some(
+                    n.parse::<u64>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .and_then(|n| n.checked_mul(1 << 20))
+                        .ok_or_else(|| format!("--max-slot-log {n}: MiB, above 0"))?,
+                );
             }
             "--replica-of" => {
                 replica_of = Some(rest.next().ok_or("--replica-of needs host:port")?.clone());
@@ -587,6 +598,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let primary = if replication {
         let p = nucleus_server::replication::Primary::open(db.clone(), Path::new(dir))
             .map_err(|e| format!("replication: {e}"))?;
+        p.set_max_retained(max_slot_log);
         if sync_replicas > 0 {
             p.set_sync_replicas(sync_replicas);
             eprintln!(
@@ -625,6 +637,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             )
             .map_err(|e| format!("cluster: {e}"))?;
             m.attach(primary.clone(), replica.clone());
+            nucleus_server::cluster::publish(Some(Arc::clone(&m)));
             nucleus_platform::log!(
                 "nucleus: cluster member {name}{} (lease {} ms)",
                 if witness { ", a witness" } else { "" },

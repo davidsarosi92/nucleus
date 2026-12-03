@@ -7,6 +7,13 @@
 //! - `GET /health/ready`: 200 once the server is ready to serve (recovery
 //!   done, the store open, the listeners up), 503 before and while it
 //!   shuts down ([`nucleus_platform::metrics::ready`]).
+//! - `GET /health/primary`: 200 on a ready server that takes writes (a
+//!   primary, leased in a cluster; or one that does not replicate), 503
+//!   otherwise — what a load balancer polls to send writes (PLAN.md §M17.5
+//!   R6; Patroni's `/primary`).
+//! - `GET /health/replica[?lag=<commits>][&lag_seconds=<s>]`: 200 on a
+//!   ready replica connected to its primary, within the lag given; 503
+//!   otherwise (Patroni's `/replica?lag=`).
 //!
 //! `nucleus server --metrics [addr]` starts it on a listener of its own
 //! (127.0.0.1:20037 by default), before the database is opened, so a
@@ -162,12 +169,95 @@ pub fn answer(head: &str, registry: &Registry) -> (&'static str, &'static str, S
             ("200 OK", PLAIN, "ready\n".into())
         }
         "/health/ready" => ("503 Service Unavailable", PLAIN, "not ready\n".into()),
+        "/health/primary" | "/health/replica" => {
+            let query = target.split_once('?').map_or("", |(_, q)| q);
+            let (ok, body) = role_health(
+                path,
+                query,
+                &registry.snapshot(),
+                nucleus_platform::metrics::ready(),
+            );
+            let status = if ok {
+                "200 OK"
+            } else {
+                "503 Service Unavailable"
+            };
+            (status, PLAIN, body)
+        }
         _ => (
             "404 Not Found",
             PLAIN,
-            "not found: /metrics, /health/live, /health/ready\n".into(),
+            "not found: /metrics, /health/live, /health/ready, /health/primary, /health/replica\n"
+                .into(),
         ),
     }
+}
+
+/// `/health/primary` or `/health/replica` (with its `query`) on a server
+/// whose metrics are `snap`: whether it passes, and why in a line.
+pub fn role_health(path: &str, query: &str, snap: &Snapshot, ready: bool) -> (bool, String) {
+    if !ready {
+        return (false, "not ready\n".into());
+    }
+    let role = snap.families.get("nucleus_replication_role").and_then(|f| {
+        f.samples.iter().find_map(|s| {
+            matches!(s.value, Value::Gauge(v) if v == 1.0)
+                .then(|| s.labels.iter().find(|(k, _)| k == "role"))
+                .flatten()
+                .map(|(_, v)| v.clone())
+        })
+    });
+    if path == "/health/primary" {
+        // A server that does not replicate takes writes as a primary does.
+        return match snap.value("nucleus_replication_writable", &[]) {
+            None | Some(1.0) => (true, "primary\n".into()),
+            Some(_) => (
+                false,
+                format!(
+                    "not the primary: {}\n",
+                    role.as_deref().unwrap_or("read-only")
+                ),
+            ),
+        };
+    }
+    if role.as_deref() != Some("replica") {
+        return (
+            false,
+            format!(
+                "not a replica: {}\n",
+                role.as_deref().unwrap_or("not replicating")
+            ),
+        );
+    }
+    if snap.value("nucleus_replica_connected", &[]) != Some(1.0) {
+        return (false, "a replica, not connected to its primary\n".into());
+    }
+    let commits = snap
+        .value("nucleus_replica_lag_commits", &[])
+        .unwrap_or(0.0);
+    let seconds = snap.value("nucleus_replica_lag_seconds", &[]);
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let Ok(bound) = v.parse::<f64>() else {
+            return (false, format!("{k}={v}: not a number\n"));
+        };
+        let within = match k {
+            "lag" => commits <= bound,
+            // (Unknown without the primary's commit times: not within.)
+            "lag_seconds" => seconds.is_some_and(|s| s <= bound),
+            _ => return (false, format!("{k}: neither lag nor lag_seconds\n")),
+        };
+        if !within {
+            return (
+                false,
+                format!(
+                    "a replica, behind more than {k}={v}: {commits} commits, {} s\n",
+                    seconds.map_or("?".into(), |s| s.to_string())
+                ),
+            );
+        }
+    }
+    (true, format!("replica, {commits} commits behind\n"))
 }
 
 /// `snap` in Prometheus's text exposition format (0.0.4), or in
@@ -351,5 +441,41 @@ mod tests {
             "405 Method Not Allowed"
         );
         assert_eq!(ok("GET /x HTTP/1.1\r\n\r\n"), "404 Not Found");
+    }
+
+    /// The checks a load balancer polls (§M17.5 R6).
+    #[test]
+    fn a_primary_and_a_replica_seen_by_their_checks() {
+        let mut primary = Snapshot::default();
+        primary.gauge("nucleus_replication_role", "", &[("role", "primary")], 1.0);
+        primary.gauge("nucleus_replication_writable", "", &[], 1.0);
+        let mut replica = Snapshot::default();
+        replica.gauge("nucleus_replication_role", "", &[("role", "replica")], 1.0);
+        replica.gauge("nucleus_replication_writable", "", &[], 0.0);
+        replica.gauge("nucleus_replica_connected", "", &[], 1.0);
+        replica.gauge("nucleus_replica_lag_commits", "", &[], 5.0);
+        replica.gauge("nucleus_replica_lag_seconds", "", &[], 0.25);
+        let alone = Snapshot::default();
+        let h = |p: &str, q: &str, s: &Snapshot| role_health(p, q, s, true).0;
+        assert!(h("/health/primary", "", &primary));
+        assert!(h("/health/primary", "", &alone), "a server not replicating");
+        assert!(!h("/health/primary", "", &replica));
+        assert!(
+            !role_health("/health/primary", "", &primary, false).0,
+            "not ready"
+        );
+        assert!(!h("/health/replica", "", &primary));
+        assert!(!h("/health/replica", "", &alone));
+        assert!(h("/health/replica", "", &replica));
+        assert!(h("/health/replica", "lag=5", &replica));
+        assert!(!h("/health/replica", "lag=4", &replica));
+        assert!(h("/health/replica", "lag=10&lag_seconds=0.5", &replica));
+        assert!(!h("/health/replica", "lag_seconds=0.1", &replica));
+        assert!(!h("/health/replica", "lag=x", &replica));
+        assert!(!h("/health/replica", "max=3", &replica));
+        let mut cut = Snapshot::default();
+        cut.gauge("nucleus_replication_role", "", &[("role", "replica")], 1.0);
+        cut.gauge("nucleus_replica_connected", "", &[], 0.0);
+        assert!(!h("/health/replica", "", &cut), "not connected");
     }
 }

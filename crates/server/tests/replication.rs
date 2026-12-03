@@ -766,3 +766,231 @@ fn the_other_replicas_follow_the_promoted_one_from_where_they_are() {
     bf.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A metric's value in a snapshot of `primary`'s, `replica`'s metrics.
+fn metric(
+    primary: Option<&Arc<Primary>>,
+    replica: Option<&Arc<Replica>>,
+    name: &str,
+    labels: &[(&str, &str)],
+) -> Option<f64> {
+    let mut s = nucleus_platform::metrics::Snapshot::default();
+    nucleus_server::replication::metrics(&mut s, primary, replica, None);
+    s.value(name, labels)
+}
+
+/// The slots' cap (§M17.5 R6, PostgreSQL's `max_slot_wal_keep_size`): a
+/// slot whose replica is away, holding more of the log than the cap, is
+/// dropped and the log let go; its replica, back, is told why and to be
+/// seeded again; seeded again under the same name, it follows.  A
+/// connected replica past the cap is cut off the same way.
+#[test]
+fn a_slot_past_the_cap_is_dropped_and_its_replica_seeded_again() {
+    let d = dir("cap");
+    let (addr, pdb, p) = primary(&d.join("p"));
+    let mut c = Client::connect(client(addr)).unwrap();
+    sql(
+        &mut c,
+        "CREATE TABLE big (id bigint PRIMARY KEY, body text)",
+    );
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let (r, f) = following(&rdb, addr, "r1");
+    sql(&mut c, "INSERT INTO big VALUES (0, 'first')");
+    caught_up(&pdb, &r);
+    assert_eq!(
+        metric(
+            Some(&p),
+            None,
+            "nucleus_replication_slot_connected",
+            &[("slot", "r1")]
+        ),
+        Some(1.0)
+    );
+    r.stop();
+    f.join().unwrap();
+    drop(r);
+    drop(rdb);
+    let started = Instant::now();
+    while p.slots().iter().any(|s| s.peer.is_some()) {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Away, the slot holds what comes: about 3 MiB.
+    p.set_max_retained(Some(1 << 20));
+    assert_eq!(
+        p.enforce_cap(),
+        Vec::<String>::new(),
+        "dropped under the cap"
+    );
+    sql(
+        &mut c,
+        "INSERT INTO big SELECT g, repeat('x', 3000) FROM generate_series(1, 1000) g",
+    );
+    let held = metric(
+        Some(&p),
+        None,
+        "nucleus_replication_slot_retained_bytes",
+        &[("slot", "r1")],
+    )
+    .unwrap();
+    assert!(held > f64::from(1 << 20), "{held}");
+    assert_eq!(
+        metric(
+            Some(&p),
+            None,
+            "nucleus_replication_slot_connected",
+            &[("slot", "r1")]
+        ),
+        Some(0.0)
+    );
+    let restart = p.slots()[0].restart;
+    assert_eq!(p.enforce_cap(), ["r1"]);
+    assert!(p.slots().is_empty());
+    assert_eq!(p.lost_total(), 1);
+    assert_eq!(
+        metric(Some(&p), None, "nucleus_replication_slots_lost_total", &[]),
+        Some(1.0)
+    );
+    // (A checkpoint lets go of the log before the one before it.)
+    pdb.checkpoint().unwrap();
+    sql(&mut c, "INSERT INTO big VALUES (-2, 'between')");
+    pdb.checkpoint().unwrap();
+    assert_eq!(pdb.engine().store().log_held(), None);
+    assert!(
+        pdb.engine().log_start() > restart,
+        "the log still held from {restart}: starts at {}",
+        pdb.engine().log_start()
+    );
+    // Back, it is told why.
+    let rdb = open(&rd, false);
+    let (r, f) = following(&rdb, addr, "r1");
+    let e = refused(&r);
+    assert!(
+        e.contains("slot r1 was dropped") && e.contains("--max-slot-log"),
+        "{e}"
+    );
+    r.stop();
+    f.join().unwrap();
+    drop(r);
+    drop(rdb);
+    // Seeded again (a new directory), it follows under the same name.
+    let rd2 = d.join("r2");
+    std::fs::create_dir_all(&rd2).unwrap();
+    let rdb2 = open(&rd2, false);
+    p.set_max_retained(None);
+    let (r2, f2) = following(&rdb2, addr, "r1");
+    sql(&mut c, "INSERT INTO big VALUES (-1, 'after')");
+    caught_up(&pdb, &r2);
+    assert_eq!(p.slots().len(), 1);
+    // Connected and past the cap (one byte, under steady writes): cut off.
+    p.set_max_retained(Some(1));
+    let started = Instant::now();
+    let mut id = 10_000;
+    while p.enforce_cap().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        id += 1;
+        sql(&mut c, &format!("INSERT INTO big VALUES ({id}, 'more')"));
+    }
+    let e = refused(&r2);
+    assert!(e.contains("slot r1 was dropped"), "{e}");
+    let started = Instant::now();
+    while !p.slots().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            p.slots()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Not kept for a restart either.
+    let kept = std::fs::read_to_string(d.join("p").join("replication-slots")).unwrap();
+    assert!(!kept.contains("r1 "), "{kept}");
+    r2.stop();
+    f2.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The metrics of both ends (§M17.5 R6): roles, writability, the links'
+/// lag; and a synchronous commit with no replica counted as waiting,
+/// for longer and longer, until one comes.
+#[test]
+fn the_metrics_show_each_end_and_the_commits_waiting() {
+    let d = dir("metrics");
+    let (addr, pdb, p) = primary(&d.join("p"));
+    let mut s = session(&pdb);
+    s.execute("CREATE TABLE t (id bigint PRIMARY KEY, v text)")
+        .unwrap();
+    let m = |name: &str, labels: &[(&str, &str)]| metric(Some(&p), None, name, labels);
+    assert_eq!(
+        m("nucleus_replication_role", &[("role", "primary")]),
+        Some(1.0)
+    );
+    assert_eq!(m("nucleus_replication_writable", &[]), Some(1.0));
+    assert_eq!(m("nucleus_replication_epoch", &[]), Some(0.0));
+    assert_eq!(
+        m("nucleus_replication_sync_waiting_commits", &[]),
+        Some(0.0)
+    );
+    p.set_sync_replicas(1);
+    assert_eq!(m("nucleus_replication_sync_replicas", &[]), Some(1.0));
+    let writer = {
+        let pdb = pdb.clone();
+        std::thread::spawn(move || {
+            session(&pdb)
+                .execute("INSERT INTO t VALUES (1, 'waits')")
+                .unwrap();
+        })
+    };
+    let started = Instant::now();
+    while m("nucleus_replication_sync_waiting_commits", &[]) != Some(1.0) {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let first = m("nucleus_replication_sync_wait_seconds", &[]).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let later = m("nucleus_replication_sync_wait_seconds", &[]).unwrap();
+    assert!(later >= first + 0.04, "{first} then {later}");
+    // A replica: the commit let go, nothing waiting.
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let (r, f) = following(&rdb, addr, "r1");
+    writer.join().unwrap();
+    assert_eq!(
+        m("nucleus_replication_sync_waiting_commits", &[]),
+        Some(0.0)
+    );
+    assert_eq!(m("nucleus_replication_sync_wait_seconds", &[]), Some(0.0));
+    caught_up(&pdb, &r);
+    let started = Instant::now();
+    while m("nucleus_replication_slot_lag_commits", &[("slot", "r1")]) != Some(0.0) {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        m("nucleus_replication_slot_lag_seconds", &[("slot", "r1")]),
+        Some(0.0)
+    );
+    // The replica's side.
+    let mr = |name: &str| metric(None, Some(&r), name, &[]);
+    assert_eq!(
+        metric(
+            None,
+            Some(&r),
+            "nucleus_replication_role",
+            &[("role", "replica")]
+        ),
+        Some(1.0)
+    );
+    assert_eq!(mr("nucleus_replication_writable"), Some(0.0));
+    assert_eq!(mr("nucleus_replica_connected"), Some(1.0));
+    assert_eq!(mr("nucleus_replica_lag_commits"), Some(0.0));
+    assert!(mr("nucleus_replica_heard_seconds").unwrap() < 5.0);
+    // Its primary gone: no longer connected.
+    r.stop();
+    f.join().unwrap();
+    assert_eq!(mr("nucleus_replica_connected"), Some(0.0));
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -476,6 +476,9 @@ struct SyncState {
     /// without them ([`Engine::abandon_waiting`]): their commits fail
     /// (outcome unknown), not made visible by it.
     abandoned: u64,
+    /// The commits waiting for the replicas now, each since when (§M17.5
+    /// R6: how many, and the oldest's wait, for the metrics).
+    waiting: BTreeMap<u64, std::time::Instant>,
 }
 
 impl SyncState {
@@ -525,11 +528,25 @@ impl Inner {
     fn make_visible(&self, ts: u64) -> bool {
         if self.sync_required.load(Ordering::Acquire) {
             let mut sync = lock(&self.sync);
-            while self.sync_required.load(Ordering::Acquire) && sync.replicated < ts {
+            let mut counted = false;
+            let done = loop {
+                if !(self.sync_required.load(Ordering::Acquire) && sync.replicated < ts) {
+                    break true;
+                }
                 if sync.abandoned >= ts {
-                    return false;
+                    break false;
+                }
+                if !counted {
+                    counted = true;
+                    sync.waiting.insert(ts, std::time::Instant::now());
                 }
                 sync = self.sync_cv.wait(sync).unwrap_or_else(|e| e.into_inner());
+            };
+            if counted {
+                sync.waiting.remove(&ts);
+            }
+            if !done {
+                return false;
             }
         }
         self.visible.fetch_max(ts, Ordering::AcqRel);
@@ -1533,6 +1550,14 @@ impl Engine {
             drop(sync);
             self.inner.sync_cv.notify_all();
         }
+    }
+
+    /// The commits waiting for the replicas now, and how long the oldest
+    /// has (§M17.5 R6; none: `None`).
+    pub fn waiting_for_replicas(&self) -> (usize, Option<std::time::Duration>) {
+        let sync = lock(&self.inner.sync);
+        let oldest = sync.waiting.values().min().map(|t| t.elapsed());
+        (sync.waiting.len(), oldest)
     }
 
     /// The last commit made here, visible or not yet (a synchronous one

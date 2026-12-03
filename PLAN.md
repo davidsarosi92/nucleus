@@ -17016,6 +17016,95 @@ simpler than per-range Raft (§M19), which later replaces it.
     missing where a primary steps down (moved into `set_replica`).
   - **R6 — management:** `nucleus cluster status`, the admin endpoint,
     metrics (lag, slots, epochs) and alert rules.
+    - *Study (2026-12-03), from the systems' documentation.*
+      PostgreSQL shows each standby on its primary
+      (`pg_stat_replication`: state, positions sent / written / flushed /
+      replayed, the three lags as intervals, `sync_state`) and the
+      primary on the standby (`pg_stat_wal_receiver`); its slots in
+      `pg_replication_slots` (`active`, `restart_lsn`, `wal_status`
+      reserved / extended / unreserved / lost, `safe_wal_size`), capped
+      by `max_slot_wal_keep_size` — a slot past it loses its WAL, and its
+      standby needs a new base backup — and dropped with
+      `pg_drop_replication_slot`.  MySQL's `SHOW REPLICA STATUS`
+      (`Seconds_Behind_Source`, the threads running, the last error);
+      MongoDB's `rs.status()` (every member as the one asked sees it:
+      state, health, optime, last heartbeat, ping, sync source).
+      Patroni: `patronictl list` (member, host, role, state, timeline,
+      lag) and a REST API whose checks a load balancer polls — `GET
+      /primary` 200 on the leader only, `/replica` 200 on a running
+      replica, `?lag=` a bound, `/cluster` the whole as JSON.  Alert
+      rules as postgres_exporter's users write them: lag over a bound
+      for a minute, a slot inactive, the WAL a slot retains, no primary
+      or two.
+    - Steps:
+      - **R6a — the numbers:** a collector of `nucleus_replication_*`
+        and `nucleus_cluster_*` metrics (role, epoch, lease; each
+        slot's lag in commits and seconds, whether connected, the log
+        it retains in bytes; a replica's lag, connection, last heard;
+        commits waiting for replicas, and since when);
+        `nc_catalog.replication` gains `retained_bytes` and `status`;
+        the slots' cap, `--max-slot-log <MiB>` (PostgreSQL's
+        `max_slot_wal_keep_size`; none by default, as there): a slot
+        past it is lost — its hold dropped, its replica seeded again;
+        `nc_drop_slot(name)`.
+      - **R6b — the cluster seen whole:** `nc_catalog.cluster` (each
+        member as this one knows it: name, address, what it last
+        answered, when); `nucleus cluster status` (asks every member a
+        member names; a table as `patronictl list`'s); the checks a
+        load balancer polls, on the metrics listener:
+        `/health/primary`, `/health/replica[?lag=]`.
+      - **R6c — the members' connections:** TLS between members (a
+        replica to its primary, a member to the others); a silent
+        peer seen by a timeout, not only by TCP; alert rules
+        (`docs/alerts/replication.yml`) checked against the metrics
+        served.
+      **R6a ✅ (2026-12-03).**  As built (DOCS §9 "Read replicas"):
+      - `replication::metrics` (a collector, registered once a server
+        replicates or joins a cluster) and `replication::links`, which
+        `nc_catalog.replication` now reads too (a column more:
+        `retained_bytes`). `Engine::waiting_for_replicas`: the commits
+        waiting for replicas, each since when — the oldest's wait is
+        what shows a synchronous commit with too few replicas (R3's
+        open item).
+      - The cap: `Primary::set_max_retained` (`--max-slot-log <MiB>`),
+        looked at every second on a thread of the primary's. A slot
+        past it lets go of the log; one away is removed, a connected
+        one cut off at its stream's next round and removed when it
+        ends; neither is written to the slots' file again. Its replica
+        is told why ("slot … was dropped … past the cap") until it is
+        seeded again under that name. A slot made for a replica not
+        yet seeded holds nothing (`Slot::holds`) and is not capped.
+        `nc_drop_slot(name)`.
+      - Found on the way: making a new slot's restart point the log's
+        end (to keep it under the cap) broke
+        `a_primary_without_its_lease_lets_its_replicas_go` every time:
+        a slot made by a refused resume is kept, and the next resume
+        read from that point, a position that looked valid. 0 stays
+        (no resume reads from it); the cap passes such a slot by.
+      - Tests: `a_slot_past_the_cap_is_dropped_and_its_replica_seeded_again`
+        (away and connected), `the_metrics_show_each_end_and_the_commits_waiting`.
+        Mutants: first 16, 3 lived — the hold let go (a checkpoint
+        lets go of the log before the one *before* it: the test now
+        takes two), the file written without the lost slot (now read
+        back), the answers of a cut-off replica not holding again.
+        That last and the stream's end letting go of the hold guard the
+        same thing: each lives without the other (kept both). Of R6a's
+        and R6b's 26 mutants two more lived, on states no test reaches:
+        `Slot::holds` (an unseeded slot under a cap) and the status
+        line's "a primary without its lease takes no writes".
+      **R6b ✅ (2026-12-03).**  As built (DOCS §9 "Managing a cluster"):
+      `nc_catalog.cluster` (`cluster::View`, `Member::members`; each
+      peer's last answer kept by its thread), `nucleus cluster status`
+      (`editions/nucleus/src/cluster.rs`), `/health/primary` and
+      `/health/replica[?lag=][&lag_seconds=]` read from the metrics
+      (`prometheus::role_health`), the alert rules (taken from R6c),
+      and the metrics of a witness and of each member's peers
+      (`nucleus_cluster_member_answered_seconds`). Tested end to end
+      with processes (`a_cluster_seen_whole_and_by_its_checks`: a
+      primary, a replica, a witness; the checks, the metrics, the
+      status from each member, `nc_drop_slot`; the primary killed, the
+      replica elected and seen so), the alert rules' metrics against
+      those served.
   - **R7 — crash and partition tests, measured:** the simulator with a
     network of its own (lost, late and doubled messages, partitions,
     crashes) checking that no acknowledged commit is lost in

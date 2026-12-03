@@ -28,6 +28,23 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// This server's member, for the metrics and `nc_catalog.cluster`.
+static PUBLISHED: Mutex<Option<Arc<Member>>> = Mutex::new(None);
+
+/// Makes this server's member seen in the metrics (§M17.5 R6).
+pub fn publish(member: Option<Arc<Member>>) {
+    let any = member.is_some();
+    *lock(&PUBLISHED) = member;
+    if any {
+        replication::collect();
+    }
+}
+
+/// This server's member, if published.
+pub fn published() -> Option<Arc<Member>> {
+    lock(&PUBLISHED).clone()
+}
+
 /// What a member's vote is kept in, beside its database.
 pub const VOTE_FILE: &str = "cluster-vote";
 
@@ -65,6 +82,91 @@ pub struct MemberStatus {
     pub leased: bool,
 }
 
+/// A member as another knows it (`nc_catalog.cluster`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemberRow {
+    /// Its name.
+    pub name: String,
+    /// How it is reached (the member's own row: `None`).
+    pub host: Option<String>,
+    /// The port.
+    pub port: Option<u16>,
+    /// The member asked.
+    pub itself: bool,
+    /// Its role (its own row only: the others are asked for theirs).
+    pub role: Option<String>,
+    /// The newest epoch it knows; another's: the one it last answered
+    /// with (0: none yet).
+    pub epoch: u64,
+    /// A primary's lease (its own row only).
+    pub leased: Option<bool>,
+    /// When another last answered this one.
+    pub answered_at: Option<SystemTime>,
+}
+
+/// `nc_catalog.cluster`: the members of this server's cluster as it knows
+/// them ([`Member::members`]); empty outside a cluster.  What `nucleus
+/// cluster status` starts from.
+#[derive(Debug)]
+pub struct View;
+
+impl nucleus_sql::ext::CatalogView for View {
+    fn schema(&self) -> &str {
+        "nc_catalog"
+    }
+
+    fn name(&self) -> &str {
+        "cluster"
+    }
+
+    fn columns(&self) -> Vec<(String, nucleus_sql::DataType)> {
+        use nucleus_sql::DataType as T;
+        [
+            ("name", T::Text),
+            ("host", T::Text),
+            ("port", T::Integer),
+            ("self", T::Bool),
+            ("role", T::Text),
+            ("epoch", T::BigInt),
+            ("leased", T::Bool),
+            ("answered_at", T::TimestampTz),
+        ]
+        .into_iter()
+        .map(|(n, t)| (n.to_string(), t))
+        .collect()
+    }
+
+    fn rows(
+        &self,
+        _cx: &nucleus_sql::ext::CallContext<'_>,
+    ) -> nucleus_sql::Result<Vec<nucleus_sql::Row>> {
+        use nucleus_sql::Value as V;
+        let Some(m) = published() else {
+            return Ok(Vec::new());
+        };
+        Ok(m.members()
+            .into_iter()
+            .map(|r| {
+                vec![
+                    V::Text(r.name),
+                    r.host.map_or(V::Null, V::Text),
+                    r.port.map_or(V::Null, |p| V::Int(i64::from(p))),
+                    V::Bool(r.itself),
+                    r.role.map_or(V::Null, V::Text),
+                    V::Int(i64::try_from(r.epoch).unwrap_or(i64::MAX)),
+                    r.leased.map_or(V::Null, V::Bool),
+                    r.answered_at.map_or(V::Null, |t| {
+                        V::TimestampTz(
+                            i64::try_from(micros(t)).unwrap_or(i64::MAX)
+                                - nucleus_sql::datetime::UNIX_TO_PG_MICROS,
+                        )
+                    }),
+                ]
+            })
+            .collect())
+    }
+}
+
 /// One cluster member's side.
 pub struct Member {
     config: ClusterConfig,
@@ -95,6 +197,8 @@ impl std::fmt::Debug for Member {
 struct Peer {
     jobs: Mutex<mpsc::Sender<(Request, mpsc::Sender<Reply>)>>,
     busy: Arc<AtomicBool>,
+    /// When it last answered, and the epoch it named (§M17.5 R6).
+    answered: Arc<Mutex<Option<(SystemTime, u64)>>>,
 }
 
 impl Peer {
@@ -102,6 +206,8 @@ impl Peer {
         let (tx, rx) = mpsc::channel::<(Request, mpsc::Sender<Reply>)>();
         let busy = Arc::new(AtomicBool::new(false));
         let b = Arc::clone(&busy);
+        let answered = Arc::new(Mutex::new(None));
+        let heard = Arc::clone(&answered);
         let _ = std::thread::Builder::new()
             .name("cluster peer".into())
             .spawn(move || {
@@ -115,6 +221,7 @@ impl Peer {
                     })();
                     match r {
                         Ok(Some(reply)) => {
+                            *lock(&heard) = Some((SystemTime::now(), reply.epoch));
                             let _ = answer.send(reply);
                         }
                         _ => client = None,
@@ -125,6 +232,7 @@ impl Peer {
         Self {
             jobs: Mutex::new(tx),
             busy,
+            answered,
         }
     }
 
@@ -342,6 +450,41 @@ impl Member {
         } else {
             0
         }
+    }
+
+    /// The members as this one knows them: itself first, then the others
+    /// in the order given (`nc_catalog.cluster`).
+    pub fn members(&self) -> Vec<MemberRow> {
+        let me = self.status();
+        let mut out = vec![MemberRow {
+            name: self.config.name.clone(),
+            host: None,
+            port: None,
+            itself: true,
+            role: Some(me.role),
+            epoch: me.epoch,
+            leased: Some(me.leased),
+            answered_at: None,
+        }];
+        for ((name, c), p) in self.config.peers.iter().zip(&self.peers) {
+            let answered = *lock(&p.answered);
+            out.push(MemberRow {
+                name: name.clone(),
+                host: Some(c.host.clone()),
+                port: Some(c.port),
+                itself: false,
+                role: None,
+                epoch: answered.map_or(0, |a| a.1),
+                leased: None,
+                answered_at: answered.map(|a| a.0),
+            });
+        }
+        out
+    }
+
+    /// Its database (`None`: a witness).
+    pub fn database(&self) -> Option<&Database> {
+        self.db.as_ref()
     }
 
     /// What it is now.
