@@ -1629,10 +1629,24 @@ which turns `wal_minimal` off: a fresh range written without the WAL
   ones). Once past its end, it drops a held transaction below that id
   and not spilling then. A commit's record is logged before its
   transaction stops spilling, so such a transaction never committed.
-- **Memory.**  The decoder keeps a spilled transaction's intents in
-  memory until its commit (`Decoder::pending_bytes`); bounding that
-  (writing them out, as PostgreSQL's reorder buffer does) is left for
-  when a replica serves (R2).
+- **Memory** (§M17.5, R2's, done in R7).  The decoder keeps a spilled
+  transaction's intents until its commit, in memory up to a limit
+  (`Decoder::spill_to`; a primary's stream: 64 MiB,
+  `Primary::set_decode_memory`, PostgreSQL's
+  `logical_decoding_work_mem`). Past it, the largest transactions' go
+  to a space of their own — the database's scratch files, sealed when
+  it is encrypted — as sorted runs, until half the limit is held. An
+  intent deleted after its transaction has runs stays as a mark that
+  hides the key in them. At the commit, its writes are its own record's,
+  the intents in memory and the runs merged in key order — the first
+  holding a key decides, the newest run before older ones (an external
+  sort's k-way merge) — and read as they are sent
+  (`Commit::into_writes`, `CommitPart`s of 4 MiB): never whole in
+  memory. A 400 MiB transaction replicated: the primary's peak 820 →
+  360 MiB. Tests: the decoder's random workloads run with a 512-byte
+  limit on every other seed (the same commits; three mutants of the
+  merge killed); the server's 6 MiB transaction crosses through scratch
+  files.
 - **Applying on a replica** (R2).  `Engine::set_replica(true)` makes
   every transaction begun after it read only, so a write fails with
   `ReadOnly` at once; `set_replica(false)` is a promotion.  The applier

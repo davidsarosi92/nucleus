@@ -16630,7 +16630,7 @@ simpler than per-range Raft (§M19), which later replaces it.
       time, the hold moved by the answers).
     - Left, with their steps:
       - Bounding the decoder's memory for a huge transaction (R2's
-        reorder-buffer spill: still open).
+        reorder-buffer spill: done in R7, below).
       - Slots' cap and their dropping from SQL (R6).
       - TLS from the replica to its primary, and a dead primary seen
         by a timeout rather than TCP (R4/R6).
@@ -17231,10 +17231,26 @@ simpler than per-range Raft (§M19), which later replaces it.
       protocol 13): at the seed and before the commits after one is
       made; `a_replica_keeps_lsm_tables_in_the_lsm_tree` (the stream's
       sending mutated away: it fails).
-    - Left: the decoder's memory for a huge transaction (R2's reorder
-      buffer, its own step); branches on a replica (R2); a vote compares last commits, not (epoch, commit) as Raft's
-      (term, index) — safe, but a stale former primary may refuse a
-      candidate it should not.
+    - **R2's decoder memory**: a huge transaction's intents were held
+      whole until its commit, and its commit's writes whole again.  Now
+      at most 64 MiB a stream (PostgreSQL's `logical_decoding_work_mem`
+      and its reorder buffer spilling the largest transaction, from its
+      documentation): past it the largest transactions' intents go to
+      sorted runs in the database's scratch files (sealed when
+      encrypted), and the commit's writes are merged from its record,
+      the memory and the runs as they are sent (DOCS §5 "Memory").
+      Measured: a 400 MiB transaction with one replica, the primary's
+      peak RSS 807–839 → 358–363 MiB (two runs each, the limit set to
+      no bound for the "before"), the replica's copy as soon.  Tests:
+      the decoder's random workloads spill on every other seed (512
+      bytes), three mutants of the merge killed; the server's 6 MiB
+      transaction spills (its `set_decode_memory` mutated away: fails).
+      Not done: PostgreSQL 14's streaming of a transaction in progress
+      (the replica would apply before the commit) — the merge's fan-in
+      is one run per 32 MiB, fine to tens of GiB.
+    - Left: branches on a replica (R2); a vote compares last commits,
+      not (epoch, commit) as Raft's (term, index) — safe, but a stale
+      former primary may refuse a candidate it should not.
 
 **Done when:** replicas follow the primary under load, a promotion loses no
 committed write in synchronous mode (crash and partition tests), and

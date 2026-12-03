@@ -15,7 +15,7 @@ use std::time::Duration;
 use nucleus_platform::sim::SimPlatform;
 use nucleus_platform::{Platform, Rng, SplitMix64};
 use nucleus_storage::StoreOptions;
-use nucleus_txn::decode::{Commit, Read};
+use nucleus_txn::decode::{Commit, LogReader, MemorySpace, Read};
 use nucleus_txn::{Engine, EngineOptions, Timestamp};
 
 fn opts() -> EngineOptions {
@@ -88,15 +88,38 @@ fn transaction(e: &Engine, rng: &SplitMix64, n: usize) -> Option<(Timestamp, Wri
     }
 }
 
-/// Every commit there is to read now.
-fn drain(r: &mut nucleus_txn::decode::LogReader) -> Vec<Read> {
+/// A reader of `e`'s commits from `from` after `after`: on even seeds
+/// its intents held in at most 512 bytes, the rest spilled (in memory
+/// here) — the same commits either way.
+fn read_from(e: &Engine, from: nucleus_storage::Lsn, after: Timestamp, seed: u64) -> LogReader {
+    let mut r = e.read_commits(from, after);
+    if seed.is_multiple_of(2) {
+        r.spill_to(512, Box::new(|| Ok(Box::new(MemorySpace::default()))));
+    }
+    r
+}
+
+thread_local! {
+    /// Commits read whose intents were spilled, on this thread.
+    static SPILLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every commit there is to read now, spilled writes gathered.
+fn drain(r: &mut LogReader) -> Vec<Read> {
     let mut all = Vec::new();
     loop {
         let got = r.next(7, Duration::from_millis(1)).unwrap();
         if got.is_empty() {
             return all;
         }
-        all.extend(got);
+        for mut g in got {
+            if g.commit.spilled.is_some() {
+                SPILLED.with(|n| n.set(n.get() + 1));
+            }
+            g.commit.gather().unwrap();
+            all.push(g);
+        }
+        assert!(r.decoder().pending_bytes() <= 512 + 4096 || r.decoder().runs() == 0);
     }
 }
 
@@ -118,7 +141,7 @@ fn the_log_decodes_into_what_each_commit_wrote() {
         let e = open(&p);
         let (start_ts, start_lsn) = e.replication_start(1).unwrap();
         let mut expected = Vec::new();
-        let mut reader = e.read_commits(start_lsn, start_ts);
+        let mut reader = read_from(&e, start_lsn, start_ts, seed);
         let mut read = Vec::new();
         for n in 0..120 {
             if let Some(c) = transaction(&e, &rng, n) {
@@ -139,6 +162,12 @@ fn the_log_decodes_into_what_each_commit_wrote() {
         }
         read.extend(drain(&mut reader));
         assert_eq!(commits(&read), expected, "seed {seed}");
+        if seed.is_multiple_of(2) {
+            assert!(
+                SPILLED.with(|n| n.replace(0)) > 0,
+                "seed {seed}: nothing spilled"
+            );
+        }
         // Every commit's timestamp one past the one before.
         for w in read.windows(2) {
             assert_eq!(u64::from(w[1].commit.ts), u64::from(w[0].commit.ts) + 1);
@@ -216,7 +245,7 @@ fn a_reader_starting_mid_transaction_gets_every_commit_after_its_snapshot() {
         let ts = big.commit().unwrap();
         after.push((ts, big_writes));
         e.checkpoint().unwrap();
-        let mut reader = e.read_commits(from, snapshot);
+        let mut reader = read_from(&e, from, snapshot, seed);
         let read = drain(&mut reader);
         assert_eq!(commits(&read), after, "seed {seed}");
         // The snapshot and the commits after it make the database now.
@@ -251,7 +280,7 @@ fn a_reader_starting_again_from_its_restart_point_loses_nothing() {
         let mut e = open(&p);
         let (s, l) = e.replication_start(1).unwrap();
         let mut expected = Vec::new();
-        let mut reader = e.read_commits(l, s);
+        let mut reader = read_from(&e, l, s, seed);
         let mut read: Vec<Read> = Vec::new();
         // A large transaction spilling across the reader's stops (not
         // across the primary's restarts, which end it).
@@ -300,7 +329,7 @@ fn a_reader_starting_again_from_its_restart_point_loses_nothing() {
                     e.hold_log(1, Some(restart));
                     e.hold_log(nucleus_txn::RESTORED_SLOT, None);
                 }
-                reader = e.read_commits(restart, ts);
+                reader = read_from(&e, restart, ts, seed);
             }
         }
         if let Some((t, w)) = big.take() {
@@ -342,7 +371,7 @@ fn a_transaction_cut_short_by_a_crash_is_held_no_longer() {
         let rng = SplitMix64::new(seed);
         let e = open(&p);
         let (s, l) = e.replication_start(1).unwrap();
-        let mut reader = e.read_commits(l, s);
+        let mut reader = read_from(&e, l, s, seed);
         let mut expected = Vec::new();
         let mut read = Vec::new();
         std::mem::forget(big(&e, "lost", &mut Writes::new()));
@@ -361,7 +390,7 @@ fn a_transaction_cut_short_by_a_crash_is_held_no_longer() {
         let e = open(&p);
         e.hold_log(1, Some(restart));
         e.hold_log(nucleus_txn::RESTORED_SLOT, None);
-        let mut reader = e.read_commits(restart, ts);
+        let mut reader = read_from(&e, restart, ts, seed);
         // One spills (its intents not yet durable) as the reader reads the
         // lost one's: it looks while the log runs past where it is ...
         let (mut a_writes, mut b_writes) = (Writes::new(), Writes::new());
@@ -453,7 +482,7 @@ fn a_replica_applies_each_commit_at_the_primarys_timestamp() {
         seed_txn
             .commit_replicated(s, primary.commit_time(s).unwrap())
             .unwrap();
-        let mut reader = primary.read_commits(l, s);
+        let mut reader = read_from(&primary, l, s, seed);
         let mut applied = vec![s];
         for n in 20..80 {
             transaction(&primary, &rng, n);

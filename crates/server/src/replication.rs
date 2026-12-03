@@ -156,6 +156,20 @@ fn fork_after(ours: &[(u64, u64)], theirs: u64) -> Option<u64> {
 
 /// A commit's writes go in parts of about this many bytes.
 const PART_BYTES: usize = 4 << 20;
+/// The intents a stream's decoder holds in memory by default.
+const DECODE_MEMORY: usize = 64 << 20;
+
+/// A database's scratch space as a decoder's spill space.
+struct Space(Box<dyn nucleus_kv::Scratch>);
+
+impl nucleus_txn::decode::SpillSpace for Space {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write_at(offset, data).map_err(io::Error::other)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_at(offset, buf).map_err(io::Error::other)
+    }
+}
 /// A seed's keys go in messages of about this many bytes.
 const SEED_BYTES: usize = 1 << 20;
 /// With no commit to send for this long, the primary says it is there.
@@ -262,6 +276,9 @@ pub struct Primary {
     lost_total: std::sync::atomic::AtomicU64,
     /// How long a replica may stay silent, in ms ([`Primary::set_timeout`]).
     timeout_ms: std::sync::atomic::AtomicU64,
+    /// The intents a stream's decoder holds in memory, in bytes
+    /// ([`Primary::set_decode_memory`]).
+    decode_memory: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Primary {
@@ -334,6 +351,7 @@ impl Primary {
             max_retained: std::sync::atomic::AtomicU64::new(0),
             lost_total: std::sync::atomic::AtomicU64::new(0),
             timeout_ms: std::sync::atomic::AtomicU64::new(DEFAULT_TIMEOUT.as_millis() as u64),
+            decode_memory: std::sync::atomic::AtomicUsize::new(DECODE_MEMORY),
         });
         // The cap looked at every second, while the primary lives.
         let weak = Arc::downgrade(&p);
@@ -397,6 +415,15 @@ impl Primary {
             let _ = self.save(&mut slots);
         }
         over.into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// The bytes of a large transaction's intents a stream's decoder
+    /// holds in memory before writing them to scratch files (64 MiB, as
+    /// PostgreSQL's `logical_decoding_work_mem`), for the streams that
+    /// start after.
+    pub fn set_decode_memory(&self, bytes: usize) {
+        self.decode_memory
+            .store(bytes, std::sync::atomic::Ordering::Release);
     }
 
     /// How long a replica's stream may be silent — no answer read, or a
@@ -880,6 +907,18 @@ impl Primary {
                 engine.read_commits(restart, Timestamp::from(after))
             }
         };
+        // A huge transaction's intents past the decoder's memory go to the
+        // database's scratch files (sealed when it is encrypted).
+        let db = self.db.clone();
+        reader.spill_to(
+            self.decode_memory
+                .load(std::sync::atomic::Ordering::Acquire),
+            Box::new(move || {
+                use nucleus_kv::Kv;
+                Ok(Box::new(Space(db.scratch().map_err(io::Error::other)?))
+                    as Box<dyn nucleus_txn::decode::SpillSpace>)
+            }),
+        );
         // Each batch of commits ends with a heartbeat the replica answers
         // with what it applied; at most `WINDOW` unanswered (so a replica
         // that applies slowly slows the stream, not the primary's memory),
@@ -1065,26 +1104,27 @@ impl Primary {
     /// A commit, its writes in parts when large (`g`…, `G`).
     fn send_commit<W: Write>(&self, name: &str, r: Decoded, out: &mut W) -> io::Result<()> {
         let ts = u64::from(r.commit.ts);
-        let mut writes = r.commit.writes;
+        let time = r.commit.time;
+        let mut part = Vec::new();
         let mut bytes = 0;
-        let mut cut = 0;
-        for (i, (k, v)) in writes.iter().enumerate() {
+        // Read as they are sent: a spilled commit's writes are never
+        // whole in memory.
+        for w in r.commit.into_writes() {
+            let (k, v) = w.map_err(|e| io::Error::other(e.to_string()))?;
             bytes += k.len() + v.as_ref().map_or(0, Vec::len) + 9;
+            part.push((k, v));
             if bytes >= PART_BYTES {
-                let part: Vec<_> = writes[cut..=i].to_vec();
-                let (k, b) = wire::encode(&Message::CommitPart(part));
+                let (k, b) = wire::encode(&Message::CommitPart(std::mem::take(&mut part)));
                 out.write_all(&frame(k, &b))?;
-                cut = i + 1;
                 bytes = 0;
             }
         }
-        let last = writes.split_off(cut);
         let (k, b) = wire::encode(&Message::Commit {
             ts,
-            time: r.commit.time,
+            time,
             end: r.end,
             restart: r.restart,
-            writes: last,
+            writes: part,
         });
         out.write_all(&frame(k, &b))?;
         if let Some(s) = lock(&self.slots).by_name.get_mut(name) {

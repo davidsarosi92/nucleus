@@ -31,6 +31,8 @@ fn open(d: &Path, replication: bool) -> Database {
             replication,
             history_time: Duration::from_secs(3600),
             wal_segment_bytes: 1 << 20,
+            // A transaction of a few MiB spills its intents to the log.
+            txn_memory_bytes: 1 << 20,
             ..Options::default()
         },
     )
@@ -41,6 +43,8 @@ fn open(d: &Path, replication: bool) -> Database {
 fn primary(d: &Path) -> (SocketAddr, Database, Arc<Primary>) {
     let db = open(d, true);
     let p = Primary::open(db.clone(), d).unwrap();
+    // Its streams' decoders spill a large transaction's intents.
+    p.set_decode_memory(256 << 10);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let config = nucleus_server::Config {
@@ -166,13 +170,19 @@ fn a_replica_follows_its_primary_and_starts_again_where_it_was() {
         work(&mut c, round);
     }
     sql(&mut c, "CREATE INDEX t_v ON t (v)");
-    // A transaction of about 6 MiB: its commit crosses in parts.
+    // A transaction of about 6 MiB: its commit crosses in parts, its
+    // intents spilled by the stream's decoder to scratch files.
+    let scratch = pdb.scratch_files_made();
     sql(
         &mut c,
         "INSERT INTO big SELECT g, repeat('x', 3000) FROM generate_series(1, 2000) g",
     );
     let last = caught_up(&pdb, &r);
     same(&pdb, &rdb, seeded, last);
+    assert!(
+        pdb.scratch_files_made() > scratch,
+        "the decoder spilled nothing"
+    );
     let slots = p.slots();
     assert_eq!(slots.len(), 1);
     assert_eq!(slots[0].peer.as_deref(), Some("127.0.0.1"));

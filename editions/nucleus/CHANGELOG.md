@@ -12,6 +12,9 @@
   `--peer-tls-ca <file>`: the members reach each other over TLS.
 - A replica keeps a table of the LSM engine in its LSM tree too: the
   primary sends its routes in the stream (protocol 13, PLAN.md §M17.5).
+- A huge transaction no longer costs the primary its size in memory per
+  replica: the stream's decoder holds 64 MiB of its intents, the rest in
+  scratch files (sealed when encrypted).
 - `--rejoin` (with `--cluster`): a primary a newer epoch replaced exits
   (75); started again, it sets its directory aside
   (`<dir>.forked-<epoch>`) and follows the new primary, seeded anew
