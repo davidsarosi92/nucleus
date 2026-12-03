@@ -1209,11 +1209,16 @@ fn a_slot_past_the_cap_is_dropped_and_its_replica_seeded_again() {
     std::fs::create_dir_all(&rd2).unwrap();
     let rdb2 = open(&rd2, false);
     p.set_max_retained(None);
-    let (r2, f2) = following(&rdb2, addr, "r1");
+    // (Through a relay: its answers held back below, so the slot's place
+    // cannot keep up with the writes — a replica answering at once kept
+    // it under even a byte's cap on a slow machine.)
+    let relay = Silent::new(addr);
+    let (r2, f2) = following(&rdb2, relay.addr, "r1");
     sql(&mut c, "INSERT INTO big VALUES (-1, 'after')");
     caught_up(&pdb, &r2);
     assert_eq!(p.slots().len(), 1);
-    // Connected and past the cap (one byte, under steady writes): cut off.
+    // Connected and past the cap (one byte): cut off.
+    relay.silence(true);
     p.set_max_retained(Some(1));
     let started = Instant::now();
     let mut id = 10_000;
@@ -1222,6 +1227,7 @@ fn a_slot_past_the_cap_is_dropped_and_its_replica_seeded_again() {
         id += 1;
         sql(&mut c, &format!("INSERT INTO big VALUES ({id}, 'more')"));
     }
+    relay.silence(false);
     let e = refused(&r2);
     assert!(e.contains("slot r1 was dropped"), "{e}");
     let started = Instant::now();
