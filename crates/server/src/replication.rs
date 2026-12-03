@@ -91,6 +91,31 @@ fn epochs_in(txn: &nucleus_txn::Transaction) -> Result<Vec<(u64, u64)>, String> 
 /// identifier).
 pub const SYSTEM_KEY: &[u8] = &[0x00, 0x25, 0x02];
 
+/// On a replica's branch, the id of the primary's branch it follows
+/// (`u32`, little-endian): written with its seed, so a branch dropped and
+/// made again there under its name is told apart (§M17.5).
+pub const BRANCH_OF_KEY: &[u8] = &[0x00, 0x25, 0x03];
+
+/// The primary's branch `db` follows, as its seed recorded it.
+fn branch_of(db: &Database) -> Result<Option<u32>, String> {
+    let t = db
+        .engine()
+        .begin_with(TxnOptions {
+            read_only: true,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(t.get(BRANCH_OF_KEY)
+        .map_err(|e| e.to_string())?
+        .and_then(|v| Some(u32::from_le_bytes(v.as_slice().try_into().ok()?))))
+}
+
+/// A branch's replica, following on a stream of its own.
+struct Follower {
+    replica: Arc<Replica>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
 /// The database's identity (0: none yet).
 pub fn system_id(db: &Database) -> Result<u64, String> {
     let t = db
@@ -279,6 +304,13 @@ pub struct Primary {
     /// The intents a stream's decoder holds in memory, in bytes
     /// ([`Primary::set_decode_memory`]).
     decode_memory: std::sync::atomic::AtomicUsize,
+    /// The directory the slots' files are in.
+    dir: PathBuf,
+    /// A branch's: the main branch's primary, whose settings it takes.
+    main: std::sync::Weak<Primary>,
+    /// The main branch's: each other branch's primary, by its id there
+    /// ([`Primary::for_branch`]).
+    branches: Mutex<BTreeMap<u32, Arc<Primary>>>,
 }
 
 impl std::fmt::Debug for Primary {
@@ -294,7 +326,97 @@ impl Primary {
     /// in `dir`: its slots read back and the log held for each — and no
     /// longer as a whole, as it was through the restart.
     pub fn open(db: Database, dir: &Path) -> io::Result<Arc<Self>> {
-        let path = dir.join(SLOTS_FILE);
+        let p = Self::open_file(db, dir, dir.join(SLOTS_FILE), std::sync::Weak::new())?;
+        // The slots' files of branches dropped meanwhile go.
+        let live: Vec<u32> = p.db.engine().branches().iter().map(|b| b.id).collect();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if let Some(id) = name
+                    .strip_prefix(SLOTS_FILE)
+                    .and_then(|r| r.strip_prefix("-b"))
+                    .and_then(|r| r.parse::<u32>().ok())
+                    && !live.contains(&id)
+                {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        Ok(p)
+    }
+
+    /// The primary of the branch `name` (the main one: this one), opened
+    /// at the first ask (§M17.5: a replica follows each branch on a
+    /// stream of its own, logged in to it); its slots in a file of its
+    /// own, its settings this one's.
+    pub fn for_branch(self: &Arc<Self>, name: &str) -> io::Result<Arc<Self>> {
+        if name.is_empty() || name == nucleus_kv::MAIN_BRANCH || name == crate::DATABASE_NAME {
+            return Ok(Arc::clone(self));
+        }
+        if let Some(main) = self.main.upgrade() {
+            return main.for_branch(name);
+        }
+        let db = self
+            .db
+            .branch_database(name)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let id = db.engine().branch_info().id;
+        let mut all = lock(&self.branches);
+        // Those of branches dropped since go.
+        let live: Vec<u32> = self.db.engine().branches().iter().map(|b| b.id).collect();
+        all.retain(|id, _| live.contains(id));
+        if let Some(p) = all.get(&id) {
+            return Ok(Arc::clone(p));
+        }
+        let p = Self::open_file(
+            db,
+            &self.dir,
+            self.dir.join(format!("{SLOTS_FILE}-b{id}")),
+            Arc::downgrade(self),
+        )?;
+        let o = std::sync::atomic::Ordering::Acquire;
+        p.set_timeout(self.timeout());
+        p.set_decode_memory(self.decode_memory.load(o));
+        p.max_retained.store(
+            self.max_retained.load(o),
+            std::sync::atomic::Ordering::Release,
+        );
+        p.set_sync_replicas(self.sync_replicas.load(o));
+        all.insert(id, Arc::clone(&p));
+        Ok(p)
+    }
+
+    /// The other branches' primaries opened so far.
+    fn branch_primaries(&self) -> Vec<Arc<Primary>> {
+        lock(&self.branches).values().cloned().collect()
+    }
+
+    /// The database's branches but the main one, parents first, as a
+    /// replica's stream tells of them.
+    fn branch_list(&self) -> Vec<wire::BranchOf> {
+        let all = self.db.engine().branches();
+        let name = |id: u32| all.iter().find(|b| b.id == id).map(|b| b.name.clone());
+        let mut out: Vec<_> = all
+            .iter()
+            .filter_map(|b| {
+                Some(wire::BranchOf {
+                    name: b.name.clone(),
+                    parent: name(b.parent?)?,
+                    id: b.id,
+                })
+            })
+            .collect();
+        // A branch's id is past its parent's: made after it.
+        out.sort_by_key(|b| b.id);
+        out
+    }
+
+    fn open_file(
+        db: Database,
+        dir: &Path,
+        path: PathBuf,
+        main: std::sync::Weak<Primary>,
+    ) -> io::Result<Arc<Self>> {
         let mut slots = Slots::default();
         match std::fs::read_to_string(&path) {
             Ok(text) => {
@@ -352,6 +474,9 @@ impl Primary {
             lost_total: std::sync::atomic::AtomicU64::new(0),
             timeout_ms: std::sync::atomic::AtomicU64::new(DEFAULT_TIMEOUT.as_millis() as u64),
             decode_memory: std::sync::atomic::AtomicUsize::new(DECODE_MEMORY),
+            dir: dir.to_path_buf(),
+            main,
+            branches: Mutex::new(BTreeMap::new()),
         });
         // The cap looked at every second, while the primary lives.
         let weak = Arc::downgrade(&p);
@@ -377,6 +502,9 @@ impl Primary {
         self.max_retained
             .store(bytes.unwrap_or(0), std::sync::atomic::Ordering::Release);
         self.enforce_cap();
+        for p in self.branch_primaries() {
+            p.set_max_retained(bytes);
+        }
     }
 
     /// Drops the slots holding more of the log than the cap; their names.
@@ -424,6 +552,9 @@ impl Primary {
     pub fn set_decode_memory(&self, bytes: usize) {
         self.decode_memory
             .store(bytes, std::sync::atomic::Ordering::Release);
+        for p in self.branch_primaries() {
+            p.set_decode_memory(bytes);
+        }
     }
 
     /// How long a replica's stream may be silent — no answer read, or a
@@ -436,6 +567,9 @@ impl Primary {
             u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1),
             std::sync::atomic::Ordering::Release,
         );
+        for p in self.branch_primaries() {
+            p.set_timeout(t);
+        }
     }
 
     /// How long a replica may be silent ([`Primary::set_timeout`]).
@@ -465,6 +599,9 @@ impl Primary {
         let engine = self.db.engine();
         engine.require_replicas(k > 0 && !engine.is_replica());
         self.note_replicated(&lock(&self.slots));
+        for p in self.branch_primaries() {
+            p.set_sync_replicas(k);
+        }
     }
 
     /// Whether a replica of a newer epoch made it step down.
@@ -815,6 +952,10 @@ impl Primary {
                     engine.set_replica(true);
                     self.stepped_down
                         .store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(m) = self.main.upgrade() {
+                        m.stepped_down
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                     crate::log!(
                         "nucleus: replication: a replica of epoch {epoch} came (slot {name}); this primary, of epoch {}, was replaced and takes no more writes",
                         epoch_of(&ours)
@@ -935,7 +1076,19 @@ impl Primary {
             let (k, b) = wire::encode(&Message::Routes(routes.clone()));
             out.write_all(&frame(k, &b))?;
         }
+        // The branches, on the main branch's stream: at the start, and
+        // again when they changed (each followed on a stream of its own).
+        let branches_sent = version >= BRANCHES_VERSION && self.main.upgrade().is_none();
+        let mut branches: Option<Vec<wire::BranchOf>> = None;
         loop {
+            if branches_sent {
+                let now = self.branch_list();
+                if branches.as_ref() != Some(&now) {
+                    let (k, b) = wire::encode(&Message::Branches(now.clone()));
+                    out.write_all(&frame(k, &b))?;
+                    branches = Some(now);
+                }
+            }
             // With answers due, a look for more commits without waiting:
             // when there are none, the answers are read at once (a
             // synchronous commit waits for them; a millisecond's look
@@ -1195,6 +1348,10 @@ pub struct Replica {
     /// PostgreSQL's `now() - pg_last_xact_replay_timestamp()`, the two
     /// clocks' difference in it).
     marks: Mutex<std::collections::VecDeque<(u64, u64)>>,
+    /// A branch's replica: the id of the primary's branch it follows.
+    branch_id: Option<u32>,
+    /// The main branch's replica: the other branches' replicas, by name.
+    followers: Mutex<BTreeMap<String, Follower>>,
 }
 
 impl std::fmt::Debug for Replica {
@@ -1231,6 +1388,9 @@ fn client_error(e: nucleus_client::Error) -> String {
 
 /// The protocol version from which the stream carries routes (`r`).
 const ROUTES_VERSION: u16 = 13;
+/// The protocol version from which the main branch's stream tells of the
+/// other branches (`b`).
+const BRANCHES_VERSION: u16 = 14;
 
 /// The store's routes as the stream sends them.
 fn routes_of(engine: &nucleus_txn::Engine) -> Result<Vec<(Vec<u8>, Vec<u8>, u8)>, String> {
@@ -1311,6 +1471,14 @@ impl Replica {
     /// from whichever member serves (a cluster's replica, whose member
     /// must answer before its primary takes writes, §M17.5 R4d).
     pub fn open(db: Database, config: ReplicaConfig) -> Result<Arc<Self>, String> {
+        Self::open_with(db, config, None)
+    }
+
+    fn open_with(
+        db: Database,
+        config: ReplicaConfig,
+        branch_id: Option<u32>,
+    ) -> Result<Arc<Self>, String> {
         if !valid_slot(&config.slot) {
             return Err(format!("{:?} is not a slot's name", config.slot));
         }
@@ -1325,6 +1493,8 @@ impl Replica {
             seeded: Mutex::new(None),
             at: std::sync::atomic::AtomicUsize::new(0),
             marks: Mutex::new(std::collections::VecDeque::new()),
+            branch_id,
+            followers: Mutex::new(BTreeMap::new()),
         });
         match me.position()? {
             Some((_, ts, slot)) => {
@@ -1510,6 +1680,10 @@ impl Replica {
             &position_value(restart, ts, &self.config.slot),
         )
         .map_err(|e| e.to_string())?;
+        if let Some(id) = self.branch_id {
+            t.put(BRANCH_OF_KEY, &id.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+        }
         // Its history begins here: before, it had nothing (an `AS OF`
         // there read an empty database, §M17.5 R7).
         t.begin_history();
@@ -1535,6 +1709,126 @@ impl Replica {
     pub fn stop(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        for f in lock(&self.followers).values() {
+            f.replica.stop();
+        }
+    }
+
+    /// The branches' replicas stopped and gone: those still following
+    /// end within a heartbeat.
+    fn end_followers(&self) -> Vec<Arc<Replica>> {
+        let all = std::mem::take(&mut *lock(&self.followers));
+        let mut out = Vec::new();
+        for (_, mut f) in all {
+            f.replica.stop();
+            if let Some(h) = f.thread.take() {
+                let _ = h.join();
+            }
+            out.push(f.replica);
+        }
+        out
+    }
+
+    /// The branches the primary told of, followed here (§M17.5): each
+    /// made empty and followed — seeded — on a stream of its own, logged
+    /// in to it; one dropped there, or made again under its name (another
+    /// id), dropped here (its branches first).
+    fn follow_branches(&self, list: &[wire::BranchOf]) -> Result<(), String> {
+        let engine = self.db.engine();
+        let here = engine.branches();
+        let name_of = |id: u32| here.iter().find(|b| b.id == id).map(|b| b.name.clone());
+        let mut local: Vec<_> = here.iter().filter(|b| b.parent.is_some()).collect();
+        local.sort_by_key(|b| std::cmp::Reverse(b.id));
+        let mut gone = Vec::new();
+        for b in local {
+            let keep = match list.iter().find(|w| w.name == b.name) {
+                None => false,
+                Some(w) => {
+                    b.parent.and_then(name_of).as_deref() == Some(w.parent.as_str())
+                        && self
+                            .db
+                            .branch_database(&b.name)
+                            .map_err(|e| e.to_string())
+                            .and_then(|db| branch_of(&db))?
+                            .is_none_or(|id| id == w.id)
+                }
+            };
+            if !keep {
+                gone.push(b.name.clone());
+            }
+        }
+        for name in gone {
+            let f = lock(&self.followers).remove(&name);
+            if let Some(mut f) = f {
+                f.replica.stop();
+                if let Some(h) = f.thread.take() {
+                    let _ = h.join();
+                }
+            }
+            engine.drop_branch(&name).map_err(|e| e.to_string())?;
+            crate::log!("nucleus: replica: branch {name} dropped, as on the primary");
+        }
+        for w in list {
+            if lock(&self.followers).contains_key(&w.name) {
+                continue;
+            }
+            let exists = engine.branches().iter().any(|b| b.name == w.name);
+            let db = if exists {
+                self.db.branch_database(&w.name)
+            } else {
+                let parent = if w.parent == nucleus_kv::MAIN_BRANCH {
+                    self.db.clone()
+                } else {
+                    self.db
+                        .branch_database(&w.parent)
+                        .map_err(|e| e.to_string())?
+                };
+                parent.create_empty_branch(&w.name, Timestamp::from(0))
+            }
+            .map_err(|e| e.to_string())?;
+            let on = |c: &nucleus_client::Config| nucleus_client::Config {
+                database: w.name.clone(),
+                ..c.clone()
+            };
+            let config = ReplicaConfig {
+                primary: on(&self.config.primary),
+                slot: self.config.slot.clone(),
+                alternates: self.config.alternates.iter().map(on).collect(),
+            };
+            let r = Self::open_with(db, config, Some(w.id))?;
+            r.at.store(
+                self.at.load(std::sync::atomic::Ordering::Acquire),
+                std::sync::atomic::Ordering::Release,
+            );
+            if let Some(p) = lock(&self.mirror).clone()
+                && let Ok(bp) = p.for_branch(&w.name)
+            {
+                r.keep_slots(bp);
+            }
+            let thread = {
+                let r = Arc::clone(&r);
+                std::thread::Builder::new()
+                    .name(format!("replica branch {}", w.name))
+                    .spawn(move || r.follow())
+                    .map_err(|e| e.to_string())?
+            };
+            lock(&self.followers).insert(
+                w.name.clone(),
+                Follower {
+                    replica: r,
+                    thread: Some(thread),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// The branches' replicas now.
+    pub fn branch_replicas(&self) -> Vec<(String, Arc<Replica>)> {
+        lock(&self.followers)
+            .iter()
+            .map(|(n, f)| (n.clone(), Arc::clone(&f.replica)))
+            .collect()
     }
 
     fn stopped(&self) -> bool {
@@ -1560,6 +1854,11 @@ impl Replica {
     /// replica seeded at [`Replica::start`] follows already: this waits
     /// for that connection to end first.
     pub fn follow(self: &Arc<Self>) {
+        self.follow_on();
+        self.end_followers();
+    }
+
+    fn follow_on(self: &Arc<Self>) {
         let mut wait = Duration::from_millis(100);
         loop {
             while lock(&self.state).connected {
@@ -1666,6 +1965,13 @@ impl Replica {
         })();
         match r {
             Ok(epoch) => {
+                // Each branch forks too, after its own last commit (its
+                // timestamps are its own), its position gone.
+                for f in self.end_followers() {
+                    if let Err(e) = f.fork_branch(epoch) {
+                        crate::log!("nucleus: promoting branch of slot {}: {e}", f.config.slot);
+                    }
+                }
                 engine.set_replica(false);
                 lock(&self.state).promoted = Some(epoch);
                 // Synchronous from now on, if it was asked to be.
@@ -1680,6 +1986,22 @@ impl Replica {
             }
             Err(e) => Err(format!("promoting: {e}")),
         }
+    }
+
+    /// A branch's replica, its server promoted to `epoch`: its history
+    /// forks after its last commit, and it keeps no place in the old
+    /// primary's log.
+    fn fork_branch(&self, epoch: u64) -> Result<(), String> {
+        let engine = self.db.engine();
+        let mut t = engine.begin_replicated();
+        let mut history = epochs_in(&t)?;
+        history.push((epoch, u64::from(engine.last_commit())));
+        t.put(EPOCHS_KEY, &epochs_value(&history))
+            .map_err(|e| e.to_string())?;
+        t.delete(POSITION_KEY).map_err(|e| e.to_string())?;
+        t.commit().map_err(|e| e.to_string())?;
+        lock(&self.state).promoted = Some(epoch);
+        Ok(())
     }
 
     /// Applies the stream's commits until it fails.
@@ -1703,6 +2025,11 @@ impl Replica {
             let heard = micros(SystemTime::now());
             match m {
                 Message::Routes(routes) => make_routes(&self.db, &routes)?,
+                Message::Branches(list) => {
+                    if self.branch_id.is_none() {
+                        self.follow_branches(&list)?;
+                    }
+                }
                 Message::CommitPart(writes) => {
                     if open.is_none() {
                         open_lsn = engine.log_span().1;
@@ -1843,6 +2170,8 @@ pub struct Link {
     pub error: Option<String>,
     /// The database's epoch here.
     pub epoch: Option<u64>,
+    /// The branch it replicates (`main`, or another, §M17.5).
+    pub branch: String,
 }
 
 /// The links of `primary`'s slots and of `replica` (§M17.5 R2, R6).  The
@@ -1851,6 +2180,33 @@ pub struct Link {
 /// it last heard from it (`None` without commit times); on a primary,
 /// since the replica last said what it applied while it is behind.
 pub fn links(primary: Option<&Arc<Primary>>, replica: Option<&Arc<Replica>>) -> Vec<Link> {
+    let mut out = branch_links(primary, replica, nucleus_kv::MAIN_BRANCH);
+    // Each other branch's (§M17.5).
+    if let Some(p) = primary {
+        let mut all: Vec<(String, Arc<Primary>)> = p
+            .branch_primaries()
+            .into_iter()
+            .map(|b| (b.db.engine().branch_info().name.clone(), b))
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, b) in all {
+            out.extend(branch_links(Some(&b), None, &name));
+        }
+    }
+    if let Some(r) = replica {
+        for (name, b) in r.branch_replicas() {
+            out.extend(branch_links(None, Some(&b), &name));
+        }
+    }
+    out
+}
+
+/// The links of one branch's primary and replica.
+fn branch_links(
+    primary: Option<&Arc<Primary>>,
+    replica: Option<&Arc<Replica>>,
+    branch: &str,
+) -> Vec<Link> {
     let mut out = Vec::new();
     if let Some(p) = primary {
         let engine = p.db.engine();
@@ -1898,6 +2254,7 @@ pub fn links(primary: Option<&Arc<Primary>>, replica: Option<&Arc<Replica>>) -> 
                 heard_at: s.acked_at.map(micros),
                 error: lost,
                 epoch,
+                branch: branch.to_string(),
             });
         }
     }
@@ -1928,6 +2285,7 @@ pub fn links(primary: Option<&Arc<Primary>>, replica: Option<&Arc<Replica>>) -> 
             heard_at: s.heard_at,
             error: s.error,
             epoch: epochs(&r.db).ok().map(|e| epoch_of(&e)),
+            branch: branch.to_string(),
         });
     }
     out
@@ -2006,7 +2364,8 @@ pub fn metrics(
             epoch_of(&e) as f64,
         );
     }
-    for l in links(primary, replica) {
+    // (The main branch's: a branch's links are in nc_catalog.replication.)
+    for l in branch_links(primary, replica, nucleus_kv::MAIN_BRANCH) {
         if l.role == "replica" {
             s.gauge(
                 "nucleus_replica_connected",
@@ -2142,6 +2501,7 @@ impl nucleus_sql::ext::CatalogView for View {
             ("error", T::Text),
             ("epoch", T::BigInt),
             ("retained_bytes", T::BigInt),
+            ("branch", T::Text),
         ]
         .into_iter()
         .map(|(n, t)| (n.to_string(), t))
@@ -2181,6 +2541,7 @@ impl nucleus_sql::ext::CatalogView for View {
                     l.error.map_or(V::Null, V::Text),
                     opt(l.epoch),
                     opt(l.retained_bytes),
+                    V::Text(l.branch),
                 ]
             })
             .collect())

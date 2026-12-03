@@ -260,3 +260,76 @@ fn rolling_back_is_finished_after_a_crash() {
     assert_eq!(past.store().tag(), 0);
     assert_eq!(all(&main), model(&[("a", "2"), ("b", "2")]));
 }
+
+/// An empty branch at a clock of its own (PLAN.md §M17.5): what a replica
+/// seeds a branch of its primary's into — nothing of its parent's in it,
+/// its commits at the timestamps given from that clock on, across a
+/// crash; and a replica's role is every branch's.
+#[test]
+fn an_empty_branch_at_a_clock_of_its_own() {
+    let p = Arc::new(SimPlatform::new(7));
+    let main = open(&p);
+    for i in 0..10 {
+        put(&main, &format!("k{i}"), "main");
+    }
+    let main_last = main.last_commit();
+    let b = main
+        .create_empty_branch("seeded", nucleus_txn::Timestamp::from(3))
+        .unwrap();
+    assert_eq!(all(&b), Model::new());
+    assert_eq!(u64::from(b.last_commit()), 3);
+    // A primary's commits at its timestamps, below the parent's.
+    let mut t = b.begin_replicated();
+    t.put(b"s", b"1").unwrap();
+    t.commit_replicated(nucleus_txn::Timestamp::from(5), None)
+        .unwrap();
+    assert_eq!(all(&b), model(&[("s", "1")]));
+    assert_eq!(main.last_commit(), main_last);
+    // The role is the database's.
+    main.set_replica(true);
+    assert!(b.is_replica());
+    let mut t = b.begin();
+    assert!(matches!(t.put(b"x", b"1"), Err(Error::ReadOnly)));
+    drop(t);
+    main.set_replica(false);
+    assert!(!b.is_replica());
+    // Across a crash, and the checkpoint after.
+    drop(b);
+    drop(main);
+    p.sim_fs().crash();
+    let main = open(&p);
+    let b = main.branch("seeded").unwrap();
+    assert_eq!(all(&b), model(&[("s", "1")]));
+    assert_eq!(u64::from(b.last_commit()), 5);
+    put(&b, "t", "2");
+    assert_eq!(u64::from(b.last_commit()), 6);
+    main.checkpoint().unwrap();
+    drop(b);
+    drop(main);
+    let main = open(&p);
+    let b = main.branch("seeded").unwrap();
+    assert_eq!(all(&b), model(&[("s", "1"), ("t", "2")]));
+    assert_eq!(all(&main).len(), 10);
+    // Dropped like any other.
+    drop(b);
+    main.drop_branch("seeded").unwrap();
+    assert!(main.branch("seeded").is_err());
+}
+
+/// A branch's engine started again in the same process, every handle
+/// of the one before dropped: its clock where its last commit left it,
+/// its commits seen.
+#[test]
+fn a_branch_engine_started_again_keeps_its_clock() {
+    let p = Arc::new(SimPlatform::new(8));
+    let main = open(&p);
+    put(&main, "a", "1");
+    let b = main.create_branch("dev").unwrap();
+    put(&b, "b", "2");
+    put(&b, "c", "3");
+    let last = b.last_commit();
+    drop(b);
+    let b = main.branch("dev").unwrap();
+    assert_eq!(b.last_commit(), last);
+    assert_eq!(all(&b), model(&[("a", "1"), ("b", "2"), ("c", "3")]));
+}

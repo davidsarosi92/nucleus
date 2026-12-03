@@ -89,7 +89,7 @@ fn ask(b: &mut Backend) -> Result<Seen> {
     let links = rows(
         b,
         "SELECT role, slot, peer, connected, lag_commits, lag_seconds, error \
-         FROM nc_catalog.replication ORDER BY slot",
+         FROM nc_catalog.replication WHERE branch = 'main' ORDER BY slot",
     )?;
     let cell = |r: &Vec<Option<String>>, i: usize| r.get(i).cloned().flatten();
     let mut seen = Seen::default();

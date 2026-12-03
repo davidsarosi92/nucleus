@@ -153,9 +153,22 @@ impl Default for EngineOptions {
 /// true one, so it keeps more, never less.
 const TIME_FLOOR_EVERY: u64 = 1_000_000;
 
-/// The engines of a database's branches, by branch id: one engine per
-/// branch, whoever asks (two would hand out the same timestamps).
-type Registry = Arc<Mutex<BTreeMap<u32, std::sync::Weak<Inner>>>>;
+/// What a database's branches share: their engines, by branch id — one
+/// engine per branch, whoever asks (two would hand out the same
+/// timestamps) — and the database's role, a replica's or a primary's
+/// lease, which is every branch's (§M17.5).
+#[derive(Default)]
+struct Shared {
+    engines: Mutex<BTreeMap<u32, std::sync::Weak<Inner>>>,
+    /// A replica's: no transaction writes but an applier's
+    /// ([`Engine::set_replica`], §M17.5 R2).
+    replica: AtomicBool,
+    /// A primary's lease's end, in µs after [`lease_base`] (0: none): past
+    /// it, it is a replica ([`Engine::set_writes_until`], §M17.5 R7).
+    writes_until: AtomicU64,
+}
+
+type Registry = Arc<Shared>;
 
 pub(crate) struct Inner {
     pub(crate) store: Arc<Store>,
@@ -196,12 +209,6 @@ pub(crate) struct Inner {
     /// from — the log held from the oldest (PLAN.md §M17.5 R1).  Changed
     /// under the commit lock.
     holds: Mutex<Holds>,
-    /// A replica's: no transaction writes but the applier's
-    /// ([`Engine::set_replica`], §M17.5 R2).
-    replica: AtomicBool,
-    /// A primary's lease's end, in µs after [`lease_base`] (0: none): past
-    /// it, it is a replica ([`Engine::set_writes_until`], §M17.5 R7).
-    writes_until: AtomicU64,
     /// Synchronous replication (§M17.5 R3): a commit is visible once the
     /// replicas have it ([`Engine::require_replicas`]).
     sync_required: AtomicBool,
@@ -506,10 +513,10 @@ fn lease_base() -> std::time::Instant {
 impl Inner {
     /// [`Engine::is_replica`].  (The clock is read only under a lease.)
     fn is_replica(&self) -> bool {
-        if self.replica.load(Ordering::Acquire) {
+        if self.branches.replica.load(Ordering::Acquire) {
             return true;
         }
-        let until = self.writes_until.load(Ordering::Acquire);
+        let until = self.branches.writes_until.load(Ordering::Acquire);
         until != 0 && lease_base().elapsed().as_micros() >= u128::from(until)
     }
 
@@ -1060,8 +1067,6 @@ impl Engine {
                 recent: Mutex::new(Recent::default()),
                 next_id: AtomicU64::new(1),
                 spilling: RwLock::new(BTreeMap::new()),
-                replica: AtomicBool::new(false),
-                writes_until: AtomicU64::new(0),
                 sync_required: AtomicBool::new(false),
                 sync: Mutex::new(SyncState::default()),
                 sync_cv: Condvar::new(),
@@ -1123,7 +1128,7 @@ impl Engine {
             });
             Some(f)
         }));
-        let mut all = lock(&engine.inner.branches);
+        let mut all = lock(&engine.inner.branches.engines);
         all.retain(|_, e| e.strong_count() > 0);
         all.insert(id, Arc::downgrade(&engine.inner));
         drop(all);
@@ -1151,13 +1156,19 @@ impl Engine {
 
     fn engine_of(&self, store: Store) -> Result<Engine> {
         let id = store.info().id;
-        if let Some(inner) = lock(&self.inner.branches)
+        if let Some(inner) = lock(&self.inner.branches.engines)
             .get(&id)
             .and_then(|w| w.upgrade())
         {
             return Ok(Engine { inner });
         }
-        let recovery = store.recovery();
+        // An engine of this branch ran before in this process (every
+        // handle dropped since): its clock where its last commit left it,
+        // not where opening the store found it.
+        let recovery = nucleus_storage::Recovery {
+            meta: store.recovery().meta.max(store.applied_meta()),
+            ..store.recovery()
+        };
         Self::on_store(
             Arc::clone(&self.inner.platform),
             store,
@@ -1197,6 +1208,15 @@ impl Engine {
         })?;
         let store = self.inner.store.create_branch_tagged(name, at.0 + 1)?;
         drop(guard);
+        self.engine_of(store)
+    }
+
+    /// Makes branch `name` of this one empty, its clock at `clock` (its
+    /// last commit): what a replica seeds a branch of its primary's into,
+    /// so that the branch's commits keep the primary's timestamps there
+    /// (PLAN.md §M17.5).  Its routes are this one's, their engines empty.
+    pub fn create_empty_branch(&self, name: &str, clock: Timestamp) -> Result<Engine> {
+        let store = self.inner.store.create_empty_branch(name, clock.0)?;
         self.engine_of(store)
     }
 
@@ -1727,10 +1747,22 @@ impl Engine {
     /// they were.  A primary that stops taking writes so — its lease
     /// lost, stepped down — lets go of its commits waiting for replicas
     /// ([`abandon_waiting`](Self::abandon_waiting)).
+    ///
+    /// The role is the database's: every branch's engine has it.
     pub fn set_replica(&self, replica: bool) {
-        self.inner.replica.store(replica, Ordering::Release);
+        self.inner
+            .branches
+            .replica
+            .store(replica, Ordering::Release);
         if replica {
+            let all: Vec<_> = lock(&self.inner.branches.engines)
+                .values()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect();
             self.abandon_waiting();
+            for inner in all {
+                Engine { inner }.abandon_waiting();
+            }
         }
     }
 
@@ -1763,7 +1795,10 @@ impl Engine {
                 .unwrap_or(u64::MAX)
                 .max(1)
         });
-        self.inner.writes_until.store(us, Ordering::Release);
+        self.inner
+            .branches
+            .writes_until
+            .store(us, Ordering::Release);
     }
 
     /// The transaction a replica applies a primary's commit in

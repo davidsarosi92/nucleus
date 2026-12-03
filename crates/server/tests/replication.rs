@@ -447,6 +447,166 @@ fn a_replica_keeps_lsm_tables_in_the_lsm_tree() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Waits up to 20 s for `f`.
+fn until(what: &str, f: &dyn Fn() -> bool) {
+    let started = Instant::now();
+    while !f() {
+        assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The rows of `t` on branch `branch` of `db`, if it is there.
+fn rows_on(db: &Database, branch: &str) -> Option<i64> {
+    let b = db.branch_database(branch).ok()?;
+    match session(&b).execute("SELECT count(*) FROM t").ok()?.pop() {
+        Some(nucleus_sql::Output::Rows { mut rows, .. }) => match rows.remove(0).remove(0) {
+            nucleus_sql::types::Value::Int(n) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A replica follows every branch of its primary (§M17.5): one made
+/// before it was seeded and one made while it follows — of a branch —
+/// each with its rows and at the primary's timestamps; none made or
+/// written there; one dropped on the primary dropped there; promoted, its
+/// branches take writes.
+#[test]
+fn a_replica_follows_every_branch() {
+    let d = dir("branches");
+    let (addr, pdb, p) = primary(&d.join("p"));
+    let mut ps = session(&pdb);
+    ps.execute("CREATE TABLE t (id bigint PRIMARY KEY, v text)")
+        .unwrap();
+    ps.execute("INSERT INTO t VALUES (1, 'main')").unwrap();
+    ps.execute("CREATE BRANCH dev").unwrap();
+    let pdev_db = pdb.branch_database("dev").unwrap();
+    let mut pdev = session(&pdev_db);
+    pdev.execute("INSERT INTO t VALUES (2, 'dev')").unwrap();
+    // The main branch's clock well past dev's: dev's commits below the
+    // main branch's last on the replica too, its own clock kept.
+    for i in 10..30 {
+        ps.execute(&format!("INSERT INTO t VALUES ({i}, 'main')"))
+            .unwrap();
+    }
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let (r, f) = following(&rdb, addr, "r");
+    until("dev followed", &|| rows_on(&rdb, "dev") == Some(2));
+    assert_eq!(rows_on(&rdb, "main"), Some(21));
+    // A branch of a branch, made while it follows.
+    ps.execute("CREATE BRANCH pr FROM dev").unwrap();
+    let ppr_db = pdb.branch_database("pr").unwrap();
+    session(&ppr_db)
+        .execute("INSERT INTO t VALUES (3, 'pr')")
+        .unwrap();
+    pdev.execute("INSERT INTO t VALUES (4, 'dev')").unwrap();
+    until("pr and dev followed", &|| {
+        rows_on(&rdb, "pr") == Some(3) && rows_on(&rdb, "dev") == Some(3)
+    });
+    let last = |db: &Database, b: &str| db.branch_database(b).unwrap().engine().last_commit();
+    until("the same timestamps", &|| {
+        last(&rdb, "pr") == last(&pdb, "pr") && last(&rdb, "dev") == last(&pdb, "dev")
+    });
+    let parent = |db: &Database, b: &str| {
+        let all = db.engine().branches();
+        let p = all.iter().find(|x| x.name == b).unwrap().parent.unwrap();
+        all.iter().find(|x| x.id == p).unwrap().name.clone()
+    };
+    assert_eq!(parent(&rdb, "pr"), "dev");
+    // A replica's branches are its primary's.
+    let mut rs = session(&rdb);
+    assert_eq!(rs.execute("CREATE BRANCH x").unwrap_err().code, "25006");
+    let rdev_db = rdb.branch_database("dev").unwrap();
+    assert_eq!(
+        session(&rdev_db)
+            .execute("INSERT INTO t VALUES (9, 'no')")
+            .unwrap_err()
+            .code,
+        "25006"
+    );
+    // Each branch's link seen, on both ends.
+    let branches = |l: Vec<nucleus_server::replication::Link>| {
+        let mut b: Vec<String> = l.into_iter().map(|l| l.branch).collect();
+        b.sort();
+        b
+    };
+    assert_eq!(
+        branches(nucleus_server::replication::links(None, Some(&r))),
+        ["dev", "main", "pr"]
+    );
+    assert_eq!(
+        branches(nucleus_server::replication::links(Some(&p), None)),
+        ["dev", "main", "pr"]
+    );
+    // Dropped there, dropped here.
+    ps.execute("DROP BRANCH pr").unwrap();
+    until("pr dropped", &|| {
+        rdb.engine().branches().iter().all(|b| b.name != "pr")
+    });
+    // Promoted: its branches take writes, their histories forked.
+    caught_up(&pdb, &r);
+    r.promote().unwrap();
+    f.join().unwrap();
+    session(&rdev_db)
+        .execute("INSERT INTO t VALUES (5, 'after')")
+        .unwrap();
+    assert_eq!(rows_on(&rdb, "dev"), Some(4));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A replica's branches across its restart (§M17.5): one written
+/// meanwhile is followed from where it was; one dropped and made again
+/// under its name meanwhile — another branch — is seeded anew.
+#[test]
+fn a_replicas_branches_across_its_restart() {
+    let d = dir("branch-restart");
+    let (addr, pdb, _p) = primary(&d.join("p"));
+    let mut ps = session(&pdb);
+    ps.execute("CREATE TABLE t (id bigint PRIMARY KEY, v text)")
+        .unwrap();
+    ps.execute("CREATE BRANCH a").unwrap();
+    ps.execute("CREATE BRANCH b").unwrap();
+    let write = |branch: &str, id: i64| {
+        session(&pdb.branch_database(branch).unwrap())
+            .execute(&format!("INSERT INTO t VALUES ({id}, '{branch}')"))
+            .unwrap();
+    };
+    write("a", 1);
+    write("b", 1);
+    write("b", 2);
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let (r, f) = following(&rdb, addr, "r");
+    until("followed", &|| {
+        rows_on(&rdb, "a") == Some(1) && rows_on(&rdb, "b") == Some(2)
+    });
+    r.stop();
+    f.join().unwrap();
+    drop(r);
+    // Meanwhile: a written, b made again (empty, one row).
+    write("a", 2);
+    ps.execute("DROP BRANCH b").unwrap();
+    ps.execute("CREATE BRANCH b").unwrap();
+    write("b", 7);
+    let (r, f) = following(&rdb, addr, "r");
+    until("caught up", &|| {
+        rows_on(&rdb, "a") == Some(2) && rows_on(&rdb, "b") == Some(1)
+    });
+    let rb = rdb.branch_database("b").unwrap();
+    assert_eq!(
+        one(&mut session(&rb), "SELECT id FROM t"),
+        nucleus_sql::types::Value::Int(7)
+    );
+    r.stop();
+    f.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Synchronous replication and commit tokens (§M17.5 R3): with no replica
 /// a commit waits, unseen; a replica seeded meanwhile lets it go, and from
 /// then on each commit returns with the replica having it.  And without:

@@ -1073,6 +1073,8 @@ enum Op<'n> {
         parent: u32,
         name: &'n str,
         tag: u64,
+        /// Empty, with this meta (its clock), not its parent's copy.
+        empty: Option<u64>,
     },
     Drop {
         id: u32,
@@ -1394,6 +1396,13 @@ impl Store {
         self.b.recovery
     }
 
+    /// The meta value of the last batch written to this branch (or its
+    /// recovery's, before any): where an engine started again on it, in
+    /// the same process, takes its clock from.
+    pub fn applied_meta(&self) -> u64 {
+        self.b.writer.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+
     /// Every branch, the main one first.
     pub fn branches(&self) -> Vec<BranchInfo> {
         self.shared
@@ -1533,6 +1542,35 @@ impl Store {
                 parent: self.b.info.id,
                 name,
                 tag,
+                empty: None,
+            },
+        )?;
+        cp.finish()?;
+        Ok(Store {
+            shared: Arc::clone(&self.shared),
+            b: made.expect("a branch made"),
+        })
+    }
+
+    /// Makes branch `name` of this one empty — a new tree, its engines'
+    /// routes its parent's but holding nothing — its meta `meta`: what a
+    /// replica seeds a branch of its primary's into, at the primary's
+    /// timestamps (PLAN.md §M17.5).
+    pub fn create_empty_branch(&self, name: &str, meta: u64) -> Result<Store> {
+        if !valid_branch_name(name) {
+            return Err(Error::Branch(format!(
+                "\"{name}\" cannot name a branch: 1–63 letters, digits, '-', '_' or '.', not \"{MAIN_NAME}\""
+            )));
+        }
+        self.check()?;
+        let running = self.running();
+        let (cp, made) = self.begin_running(
+            running,
+            Op::Create {
+                parent: self.b.info.id,
+                name,
+                tag: 0,
+                empty: Some(meta),
             },
         )?;
         cp.finish()?;
@@ -2437,8 +2475,13 @@ impl Store {
         let mut dropped = Vec::new();
         match op {
             Op::Nothing => {}
-            Op::Create { parent, name, tag } => {
-                let b = self.create_in(&mut sys, &mut states, parent, name.to_owned())?;
+            Op::Create {
+                parent,
+                name,
+                tag,
+                empty,
+            } => {
+                let b = self.create_in(&mut sys, &mut states, parent, name.to_owned(), empty)?;
                 b.tag.store(tag, Ordering::Release);
                 made = Some(b);
             }
@@ -2446,8 +2489,13 @@ impl Store {
             Op::Reset { id } => {
                 let old = self.drop_in(&mut sys, &mut states, id)?;
                 let parent = old.info.parent.expect("not the main branch");
-                made =
-                    Some(self.create_in(&mut sys, &mut states, parent, old.info.name.clone())?);
+                made = Some(self.create_in(
+                    &mut sys,
+                    &mut states,
+                    parent,
+                    old.info.name.clone(),
+                    None,
+                )?);
                 dropped.push(old);
             }
         }
@@ -2516,6 +2564,7 @@ impl Store {
         states: &mut Vec<Frozen1>,
         parent: u32,
         name: String,
+        empty: Option<u64>,
     ) -> Result<Arc<Branch>> {
         let sh = &*self.shared;
         let pager = sh.pool.pager();
@@ -2523,12 +2572,21 @@ impl Store {
             .iter()
             .find(|s| s.0.info.id == parent)
             .ok_or_else(|| Error::Branch("the parent branch was dropped".into()))?;
-        let (root, meta) = (p.1, p.3);
+        // Empty: a new tree (root 0), the meta given.
+        let (root, meta) = match empty {
+            Some(meta) => (0, meta),
+            None => (p.1, p.3),
+        };
         // Its engines a copy of its parent's now (its tree shares the
-        // parent's pages; an engine's state is copied).
+        // parent's pages; an engine's state is copied) — or empty ones on
+        // the same routes.
         let engines = {
             let pt = p.0.tree.read();
-            let forks: Vec<Box<dyn Engine>> = pt.engines.iter().map(|e| e.fork()).collect();
+            let forks: Vec<Box<dyn Engine>> = if empty.is_some() {
+                pt.routes.iter().map(|r| r.kind.empty()).collect()
+            } else {
+                pt.engines.iter().map(|e| e.fork()).collect()
+            };
             (pt.routes.clone(), forks)
         };
         let t = system_tree(sys, &sh.pool)?;

@@ -1444,6 +1444,28 @@ impl Database {
         })
     }
 
+    /// Branch `name`'s database (the main one's name, `main`, this one's
+    /// main branch), sharing this one's files: a replica follows each
+    /// branch of its primary's into it (PLAN.md §M17.5).
+    pub fn branch_database(&self, name: &str) -> Result<Self> {
+        Ok(self.on_branch(self.engine.branch(name)?))
+    }
+
+    /// Makes branch `name` of this one empty, its clock at `clock`
+    /// ([`nucleus_txn::Engine::create_empty_branch`]): what a replica
+    /// seeds a branch of its primary's into.
+    pub fn create_empty_branch(&self, name: &str, clock: Timestamp) -> Result<Self> {
+        Ok(self.on_branch(self.engine.create_empty_branch(name, clock)?))
+    }
+
+    /// `ReadOnly` on a replica.
+    fn writable(&self) -> Result<()> {
+        if self.engine.is_replica() {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
+    }
+
     /// A handle to `engine`'s branch, sharing this one's files.
     fn on_branch(&self, engine: nucleus_txn::Engine) -> Self {
         let id = engine.branch_info().id;
@@ -1532,21 +1554,27 @@ impl Kv for Database {
         Ok(Arc::new(self.on_branch(self.engine.branch(name)?)))
     }
 
+    // A replica's branches are its primary's (PLAN.md §M17.5): made,
+    // dropped and reset there.
     fn create_branch(&self, name: &str) -> Result<Arc<dyn Kv>> {
+        self.writable()?;
         Ok(Arc::new(self.on_branch(self.engine.create_branch(name)?)))
     }
 
     fn create_branch_at(&self, name: &str, at: Timestamp) -> Result<Arc<dyn Kv>> {
+        self.writable()?;
         Ok(Arc::new(
             self.on_branch(self.engine.create_branch_at(name, at)?),
         ))
     }
 
     fn drop_branch(&self, name: &str) -> Result<()> {
+        self.writable()?;
         Ok(self.engine.drop_branch(name)?)
     }
 
     fn reset_branch(&self, name: &str) -> Result<Arc<dyn Kv>> {
+        self.writable()?;
         Ok(Arc::new(self.on_branch(self.engine.reset_branch(name)?)))
     }
 

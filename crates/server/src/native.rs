@@ -488,7 +488,21 @@ fn serve(
                         s.set_read_timeout(Some(primary.timeout()))?;
                         s.set_write_timeout(Some(primary.timeout()))?;
                     }
-                    let r = primary.serve(&body, version, &mut input, &mut out, peer);
+                    // The branch the session logged in to (§M17.5).
+                    let r = match primary.for_branch(&session.branch_name()) {
+                        Ok(p) => p.serve(&body, version, &mut input, &mut out, peer),
+                        Err(e) => {
+                            out.write_all(&error_msg(
+                                &Error {
+                                    code: "XX000",
+                                    message: format!("the branch's replication: {e}"),
+                                    hint: None,
+                                },
+                                version,
+                            ))?;
+                            out.flush()
+                        }
+                    };
                     log("replication", "a replica went");
                     return r;
                 }

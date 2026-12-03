@@ -46,8 +46,8 @@ use nucleus_wire::{
 /// 11: replication, [`Client::replicate`]; 12: the server's role in the
 /// Welcome, [`Client::role`], and the session's commit token in each
 /// Ready, [`Client::last_commit`]; 13: the routes of a replication
-/// stream).
-pub const PROTOCOL_VERSION: u16 = 13;
+/// stream; 14: the branches in it).
+pub const PROTOCOL_VERSION: u16 = 14;
 /// A [`Cursor`]'s batch when none is given: rows the server sends before
 /// it waits for the client.
 pub const DEFAULT_FETCH: u32 = 1000;

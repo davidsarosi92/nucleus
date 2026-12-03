@@ -19,8 +19,9 @@ use std::io::{self, Read};
 /// documents (`O`); 10 waiting on a stream (`w`); 11 replication (`L`:
 /// the connection becomes a replica's stream, [`replication`]); 12 the
 /// server's role in `W` (a [`role`]) and the session's last commit in
-/// `R` (its commit token); 13 the routes of a replica's stream (`r`).
-pub const VERSION: u16 = 13;
+/// `R` (its commit token); 13 the routes of a replica's stream (`r`); 14
+/// the branches (`b`).
+pub const VERSION: u16 = 14;
 
 /// A server's role, in `W` from version 12 (PLAN.md §M17.5 R5).
 pub mod role {
@@ -113,6 +114,8 @@ pub mod kind {
     /// The store's routes, before the commits that write into them
     /// (server, from version 13).
     pub const ROUTES: u8 = b'r';
+    /// The database's branches (server, from version 14).
+    pub const BRANCHES: u8 = b'b';
     /// What the replica has applied and made durable (client).
     pub const APPLIED: u8 = b'p';
     /// A cluster member asks for a vote (version 11, §M17.5 R4c).
@@ -913,6 +916,12 @@ pub mod cluster {
 ///   keys and before the first commit after one is made: a `u32` count,
 ///   then each start, end (bytes) and engine (`u8`).  They are made out
 ///   of the log, so a replica makes them as told.
+/// - `b` (server, from version 14, on the main branch's stream): the
+///   database's other branches, parents before children — a `u32` count,
+///   then each name, its parent's name and its id there (`u32`, never
+///   reused: a branch dropped and made again under its name is another)
+///   — at the stream's start and again when they changed.  A replica
+///   follows each on a stream of its own, logged in to that branch.
 /// - `p` (client): the restart LSN and the timestamp of the last commit
 ///   applied and durable there: the primary holds its log from that LSN.
 /// - An error (`E`) ends the stream; so does closing the connection.
@@ -944,6 +953,17 @@ pub mod replication {
 
     /// A key's write: its value, `None` a delete.
     pub type Write = (Vec<u8>, Option<Vec<u8>>);
+
+    /// A branch as [`Message::Branches`] tells of it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BranchOf {
+        /// Its name.
+        pub name: String,
+        /// Its parent's name.
+        pub parent: String,
+        /// Its id on the primary (never reused).
+        pub id: u32,
+    }
 
     /// A message of the stream (the server's side).
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -981,6 +1001,8 @@ pub mod replication {
         /// The primary's routes: each range of store keys `[start, end)`
         /// and its engine's code.
         Routes(Vec<(Vec<u8>, Vec<u8>, u8)>),
+        /// The database's branches but the main one, parents first.
+        Branches(Vec<BranchOf>),
         /// The primary's last commit and clock.
         Heartbeat {
             /// Its last commit.
@@ -1118,6 +1140,15 @@ pub mod replication {
                 put_writes(&mut out, writes);
                 kind::COMMIT_PART
             }
+            Message::Branches(all) => {
+                put::u32(&mut out, all.len() as u32);
+                for b in all {
+                    put::str(&mut out, &b.name);
+                    put::str(&mut out, &b.parent);
+                    put::u32(&mut out, b.id);
+                }
+                kind::BRANCHES
+            }
             Message::Routes(routes) => {
                 put::u32(&mut out, routes.len() as u32);
                 for (start, end, engine) in routes {
@@ -1184,6 +1215,18 @@ pub mod replication {
                 }
             }
             kind::COMMIT_PART => Message::CommitPart(writes(&mut r)?),
+            kind::BRANCHES => {
+                let n = r.u32()? as usize;
+                let mut all = Vec::with_capacity(n.min(1 << 10));
+                for _ in 0..n {
+                    all.push(BranchOf {
+                        name: r.str()?,
+                        parent: r.str()?,
+                        id: r.u32()?,
+                    });
+                }
+                Message::Branches(all)
+            }
             kind::ROUTES => {
                 let n = r.u32()? as usize;
                 let mut routes = Vec::with_capacity(n.min(1 << 10));
@@ -1266,6 +1309,19 @@ pub mod replication {
                     (vec![], vec![0], 1),
                 ]),
                 Message::Routes(vec![]),
+                Message::Branches(vec![
+                    BranchOf {
+                        name: "dev".into(),
+                        parent: "main".into(),
+                        id: 3,
+                    },
+                    BranchOf {
+                        name: "pr-1".into(),
+                        parent: "dev".into(),
+                        id: 4,
+                    },
+                ]),
+                Message::Branches(vec![]),
                 Message::Heartbeat {
                     ts: 8,
                     now: 12,

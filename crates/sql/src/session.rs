@@ -591,6 +591,11 @@ impl Session {
         clean
     }
 
+    /// The branch the session is over ([`Kv::branch_name`]).
+    pub fn branch_name(&self) -> String {
+        self.kv.branch_name()
+    }
+
     /// Whether the session is over the store `kv` (a branch's, or the
     /// main one): a session kept for reuse serves only the database it
     /// was made for.

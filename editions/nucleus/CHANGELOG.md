@@ -12,6 +12,12 @@
   `--peer-tls-ca <file>`: the members reach each other over TLS.
 - A replica keeps a table of the LSM engine in its LSM tree too: the
   primary sends its routes in the stream (protocol 13, PLAN.md §M17.5).
+- A replica follows every branch of its primary, not only `main`: each
+  on a stream of its own (protocol 14), made and dropped as there, its
+  commits at the primary's timestamps; promoted, they all take writes.
+  `nc_catalog.replication` gains `branch`; branch DDL on a replica fails
+  `25006` (PLAN.md §M17.5).  Fixed: a branch opened again in the same
+  process, every handle dropped before, could reuse a commit timestamp.
 - A huge transaction no longer costs the primary its size in memory per
   replica: the stream's decoder holds 64 MiB of its intents, the rest in
   scratch files (sealed when encrypted).

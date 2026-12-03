@@ -16635,7 +16635,8 @@ simpler than per-range Raft (§M19), which later replaces it.
       - TLS from the replica to its primary, and a dead primary seen
         by a timeout rather than TCP (R4/R6).
       - The LSM routes are not in the log: a replica keeps those
-        tables in its B+tree. Branches are not replicated.
+        tables in its B+tree. Branches are not replicated. (Both done
+        in R7's time, below.)
       - Live queries and `AS OF` on a replica come through the ordinary
         commit path; a SQL-level test of them is R7's.
   - **R3 — synchronous replication and reading one's writes:**
@@ -17248,9 +17249,47 @@ simpler than per-range Raft (§M19), which later replaces it.
       Not done: PostgreSQL 14's streaming of a transaction in progress
       (the replica would apply before the commit) — the merge's fan-in
       is one run per 32 MiB, fine to tens of GiB.
-    - Left: branches on a replica (R2); a vote compares last commits,
-      not (epoch, commit) as Raft's (term, index) — safe, but a stale
-      former primary may refuse a candidate it should not.
+    - **R2's branches**: a replica followed only `main`. Now it follows
+      every branch (DOCS §9 "Read replicas", §10): the main branch's
+      stream names the others (`b`, protocol 14: name, parent, the
+      primary's id), and the replica follows each on a stream of its
+      own, logged in to that branch under the same slot name — a branch
+      has its own log, so its slots are its own
+      (`Primary::for_branch`, `replication-slots-b<id>`, removed with
+      the branch). A branch it lacks is made **empty** with a clock of
+      its own (`Engine::create_empty_branch`, `Op::Create`'s `empty`)
+      and seeded: the primary's branch began at its parent's last commit
+      *there*, and its timestamps must hold here, below the replica's
+      own main-branch clock. The seed records the primary's branch id
+      (`00 25 03`), so a branch dropped and made again under its name is
+      seeded anew; one dropped there is dropped here, children first.
+      The replica role and the lease end are shared by every branch's
+      engine (one registry), so a promotion opens them all; each
+      branch's history forks after its own last commit. Branch DDL on a
+      replica fails `25006`. `nc_catalog.replication` gains `branch`.
+      - Found on the way: a branch's engine started again in the same
+        process — every handle dropped, then the branch opened again —
+        took its clock from what opening the *store* recovered, not
+        from its last commit: a new commit could reuse a timestamp
+        (`a_branch_engine_started_again_keeps_its_clock`; the store now
+        gives the branch's applied meta, `Store::applied_meta`).  The
+        replica's restart test met it (a branch's seed record unread).
+      - Tests: `a_replica_follows_every_branch` (a branch made before
+        the seed and a branch's branch made while following, rows and
+        last commits equal, the parent kept, DDL and writes refused, a
+        drop followed, both ends' links, promoted and written) and
+        `a_replicas_branches_across_its_restart` (a branch written
+        meanwhile resumed, one made again under its name seeded anew).
+        Mutants killed: no `b` sent, the drop skipped, the empty
+        branch's clock at its parent's (first lived: the test's branch
+        lay above main's clock; main now runs ahead).
+      - Not done: a branch made on the primary costs the replica a
+        seed of the whole branch (its parent's keys at the fork, read
+        again); a mark in the parent's log under the commit lock would
+        let the replica fork locally — kept for when it matters.
+    - Left: a vote compares last commits, not (epoch, commit) as Raft's
+      (term, index) — safe, but a stale former primary may refuse a
+      candidate it should not.
 
 **Done when:** replicas follow the primary under load, a promotion loses no
 committed write in synchronous mode (crash and partition tests), and

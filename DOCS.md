@@ -1662,8 +1662,11 @@ which turns `wal_minimal` off: a fresh range written without the WAL
   from the store otherwise, so a promoted replica's first append finds
   them.  A demoted primary reopens its engine.  `nucleus_kv::Database::engine()`
   gives the engine to the server's replication.
-- **Not in the log, so not decoded:** branches (§M14.13); a replica
-  follows `main`.
+- **Each branch decoded on its own:** a branch (§M14.13) has its own
+  log, so its slots are its own (`replication-slots-b<id>` beside the
+  main branch's file); `Primary::for_branch` gives a branch's, made when
+  a replica first asks for it, and the main branch's stream tells of the
+  branches (`b`, §10).
 
 `tests/replication.rs` checks the decoded commits against what each
 transaction wrote. The workloads are random: big spilling transactions,
@@ -10037,6 +10040,22 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   replica makes those it lacks. A range that holds keys there already (a
   replica that followed before protocol 13) stays in its B+tree, said so
   in its log.
+- **Its branches** (§M17.5). A replica follows every branch of its
+  primary. The main branch's stream names them (`b`, protocol 14: name,
+  parent, id) at its start and when they change; the replica makes a
+  branch it lacks empty under its parent, its clock its own, and follows
+  it on a stream of its own — logged in to that branch, under the same
+  slot name — seeded like any replica, so its commits keep the primary's
+  timestamps (a branch's clock begins at its parent's last commit there,
+  not here). The seed records the primary's branch id (`00 25 03`): a
+  branch dropped on the primary is dropped here (its own branches first),
+  and one dropped and made again under its name meanwhile — another id —
+  is dropped and seeded anew. `CREATE`, `DROP` and `RESET BRANCH` fail
+  there with `25006`. Promoted, each branch's history forks after its
+  own last commit, its position gone, and its replica stops; the role is
+  the server's, so every branch takes writes at once. Each branch's link
+  is a row of `nc_catalog.replication` (its `branch` column); the
+  metrics and `nucleus cluster status` are the main branch's.
 - **What a replica does not do.** Its transactions only read, and a
   write fails with `25006` as on a PostgreSQL standby. It does not run
   what writes on its own: expiry, storage policies, stream trimming,
@@ -10051,7 +10070,7 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   applied, the last commit, the lag in commits and in seconds, the restart LSN, when it was
   last heard from, the error that stopped it (a slot dropped for the
   cap, too), the epoch, and the bytes of the log a slot holds
-  (`retained_bytes`).
+  (`retained_bytes`), and the branch (`branch`: `main`, or another's).
 - **The lag in seconds** (§M17.5 R7). On a primary, per slot: since
   the oldest commit its replica lacks was here — the primary notes its
   last commit at each heartbeat it sends, and when (PostgreSQL's
@@ -10600,6 +10619,11 @@ then on only these messages cross it:
   start and end as bytes and the engine's `u8`: 1 map, 2 LSM), after
   `Y` and at the stream's start, then before the first commit after
   they changed. The replica makes those it lacks.
+- **Branches** (version 14, §M17.5): `b`, on the main branch's stream
+  only, the database's other branches, parents before children (`u32`
+  count, then each name, its parent's name and its id there, `u32`,
+  never reused), at the stream's start and again when they change. The
+  replica follows each on a stream of its own, logged in to it.
 - **Heartbeats:** `h` comes after each batch of commits, and once a
   second when there are none. It carries the primary's last commit, its
   clock (µs since the Unix epoch), its epoch, and its other slots (`u32`
@@ -10763,10 +10787,11 @@ untyped literal would be).
 ## 11. Drivers (`drivers/`)
 
 **Rust:** `nucleus-client` (`crates/client`, no dependencies).
-It speaks protocol version 13: `Client::replicate(slot, start)` turns a
+It speaks protocol version 14: `Client::replicate(slot, start)` turns a
 connection into a replica's `ReplicationStream` (`receive`, `applied`),
 which the server's replicas use (§9 "Read replicas"; 13 adds the routes
-`r` to the stream); the other drivers need nothing of 11 or 13.
+`r` to the stream, 14 the branches `b`); the other drivers need nothing
+of 11, 13 or 14.
 `Client::connect(Config)` (defaults: `127.0.0.1:20035`, user, password and
 database `nucleus`), `execute(sql, params) -> Reply` (columns, rows,
 command, count), `rows(sql, params)`, `query(sql, params, Format)` for
