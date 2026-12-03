@@ -19,8 +19,8 @@ use std::io::{self, Read};
 /// documents (`O`); 10 waiting on a stream (`w`); 11 replication (`L`:
 /// the connection becomes a replica's stream, [`replication`]); 12 the
 /// server's role in `W` (a [`role`]) and the session's last commit in
-/// `R` (its commit token).
-pub const VERSION: u16 = 12;
+/// `R` (its commit token); 13 the routes of a replica's stream (`r`).
+pub const VERSION: u16 = 13;
 
 /// A server's role, in `W` from version 12 (PLAN.md §M17.5 R5).
 pub mod role {
@@ -110,6 +110,9 @@ pub mod kind {
     pub const COMMIT_PART: u8 = b'g';
     /// The primary is there: its last commit and its clock (server).
     pub const HEARTBEAT: u8 = b'h';
+    /// The store's routes, before the commits that write into them
+    /// (server, from version 13).
+    pub const ROUTES: u8 = b'r';
     /// What the replica has applied and made durable (client).
     pub const APPLIED: u8 = b'p';
     /// A cluster member asks for a vote (version 11, §M17.5 R4c).
@@ -905,6 +908,11 @@ pub mod cluster {
 ///   there are none): the primary's last commit (`u64`) and its clock (µs
 ///   since the Unix epoch, `u64`).  The replica answers each with a `p`;
 ///   the primary sends at most a few more before reading the answers.
+/// - `r` (server, from version 13): the primary's routes — ranges of
+///   store keys given an engine of their own (§M14.28) — before a seed's
+///   keys and before the first commit after one is made: a `u32` count,
+///   then each start, end (bytes) and engine (`u8`).  They are made out
+///   of the log, so a replica makes them as told.
 /// - `p` (client): the restart LSN and the timestamp of the last commit
 ///   applied and durable there: the primary holds its log from that LSN.
 /// - An error (`E`) ends the stream; so does closing the connection.
@@ -970,6 +978,9 @@ pub mod replication {
         },
         /// Writes of the commit to come (before its [`Message::Commit`]).
         CommitPart(Vec<Write>),
+        /// The primary's routes: each range of store keys `[start, end)`
+        /// and its engine's code.
+        Routes(Vec<(Vec<u8>, Vec<u8>, u8)>),
         /// The primary's last commit and clock.
         Heartbeat {
             /// Its last commit.
@@ -1107,6 +1118,15 @@ pub mod replication {
                 put_writes(&mut out, writes);
                 kind::COMMIT_PART
             }
+            Message::Routes(routes) => {
+                put::u32(&mut out, routes.len() as u32);
+                for (start, end, engine) in routes {
+                    put::bytes(&mut out, start);
+                    put::bytes(&mut out, end);
+                    out.push(*engine);
+                }
+                kind::ROUTES
+            }
             Message::Heartbeat {
                 ts,
                 now,
@@ -1164,6 +1184,16 @@ pub mod replication {
                 }
             }
             kind::COMMIT_PART => Message::CommitPart(writes(&mut r)?),
+            kind::ROUTES => {
+                let n = r.u32()? as usize;
+                let mut routes = Vec::with_capacity(n.min(1 << 10));
+                for _ in 0..n {
+                    let start = r.bytes()?.to_vec();
+                    let end = r.bytes()?.to_vec();
+                    routes.push((start, end, r.u8()?));
+                }
+                Message::Routes(routes)
+            }
             kind::HEARTBEAT => {
                 let ts = r.u64()?;
                 let now = r.u64()?;
@@ -1231,6 +1261,11 @@ pub mod replication {
                     writes: vec![(b"a".to_vec(), Some(b"x".to_vec())), (b"b".to_vec(), None)],
                 },
                 Message::CommitPart(vec![(b"c".to_vec(), None)]),
+                Message::Routes(vec![
+                    (b"k".to_vec(), b"l".to_vec(), 2),
+                    (vec![], vec![0], 1),
+                ]),
+                Message::Routes(vec![]),
                 Message::Heartbeat {
                     ts: 8,
                     now: 12,

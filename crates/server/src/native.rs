@@ -463,7 +463,7 @@ fn serve(
                         s.set_read_timeout(Some(primary.timeout()))?;
                         s.set_write_timeout(Some(primary.timeout()))?;
                     }
-                    let r = primary.serve(&body, &mut input, &mut out, peer);
+                    let r = primary.serve(&body, version, &mut input, &mut out, peer);
                     log("replication", "a replica went");
                     return r;
                 }

@@ -217,14 +217,16 @@ pub enum EngineKind {
 }
 
 impl EngineKind {
-    fn code(self) -> u8 {
+    /// Its number, as a route is saved (and sent to a replica).
+    pub fn code(self) -> u8 {
         match self {
             EngineKind::Map => 1,
             EngineKind::Lsm => 2,
         }
     }
 
-    fn from_code(c: u8) -> Option<Self> {
+    /// The kind of number `c` ([`code`](Self::code)).
+    pub fn from_code(c: u8) -> Option<Self> {
         match c {
             1 => Some(EngineKind::Map),
             2 => Some(EngineKind::Lsm),

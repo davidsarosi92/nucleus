@@ -10,6 +10,8 @@
   `nucleus_cluster_*`); alert rules in `docs/alerts/replication.yml`.
   `--replication-timeout <s>`: a replica's stream silent that long is cut;
   `--peer-tls-ca <file>`: the members reach each other over TLS.
+- A replica keeps a table of the LSM engine in its LSM tree too: the
+  primary sends its routes in the stream (protocol 13, PLAN.md §M17.5).
 - `--rejoin` (with `--cluster`): a primary a newer epoch replaced exits
   (75); started again, it sets its directory aside
   (`<dir>.forked-<epoch>`) and follows the new primary, seeded anew

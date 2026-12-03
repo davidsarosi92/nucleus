@@ -10016,6 +10016,13 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   commit at a time fell behind a primary whose concurrent commits share
   theirs (`bench/replication.py`: a synchronous commit 2.28 → 0.32 ms,
   the lag under eight writers 26,000 commits → 6).
+- **Its engines** (§M17.5 R7). A table of the LSM engine (§M14.28) is
+  one on a replica too: the primary's routes — ranges given an engine,
+  made out of the log — come in the stream (`r`, protocol 13) before the
+  seed's keys and before the first commit after one is made, and the
+  replica makes those it lacks. A range that holds keys there already (a
+  replica that followed before protocol 13) stays in its B+tree, said so
+  in its log.
 - **What a replica does not do.** Its transactions only read, and a
   write fails with `25006` as on a PostgreSQL standby. It does not run
   what writes on its own: expiry, storage policies, stream trimming,
@@ -10574,6 +10581,11 @@ then on only these messages cross it:
   writes (`u32` count, then each key, `u8` 1 and the value or 0 for a
   delete). A large commit's writes come first in `g` parts of about
   4 MiB (the count and writes alone), so no frame holds it whole.
+- **Routes** (version 13, §M17.5 R7): `r` the primary's ranges of store
+  keys given an engine of their own (§M14.28; `u32` count, then each
+  start and end as bytes and the engine's `u8`: 1 map, 2 LSM), after
+  `Y` and at the stream's start, then before the first commit after
+  they changed. The replica makes those it lacks.
 - **Heartbeats:** `h` comes after each batch of commits, and once a
   second when there are none. It carries the primary's last commit, its
   clock (µs since the Unix epoch), its epoch, and its other slots (`u32`
@@ -10737,10 +10749,10 @@ untyped literal would be).
 ## 11. Drivers (`drivers/`)
 
 **Rust:** `nucleus-client` (`crates/client`, no dependencies).
-It speaks protocol version 11: `Client::replicate(slot, start)` turns a
+It speaks protocol version 13: `Client::replicate(slot, start)` turns a
 connection into a replica's `ReplicationStream` (`receive`, `applied`),
-which the server's replicas use (§9 "Read replicas"); the other drivers
-speak 10, which needs nothing of 11.
+which the server's replicas use (§9 "Read replicas"; 13 adds the routes
+`r` to the stream); the other drivers need nothing of 11 or 13.
 `Client::connect(Config)` (defaults: `127.0.0.1:20035`, user, password and
 database `nucleus`), `execute(sql, params) -> Reply` (columns, rows,
 command, count), `rows(sql, params)`, `query(sql, params, Format)` for

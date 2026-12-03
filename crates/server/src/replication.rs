@@ -645,11 +645,12 @@ impl Primary {
         }
     }
 
-    /// Serves a replica on a connection that asked with `L` (`body`):
-    /// until it goes, or the stream fails.
+    /// Serves a replica on a connection that asked with `L` (`body`), in
+    /// protocol `version`: until it goes, or the stream fails.
     pub fn serve<R, W>(
         self: &Arc<Self>,
         body: &[u8],
+        version: u16,
         input: &mut BufReader<R>,
         out: &mut W,
         peer: Option<IpAddr>,
@@ -689,7 +690,7 @@ impl Primary {
                 return out.flush();
             }
         };
-        let r = self.stream(&name, id, new, start, input, out);
+        let r = self.stream(&name, id, new, start, version, input, out);
         self.release(&name);
         r
     }
@@ -706,12 +707,14 @@ impl Primary {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream<R, W>(
         self: &Arc<Self>,
         name: &str,
         id: u64,
         new: bool,
         start: Start,
+        version: u16,
         input: &mut BufReader<R>,
         out: &mut W,
     ) -> io::Result<()>
@@ -751,7 +754,7 @@ impl Primary {
                     }
                     self.save(&mut slots)?;
                 }
-                self.seed(s, l, epoch_of(&ours), out)?;
+                self.seed(s, l, epoch_of(&ours), version, out)?;
                 engine.read_commits(l, s)
             }
             Start::Resume {
@@ -884,6 +887,15 @@ impl Primary {
         // the next.  One thread: the connection may be TLS.
         let mut unanswered = 0;
         let mut quiet_since = Instant::now();
+        // The routes, before the commits that write into them: sent at
+        // the start, and again when they changed (§M14.28's engines,
+        // made out of the log).
+        let routes_sent = version >= ROUTES_VERSION;
+        let mut routes = routes_of(engine).map_err(io::Error::other)?;
+        if routes_sent {
+            let (k, b) = wire::encode(&Message::Routes(routes.clone()));
+            out.write_all(&frame(k, &b))?;
+        }
         loop {
             // With answers due, a look for more commits without waiting:
             // when there are none, the answers are read at once (a
@@ -901,6 +913,14 @@ impl Primary {
                 }
             };
             let sent = !reads.is_empty();
+            if sent && routes_sent {
+                let now = routes_of(engine).map_err(io::Error::other)?;
+                if now != routes {
+                    let (k, b) = wire::encode(&Message::Routes(now.clone()));
+                    out.write_all(&frame(k, &b))?;
+                    routes = now;
+                }
+            }
             for r in reads {
                 self.send_commit(name, r, out)?;
             }
@@ -994,7 +1014,14 @@ impl Primary {
     }
 
     /// The snapshot of `s` as a seed (`Y`, `y`…, `Z`).
-    fn seed<W: Write>(&self, s: Timestamp, l: u64, epoch: u64, out: &mut W) -> io::Result<()> {
+    fn seed<W: Write>(
+        &self,
+        s: Timestamp,
+        l: u64,
+        epoch: u64,
+        version: u16,
+        out: &mut W,
+    ) -> io::Result<()> {
         let engine = self.db.engine();
         let to_io = |e: nucleus_txn::Error| io::Error::other(e.to_string());
         let (k, b) = wire::encode(&Message::Seed {
@@ -1004,6 +1031,12 @@ impl Primary {
             epoch,
         });
         out.write_all(&frame(k, &b))?;
+        // Its routes before its keys: made out of the log (§M14.28).
+        if version >= ROUTES_VERSION {
+            let routes = routes_of(engine).map_err(io::Error::other)?;
+            let (k, b) = wire::encode(&Message::Routes(routes));
+            out.write_all(&frame(k, &b))?;
+        }
         let txn = engine.begin_seed(s).map_err(to_io)?;
         let mut pairs = Vec::new();
         let mut bytes = 0;
@@ -1154,6 +1187,48 @@ fn read_position(v: &[u8]) -> Option<(u64, u64, String)> {
 
 fn client_error(e: nucleus_client::Error) -> String {
     e.to_string()
+}
+
+/// The protocol version from which the stream carries routes (`r`).
+const ROUTES_VERSION: u16 = 13;
+
+/// The store's routes as the stream sends them.
+fn routes_of(engine: &nucleus_txn::Engine) -> Result<Vec<(Vec<u8>, Vec<u8>, u8)>, String> {
+    Ok(engine
+        .routes()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(s, e, k)| (s, e, k.code()))
+        .collect())
+}
+
+/// Makes the routes a primary sent that are not here (§M14.28's engines
+/// on a replica, §M17.5 R7).  One whose range holds something already —
+/// a replica that followed before routes were sent — stays in the
+/// B+tree, said so once.
+fn make_routes(db: &Database, routes: &[(Vec<u8>, Vec<u8>, u8)]) -> Result<(), String> {
+    let engine = db.engine();
+    let here = engine.routes().map_err(|e| e.to_string())?;
+    for (start, end, code) in routes {
+        if here.iter().any(|(s, e, _)| s == start && e == end) {
+            continue;
+        }
+        let Some(kind) = nucleus_txn::EngineKind::from_code(*code) else {
+            return Err(format!(
+                "the primary sent a route of an unknown engine ({code})"
+            ));
+        };
+        if !engine
+            .add_route(start, end, kind)
+            .map_err(|e| e.to_string())?
+        {
+            crate::log!(
+                "nucleus: replica: a route of the primary's ({kind:?}) holds keys here already: \
+                 they stay in the B+tree"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Whether `db` is a replica's not promoted: it keeps its place in its
@@ -1380,6 +1455,7 @@ impl Replica {
         let mut t = engine.begin_replicated();
         loop {
             match stream.receive().map_err(client_error)? {
+                Message::Routes(routes) => make_routes(&self.db, &routes)?,
                 Message::SeedKeys(pairs) => {
                     for (k, v) in pairs {
                         t.put(&k, &v).map_err(|e| e.to_string())?;
@@ -1586,6 +1662,7 @@ impl Replica {
             let m = stream.receive().map_err(client_error)?;
             let heard = micros(SystemTime::now());
             match m {
+                Message::Routes(routes) => make_routes(&self.db, &routes)?,
                 Message::CommitPart(writes) => {
                     if open.is_none() {
                         open_lsn = engine.log_span().1;

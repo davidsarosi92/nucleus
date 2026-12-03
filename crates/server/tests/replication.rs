@@ -382,6 +382,61 @@ fn a_replicas_live_queries_and_past_snapshots() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A table of the LSM engine on a replica (§M17.5 R2's, done in R7): its
+/// route is made out of the log, so the primary sends its routes — at
+/// the seed and before the commits that write into a new one — and the
+/// replica keeps such a table in the LSM tree too, not its B+tree.
+#[test]
+fn a_replica_keeps_lsm_tables_in_the_lsm_tree() {
+    let lsm = |db: &Database| {
+        db.engine()
+            .routes()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.2 == nucleus_txn::EngineKind::Lsm)
+            .count()
+    };
+    let d = dir("lsm");
+    let (addr, pdb, _p) = primary(&d.join("p"));
+    let mut ps = session(&pdb);
+    ps.execute("CREATE TABLE a (id bigint PRIMARY KEY, v text) WITH (engine = lsm)")
+        .unwrap();
+    ps.execute("INSERT INTO a SELECT g, 'a' FROM generate_series(1, 100) g")
+        .unwrap();
+    assert_eq!(lsm(&pdb), 1);
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let (r, f) = following(&rdb, addr, "r");
+    assert_eq!(lsm(&rdb), 1, "the seed's route");
+    // A table made while it follows.
+    ps.execute("CREATE TABLE b (id bigint PRIMARY KEY, v text) WITH (engine = lsm)")
+        .unwrap();
+    ps.execute("INSERT INTO b SELECT g, 'b' FROM generate_series(1, 50) g")
+        .unwrap();
+    let last = token(&mut ps);
+    let mut rs = session(&rdb);
+    assert_eq!(
+        one(&mut rs, &format!("SELECT nc_wait_commit({last}, 10000)")),
+        nucleus_sql::types::Value::Bool(true)
+    );
+    assert_eq!(lsm(&rdb), 2, "the route of a table made meanwhile");
+    assert_eq!(
+        pdb.engine().routes().unwrap(),
+        rdb.engine().routes().unwrap()
+    );
+    assert_eq!(
+        one(
+            &mut rs,
+            "SELECT (SELECT count(*) FROM a) + (SELECT count(*) FROM b)"
+        ),
+        nucleus_sql::types::Value::Int(150)
+    );
+    r.stop();
+    f.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Synchronous replication and commit tokens (§M17.5 R3): with no replica
 /// a commit waits, unseen; a replica seeded meanwhile lets it go, and from
 /// then on each commit returns with the replica having it.  And without:

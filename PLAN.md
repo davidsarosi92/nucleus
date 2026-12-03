@@ -17226,9 +17226,13 @@ simpler than per-range Raft (§M19), which later replaces it.
       the oldest commit its replica lacks was here (noted at each
       heartbeat sent, the `LagTracker`), on a replica since its primary
       had it (the heartbeats' clock).
+    - **R2's LSM routes**: a replica's LSM tables were B+tree tables.
+      The routes (made out of the log) now come in the stream (`r`,
+      protocol 13): at the seed and before the commits after one is
+      made; `a_replica_keeps_lsm_tables_in_the_lsm_tree` (the stream's
+      sending mutated away: it fails).
     - Left: the decoder's memory for a huge transaction (R2's reorder
-      buffer, its own step); the LSM routes and branches on a replica
-      (R2); a vote compares last commits, not (epoch, commit) as Raft's
+      buffer, its own step); branches on a replica (R2); a vote compares last commits, not (epoch, commit) as Raft's
       (term, index) — safe, but a stale former primary may refuse a
       candidate it should not.
 

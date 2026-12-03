@@ -1446,6 +1446,31 @@ impl Engine {
         ))
     }
 
+    /// The store's routes (§M14.28 L1): each range of store keys given
+    /// an engine of its own, `[start, end)`, and its kind.  A replica is
+    /// given its primary's (§M17.5): they are made out of the log.
+    pub fn routes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>, EngineKind)>> {
+        Ok(self
+            .inner
+            .store
+            .routes()?
+            .into_iter()
+            .map(|r| (r.start, r.end, r.kind))
+            .collect())
+    }
+
+    /// Routes the store keys `[start, end)` to a new engine of `kind`, as
+    /// [`routes`](Self::routes) gives them: false, nothing done, if the
+    /// range holds a version or meets another route (a replica given its
+    /// primary's routes, §M17.5).
+    pub fn add_route(&self, start: &[u8], end: &[u8], kind: EngineKind) -> Result<bool> {
+        Ok(self
+            .inner
+            .store
+            .add_engine_if_free(start, end, kind)?
+            .is_some())
+    }
+
     /// Returns once every commit logged so far is durable
     /// ([`Transaction::commit_replicated_lazy`]'s too): one sync for all.
     pub fn sync_log(&self) -> Result<()> {
