@@ -10,6 +10,17 @@
   `nucleus_cluster_*`); alert rules in `docs/alerts/replication.yml`.
   `--replication-timeout <s>`: a replica's stream silent that long is cut;
   `--peer-tls-ca <file>`: the members reach each other over TLS.
+- `--rejoin` (with `--cluster`): a primary a newer epoch replaced exits
+  (75); started again, it sets its directory aside
+  (`<dir>.forked-<epoch>`) and follows the new primary, seeded anew
+  (PLAN.md §M17.5 R7).  A primary's lease ends in its database: past it no
+  commit, even with the lease's thread held back; a primary without its
+  lease asks again only after two leases, and a member votes only for a
+  candidate with every commit it has (a primary voted for any: answered
+  commits could be lost).  `AS OF` on a replica before its seed is
+  `72000` (it read an empty database).  A replica makes its applied
+  commits durable once a batch (a synchronous commit 2.28 → 0.32 ms), and
+  its lag in seconds is measured without `--history`.
 - `nucleus server --console [addr]`: the web console (the `console` module).
 - `:memory:` for `nucleus sql` and `nucleus kv`: a database in the process.
 - `nucleus init`: given no password, makes one and shows it once; says how

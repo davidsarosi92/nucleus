@@ -97,7 +97,8 @@ usage:
                       [--restore-test-every <duration> [--restore-test-dir <dir>]]]
                      [--replication [--sync-replicas <k>] [--max-slot-log <MiB>]
                       [--replication-timeout <s>]] [--peer-tls-ca <file>]
-                     [--cluster <name>@<host:port>,… [--member <name>] [--lease <ms>]]
+                     [--cluster <name>@<host:port>,… [--member <name>] [--lease <ms>]
+                      [--rejoin]]
                      [--replica-of <host:port> [--replica-slot <name>]
                       [--replica-user <name>] [--replica-password <pw> (or
                       NUCLEUS_REPLICA_PASSWORD)]]
@@ -220,7 +221,11 @@ usage:
                                     writes while a majority grants its
                                     lease (default 5000 ms), a replica
                                     whose primary is silent is elected
-                                    and promoted;
+                                    and promoted; --rejoin: a primary
+                                    replaced exits (75), and started
+                                    again sets its directory aside
+                                    (<dir>.forked-<epoch>) and follows
+                                    the new primary, seeded anew;
                                     --replica-of makes this server a
                                     read-only replica of that primary:
                                     a new directory seeded from its

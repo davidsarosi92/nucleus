@@ -6,10 +6,9 @@
 //! lease again.  Under load, no answered commit is lost, and the other
 //! replica follows the new primary.
 
-use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +22,8 @@ struct Proxy {
     addr: SocketAddr,
     cut: Arc<AtomicBool>,
     live: Arc<Mutex<Vec<TcpStream>>>,
+    /// How late each chunk passes, in ms (R7's chaos).
+    delay: Arc<AtomicU64>,
 }
 
 impl Proxy {
@@ -31,7 +32,8 @@ impl Proxy {
         let addr = listener.local_addr().unwrap();
         let cut = Arc::new(AtomicBool::new(false));
         let live: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
-        let (c, l) = (Arc::clone(&cut), Arc::clone(&live));
+        let delay = Arc::new(AtomicU64::new(0));
+        let (c, l, late) = (Arc::clone(&cut), Arc::clone(&live), Arc::clone(&delay));
         std::thread::spawn(move || {
             for inbound in listener.incoming() {
                 let Ok(inbound) = inbound else { continue };
@@ -49,15 +51,34 @@ impl Proxy {
                     (inbound.try_clone().unwrap(), outbound.try_clone().unwrap()),
                     (outbound, inbound),
                 ] {
+                    let late = Arc::clone(&late);
                     std::thread::spawn(move || {
-                        let _ = io::copy(&mut from, &mut to);
+                        use std::io::{Read, Write};
+                        let mut buf = [0u8; 16 << 10];
+                        while let Ok(n) = from.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            let ms = late.load(Ordering::Acquire);
+                            if ms > 0 {
+                                std::thread::sleep(Duration::from_millis(ms));
+                            }
+                            if to.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
                         let _ = to.shutdown(Shutdown::Both);
                         let _ = from.shutdown(Shutdown::Both);
                     });
                 }
             }
         });
-        Self { addr, cut, live }
+        Self {
+            addr,
+            cut,
+            live,
+            delay,
+        }
     }
 
     fn set_cut(&self, cut: bool) {
@@ -83,6 +104,8 @@ fn open(d: &Path) -> Database {
         Options {
             replication: true,
             wal_segment_bytes: 1 << 20,
+            // (The chaos tests read the replicas' snapshots again.)
+            history_time: Duration::from_secs(3600),
             ..Options::default()
         },
     )
@@ -401,6 +424,463 @@ impl Cluster {
 }
 
 const PRW: [Role; 3] = [Role::Primary, Role::Replica, Role::Witness];
+
+impl Cluster {
+    /// Cuts (or heals) `i`'s way to `j` only: what `i` sends `j`, and its
+    /// answers, go no more; `j`'s way to `i` stays.
+    fn cut_way(&self, i: usize, j: usize, cut: bool) {
+        self.proxies[i][j].as_ref().unwrap().set_cut(cut);
+    }
+
+    /// Makes every way to and from `i` late by `ms` a chunk.
+    fn delay(&self, i: usize, ms: u64) {
+        for j in (0..self.nodes.len()).filter(|&j| j != i) {
+            for p in [&self.proxies[i][j], &self.proxies[j][i]] {
+                p.as_ref().unwrap().delay.store(ms, Ordering::Release);
+            }
+        }
+    }
+
+    /// Heals every way, none late.
+    fn heal(&self) {
+        for row in &self.proxies {
+            for p in row.iter().flatten() {
+                p.set_cut(false);
+                p.delay.store(0, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// The ids `db` had at commit `n` (`BEGIN … AS OF COMMIT`).
+fn ids_at(db: &Database, n: u64) -> Result<std::collections::BTreeSet<i64>, String> {
+    let kv: Arc<dyn Kv> = Arc::new(db.clone());
+    let mut s = nucleus_sql::Session::new(kv);
+    s.execute(&format!("BEGIN READ ONLY AS OF COMMIT {n}"))
+        .map_err(|e| e.code.to_string())?;
+    let out = s
+        .execute("SELECT id FROM t")
+        .map_err(|e| e.code.to_string())?;
+    s.execute("COMMIT").map_err(|e| e.code.to_string())?;
+    match out.into_iter().last() {
+        Some(nucleus_sql::Output::Rows { rows, .. }) => Ok(rows
+            .iter()
+            .map(|r| r[0].render().parse().unwrap())
+            .collect()),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+/// A database's epochs, the first (0, from the start) included.
+fn history(db: &Database) -> Vec<(u64, u64)> {
+    let mut h = nucleus_server::replication::epochs(db).unwrap();
+    if h.first().is_none_or(|e| e.0 != 0) {
+        h.insert(0, (0, 0));
+    }
+    h
+}
+
+/// One chaos run (§M17.5 R7): writers on whichever member takes writes,
+/// each commit waiting for one replica; meanwhile, chosen by `seed`,
+/// members cut off, ways cut one way, made late, connections reset, a
+/// member's rounds held back (a process paused). Then healed: one member
+/// takes writes, every commit answered is on it, the replicas following
+/// it have its snapshots, and never did two take writes at once.
+fn chaos(seed: u64, roles: &[Role]) {
+    use nucleus_platform::{Rng, SplitMix64};
+    let rng = SplitMix64::new(seed);
+    let pick = |n: u64| rng.next_u64() % n;
+    eprintln!("chaos seed {seed:#x}: {} members", roles.len());
+    let shape: String = roles
+        .iter()
+        .map(|r| match r {
+            Role::Primary => 'p',
+            Role::Replica => 'r',
+            Role::Witness => 'w',
+        })
+        .collect();
+    let c = Cluster::new(&format!("chaos-{shape}-{seed:x}"), roles, 1);
+    let lease = c.lease;
+    let n = roles.len();
+    let data: Vec<usize> = (0..n).filter(|&i| roles[i] != Role::Witness).collect();
+    let alone = c.watch();
+    let answered: Arc<Mutex<Vec<i64>>> = Arc::default();
+    let (stop, released) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let writers: Vec<_> = (0..3i64)
+        .map(|w| {
+            let dbs: Vec<Database> = data.iter().map(|&i| c.db(i).clone()).collect();
+            let (answered, stop, released) = (
+                Arc::clone(&answered),
+                Arc::clone(&stop),
+                Arc::clone(&released),
+            );
+            std::thread::spawn(move || {
+                let mut sessions: Vec<nucleus_sql::Session> = dbs
+                    .iter()
+                    .map(|db| {
+                        let kv: Arc<dyn Kv> = Arc::new(db.clone());
+                        nucleus_sql::Session::new(kv)
+                    })
+                    .collect();
+                let mut id = 1_000_000 * (w + 1);
+                let mut at = 0;
+                while !stop.load(Ordering::Acquire) {
+                    id += 1;
+                    let s = &mut sessions[at % dbs.len()];
+                    match s.execute(&format!("INSERT INTO t VALUES ({id}, 'w')")) {
+                        Ok(_) if !released.load(Ordering::Acquire) => {
+                            answered.lock().unwrap().push(id);
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            // Elsewhere next (25006: not the primary).
+                            at += 1;
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    // The replicas' snapshots, read as they follow (on a replica, at the
+    // commit it applied last: SQL's AS OF there, R2's): each must be
+    // one the primary had — checked at the end against the last
+    // primary's, at that commit, if it is in its history.
+    type Sample = (usize, u64, u64, std::collections::BTreeSet<i64>);
+    let samples: Arc<Mutex<Vec<Sample>>> = Arc::default();
+    let sampler = {
+        let followers: Vec<(usize, Database, Arc<Replica>)> = data
+            .iter()
+            .filter_map(|&i| {
+                c.nodes[i]
+                    .r
+                    .as_ref()
+                    .map(|r| (i, c.db(i).clone(), Arc::clone(r)))
+            })
+            .collect();
+        let (samples, stop) = (Arc::clone(&samples), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                for (i, db, r) in &followers {
+                    let st = r.state();
+                    if st.promoted.is_some() || st.applied == 0 {
+                        continue;
+                    }
+                    let epoch = history(db).last().unwrap().0;
+                    let Ok(got) = ids_at(db, st.applied) else {
+                        continue;
+                    };
+                    if history(db).last().unwrap().0 == epoch && r.state().promoted.is_none() {
+                        samples.lock().unwrap().push((*i, epoch, st.applied, got));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let mut done = Vec::new();
+    for _ in 0..16 {
+        let i = pick(n as u64) as usize;
+        let j = (i + 1 + pick(n as u64 - 1) as usize) % n;
+        match pick(6) {
+            0 => {
+                c.isolate(i, true);
+                done.push(format!("isolate m{i}"));
+            }
+            1 => {
+                c.cut_way(i, j, true);
+                done.push(format!("cut m{i}→m{j}"));
+            }
+            2 => {
+                let ms = 20 + pick(300);
+                c.delay(i, ms);
+                done.push(format!("m{i} late {ms} ms"));
+            }
+            3 => {
+                c.cut(&[(i, j)], true);
+                c.cut(&[(i, j)], false);
+                done.push(format!("reset m{i}–m{j}"));
+            }
+            4 => {
+                let d = lease.mul_f64(0.5 + pick(250) as f64 / 100.0);
+                c.m(i).stall(d);
+                done.push(format!("m{i} paused {d:?}"));
+            }
+            _ => {
+                c.heal();
+                done.push("healed".into());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200 + pick(1000)));
+    }
+    c.heal();
+    // Settled: one member takes writes, the others following it caught up
+    // (a commit there answered: a replica has it).
+    let started = Instant::now();
+    let state = |c: &Cluster| {
+        c.nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                format!(
+                    "m{i}: {:?} writes {} last {} replica {:?} slots {:?}",
+                    n.m.status(),
+                    writes(&n.db),
+                    u64::from(n.db.engine().last_commit()),
+                    n.r.as_ref().map(|r| r.state()),
+                    n.p.as_ref().map(|p| p.slots())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut probe: Option<(usize, std::thread::JoinHandle<bool>)> = None;
+    let primary = loop {
+        let w = c.writing();
+        if let [p] = w[..] {
+            if probe.as_ref().is_none_or(|(q, _)| *q != p) {
+                let db = c.db(p).clone();
+                probe = Some((
+                    p,
+                    std::thread::spawn(move || {
+                        sql(
+                            &db,
+                            "INSERT INTO t VALUES (-1, 'settled') ON CONFLICT DO NOTHING",
+                        )
+                        .is_ok()
+                    }),
+                ));
+            }
+            // (No replica to have it — the only one was the old primary,
+            // which does not follow again by itself — and it waits: as
+            // synchronous replication does with too few replicas.)
+            let none_to_follow = data.iter().filter(|&&i| i != p).all(|&i| {
+                c.nodes[i]
+                    .r
+                    .as_ref()
+                    .is_none_or(|r| r.state().promoted.is_some())
+            });
+            let answered = none_to_follow
+                || probe
+                    .as_ref()
+                    .is_some_and(|(q, h)| *q == p && h.is_finished());
+            let last = u64::from(c.db(p).engine().last_commit());
+            let following = data.iter().filter(|&&i| i != p).all(|&i| {
+                c.nodes[i]
+                    .r
+                    .as_ref()
+                    .is_none_or(|r| !r.state().connected || r.state().applied >= last)
+            });
+            if following && answered {
+                break p;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "seed {seed:#x}: not settled (writing {w:?}) after {done:?}\n{}",
+            state(&c)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    released.store(true, Ordering::Release);
+    stop.store(true, Ordering::Release);
+    for &i in &data {
+        // (Commits still waiting: on a member that lost its lease, or on
+        // the primary with no replica; nobody was answered for them.)
+        c.db(i).engine().require_replicas(false);
+    }
+    for w in writers {
+        w.join().unwrap();
+    }
+    sampler.join().unwrap();
+    let answered = answered.lock().unwrap().clone();
+    let there = ids(c.db(primary));
+    // Every replica's snapshot in the last primary's history was one it had.
+    let h = history(c.db(primary));
+    let samples = std::mem::take(&mut *samples.lock().unwrap());
+    let mut checked = 0;
+    for (i, epoch, n, got) in &samples {
+        let Some(at) = h.iter().position(|e| e.0 == *epoch) else {
+            continue;
+        };
+        if h.get(at + 1).is_some_and(|next| *n > next.1) {
+            // Past where the history it was in forked from the last's.
+            continue;
+        }
+        let want = ids_at(c.db(primary), *n).unwrap();
+        assert!(
+            *got == want,
+            "seed {seed:#x}: m{i}'s snapshot at commit {n} (epoch {epoch}) is none m{primary} had: \
+             {} ids there, {} on m{primary} at that commit\nafter {done:?}",
+            got.len(),
+            want.len()
+        );
+        checked += 1;
+    }
+    assert!(
+        checked > 0,
+        "seed {seed:#x}: none of {} snapshots checked",
+        samples.len()
+    );
+    let lost: Vec<_> = answered.iter().filter(|id| !there.contains(id)).collect();
+    assert!(
+        lost.is_empty(),
+        "seed {seed:#x}: {} of {} answered commits lost on m{primary}: {lost:?}\nafter {done:?}",
+        lost.len(),
+        answered.len()
+    );
+    // The replicas following it: its snapshots.
+    let last = u64::from(c.db(primary).engine().last_commit());
+    for &i in data.iter().filter(|&&i| i != primary) {
+        if let Some(r) = &c.nodes[i].r
+            && r.state().connected
+            && r.state().promoted.is_none()
+        {
+            wait("a replica caught up", || r.state().applied >= last);
+            assert_eq!(ids(c.db(i)), there, "seed {seed:#x}: m{i} after {done:?}");
+        }
+    }
+    assert!(
+        alone(),
+        "seed {seed:#x}: two members took writes at once, after {done:?}"
+    );
+    eprintln!(
+        "seed {seed:#x}: {} answered, {checked} of {} replica snapshots checked, m{primary} \
+         primary at the end, after {done:?}",
+        answered.len(),
+        samples.len()
+    );
+    c.end();
+}
+
+/// Chaos on a primary and two replicas (§M17.5 R7); more seeds with
+/// `NUCLEUS_SIM_CASES`, one with `NUCLEUS_SEED`.
+#[test]
+fn chaos_loses_no_answered_commit() {
+    nucleus_platform::harness::run("cluster chaos prr", 1, |seed| {
+        chaos(seed, &[Role::Primary, Role::Replica, Role::Replica])
+    });
+}
+
+/// Chaos on four members: a primary, two replicas and a witness (a
+/// majority of three).
+#[test]
+fn chaos_on_four_members_loses_no_answered_commit() {
+    nucleus_platform::harness::run("cluster chaos prrw", 1, |seed| {
+        chaos(
+            seed,
+            &[Role::Primary, Role::Replica, Role::Replica, Role::Witness],
+        )
+    });
+}
+
+/// Chaos on a primary, a replica and a witness.
+#[test]
+fn chaos_with_a_witness_loses_no_answered_commit() {
+    nucleus_platform::harness::run("cluster chaos prw", 1, |seed| chaos(seed, &PRW));
+}
+
+/// A primary's lease thread held back (a process paused, its sessions
+/// going on) past the lease, cut off meanwhile: its writes end with the
+/// lease — sessions read only, a transaction begun before refused at its
+/// commit — though the thread that would step it down has not run; the
+/// replica elected is the only one taking writes (a chaos seed found two).
+#[test]
+fn a_paused_primary_takes_no_writes_past_its_lease() {
+    let c = Cluster::new("paused", &PRW, 0);
+    let lease = c.lease;
+    let alone = c.watch();
+    let kv: Arc<dyn Kv> = Arc::new(c.db(0).clone());
+    let mut begun = nucleus_sql::Session::new(kv);
+    begun.execute("BEGIN").unwrap();
+    begun
+        .execute("INSERT INTO t VALUES (500, 'begun')")
+        .unwrap();
+    c.m(0).stall(lease * 6);
+    c.isolate(0, true);
+    std::thread::sleep(lease * 2);
+    assert!(!writes(c.db(0)), "a paused primary writing past its lease");
+    assert_eq!(
+        sql(c.db(0), "INSERT INTO t VALUES (501, 'p')").unwrap_err(),
+        "25006"
+    );
+    let e = begun.execute("COMMIT").unwrap_err();
+    assert_eq!(e.code.to_string(), "25006");
+    wait("the replica elected", || writes(c.db(1)));
+    assert!(!ids(c.db(1)).contains(&500));
+    assert_eq!(c.writing(), [1]);
+    assert!(alone(), "two members took writes at once");
+    c.isolate(0, false);
+    c.end();
+}
+
+/// Four members, the primary cut off from all but one replica (§M17.5
+/// R7, left from R4d): it loses its lease (two of four), and the replica
+/// still reaching it must not go on hearing a primary from the leases it
+/// grants — a primary without its lease asks again only after a while
+/// (Raft's CheckQuorum steps such a leader down) — so a replica is
+/// elected by the other three.
+#[test]
+fn a_primary_reaching_one_member_keeps_no_election_back() {
+    let c = Cluster::new(
+        "one-way",
+        &[Role::Primary, Role::Replica, Role::Replica, Role::Witness],
+        0,
+    );
+    let alone = c.watch();
+    c.cut(&[(0, 2), (0, 3)], true);
+    wait("the primary's lease lost", || !writes(c.db(0)));
+    let started = Instant::now();
+    wait("a replica elected", || writes(c.db(1)) || writes(c.db(2)));
+    eprintln!(
+        "elected after {:?} (lease {:?})",
+        started.elapsed(),
+        c.lease
+    );
+    assert!(!writes(c.db(0)));
+    assert!(alone(), "two members took writes at once");
+    c.cut(&[(0, 2), (0, 3)], false);
+    c.end();
+}
+
+/// The election restriction for a primary's vote too (§M17.5 R7, found
+/// by a chaos seed): a replica cut off falls behind while the other
+/// answers for the commits; that one cut off in turn, the primary loses
+/// its lease, and — asking for none a while — may vote.  The replica
+/// behind must not be elected by it: it lacks commits answered.
+#[test]
+fn a_primary_votes_for_no_replica_lacking_its_commits() {
+    let c = Cluster::new("behind", &[Role::Primary, Role::Replica, Role::Replica], 1);
+    let lease = c.lease;
+    c.cut(&[(0, 1)], true);
+    let answered: Vec<i64> = (1000..1010).collect();
+    for id in &answered {
+        sql(c.db(0), &format!("INSERT INTO t VALUES ({id}, 'answered')")).unwrap();
+    }
+    // Its rounds held back: it asks for no lease (as it waits after a
+    // round without one), but answers votes.
+    c.m(0).stall(lease * 16);
+    c.isolate(2, true);
+    wait("the primary's lease lost", || !writes(c.db(0)));
+    c.cut(&[(0, 1)], false);
+    let until = Instant::now() + lease * 12;
+    while Instant::now() < until {
+        if writes(c.db(1)) {
+            let there = ids(c.db(1));
+            let lost: Vec<_> = answered.iter().filter(|id| !there.contains(id)).collect();
+            assert!(lost.is_empty(), "m1 elected lacking {lost:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    c.isolate(2, false);
+    for i in 0..3 {
+        c.db(i).engine().require_replicas(false);
+    }
+    c.end();
+}
 
 #[test]
 fn a_cut_off_primary_steps_down_before_its_replica_is_elected() {

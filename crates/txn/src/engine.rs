@@ -13,9 +13,10 @@ use nucleus_storage::{
 
 use crate::error::{Error, Result};
 use crate::mvcc::{
-    self, COMMIT_TIMES, NEXT_ID, RESERVED_END, SIDE, STATUS, UNLOGGED, after_versions, decode_key,
-    decode_key_onto, decode_time, decode_value, encode_key, encode_value, first_version, intent_of,
-    intent_ts, side_prefix, status_key, time_key, unlogged_key,
+    self, COMMIT_TIMES, HISTORY_START, NEXT_ID, RESERVED_END, SIDE, STATUS, UNLOGGED,
+    after_versions, decode_key, decode_key_onto, decode_time, decode_value, encode_key,
+    encode_value, first_version, intent_of, intent_ts, side_prefix, status_key, time_key,
+    unlogged_key,
 };
 use crate::recent::Recent;
 
@@ -198,6 +199,9 @@ pub(crate) struct Inner {
     /// A replica's: no transaction writes but the applier's
     /// ([`Engine::set_replica`], §M17.5 R2).
     replica: AtomicBool,
+    /// A primary's lease's end, in µs after [`lease_base`] (0: none): past
+    /// it, it is a replica ([`Engine::set_writes_until`], §M17.5 R7).
+    writes_until: AtomicU64,
     /// Synchronous replication (§M17.5 R3): a commit is visible once the
     /// replicas have it ([`Engine::require_replicas`]).
     sync_required: AtomicBool,
@@ -268,6 +272,9 @@ pub(crate) struct Inner {
     /// when (the platform's monotonic µs; `u64::MAX`: never).
     time_floor: AtomicU64,
     time_floor_found: AtomicU64,
+    /// Where its history begins ([`HISTORY_START`]; 0: at the start): no
+    /// snapshot before it is read.
+    history_start: AtomicU64,
 }
 
 /// The thread that checkpoints when the WAL since the last checkpoint
@@ -489,7 +496,23 @@ impl SyncState {
     }
 }
 
+/// The instant leases are measured from ([`Engine::set_writes_until`]):
+/// the first asked for, in this process.
+fn lease_base() -> std::time::Instant {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *BASE.get_or_init(std::time::Instant::now)
+}
+
 impl Inner {
+    /// [`Engine::is_replica`].  (The clock is read only under a lease.)
+    fn is_replica(&self) -> bool {
+        if self.replica.load(Ordering::Acquire) {
+            return true;
+        }
+        let until = self.writes_until.load(Ordering::Acquire);
+        until != 0 && lease_base().elapsed().as_micros() >= u128::from(until)
+    }
+
     /// Makes visible what is replicated of the commits made without
     /// waiting (under the `sync` lock).
     fn publish_unseen(&self, sync: &SyncState, all: bool) {
@@ -1038,6 +1061,7 @@ impl Engine {
                 next_id: AtomicU64::new(1),
                 spilling: RwLock::new(BTreeMap::new()),
                 replica: AtomicBool::new(false),
+                writes_until: AtomicU64::new(0),
                 sync_required: AtomicBool::new(false),
                 sync: Mutex::new(SyncState::default()),
                 sync_cv: Condvar::new(),
@@ -1071,6 +1095,7 @@ impl Engine {
                 last_lsn: AtomicU64::new(0),
                 time_floor: AtomicU64::new(0),
                 time_floor_found: AtomicU64::new(u64::MAX),
+                history_start: AtomicU64::new(0),
             }),
         };
         engine.inner.recover_side()?;
@@ -1078,6 +1103,14 @@ impl Engine {
             engine.inner.last_time.store(time, Ordering::Release);
         }
         engine.inner.refresh_time_floor()?;
+        if let Some(v) = engine.inner.store.read()?.get(&HISTORY_START)? {
+            let ts = u64::from_be_bytes(
+                v[..]
+                    .try_into()
+                    .map_err(|_| Error::Corrupt("bad history start record"))?,
+            );
+            engine.inner.history_start.store(ts, Ordering::Release);
+        }
         // The LSM trees' compactions drop what commits drop from the
         // leaves they rewrite (§M14.28 L4d): the versions no snapshot sees
         // as of when a merge begins (the watermark only rises).
@@ -1413,6 +1446,16 @@ impl Engine {
         ))
     }
 
+    /// Returns once every commit logged so far is durable
+    /// ([`Transaction::commit_replicated_lazy`]'s too): one sync for all.
+    pub fn sync_log(&self) -> Result<()> {
+        let lsn = {
+            let _last = lock(&self.inner.commit);
+            self.inner.last_lsn.load(Ordering::Acquire)
+        };
+        Ok(self.inner.store.wait_durable(lsn)?)
+    }
+
     /// The newest snapshot a transaction would see.
     pub fn visible(&self) -> Timestamp {
         Timestamp(self.inner.visible.load(Ordering::Acquire))
@@ -1672,9 +1715,30 @@ impl Engine {
         self.inner.opts.replication
     }
 
-    /// Whether this database is a replica.
+    /// Whether this database is a replica: made one
+    /// ([`set_replica`](Self::set_replica)), or a primary past its lease's
+    /// end ([`set_writes_until`](Self::set_writes_until)).
     pub fn is_replica(&self) -> bool {
-        self.inner.replica.load(Ordering::Acquire)
+        self.inner.is_replica()
+    }
+
+    /// Takes writes until `until` only (`None`: without an end): a
+    /// cluster's primary, until its lease runs out (§M17.5 R7).  Past it,
+    /// it is a replica — its transactions begun read only, its commits
+    /// refused ([`Error::ReadOnly`]: nothing written) — though nobody made
+    /// it one: the member that keeps the lease may be held back (a process
+    /// paused, a thread not scheduled) while its sessions go on, and a
+    /// replica elected meanwhile takes writes.  A cluster's leases are as
+    /// safe as the clocks measuring them run alike (etcd's and
+    /// CockroachDB's leader leases assume the same).
+    pub fn set_writes_until(&self, until: Option<std::time::Instant>) {
+        let us = until.map_or(0, |t| {
+            let base = lease_base();
+            u64::try_from(t.saturating_duration_since(base).as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        });
+        self.inner.writes_until.store(us, Ordering::Release);
     }
 
     /// The transaction a replica applies a primary's commit in
@@ -1684,6 +1748,7 @@ impl Engine {
             .begin_with(TxnOptions::default())
             .expect("a current snapshot is always available");
         t.read_only = false;
+        t.applier = true;
         t
     }
 
@@ -1803,7 +1868,7 @@ impl Engine {
             spilled: None,
             span: None,
             spans: Spans::default(),
-            read_only: self.inner.replica.load(Ordering::Acquire),
+            read_only: self.inner.is_replica(),
             isolation: Isolation::default(),
             done: false,
             reads: Mutex::new(ReadSet::default()),
@@ -1818,6 +1883,9 @@ impl Engine {
             appends: Vec::new(),
             replicated: None,
             local: false,
+            applier: false,
+            lazy: false,
+            history_start: false,
         }
     }
 
@@ -2323,10 +2391,13 @@ impl Inner {
             .unwrap_or(visible)
             .min(visible);
         let by_count = oldest.saturating_sub(self.opts.history);
+        let start = self.history_start.load(Ordering::Acquire).min(oldest);
         if self.opts.history_time == 0 {
-            return by_count;
+            return by_count.max(start);
         }
-        by_count.min(self.time_floor.load(Ordering::Acquire))
+        by_count
+            .min(self.time_floor.load(Ordering::Acquire))
+            .max(start)
     }
 
     /// The platform's wall clock, in µs since the Unix epoch.
@@ -3376,6 +3447,14 @@ pub struct Transaction {
     replicated: Option<(u64, Option<u64>)>,
     /// Its commit does not wait for the replicas ([`Engine::begin_local`]).
     local: bool,
+    /// Writes on a replica ([`Engine::begin_replicated`]).
+    applier: bool,
+    /// Its commit returns before it is durable
+    /// ([`Transaction::commit_replicated_lazy`]).
+    lazy: bool,
+    /// Its commit begins the database's history
+    /// ([`Transaction::begin_history`]).
+    history_start: bool,
 }
 
 /// A savepoint: for each key written since, this transaction's own write
@@ -4390,6 +4469,26 @@ impl Transaction {
         r
     }
 
+    /// [`commit_replicated`](Self::commit_replicated) returning before
+    /// the commit is durable — visible at once —, made so by a later
+    /// [`Engine::sync_log`] or any commit waiting for its own (§M17.5 R7:
+    /// a replica applying one commit at a time waited for a sync each, and
+    /// fell behind a primary whose commits share theirs).  A primary's
+    /// commit a replica applies is durable there already: lost here by a
+    /// crash, it is sent again from the replica's last durable position.
+    pub fn commit_replicated_lazy(mut self, ts: Timestamp, time: Option<u64>) -> Result<Timestamp> {
+        self.lazy = true;
+        self.commit_replicated(ts, time)
+    }
+
+    /// Makes its commit where the database's history begins (§M17.5 R7):
+    /// a replica's seed, the primary's snapshot written as one commit at
+    /// its timestamp — a snapshot before it (`AS OF`) would read a
+    /// database empty, which it never was, and is refused as too old.
+    pub fn begin_history(&mut self) {
+        self.history_start = true;
+    }
+
     fn commit_counted(mut self) -> Result<Timestamp> {
         self.done = true;
         let unlogged = self.fresh.iter().any(|f| f.mode == FreshMode::Unlogged);
@@ -4408,6 +4507,12 @@ impl Transaction {
         engine.refresh_time_floor()?;
         let (ts, lsn, appended, hit) = {
             let mut last = lock(&engine.commit);
+            // Its lease ran out, or it stepped down, since it began: a
+            // commit now may be after another primary's first (one the
+            // server makes for itself, [`Engine::begin_local`], goes on).
+            if !self.applier && !self.local && engine.is_replica() {
+                return Err(Error::ReadOnly);
+            }
             let wm = engine.current_watermark();
             let mut ops = Vec::with_capacity(self.writes.len() + 1);
             // Each key's conflict (spilled keys were checked as they
@@ -4453,6 +4558,9 @@ impl Transaction {
             // The unlogged ranges' marks go with the commit record.
             for f in self.fresh.iter().filter(|f| f.mode == FreshMode::Unlogged) {
                 ops.push((unlogged_key(&f.start), None));
+            }
+            if self.history_start {
+                ops.push((HISTORY_START.to_vec(), Some(ts.to_be_bytes().to_vec())));
             }
             // Its time, with a retention by time (never before the last):
             // a deferred put — logged with the commit, into the tree with
@@ -4578,7 +4686,12 @@ impl Transaction {
             drop(recent);
             (ts, lsn, appended, hit)
         };
-        engine.store.wait_durable(lsn)?;
+        if !self.lazy {
+            engine.store.wait_durable(lsn)?;
+        }
+        if self.history_start {
+            engine.history_start.fetch_max(ts, Ordering::AcqRel);
+        }
         if self.local {
             engine.make_visible_local(ts);
         } else if !engine.make_visible(ts) {

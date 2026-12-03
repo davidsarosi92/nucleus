@@ -48,6 +48,90 @@ pub fn published() -> Option<Arc<Member>> {
 /// What a member's vote is kept in, beside its database.
 pub const VOTE_FILE: &str = "cluster-vote";
 
+/// A replaced primary's way back (`--rejoin`, §M17.5 R7): what its
+/// directory says it is to do when it starts.
+pub const REJOIN_FILE: &str = "cluster-rejoin";
+
+/// What [`REJOIN_FILE`] says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejoin {
+    /// Nothing: as the command line says.
+    No,
+    /// Replaced by this epoch: its database set aside
+    /// ([`set_aside`]) before it is opened.
+    SetAside(u64),
+    /// A replica of the cluster's primary — seeded when empty — until it
+    /// is promoted.
+    Follow,
+}
+
+/// What directory `dir` is to do when its server starts ([`REJOIN_FILE`]).
+pub fn rejoin_state(dir: &Path) -> io::Result<Rejoin> {
+    let text = match std::fs::read_to_string(dir.join(REJOIN_FILE)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Rejoin::No),
+        Err(e) => return Err(e),
+    };
+    let t = text.trim();
+    if t == "follow" {
+        return Ok(Rejoin::Follow);
+    }
+    t.strip_prefix("set aside ")
+        .and_then(|e| e.parse().ok())
+        .map(Rejoin::SetAside)
+        .ok_or_else(|| io::Error::other(format!("{}: unreadable: {t:?}", REJOIN_FILE)))
+}
+
+/// Writes what directory `dir` is to do when its server starts next
+/// (`None`: as the command line says).
+pub fn mark_rejoin(dir: &Path, what: Rejoin) -> io::Result<()> {
+    let path = dir.join(REJOIN_FILE);
+    let text = match what {
+        Rejoin::No => {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        Rejoin::SetAside(epoch) => format!("set aside {epoch}\n"),
+        Rejoin::Follow => "follow\n".into(),
+    };
+    let tmp = dir.join(format!("{REJOIN_FILE}.tmp"));
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Sets a replaced primary's directory aside — renamed `<dir>.forked-<epoch>`
+/// (`-2`, `-3`, … should that be taken), whatever it committed after the
+/// fork kept there — and makes `dir` anew, holding only its vote (a
+/// member votes once per epoch, whatever its database) and
+/// [`Rejoin::Follow`].  Where it was set aside.
+pub fn set_aside(dir: &Path, epoch: u64) -> io::Result<PathBuf> {
+    let d = dir.to_string_lossy();
+    let d = d.trim_end_matches(['/', '\\']);
+    let mut to = PathBuf::from(format!("{d}.forked-{epoch}"));
+    let mut n = 1;
+    while to.exists() {
+        n += 1;
+        to = PathBuf::from(format!("{d}.forked-{epoch}-{n}"));
+    }
+    std::fs::rename(dir, &to)?;
+    std::fs::create_dir(dir)?;
+    match std::fs::copy(to.join(VOTE_FILE), dir.join(VOTE_FILE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let _ = std::fs::remove_file(to.join(REJOIN_FILE));
+    mark_rejoin(dir, Rejoin::Follow)?;
+    Ok(to)
+}
+
 /// The members and the lease.
 #[derive(Clone, Debug)]
 pub struct ClusterConfig {
@@ -181,6 +265,8 @@ pub struct Member {
     standing: AtomicBool,
     stopping: AtomicBool,
     peers: Vec<Peer>,
+    /// Its rounds held back until then ([`Member::stall`]).
+    stalled_until: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for Member {
@@ -293,6 +379,7 @@ impl Member {
             standing: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             peers,
+            stalled_until: Mutex::new(None),
         }))
     }
 
@@ -413,7 +500,7 @@ impl Member {
                     epoch: *epoch,
                     known,
                     own_epoch,
-                    leased: self.leased.load(Ordering::Acquire),
+                    leased: self.holds_lease(),
                     heard: self.heard_lately(&s),
                     applied: *applied,
                     has: self.applied_for_vote(),
@@ -449,14 +536,15 @@ impl Member {
         }
     }
 
-    /// What a candidate must have at least for this member's vote: a
-    /// replica's last commit (a witness or a primary: nothing).
+    /// What a candidate must have at least for this member's vote: its
+    /// last commit — a replica's applied, a primary's own (a witness:
+    /// nothing).  A primary that lost its lease asks for none (it waits
+    /// before asking again, §M17.5 R7), so it hears no primary and may
+    /// vote: for a candidate lacking what it committed it would elect one
+    /// lacking commits a synchronous replica answered for (a chaos seed
+    /// lost them so; Raft's election restriction holds for every voter).
     fn applied_for_vote(&self) -> u64 {
-        if self.is_following() {
-            self.applied()
-        } else {
-            0
-        }
+        self.applied()
     }
 
     /// The members as this one knows them: itself first, then the others
@@ -489,6 +577,33 @@ impl Member {
         out
     }
 
+    /// The epoch that replaced it: a member with data, neither following
+    /// nor leased nor standing, that knows an epoch after its database's
+    /// and heard lately from that epoch (a lease it granted, a vote) —
+    /// it never takes writes again (its lease would be of an older epoch,
+    /// refused, its own answer too), and what it committed after the fork
+    /// is in no other member's history: back only as a replica seeded
+    /// anew (`--rejoin`, §M17.5 R7).
+    pub fn replaced(&self) -> Option<u64> {
+        let db = self.db.as_ref()?;
+        if self.is_following() || self.holds_lease() || self.standing.load(Ordering::Acquire) {
+            return None;
+        }
+        let own = replication::epochs(db)
+            .ok()
+            .and_then(|e| e.last().map(|e| e.0))
+            .unwrap_or(0);
+        let s = lock(&self.state);
+        (s.epoch > own && self.heard_lately(&s)).then_some(s.epoch)
+    }
+
+    /// Whether it holds its lease now: its round said so, and the lease's
+    /// end has not passed meanwhile (the round held back, §M17.5 R7).
+    fn holds_lease(&self) -> bool {
+        self.leased.load(Ordering::Acquire)
+            && self.db.as_ref().is_none_or(|db| !db.engine().is_replica())
+    }
+
     /// Its database (`None`: a witness).
     pub fn database(&self) -> Option<&Database> {
         self.db.as_ref()
@@ -514,8 +629,16 @@ impl Member {
         MemberStatus {
             role: role.into(),
             epoch,
-            leased: self.leased.load(Ordering::Acquire),
+            leased: self.holds_lease(),
         }
+    }
+
+    /// Holds its rounds back for `d` — what a process paused (a long GC,
+    /// a stopped VM) does to them, its sessions going on (§M17.5 R7: the
+    /// chaos tests).  A test's.
+    #[doc(hidden)]
+    pub fn stall(&self, d: Duration) {
+        *lock(&self.stalled_until) = Some(Instant::now() + d);
     }
 
     /// Stops [`Member::run`].
@@ -561,7 +684,17 @@ impl Member {
         let mut held_since: Option<Instant> = None;
         let mut jitter = SplitMix(micros(SystemTime::now()) ^ u64::from(std::process::id()));
         let mut silent_for = 2 * lease + lease.mul_f64(jitter.unit());
+        // A primary without its lease asks again only after this (§M17.5
+        // R7): a member granting it a lease hears a primary and votes for
+        // nobody, so asking on — a primary cut off from all but a few —
+        // would keep those few from electing another (Raft's CheckQuorum
+        // steps such a leader down).
+        let mut quiet_until: Option<Instant> = None;
         while !self.stopping.load(Ordering::Acquire) {
+            let stalled = lock(&self.stalled_until).take();
+            if let Some(until) = stalled {
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            }
             let round = Instant::now();
             if self.is_following() {
                 self.leased.store(false, Ordering::Release);
@@ -588,7 +721,8 @@ impl Member {
             } else {
                 let primary = lock(&self.primary).clone();
                 let stepped_down = primary.as_ref().is_some_and(|p| p.stepped_down());
-                if stepped_down {
+                // Stepped down, or waiting before it asks again.
+                if stepped_down || quiet_until.is_some_and(|t| round < t) {
                     self.leased.store(false, Ordering::Release);
                     db.engine().set_replica(true);
                 } else {
@@ -604,10 +738,13 @@ impl Member {
                     // Its own yes: unless it knows a newer epoch.
                     let own = self.answer(&req).granted;
                     let (yes, _) = self.ask_all(&req, tick);
-                    if own && yes + 1 >= self.majority() {
+                    let granted = own && yes + 1 >= self.majority();
+                    if granted {
                         held_since = Some(round);
                     }
                     let holds = held_since.is_some_and(|t| t.elapsed() < lease);
+                    quiet_until = (!granted && !holds)
+                        .then(|| Instant::now() + 2 * lease + lease.mul_f64(jitter.unit()));
                     if holds != self.leased.load(Ordering::Acquire) {
                         crate::log!(
                             "nucleus: cluster: {} {} its lease (epoch {epoch})",
@@ -616,6 +753,11 @@ impl Member {
                         );
                     }
                     self.leased.store(holds, Ordering::Release);
+                    // Its writes end with the lease, whether or not this
+                    // thread runs again by then (§M17.5 R7).
+                    if let Some(t) = held_since.filter(|_| holds) {
+                        db.engine().set_writes_until(Some(t + lease));
+                    }
                     // Without, its commits waiting for replicas are let
                     // go: the next primary may lack them.
                     db.engine().set_replica(!holds);
@@ -760,6 +902,33 @@ impl SplitMix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_directory_set_aside_keeps_its_vote() {
+        let base = std::env::temp_dir().join(format!("nucleus-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d = base.join("a");
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(rejoin_state(&d).unwrap(), Rejoin::No);
+        std::fs::write(d.join("data"), b"old").unwrap();
+        std::fs::write(d.join(VOTE_FILE), b"vote").unwrap();
+        mark_rejoin(&d, Rejoin::SetAside(3)).unwrap();
+        assert_eq!(rejoin_state(&d).unwrap(), Rejoin::SetAside(3));
+        let to = set_aside(&d, 3).unwrap();
+        assert_eq!(to, base.join("a.forked-3"));
+        assert_eq!(std::fs::read(to.join("data")).unwrap(), b"old");
+        assert!(!to.join(REJOIN_FILE).exists());
+        assert!(!d.join("data").exists());
+        assert_eq!(std::fs::read(d.join(VOTE_FILE)).unwrap(), b"vote");
+        assert_eq!(rejoin_state(&d).unwrap(), Rejoin::Follow);
+        // Again in the same epoch: beside the first.
+        assert_eq!(set_aside(&d, 3).unwrap(), base.join("a.forked-3-2"));
+        mark_rejoin(&d, Rejoin::No).unwrap();
+        assert_eq!(rejoin_state(&d).unwrap(), Rejoin::No);
+        std::fs::write(d.join(REJOIN_FILE), b"what").unwrap();
+        assert!(rejoin_state(&d).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn a_vote_is_given_by_the_rules() {

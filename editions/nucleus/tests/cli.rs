@@ -2259,24 +2259,23 @@ fn a_cluster_seen_whole_and_by_its_checks() {
     };
     let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let d = |n: &str| dir.join(n).to_str().unwrap().to_string();
-    let mut primary = start(
-        s(&[
-            "server",
-            &d("a"),
-            "--listen",
-            &a,
-            "--metrics",
-            &ma,
-            "--replication",
-            "--cluster",
-            &format!("b@{b},w@{w}"),
-            "--member",
-            "a",
-            "--lease",
-            "500",
-        ]),
-        "a.log",
-    );
+    let a_args = s(&[
+        "server",
+        &d("a"),
+        "--listen",
+        &a,
+        "--metrics",
+        &ma,
+        "--replication",
+        "--cluster",
+        &format!("b@{b},w@{w}"),
+        "--member",
+        "a",
+        "--lease",
+        "500",
+        "--rejoin",
+    ]);
+    let mut primary = start(a_args.clone(), "a.log");
     let _replica = start(
         s(&[
             "server",
@@ -2427,6 +2426,41 @@ fn a_cluster_seen_whole_and_by_its_checks() {
     let (ok, out) = nucleus(&["cluster", "status", "-h", &b], "");
     assert!(ok, "{out}");
     assert!(out.contains("unreachable"), "{out}");
+    assert!(out.ends_with("taking writes: b\n"), "{out}");
+    // The old primary started again (§M17.5 R7, --rejoin): replaced, it
+    // exits so (75); started once more, it sets its directory aside and
+    // follows the new primary, seeded anew.
+    let mut again = start(a_args.clone(), "a2.log");
+    let started = std::time::Instant::now();
+    let code = loop {
+        if let Some(st) = again.0.try_wait().unwrap() {
+            break st.code();
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the old primary still running: {}",
+            std::fs::read_to_string(dir.join("a2.log")).unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let log = std::fs::read_to_string(dir.join("a2.log")).unwrap_or_default();
+    assert_eq!(code, Some(75), "{log}");
+    assert!(log.contains("replaced by epoch 1: exiting (75)"), "{log}");
+    let (ok_b, _) = nucleus(&["sql", "-h", &b, "-c", "CREATE TABLE after (id int)"], "");
+    assert!(ok_b);
+    let _rejoined = start(a_args.clone(), "a3.log");
+    until("the old primary following", &|| {
+        let (_, out) = nucleus(&["cluster", "status", "-h", &b], "");
+        out.lines()
+            .any(|l| l.starts_with("a ") && l.trim_end().ends_with(&format!("following {b}")))
+    });
+    assert!(dir.join("a.forked-1").join("data").exists());
+    let log = std::fs::read_to_string(dir.join("a3.log")).unwrap_or_default();
+    assert!(log.contains("set aside in"), "{log}");
+    // Seeded from the new primary: what it made after the old one left.
+    let (_, out) = nucleus(&["sql", "-h", &a, "-c", "SELECT count(*) FROM after"], "");
+    assert!(out.lines().any(|l| l.trim() == "0"), "{out}");
+    let (_, out) = nucleus(&["cluster", "status", "-h", &a], "");
     assert!(out.ends_with("taking writes: b\n"), "{out}");
     drop(_replica);
     drop(_witness);

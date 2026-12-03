@@ -81,6 +81,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut member = None::<String>;
     let mut lease = std::time::Duration::from_secs(5);
     let mut witness = false;
+    let mut rejoin = false;
     let mut replica_user = DEFAULT_USER.to_string();
     let mut replica_password = std::env::var("NUCLEUS_REPLICA_PASSWORD")
         .ok()
@@ -221,6 +222,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
             }
             "--witness" => witness = true,
+            "--rejoin" => rejoin = true,
             "--sync-replicas" => {
                 let n = rest.next().ok_or("--sync-replicas needs a number")?;
                 sync_replicas = n
@@ -480,6 +482,39 @@ pub fn run(args: &[String]) -> Result<(), String> {
         cluster: None,
         replica: None,
     };
+    // A replaced primary's way back (§M17.5 R7): its directory set aside
+    // once it exited so, then a replica of the cluster until promoted.
+    let rejoining = if cluster.is_some() && rejoin && !witness {
+        use nucleus_server::cluster::{Rejoin, rejoin_state, set_aside};
+        let name = member
+            .clone()
+            .ok_or("--rejoin needs --member (the slot it follows in)")?;
+        let mut state = rejoin_state(Path::new(dir)).map_err(|e| format!("{dir}: {e}"))?;
+        if let Rejoin::SetAside(epoch) = state {
+            let to = set_aside(Path::new(dir), epoch)
+                .map_err(|e| format!("{dir}: setting it aside: {e}"))?;
+            nucleus_platform::log!(
+                "nucleus: cluster: replaced by epoch {epoch}: the database set aside in {} \
+                 (what it committed after the fork is there only), {dir} seeded anew",
+                to.display()
+            );
+            state = Rejoin::Follow;
+        }
+        if state == Rejoin::Follow && replica_of.is_none() {
+            // Any member: one that is no primary sends it on (R4d).
+            let first = cluster
+                .iter()
+                .flat_map(|l| l.split(','))
+                .find_map(|m| m.split_once('@').map(|(_, at)| at.to_string()))
+                .ok_or("--cluster names no member")?;
+            replica_of = Some(first);
+            replica_slot = name;
+            replication = true;
+        }
+        state == Rejoin::Follow
+    } else {
+        false
+    };
     let defaults = Options::default();
     // A database with slots keeps serving them (its replicas would lose
     // their place otherwise).
@@ -544,6 +579,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
             db.replayed(),
             opening.elapsed().as_secs_f64()
         );
+    }
+    // Promoted since it rejoined: a primary, as the command line says.
+    if rejoining
+        && !nucleus_server::replication::is_following(&db)?
+        && !nucleus_server::replication::is_empty(&db)?
+    {
+        nucleus_server::cluster::mark_rejoin(Path::new(dir), nucleus_server::cluster::Rejoin::No)
+            .map_err(|e| format!("{dir}: {e}"))?;
+        replica_of = None;
     }
     // The other members of its cluster (§M17.5 R4c).
     let mut peers: Vec<(String, nucleus_client::Config)> = Vec::new();
@@ -684,6 +728,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             std::thread::Builder::new()
                 .name("cluster".into())
                 .spawn(move || run.run())
+                .map_err(|e| e.to_string())?;
+            let watched = Arc::clone(&m);
+            let at = dir.to_string();
+            std::thread::Builder::new()
+                .name("cluster rejoin".into())
+                .spawn(move || watch_replaced(&watched, &at, rejoin, lease))
                 .map_err(|e| e.to_string())?;
             Some(m)
         }
@@ -1025,4 +1075,48 @@ fn bind_socket(path: &str) -> Result<(), String> {
     Err(format!(
         "--socket {path}: Unix sockets are not supported here"
     ))
+}
+
+/// A primary replaced (§M17.5 R7): said once; with `--rejoin`, its
+/// directory marked to be set aside and the process ended (75,
+/// EX_TEMPFAIL: a supervisor's `Restart=on-failure` starts it again, a
+/// replica of the new primary).
+fn watch_replaced(
+    m: &nucleus_server::cluster::Member,
+    dir: &str,
+    rejoin: bool,
+    lease: std::time::Duration,
+) {
+    loop {
+        std::thread::sleep(lease / 2);
+        let Some(epoch) = m.replaced() else {
+            continue;
+        };
+        if !rejoin {
+            nucleus_platform::log!(
+                "nucleus: cluster: replaced by epoch {epoch}: it takes no writes again; \
+                 started with --rejoin it follows the new primary (seeded anew)"
+            );
+            while m.replaced().is_some() {
+                std::thread::sleep(lease);
+            }
+            continue;
+        }
+        match nucleus_server::cluster::mark_rejoin(
+            Path::new(dir),
+            nucleus_server::cluster::Rejoin::SetAside(epoch),
+        ) {
+            Ok(()) => {
+                nucleus_platform::log!(
+                    "nucleus: cluster: replaced by epoch {epoch}: exiting (75) to rejoin as a \
+                     replica (--rejoin)"
+                );
+                std::process::exit(75);
+            }
+            Err(e) => {
+                nucleus_platform::log!("nucleus: cluster: replaced by epoch {epoch}: {dir}: {e}");
+                std::thread::sleep(lease * 4);
+            }
+        }
+    }
 }

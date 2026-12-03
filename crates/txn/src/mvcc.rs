@@ -182,6 +182,10 @@ pub const UNLOGGED: [u8; 2] = [0, 4];
 /// `00 05 | ts (u64 big-endian) -> µs since the Unix epoch (u64
 /// big-endian)`, written with the commit, monotonic in `ts`.
 pub const COMMIT_TIMES: [u8; 2] = [0, 5];
+/// Where the database's history begins (§M17.5 R7): `00 06 -> ts (u64
+/// big-endian)`, a replica's seed — no snapshot before it is one this
+/// database had.  Written with that commit.
+pub const HISTORY_START: [u8; 2] = [0, 6];
 /// The first store key past the reserved ones.
 pub const RESERVED_END: [u8; 2] = [0, 0xFF];
 

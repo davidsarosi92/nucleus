@@ -1182,7 +1182,9 @@ committed), the next transaction id `00 03 → id` (written before a
 transaction's first intents, so no later one is given an id an intent
 has), the *marks* of fresh ranges a running transaction writes without
 the WAL `00 04 ‖ start → end` (§5.2), *commit times* `00 05 ‖ ts (u64
-BE) → µs (u64 BE)` while a retention by time is set (§5.2), and an older engine's *side area*
+BE) → µs (u64 BE)` while a retention by time is set (§5.2), where the
+*history begins* `00 06 → ts` (a replica's seed: no snapshot before it,
+§9 "Read replicas"), and an older engine's *side area*
 `00 01 ‖ id (u64 BE) ‖ user key → tag ‖ value`, moved into versions when
 such a database opens.  Every walk over versions skips them.
 
@@ -10000,8 +10002,20 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   time (§5.4), with the replica's position in the primary's log in the
   same commit (`00 25 00`: the restart LSN, the commit, the slot). A
   replica that stops or crashes starts again exactly after its last
-  commit; one started on a directory that is not a replica, or follows
-  another slot, is refused.
+  durable commit; one started on a directory that is not a replica, or
+  follows another slot, is refused. A commit applied is visible at once
+  and made durable with the rest of its batch, by one sync, before the
+  heartbeat ending the batch is answered (§M17.5 R7;
+  `Transaction::commit_replicated_lazy`, `Engine::sync_log`): what a
+  replica says it applied is durable, and a commit lost by its crash
+  before that is one its primary sends again (only the primary's durable
+  log is streamed). A replica's history begins at its seed (the
+  engine's `00 06` record, `Transaction::begin_history`): `AS OF` a
+  commit or time before it is `72000`, snapshot too old — it read an
+  empty database before (§M17.5 R7). Waiting for a sync each, a replica applying one
+  commit at a time fell behind a primary whose concurrent commits share
+  theirs (`bench/replication.py`: a synchronous commit 2.28 → 0.32 ms,
+  the lag under eight writers 26,000 commits → 6).
 - **What a replica does not do.** Its transactions only read, and a
   write fails with `25006` as on a PostgreSQL standby. It does not run
   what writes on its own: expiry, storage policies, stream trimming,
@@ -10013,12 +10027,17 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
 - **`nc_catalog.replication`.** A row per slot on a primary (`role`
   `primary`) and one for a replica itself (`role` `replica`). Its
   columns are the slot, the peer, whether it is connected, the commit
-  applied, the last commit, the lag in commits and in seconds (on a
-  replica: from its last commit's time to the primary's clock when it
-  last heard; `NULL` without commit times), the restart LSN, when it was
+  applied, the last commit, the lag in commits and in seconds, the restart LSN, when it was
   last heard from, the error that stopped it (a slot dropped for the
   cap, too), the epoch, and the bytes of the log a slot holds
   (`retained_bytes`).
+- **The lag in seconds** (§M17.5 R7). On a primary, per slot: since
+  the oldest commit its replica lacks was here — the primary notes its
+  last commit at each heartbeat it sends, and when (PostgreSQL's
+  `LagTracker`). On a replica: since its primary had the oldest commit
+  it lacks, by the primary's clock in the heartbeats (as PostgreSQL's
+  `now() - pg_last_xact_replay_timestamp()`, the clocks' difference in
+  it). Zero when it lacks nothing; `NULL` before a heartbeat told.
 - **Metrics** (§M17.5 R6), with the server's others (§M14.18:
   `--metrics`, `nc_catalog.metrics`):
   - every server that replicates: `nucleus_replication_role{role}` (1
@@ -10135,6 +10154,15 @@ with `--peer-tls-ca`, see "Members over TLS"):
     only after the members it needs stopped hearing from it for a lease:
     the two never take writes at once (on clocks that run at the same
     rate, as every lease assumes).
+  - **The lease's end is the engine's** (§M17.5 R7). Granted, the
+    lease's end is given to the database (`Engine::set_writes_until`):
+    past it the database is a replica — transactions begin read only, a
+    commit is refused with `25006` and writes nothing — though the
+    thread that keeps the lease has not run since. A process paused (a
+    stopped VM, a thread not scheduled) whose sessions run first when it
+    goes on so writes nothing after a replica may have been elected; a
+    chaos test found two members taking writes at once before. The
+    engine reads the clock for it only under a lease.
   - Lossless when every majority includes a synchronous replica
     (`--sync-replicas k`, with `k` at least the members a majority can
     lack); otherwise what the old primary committed that the elected
@@ -10163,11 +10191,49 @@ with `--peer-tls-ca`, see "Members over TLS"):
     writers on a synchronous primary with two replicas, the primary cut
     off; one replica elected within about two and a half leases, every
     commit a writer was answered there, the other replica following it.
-  - Not yet: members talk without TLS (R6); a primary that lost its
-    lease still asks for it, and a member that grants it counts as
-    having heard a primary — with four members or more, a primary cut
-    off from all but one of them can keep that one from voting (R7's
-    partition tests).
+  - **A replaced primary rejoins** (§M17.5 R7, `--rejoin`). A primary
+    that a newer epoch replaced (it knows the epoch from a lease or a
+    vote it granted, and hears from it) takes no writes again, and what
+    it committed after the fork is in no other member's history: it can
+    come back only as a replica seeded anew. Without `--rejoin` it says
+    so in the log. With it, it marks its directory (`cluster-rejoin`)
+    and exits with 75 (`EX_TEMPFAIL`: a supervisor's
+    `Restart=on-failure` starts it again); started, it renames the
+    directory `<dir>.forked-<epoch>` — kept whole, to read what only it
+    had (`nucleus sql <dir>.forked-<epoch>`, with `--root-key` naming
+    `<dir>.root-key` if the database was encrypted) — makes `<dir>` anew
+    with only its vote (`cluster-vote`: a member votes once per epoch
+    whatever its database), and follows the cluster's primary as a
+    replica in the slot of its member's name (`--member` is needed),
+    seeded from it. It stays a replica across restarts until it is
+    promoted (Patroni's `pg_rewind` or reinitialization; nucleus has no
+    rewind yet, so even a primary with nothing after the fork is seeded
+    anew).
+  - **Chaos tests** (§M17.5 R7, `crates/server/tests/cluster.rs`,
+    `chaos_*`): a primary and two replicas, or a primary, a replica and
+    a witness, three writers on whichever takes writes, each commit
+    waiting for one replica; meanwhile, chosen by a seed (more with
+    `NUCLEUS_SIM_CASES`, one with `NUCLEUS_SEED`), members cut off,
+    ways cut one way only, made late, connections reset, a member's
+    rounds held back (a process paused). Then healed: one member takes
+    writes, every commit answered is on it, the replicas following it
+    have its rows, never did two take writes at once, and every snapshot
+    a replica showed during the run (read there `AS OF COMMIT`, at the
+    commit it had applied) is the last primary's at that commit when the
+    commit is in its history. The threads are the OS's, so a seed's run
+    is not exactly repeated; the simulator's network is §M19's.
+  - **A primary without its lease waits before asking again** (§M17.5
+    R7): two leases and a random part of one after a round without a
+    majority. A member that grants a lease hears a primary and votes for
+    nobody within a lease; asking on, a primary cut off from all but a
+    few members (four members or more) kept those few from voting, and
+    nobody was elected until the partition healed (Raft's CheckQuorum
+    steps such a leader down). So a lease lost to a short break comes
+    back after the wait, or a replica is elected meanwhile. Waiting, it
+    may vote — and, as every member, only for a candidate whose last
+    commit is at least its own: a chaos seed elected a replica lacking
+    commits the other replica had answered for, by the vote of a
+    primary that compared nothing.
 - **Reading one's writes on a replica.** `nc_last_commit()` is the
   session's newest commit (a `bigint`, 0 before any). A commit has the
   same timestamp on the primary and its replicas, so that is a token:

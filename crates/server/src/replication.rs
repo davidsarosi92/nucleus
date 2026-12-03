@@ -234,7 +234,16 @@ struct Slots {
     /// ([`Primary::set_max_retained`]), with what they held: a connected
     /// one stays in `by_name` until its stream ends (unheld, unsaved).
     lost: BTreeMap<String, u64>,
+    /// Per slot, its replica's lag measured (§M17.5 R7, PostgreSQL's
+    /// LagTracker): the last commit here at each heartbeat sent, and
+    /// when — the oldest its replica has not said it applied is how far
+    /// behind it is in time.
+    marks: BTreeMap<String, std::collections::VecDeque<(u64, Instant)>>,
 }
+
+/// The most of lag marks kept (per slot, on a replica): past it the
+/// oldest, which the lag is read from, stays, the newest are not kept.
+const MARKS: usize = 4096;
 
 /// A primary's side of replication: its slots and the streams it serves.
 pub struct Primary {
@@ -374,6 +383,7 @@ impl Primary {
             let s = &slots.by_name[name];
             engine.hold_log(s.id, None);
             if s.peer.is_none() {
+                slots.marks.remove(name);
                 slots.by_name.remove(name);
             }
             slots.lost.insert(name.clone(), *held);
@@ -471,6 +481,7 @@ impl Primary {
             )));
         }
         let was_lost = slots.lost.remove(name).is_some();
+        slots.marks.remove(name);
         let Some(s) = slots.by_name.remove(name) else {
             return Ok(was_lost);
         };
@@ -520,6 +531,7 @@ impl Primary {
             .cloned()
             .collect();
         for name in gone {
+            slots.marks.remove(&name);
             if let Some(s) = slots.by_name.remove(&name) {
                 engine.hold_log(s.id, None);
                 changed = true;
@@ -570,6 +582,11 @@ impl Primary {
         if slots.lost.contains_key(name) {
             return;
         }
+        if let Some(m) = slots.marks.get_mut(name) {
+            while m.front().is_some_and(|&(t, _)| t <= ts) {
+                m.pop_front();
+            }
+        }
         let Some(s) = slots.by_name.get_mut(name) else {
             return;
         };
@@ -616,6 +633,7 @@ impl Primary {
     fn release(&self, name: &str) {
         let mut slots = lock(&self.slots);
         if slots.lost.contains_key(name) {
+            slots.marks.remove(name);
             if let Some(s) = slots.by_name.remove(name) {
                 self.db.engine().hold_log(s.id, None);
             }
@@ -867,11 +885,12 @@ impl Primary {
         let mut unanswered = 0;
         let mut quiet_since = Instant::now();
         loop {
-            // With answers due, a short look for more commits: when there
-            // are none, the answers are read at once (a synchronous
-            // commit waits for them).
+            // With answers due, a look for more commits without waiting:
+            // when there are none, the answers are read at once (a
+            // synchronous commit waits for them; a millisecond's look
+            // first cost each one that, §M17.5 R7).
             let wait = if unanswered > 0 {
-                Duration::from_millis(1)
+                Duration::ZERO
             } else {
                 Duration::from_millis(200)
             };
@@ -927,8 +946,16 @@ impl Primary {
                 .filter(|s| s.name != name)
                 .map(|s| (s.name.clone(), s.applied))
                 .collect();
+            let last = u64::from(engine.last_commit());
+            {
+                let mut slots = lock(&self.slots);
+                let m = slots.marks.entry(name.to_string()).or_default();
+                if m.len() < MARKS && m.back().is_none_or(|&(t, _)| t < last) {
+                    m.push_back((last, Instant::now()));
+                }
+            }
             let (k, b) = wire::encode(&Message::Heartbeat {
-                ts: engine.last_commit().into(),
+                ts: last,
                 now: micros(SystemTime::now()),
                 epoch: epoch_of(&ours),
                 slots: others,
@@ -1090,6 +1117,11 @@ pub struct Replica {
     seeded: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The member it follows: 0 the primary named, then each alternate.
     at: std::sync::atomic::AtomicUsize,
+    /// Its lag measured: each heartbeat's last commit, and the primary's
+    /// time then, while it lacks that commit (§M17.5 R7; as
+    /// PostgreSQL's `now() - pg_last_xact_replay_timestamp()`, the two
+    /// clocks' difference in it).
+    marks: Mutex<std::collections::VecDeque<(u64, u64)>>,
 }
 
 impl std::fmt::Debug for Replica {
@@ -1124,6 +1156,30 @@ fn client_error(e: nucleus_client::Error) -> String {
     e.to_string()
 }
 
+/// Whether `db` is a replica's not promoted: it keeps its place in its
+/// primary's log ([`POSITION_KEY`]).
+pub fn is_following(db: &Database) -> Result<bool, String> {
+    let t = db
+        .engine()
+        .begin_with(TxnOptions {
+            read_only: true,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(t.get(POSITION_KEY).map_err(|e| e.to_string())?.is_some())
+}
+
+/// Whether `db` holds nothing.
+pub fn is_empty(db: &Database) -> Result<bool, String> {
+    Ok(db
+        .engine()
+        .begin()
+        .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+        .map_err(|e| e.to_string())?
+        .next()
+        .is_none())
+}
+
 impl Replica {
     /// Makes `db` a replica of the primary `config` names: seeded first
     /// when it is new (it must hold nothing then), its transactions read
@@ -1153,6 +1209,7 @@ impl Replica {
             lsns: Mutex::new(std::collections::VecDeque::new()),
             seeded: Mutex::new(None),
             at: std::sync::atomic::AtomicUsize::new(0),
+            marks: Mutex::new(std::collections::VecDeque::new()),
         });
         match me.position()? {
             Some((_, ts, slot)) => {
@@ -1337,6 +1394,9 @@ impl Replica {
             &position_value(restart, ts, &self.config.slot),
         )
         .map_err(|e| e.to_string())?;
+        // Its history begins here: before, it had nothing (an `AS OF`
+        // there read an empty database, §M17.5 R7).
+        t.begin_history();
         t.commit_replicated(Timestamp::from(ts), time)
             .map_err(|e| e.to_string())?;
         self.note_lsn(ts, lsn);
@@ -1552,9 +1612,17 @@ impl Replica {
                         &position_value(restart, ts, &self.config.slot),
                     )
                     .map_err(|e| e.to_string())?;
-                    t.commit_replicated(Timestamp::from(ts), time)
+                    // Durable at the heartbeat ending the batch, before
+                    // it is said applied: one sync a batch.
+                    t.commit_replicated_lazy(Timestamp::from(ts), time)
                         .map_err(|e| e.to_string())?;
                     self.note_lsn(ts, lsn);
+                    {
+                        let mut m = lock(&self.marks);
+                        while m.front().is_some_and(|&(t, _)| t <= ts) {
+                            m.pop_front();
+                        }
+                    }
                     let mut s = lock(&self.state);
                     s.applied = ts;
                     s.applied_time = time;
@@ -1565,11 +1633,20 @@ impl Replica {
                 }
                 Message::Heartbeat { ts, now, slots, .. } => {
                     self.mirror(&slots);
+                    {
+                        let mut m = lock(&self.marks);
+                        if ts > at.1 && m.len() < MARKS && m.back().is_none_or(|&(t, _)| t < ts) {
+                            m.push_back((ts, now));
+                        }
+                    }
                     let mut s = lock(&self.state);
                     s.primary_last = s.primary_last.max(ts);
                     s.primary_now = Some(now);
                     s.heard_at = Some(heard);
                     drop(s);
+                    // What it says it applied is durable (a synchronous
+                    // commit counts it).
+                    self.db.engine().sync_log().map_err(|e| e.to_string())?;
                     stream.applied(at.0, at.1).map_err(client_error)?;
                 }
                 other => return Err(format!("the primary sent {other:?} while following")),
@@ -1672,10 +1749,16 @@ pub fn links(primary: Option<&Arc<Primary>>, replica: Option<&Arc<Replica>>) -> 
         let slots = lock(&p.slots);
         for s in slots.by_name.values() {
             let behind = last.saturating_sub(s.applied);
-            let lag = match (behind, s.acked_at) {
-                (0, _) => Some(0.0),
-                (_, Some(t)) => Some(t.elapsed().map_or(0.0, |d| d.as_secs_f64())),
-                (_, None) => None,
+            // Since the oldest commit it lacks was here (as a heartbeat
+            // said it), or none known yet.
+            let lag = if behind == 0 {
+                Some(0.0)
+            } else {
+                slots
+                    .marks
+                    .get(&s.name)
+                    .and_then(|m| m.iter().find(|&&(t, _)| t > s.applied))
+                    .map(|&(_, at)| at.elapsed().as_secs_f64())
             };
             let lost = slots.lost.get(&s.name).map(|held| {
                 format!("dropped: it held {held} bytes of the log, past the cap (--max-slot-log)")
@@ -1704,10 +1787,14 @@ pub fn links(primary: Option<&Arc<Primary>>, replica: Option<&Arc<Replica>>) -> 
     if let Some(r) = replica.filter(|r| r.state().promoted.is_none()) {
         let s = r.state();
         let behind = s.primary_last.saturating_sub(s.applied);
-        let lag = match (behind, s.applied_time, s.primary_now) {
-            (0, _, _) => Some(0.0),
-            (_, Some(at), Some(now)) => Some(now.saturating_sub(at) as f64 / 1e6),
-            _ => None,
+        // Since the primary had the oldest commit it lacks (as a
+        // heartbeat said), by this server's clock.
+        let lag = if behind == 0 {
+            Some(0.0)
+        } else {
+            lock(&r.marks)
+                .front()
+                .map(|&(_, at)| micros(SystemTime::now()).saturating_sub(at) as f64 / 1e6)
         };
         let c = r.source();
         out.push(Link {

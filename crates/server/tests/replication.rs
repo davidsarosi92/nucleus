@@ -278,6 +278,110 @@ fn token(s: &mut nucleus_sql::Session) -> i64 {
     }
 }
 
+/// A replica's live queries and past snapshots, in SQL (§M17.5 R2's,
+/// tested in R7): a subscription there is told of its primary's commits
+/// as they are applied, and `AS OF COMMIT` reads there what the primary
+/// had at that commit — the same timestamps on both.
+#[test]
+fn a_replicas_live_queries_and_past_snapshots() {
+    let d = dir("live");
+    let (addr, pdb, _p) = primary(&d.join("p"));
+    let mut ps = session(&pdb);
+    ps.execute("CREATE TABLE t (id bigint PRIMARY KEY, v text)")
+        .unwrap();
+    ps.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+    let before = token(&mut ps);
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let (r, f) = following(&rdb, addr, "r");
+    // Seeded: the primary's snapshot as one commit, where the replica's
+    // history begins.
+    let seeded = r.state().applied;
+    let mut rs = session(&rdb);
+    assert_eq!(
+        one(&mut rs, &format!("SELECT nc_wait_commit({before}, 10000)")),
+        nucleus_sql::types::Value::Bool(true)
+    );
+    let first = rs
+        .execute("SUBSCRIBE w AS SELECT id, v FROM t")
+        .unwrap()
+        .pop();
+    match first {
+        Some(nucleus_sql::Output::Rows { rows, .. }) => assert_eq!(rows.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    // A commit on the primary, waited for on the replica.
+    let waiting = std::thread::spawn(move || {
+        let out = rs.execute("CHANGES w WAIT 10000").unwrap().pop();
+        (rs, out)
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    ps.execute("UPDATE t SET v = 'b' WHERE id = 1").unwrap();
+    ps.execute("INSERT INTO t VALUES (2, 'c')").unwrap();
+    let after = token(&mut ps);
+    let (mut rs, out) = waiting.join().unwrap();
+    let Some(nucleus_sql::Output::Rows { rows, .. }) = out else {
+        panic!("{out:?}")
+    };
+    assert!(!rows.is_empty(), "nothing told");
+    // Every batch until both commits: (nc_ts, nc_diff, id, v).
+    let mut got: Vec<(i64, String)> = rows
+        .iter()
+        .map(|r| (r[1].render().parse().unwrap(), r[3].render()))
+        .collect();
+    while !got.iter().any(|(_, v)| v == "c") {
+        match rs.execute("CHANGES w WAIT 10000").unwrap().pop() {
+            Some(nucleus_sql::Output::Rows { rows, .. }) if !rows.is_empty() => got.extend(
+                rows.iter()
+                    .map(|r| (r[1].render().parse().unwrap(), r[3].render())),
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            (-1, "a".to_string()),
+            (1, "b".to_string()),
+            (1, "c".to_string())
+        ]
+    );
+    rs.execute("UNSUBSCRIBE w").unwrap();
+    // As it was at each commit, on the replica and on the primary.
+    assert_eq!(
+        one(&mut rs, &format!("SELECT nc_wait_commit({after}, 10000)")),
+        nucleus_sql::types::Value::Bool(true)
+    );
+    // Before its seed the replica had nothing: too old there, not empty.
+    let e = rs
+        .execute(&format!("BEGIN READ ONLY AS OF COMMIT {}", seeded - 1))
+        .and_then(|_| rs.execute("SELECT count(*) FROM t"));
+    assert_eq!(e.map(|_| ()).unwrap_err().code.to_string(), "72000");
+    let _ = rs.execute("ROLLBACK");
+    for s in [&mut rs, &mut ps] {
+        s.execute(&format!("BEGIN READ ONLY AS OF COMMIT {seeded}"))
+            .unwrap();
+
+        assert_eq!(
+            one(s, "SELECT string_agg(v, ',' ORDER BY id) FROM t"),
+            nucleus_sql::types::Value::Text("a".into())
+        );
+        s.execute("COMMIT").unwrap();
+        assert_eq!(
+            one(
+                s,
+                &format!("SELECT (SELECT count(*) FROM t AS OF COMMIT {seeded}), count(*) FROM t")
+            ),
+            nucleus_sql::types::Value::Int(1)
+        );
+    }
+    r.stop();
+    f.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Synchronous replication and commit tokens (§M17.5 R3): with no replica
 /// a commit waits, unseen; a replica seeded meanwhile lets it go, and from
 /// then on each commit returns with the replica having it.  And without:

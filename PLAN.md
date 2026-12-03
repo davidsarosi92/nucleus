@@ -306,7 +306,7 @@ are marked ✅.
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
-| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members |
+| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms) |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
@@ -17132,6 +17132,105 @@ simpler than per-range Raft (§M19), which later replaces it.
     synchronous mode and that a replica's every snapshot is one the
     primary had; real processes killed; the lag and a synchronous
     commit's cost measured.
+    **R7 ✅ (2026-12-03).**  As built (DOCS §9 "Read replicas",
+    "Automatic failover"):
+    - **Chaos tests** (`crates/server/tests/cluster.rs`, `chaos_*`): a
+      primary and two replicas, a primary, a replica and a witness, and
+      four members (two replicas and a witness); three writers on
+      whichever member takes writes, each commit waiting for one
+      replica; sixteen faults chosen by a seed — a member cut off, a way
+      cut one way only, ways made late (20–320 ms a chunk), connections
+      reset, a member's rounds held back (`Member::stall`: a process
+      paused, its sessions going on) — then healed. Checked: one member
+      takes writes, every commit answered is on it, the replicas
+      following it have its rows, never did two take writes at once,
+      and every snapshot a replica showed during the run (read there
+      `BEGIN READ ONLY AS OF COMMIT n` at the commit it had applied —
+      R2's SQL-level `AS OF`) is the last primary's at `n` when `n` is
+      in its history (the epochs' forks decide). One seed per test in
+      `cargo test`; `NUCLEUS_SIM_CASES` for more (about 140 seeds run;
+      after the fixes below, 36 with no failure), `NUCLEUS_SEED` for one. Not
+      the planned simulator: `SimPlatform` has no network and no
+      scheduler (§M19 needs both), so the proxies are real sockets and
+      a seed's run is not exactly repeated — the faults are.
+    - Found by the chaos tests, each with a test that fails without its
+      fix:
+      - **Two members took writes at once** (a seed: a primary's rounds
+        held back past its lease): the lease's end lived only in the
+        thread that keeps it, and the sessions went on writing.
+        `Engine::set_writes_until`: past the lease's end the database
+        is a replica — a transaction begins read only, a commit not yet
+        made is refused (`25006`, nothing written) — whatever that
+        thread does (etcd's and CockroachDB's lease checks against the
+        clock). `a_paused_primary_takes_no_writes_past_its_lease`.
+      - **Answered commits lost** (two seeds, after the back-off below):
+        a primary without its lease, asking for none, may vote — and
+        voted for any candidate (`applied_for_vote` was 0 for a
+        primary); a replica lacking what the other replica had answered
+        for was elected. Every member now compares its own last commit
+        (Raft's election restriction); a member's "leased" honours the
+        lease's end too. `a_primary_votes_for_no_replica_lacking_its_commits`.
+    - **R4d's leftover, fixed**: a primary without its lease asks again
+      only two leases and a random part of one after a round without a
+      majority — granting a lease is hearing a primary, so asking on it
+      kept the members it still reached from voting (Raft's
+      CheckQuorum). `a_primary_reaching_one_member_keeps_no_election_back`
+      (four members, the primary reaching one replica: nobody elected
+      in 20 s before; a replica within about a lease now).
+    - **`--rejoin`**: a primary a newer epoch replaced
+      (`Member::replaced`: it knows the epoch, hears from it, holds no
+      lease) marks its directory (`cluster-rejoin`) and exits 75; started
+      again, its directory renamed `<dir>.forked-<epoch>`, `<dir>` made
+      anew with only its vote, it follows the cluster's primary in the
+      slot of its member's name, seeded, until it is promoted (the user
+      chose this over a manual command or dropping the old copy). No
+      rewind: a primary with nothing after the fork is seeded anew too
+      — the new primary keeps no slot for it (Patroni's `pg_rewind` is
+      the next step if it matters). Tested with processes in
+      `a_cluster_seen_whole_and_by_its_checks` (the old primary killed,
+      started again: exit 75; again: set aside, following, seeded).
+    - **R2's leftovers**: `AS OF` on a replica (above) found a replica
+      reading an *empty database* `AS OF` a commit before its seed: the
+      seed now begins the database's history (`00 06`,
+      `Transaction::begin_history`; `72000` before it). Live queries on
+      a replica: `a_replicas_live_queries_and_past_snapshots`
+      (`SUBSCRIBE` there, `CHANGES … WAIT` told of the primary's
+      commits).
+    - **Measured** (`bench/replication.py`, `bench/all.sh replication`):
+      a primary and a replica on one machine, one writer and eight.
+      Two costs found and removed:
+      - The replica synced its log once per applied commit (71% of its
+        apply thread in `fcntl`), so it applied about 4,500 commits a
+        second while the primary's group commit took 9,800: 26,000
+        commits behind after five seconds, seven seconds to catch up.
+        A commit applied is now visible at once and made durable with
+        its batch by one sync (`commit_replicated_lazy`,
+        `Engine::sync_log`) before the heartbeat ending the batch is
+        answered — what a replica says it applied is durable, and what a
+        crash loses before is sent again.
+      - The primary, with answers due, looked a millisecond for more
+        commits before reading them: a synchronous commit waited that
+        (R3's "window" question: the window itself costs nothing
+        measurable once the look is gone).
+      - Single runs on the M2 Pro (not yet by §M14.31's method: its run
+        waited for the machine — a VM held 6.7 cores — and goes to
+        docs/benchmarks.md when it runs), before → after: a synchronous
+        commit, one writer, 2.28 → 0.32 ms (an asynchronous one 0.24);
+        eight synchronous writers 3,500 → 7,100 commits/s (median 2.24
+        → 1.10 ms), asynchronous 9,800 → 13,000; the replica's lag under
+        eight asynchronous writers at most 26,000 → 6 commits (3.1 s →
+        9 ms), caught up after the load in 7 s → 24 ms.
+    - The lag in seconds read `0` (or `NULL`) while thousands of
+      commits behind: it came from commit times, which exist only with
+      `--history`. Now as PostgreSQL measures it: on a primary, since
+      the oldest commit its replica lacks was here (noted at each
+      heartbeat sent, the `LagTracker`), on a replica since its primary
+      had it (the heartbeats' clock).
+    - Left: the decoder's memory for a huge transaction (R2's reorder
+      buffer, its own step); the LSM routes and branches on a replica
+      (R2); a vote compares last commits, not (epoch, commit) as Raft's
+      (term, index) — safe, but a stale former primary may refuse a
+      candidate it should not.
 
 **Done when:** replicas follow the primary under load, a promotion loses no
 committed write in synchronous mode (crash and partition tests), and
