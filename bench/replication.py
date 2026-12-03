@@ -214,17 +214,21 @@ def main():
             c.execute("CREATE TABLE t (id bigint PRIMARY KEY, w int, v text)")
             c.close()
             t = alone(pair)
-            out.append((f"{mode}: commit, 1 writer (median)", [x * 1000 for x in t], "ms", method.median(t) * 1000))
+            # (One value a run, as each figure's: a run's thousands of
+            # commit times made the bootstrap over all runs take hours.)
+            out.append((f"{mode}: commit, 1 writer (median)", [method.median(t) * 1000], "ms",
+                        method.median(t) * 1000))
             out.append((f"{mode}: commit, 1 writer (p99)", [percentile(t, 0.99) * 1000], "ms",
                         percentile(t, 0.99) * 1000))
             t, rate, lc, ls, caught = under_load(pair, args.seconds)
             out.append((f"{mode}: commits/s, {WRITERS} writers", [rate], "1/s", rate))
-            out.append((f"{mode}: commit, {WRITERS} writers (median)", [x * 1000 for x in t], "ms",
+            out.append((f"{mode}: commit, {WRITERS} writers (median)", [method.median(t) * 1000], "ms",
                         method.median(t) * 1000))
             out.append((f"{mode}: commit, {WRITERS} writers (p99)", [percentile(t, 0.99) * 1000], "ms",
                         percentile(t, 0.99) * 1000))
             if lc:
-                out.append((f"{mode}: replica lag, commits (median)", lc, "commits", method.median(lc)))
+                out.append((f"{mode}: replica lag, commits (median)", [method.median(lc)], "commits",
+                            method.median(lc)))
                 out.append((f"{mode}: replica lag, commits (max)", [max(lc)], "commits", max(lc)))
             if ls:
                 out.append((f"{mode}: replica lag, s (max)", [max(ls)], "s", max(ls)))

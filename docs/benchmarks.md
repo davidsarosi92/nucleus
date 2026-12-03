@@ -2171,6 +2171,53 @@ written earlier stay in what the server reads: on one server, four
 rounds of 15,000 writes each took the server's part of an idle round
 from 3.7 to 5.3 ms.
 
+## Replication
+
+`bash bench/all.sh replication` (PLAN.md §M17.5 R7,
+`bench/replication.py`): a primary and one replica, servers on this
+machine over directories of their own, a table `t (id bigint PRIMARY
+KEY, w int, v text)`; asynchronous replication, then synchronous
+(`--sync-replicas 1`: a commit answered once the replica applied it
+durably), each with a fresh pair.  "1 writer" is one client's 2,000
+`INSERT`s one at a time (the median and the 99th percentile of their
+times); "8 writers" eight clients inserting for 5 s, each its own
+connection.  The replica's lag is read from its metrics every 50 ms
+while the eight insert; "caught up" is from the writers' last answered
+commit to the replica having it.  Each figure one value a run, five
+runs; the replica's copy checked against the primary's after each mode:
+
+| replication | nucleus |
+|---|---:|
+| async: commit, 1 writer (median), ms | 0.256 [0.245–0.312] ±19% ⚠ |
+| async: commit, 1 writer (p99), ms | 0.805 [0.729–1.16] ±28% ⚠ |
+| async: commits/s, 8 writers, 1/s | 13,805 [13,307–14,037] ±4% |
+| async: commit, 8 writers (median), ms | 0.556 [0.552–0.570] ±2% |
+| async: commit, 8 writers (p99), ms | 1.04 [0.974–1.11] ±31% ⚠ |
+| async: replica lag, commits (median), commits | 0.000 [0.000–0.000] ±216% ⚠ |
+| async: replica lag, commits (max), commits | 9.00 [7.00–10.0] ±24% ⚠ |
+| async: replica lag, s (max), s | 0.015 [0.013–0.017] ±48% ⚠ |
+| async: caught up after the load, ms | 34.3 [24.4–39.5] ±52% ⚠ |
+| sync: commit, 1 writer (median), ms | 0.307 [0.303–0.318] ±38% ⚠ |
+| sync: commit, 1 writer (p99), ms | 1.07 [0.957–1.32] ±38% ⚠ |
+| sync: commits/s, 8 writers, 1/s | 7,440 [7,255–7,506] ±4% |
+| sync: commit, 8 writers (median), ms | 1.06 [1.05–1.06] ±2% |
+| sync: commit, 8 writers (p99), ms | 1.44 [1.41–1.59] ±26% ⚠ |
+| sync: replica lag, commits (median), commits | 0.000 [0.000–0.000] ±0% |
+| sync: replica lag, commits (max), commits | 3.00 [3.00–5.00] ±43% ⚠ |
+| sync: replica lag, s (max), s | 0.000547 [0.000526–0.000607] ±18% ⚠ |
+| sync: caught up after the load, ms | 19.3 [14.1–42.2] ±68% ⚠ |
+
+Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS-27.2.1-arm64-arm-64bit-Mach-O — nucleus ebb8cd332+changes — 2026-12-03T22:58:44+00:00
+
+A synchronous commit costs a round trip to the replica and its sync:
+0.31 ms against 0.26 alone, 1.06 against 0.56 ms under eight writers,
+whose commits share the replica's syncs (7,400 against 13,800 commits a
+second).  The replica keeps up with the primary's group commit: under
+eight asynchronous writers it is at most about 9 commits (15 ms)
+behind, and has the last commit 34 ms after it was answered.  The tails
+(p99, the lag's largest, "caught up") vary from run to run (⚠), as
+tails do; the medians and rates hold within 4 %.
+
 ## Embedded editions
 
 PLAN.md §M14.23.  Python's in the process and over TCP are under *Local
