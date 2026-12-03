@@ -638,6 +638,12 @@ fn chaos(seed: u64, roles: &[Role]) {
             .join("\n")
     };
     let mut probe: Option<(usize, std::thread::JoinHandle<bool>)> = None;
+    // The writer's last commit when first seen taking writes: the others
+    // have it once caught up.  (Not its last commit at each look: the
+    // writers go on, and under synchronous replication one of theirs is
+    // nearly always on its way — on a slow machine the others never
+    // "had the last one", 30 s long.)
+    let mut target: Option<(usize, u64)> = None;
     let primary = loop {
         let w = c.writing();
         if let [p] = w[..] {
@@ -667,7 +673,10 @@ fn chaos(seed: u64, roles: &[Role]) {
                 || probe
                     .as_ref()
                     .is_some_and(|(q, h)| *q == p && h.is_finished());
-            let last = u64::from(c.db(p).engine().last_commit());
+            if target.is_none_or(|(q, _)| q != p) {
+                target = Some((p, u64::from(c.db(p).engine().last_commit())));
+            }
+            let last = target.map_or(0, |(_, t)| t);
             let following = data.iter().filter(|&&i| i != p).all(|&i| {
                 c.nodes[i]
                     .r
