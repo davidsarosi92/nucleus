@@ -509,9 +509,13 @@ fn a_failover_under_load_loses_no_answered_commit() {
         })
         .collect();
     // Under load, the replicas follow.
+    // A slow runner answers fewer in the time (36 in 1.2 s on Windows):
+    // the load is counted, not timed.
     std::thread::sleep(lease * 3);
+    wait("a hundred commits answered", || {
+        answered.lock().unwrap().len() > 100
+    });
     let before = answered.lock().unwrap().len();
-    assert!(before > 100, "only {before} commits answered");
     let last = u64::from(c.db(0).engine().last_commit());
     wait("the replicas under load", || {
         c.r(1).state().applied >= last && c.r(2).state().applied >= last

@@ -144,6 +144,7 @@ function wasi(memory: () => WebAssembly.Memory): Record<string, (...a: never[]) 
     fd_read: () => ERRNO.BADF,
     fd_close: () => ERRNO.BADF,
     fd_seek: () => ERRNO.BADF,
+    fd_sync: () => ERRNO.BADF,
     fd_fdstat_get: (fd: number, out: number) => {
       if (fd > 2) return ERRNO.BADF;
       // A character device, no flags, no rights to speak of.
@@ -155,6 +156,7 @@ function wasi(memory: () => WebAssembly.Memory): Record<string, (...a: never[]) 
     fd_prestat_get: () => ERRNO.BADF,
     fd_prestat_dir_name: () => ERRNO.BADF,
     path_open: () => ERRNO.NOENT,
+    path_rename: () => ERRNO.BADF,
     poll_oneoff: (subs: number, events: number, n: number, out: number) => {
       // A sleep (the only use): returns at once, every subscription done.
       for (let i = 0; i < n; i++) {

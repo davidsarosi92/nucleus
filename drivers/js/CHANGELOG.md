@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The browser edition starts again: the engine's WebAssembly imports
+  `fd_sync` and `path_rename` too (a replication slot's file, §M17.5 R1),
+  which the WASI shim now answers (no files there: `EBADF`).
 - Clients of a cluster (nucleus PLAN.md §M17.5 R5e, protocol version
   12), over TCP: several servers in the URL (`nucleus://u:p@a:1,b:2/db`,
   `?target=`, `load_balance=random`, `failover_timeout=`) or `hosts`,
