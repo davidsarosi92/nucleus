@@ -20,8 +20,9 @@ use std::io::{self, Read};
 /// the connection becomes a replica's stream, [`replication`]); 12 the
 /// server's role in `W` (a [`role`]) and the session's last commit in
 /// `R` (its commit token); 13 the routes of a replica's stream (`r`); 14
-/// the branches (`b`).
-pub const VERSION: u16 = 14;
+/// the branches (`b`); 15 each branch's own branches on its stream, where
+/// they were made (`n`).
+pub const VERSION: u16 = 15;
 
 /// A server's role, in `W` from version 12 (PLAN.md §M17.5 R5).
 pub mod role {
@@ -114,8 +115,10 @@ pub mod kind {
     /// The store's routes, before the commits that write into them
     /// (server, from version 13).
     pub const ROUTES: u8 = b'r';
-    /// The database's branches (server, from version 14).
+    /// The database's branches (server, version 14 only).
     pub const BRANCHES: u8 = b'b';
+    /// The stream's branch's own branches (server, from version 15).
+    pub const CHILDREN: u8 = b'n';
     /// What the replica has applied and made durable (client).
     pub const APPLIED: u8 = b'p';
     /// A cluster member asks for a vote (version 11, §M17.5 R4c).
@@ -922,6 +925,16 @@ pub mod cluster {
 ///   reused: a branch dropped and made again under its name is another)
 ///   — at the stream's start and again when they changed.  A replica
 ///   follows each on a stream of its own, logged in to that branch.
+///   Version 14 only: from 15, `n`.
+/// - `n` (server, from version 15, on every branch's stream): the
+///   stream's branch's own branches — a `u32` count, then each name, its
+///   id (`u32`) and, when its log is whole from where it was made and a
+///   slot of the stream's name holds it, its clock then (`u8` 1 and a
+///   `u64`; else `u8` 0) — at the stream's start, then before the first
+///   commit after one was made, and when one was dropped.  A replica
+///   whose copy is at that clock makes the branch of it (constant time)
+///   and follows it from its log's start; else it seeds it.  It follows
+///   each on a stream of its own, logged in to that branch.
 /// - `p` (client): the restart LSN and the timestamp of the last commit
 ///   applied and durable there: the primary holds its log from that LSN.
 /// - An error (`E`) ends the stream; so does closing the connection.
@@ -965,6 +978,22 @@ pub mod replication {
         pub id: u32,
     }
 
+    /// A branch of the stream's branch, as [`Message::Children`] tells of
+    /// it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ChildOf {
+        /// Its name.
+        pub name: String,
+        /// Its id on the primary (never reused).
+        pub id: u32,
+        /// Its clock when it was made — the stream's branch's last commit
+        /// then — when its log is whole from there and a slot of the
+        /// stream's name holds it: a replica whose copy of the stream's
+        /// branch is at that commit makes the branch of it and follows it
+        /// from its log's start, with no seed.
+        pub made_at: Option<u64>,
+    }
+
     /// A message of the stream (the server's side).
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Message {
@@ -1001,8 +1030,12 @@ pub mod replication {
         /// The primary's routes: each range of store keys `[start, end)`
         /// and its engine's code.
         Routes(Vec<(Vec<u8>, Vec<u8>, u8)>),
-        /// The database's branches but the main one, parents first.
+        /// The database's branches but the main one, parents first
+        /// (version 14).
         Branches(Vec<BranchOf>),
+        /// The stream's branch's own branches, all of them, each sent
+        /// before the first commit after it was made.
+        Children(Vec<ChildOf>),
         /// The primary's last commit and clock.
         Heartbeat {
             /// Its last commit.
@@ -1149,6 +1182,21 @@ pub mod replication {
                 }
                 kind::BRANCHES
             }
+            Message::Children(all) => {
+                put::u32(&mut out, all.len() as u32);
+                for b in all {
+                    put::str(&mut out, &b.name);
+                    put::u32(&mut out, b.id);
+                    match b.made_at {
+                        Some(ts) => {
+                            out.push(1);
+                            put::u64(&mut out, ts);
+                        }
+                        None => out.push(0),
+                    }
+                }
+                kind::CHILDREN
+            }
             Message::Routes(routes) => {
                 put::u32(&mut out, routes.len() as u32);
                 for (start, end, engine) in routes {
@@ -1226,6 +1274,20 @@ pub mod replication {
                     });
                 }
                 Message::Branches(all)
+            }
+            kind::CHILDREN => {
+                let n = r.u32()? as usize;
+                let mut all = Vec::with_capacity(n.min(1 << 10));
+                for _ in 0..n {
+                    let name = r.str()?;
+                    let id = r.u32()?;
+                    let made_at = match r.u8()? {
+                        0 => None,
+                        _ => Some(r.u64()?),
+                    };
+                    all.push(ChildOf { name, id, made_at });
+                }
+                Message::Children(all)
             }
             kind::ROUTES => {
                 let n = r.u32()? as usize;
@@ -1322,6 +1384,19 @@ pub mod replication {
                     },
                 ]),
                 Message::Branches(vec![]),
+                Message::Children(vec![
+                    ChildOf {
+                        name: "dev".into(),
+                        id: 3,
+                        made_at: Some(17),
+                    },
+                    ChildOf {
+                        name: "x".into(),
+                        id: 9,
+                        made_at: None,
+                    },
+                ]),
+                Message::Children(vec![]),
                 Message::Heartbeat {
                     ts: 8,
                     now: 12,

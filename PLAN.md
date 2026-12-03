@@ -17221,6 +17221,13 @@ simpler than per-range Raft (§M19), which later replaces it.
         → 1.10 ms), asynchronous 9,800 → 13,000; the replica's lag under
         eight asynchronous writers at most 26,000 → 6 commits (3.1 s →
         9 ms), caught up after the load in 7 s → 24 ms.
+      - By the method (2026-12-04, five runs, docs/benchmarks.md
+        "Replication"): a synchronous commit 0.31 ms (0.26 async); eight
+        writers 7,440 commits/s synchronous, 13,800 asynchronous; the lag
+        under eight at most 9 commits (15 ms).  The first method run
+        never ended: the script gave the bootstrap every commit's time
+        (tens of thousands a run, its 10,000 resamples in Python for
+        hours); each figure is now one value a run, as the others'.
     - The lag in seconds read `0` (or `NULL`) while thousands of
       commits behind: it came from commit times, which exist only with
       `--history`. Now as PostgreSQL measures it: on a primary, since
@@ -17283,10 +17290,36 @@ simpler than per-range Raft (§M19), which later replaces it.
         Mutants killed: no `b` sent, the drop skipped, the empty
         branch's clock at its parent's (first lived: the test's branch
         lay above main's clock; main now runs ahead).
-      - Not done: a branch made on the primary costs the replica a
-        seed of the whole branch (its parent's keys at the fork, read
-        again); a mark in the parent's log under the commit lock would
-        let the replica fork locally — kept for when it matters.
+      - **Made of its parent, no seed** (the same day, on the user's
+        word): a branch made on the primary cost the replica a seed of
+        the whole branch (its parent's keys at the fork, sent again).
+        Now each branch's stream tells of its own branches (`n`,
+        protocol 15, replacing 14's `b` but for version-14 replicas),
+        each before the first commit after it was made: a branch's
+        clock is its parent's last commit when made
+        (`Store::made_at`), and once the batch with the commits up to
+        it was read, any branch made since has a clock past them — so
+        the position is exact without a mark in the parent's log (the
+        idea first noted). There the replica's copy of the parent is
+        the primary's as the branch was made of it, so it makes the
+        branch the same way (`Engine::create_branch`, constant time)
+        and follows it from the start of the branch's log, which a slot
+        of its name holds — made by the primary as it tells of the
+        branch, so no checkpoint frees the log meanwhile. A branch told
+        of later (made before the seed, or before the primary
+        restarted: its clock then unknown) is seeded as before. The
+        copy carries its parent's place in the log until its first
+        commit writes its own and its id: restarted before, the replica
+        drops and makes it anew. Branches of branches the same way, each
+        follower following its branch's branches. `nc_drop_slot` now
+        drops the branches' slots of the name too.
+        - Tests: `a_replica_follows_every_branch` (branches made while
+          following, of main and of a branch, taken no seed; one made
+          before, one), `a_branch_made_right_after_a_commit_is_told_of_after_it`
+          (the stream held back by a silent relay, so the commit and the
+          branch are read in one batch). Mutants killed: no fast path,
+          the fast path at any clock, a branch told of before the commit
+          it was made at (lived until the held-back test).
     - Left: a vote compares last commits, not (epoch, commit) as Raft's
       (term, index) — safe, but a stale former primary may refuse a
       candidate it should not.

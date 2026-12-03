@@ -511,6 +511,25 @@ fn a_replica_follows_every_branch() {
     until("the same timestamps", &|| {
         last(&rdb, "pr") == last(&pdb, "pr") && last(&rdb, "dev") == last(&pdb, "dev")
     });
+    // One of main made while it follows, main written after: as main
+    // was then.
+    ps.execute("CREATE BRANCH qa").unwrap();
+    ps.execute("INSERT INTO t VALUES (100, 'main later')")
+        .unwrap();
+    until("qa followed", &|| {
+        rows_on(&rdb, "qa") == Some(21) && rows_on(&rdb, "main") == Some(22)
+    });
+    // Made where the replica's copy was: of it, no seed; dev, made
+    // before the replica was seeded, seeded.
+    let seeds = |b: &str| {
+        r.branch_replicas()
+            .into_iter()
+            .find(|(n, _)| n == b)
+            .map(|(_, x)| x.seeds())
+    };
+    assert_eq!(seeds("dev"), Some(1));
+    assert_eq!(seeds("pr"), Some(0));
+    assert_eq!(seeds("qa"), Some(0));
     let parent = |db: &Database, b: &str| {
         let all = db.engine().branches();
         let p = all.iter().find(|x| x.name == b).unwrap().parent.unwrap();
@@ -536,11 +555,11 @@ fn a_replica_follows_every_branch() {
     };
     assert_eq!(
         branches(nucleus_server::replication::links(None, Some(&r))),
-        ["dev", "main", "pr"]
+        ["dev", "main", "pr", "qa"]
     );
     assert_eq!(
         branches(nucleus_server::replication::links(Some(&p), None)),
-        ["dev", "main", "pr"]
+        ["dev", "main", "pr", "qa"]
     );
     // Dropped there, dropped here.
     ps.execute("DROP BRANCH pr").unwrap();
@@ -555,6 +574,51 @@ fn a_replica_follows_every_branch() {
         .execute("INSERT INTO t VALUES (5, 'after')")
         .unwrap();
     assert_eq!(rows_on(&rdb, "dev"), Some(4));
+    session(&rdb.branch_database("qa").unwrap())
+        .execute("INSERT INTO t VALUES (6, 'after')")
+        .unwrap();
+    assert_eq!(rows_on(&rdb, "qa"), Some(22));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A branch made right after a commit, the stream behind (§M17.5): told
+/// of after that commit, not before, so the replica's copy is where the
+/// primary's was and the branch is made of it, no seed.  (The stream
+/// stops reading the log while the replica's answers are held back.)
+#[test]
+fn a_branch_made_right_after_a_commit_is_told_of_after_it() {
+    let d = dir("branch-after");
+    let (addr, pdb, _p) = primary(&d.join("p"));
+    let mut ps = session(&pdb);
+    ps.execute("CREATE TABLE t (id bigint PRIMARY KEY, v text)")
+        .unwrap();
+    ps.execute("INSERT INTO t VALUES (0, 'main')").unwrap();
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    let relay = Silent::new(addr);
+    let (r, f) = following(&rdb, relay.addr, "r");
+    caught_up(&pdb, &r);
+    relay.silence(true);
+    for i in 1..=12 {
+        ps.execute(&format!("INSERT INTO t VALUES ({i}, 'main')"))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ps.execute("CREATE BRANCH x").unwrap();
+    relay.silence(false);
+    session(&pdb.branch_database("x").unwrap())
+        .execute("INSERT INTO t VALUES (99, 'x')")
+        .unwrap();
+    until("x followed", &|| rows_on(&rdb, "x") == Some(14));
+    let seeds = r
+        .branch_replicas()
+        .into_iter()
+        .find(|(n, _)| n == "x")
+        .map(|(_, x)| x.seeds());
+    assert_eq!(seeds, Some(0));
+    r.stop();
+    f.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
 

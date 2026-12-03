@@ -943,6 +943,9 @@ struct Branch {
     /// The layer above's note on the branch ([`Store::tag`]), recorded at
     /// each checkpoint.
     tag: AtomicU64,
+    /// Made in this process: its clock then — its parent's last commit
+    /// ([`Store::made_at`]).
+    made_at: std::sync::OnceLock<u64>,
     /// What its engines' compactions may drop
     /// ([`Store::set_compaction_filter`]).
     filter: Mutex<Option<engines::FilterMaker>>,
@@ -1165,6 +1168,7 @@ fn open_branch(
         recovery: Recovery { meta, replayed },
         dropped: AtomicBool::new(false),
         tag: AtomicU64::new(0),
+        made_at: std::sync::OnceLock::new(),
     })
 }
 
@@ -1394,6 +1398,13 @@ impl Store {
     /// made since: its meta its parent's then).
     pub fn recovery(&self) -> Recovery {
         self.b.recovery
+    }
+
+    /// The branch's clock when it was made, if made since the store was
+    /// opened: its parent's meta then (a replica's branch made of its
+    /// own parent at that commit is this one, §M17.5).
+    pub fn made_at(&self) -> Option<u64> {
+        self.b.made_at.get().copied()
     }
 
     /// The meta value of the last batch written to this branch (or its
@@ -2618,6 +2629,7 @@ impl Store {
             meta,
             engines,
         )?);
+        let _ = b.made_at.set(meta);
         let mut ps = pager.space(parent);
         ps.points.push(origin);
         ps.points.sort_unstable();

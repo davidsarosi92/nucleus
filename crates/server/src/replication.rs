@@ -386,6 +386,53 @@ impl Primary {
         Ok(p)
     }
 
+    /// Branch `b` of this one's, as the stream of slot `slot` tells of
+    /// it: with its clock when it was made — this one's last commit then
+    /// — when that is known (made since the server started) and its log
+    /// is whole from its start, held there by a slot of the name (made
+    /// now, at that commit): a replica whose copy is at that commit makes
+    /// the branch of it and follows it from there (§M17.5).
+    fn child_of(self: &Arc<Self>, slot: &str, b: &nucleus_txn::BranchInfo) -> wire::ChildOf {
+        let made_at = (|| {
+            let cp = self.for_branch(&b.name).ok()?;
+            let engine = cp.db.engine();
+            // (0: an empty database's; a slot at 0 holds nothing.)
+            let c = engine.store().made_at().filter(|&c| c > 0)?;
+            let mut slots = lock(&cp.slots);
+            if slots.lost.contains_key(slot) {
+                return None;
+            }
+            if !slots.by_name.contains_key(slot) {
+                let id = slots.by_name.values().map(|s| s.id).max().unwrap_or(0) + 1;
+                engine.hold_log(id, Some(0));
+                if engine.log_start() > 0 {
+                    engine.hold_log(id, None);
+                    return None;
+                }
+                slots.by_name.insert(
+                    slot.to_string(),
+                    Slot {
+                        name: slot.to_string(),
+                        id,
+                        restart: 0,
+                        applied: c,
+                        peer: None,
+                        sent: c,
+                        acked_at: None,
+                    },
+                );
+                cp.save(&mut slots).ok()?;
+            }
+            let s = &slots.by_name[slot];
+            (s.restart == 0 && engine.log_start() == 0).then_some(c)
+        })();
+        wire::ChildOf {
+            name: b.name.clone(),
+            id: b.id,
+            made_at,
+        }
+    }
+
     /// The other branches' primaries opened so far.
     fn branch_primaries(&self) -> Vec<Arc<Primary>> {
         lock(&self.branches).values().cloned().collect()
@@ -636,8 +683,22 @@ impl Primary {
     }
 
     /// Drops slot `name` (not while its replica is connected): the log is
-    /// held for it no longer.  Whether there was one.
-    pub fn drop_slot(&self, name: &str) -> io::Result<bool> {
+    /// held for it no longer, nor on the branches (§M17.5).  Whether
+    /// there was one.
+    pub fn drop_slot(self: &Arc<Self>, name: &str) -> io::Result<bool> {
+        let mut dropped = self.drop_slot_here(name)?;
+        // The branches' slots of its name: its replica's of them.
+        if self.main.upgrade().is_none() {
+            for b in self.db.engine().branches() {
+                if b.parent.is_some() {
+                    dropped |= self.for_branch(&b.name)?.drop_slot_here(name)?;
+                }
+            }
+        }
+        Ok(dropped)
+    }
+
+    fn drop_slot_here(&self, name: &str) -> io::Result<bool> {
         let mut slots = lock(&self.slots);
         if slots.by_name.get(name).is_some_and(|s| s.peer.is_some()) {
             return Err(io::Error::other(format!(
@@ -894,6 +955,8 @@ impl Primary {
             out.write_all(&error_frame(code, &message, hint))?;
             out.flush()
         };
+        // The last commit the replica has or was sent.
+        let mut last_sent: u64;
         let mut reader = match start {
             Start::Seed => {
                 let (s, l) = match engine.replication_start(id) {
@@ -919,6 +982,7 @@ impl Primary {
                     self.save(&mut slots)?;
                 }
                 self.seed(s, l, epoch_of(&ours), version, out)?;
+                last_sent = s.into();
                 engine.read_commits(l, s)
             }
             Start::Resume {
@@ -1045,6 +1109,7 @@ impl Primary {
                     }
                     self.save(&mut slots)?;
                 }
+                last_sent = after;
                 engine.read_commits(restart, Timestamp::from(after))
             }
         };
@@ -1076,10 +1141,27 @@ impl Primary {
             let (k, b) = wire::encode(&Message::Routes(routes.clone()));
             out.write_all(&frame(k, &b))?;
         }
-        // The branches, on the main branch's stream: at the start, and
-        // again when they changed (each followed on a stream of its own).
-        let branches_sent = version >= BRANCHES_VERSION && self.main.upgrade().is_none();
+        // Version 14's: the branches, on the main branch's stream, at the
+        // start and again when they changed.
+        let branches_sent = version == BRANCHES_VERSION && self.main.upgrade().is_none();
         let mut branches: Option<Vec<wire::BranchOf>> = None;
+        // From 15: this branch's own branches, on its stream, each told of
+        // before the first commit after it was made — where a replica's
+        // copy is as the primary's was when the branch was made of it
+        // (§M17.5) — and the list again when one was dropped.
+        let children_sent = version >= CHILDREN_VERSION;
+        let me = engine.branch_info().id;
+        let mut known: Vec<u32> = Vec::new();
+        let mut children: Vec<wire::ChildOf> = Vec::new();
+        let mut told: Option<Vec<wire::ChildOf>> = None;
+        // Those due before a commit at `bound`: all those made before it.
+        let due = |children: &[wire::ChildOf], bound: u64| -> Vec<wire::ChildOf> {
+            children
+                .iter()
+                .filter(|c| c.made_at.is_none_or(|m| m < bound))
+                .cloned()
+                .collect()
+        };
         loop {
             if branches_sent {
                 let now = self.branch_list();
@@ -1105,6 +1187,27 @@ impl Primary {
                 }
             };
             let sent = !reads.is_empty();
+            if children_sent {
+                // (After the batch was read: a branch made since was made
+                // after each of its commits.)
+                let all = engine.branches();
+                let now: Vec<u32> = all
+                    .iter()
+                    .filter(|b| b.parent == Some(me))
+                    .map(|b| b.id)
+                    .collect();
+                if now != known {
+                    let mut next = Vec::new();
+                    for b in all.iter().filter(|b| b.parent == Some(me)) {
+                        match children.iter().find(|c| c.id == b.id) {
+                            Some(c) => next.push(c.clone()),
+                            None => next.push(self.child_of(name, b)),
+                        }
+                    }
+                    children = next;
+                    known = now;
+                }
+            }
             if sent && routes_sent {
                 let now = routes_of(engine).map_err(io::Error::other)?;
                 if now != routes {
@@ -1114,7 +1217,25 @@ impl Primary {
                 }
             }
             for r in reads {
+                if children_sent {
+                    let d = due(&children, u64::from(r.commit.ts));
+                    if told.as_ref() != Some(&d) {
+                        let (k, b) = wire::encode(&Message::Children(d.clone()));
+                        out.write_all(&frame(k, &b))?;
+                        told = Some(d);
+                    }
+                }
+                last_sent = last_sent.max(u64::from(r.commit.ts));
                 self.send_commit(name, r, out)?;
+            }
+            if children_sent {
+                let d = due(&children, last_sent.saturating_add(1));
+                if told.as_ref() != Some(&d) {
+                    let (k, b) = wire::encode(&Message::Children(d.clone()));
+                    out.write_all(&frame(k, &b))?;
+                    out.flush()?;
+                    told = Some(d);
+                }
             }
             if !sent && unanswered > 0 {
                 out.flush()?;
@@ -1350,6 +1471,14 @@ pub struct Replica {
     marks: Mutex<std::collections::VecDeque<(u64, u64)>>,
     /// A branch's replica: the id of the primary's branch it follows.
     branch_id: Option<u32>,
+    /// A branch's replica made of its parent here: its place in the
+    /// branch's log until its first commit keeps one (its copy carries
+    /// its parent's).
+    start: Mutex<Option<(u64, u64)>>,
+    /// Its [`BRANCH_OF_KEY`] written by a commit applied since it opened.
+    branch_of_written: std::sync::atomic::AtomicBool,
+    /// The seeds it took.
+    seeds: std::sync::atomic::AtomicU64,
     /// The main branch's replica: the other branches' replicas, by name.
     followers: Mutex<BTreeMap<String, Follower>>,
 }
@@ -1391,6 +1520,10 @@ const ROUTES_VERSION: u16 = 13;
 /// The protocol version from which the main branch's stream tells of the
 /// other branches (`b`).
 const BRANCHES_VERSION: u16 = 14;
+
+/// The protocol version from which each branch's stream tells of its own
+/// branches (`n`).
+const CHILDREN_VERSION: u16 = 15;
 
 /// The store's routes as the stream sends them.
 fn routes_of(engine: &nucleus_txn::Engine) -> Result<Vec<(Vec<u8>, Vec<u8>, u8)>, String> {
@@ -1471,13 +1604,14 @@ impl Replica {
     /// from whichever member serves (a cluster's replica, whose member
     /// must answer before its primary takes writes, §M17.5 R4d).
     pub fn open(db: Database, config: ReplicaConfig) -> Result<Arc<Self>, String> {
-        Self::open_with(db, config, None)
+        Self::open_with(db, config, None, None)
     }
 
     fn open_with(
         db: Database,
         config: ReplicaConfig,
         branch_id: Option<u32>,
+        start: Option<(u64, u64)>,
     ) -> Result<Arc<Self>, String> {
         if !valid_slot(&config.slot) {
             return Err(format!("{:?} is not a slot's name", config.slot));
@@ -1494,6 +1628,9 @@ impl Replica {
             at: std::sync::atomic::AtomicUsize::new(0),
             marks: Mutex::new(std::collections::VecDeque::new()),
             branch_id,
+            start: Mutex::new(start),
+            branch_of_written: std::sync::atomic::AtomicBool::new(false),
+            seeds: std::sync::atomic::AtomicU64::new(0),
             followers: Mutex::new(BTreeMap::new()),
         });
         match me.position()? {
@@ -1596,6 +1733,9 @@ impl Replica {
 
     /// Its position in its primary's log, as its last commit keeps it.
     fn position(&self) -> Result<Option<(u64, u64, String)>, String> {
+        if let Some((restart, ts)) = *lock(&self.start) {
+            return Ok(Some((restart, ts, self.config.slot.clone())));
+        }
         let t = self
             .db
             .engine()
@@ -1654,6 +1794,7 @@ impl Replica {
     /// The seed, applied: the connection to follow on.
     fn take_seed(&self) -> Result<nucleus_client::ReplicationStream, String> {
         let mut stream = self.connect(&Start::Seed)?;
+        self.seeds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let (ts, time, restart) = match stream.receive().map_err(client_error)? {
             Message::Seed {
                 ts, time, restart, ..
@@ -1714,78 +1855,110 @@ impl Replica {
         }
     }
 
-    /// The branches' replicas stopped and gone: those still following
-    /// end within a heartbeat.
+    /// The branches' replicas stopped and gone, theirs too (each
+    /// returned): those still following end within a heartbeat.
     fn end_followers(&self) -> Vec<Arc<Replica>> {
+        let out = self.branch_replicas().into_iter().map(|(_, r)| r).collect();
         let all = std::mem::take(&mut *lock(&self.followers));
-        let mut out = Vec::new();
         for (_, mut f) in all {
             f.replica.stop();
             if let Some(h) = f.thread.take() {
                 let _ = h.join();
             }
-            out.push(f.replica);
         }
         out
     }
 
-    /// The branches the primary told of, followed here (§M17.5): each
-    /// made empty and followed — seeded — on a stream of its own, logged
-    /// in to it; one dropped there, or made again under its name (another
-    /// id), dropped here (its branches first).
-    fn follow_branches(&self, list: &[wire::BranchOf]) -> Result<(), String> {
+    /// The stream's branch's own branches, as the primary told of them,
+    /// followed here (§M17.5), each on a stream of its own, logged in to
+    /// it.  One made where this copy is now — at its clock then — is made
+    /// of this one (constant time) and followed from its log's start;
+    /// another is made empty and seeded.  One here the primary no longer
+    /// has, or has made again under its name (another id), is dropped
+    /// with its own branches.
+    fn follow_children(&self, list: &[wire::ChildOf]) -> Result<(), String> {
         let engine = self.db.engine();
+        let me = engine.branch_info().id;
         let here = engine.branches();
-        let name_of = |id: u32| here.iter().find(|b| b.id == id).map(|b| b.name.clone());
-        let mut local: Vec<_> = here.iter().filter(|b| b.parent.is_some()).collect();
-        local.sort_by_key(|b| std::cmp::Reverse(b.id));
+        let ours = |b: &nucleus_txn::BranchInfo| b.parent == Some(me);
         let mut gone = Vec::new();
-        for b in local {
+        for b in here.iter().filter(|b| ours(b)) {
             let keep = match list.iter().find(|w| w.name == b.name) {
                 None => false,
-                Some(w) => {
-                    b.parent.and_then(name_of).as_deref() == Some(w.parent.as_str())
-                        && self
+                Some(w) => match lock(&self.followers).get(&b.name) {
+                    Some(f) => f.replica.branch_id == Some(w.id),
+                    None => {
+                        let db = self
                             .db
                             .branch_database(&b.name)
-                            .map_err(|e| e.to_string())
-                            .and_then(|db| branch_of(&db))?
-                            .is_none_or(|id| id == w.id)
-                }
+                            .map_err(|e| e.to_string())?;
+                        // Its own seed's, or none yet (made empty, not
+                        // seeded): a copy made of its parent and not yet
+                        // written carries its parent's place.
+                        match branch_of(&db)? {
+                            Some(id) => id == w.id,
+                            None => !is_following(&db)?,
+                        }
+                    }
+                },
             };
             if !keep {
-                gone.push(b.name.clone());
+                gone.push(b.clone());
             }
         }
-        for name in gone {
-            let f = lock(&self.followers).remove(&name);
+        for b in gone {
+            let f = lock(&self.followers).remove(&b.name);
             if let Some(mut f) = f {
                 f.replica.stop();
                 if let Some(h) = f.thread.take() {
                     let _ = h.join();
                 }
             }
-            engine.drop_branch(&name).map_err(|e| e.to_string())?;
-            crate::log!("nucleus: replica: branch {name} dropped, as on the primary");
+            // Its branches first.
+            let all = engine.branches();
+            let mut under = vec![b.id];
+            let mut i = 0;
+            while i < under.len() {
+                let p = under[i];
+                under.extend(all.iter().filter(|x| x.parent == Some(p)).map(|x| x.id));
+                i += 1;
+            }
+            for id in under.iter().rev() {
+                if let Some(x) = all.iter().find(|x| x.id == *id) {
+                    engine.drop_branch(&x.name).map_err(|e| e.to_string())?;
+                }
+            }
+            crate::log!(
+                "nucleus: replica: branch {} dropped, as on the primary",
+                b.name
+            );
         }
         for w in list {
             if lock(&self.followers).contains_key(&w.name) {
                 continue;
             }
             let exists = engine.branches().iter().any(|b| b.name == w.name);
-            let db = if exists {
-                self.db.branch_database(&w.name)
+            let last = u64::from(engine.last_commit());
+            let (db, start) = if exists {
+                (self.db.branch_database(&w.name), None)
+            } else if w.made_at == Some(last) {
+                // This copy is the primary's branch as the branch was
+                // made of it: made the same way here.
+                (
+                    engine
+                        .create_branch(&w.name)
+                        .map(|_| ())
+                        .map_err(nucleus_kv::Error::from)
+                        .and_then(|()| self.db.branch_database(&w.name)),
+                    Some((0, last)),
+                )
             } else {
-                let parent = if w.parent == nucleus_kv::MAIN_BRANCH {
-                    self.db.clone()
-                } else {
-                    self.db
-                        .branch_database(&w.parent)
-                        .map_err(|e| e.to_string())?
-                };
-                parent.create_empty_branch(&w.name, Timestamp::from(0))
-            }
-            .map_err(|e| e.to_string())?;
+                (
+                    self.db.create_empty_branch(&w.name, Timestamp::from(0)),
+                    None,
+                )
+            };
+            let db = db.map_err(|e| e.to_string())?;
             let on = |c: &nucleus_client::Config| nucleus_client::Config {
                 database: w.name.clone(),
                 ..c.clone()
@@ -1795,7 +1968,7 @@ impl Replica {
                 slot: self.config.slot.clone(),
                 alternates: self.config.alternates.iter().map(on).collect(),
             };
-            let r = Self::open_with(db, config, Some(w.id))?;
+            let r = Self::open_with(db, config, Some(w.id), start)?;
             r.at.store(
                 self.at.load(std::sync::atomic::Ordering::Acquire),
                 std::sync::atomic::Ordering::Release,
@@ -1823,12 +1996,19 @@ impl Replica {
         Ok(())
     }
 
-    /// The branches' replicas now.
+    /// The seeds it took since it opened.
+    pub fn seeds(&self) -> u64 {
+        self.seeds.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The branches' replicas now, theirs too.
     pub fn branch_replicas(&self) -> Vec<(String, Arc<Replica>)> {
-        lock(&self.followers)
-            .iter()
-            .map(|(n, f)| (n.clone(), Arc::clone(&f.replica)))
-            .collect()
+        let mut out = Vec::new();
+        for (n, f) in lock(&self.followers).iter() {
+            out.push((n.clone(), Arc::clone(&f.replica)));
+            out.extend(f.replica.branch_replicas());
+        }
+        out
     }
 
     fn stopped(&self) -> bool {
@@ -2025,11 +2205,9 @@ impl Replica {
             let heard = micros(SystemTime::now());
             match m {
                 Message::Routes(routes) => make_routes(&self.db, &routes)?,
-                Message::Branches(list) => {
-                    if self.branch_id.is_none() {
-                        self.follow_branches(&list)?;
-                    }
-                }
+                // (Version 14's: this replica asks for 15.)
+                Message::Branches(_) => {}
+                Message::Children(list) => self.follow_children(&list)?,
                 Message::CommitPart(writes) => {
                     if open.is_none() {
                         open_lsn = engine.log_span().1;
@@ -2056,10 +2234,24 @@ impl Replica {
                         &position_value(restart, ts, &self.config.slot),
                     )
                     .map_err(|e| e.to_string())?;
+                    let mark = self.branch_id.filter(|_| {
+                        !self
+                            .branch_of_written
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    });
+                    if let Some(id) = mark {
+                        t.put(BRANCH_OF_KEY, &id.to_le_bytes())
+                            .map_err(|e| e.to_string())?;
+                    }
                     // Durable at the heartbeat ending the batch, before
                     // it is said applied: one sync a batch.
                     t.commit_replicated_lazy(Timestamp::from(ts), time)
                         .map_err(|e| e.to_string())?;
+                    if mark.is_some() {
+                        self.branch_of_written
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        lock(&self.start).take();
+                    }
                     self.note_lsn(ts, lsn);
                     {
                         let mut m = lock(&self.marks);

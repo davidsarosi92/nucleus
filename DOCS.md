@@ -1665,8 +1665,8 @@ which turns `wal_minimal` off: a fresh range written without the WAL
 - **Each branch decoded on its own:** a branch (§M14.13) has its own
   log, so its slots are its own (`replication-slots-b<id>` beside the
   main branch's file); `Primary::for_branch` gives a branch's, made when
-  a replica first asks for it, and the main branch's stream tells of the
-  branches (`b`, §10).
+  a replica first asks for it or its parent's stream first tells of it
+  (`n`, §10). `nc_drop_slot` drops the branches' slots of its name too.
 
 `tests/replication.rs` checks the decoded commits against what each
 transaction wrote. The workloads are random: big spilling transactions,
@@ -10041,16 +10041,23 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   replica that followed before protocol 13) stays in its B+tree, said so
   in its log.
 - **Its branches** (§M17.5). A replica follows every branch of its
-  primary. The main branch's stream names them (`b`, protocol 14: name,
-  parent, id) at its start and when they change; the replica makes a
-  branch it lacks empty under its parent, its clock its own, and follows
-  it on a stream of its own — logged in to that branch, under the same
-  slot name — seeded like any replica, so its commits keep the primary's
-  timestamps (a branch's clock begins at its parent's last commit there,
-  not here). The seed records the primary's branch id (`00 25 03`): a
-  branch dropped on the primary is dropped here (its own branches first),
-  and one dropped and made again under its name meanwhile — another id —
-  is dropped and seeded anew. `CREATE`, `DROP` and `RESET BRANCH` fail
+  primary, each on a stream of its own — logged in to that branch,
+  under the same slot name — its commits at the primary's timestamps.
+  Each branch's stream names that branch's own branches (`n`, protocol
+  15: name, id, the clock it was made at), each told of before the
+  first commit after it was made, so the replica's copy of the parent
+  is then where the primary's was when the branch was made of it: the
+  replica makes the branch of its copy the same way (constant time, no
+  data sent) and follows it from the start of the branch's log, which a
+  slot of its name, made by the primary as it tells of the branch,
+  holds. A branch told of later — made before the replica was seeded,
+  or before the primary restarted — is made empty, its clock its own,
+  and seeded. A seed, or a branch's first commit, records the primary's
+  branch id (`00 25 03`): a branch dropped on the primary is dropped
+  here (its own branches first), and one dropped and made again under
+  its name meanwhile — another id — is dropped and made anew; one made
+  of its parent here and never written yet, the replica restarted, is
+  made anew too (it carries its parent's place in the log). `CREATE`, `DROP` and `RESET BRANCH` fail
   there with `25006`. Promoted, each branch's history forks after its
   own last commit, its position gone, and its replica stops; the role is
   the server's, so every branch takes writes at once. Each branch's link
@@ -10619,11 +10626,15 @@ then on only these messages cross it:
   start and end as bytes and the engine's `u8`: 1 map, 2 LSM), after
   `Y` and at the stream's start, then before the first commit after
   they changed. The replica makes those it lacks.
-- **Branches** (version 14, §M17.5): `b`, on the main branch's stream
-  only, the database's other branches, parents before children (`u32`
-  count, then each name, its parent's name and its id there, `u32`,
-  never reused), at the stream's start and again when they change. The
+- **Branches** (version 15, §M17.5): `n`, on every branch's stream,
+  that branch's own branches (`u32` count, then each name, its id
+  there, `u32`, never reused, and — when its log is whole from where it
+  was made and a slot of the stream's name holds it — its clock then:
+  `u8` 1 and a `u64`, else `u8` 0): at the stream's start, then before
+  the first commit after one was made, and when one was dropped. The
   replica follows each on a stream of its own, logged in to it.
+  Version 14's `b` (the database's branches, on the main branch's
+  stream only) is still sent to a version-14 replica.
 - **Heartbeats:** `h` comes after each batch of commits, and once a
   second when there are none. It carries the primary's last commit, its
   clock (µs since the Unix epoch), its epoch, and its other slots (`u32`
@@ -10787,11 +10798,11 @@ untyped literal would be).
 ## 11. Drivers (`drivers/`)
 
 **Rust:** `nucleus-client` (`crates/client`, no dependencies).
-It speaks protocol version 14: `Client::replicate(slot, start)` turns a
+It speaks protocol version 15: `Client::replicate(slot, start)` turns a
 connection into a replica's `ReplicationStream` (`receive`, `applied`),
 which the server's replicas use (§9 "Read replicas"; 13 adds the routes
-`r` to the stream, 14 the branches `b`); the other drivers need nothing
-of 11, 13 or 14.
+`r` to the stream, 14 the branches `b`, 15 each branch's own `n`); the
+other drivers need nothing of 11, 13, 14 or 15.
 `Client::connect(Config)` (defaults: `127.0.0.1:20035`, user, password and
 database `nucleus`), `execute(sql, params) -> Reply` (columns, rows,
 command, count), `rows(sql, params)`, `query(sql, params, Format)` for
