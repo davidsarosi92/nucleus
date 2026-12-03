@@ -255,6 +255,11 @@ fn a_subscription_sends_its_result_after_each_change() {
     // Stopped: nothing more for it; its id free again.
     send(&mut ws, json!({ "id": "1", "type": "complete" }));
     send(&mut ws, json!({ "id": "2", "type": "complete" }));
+    // Their stop read before the change is made: the server reads in
+    // order, so the pong comes once it has (else the change may come
+    // first, and a result rightly with it).
+    send(&mut ws, json!({ "type": "ping" }));
+    assert_eq!(recv(&mut ws), json!({ "type": "pong" }));
     sql.execute("UPDATE posts SET title = 'uno' WHERE id = 1", &[])
         .unwrap();
     quiet(&mut ws, Duration::from_millis(300));

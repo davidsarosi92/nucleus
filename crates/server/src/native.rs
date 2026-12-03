@@ -306,6 +306,25 @@ fn logger(config: &Config, id: u32) -> impl Fn(&str, &str) + '_ {
     }
 }
 
+/// A socket read and written through a handle shared with
+/// [`handle`]'s `socket`.
+struct SharedSocket(Arc<TcpStream>);
+
+impl Read for SharedSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for SharedSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
 /// Serves one client until it says Bye or goes away.
 pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) -> io::Result<()> {
     let log = logger(config, id);
@@ -318,8 +337,12 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
     }
     let mut tls_info = None;
     // The socket itself, for a replica's stream's timeout (TLS or not).
-    let socket = stream.try_clone().ok();
+    // Plain, the very handle read and written: on Windows a socket's
+    // timeouts belong to its handle, and a clone's (a handle duplicated)
+    // do not reach the reads of the original.
+    let socket;
     let stream: Box<dyn crate::Stream> = if first[0] == crate::transport::TLS_HANDSHAKE {
+        socket = stream.try_clone().ok().map(Arc::new);
         let Some(tls) = &config.tls else {
             log("tls", "refused: this server has no TLS configured");
             return Ok(());
@@ -332,7 +355,9 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
         tls_info = Some(secured.info);
         secured.stream
     } else {
-        Box::new(stream)
+        let shared = Arc::new(stream);
+        socket = Some(Arc::clone(&shared));
+        Box::new(SharedSocket(shared))
     };
     serve(stream, kv, config, id, peer, tls_info, socket)
 }
@@ -371,7 +396,7 @@ fn serve(
     id: u32,
     peer: Option<std::net::IpAddr>,
     tls_info: Option<crate::TlsInfo>,
-    socket: Option<TcpStream>,
+    socket: Option<Arc<TcpStream>>,
 ) -> io::Result<()> {
     let log = logger(config, id);
     let (r, w) = crate::transport::split(stream);

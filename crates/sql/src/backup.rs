@@ -781,7 +781,16 @@ impl Target for DirTarget<'_> {
         let p = self.path(name);
         let dir = p.parent().unwrap_or(&self.root).to_path_buf();
         self.fs.create_dir_all(&dir)?;
-        let tmp = PathBuf::from(format!("{}.tmp", p.display()));
+        // A name of this writer's own: two may write one file at once (a
+        // server's scheduled restore test and `nucleus restore --test`),
+        // and a shared one let each remove or rename the other's.
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = PathBuf::from(format!(
+            "{}.{}-{}.tmp",
+            p.display(),
+            nucleus_platform::process_id(),
+            WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         if self.fs.exists(&tmp)? {
             self.fs.remove_file(&tmp)?;
         }
