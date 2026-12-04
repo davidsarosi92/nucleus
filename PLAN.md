@@ -310,7 +310,7 @@ are marked ✅.
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
-| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults |
+| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
@@ -18053,6 +18053,67 @@ style) across a thousand seeds without failure.
     - The mutation runner's timeout could not kill a hung run (memcap.sh
       runs its job in a process group of its own); it now kills every
       descendant's group, and the unit tests' tick loops are bounded.
+
+    **R4 ✅ (2026-12-04).**  As built (DOCS §6.7):
+    - ReadIndex (`Raft::read_index`): heartbeats carry a round number
+      and answers echo it; a read waits for a majority (of each set) to
+      answer a round sent after it was asked — reads between two
+      `ready`s share one round — and for an entry of the leader's term
+      to be committed; it comes out as a `ReadState` (`Ready::reads`),
+      served once its index is applied.  A leader stepping down drops
+      the reads not confirmed.
+    - Lease reads (`Raft::lease_read`): a member that heard a leader
+      votes for no one for an election timeout — counted from when it
+      last heard one, *not* reset by a term raised meanwhile, and from
+      its start (it may have answered just before a crash); a leader
+      serves reads at its commit while fewer than `lease_ticks` of its
+      ticks passed since a round a majority answered was sent —
+      `(election_ticks - 1) × (100 − drift) / (100 + drift)`, drift
+      10 % by default.  Ticks must count the time that passed (after a
+      pause, every tick missed: the simulator now catches a resumed
+      node's ticks up without moving time back).
+    - `kv`: puts, compare-and-swaps and reads through the log as a
+      client's numbered commands; sessions (the thesis, §6.3) answer a
+      command committed twice with its first result and ignore older
+      ones.  `linearizable`: WGL with Lowe's cache, key by key
+      (P-compositionality); in the raft crate rather than
+      `nucleus-testkit` (the study's plan), which pulls in the SQL engine.
+    - The simulator's clients: one to five, on one to three keys, reading
+      by ReadIndex, by lease or through the log (by seed), sent to the
+      node they think leads and again after 300 ms; every history checked.
+      Clients reach nodes directly, so a leader cut off still hears them.
+    - The first mutation round showed the history alone too weak a
+      witness: of 12 mutants only 4 died (ReadIndex without its round,
+      before the leader's own commit, two of the sessions'); a stale
+      read needs a write completed elsewhere, on the same key, in a
+      narrow window, and CheckQuorum masks a lease too long.  So the
+      simulator now also checks the promises themselves, after every
+      event: no leader holds its lease while a leader of a later term
+      exists; no read is confirmed by a leader if a leader of a later
+      term was elected before it was asked.  And it is harsher: a
+      message now and then a second late (by seed), and state machines
+      that apply up to 4 entries a tick behind (by seed).  Reviewing it
+      found a gap: a member whose term a late answer raised gave a vote
+      at that term within its promise (now refused, unless given before).
+      A test written against the old `a_node_back_from_a_partition…`
+      held by luck: without CheckQuorum, pre-vote stops a node only if
+      its log is behind — it now commits while the node is away.
+    - 1,000 seeds in 8 s (release); 10,000: 3.5 M commands, 2.18 M
+      client operations (1.01 M by ReadIndex, 151,000 by lease) checked
+      linearizable, 133,000 crashes, 13,125 voters replaced, in 89 s.
+    - Mutants, 13, all killed — by the history: ReadIndex without its
+      round, or before the leader's own commit, a retried command
+      applied again, a read served before its index is applied (once
+      state machines lag); by the lease's check: a lease twice the
+      election timeout, one without the drift margin, one without a
+      majority's answer; by ReadIndex's check: reads kept across a step
+      down; by direct tests (`a_read_waits_for_a_round_sent_after_it`,
+      `a_promise_to_a_leader_holds`, `kv`'s): an earlier round's answer
+      taken for the latest, a restarted member voting at once, the
+      promise forgotten when a term is raised, a same-term vote within
+      it, an older command applied late (equivalent under the simulator:
+      a client resends only its last command, and Raft's log order never
+      commits an older copy after a newer one).
 
 ### §M20 — Cluster membership + placement ⬜
 

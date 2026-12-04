@@ -128,6 +128,7 @@ checked against.
 - **Raft (Ongaro and Ousterhout, USENIX ATC 2014) and Ongaro's thesis (pre-vote, CheckQuorum); etcd's raft library (its documentation: the protocol as a state machine handing out a `Ready`, `findConflictByTerm`, probing and replicating followers); FoundationDB's and TigerBeetle's deterministic simulation (their documentation and the FoundationDB paper, SIGMOD 2021)** — the protocol, its interface, and the simulator of nodes that tests it. Written fresh in `nucleus_raft`. §M19 R1.
 - **TiKV's batch system (its documentation and blog: one write and one sync a round for every Raft group of a node); Raft's snapshots and log compaction (the paper, §7; Ongaro's thesis, ch. 5)** — `LogStore` and `Raft::compact`, written fresh in `nucleus_raft`. §M19 R2.
 - **Raft's joint consensus (the paper, §6) and Ongaro's thesis, ch. 4 (membership in effect once in the log, learners catching up, a removed leader stepping down, a removed member standing until its removal commits)** — `Raft::change_membership`, written fresh in `nucleus_raft`. §M19 R3.
+- **Ongaro's thesis, §6.3–§6.4 (client sessions; ReadIndex and lease reads); Wing and Gong (1993) and Lowe (2017) for the linearizability search, Horn and Kroening (FORTE 2015) for checking it key by key (P-compositionality), as Porcupine applies it (its documentation)** — `Raft::read_index`, `Raft::lease_read`, `nucleus_raft::kv` and `nucleus_raft::linearizable`, written fresh. §M19 R4.
 
 ## Compression and encodings
 

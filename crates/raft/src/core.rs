@@ -33,11 +33,15 @@ pub struct Config {
     pub seed: u64,
     /// The most entries one append carries.
     pub max_append: u64,
+    /// How far, in per cent, two members' ticks may differ in length: a
+    /// lease is cut short by it.
+    pub clock_drift_percent: u32,
 }
 
 impl Config {
     /// A member `id` of `voters`, with the defaults: elections after 10
-    /// to 20 ticks, heartbeats every tick, pre-vote and CheckQuorum on.
+    /// to 20 ticks, heartbeats every tick, pre-vote and CheckQuorum on,
+    /// ticks within 10 % of each other.
     pub fn new(id: NodeId, voters: &[NodeId]) -> Self {
         Self {
             id,
@@ -48,8 +52,40 @@ impl Config {
             check_quorum: true,
             seed: id,
             max_append: 64,
+            clock_drift_percent: 10,
         }
     }
+
+    /// A leader's lease, in its ticks from when a round of heartbeats was
+    /// sent.  A member that answered it votes for no one else for an
+    /// election timeout of its own ticks from when it heard the round —
+    /// at least `election_ticks - 1` whole ticks (the first may come at
+    /// once); in the leader's ticks, with every tick up to the drift
+    /// longer or shorter, that is at least this.
+    pub fn lease_ticks(&self) -> u32 {
+        let d = self.clock_drift_percent.min(99);
+        (self.election_ticks - 1) * (100 - d) / (100 + d)
+    }
+}
+
+/// A read confirmed: served once the state machine applied `index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadState {
+    /// What the caller gave [`Raft::read_index`].
+    pub ctx: u64,
+    /// The commit when the read was asked (or, if the leader had none of
+    /// its term committed yet, when it had).
+    pub index: Index,
+}
+
+/// A read asked of the leader, waiting.
+#[derive(Debug, Clone, Copy)]
+struct PendingRead {
+    ctx: u64,
+    /// The first round of heartbeats sent after it was asked.
+    round: u64,
+    /// Its index, once known.
+    index: Option<Index>,
 }
 
 /// What a member must keep across a crash: its term, its vote in it, and
@@ -114,6 +150,8 @@ pub struct Ready {
     pub messages: Vec<Message>,
     /// Committed entries to apply.
     pub committed: Vec<Entry>,
+    /// Reads confirmed, each to serve once its index is applied.
+    pub reads: Vec<ReadState>,
 }
 
 impl Ready {
@@ -124,6 +162,7 @@ impl Ready {
             && self.entries.is_empty()
             && self.messages.is_empty()
             && self.committed.is_empty()
+            && self.reads.is_empty()
     }
 }
 
@@ -143,6 +182,8 @@ struct Progress {
     active: bool,
     /// Heartbeat answers in a row showing it short of what was sent.
     stalls: u32,
+    /// The latest round of heartbeats it answered.
+    acked: u64,
 }
 
 /// One member of a Raft group.
@@ -174,6 +215,22 @@ pub struct Raft {
     membership: Membership,
     /// Where it comes from: its entry (0: the snapshot, or the start).
     membership_at: (Index, Term),
+    /// Ticks since a leader was last heard, or since this member started
+    /// (it may have answered a leader just before a crash): within an
+    /// election timeout, it votes for no one (a leader's lease rests on it).
+    since_leader: u32,
+    /// Ticks since it started.
+    ticks: u64,
+    /// The last round of heartbeats sent (a leader's).
+    round: u64,
+    /// When the recent rounds were sent, in ticks (a leader's lease).
+    rounds_sent: std::collections::VecDeque<(u64, u64)>,
+    /// Reads were asked: a round goes at the next `ready`.
+    round_wanted: bool,
+    /// Reads asked, in order, waiting for a majority to answer their round.
+    reads: std::collections::VecDeque<PendingRead>,
+    /// Reads confirmed, not yet handed out.
+    reads_ready: Vec<ReadState>,
 }
 
 impl Raft {
@@ -207,6 +264,13 @@ impl Raft {
             installing: None,
             membership: Membership::default(),
             membership_at: (0, 0),
+            since_leader: 0,
+            ticks: 0,
+            round: 0,
+            rounds_sent: std::collections::VecDeque::new(),
+            round_wanted: false,
+            reads: std::collections::VecDeque::new(),
+            reads_ready: Vec::new(),
             cfg,
         };
         r.refresh_membership(true);
@@ -265,6 +329,7 @@ impl Raft {
                 probe_sent: false,
                 active: true,
                 stalls: 0,
+                acked: 0,
             });
         }
     }
@@ -354,10 +419,14 @@ impl Raft {
         self.elapsed = 0;
     }
 
-    /// Whether a leader was heard within an election timeout: it may still
-    /// hold its lease, so votes are ignored (CheckQuorum's other half).
+    /// Whether a leader was heard within an election timeout (or this
+    /// member started within one): it may still hold its lease, so votes
+    /// are ignored (CheckQuorum's other half).  A leader holds its own.
+    /// Counted from when a leader was last heard, not reset by a term
+    /// raised meanwhile: a promise made to the leader stands.
     fn in_lease(&self) -> bool {
-        self.cfg.check_quorum && self.leader.is_some() && self.elapsed < self.cfg.election_ticks
+        self.cfg.check_quorum
+            && (self.role == Role::Leader || self.since_leader < self.cfg.election_ticks)
     }
 
     fn send(&mut self, to: NodeId, term: Term, body: Body) {
@@ -398,12 +467,20 @@ impl Raft {
         self.leader = leader;
         self.progress.clear();
         self.votes.clear();
+        // Reads not confirmed are dropped (their callers retry elsewhere);
+        // confirmed ones stand.
+        self.reads.clear();
+        self.rounds_sent.clear();
         self.reset_timeout();
     }
 
-    /// One tick of the caller's clock.
+    /// One tick of the caller's clock.  Its ticks must count the time
+    /// that passed — after a pause, every tick missed — for a lease to
+    /// hold.
     pub fn tick(&mut self) {
         self.elapsed = self.elapsed.saturating_add(1);
+        self.since_leader = self.since_leader.saturating_add(1);
+        self.ticks += 1;
         match self.role {
             Role::Leader => {
                 self.heartbeat_elapsed += 1;
@@ -504,6 +581,7 @@ impl Raft {
         self.heartbeat_elapsed = 0;
         let next = self.log.last_index() + 1;
         self.progress.clear();
+        self.rounds_sent.clear();
         self.track_members();
         // Its own entries count once persisted (`advance`).
         let own = self.log.stable_index();
@@ -527,6 +605,91 @@ impl Raft {
             });
         }
         Ok(self.append(Kind::Command(command)))
+    }
+
+    /// A linearizable read asked, if this member leads (ReadIndex, the
+    /// thesis §6.4): confirmed in a later [`Ready::reads`] under `ctx`
+    /// once a majority answered a round of heartbeats sent after it, with
+    /// the commit as it was — or, before the leader committed an entry of
+    /// its term (it may not know the latest commit yet), as it is then.
+    /// Not confirmed if this member stops leading first: the caller asks
+    /// again, elsewhere.
+    pub fn read_index(&mut self, ctx: u64) -> Result<(), NotLeader> {
+        if self.role != Role::Leader {
+            return Err(NotLeader {
+                leader: self.leader,
+            });
+        }
+        let index = self.own_term_committed().then_some(self.log.commit);
+        self.reads.push_back(PendingRead {
+            ctx,
+            round: self.round + 1,
+            index,
+        });
+        self.round_wanted = true;
+        Ok(())
+    }
+
+    /// A read served by the leader's lease, without a round of messages:
+    /// the commit to serve it at, if this member leads, has an entry of
+    /// its term committed and holds its lease — a majority answered a
+    /// round of heartbeats sent less than [`Config::lease_ticks`] ago, so
+    /// no other member can have been elected since.  `None`: ask
+    /// [`read_index`](Self::read_index).  Only with CheckQuorum (every
+    /// member's), on ticks that count the time that passed.
+    pub fn lease_read(&self) -> Option<Index> {
+        (self.holds_lease() && self.own_term_committed()).then_some(self.log.commit)
+    }
+
+    /// Whether this member leads and holds its lease: a majority answered
+    /// a round of heartbeats sent less than [`Config::lease_ticks`] ago
+    /// (with CheckQuorum) — no other member can have been elected since.
+    pub fn holds_lease(&self) -> bool {
+        if self.role != Role::Leader || !self.cfg.check_quorum {
+            return false;
+        }
+        let acked = self.round_acked();
+        let lease = u64::from(self.cfg.lease_ticks());
+        self.rounds_sent
+            .iter()
+            .find(|&&(r, _)| r == acked)
+            .is_some_and(|&(_, at)| self.ticks < at + lease)
+    }
+
+    /// Whether the commit is of this member's term (a leader's commit is
+    /// then the group's).
+    fn own_term_committed(&self) -> bool {
+        self.log.term(self.log.commit) == Some(self.term)
+    }
+
+    /// The latest round of heartbeats a majority answered (this member
+    /// answers its own at once).
+    fn round_acked(&self) -> u64 {
+        let id = self.cfg.id;
+        let (progress, round) = (&self.progress, self.round);
+        self.membership.committed(|v| {
+            if v == id {
+                round
+            } else {
+                progress.get(&v).map_or(0, |p| p.acked)
+            }
+        })
+    }
+
+    /// Reads whose round a majority answered, with their index, handed
+    /// out (in order).
+    fn confirm_reads(&mut self) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let acked = self.round_acked();
+        while let Some(&r) = self.reads.front() {
+            let Some(index) = r.index.filter(|_| r.round <= acked) else {
+                break;
+            };
+            self.reads.pop_front();
+            self.reads_ready.push(ReadState { ctx: r.ctx, index });
+        }
     }
 
     /// The leader's entry appended and sent: its index.
@@ -592,6 +755,13 @@ impl Raft {
     /// membership steps down (the thesis, §4.2.2).
     fn committed_more(&mut self) {
         self.broadcast_append_or_commit();
+        if self.own_term_committed() {
+            let commit = self.log.commit;
+            for r in self.reads.iter_mut().filter(|r| r.index.is_none()) {
+                r.index = Some(commit);
+            }
+            self.confirm_reads();
+        }
         if !self.membership_committed() {
             return;
         }
@@ -614,7 +784,25 @@ impl Raft {
         }
     }
 
+    /// A new round of heartbeats, its time noted for the lease.
     fn broadcast_heartbeat(&mut self) {
+        self.round += 1;
+        let round = self.round;
+        let (lease, now) = (u64::from(self.cfg.lease_ticks()), self.ticks);
+        while self
+            .rounds_sent
+            .front()
+            .is_some_and(|&(_, at)| at + lease <= now)
+        {
+            // Past any lease.
+            self.rounds_sent.pop_front();
+        }
+        if self.rounds_sent.len() >= 4_096 {
+            // Many reads within a lease: the oldest forgotten (the lease
+            // only shortens).
+            self.rounds_sent.pop_front();
+        }
+        self.rounds_sent.push_back((round, self.ticks));
         let commit = self.log.commit;
         for p in self.peers() {
             let Some(pr) = self.progress.get_mut(&p) else {
@@ -623,7 +811,7 @@ impl Raft {
             // A lost probe may go again.
             pr.probe_sent = false;
             let c = commit.min(pr.matched);
-            self.send(p, self.term, Body::Heartbeat { commit: c });
+            self.send(p, self.term, Body::Heartbeat { commit: c, round });
         }
     }
 
@@ -746,7 +934,11 @@ impl Raft {
                 last_index,
                 last_term,
             } => {
-                let granted = (self.vote.is_none() || self.vote == Some(m.from))
+                // Within a promise to a leader no new vote is given, even
+                // at a term raised meanwhile (by a late answer, say); one
+                // given is given again.
+                let free = self.vote.is_none() && !self.in_lease();
+                let granted = (free || self.vote == Some(m.from))
                     && self.leader.is_none()
                     && self.log.is_up_to_date(last_index, last_term);
                 if granted {
@@ -780,21 +972,21 @@ impl Raft {
                 self.hear_leader(m.from);
                 self.handle_snapshot(m.from, snapshot);
             }
-            Body::Heartbeat { commit } => {
+            Body::Heartbeat { commit, round } => {
                 self.hear_leader(m.from);
                 let c = commit.min(self.log.last_index());
                 if c > self.log.commit {
                     self.log.commit = c;
                 }
                 let last = self.log.last_index();
-                self.send(m.from, self.term, Body::HeartbeatResp { last });
+                self.send(m.from, self.term, Body::HeartbeatResp { last, round });
             }
             Body::AppendResp {
                 index,
                 refused,
                 hint,
             } => self.handle_append_resp(m.from, index, refused, hint),
-            Body::HeartbeatResp { last } => self.handle_heartbeat_resp(m.from, last),
+            Body::HeartbeatResp { last, round } => self.handle_heartbeat_resp(m.from, last, round),
         }
     }
 
@@ -809,6 +1001,7 @@ impl Raft {
             self.become_follower(self.term, Some(from));
         }
         self.elapsed = 0;
+        self.since_leader = 0;
     }
 
     fn handle_append(
@@ -915,13 +1108,15 @@ impl Raft {
             if !pr.probe && pr.next <= last {
                 self.send_append(p);
             } else {
+                // The last round again: its answer proves no more.
                 let c = commit.min(pr.matched);
-                self.send(p, self.term, Body::Heartbeat { commit: c });
+                let round = self.round;
+                self.send(p, self.term, Body::Heartbeat { commit: c, round });
             }
         }
     }
 
-    fn handle_heartbeat_resp(&mut self, from: NodeId, _last: Index) {
+    fn handle_heartbeat_resp(&mut self, from: NodeId, _last: Index, round: u64) {
         if self.role != Role::Leader {
             return;
         }
@@ -930,6 +1125,13 @@ impl Raft {
             return;
         };
         pr.active = true;
+        if round > pr.acked {
+            pr.acked = round;
+            self.confirm_reads();
+        }
+        let Some(pr) = self.progress.get_mut(&from) else {
+            return;
+        };
         if pr.matched < leader_last {
             if !pr.probe && pr.matched + 1 < pr.next {
                 // Appends out and none taken since: lost, or slow — after
@@ -993,6 +1195,8 @@ impl Raft {
     /// Whether there is anything for the caller to do.
     pub fn has_ready(&self) -> bool {
         self.installing.is_some()
+            || self.round_wanted
+            || !self.reads_ready.is_empty()
             || !self.msgs.is_empty()
             || self.hard_state() != self.saved
             || self.log.last_index() >= self.unstable_from()
@@ -1007,6 +1211,11 @@ impl Raft {
 
     /// What to persist, send and apply now.
     pub fn ready(&mut self) -> Ready {
+        if std::mem::take(&mut self.round_wanted) && self.role == Role::Leader {
+            // One round for every read asked since the last.
+            self.broadcast_heartbeat();
+            self.confirm_reads();
+        }
         let hs = self.hard_state();
         let hard_state = (hs != self.saved).then_some(hs);
         self.saved = hs;
@@ -1016,6 +1225,7 @@ impl Raft {
             entries: self.log.take_unstable(),
             messages: std::mem::take(&mut self.msgs),
             committed: self.log.take_committed(),
+            reads: std::mem::take(&mut self.reads_ready),
         }
     }
 
@@ -1149,7 +1359,15 @@ mod tests {
             },
         ));
         assert_eq!(f.log().commit_index(), 2);
-        f.step(msg(1, 2, 3, Body::Heartbeat { commit: 2 }));
+        f.step(msg(
+            1,
+            2,
+            3,
+            Body::Heartbeat {
+                commit: 2,
+                round: 1,
+            },
+        ));
         assert_eq!(f.log().commit_index(), 2);
     }
 
@@ -1346,5 +1564,115 @@ mod tests {
         }
         assert_eq!(pending.role(), Role::Candidate);
         assert_eq!(done.role(), Role::Follower);
+    }
+
+    /// A member that heard a leader gives no vote for an election timeout
+    /// — at a term raised meanwhile by a late answer, and after a restart
+    /// (it may have answered a leader just before): a leader's lease rests
+    /// on it.  After that, it votes.
+    #[test]
+    fn a_promise_to_a_leader_holds() {
+        let granted = |r: &mut Raft, term: Term| {
+            r.step(msg(
+                3,
+                2,
+                term,
+                Body::Vote {
+                    last_index: 9,
+                    last_term: 9,
+                },
+            ));
+            r.ready()
+                .messages
+                .iter()
+                .any(|m| m.body == Body::VoteResp { granted: true })
+        };
+        let wait = |r: &mut Raft| {
+            for _ in 0..r.cfg.election_ticks {
+                r.tick();
+            }
+        };
+        let mut f = member(2, 1, &[1]);
+        f.step(msg(
+            1,
+            2,
+            1,
+            Body::Heartbeat {
+                commit: 0,
+                round: 1,
+            },
+        ));
+        // A late refusal of term 2 raises its term; it knows no leader.
+        f.step(msg(3, 2, 2, Body::PreVoteResp { granted: false }));
+        assert_eq!((f.term(), f.leader()), (2, None));
+        assert!(!granted(&mut f, 2), "a vote at the raised term");
+        assert!(!granted(&mut f, 3), "a vote at a later term");
+        wait(&mut f);
+        assert!(granted(&mut f, 5), "no vote once the promise ran out");
+        // Restarted: no vote for an election timeout from its start.
+        let mut r = member(2, 1, &[1]);
+        assert!(!granted(&mut r, 2), "a vote just after a restart");
+        wait(&mut r);
+        assert!(granted(&mut r, 5));
+    }
+
+    /// A read is confirmed only by a majority's answers to a round sent
+    /// after it was asked — an answer to an earlier round, however late
+    /// it comes, proves nothing about the time since.  A lease lasts
+    /// `lease_ticks` from the round a majority answered.
+    #[test]
+    fn a_read_waits_for_a_round_sent_after_it() {
+        let mut l = member(1, 0, &[]);
+        stand(&mut l);
+        let term = l.term();
+        l.step(msg(2, 1, term, Body::VoteResp { granted: true }));
+        assert_eq!(l.role(), Role::Leader);
+        let rd = l.ready();
+        l.advance(&rd);
+        let last = l.log().last_index();
+        l.step(msg(
+            2,
+            1,
+            term,
+            Body::AppendResp {
+                index: last,
+                refused: false,
+                hint: 0,
+            },
+        ));
+        assert_eq!(l.log().commit_index(), last, "its no-op committed");
+        let rd = l.ready();
+        l.advance(&rd);
+        l.read_index(7).expect("a leader");
+        let rd = l.ready();
+        let round = rd
+            .messages
+            .iter()
+            .find_map(|m| match m.body {
+                Body::Heartbeat { round, .. } => Some(round),
+                _ => None,
+            })
+            .expect("a round sent for the read");
+        let answer = |l: &mut Raft, round| {
+            l.step(msg(2, 1, term, Body::HeartbeatResp { last, round }));
+            l.ready().reads
+        };
+        assert!(
+            answer(&mut l, round - 1).is_empty(),
+            "confirmed by an earlier round"
+        );
+        assert_eq!(
+            answer(&mut l, round),
+            vec![ReadState {
+                ctx: 7,
+                index: last
+            }]
+        );
+        // The lease, from that round's sending.
+        assert_eq!(l.lease_read(), Some(last));
+        for _ in 0..l.cfg.lease_ticks() {
+            l.tick();
+        }
+        assert_eq!(l.lease_read(), None, "a lease past its ticks");
     }
 }

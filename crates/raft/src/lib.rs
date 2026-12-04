@@ -21,14 +21,25 @@
 //! log, committed or not; a change of voters passes through a joint
 //! membership, in which every decision needs a majority of the old voters
 //! and one of the new.  Learners take the log but do not vote.
+//!
+//! Reads without a write to the log (the thesis, §6.4): *ReadIndex* — a
+//! leader notes its commit, confirms it still leads by a round of
+//! heartbeats a majority answers, and the read is served once that index
+//! is applied — and *lease reads*, served while a majority answered a
+//! round within a lease shorter than the election timeout (by a margin
+//! for clock drift), in which no other leader can be elected.  [`kv`] is
+//! a key-value state machine with client sessions over it, and
+//! [`linearizable`] checks what clients saw.
 
 mod codec;
 mod core;
+pub mod kv;
+pub mod linearizable;
 mod log;
 pub mod sim;
 mod store;
 
-pub use crate::core::{ChangeRefused, Config, HardState, NotLeader, Raft, Ready, Role};
+pub use crate::core::{ChangeRefused, Config, HardState, NotLeader, Raft, ReadState, Ready, Role};
 pub use crate::log::Log;
 pub use crate::store::{GroupState, LogStore};
 
@@ -216,10 +227,13 @@ pub enum Body {
         hint: Index,
     },
     /// The leader is there; commit up to `commit` (at most what this
-    /// member is known to hold).
+    /// member is known to hold).  Answered with its `round`: a majority's
+    /// answers to a round confirm the sender led when it was sent.
     Heartbeat {
         #[allow(missing_docs)]
         commit: Index,
+        #[allow(missing_docs)]
+        round: u64,
     },
     /// The leader's snapshot, for a member that needs entries it no longer
     /// holds; answered as an append taken up to its index.
@@ -227,9 +241,11 @@ pub enum Body {
         #[allow(missing_docs)]
         snapshot: Snapshot,
     },
-    /// The member's last index.
+    /// The member's last index, and the heartbeat's round.
     HeartbeatResp {
         #[allow(missing_docs)]
         last: Index,
+        #[allow(missing_docs)]
+        round: u64,
     },
 }

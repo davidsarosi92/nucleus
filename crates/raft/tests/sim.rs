@@ -1,7 +1,8 @@
-//! Raft under the deterministic simulator (PLAN.md §M19 R1–R3): a calm
+//! Raft under the deterministic simulator (PLAN.md §M19 R1–R4): a calm
 //! group, CheckQuorum and pre-vote at work, voters replaced, and runs of
-//! faults from many seeds — every one checked after every event and
-//! required to converge once healed.  `NUCLEUS_SIM_CASES` sets how many seeds, `NUCLEUS_SEED`
+//! faults from many seeds — every one checked after every event, required
+//! to converge once healed, and its clients' history required to be
+//! linearizable.  `NUCLEUS_SIM_CASES` sets how many seeds, `NUCLEUS_SEED`
 //! runs one.
 
 use nucleus_platform::{Rng, SplitMix64};
@@ -55,7 +56,10 @@ fn a_leader_cut_off_steps_down() {
 }
 
 /// A node cut off and back does not depose a working leader: with
-/// pre-vote it never raised its term; without, it does.
+/// pre-vote it never raised its term; without, it does.  (The leader
+/// commits while the node is away: pre-vote alone, without CheckQuorum,
+/// stops a node whose log is behind — one as up to date as the rest may
+/// still win the round it asks in.)
 #[test]
 fn a_node_back_from_a_partition_does_not_depose_the_leader() {
     for pre_vote in [true, false] {
@@ -74,7 +78,12 @@ fn a_node_back_from_a_partition_does_not_depose_the_leader() {
                 c.net.cut(b, lone);
             }
         }
-        c.run_until(c.now + 100 * TICK);
+        let mut taken = 0;
+        for _ in 0..100 {
+            taken += u32::from(c.propose());
+            c.run_until(c.now + TICK);
+        }
+        assert!(taken > 50, "the leader kept taking commands");
         c.net.heal();
         c.run_until(c.now + 50 * TICK);
         if pre_vote {
@@ -127,7 +136,8 @@ fn every_voter_replaced_in_turn() {
     }
     assert!(
         c.commands().len() as u64 > 20 * rounds,
-        "commands committed through the changes"
+        "commands committed through the changes: {} in {rounds} rounds",
+        c.commands().len()
     );
 }
 
@@ -150,6 +160,7 @@ fn raft_under_faults() {
     };
     let (mut commands, mut elections, mut crashes, mut faults) = (0, 0, 0, 0);
     let (mut snapshots, mut installs, mut rewrites, mut replaced) = (0, 0, 0, 0);
+    let (mut ops, mut answered, mut lease_reads, mut index_reads) = (0, 0, 0, 0);
     let mut worst = 0;
     for seed in seeds {
         let r = SplitMix64::new(seed);
@@ -159,6 +170,9 @@ fn raft_under_faults() {
             loss_ppm: [0, 10_000, 100_000, 200_000][r.below(4) as usize],
             duplicate_ppm: [0, 10_000, 50_000][r.below(3) as usize],
             delay: (200, max_delay),
+            // Now and then a message a second late.
+            long_delay_ppm: [0, 0, 1_000, 10_000][r.below(4) as usize],
+            long_delay: 1_000_000,
         };
         let (pre_vote, check_quorum) =
             [(true, true), (true, false), (false, true), (false, false)][r.below(4) as usize];
@@ -175,13 +189,22 @@ fn raft_under_faults() {
         // Voters replaced (as a learner first, then by a joint membership).
         c.replacements_per_second = [0, 0, 1, 3][r.below(4) as usize];
         let replacements = c.replacements_per_second;
+        // Clients of the store all the while.
+        c.kv_ops_per_second = 200;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            c.chaos(4_000, faults_per_second, 200);
+            c.chaos(4_000, faults_per_second, 100);
             let took = c.settle(60_000);
-            (took, c.commands().len(), c.stats)
+            if let Err(e) = c.check_linearizable() {
+                panic!("{e}");
+            }
+            (took, c.commands().len(), c.stats, c.kv_ops())
         }));
         match result {
-            Ok((took, n_commands, stats)) => {
+            Ok((took, n_commands, stats, (called, done))) => {
+                ops += called;
+                answered += done;
+                lease_reads += stats.lease_reads;
+                index_reads += stats.index_reads;
                 worst = worst.max(took);
                 commands += n_commands;
                 elections += stats.elections;
@@ -203,6 +226,7 @@ fn raft_under_faults() {
     eprintln!(
         "{commands} commands committed, {elections} elections, {faults} faults, {crashes} crashes, \
          {snapshots} snapshots, {installs} installed, {rewrites} log rewrites, {replaced} voters replaced; \
+         {ops} client operations ({answered} answered, {index_reads} ReadIndex, {lease_reads} by lease), linearizable; \
          the slowest to settle {} ms",
         worst / 1_000
     );

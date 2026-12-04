@@ -18,6 +18,13 @@
 //! Membership changes under the same faults: a voter replaced by a new
 //! node — added as a learner, caught up, then swapped in by a joint
 //! membership — and the removed node stopped once the change commits.
+//!
+//! Clients of a key-value store ([`crate::kv`]) run through it all: each
+//! a command at a time — puts, compare-and-swaps, reads by ReadIndex, by
+//! lease or through the log, as the seed says — sent where the client
+//! thinks the leader is, sent again elsewhere when no answer comes.
+//! Every call and answer is recorded at its simulated time, and
+//! [`Cluster::check_linearizable`] checks the history, key by key.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,6 +35,8 @@ use nucleus_platform::sim::{CrashMode, SimFs};
 use nucleus_platform::{Rng, SplitMix64};
 
 use crate::codec::{Reader, Writer};
+use crate::kv::{Command, Key, Kv, Op, Out, Value};
+use crate::linearizable::{Operation, Register, RegisterOp};
 use crate::{
     Config, Entry, Index, Kind, Log, LogStore, Membership, Message, NodeId, Raft, Role, Term,
 };
@@ -50,6 +59,11 @@ pub struct Faults {
     pub duplicate_ppm: u32,
     /// A message's delay, at least and at most.
     pub delay: (Micros, Micros),
+    /// A message delayed far longer, per million (stuck in a queue,
+    /// retransmitted): up to `long_delay`.
+    pub long_delay_ppm: u32,
+    /// The longest such delay.
+    pub long_delay: Micros,
 }
 
 impl Faults {
@@ -58,6 +72,8 @@ impl Faults {
         loss_ppm: 0,
         duplicate_ppm: 0,
         delay: (500, 2_000),
+        long_delay_ppm: 0,
+        long_delay: 0,
     };
 }
 
@@ -93,6 +109,9 @@ impl Net {
 
     fn delay(&self) -> Micros {
         let (lo, hi) = self.faults.delay;
+        if self.rng.chance_ppm(self.faults.long_delay_ppm) {
+            return lo + self.rng.below(self.faults.long_delay.max(hi) - lo + 1);
+        }
         lo + self.rng.below(hi - lo + 1)
     }
 
@@ -167,6 +186,29 @@ pub struct SimNode {
     /// A snapshot once this many entries were applied past the last.
     compact_every: u64,
     segment_limit: u64,
+    /// The key-value store its applied entries make.
+    pub kv: Kv,
+    /// Entries committed and handed out, not yet applied.
+    unapplied: std::collections::VecDeque<Entry>,
+    /// Applies at its ticks, at most [`APPLY_PER_TICK`] entries each, not
+    /// at once (as a state machine on a thread of its own lags).
+    apply_lag: bool,
+    /// Reads confirmed, waiting for their index to be applied: (index,
+    /// the read's context).
+    reads: Vec<(Index, u64)>,
+}
+
+/// The store as `entries` leave it.
+fn kv_of(entries: &[Entry]) -> Kv {
+    let mut kv = Kv::default();
+    for e in entries {
+        if let Kind::Command(c) = &e.kind
+            && let Some(c) = Command::decode(c)
+        {
+            kv.apply(&c);
+        }
+    }
+    kv
 }
 
 /// A message's body in brief, for traces.
@@ -187,8 +229,8 @@ fn short(b: &crate::Body) -> String {
             format!("ack{}{index}", if *refused { "!" } else { "" })
         }
         B::Snapshot { snapshot } => format!("snap@{}", snapshot.index),
-        B::Heartbeat { commit } => format!("hb c{commit}"),
-        B::HeartbeatResp { .. } => "hb-ack".into(),
+        B::Heartbeat { commit, round } => format!("hb c{commit} r{round}"),
+        B::HeartbeatResp { round, .. } => format!("hb-ack r{round}"),
     }
 }
 
@@ -358,7 +400,71 @@ pub struct Stats {
     pub rewrites: u64,
     /// Voters replaced.
     pub replaced: u64,
+    /// Clients' operations answered.
+    pub ops: u64,
+    /// Reads served by a leader's lease.
+    pub lease_reads: u64,
+    /// Reads asked by ReadIndex.
+    pub index_reads: u64,
 }
+
+/// How a client's reads are served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    /// ReadIndex: a round of heartbeats confirms the leader.
+    Index,
+    /// The leader's lease (ReadIndex when it holds none).
+    Lease,
+    /// A command through the log.
+    Log,
+}
+
+/// A client's command out.
+#[derive(Debug)]
+struct Pending {
+    /// Its place in the history.
+    op: usize,
+    cmd: Command,
+    /// The nodes it was sent to that may still answer (a node restarted
+    /// forgot it).
+    sent_to: Vec<NodeId>,
+    /// When it is sent again if no answer came.
+    retry_at: Micros,
+    mode: ReadMode,
+}
+
+/// A client of the store.
+#[derive(Debug)]
+struct Client {
+    id: u64,
+    seq: u64,
+    /// Where it thinks the leader is.
+    target: Option<NodeId>,
+    pending: Option<Pending>,
+    /// What it last saw each key hold (for its swaps).
+    seen: BTreeMap<Key, Value>,
+}
+
+/// The clients, and what they saw.
+#[derive(Debug, Default)]
+struct Workload {
+    clients: Vec<Client>,
+    keys: u64,
+    modes: Vec<ReadMode>,
+    /// Every operation, with its key.
+    history: Vec<(Key, Operation<RegisterOp, Out>)>,
+    /// Reads asked, by context: the client's index and its command.
+    asked: BTreeMap<u64, (usize, u64, Key)>,
+    /// Reads asked by ReadIndex, by context: when, and the leader's term.
+    read_index_asked: BTreeMap<u64, (Micros, Term)>,
+    next_ctx: u64,
+}
+
+/// Entries a lagging state machine applies a tick.
+const APPLY_PER_TICK: usize = 4;
+
+/// A client sends its command again after this long without an answer.
+const RETRY: Micros = 30 * TICK;
 
 /// A voter's replacement under way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,8 +492,8 @@ pub struct Cluster {
     /// The node the client last heard leads.
     client_target: Option<NodeId>,
     next_command: u64,
-    /// The terms some node led.
-    led: BTreeSet<Term>,
+    /// The terms some node led, and when it was first seen leading.
+    led: BTreeMap<Term, Micros>,
     /// Every event printed (`NUCLEUS_SIM_TRACE`).
     trace: bool,
     /// What a node added later is set up from.
@@ -400,6 +506,9 @@ pub struct Cluster {
     replacing: Option<Replace>,
     /// Voters replaced a second, in [`chaos`](Self::chaos) (0: none).
     pub replacements_per_second: u64,
+    /// Clients' operations a second, in [`chaos`](Self::chaos).
+    pub kv_ops_per_second: u64,
+    workload: Workload,
 }
 
 /// How the nodes' disks behave, by the seed.
@@ -409,6 +518,7 @@ struct DiskSetup {
     segment_limit: u64,
     torn: bool,
     io_error_ppm: u32,
+    apply_lag: bool,
 }
 
 /// A tick: 10 ms (elections after 100 to 200 ms).
@@ -424,14 +534,40 @@ impl Cluster {
         let torn = rng.below(2) == 0;
         // Failed writes and syncs, now and then, as the seed says.
         let io_error_ppm = [0, 0, 1_000, 10_000][rng.below(4) as usize];
+        // State machines applying at once, or a tick late.
+        let apply_lag = rng.below(2) == 0;
         let voters: Vec<NodeId> = (1..=n).collect();
         let disk = DiskSetup {
             compact_every,
             segment_limit,
             torn,
             io_error_ppm,
+            apply_lag,
         };
         let template = config(Config::new(0, &voters));
+        // One to five clients on one to three keys, reading each way or
+        // all three, as the seed says.
+        let modes = [
+            vec![ReadMode::Index],
+            vec![ReadMode::Lease],
+            vec![ReadMode::Log],
+            vec![ReadMode::Index, ReadMode::Lease, ReadMode::Log],
+        ][rng.below(4) as usize]
+            .clone();
+        let workload = Workload {
+            clients: (1..=1 + rng.below(5))
+                .map(|id| Client {
+                    id,
+                    seq: 0,
+                    target: None,
+                    pending: None,
+                    seen: BTreeMap::new(),
+                })
+                .collect(),
+            keys: 1 + rng.below(3),
+            modes,
+            ..Workload::default()
+        };
         let mut c = Self {
             nodes: BTreeMap::new(),
             net: Net::new(seed ^ 0x4E45_5400, faults),
@@ -441,7 +577,7 @@ impl Cluster {
             rng,
             client_target: None,
             next_command: 0,
-            led: BTreeSet::new(),
+            led: BTreeMap::new(),
             trace: std::env::var_os("NUCLEUS_SIM_TRACE").is_some(),
             template,
             disk,
@@ -450,6 +586,8 @@ impl Cluster {
             voters: voters.clone(),
             replacing: None,
             replacements_per_second: 0,
+            kv_ops_per_second: 0,
+            workload,
         };
         for &id in &voters {
             c.add_node(id, &voters);
@@ -477,6 +615,7 @@ impl Cluster {
         f.sync_error_ppm = self.disk.io_error_ppm;
         fs.set_faults(f);
         let (raft, applied, store) = boot(&fs, &cfg, self.disk.segment_limit);
+        let kv = kv_of(&applied);
         self.nodes.insert(
             id,
             SimNode {
@@ -491,6 +630,10 @@ impl Cluster {
                 cfg,
                 compact_every: self.disk.compact_every,
                 segment_limit: self.disk.segment_limit,
+                kv,
+                reads: Vec::new(),
+                unapplied: std::collections::VecDeque::new(),
+                apply_lag: self.disk.apply_lag,
             },
         );
     }
@@ -547,10 +690,26 @@ impl Cluster {
             }
             if let Some(s) = &rd.snapshot {
                 node.applied = decode_state(&s.data);
+                node.kv = kv_of(&node.applied);
+                node.unapplied.clear();
                 self.stats.installs += 1;
             }
-            node.applied.extend(rd.committed.iter().cloned());
+            node.unapplied.extend(rd.committed.iter().cloned());
+            node.reads.extend(rd.reads.iter().map(|r| (r.index, r.ctx)));
             node.raft.advance(&rd);
+            // ReadIndex's promise: the leader still led after the read was
+            // asked — no leader of a later term elected before it.
+            for r in &rd.reads {
+                if let Some((asked, term)) = self.workload.read_index_asked.remove(&r.ctx)
+                    && let Some((later, at)) =
+                        self.led.range(term + 1..).find(|(_, at)| **at < asked)
+                {
+                    panic!(
+                        "node {id} confirmed a read asked at {asked} in term {term}, \
+                         but term {later}'s leader was elected at {at}"
+                    );
+                }
+            }
             let now = self.now;
             for m in rd.messages {
                 self.net.send(now, m);
@@ -561,19 +720,71 @@ impl Cluster {
                 for e in &self.nodes[&id].applied {
                     self.check.applied(id, e);
                 }
-            } else {
-                for e in &rd.committed {
-                    self.check.applied(id, e);
-                }
             }
-            if !self.compact(id) {
+            let lag = self.nodes[&id].apply_lag;
+            if !lag && !self.apply(id, usize::MAX) {
                 return;
             }
         }
         let node = &self.nodes[&id];
         self.check.observe(&node.raft);
-        if node.raft.role() == Role::Leader && self.led.insert(node.raft.term()) {
+        if node.raft.role() == Role::Leader && !self.led.contains_key(&node.raft.term()) {
+            self.led.insert(node.raft.term(), self.now);
             self.stats.elections += 1;
+        }
+    }
+
+    /// Node `id`'s committed entries applied to its store, its clients
+    /// answered, its reads due served, a snapshot taken if it is time.
+    /// Whether the node is still up.
+    fn apply(&mut self, id: NodeId, most: usize) -> bool {
+        let n = self.nodes.get_mut(&id).expect("a node");
+        let take = most.min(n.unapplied.len());
+        let entries: Vec<Entry> = n.unapplied.drain(..take).collect();
+        let mut answers = Vec::new();
+        for e in &entries {
+            if let Kind::Command(c) = &e.kind
+                && let Some(c) = Command::decode(c)
+                && let Some(out) = n.kv.apply(&c)
+            {
+                answers.push((c.client, c.seq, out));
+            }
+        }
+        n.applied.extend(entries.iter().cloned());
+        for e in &entries {
+            self.check.applied(id, e);
+        }
+        for (client, seq, out) in answers {
+            self.answer(id, client, seq, out);
+        }
+        self.serve_reads(id);
+        self.compact(id)
+    }
+
+    /// A leader holding its lease while a leader of a later term exists:
+    /// the lease's promise broken (checked after every event; a node
+    /// paused, or behind on its ticks after a pause, is not looked at — it
+    /// serves nothing until it caught up).
+    fn check_leases(&self) {
+        let Some(top) = self
+            .nodes
+            .values()
+            .filter(|n| n.raft.role() == Role::Leader)
+            .map(|n| n.raft.term())
+            .max()
+        else {
+            return;
+        };
+        for n in self.nodes.values() {
+            if n.paused || n.next_tick + n.period <= self.now {
+                continue;
+            }
+            assert!(
+                !(n.raft.holds_lease() && n.raft.term() < top),
+                "node {} holds a lease in term {} while a leader of term {top} exists",
+                n.raft.id(),
+                n.raft.term()
+            );
         }
     }
 
@@ -601,7 +812,9 @@ impl Cluster {
             self.now = until;
             return false;
         }
-        self.now = next;
+        // A node resumed after a pause catches up its ticks now (time
+        // does not go back).
+        self.now = self.now.max(next);
         if msg == Some(next) {
             // (None: it was lost, its link cut since it was sent.)
             let Some(m) = self.net.pop(next) else {
@@ -613,12 +826,17 @@ impl Cluster {
             {
                 n.raft.step(m);
                 self.drain(to);
+                self.check_leases();
             }
         } else if let Some((_, id)) = tick {
             let n = self.nodes.get_mut(&id).expect("a node");
             n.next_tick += n.period;
             n.raft.tick();
             self.drain(id);
+            if self.nodes[&id].apply_lag {
+                self.apply(id, APPLY_PER_TICK);
+            }
+            self.check_leases();
         }
         true
     }
@@ -677,8 +895,17 @@ impl Cluster {
         n.fs.crash();
         let (raft, applied, store) = boot(&n.fs, &n.cfg, n.segment_limit);
         n.raft = raft;
+        n.kv = kv_of(&applied);
         n.applied = applied;
         n.store = store;
+        n.reads.clear();
+        n.unapplied.clear();
+        // Its clients' connections are gone.
+        for c in &mut self.workload.clients {
+            if let Some(p) = &mut c.pending {
+                p.sent_to.retain(|&s| s != id);
+            }
+        }
         self.check.restarted(id);
         for e in &self.nodes[&id].applied {
             self.check.applied(id, e);
@@ -691,8 +918,8 @@ impl Cluster {
     /// is still up (a crash may strike while it writes).
     fn compact(&mut self, id: NodeId) -> bool {
         let n = self.nodes.get_mut(&id).expect("a node");
-        let log = n.raft.log();
-        let (index, held) = (log.applied_index(), log.snapshot_point().0);
+        let held = n.raft.log().snapshot_point().0;
+        let index = n.applied.last().map_or(0, |e| e.index);
         if index.saturating_sub(held) < n.compact_every {
             return true;
         }
@@ -786,17 +1013,29 @@ impl Cluster {
         let mut next_fault = self.now + self.exp(faults_per_second);
         let mut next_propose = self.now + self.exp(proposals_per_second);
         let mut next_replace = self.now + self.exp(self.replacements_per_second);
+        let mut next_op = self.now + self.exp(self.kv_ops_per_second);
         let mut next_drive = self.now;
+        let mut next_retry = self.now;
         while self.now < end {
             let until = next_fault
                 .min(next_propose)
                 .min(next_replace)
+                .min(next_op)
                 .min(next_drive)
+                .min(next_retry)
                 .min(end);
             self.run_until(until);
             if self.now >= next_drive {
                 self.reconfigure();
                 next_drive = self.now + 5 * TICK;
+            }
+            if self.now >= next_retry {
+                self.retry_ops();
+                next_retry = self.now + TICK;
+            }
+            if self.now >= next_op {
+                self.kv_op();
+                next_op = self.now + self.exp(self.kv_ops_per_second);
             }
             if self.now >= next_replace {
                 self.start_replacement();
@@ -862,6 +1101,7 @@ impl Cluster {
                 n.raft.log().commit_index() >= want
                     && n.raft.log().last_index() == last
                     && n.raft.log().applied_index() == n.raft.log().commit_index()
+                    && n.unapplied.is_empty()
             });
             if done {
                 self.check_logs();
@@ -969,6 +1209,207 @@ impl Cluster {
         {
             self.drain(l);
         }
+    }
+
+    /// An idle client, if any, calls its next operation: a put, a swap
+    /// from what it last saw the key hold, or a read.
+    pub fn kv_op(&mut self) {
+        let w = &mut self.workload;
+        let idle: Vec<usize> = (0..w.clients.len())
+            .filter(|&i| w.clients[i].pending.is_none())
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        let i = idle[self.rng.below(idle.len() as u64) as usize];
+        let key = self.rng.below(w.keys);
+        let roll = self.rng.below(10);
+        let mode = w.modes[self.rng.below(w.modes.len() as u64) as usize];
+        let c = &mut w.clients[i];
+        c.seq += 1;
+        // Unique: a value read names the write it came from.
+        let value = c.id * 1_000_000 + c.seq;
+        let (op, reg) = match c.seen.get(&key) {
+            _ if roll < 4 => (Op::Put { key, value }, RegisterOp::Write(value)),
+            Some(&from) if roll < 6 => (
+                Op::Cas {
+                    key,
+                    from,
+                    to: value,
+                },
+                RegisterOp::Cas(from, value),
+            ),
+            _ => (Op::Get { key }, RegisterOp::Read),
+        };
+        let cmd = Command {
+            client: c.id,
+            seq: c.seq,
+            op,
+        };
+        w.history.push((
+            key,
+            Operation {
+                call: self.now,
+                ret: None,
+                op: reg,
+            },
+        ));
+        c.pending = Some(Pending {
+            op: w.history.len() - 1,
+            cmd,
+            sent_to: Vec::new(),
+            retry_at: 0,
+            mode,
+        });
+        self.send_op(i);
+    }
+
+    /// Clients that waited too long send their command again.
+    fn retry_ops(&mut self) {
+        for i in 0..self.workload.clients.len() {
+            let due = self.workload.clients[i]
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.retry_at <= self.now);
+            if due {
+                self.send_op(i);
+            }
+        }
+    }
+
+    /// Client `i`'s command sent where it thinks the leader is (else to a
+    /// node at random): a read asked by ReadIndex or served by the lease,
+    /// or a command proposed.  A node that does not lead names the one it
+    /// heard of, tried at the next tick.
+    fn send_op(&mut self, i: usize) {
+        let ids = self.live();
+        let c = &mut self.workload.clients[i];
+        let target = c
+            .target
+            .filter(|t| ids.contains(t))
+            .unwrap_or_else(|| ids[self.rng.below(ids.len() as u64) as usize]);
+        let Some(p) = c.pending.as_mut() else { return };
+        p.retry_at = self.now + RETRY;
+        let (cmd, mode) = (p.cmd, p.mode);
+        let node = self.nodes.get_mut(&target).expect("a node");
+        if node.paused {
+            // Lost: it answers nothing until the client tries again.
+            c.target = None;
+            return;
+        }
+        p.sent_to.push(target);
+        let refused = match cmd.op {
+            Op::Get { key } if mode != ReadMode::Log => {
+                let ctx = self.workload.next_ctx;
+                self.workload.next_ctx += 1;
+                self.workload.asked.insert(ctx, (i, cmd.seq, key));
+                let lease = if mode == ReadMode::Lease {
+                    node.raft.lease_read()
+                } else {
+                    None
+                };
+                if let Some(index) = lease {
+                    self.stats.lease_reads += 1;
+                    node.reads.push((index, ctx));
+                    self.serve_reads(target);
+                    None
+                } else {
+                    self.stats.index_reads += 1;
+                    self.workload
+                        .read_index_asked
+                        .insert(ctx, (self.now, node.raft.term()));
+                    node.raft.read_index(ctx).err()
+                }
+            }
+            _ => node.raft.propose(cmd.encode()).err(),
+        };
+        let c = &mut self.workload.clients[i];
+        match refused {
+            Some(e) => {
+                c.target = e.leader;
+                if let Some(p) = c.pending.as_mut() {
+                    p.sent_to.retain(|&s| s != target);
+                    p.retry_at = self.now + TICK;
+                }
+            }
+            None => self.drain(target),
+        }
+    }
+
+    /// Node `id` answers a client's `seq`-th command with `out`: taken if
+    /// the client still waits for it there.
+    fn answer(&mut self, id: NodeId, client: u64, seq: u64, out: Out) {
+        let w = &mut self.workload;
+        let Some(c) = w.clients.iter_mut().find(|c| c.id == client) else {
+            return;
+        };
+        let Some(p) = &c.pending else { return };
+        if p.cmd.seq != seq || !p.sent_to.contains(&id) {
+            return;
+        }
+        w.history[p.op].1.ret = Some((self.now, out));
+        let key = p.cmd.op.key();
+        let held = match p.cmd.op {
+            Op::Put { value, .. } => Some(value),
+            Op::Cas { from, to, .. } if out == Some(from) => Some(to),
+            Op::Cas { .. } | Op::Get { .. } => out,
+        };
+        match held {
+            Some(v) => c.seen.insert(key, v),
+            None => c.seen.remove(&key),
+        };
+        c.pending = None;
+        c.target = Some(id);
+        self.stats.ops += 1;
+    }
+
+    /// Node `id`'s confirmed reads whose index it applied, answered from
+    /// its store.
+    fn serve_reads(&mut self, id: NodeId) {
+        let n = self.nodes.get_mut(&id).expect("a node");
+        let applied = n.applied.last().map_or(0, |e| e.index);
+        let (due, wait): (Vec<_>, Vec<_>) = n.reads.drain(..).partition(|&(i, _)| i <= applied);
+        n.reads = wait;
+        for (_, ctx) in due {
+            let Some((i, seq, key)) = self.workload.asked.remove(&ctx) else {
+                continue;
+            };
+            let value = self.nodes[&id].kv.get(key);
+            let client = self.workload.clients[i].id;
+            self.answer(id, client, seq, value);
+        }
+    }
+
+    /// Whether what the clients saw is linearizable, key by key (a
+    /// register each): else the key, and its history.
+    pub fn check_linearizable(&self) -> Result<(), String> {
+        let mut by_key: BTreeMap<Key, Vec<Operation<RegisterOp, Out>>> = BTreeMap::new();
+        for (key, op) in &self.workload.history {
+            by_key.entry(*key).or_default().push(op.clone());
+        }
+        for (key, ops) in by_key {
+            if let Err(prefix) = crate::linearizable::check(&Register(None), &ops) {
+                let mut report = format!(
+                    "key {key} not linearizable; {} operations, the longest linearizable prefix {:?}; history:\n",
+                    ops.len(),
+                    prefix
+                );
+                for (i, o) in ops.iter().enumerate() {
+                    report.push_str(&format!(
+                        "  {i}: {:?} called {} returned {:?}\n",
+                        o.op, o.call, o.ret
+                    ));
+                }
+                return Err(report);
+            }
+        }
+        Ok(())
+    }
+
+    /// The clients' operations called, and answered.
+    pub fn kv_ops(&self) -> (usize, usize) {
+        let h = &self.workload.history;
+        (h.len(), h.iter().filter(|(_, o)| o.ret.is_some()).count())
     }
 
     /// The commands every node applied, in order (they agree: checked).

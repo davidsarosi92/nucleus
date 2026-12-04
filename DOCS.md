@@ -2268,8 +2268,9 @@ counting, a split's parts not taken as hot.
 ### 6.7 Raft (`nucleus-raft`, §M19)
 
 Ranges are to be replicated by Raft, a group a range (D27).  The crate
-holds the protocol, its storage, membership changes and the simulator
-it is tested in; R4–R5 add a linearizable KV and the groups of a node's
+holds the protocol, its storage, membership changes, reads, a
+key-value store with client sessions, a linearizability checker and
+the simulator it is all tested in; R5 adds the groups of a node's
 ranges.
 
 **The protocol** (`nucleus_raft::Raft`) is a pure state machine, as
@@ -2354,6 +2355,49 @@ new membership committed, the only member holding it).  Replacing a
 member: add the new node as a learner, wait until it is caught up
 (`Raft::caught_up`), then change the voters.
 
+**Reads** without a write to the log (the thesis, §6.4).  *ReadIndex*
+(`Raft::read_index(ctx)`): the leader notes its commit — or, if it has
+not yet committed an entry of its term (it may not know the latest
+commit), the commit once it has — and confirms it still leads by a
+round of heartbeats sent after the read was asked: heartbeats carry a
+round number, answers echo it, and once a majority (of each set, if
+joint) answered that round or a later one the read is handed out as a
+`ReadState` in `Ready::reads`, to be served when the state machine has
+applied its index.  Reads asked between two `ready`s share one round.
+A leader that steps down drops the reads not yet confirmed; their
+callers ask again elsewhere.  *Lease reads* (`Raft::lease_read`): with
+CheckQuorum, a member that heard a leader ignores votes for an election
+timeout of its own ticks — counted from when it last heard one, not
+reset by a term raised meanwhile, and from its start, since it may have
+answered a leader just before a crash.  So once a majority answered a
+round, no other leader can be elected for that long; the leader serves
+reads at its commit without a round trip while fewer than
+`Config::lease_ticks` of its ticks passed since it sent the round — the
+election timeout less one tick (the first may come at once), cut by the
+ticks' possible drift (`clock_drift_percent`, 10 % by default).  The
+ticks must count the time that passed: after a pause, every tick
+missed.
+
+**A key-value store** (`nucleus_raft::kv`): puts, compare-and-swaps
+(which return what the key held) and reads through the log, each a
+client's numbered command.  Client sessions (the thesis, §6.3): the
+state machine keeps each client's last command number and its result;
+a command committed again — its answer lost, the client retrying
+elsewhere — is answered with the first's result and not applied again,
+and an older one is ignored, so each takes effect at most once, between
+its call and its answer.
+
+**Linearizability** (`nucleus_raft::linearizable`): whether a history of
+operations — each with its call, its answer if one came, and what it
+returned — could have taken effect one at a time in an order that
+respects real time and a sequential model.  Wing and Gong's search
+(1993) with Lowe's pruning of states already seen (2017), checked key
+by key (Horn and Kroening's P-compositionality, 2015: a store of
+registers is linearizable if each register's history is), written
+fresh from the papers.  An operation never answered may have taken
+effect at any time after its call, or never.  It lives in the raft
+crate, not `nucleus-testkit`, which depends on the SQL engine.
+
 **The simulator** (`nucleus_raft::sim`) runs nodes as state machines
 driven by one loop, every event at a simulated time — FoundationDB's
 and TigerBeetle's way (their documentation) — not threads the OS
@@ -2378,7 +2422,15 @@ term (election safety), a new leader holding every committed entry
 sequence (state-machine safety), and every two logs the same up to
 their last common entry (log matching).  `settle` heals every fault and
 requires the group to elect a leader, commit a new command and bring
-every node to it (liveness).
+every node to it (liveness).  Clients of the key-value store run
+through it all: one to five, each a command at a time on one to three
+keys — puts, swaps from the value it last saw, reads by ReadIndex, by
+lease or through the log, as the seed says — sent where the client
+thinks the leader is, to the leader a node names, and again after
+300 ms without an answer.  Clients reach nodes directly, so a leader cut
+off from its group still hears them — what ReadIndex and leases must
+withstand.  Every call and answer is recorded at its simulated time,
+and the history is checked for linearizability at the end of each run.
 
 **Tests** (`crates/raft/tests/sim.rs`, `core::tests`): a calm group;
 a leader cut off stepping down and another elected; a node back from a
@@ -2411,7 +2463,24 @@ refusal blind to the outgoing voters, the joint membership left before
 it commits, changes not serialized, voters changed without a joint
 membership, a membership kept after its entry was cut back, learners
 standing, a removed leader never standing or leading on, a snapshot's
-membership wrong or ignored.
+membership wrong or ignored.  Reads and the store (R4): besides the
+history, the simulator checks the promises reads rest on after every
+event — no leader holds its lease while a leader of a later term exists,
+no leader confirms a read if a leader of a later term was elected before
+it was asked — and is harsher: now and then a message a second late,
+and state machines up to 4 entries a tick behind (by seed).  1,000
+seeds in 8 s; 10,000 check 2.18 M client operations (1.01 M by
+ReadIndex, 151,000 by lease) linearizable, in 89 s.  Mutants killed, 13
+of 13: ReadIndex without its round or before the leader's own commit, an
+earlier round's answer taken for the latest, reads kept across a step
+down, a lease too long, without its margin or without a majority's
+answer, a restarted member voting at once, the promise forgotten at a
+raised term, a same-term vote within it, a retried command applied
+again, an older one applied late (`kv`'s test; equivalent under the
+simulator), a read served before its index is applied.  The first round
+killed 4: the history alone is a weak witness of a stale read (it needs
+a write completed elsewhere, on the same key, in a narrow window) — the
+promises are checked directly since.
 
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
@@ -11629,6 +11698,12 @@ phones' targets too, with a runner: `xcrun simctl spawn <device>` for
 checks `psql` with and without TLS.
 
 ## 12. Change log
+
+- **2026-12-04 — Raft reads and a linearizable KV (§M19 R4, §6.7):**
+  ReadIndex by rounds of heartbeats, lease reads on a promise that
+  survives restarts and raised terms, a key-value store with client
+  sessions, and a linearizability checker (WGL, key by key) run over
+  every simulated history.
 
 - **2026-12-04 — Raft membership (§M19 R3, §6.7):** joint consensus
   and learners; a voter replaced (learner, caught up, swapped in) under
