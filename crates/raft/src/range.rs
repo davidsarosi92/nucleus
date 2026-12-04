@@ -1,48 +1,66 @@
-//! Ranges as groups (PLAN.md §M19 R5b): each range of keys is one Raft
-//! group's state machine, and it splits and merges by commands of its
-//! own log.
+//! Ranges as groups (PLAN.md §M19 R5b, R6): each range of keys is one
+//! Raft group's state machine, and it splits and merges by commands of
+//! its own log.
 //!
-//! A range holds the keys in `[start, end)`, a *generation* raised by
-//! every split and merge, and its store ([`Kv`]).  A command for a key
-//! it does not hold — the range split or merged since the client looked
-//! — is refused (*moved*), not applied: the client asks again where the
-//! key is now.  So a key's history crosses splits and merges unbroken.
+//! A range is a [`Descriptor`] of §M18 — its keys `[start, end)`, its id
+//! (the group's), a *generation* raised by every split and merge.  A
+//! node's ranges share its one store (a [`nucleus_kv::Kv`]: the storage
+//! engine), as §M18's do: a range's keys are the store's keys in its
+//! span, and beside them, by range id, what the range's log made of it
+//! (CockroachDB's range-ID-local keys): `00 27 <id> 01` the last entry
+//! applied, `02` the descriptor and whether frozen, `03 <client>` a
+//! client's session, `04` the range removed here for good (a
+//! tombstone), `05` the members it started with.  An entry applies in
+//! one transaction of the store with what it writes, so a crash leaves
+//! the range at an entry's edge, and a node restarted goes on from the
+//! last entry applied.
 //!
-//! - **Split** (`Admin::Split`): the range keeps `[start, at)`; the keys
-//!   from `at` on, and a copy of the sessions, make the new range's
-//!   state.  Every member applies the split at the same index of the
-//!   log, so each starts the new group from the same state, as a
-//!   snapshot at a fixed index ([`INIT_INDEX`], [`INIT_TERM`]) with the
-//!   same members — CockroachDB's split trigger and its initial log
-//!   index (its documentation).  A member that never applied the split
-//!   has nothing below that index: its leader sends it a snapshot.
+//! A command for a key the range does not hold — it split or merged since
+//! the client looked — is refused (*moved*), not applied: the client asks
+//! again where the key is now.  So a key's history crosses splits and
+//! merges unbroken.
+//!
+//! - **Split** (`Admin::Split`): the range keeps `[start, at)`; the new
+//!   range's descriptor, members and a copy of the sessions are written
+//!   in the same transaction, its keys left where they are.  Every member
+//!   applies the split at the same index of the log, so each starts the
+//!   new group from the same state, as a snapshot at a fixed index
+//!   ([`INIT_INDEX`], [`INIT_TERM`]) with the same members — CockroachDB's
+//!   split trigger and its initial log index (its documentation).  A
+//!   member that never applied the split has nothing below that index:
+//!   its leader sends it a snapshot.
 //! - **Merge**, in two steps (CockroachDB's subsume, its documentation):
 //!   the right-hand range is *frozen* by a command of its own log
 //!   (`Admin::Freeze`; it answers nothing more), then the left-hand range
 //!   takes its keys and sessions in by a command carrying the frozen
-//!   state (`Admin::Merge`) — so the right-hand members need not be
-//!   caught up or colocated.  The right-hand group is then removed for
-//!   good on each node (a tombstone, [`crate::LogStore::tombstone`]).
+//!   state ([`Image`] in `Admin::Merge`) — so the right-hand members need
+//!   not be caught up or colocated (R6b replaces this by a merge with the
+//!   keys in place).  The right-hand range is then removed for good on
+//!   each node.
 //!
 //! Each admin command names the generation it expects, so a copy
 //! committed twice (a retry) or late takes no effect.
 //!
-//! A node's ranges never share a key (as no store shared by them may).
-//! A snapshot of a range may meet, on a node, another range's member
-//! over keys it holds or will hold ([`overlap`]): a member of a range
-//! merged away, which goes (as CockroachDB's replica GC queue removes a
-//! member its range descriptors no longer name: the merge carried its
-//! state); or a member of a live range lagging behind — whose log will
-//! take keys in by a merge, or split off a range that will — and the
-//! snapshot is refused until that member caught up.  What a lagging
-//! member will do is what the ranges did since its generation: the
-//! routing's history of splits and merges ([`Change`]).  (Neither
-//! containment nor generations alone tell these cases apart: a range
-//! that took a neighbour in and split again holds part of its keys
-//! only.)
+//! A node's ranges never share a key (no store shared by them may).  A
+//! snapshot of a range may meet, on a node, another range's member over
+//! keys it holds or will hold ([`overlap`]): a member of a range merged
+//! away, which goes (as CockroachDB's replica GC queue removes a member
+//! its range descriptors no longer name: the merge carried its state);
+//! or a member of a live range lagging behind — whose log will take keys
+//! in by a merge, or split off a range that will — and the snapshot is
+//! refused until that member caught up.  What a lagging member will do is
+//! what the ranges did since its generation: the routing's history of
+//! splits and merges ([`Change`]).  (Neither containment nor generations
+//! alone tell these cases apart: a range that took a neighbour in and
+//! split again holds part of its keys only.)
+
+use std::ops::Bound;
+
+use nucleus_kv::{KvTxn, Result};
+pub use nucleus_range::Descriptor;
 
 use crate::codec::{Reader, Writer};
-use crate::kv::{Command, Key, Kv, Out};
+use crate::kv::{Command, Key, Op, Out, Value};
 use crate::multi::GroupId;
 use crate::{Index, NodeId, Term};
 
@@ -51,79 +69,167 @@ pub const INIT_INDEX: Index = 10;
 /// The term of that snapshot.
 pub const INIT_TERM: Term = 5;
 
-/// A range's keys and generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Desc {
-    /// Its first key.
-    pub start: Key,
-    /// Past its last key (`None`: no end).
-    pub end: Option<Key>,
-    /// Raised by every split and merge.
-    pub generation: u64,
+/// The first byte of the clients' keys in the store (reserved keys start
+/// with `00`).
+const USER: u8 = 0x01;
+
+/// Client key `k` in the store.
+pub fn key(k: Key) -> Vec<u8> {
+    let mut b = Vec::with_capacity(9);
+    b.push(USER);
+    b.extend_from_slice(&k.to_be_bytes());
+    b
 }
 
-impl Desc {
-    /// Whether it holds `key`.
-    pub fn holds(&self, key: Key) -> bool {
-        key >= self.start && self.end.is_none_or(|e| key < e)
+/// The client key stored as `b`.
+pub fn key_number(b: &[u8]) -> Option<Key> {
+    match b {
+        [USER, rest @ ..] => Some(u64::from_be_bytes(rest.try_into().ok()?)),
+        _ => None,
     }
+}
 
-    /// Whether it and `other` share keys.
-    pub fn overlaps(&self, other: &Desc) -> bool {
-        let before = |a: &Desc, b: &Desc| a.end.is_some_and(|e| e <= b.start);
-        !before(self, other) && !before(other, self) && !self.is_empty() && !other.is_empty()
+/// Range `id` of client keys `[start, end)`, of `generation`.
+pub fn desc(id: GroupId, start: Key, end: Option<Key>, generation: u64) -> Descriptor {
+    Descriptor {
+        id,
+        start: key(start),
+        end: end.map(key),
+        generation,
+        sticky: false,
+        forced: false,
     }
+}
 
-    /// Whether every key of `other` is its.
-    pub fn contains(&self, other: &Desc) -> bool {
-        other.start >= self.start
-            && match (self.end, other.end) {
-                (None, _) => true,
-                (Some(_), None) => false,
-                (Some(a), Some(b)) => b <= a,
-            }
+/// Whether `a` and `b` share keys.
+pub fn overlaps(a: &Descriptor, b: &Descriptor) -> bool {
+    let before =
+        |a: &Descriptor, b: &Descriptor| a.end.as_deref().is_some_and(|e| e <= b.start.as_slice());
+    let empty = |d: &Descriptor| d.end.as_deref().is_some_and(|e| e <= d.start.as_slice());
+    !before(a, b) && !before(b, a) && !empty(a) && !empty(b)
+}
+
+/// The range-local keys: `00 27 <id u64> <kind>`.
+pub const LOCAL: &[u8] = &[0x00, 0x27];
+const APPLIED: u8 = 1;
+const DESC: u8 = 2;
+const SESSION: u8 = 3;
+const TOMBSTONE: u8 = 4;
+const VOTERS: u8 = 5;
+
+fn local(id: GroupId, kind: u8) -> Vec<u8> {
+    let mut k = Vec::with_capacity(11);
+    k.extend_from_slice(LOCAL);
+    k.extend_from_slice(&id.to_be_bytes());
+    k.push(kind);
+    k
+}
+
+fn session_key(id: GroupId, client: u64) -> Vec<u8> {
+    let mut k = local(id, SESSION);
+    k.extend_from_slice(&client.to_be_bytes());
+    k
+}
+
+fn u64_of(v: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(v.try_into().ok()?))
+}
+
+fn corrupt(what: &str) -> nucleus_kv::Error {
+    nucleus_kv::Error::Storage(format!("a range's {what} unreadable").into())
+}
+
+/// The keys of `[start, end)` in the store.
+fn keys_in(t: &dyn KvTxn, start: &[u8], end: Option<&[u8]>) -> Result<Vec<Vec<u8>>> {
+    let end = end.map_or(Bound::Unbounded, Bound::Excluded);
+    t.scan(Bound::Included(start), end)?
+        .map(|kv| kv.map(|(k, _)| k))
+        .collect()
+}
+
+/// Every key of range `d`'s span deleted.
+fn clear(t: &mut dyn KvTxn, d: &Descriptor) -> Result<()> {
+    for k in keys_in(t, &d.start, d.end.as_deref())? {
+        t.delete(&k)?;
     }
+    Ok(())
+}
 
-    fn is_empty(&self) -> bool {
-        self.end.is_some_and(|e| e <= self.start)
+/// Every local key of range `id` deleted.
+fn drop_local(t: &mut dyn KvTxn, id: GroupId) -> Result<()> {
+    let start = local(id, 0);
+    let end = local(id, u8::MAX);
+    for k in keys_in(t, &start, Some(&end))? {
+        t.delete(&k)?;
     }
+    Ok(())
+}
 
-    fn encode(&self, w: &mut Writer) {
-        w.u64(self.start);
-        match self.end {
-            Some(e) => {
-                w.u8(1);
-                w.u64(e);
-            }
-            None => w.u8(0),
+fn encode_session(seq: u64, out: Out) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(seq);
+    match out {
+        Some(v) => {
+            w.u8(1);
+            w.u64(v);
         }
-        w.u64(self.generation);
+        None => w.u8(0),
     }
-
-    fn decode(r: &mut Reader<'_>) -> Option<Self> {
-        let start = r.u64()?;
-        let end = match r.u8()? {
-            0 => None,
-            1 => Some(r.u64()?),
-            _ => return None,
-        };
-        Some(Self {
-            start,
-            end,
-            generation: r.u64()?,
-        })
-    }
+    w.0
 }
 
-/// A range's state machine.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+fn decode_session(v: &[u8]) -> Option<(u64, Out)> {
+    let mut r = Reader::new(v);
+    let seq = r.u64()?;
+    let out = match r.u8()? {
+        0 => None,
+        1 => Some(r.u64()?),
+        _ => return None,
+    };
+    r.done().then_some((seq, out))
+}
+
+/// Client `client`'s session with range `id`: its last command applied,
+/// and its result.
+fn session(t: &dyn KvTxn, id: GroupId, client: u64) -> Result<Option<(u64, Out)>> {
+    t.get(&session_key(id, client))?
+        .map(|v| decode_session(&v).ok_or_else(|| corrupt("session")))
+        .transpose()
+}
+
+fn set_session(t: &mut dyn KvTxn, id: GroupId, client: u64, seq: u64, out: Out) -> Result<()> {
+    t.put(&session_key(id, client), &encode_session(seq, out))
+}
+
+/// Range `id`'s sessions: (client, last command, its result).
+fn sessions(t: &dyn KvTxn, id: GroupId) -> Result<Vec<(u64, u64, Out)>> {
+    let start = local(id, SESSION);
+    let end = local(id, SESSION + 1);
+    let mut all = Vec::new();
+    for kv in t.scan(Bound::Included(&start), Bound::Excluded(&end))? {
+        let (k, v) = kv?;
+        let client = u64_of(&k[start.len()..]).ok_or_else(|| corrupt("session"))?;
+        let (seq, out) = decode_session(&v).ok_or_else(|| corrupt("session"))?;
+        all.push((client, seq, out));
+    }
+    Ok(all)
+}
+
+/// The value of client key `k` in the store.
+pub fn get(t: &dyn KvTxn, k: Key) -> Result<Option<Value>> {
+    t.get(&key(k))?
+        .map(|v| u64_of(&v).ok_or_else(|| corrupt("value")))
+        .transpose()
+}
+
+/// A range's state machine on a node: its descriptor and whether frozen,
+/// as its local keys hold them (its keys and sessions in the store).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Range {
     /// Its keys.
-    pub desc: Desc,
+    pub desc: Descriptor,
     /// Frozen for a merge: it answers nothing more.
     pub frozen: bool,
-    /// Its store.
-    pub kv: Kv,
 }
 
 /// A range's command of its own (not a client's).
@@ -133,7 +239,7 @@ pub enum Admin {
     /// `voters`.
     Split {
         #[allow(missing_docs)]
-        at: Key,
+        at: Vec<u8>,
         #[allow(missing_docs)]
         right: GroupId,
         #[allow(missing_docs)]
@@ -151,7 +257,7 @@ pub enum Admin {
         #[allow(missing_docs)]
         right: GroupId,
         /// Its state, frozen.
-        state: Box<Range>,
+        state: Box<Image>,
         /// The generation it is for (the left range's).
         generation: u64,
     },
@@ -173,7 +279,7 @@ impl Admin {
                 generation,
             } => {
                 w.u8(1);
-                w.u64(*at);
+                w.bytes(at);
                 w.u64(*right);
                 w.u32(u32::try_from(voters.len()).expect("fewer"));
                 for &v in voters {
@@ -207,7 +313,7 @@ impl Admin {
         }
         let a = match r.u8()? {
             1 => {
-                let at = r.u64()?;
+                let at = r.bytes()?.to_vec();
                 let right = r.u64()?;
                 let n = r.u32()?;
                 let mut voters = Vec::new();
@@ -226,7 +332,7 @@ impl Admin {
             },
             3 => Admin::Merge {
                 right: r.u64()?,
-                state: Box::new(Range::decode(&mut r)?),
+                state: Box::new(Image::decode(&mut r)?),
                 generation: r.u64()?,
             },
             _ => return None,
@@ -257,8 +363,8 @@ pub enum Effect {
         #[allow(missing_docs)]
         seq: u64,
     },
-    /// Split: the new group `right`, of members `voters`, starts from
-    /// `state`.
+    /// Split: the new group `right`, of members `voters`, its range
+    /// `state` (written to the store with the split).
     Split {
         #[allow(missing_docs)]
         right: GroupId,
@@ -269,7 +375,8 @@ pub enum Effect {
     },
     /// Frozen.
     Frozen,
-    /// Group `right` merged in: to be removed.
+    /// Group `right` merged in: its member here removed from the store,
+    /// to be removed from the node.
     Merged {
         #[allow(missing_docs)]
         right: GroupId,
@@ -277,47 +384,79 @@ pub enum Effect {
 }
 
 impl Range {
-    /// The range of keys `desc`, empty.
-    pub fn new(desc: Desc) -> Self {
+    /// The range of keys `desc`, not frozen.
+    pub fn new(desc: Descriptor) -> Self {
         Self {
             desc,
-            ..Self::default()
+            frozen: false,
         }
     }
 
-    /// Whether it serves `key` now.
-    pub fn serves(&self, key: Key) -> bool {
-        !self.frozen && self.desc.holds(key)
+    /// Its id: its group's.
+    pub fn id(&self) -> GroupId {
+        self.desc.id
     }
 
-    /// An entry's command applied.
-    pub fn apply(&mut self, bytes: &[u8]) -> Effect {
+    /// Whether it serves client key `k` now.
+    pub fn serves(&self, k: Key) -> bool {
+        !self.frozen && self.desc.contains(&key(k))
+    }
+
+    /// Its descriptor and whether frozen written.
+    fn save(&self, t: &mut dyn KvTxn) -> Result<()> {
+        let mut v = vec![u8::from(self.frozen)];
+        v.extend_from_slice(&self.desc.encode());
+        t.put(&local(self.id(), DESC), &v)
+    }
+
+    fn decode_saved(v: &[u8]) -> Option<Self> {
+        let (&frozen, d) = v.split_first()?;
+        let frozen = match frozen {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        Some(Self {
+            desc: Descriptor::decode(d).ok()?,
+            frozen,
+        })
+    }
+
+    /// An entry's command applied, in transaction `t` (the caller
+    /// records the entry as applied in it too, [`set_applied`]).
+    pub fn apply(&mut self, t: &mut dyn KvTxn, bytes: &[u8]) -> Result<Effect> {
+        let id = self.id();
         if let Some(c) = Command::decode(bytes) {
-            return match self.kv.seen(&c) {
-                Some(Some(out)) => Effect::Answer {
-                    client: c.client,
-                    seq: c.seq,
-                    out,
-                },
-                Some(None) => Effect::None,
-                None if self.serves(c.op.key()) => match self.kv.apply(&c) {
-                    Some(out) => Effect::Answer {
+            if let Some((seq, out)) = session(t, id, c.client)? {
+                if c.seq < seq {
+                    return Ok(Effect::None);
+                }
+                if c.seq == seq {
+                    return Ok(Effect::Answer {
                         client: c.client,
                         seq: c.seq,
                         out,
-                    },
-                    None => Effect::None,
-                },
-                None => Effect::Moved {
+                    });
+                }
+            }
+            if !self.serves(c.op.key()) {
+                return Ok(Effect::Moved {
                     client: c.client,
                     seq: c.seq,
-                },
-            };
+                });
+            }
+            let out = execute(t, c.op)?;
+            set_session(t, id, c.client, c.seq, out)?;
+            return Ok(Effect::Answer {
+                client: c.client,
+                seq: c.seq,
+                out,
+            });
         }
         let Some(a) = Admin::decode(bytes) else {
-            return Effect::None;
+            return Ok(Effect::None);
         };
-        let d = self.desc;
+        let d = self.desc.clone();
         match a {
             Admin::Split {
                 at,
@@ -327,29 +466,44 @@ impl Range {
             } if generation == d.generation
                 && !self.frozen
                 && at > d.start
-                && d.end.is_none_or(|e| at < e) =>
+                && d.end.as_ref().is_none_or(|e| at < *e) =>
             {
                 let generation = d.generation + 1;
-                let state = Range {
-                    desc: Desc {
-                        start: at,
-                        end: d.end,
-                        generation,
-                    },
-                    frozen: false,
-                    kv: self.kv.split_off(at),
-                };
+                let state = Range::new(Descriptor {
+                    id: right,
+                    start: at.clone(),
+                    end: d.end.clone(),
+                    generation,
+                    sticky: false,
+                    forced: false,
+                });
                 self.desc.end = Some(at);
                 self.desc.generation = generation;
-                Effect::Split {
+                self.save(t)?;
+                // The right range's state, its keys where they are —
+                // unless held here already (from a snapshot); removed
+                // here already (merged away, its state coming with the
+                // merge this range's log holds), its keys are no range's
+                // here: deleted (as CockroachDB's split trigger clears the
+                // right-hand data of a replica destroyed before it).
+                if is_destroyed(t, right)? {
+                    clear(t, &state.desc)?;
+                } else if load(t, right)?.is_none() {
+                    create(t, &state, &voters, INIT_INDEX)?;
+                    for (client, seq, out) in sessions(t, id)? {
+                        set_session(t, right, client, seq, out)?;
+                    }
+                }
+                Ok(Effect::Split {
                     right,
                     voters,
                     state: Box::new(state),
-                }
+                })
             }
             Admin::Freeze { generation } if generation == d.generation && !self.frozen => {
                 self.frozen = true;
-                Effect::Frozen
+                self.save(t)?;
+                Ok(Effect::Frozen)
             }
             Admin::Merge {
                 right,
@@ -357,41 +511,235 @@ impl Range {
                 generation,
             } if generation == d.generation
                 && !self.frozen
-                && state.frozen
-                && d.end == Some(state.desc.start) =>
+                && state.range.frozen
+                && d.end.as_ref() == Some(&state.range.desc.start) =>
             {
-                self.desc.end = state.desc.end;
-                self.desc.generation = d.generation.max(state.desc.generation) + 1;
-                self.kv.absorb(state.kv);
-                Effect::Merged { right }
+                let r = &state.range.desc;
+                self.desc.end = r.end.clone();
+                self.desc.generation = d.generation.max(r.generation) + 1;
+                // The right range's keys as frozen, over what its member
+                // here held; each client's later command kept (a client
+                // has one command out, so the later is the last it was
+                // answered).
+                clear(t, r)?;
+                for (k, v) in &state.pairs {
+                    t.put(k, v)?;
+                }
+                for &(client, seq, out) in &state.sessions {
+                    if session(t, id, client)?.is_none_or(|(s, _)| seq > s) {
+                        set_session(t, id, client, seq, out)?;
+                    }
+                }
+                // Its member here gone, its keys the left's now.
+                drop_local(t, right)?;
+                t.put(&local(right, TOMBSTONE), &[])?;
+                self.save(t)?;
+                Ok(Effect::Merged { right })
             }
-            _ => Effect::None,
+            _ => Ok(Effect::None),
         }
+    }
+}
+
+/// A client's operation run on the store: its result.
+fn execute(t: &mut dyn KvTxn, op: Op) -> Result<Out> {
+    Ok(match op {
+        Op::Put { key: k, value } => {
+            t.put(&key(k), &value.to_be_bytes())?;
+            None
+        }
+        Op::Cas { key: k, from, to } => {
+            let was = get(t, k)?;
+            if was == Some(from) {
+                t.put(&key(k), &to.to_be_bytes())?;
+            }
+            was
+        }
+        Op::Get { key: k } => get(t, k)?,
+    })
+}
+
+/// Range `range` written as new, of members `voters`, as of entry
+/// `index` (a range the cluster starts with, or split off).
+pub fn create(t: &mut dyn KvTxn, range: &Range, voters: &[NodeId], index: Index) -> Result<()> {
+    range.save(t)?;
+    let mut v = Vec::with_capacity(voters.len() * 8);
+    for &n in voters {
+        v.extend_from_slice(&n.to_be_bytes());
+    }
+    t.put(&local(range.id(), VOTERS), &v)?;
+    set_applied(t, range.id(), index)
+}
+
+/// Range `id`'s entries applied up to `index`.
+pub fn set_applied(t: &mut dyn KvTxn, id: GroupId, index: Index) -> Result<()> {
+    t.put(&local(id, APPLIED), &index.to_be_bytes())
+}
+
+/// What the store holds of a range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    #[allow(missing_docs)]
+    pub range: Range,
+    /// The last entry applied.
+    pub applied: Index,
+    /// The members it started with.
+    pub voters: Vec<NodeId>,
+}
+
+/// What the store holds of range `id`; `None`: nothing.
+pub fn load(t: &dyn KvTxn, id: GroupId) -> Result<Option<Stored>> {
+    let Some(d) = t.get(&local(id, DESC))? else {
+        return Ok(None);
+    };
+    let range = Range::decode_saved(&d).ok_or_else(|| corrupt("descriptor"))?;
+    let applied = t
+        .get(&local(id, APPLIED))?
+        .and_then(|v| u64_of(&v))
+        .ok_or_else(|| corrupt("applied index"))?;
+    let voters = t
+        .get(&local(id, VOTERS))?
+        .unwrap_or_default()
+        .chunks(8)
+        .map(|c| u64_of(c).ok_or_else(|| corrupt("members")))
+        .collect::<Result<_>>()?;
+    Ok(Some(Stored {
+        range,
+        applied,
+        voters,
+    }))
+}
+
+/// The ranges the store holds.
+pub fn stored(t: &dyn KvTxn) -> Result<Vec<GroupId>> {
+    let end = [0x00, 0x28];
+    let mut ids = Vec::new();
+    for kv in t.scan(Bound::Included(LOCAL), Bound::Excluded(&end))? {
+        let (k, _) = kv?;
+        if k.len() == LOCAL.len() + 9 && k[k.len() - 1] == DESC {
+            ids.push(u64_of(&k[LOCAL.len()..LOCAL.len() + 8]).ok_or_else(|| corrupt("key"))?);
+        }
+    }
+    Ok(ids)
+}
+
+/// Whether range `id` was removed here for good.
+pub fn is_destroyed(t: &dyn KvTxn, id: GroupId) -> Result<bool> {
+    Ok(t.get(&local(id, TOMBSTONE))?.is_some())
+}
+
+/// Range `id`'s member removed here for good: its keys deleted (if it
+/// holds any: a range merged away gave them to its left neighbour
+/// already), its local keys too, its id refused from now on.
+pub fn destroy(t: &mut dyn KvTxn, id: GroupId) -> Result<()> {
+    if let Some(s) = load(t, id)? {
+        clear(t, &s.range.desc)?;
+    }
+    drop_local(t, id)?;
+    t.put(&local(id, TOMBSTONE), &[])
+}
+
+/// A range's state: what a snapshot of it carries (and a merge, of the
+/// range it takes in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    #[allow(missing_docs)]
+    pub range: Range,
+    /// The members it started with.
+    pub voters: Vec<NodeId>,
+    /// Its keys and values, in order.
+    pub pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Its sessions: (client, last command, its result).
+    pub sessions: Vec<(u64, u64, Out)>,
+}
+
+impl Image {
+    /// Range `id`'s state as the store holds it, read in `t` (its
+    /// applied index, [`load`], the same read's); `None`: nothing.
+    pub fn read(t: &dyn KvTxn, id: GroupId) -> Result<Option<Self>> {
+        let Some(s) = load(t, id)? else {
+            return Ok(None);
+        };
+        let d = &s.range.desc;
+        let end = d.end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let pairs = t
+            .scan(Bound::Included(&d.start), end)?
+            .collect::<Result<_>>()?;
+        Ok(Some(Self {
+            sessions: sessions(t, id)?,
+            range: s.range,
+            voters: s.voters,
+            pairs,
+        }))
+    }
+
+    /// Installed as range `id`'s state as of entry `index`: the keys its
+    /// member here held, and those of its span, replaced.
+    pub fn install(&self, t: &mut dyn KvTxn, index: Index) -> Result<()> {
+        let id = self.range.id();
+        if let Some(old) = load(t, id)? {
+            clear(t, &old.range.desc)?;
+        }
+        clear(t, &self.range.desc)?;
+        drop_local(t, id)?;
+        create(t, &self.range, &self.voters, index)?;
+        for (k, v) in &self.pairs {
+            t.put(k, v)?;
+        }
+        for &(client, seq, out) in &self.sessions {
+            set_session(t, id, client, seq, out)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
-        self.desc.encode(w);
-        w.u8(u8::from(self.frozen));
-        self.kv.encode(w);
+        w.u8(u8::from(self.range.frozen));
+        w.bytes(&self.range.desc.encode());
+        w.u32(u32::try_from(self.voters.len()).expect("fewer"));
+        for &v in &self.voters {
+            w.u64(v);
+        }
+        w.u32(u32::try_from(self.pairs.len()).expect("fewer"));
+        for (k, v) in &self.pairs {
+            w.bytes(k);
+            w.bytes(v);
+        }
+        w.u32(u32::try_from(self.sessions.len()).expect("fewer"));
+        for &(client, seq, out) in &self.sessions {
+            w.u64(client);
+            w.bytes(&encode_session(seq, out));
+        }
     }
 
     pub(crate) fn decode(r: &mut Reader<'_>) -> Option<Self> {
-        let desc = Desc::decode(r)?;
         let frozen = match r.u8()? {
             0 => false,
             1 => true,
             _ => return None,
         };
+        let desc = Descriptor::decode(r.bytes()?).ok()?;
+        let voters = (0..r.u32()?).map(|_| r.u64()).collect::<Option<_>>()?;
+        let pairs = (0..r.u32()?)
+            .map(|_| Some((r.bytes()?.to_vec(), r.bytes()?.to_vec())))
+            .collect::<Option<_>>()?;
+        let sessions = (0..r.u32()?)
+            .map(|_| {
+                let client = r.u64()?;
+                let (seq, out) = decode_session(r.bytes()?)?;
+                Some((client, seq, out))
+            })
+            .collect::<Option<_>>()?;
         Some(Self {
-            desc,
-            frozen,
-            kv: Kv::decode(r)?,
+            range: Range { desc, frozen },
+            voters,
+            pairs,
+            sessions,
         })
     }
 }
 
 /// A split or a merge done, as the routing remembers it, in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// `left` split, `right` made of its keys from some on.
     Split {
@@ -409,7 +757,7 @@ pub enum Change {
         #[allow(missing_docs)]
         right: GroupId,
         #[allow(missing_docs)]
-        span: Desc,
+        span: Descriptor,
         /// `left`'s generation from then on.
         generation: u64,
     },
@@ -425,15 +773,15 @@ pub fn merged_away(g: GroupId, history: &[Change]) -> bool {
 /// The keys a member of range `g` as `d` holds, and those it will take
 /// in once its log catches up — itself, or a range it splits off, by a
 /// merge — as `history` says happened since its generation.
-fn future(g: GroupId, d: &Desc, history: &[Change]) -> Vec<Desc> {
-    let mut spans = vec![*d];
+fn future<'a>(g: GroupId, d: &'a Descriptor, history: &'a [Change]) -> Vec<&'a Descriptor> {
+    let mut spans = vec![d];
     let mut lineage = std::collections::BTreeSet::from([g]);
     // Its own changes count from its generation on; those of the ranges
     // it splits off, from their start.
     let ahead = |left: GroupId, generation: u64| left != g || generation > d.generation;
     for c in history {
-        match *c {
-            Change::Split {
+        match c {
+            &Change::Split {
                 left,
                 right,
                 generation,
@@ -445,7 +793,7 @@ fn future(g: GroupId, d: &Desc, history: &[Change]) -> Vec<Desc> {
                 span,
                 generation,
                 ..
-            } if lineage.contains(&left) && ahead(left, generation) => spans.push(span),
+            } if lineage.contains(left) && ahead(*left, *generation) => spans.push(span),
             _ => {}
         }
     }
@@ -460,19 +808,19 @@ fn future(g: GroupId, d: &Desc, history: &[Change]) -> Vec<Desc> {
 /// live one (refused until the two agree).
 pub fn overlap(
     g: GroupId,
-    desc: &Desc,
-    local: &[(GroupId, Desc)],
+    desc: &Descriptor,
+    local: &[(GroupId, Descriptor)],
     history: &[Change],
 ) -> Option<Vec<GroupId>> {
     let mine = future(g, desc, history);
     let mut gone = Vec::new();
-    for &(o, d) in local {
-        let theirs = future(o, &d, history);
-        if !mine.iter().any(|a| theirs.iter().any(|b| a.overlaps(b))) {
+    for (o, d) in local {
+        let theirs = future(*o, d, history);
+        if !mine.iter().any(|a| theirs.iter().any(|b| overlaps(a, b))) {
             continue;
         }
-        if merged_away(o, history) {
-            gone.push(o);
+        if merged_away(*o, history) {
+            gone.push(*o);
         } else {
             return None;
         }
@@ -483,15 +831,30 @@ pub fn overlap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kv::Op;
+    use nucleus_kv::{Database, Kv as _, Options, TxnOptions};
+
+    fn engine() -> Database {
+        Database::open_in_memory(Options::in_memory()).unwrap()
+    }
+
+    /// `bytes` applied to `r` in a transaction of its own.
+    fn run(db: &Database, r: &mut Range, bytes: &[u8]) -> Effect {
+        let mut t = db.begin(TxnOptions::default()).unwrap();
+        let e = r.apply(t.as_mut(), bytes).unwrap();
+        t.commit().unwrap();
+        e
+    }
+
+    fn read(db: &Database, k: Key) -> Option<Value> {
+        get(db.begin(TxnOptions::read_only()).unwrap().as_ref(), k).unwrap()
+    }
+
+    fn cmd(client: u64, seq: u64, op: Op) -> Vec<u8> {
+        Command { client, seq, op }.encode()
+    }
 
     fn put(client: u64, seq: u64, key: Key, value: u64) -> Vec<u8> {
-        Command {
-            client,
-            seq,
-            op: Op::Put { key, value },
-        }
-        .encode()
+        cmd(client, seq, Op::Put { key, value })
     }
 
     fn answer(client: u64, seq: u64) -> Effect {
@@ -503,103 +866,219 @@ mod tests {
     }
 
     #[test]
+    fn a_command_retried_takes_effect_once() {
+        let db = engine();
+        let mut r = Range::new(desc(1, 0, None, 0));
+        let cas = cmd(
+            7,
+            2,
+            Op::Cas {
+                key: 1,
+                from: 10,
+                to: 11,
+            },
+        );
+        let swapped = Effect::Answer {
+            client: 7,
+            seq: 2,
+            out: Some(10),
+        };
+        assert_eq!(run(&db, &mut r, &put(7, 1, 1, 10)), answer(7, 1));
+        assert_eq!(run(&db, &mut r, &cas), swapped);
+        // Another client's write between: the retry of 2 is answered as
+        // before and does not swap again.
+        assert_eq!(run(&db, &mut r, &put(8, 1, 1, 10)), answer(8, 1));
+        assert_eq!(run(&db, &mut r, &cas), swapped);
+        assert_eq!(read(&db, 1), Some(10));
+        // An older command arriving late is not applied.
+        assert_eq!(run(&db, &mut r, &put(7, 1, 1, 99)), Effect::None);
+        assert_eq!(read(&db, 1), Some(10));
+        let c = Command {
+            client: 7,
+            seq: 3,
+            op: Op::Get { key: 1 },
+        };
+        assert_eq!(Command::decode(&c.encode()), Some(c));
+        assert_eq!(Command::decode(&5u64.to_be_bytes()), None);
+    }
+
+    #[test]
     fn a_split_and_a_merge_keep_every_key_and_answer() {
-        let mut l = Range::new(Desc::default());
-        assert_eq!(l.apply(&put(1, 1, 3, 30)), answer(1, 1));
-        assert_eq!(l.apply(&put(1, 2, 8, 80)), answer(1, 2));
+        let db = engine();
+        let mut l = Range::new(desc(1, 0, None, 0));
+        let mut t = db.begin(TxnOptions::default()).unwrap();
+        create(t.as_mut(), &l, &[1, 2, 3], INIT_INDEX).unwrap();
+        t.commit().unwrap();
+        assert_eq!(run(&db, &mut l, &put(1, 1, 3, 30)), answer(1, 1));
+        assert_eq!(run(&db, &mut l, &put(1, 2, 8, 80)), answer(1, 2));
         let split = Admin::Split {
-            at: 5,
+            at: key(5),
             right: 2,
             voters: vec![1, 2, 3],
             generation: 0,
         };
-        let Effect::Split { state, .. } = l.apply(&split.encode()) else {
+        assert_eq!(Admin::decode(&split.encode()), Some(split.clone()));
+        let Effect::Split { state, .. } = run(&db, &mut l, &split.encode()) else {
             panic!("split");
         };
         let mut r = *state;
         // Applied once: a copy is too old.
-        assert_eq!(l.apply(&split.encode()), Effect::None);
+        assert_eq!(run(&db, &mut l, &split.encode()), Effect::None);
+        assert_eq!(l.desc, desc(1, 0, Some(5), 1));
+        assert_eq!(r.desc, desc(2, 5, None, 1));
+        // What the store holds of each: the right one as of its first
+        // index, of the split's members.
+        let t = db.begin(TxnOptions::read_only()).unwrap();
+        assert_eq!(load(t.as_ref(), 1).unwrap().unwrap().range, l);
+        let right = load(t.as_ref(), 2).unwrap().unwrap();
         assert_eq!(
-            l.desc,
-            Desc {
-                start: 0,
-                end: Some(5),
-                generation: 1
-            }
+            (right.range, right.applied, right.voters),
+            (r.clone(), INIT_INDEX, vec![1, 2, 3])
         );
-        assert_eq!(
-            r.desc,
-            Desc {
-                start: 5,
-                end: None,
-                generation: 1
-            }
-        );
-        assert_eq!((l.kv.get(3), l.kv.get(8)), (Some(30), None));
-        assert_eq!((r.kv.get(3), r.kv.get(8)), (None, Some(80)));
+        assert_eq!(stored(t.as_ref()).unwrap(), vec![1, 2]);
+        let image = Image::read(t.as_ref(), 2).unwrap().unwrap();
+        assert_eq!(image.pairs, vec![(key(8), 80u64.to_be_bytes().to_vec())]);
+        drop(t);
         // A retry of a command applied before the split is answered on
         // either side; a new command for the other side's key moves.
-        assert_eq!(r.apply(&put(1, 2, 8, 80)), answer(1, 2));
+        assert_eq!(run(&db, &mut r, &put(1, 2, 8, 80)), answer(1, 2));
         assert_eq!(
-            l.apply(&put(1, 3, 9, 90)),
+            run(&db, &mut l, &put(1, 3, 9, 90)),
             Effect::Moved { client: 1, seq: 3 }
         );
-        assert_eq!(r.apply(&put(1, 3, 9, 90)), answer(1, 3));
+        assert_eq!(run(&db, &mut r, &put(1, 3, 9, 90)), answer(1, 3));
         // Frozen: nothing more applied there.
         let freeze = Admin::Freeze { generation: 1 };
-        assert_eq!(r.apply(&freeze.encode()), Effect::Frozen);
+        assert_eq!(run(&db, &mut r, &freeze.encode()), Effect::Frozen);
         assert_eq!(
-            r.apply(&put(2, 1, 9, 1)),
+            run(&db, &mut r, &put(2, 1, 9, 1)),
             Effect::Moved { client: 2, seq: 1 }
         );
+        let t = db.begin(TxnOptions::read_only()).unwrap();
+        let state = Image::read(t.as_ref(), 2).unwrap().unwrap();
+        drop(t);
+        assert!(state.range.frozen);
         let merge = Admin::Merge {
             right: 2,
-            state: Box::new(r.clone()),
+            state: Box::new(state),
             generation: 1,
         };
         assert_eq!(Admin::decode(&merge.encode()), Some(merge.clone()));
-        assert_eq!(l.apply(&merge.encode()), Effect::Merged { right: 2 });
-        assert_eq!(l.apply(&merge.encode()), Effect::None);
+        // A store holding the left range alone takes the right one's keys
+        // in from the command.
+        let other = engine();
+        let mut l2 = Range::new(desc(1, 0, Some(5), 1));
+        let mut t = other.begin(TxnOptions::default()).unwrap();
+        create(t.as_mut(), &l2, &[1, 2, 3], 20).unwrap();
+        t.commit().unwrap();
         assert_eq!(
-            l.desc,
-            Desc {
-                start: 0,
-                end: None,
-                generation: 2
-            }
+            run(&other, &mut l2, &merge.encode()),
+            Effect::Merged { right: 2 }
         );
+        assert_eq!((read(&other, 8), read(&other, 9)), (Some(80), Some(90)));
         assert_eq!(
-            (l.kv.get(3), l.kv.get(8), l.kv.get(9)),
+            run(&db, &mut l, &merge.encode()),
+            Effect::Merged { right: 2 }
+        );
+        assert_eq!(run(&db, &mut l, &merge.encode()), Effect::None);
+        assert_eq!(l.desc, desc(1, 0, None, 2));
+        assert_eq!(
+            (read(&db, 3), read(&db, 8), read(&db, 9)),
             (Some(30), Some(80), Some(90))
         );
+        // The right range gone from the store, for good.
+        let t = db.begin(TxnOptions::read_only()).unwrap();
+        assert_eq!(load(t.as_ref(), 2).unwrap(), None);
+        assert!(is_destroyed(t.as_ref(), 2).unwrap());
+        assert_eq!(stored(t.as_ref()).unwrap(), vec![1]);
+        drop(t);
         // A copy of the merge, late, after the range split again at the
         // same key: it names an older generation, and does nothing (else
         // it would take the frozen keys in again, over the new range's).
-        let mut again = l.clone();
         let resplit = Admin::Split {
-            at: 5,
+            at: key(5),
             right: 3,
             voters: vec![1, 2, 3],
             generation: 2,
         };
+        let mut again = l.clone();
+        let saved = l.clone();
         assert!(matches!(
-            again.apply(&resplit.encode()),
+            run(&db, &mut again, &resplit.encode()),
             Effect::Split { .. }
         ));
-        assert_eq!(again.desc.end, Some(5));
-        assert_eq!(again.apply(&merge.encode()), Effect::None);
+        assert_eq!(again.desc.end, Some(key(5)));
+        assert_eq!(run(&db, &mut again, &merge.encode()), Effect::None);
         // The sessions merged: client 1's last is 3.
-        assert_eq!(l.apply(&put(1, 3, 9, 90)), answer(1, 3));
-        assert_eq!(l.apply(&put(1, 2, 9, 1)), Effect::None);
+        let mut l = saved;
+        assert_eq!(run(&db, &mut l, &put(1, 3, 9, 90)), answer(1, 3));
+        assert_eq!(run(&db, &mut l, &put(1, 2, 9, 1)), Effect::None);
+        // A split applied late, its right range removed here already (by
+        // the merge to come): the right's keys deleted, no range made.
+        let late = engine();
+        let mut l = Range::new(desc(1, 0, None, 0));
+        let mut t = late.begin(TxnOptions::default()).unwrap();
+        create(t.as_mut(), &l, &[1, 2, 3], INIT_INDEX).unwrap();
+        destroy(t.as_mut(), 2).unwrap();
+        t.commit().unwrap();
+        run(&late, &mut l, &put(1, 1, 8, 80));
+        assert!(matches!(
+            run(&late, &mut l, &split.encode()),
+            Effect::Split { .. }
+        ));
+        let t = late.begin(TxnOptions::read_only()).unwrap();
+        assert_eq!(
+            (get(t.as_ref(), 8).unwrap(), load(t.as_ref(), 2).unwrap()),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_snapshot_replaces_what_its_member_held_and_destroy_clears() {
+        let db = engine();
+        let mut r = Range::new(desc(1, 0, Some(10), 0));
+        let mut t = db.begin(TxnOptions::default()).unwrap();
+        create(t.as_mut(), &r, &[1], INIT_INDEX).unwrap();
+        t.commit().unwrap();
+        for (seq, k) in [(1, 2), (2, 7)] {
+            run(&db, &mut r, &put(1, seq, k, k * 10));
+        }
+        // A snapshot of the range after a split at 5 elsewhere: its keys
+        // from 5 on are no longer this range's, nor any here.
+        let image = Image {
+            range: Range::new(desc(1, 0, Some(5), 1)),
+            voters: vec![1, 2],
+            pairs: vec![(key(3), 33u64.to_be_bytes().to_vec())],
+            sessions: vec![(1, 9, Some(4))],
+        };
+        let mut w = Writer::default();
+        image.encode(&mut w);
+        assert_eq!(Image::decode(&mut Reader::new(&w.0)), Some(image.clone()));
+        let mut t = db.begin(TxnOptions::default()).unwrap();
+        image.install(t.as_mut(), 40).unwrap();
+        t.commit().unwrap();
+        assert_eq!(
+            (read(&db, 2), read(&db, 3), read(&db, 7)),
+            (None, Some(33), None)
+        );
+        let t = db.begin(TxnOptions::read_only()).unwrap();
+        let s = load(t.as_ref(), 1).unwrap().unwrap();
+        assert_eq!((s.applied, s.voters), (40, vec![1, 2]));
+        assert_eq!(Image::read(t.as_ref(), 1).unwrap(), Some(image));
+        drop(t);
+        let mut t = db.begin(TxnOptions::default()).unwrap();
+        destroy(t.as_mut(), 1).unwrap();
+        t.commit().unwrap();
+        let t = db.begin(TxnOptions::read_only()).unwrap();
+        assert_eq!(read(&db, 3), None);
+        assert_eq!(load(t.as_ref(), 1).unwrap(), None);
+        assert!(is_destroyed(t.as_ref(), 1).unwrap());
+        assert_eq!(stored(t.as_ref()).unwrap(), Vec::<GroupId>::new());
     }
 
     #[test]
     fn a_snapshot_replaces_ranges_merged_away_and_waits_for_a_split() {
-        let d = |start, end, generation| Desc {
-            start,
-            end,
-            generation,
-        };
+        let d = |start, end, generation| desc(0, start, end, generation);
         // Range 2 ([5, ∞) then) merged into range 1, which took
         // generation 3; then range 1 split at 6 into range 4.
         let mut history = vec![Change::Merge {

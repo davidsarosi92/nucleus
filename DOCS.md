@@ -2422,17 +2422,43 @@ elsewhere — is answered with the first's result and not applied again,
 and an older one is ignored, so each takes effect at most once, between
 its call and its answer.
 
-**Ranges as groups** (`nucleus_raft::range`): each range of keys
-`[start, end)` is one group's state machine — its keys, a *generation*
-raised by every split and merge, and its store — and it splits and
-merges by commands of its own log.  A client's command for a key the
+**Ranges as groups** (`nucleus_raft::range`): each range of keys is one
+group's state machine — a §M18 `Descriptor` (its keys `[start, end)`,
+its id the group's, a *generation* raised by every split and merge) —
+and it splits and merges by commands of its own log.  A client's command for a key the
 range no longer holds (it split or merged since the client looked) is
 refused (*moved*), not applied, and the client asks again where the
 routing now says; a range frozen for a merge refuses everything.  So a
 key's history runs unbroken across splits and merges.
 
-- *Split* (`Admin::Split`): the range keeps `[start, at)`; the keys from
-  `at` on and a copy of the sessions make the new range.  Every member
+*On the storage engine* (§M19 R6): a node's ranges share its one store
+(a `nucleus_kv::Database`, the simulator's on each node's simulated
+disk beside its Raft log), as §M18's ranges do: a range's keys are the
+store's keys in its span, and beside them, by range id, what its log
+made of it (CockroachDB's range-ID-local keys, `00 27 <id>`): the last
+entry applied, the descriptor and whether frozen, each client's session,
+the members it started with, and — once removed here — a tombstone.  An
+entry applies in one transaction with what it writes, the store's
+commit durable, so a crash leaves a range at an entry's edge and a node
+restarted goes on from there.  The Raft log and the store are two
+files; wherever they change together the store goes first — a split
+writes the new range there before its group starts, a member removed
+goes from the store before its log's tombstone — and a node starting
+reconciles them: a range the store removed is removed from the log, a
+snapshot the log persisted and the store has not is installed, a range
+the store holds and the log does not is started, and entries committed
+past what the store applied are applied.  A snapshot is the range read
+from the store in one transaction (its keys, sessions and applied
+index together); installed, it replaces in one transaction what the
+member held and the keys of its span.
+
+- *Split* (`Admin::Split`): the range keeps `[start, at)`; the new
+  range's descriptor, members and a copy of the sessions are written in
+  the same transaction, its keys left where they are.  A split applied
+  late on a node that removed the right-hand range already (merged
+  away) deletes the right-hand keys: they are no range's here (the merge
+  to come brings them back) — as CockroachDB's split trigger clears the
+  right-hand data of a replica destroyed before it.  Every member
   applies the split at the same index, so each starts the new group
   from the same state, as a snapshot at a fixed first index (10, term
   5) with the same members — CockroachDB's split trigger and initial
@@ -2442,15 +2468,21 @@ key's history runs unbroken across splits and merges.
 - *Merge*, in two steps (CockroachDB's subsume): the right-hand range is
   frozen by a command of its own log (`Admin::Freeze`), then the left
   one takes its keys and sessions in by a command carrying the frozen
-  state (`Admin::Merge`), so the right-hand members need be neither
-  caught up nor on the same nodes; the right-hand group is then removed
-  on each node for good — a tombstone in the node's log store, so a
-  late message never brings it back.
+  state (`Admin::Merge`, the right-hand range's keys and sessions as
+  frozen), so the right-hand members need be neither caught up nor on
+  the same nodes; the right-hand group is then removed on each node for
+  good — a tombstone in the store and in the node's log store, so a
+  late message never brings it back.  (R6b replaces this by CockroachDB's
+  merge with the keys in place.)
 - Each admin command names the generation it expects: a copy committed
   twice, or late, takes no effect.
 
 *A node's ranges never share a key*, as no store shared by them may —
-checked after every event.  The danger is a snapshot: a range's
+checked after every event; and the store itself is checked after every
+restart and at the end of every run: each range it holds is a member's
+of the node as that member has it, no key lies outside its ranges, and
+the members of a range that applied as far hold the same keys and
+sessions.  The danger is a snapshot: a range's
 snapshot may meet, on a node, another range's member over keys it holds
 or *will* hold once its log catches up — taking keys in by a merge, or
 splitting off a range that will.  `range::overlap` decides from the
@@ -2489,9 +2521,9 @@ tail.  First, without the eager election, the promise forgone and the
 removed member's answer, a split took 28 ms, a merge 132 ms, and the
 slowest operation 785 ms.
 
-**Not yet:** the ranges here are the simulator's own (keys as numbers,
-a store in memory); binding the groups to §M18's ranges of the storage
-engine, and a transport between servers, are §M20's.
+**Not yet:** a transport between servers (§M20); the meta ranges
+replicated (the simulator's routing is the addressing, §M20);
+timestamps from the leader (§M21).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it
@@ -2985,6 +3017,7 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 25 02` | the database's identity: 8 random bytes, made when a primary first serves replicas (§9 "Failover", §M17.5 R4b) |
 | `00 26 00` | the next range id (`u64`) (§6.6, §M18) |
 | `00 26 02 01 <end>`, `00 26 02 02` | a range's descriptor, keyed by its end key (`02`: the last range): version, id, generation, sticky, start, end (§6.6) |
+| `00 27 <id u64> 01` … `05` | a replicated range's state on its node: `01` the last entry applied, `02` frozen and its descriptor, `03 <client>` a client's last command and its result, `04` removed here for good, `05` the members it started with (§6.7, §M19 R6) |
 | `01 <table id> 00000000 <pk>` | the row |
 | `01 <table id> <index id> <index values> [<pk>]` | index entry → encoded pk |
 | `01 <table id> FFFFFFFF <pk> <column u16> <chunk u32>` | a chunk of a value stored out of line |
@@ -11805,7 +11838,13 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
-- **2026-12-04 — §M19 closed (R5c, §6.7):** a new range's leader at once
+- **2026-12-04 — Raft ranges on the storage engine (§M19 R6a, §6.7):** a
+  node's ranges share its store (`nucleus_kv::Database`), their state
+  beside their keys under `00 27 <id>`; an entry applied in one
+  transaction; snapshots read from and installed into the store; the
+  log and the store reconciled at start; the store checked after every
+  restart; 5,000 seeds with crashes between the two.
+- **2026-12-04 — §M19 R5c (§6.7):** a new range's leader at once
   (eager election, no promise for members that gave none), clients told
   when a member is removed, snapshots checked on both sides' futures;
   splits 7 ms, merges 27 ms, the slowest operation 38 ms under four

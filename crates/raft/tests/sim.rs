@@ -247,6 +247,9 @@ fn raft_under_faults() {
             if let Err(e) = c.check_linearizable() {
                 panic!("{e}");
             }
+            if let Err(e) = c.check_stores() {
+                panic!("{e}");
+            }
             (took, c.commands().len(), c.stats, c.kv_ops())
         }));
         match result {

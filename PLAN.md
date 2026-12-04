@@ -310,7 +310,7 @@ are marked ✅.
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
-| | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms) and closed — binding to §M18's store and a transport left to §M20 |
+| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6 (agreed 2026-12-04) the groups on §M18's ranges in the storage engine — a transport stays §M20's |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
@@ -17823,7 +17823,7 @@ merges among concurrent transactions lose and duplicate nothing
 (simulator, crashes at every point); load splits find the hot keys of a
 skewed workload; the router costs at most 3 % on one node.
 
-### §M19 — Raft replication ✅
+### §M19 — Raft replication 🔄
 
 - Raft per range (leader election, log replication, snapshots, membership change).
 - The Raft log runs **inside the deterministic simulator**, with injected
@@ -18230,10 +18230,98 @@ style) across a thousand seeds without failure.
       are the simulator's (numeric keys, a store in memory) under the
       same rules (generation, the left side keeping its id).
 
-    **§M19 ✅ (2026-12-04).**  Done when met: the simulator checks
-    linearizability over a thousand seeds (and five thousand) without
-    failure, with faults, crashes, membership changes and splits and
-    merges under the clients.
+    *Done when* met by R5c: the simulator checks linearizability over a
+    thousand seeds (and five thousand) without failure, with faults,
+    crashes, membership changes and splits and merges under the clients.
+
+  - **R6 — the groups on the storage engine's ranges** (agreed with the
+    user 2026-12-04: R5's ranges were the simulator's own, numeric keys
+    in memory; bound here rather than in §M20, so the simulator checks
+    the Raft log and the engine together, crashes between them
+    included).  Not here: a transport between servers, and the meta
+    ranges replicated (the simulator's routing stays the addressing) —
+    §M20; timestamps from the leader — §M21.
+    - *Design.*
+      - A node's ranges share its one engine (a `nucleus_kv::Database`,
+        on the simulated platform in the simulator), as §M18's do; a
+        range's keys are its `nucleus_range::Descriptor`'s span, byte
+        keys.  `nucleus-raft` takes `nucleus-kv` and `nucleus-range`;
+        the protocol (`core`, `log`, `store`, `multi`) stays free of
+        them.
+      - A range's replicated state beside its keys, by range id
+        (CockroachDB's range-ID-local keys): `00 27 <id> 01` the applied
+        index and term, `00 27 <id> 02` the descriptor and whether
+        frozen, `00 27 <id> 03 <client>` a client's session.  An entry
+        applies in one engine transaction with its writes, so a crash
+        leaves the range at an entry's edge; on restart it goes on from
+        the stored applied index (no replay from the start).
+      - The log is compacted only below what the engine holds durably:
+        the engine's log synced first (CockroachDB truncates the Raft
+        log only below the state machine's flushed index).
+      - A snapshot: the range's keys and its local keys read in one
+        engine transaction (its applied index the same read's);
+        installed in one transaction that clears the span first.
+      - A split moves nothing: the left's descriptor changes, the
+        right's local keys are written (sessions copied), in the
+        split's transaction.
+      - A merge with the data in place (CockroachDB's): the two ranges'
+        members on the same nodes (the simulator merges only such
+        ranges; placement moving them together is §M20's); the right
+        frozen; the left's leader waits for every member of the right
+        to apply the freeze, then commits the merge, which on each node
+        takes the right's keys over where they lie (its local keys
+        gone).  R5's merge carrying the right's state in the command —
+        a range's data through the log — goes.
+    - **R6a** the range's state machine on the engine: the local keys,
+      apply in one transaction, reads, snapshots out and in, splits;
+      the simulator's nodes on engines on their simulated disks,
+      crashing between the Raft log and the engine; R5's merges kept
+      meanwhile (state through the log, applied as a write of keys).
+
+      **R6a ✅ (2026-12-04).**  As built (DOCS §6.7):
+      - `nucleus_raft::range` on a `nucleus_kv::KvTxn`: `Range`
+        (descriptor and frozen) applies a batch in one transaction with
+        the applied index (`set_applied`); `create`, `load`, `stored`,
+        `destroy` (keys cleared unless a merge gave them away, local keys
+        dropped, a tombstone `00 27 <id> 04`), `Image` (read in one
+        transaction; installed clearing the member's old span and the
+        new one).  `Desc` gave way to §M18's `Descriptor` (byte keys:
+        `01 <u64>` for the simulator's client keys); the in-memory `Kv`
+        went (its sessions moved to the store).
+      - The simulator's node: a `Database` on its `SimFs`
+        (`SimPlatform::with_fs`; one thread, so checkpoints run where
+        they fall due, deterministic; a 64 KiB WAL limit so they come
+        often), crashes and I/O faults striking in it as in the log; any
+        error of the store a fault of the simulation (checked down the
+        error's chain) crashes the node, else a bug panics.  `boot`
+        reconciles the log and the store (store first wherever they
+        change together: DOCS §6.7).
+      - New checks: the store after every restart and at the end of a
+        run (`check_store`, `check_stores`): each stored range a member's
+        as it has it, no key outside the node's ranges, members at the
+        same applied index holding the same keys and sessions.  The first
+        5,000-seed run found one hole (seed 2749): a split applied late,
+        its right-hand range removed here already by a merge, left the
+        right-hand keys in no range — now deleted in the split's
+        transaction (CockroachDB's split trigger clears the right-hand
+        data of a replica destroyed before it).
+      - 1,000 seeds in 25 s (17 s in memory); 5,000 in 125 s: 88,336
+        crashes, 8,337 splits, 8,792 merges, linearizable, every store
+        check passed.  Mutants 10 of 10 killed (four by unit tests,
+        three by the store checks — the boot's windows among them —, two
+        by the clients' history, one by both).
+      - What the store costs (wall time a simulated second, 3 nodes, 100
+        commands a second): one group 5.3 ms quiesced (2.5 ms in memory),
+        1,000 groups 4.4 ms (1.4 ms) — about 25 µs an applied batch, a
+        durable commit on the simulated disk.  The simulated latencies
+        of `range_change_costs` do not count the store's time (the
+        simulated clock), and are as R5c's.
+    - **R6b** merges in place (colocation, the wait for the right's
+      members, the freeze applied before the merge on every node); a
+      lagging member's snapshot over a merged span.
+    - **R6c** seeds (1,000 and 5,000), mutants, `range_change_costs`
+      and `multi_raft_costs` again (what the engine costs), the docs;
+      close §M19.
 
 ### §M20 — Cluster membership + placement ⬜
 

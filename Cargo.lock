@@ -1072,7 +1072,9 @@ name = "nucleus-raft"
 version = "0.1.0"
 dependencies = [
  "nucleus-kernels",
+ "nucleus-kv",
  "nucleus-platform",
+ "nucleus-range",
 ]
 
 [[package]]

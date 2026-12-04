@@ -42,6 +42,18 @@ impl SimPlatform {
         }
     }
 
+    /// A simulation on the file system `fs` — a disk its caller keeps
+    /// and crashes (one node of a simulated cluster, whose log and store
+    /// share it); the clock at zero.
+    pub fn with_fs(seed: u64, fs: SimFs) -> Self {
+        Self {
+            seed,
+            fs,
+            clock: SimClock::default(),
+            rng: SplitMix64::new(mix(seed ^ 0x0072_6E67)),
+        }
+    }
+
     /// The seed this simulation was created with.
     pub fn seed(&self) -> u64 {
         self.seed
