@@ -656,6 +656,57 @@ impl Raft {
             .is_some_and(|&(_, at)| self.ticks < at + lease)
     }
 
+    /// Whether this member leads a group with nothing to do — every
+    /// member holds its whole log, all of it committed, applied and
+    /// persisted, no read or message waiting, no membership change under
+    /// way — so it may stop its heartbeats (quiesce) until something
+    /// happens.
+    pub fn is_idle(&self) -> bool {
+        let last = self.log.last_index();
+        let id = self.cfg.id;
+        self.role == Role::Leader
+            && self.msgs.is_empty()
+            && !self.round_wanted
+            && self.reads.is_empty()
+            && self.reads_ready.is_empty()
+            && self.installing.is_none()
+            && self.log.commit == last
+            && self.log.applied == last
+            && self.log.stable_index() == last
+            && self.hard_state() == self.saved
+            && self.membership_committed()
+            && !self.membership.is_joint()
+            && self
+                .progress
+                .iter()
+                .all(|(p, pr)| *p == id || pr.matched == last)
+    }
+
+    /// `n` ticks that passed while the group was quiesced: only the
+    /// clock leases are measured by runs on.  Its timers stand — a
+    /// quiesced follower keeps its promise, a quiesced leader its
+    /// CheckQuorum window — and no heartbeat went.
+    pub fn quiet_ticks(&mut self, n: u64) {
+        self.ticks += n;
+    }
+
+    /// Whether this follower may quiesce on its leader's notice that the
+    /// group is idle at `commit` in `term`: it follows `leader` in that
+    /// term and its log ends at `commit` with an entry of that term — so
+    /// its log is the leader's (whose last entry is of its term: its
+    /// no-op at least), and `commit` is committed here too.
+    pub fn quiesce(&mut self, leader: NodeId, term: Term, commit: Index) -> bool {
+        let ok = self.role == Role::Follower
+            && self.term == term
+            && self.leader == Some(leader)
+            && self.log.last_index() == commit
+            && self.log.last_term() == term;
+        if ok && commit > self.log.commit {
+            self.log.commit = commit;
+        }
+        ok
+    }
+
     /// Whether the commit is of this member's term (a leader's commit is
     /// then the group's).
     fn own_term_committed(&self) -> bool {

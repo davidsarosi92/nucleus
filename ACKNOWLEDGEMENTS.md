@@ -129,6 +129,7 @@ checked against.
 - **TiKV's batch system (its documentation and blog: one write and one sync a round for every Raft group of a node); Raft's snapshots and log compaction (the paper, §7; Ongaro's thesis, ch. 5)** — `LogStore` and `Raft::compact`, written fresh in `nucleus_raft`. §M19 R2.
 - **Raft's joint consensus (the paper, §6) and Ongaro's thesis, ch. 4 (membership in effect once in the log, learners catching up, a removed leader stepping down, a removed member standing until its removal commits)** — `Raft::change_membership`, written fresh in `nucleus_raft`. §M19 R3.
 - **Ongaro's thesis, §6.3–§6.4 (client sessions; ReadIndex and lease reads); Wing and Gong (1993) and Lowe (2017) for the linearizability search, Horn and Kroening (FORTE 2015) for checking it key by key (P-compositionality), as Porcupine applies it (its documentation)** — `Raft::read_index`, `Raft::lease_read`, `nucleus_raft::kv` and `nucleus_raft::linearizable`, written fresh. §M19 R4.
+- **CockroachDB's coalesced heartbeats and quiescence ("Scaling Raft", 2015; its replication-layer documentation) and TiKV's hibernate regions (its documentation)** — `nucleus_raft::multi::MultiNode` (one packet a destination a round, idle groups quiesced), written fresh. §M19 R5a.
 
 ## Compression and encodings
 

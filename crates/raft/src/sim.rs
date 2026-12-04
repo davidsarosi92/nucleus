@@ -3,30 +3,40 @@
 //! Not threads scheduled by the OS but nodes as state machines driven by
 //! one loop, every event at a simulated time — FoundationDB's and
 //! TigerBeetle's way (their documentation): ticks of each node's clock
-//! (each a little fast or slow), messages delivered after a random delay
+//! (each a little fast or slow), packets delivered after a random delay
 //! (so out of order), lost, duplicated, cut one way or both, nodes paused
 //! and crashed — restarted from what they persisted.  Everything random
 //! derives from one seed, so a failure is replayed from its seed.
 //!
-//! The [`Checker`] watches every node after every event: one leader a
-//! term (election safety), a new leader holding every committed entry
+//! Each node is a [`MultiNode`]: a member of every group of the cluster
+//! (one, or many — multi-raft), all persisted in one log with one sync a
+//! round, their messages packed one packet a destination, idle groups
+//! quiesced (by seed).
+//!
+//! A [`Checker`] a group watches every node after every event: one leader
+//! a term (election safety), a new leader holding every committed entry
 //! (leader completeness), every node's committed and applied entries one
 //! sequence (state-machine safety), and every two logs agreeing up to
 //! their last common entry (log matching).  [`Cluster::settle`] heals
-//! every fault and requires the group to converge (liveness).
+//! every fault and requires every group to converge (liveness).
 //!
 //! Membership changes under the same faults: a voter replaced by a new
-//! node — added as a learner, caught up, then swapped in by a joint
-//! membership — and the removed node stopped once the change commits.
+//! node in every group — added as a learner, caught up, then swapped in
+//! by a joint membership — and the removed node stopped once every
+//! group's change commits.
 //!
-//! Clients of a key-value store ([`crate::kv`]) run through it all: each
-//! a command at a time — puts, compare-and-swaps, reads by ReadIndex, by
-//! lease or through the log, as the seed says — sent where the client
-//! thinks the leader is, sent again elsewhere when no answer comes.
-//! Every call and answer is recorded at its simulated time, and
-//! [`Cluster::check_linearizable`] checks the history, key by key.
+//! Clients of a key-value store ([`crate::kv`]) run through it all, each
+//! key in one group: each client a command at a time — puts,
+//! compare-and-swaps, reads by ReadIndex, by lease or through the log, as
+//! the seed says — sent where the client thinks the key's leader is, sent
+//! again elsewhere when no answer comes.  Every call and answer is
+//! recorded at its simulated time, and [`Cluster::check_linearizable`]
+//! checks the history, key by key.  The promises reads rest on are
+//! checked after every event: no leader holds its lease while a leader of
+//! a later term exists; no read is confirmed if a leader of a later term
+//! was elected before it was asked.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -37,12 +47,8 @@ use nucleus_platform::{Rng, SplitMix64};
 use crate::codec::{Reader, Writer};
 use crate::kv::{Command, Key, Kv, Op, Out, Value};
 use crate::linearizable::{Operation, Register, RegisterOp};
-use crate::{
-    Config, Entry, Index, Kind, Log, LogStore, Membership, Message, NodeId, Raft, Role, Term,
-};
-
-/// The group every simulated node runs (one a node until §M19 R5).
-const GROUP: u64 = 1;
+use crate::multi::{GroupId, MultiNode, Packet};
+use crate::{Config, Entry, Index, Kind, Log, LogStore, Membership, NodeId, Raft, Role, Term};
 
 /// Where a node keeps its Raft log on its file system.
 const DIR: &str = "/raft";
@@ -53,13 +59,13 @@ pub type Micros = u64;
 /// How hostile the network is.
 #[derive(Debug, Clone, Copy)]
 pub struct Faults {
-    /// A message lost, per million.
+    /// A packet lost, per million.
     pub loss_ppm: u32,
-    /// A message delivered twice, per million.
+    /// A packet delivered twice, per million.
     pub duplicate_ppm: u32,
-    /// A message's delay, at least and at most.
+    /// A packet's delay, at least and at most.
     pub delay: (Micros, Micros),
-    /// A message delayed far longer, per million (stuck in a queue,
+    /// A packet delayed far longer, per million (stuck in a queue,
     /// retransmitted): up to `long_delay`.
     pub long_delay_ppm: u32,
     /// The longest such delay.
@@ -77,19 +83,19 @@ impl Faults {
     };
 }
 
-/// The simulated network.
+/// The simulated network between nodes.
 #[derive(Debug)]
 pub struct Net {
-    queue: BTreeMap<(Micros, u64), Message>,
+    queue: BTreeMap<(Micros, u64), Packet>,
     seq: u64,
     /// Links cut, from → to.
     cut: BTreeSet<(NodeId, NodeId)>,
     /// How hostile it is now.
     pub faults: Faults,
     rng: SplitMix64,
-    /// Messages sent.
+    /// Packets sent.
     pub sent: u64,
-    /// Messages lost.
+    /// Packets lost.
     pub lost: u64,
 }
 
@@ -115,41 +121,41 @@ impl Net {
         lo + self.rng.below(hi - lo + 1)
     }
 
-    /// `m` sent at `now`.
-    pub fn send(&mut self, now: Micros, m: Message) {
+    /// `p` sent at `now`.
+    pub fn send(&mut self, now: Micros, p: Packet) {
         self.sent += 1;
-        if self.cut.contains(&(m.from, m.to)) || self.rng.chance_ppm(self.faults.loss_ppm) {
+        if self.cut.contains(&(p.from, p.to)) || self.rng.chance_ppm(self.faults.loss_ppm) {
             self.lost += 1;
             return;
         }
         if self.rng.chance_ppm(self.faults.duplicate_ppm) {
             let at = now + self.delay();
             self.seq += 1;
-            self.queue.insert((at, self.seq), m.clone());
+            self.queue.insert((at, self.seq), p.clone());
         }
         let at = now + self.delay();
         self.seq += 1;
-        self.queue.insert((at, self.seq), m);
+        self.queue.insert((at, self.seq), p);
     }
 
-    /// When the next message arrives.
+    /// When the next packet arrives.
     pub fn next_at(&self) -> Option<Micros> {
         self.queue.keys().next().map(|k| k.0)
     }
 
-    /// The next message due by `now` (lost if its link was cut since).
-    pub fn pop(&mut self, now: Micros) -> Option<Message> {
+    /// The next packet due by `now` (lost if its link was cut since).
+    pub fn pop(&mut self, now: Micros) -> Option<Packet> {
         loop {
             let (&k, _) = self.queue.iter().next()?;
             if k.0 > now {
                 return None;
             }
-            let m = self.queue.remove(&k).expect("just seen");
-            if self.cut.contains(&(m.from, m.to)) {
+            let p = self.queue.remove(&k).expect("just seen");
+            if self.cut.contains(&(p.from, p.to)) {
                 self.lost += 1;
                 continue;
             }
-            return Some(m);
+            return Some(p);
         }
     }
 
@@ -164,38 +170,66 @@ impl Net {
     }
 }
 
+/// A group's state machine on a node.
+#[derive(Debug, Default)]
+pub struct App {
+    /// Every entry applied, in order (a snapshot holds them all).
+    pub applied: Vec<Entry>,
+    /// The key-value store they make.
+    pub kv: Kv,
+    /// Entries committed and handed out, not yet applied.
+    unapplied: VecDeque<Entry>,
+    /// Reads confirmed, waiting for their index to be applied: (index,
+    /// the read's context).
+    reads: Vec<(Index, u64)>,
+}
+
+impl App {
+    fn of(applied: Vec<Entry>) -> Self {
+        let kv = kv_of(&applied);
+        Self {
+            applied,
+            kv,
+            ..Self::default()
+        }
+    }
+
+    /// The last entry applied.
+    fn applied_index(&self) -> Index {
+        self.applied.last().map_or(0, |e| e.index)
+    }
+}
+
 /// A node as the simulator runs it.
 #[derive(Debug)]
 pub struct SimNode {
-    /// The member it runs.
-    pub raft: Raft,
-    /// Stopped: no ticks, messages to it lost (a process paused).
+    /// Its groups.
+    pub node: MultiNode,
+    /// Its groups' state machines.
+    pub apps: BTreeMap<GroupId, App>,
+    /// Stopped: no ticks, packets to it lost (a process paused).
     pub paused: bool,
-    /// Removed from the group and shut down for good.
+    /// Removed from the groups and shut down for good.
     pub stopped: bool,
     next_tick: Micros,
     /// Its clock's tick, a little off the others'.
     period: Micros,
     /// Its disk: what was synced survives a crash.
     pub fs: SimFs,
-    store: LogStore,
-    /// Its state machine: every entry applied, in order (a snapshot holds
-    /// them all).
-    pub applied: Vec<Entry>,
     cfg: Config,
     /// A snapshot once this many entries were applied past the last.
     compact_every: u64,
     segment_limit: u64,
-    /// The key-value store its applied entries make.
-    pub kv: Kv,
-    /// Entries committed and handed out, not yet applied.
-    unapplied: std::collections::VecDeque<Entry>,
     /// Applies at its ticks, at most [`APPLY_PER_TICK`] entries each, not
     /// at once (as a state machine on a thread of its own lags).
     apply_lag: bool,
-    /// Reads confirmed, waiting for their index to be applied: (index,
-    /// the read's context).
-    reads: Vec<(Index, u64)>,
+}
+
+impl SimNode {
+    /// Its member of group `g`.
+    pub fn raft(&self, g: GroupId) -> &Raft {
+        self.node.raft(g).expect("a group of the node")
+    }
 }
 
 /// The store as `entries` leave it.
@@ -252,10 +286,23 @@ fn decode_state(data: &[u8]) -> Vec<Entry> {
         .collect()
 }
 
-/// A node started from what its disk holds: (member, state machine,
-/// store).  A crash scheduled on the disk may strike while it reads:
-/// then again.
-fn boot(fs: &SimFs, cfg: &Config, limit: u64) -> (Raft, Vec<Entry>, LogStore) {
+/// Group `g`'s member's setup on a node set up by `cfg`.
+fn group_config(cfg: &Config, g: GroupId) -> Config {
+    let mut c = cfg.clone();
+    c.seed = cfg.seed.wrapping_mul(7_919).wrapping_add(g);
+    c
+}
+
+/// A node started from what its disk holds: its groups (`groups`, each
+/// from its persisted state or new) and their state machines.  A crash
+/// scheduled on the disk may strike while it reads: then again.
+fn boot(
+    fs: &SimFs,
+    cfg: &Config,
+    groups: &[GroupId],
+    limit: u64,
+    quiescence: bool,
+) -> (MultiNode, BTreeMap<GroupId, App>) {
     loop {
         let store = match LogStore::open(Arc::new(fs.clone()), Path::new(DIR), limit) {
             Ok(s) => s,
@@ -268,19 +315,29 @@ fn boot(fs: &SimFs, cfg: &Config, limit: u64) -> (Raft, Vec<Entry>, LogStore) {
                 continue;
             }
         };
-        let g = store.groups().get(&GROUP).cloned().unwrap_or_default();
-        let point = g.snapshot.as_ref().map_or((0, 0), |s| (s.index, s.term));
-        let applied = g
-            .snapshot
-            .as_ref()
-            .map_or_else(Vec::new, |s| decode_state(&s.data));
-        let log = Log::restore(point, g.entries, g.hard.commit, point.0);
-        let raft = Raft::new(cfg.clone(), g.hard, log, g.snapshot);
-        return (raft, applied, store);
+        let states = store.groups().clone();
+        let mut node = MultiNode::new(cfg.id, store, cfg.election_ticks, quiescence);
+        let mut apps = BTreeMap::new();
+        for &g in groups {
+            let st = states.get(&g).cloned().unwrap_or_default();
+            let point = st.snapshot.as_ref().map_or((0, 0), |s| (s.index, s.term));
+            let applied = st
+                .snapshot
+                .as_ref()
+                .map_or_else(Vec::new, |s| decode_state(&s.data));
+            let log = Log::restore(point, st.entries, st.hard.commit, point.0);
+            node.add(
+                g,
+                Raft::new(group_config(cfg, g), st.hard, log, st.snapshot),
+            );
+            apps.insert(g, App::of(applied));
+        }
+        return (node, apps);
     }
 }
 
-/// The checks of Raft's properties (Raft §5.2–§5.4, Figure 3).
+/// The checks of Raft's properties (Raft §5.2–§5.4, Figure 3), for one
+/// group.
 #[derive(Debug, Default)]
 pub struct Checker {
     /// The leader of each term.
@@ -386,7 +443,7 @@ impl Checker {
 pub struct Stats {
     /// Commands a leader took.
     pub proposed: u64,
-    /// Terms some node led.
+    /// Terms some node led, over the groups.
     pub elections: u64,
     /// Faults injected.
     pub faults: u64,
@@ -406,6 +463,12 @@ pub struct Stats {
     pub lease_reads: u64,
     /// Reads asked by ReadIndex.
     pub index_reads: u64,
+    /// Packets sent between nodes.
+    pub packets: u64,
+    /// Raft messages they carried.
+    pub messages: u64,
+    /// Rounds (each one sync of a node's log, if it had anything).
+    pub rounds: u64,
 }
 
 /// How a client's reads are served.
@@ -425,6 +488,8 @@ struct Pending {
     /// Its place in the history.
     op: usize,
     cmd: Command,
+    /// Its key's group.
+    group: GroupId,
     /// The nodes it was sent to that may still answer (a node restarted
     /// forgot it).
     sent_to: Vec<NodeId>,
@@ -438,8 +503,8 @@ struct Pending {
 struct Client {
     id: u64,
     seq: u64,
-    /// Where it thinks the leader is.
-    target: Option<NodeId>,
+    /// Where it thinks each group's leader is.
+    target: BTreeMap<GroupId, NodeId>,
     pending: Option<Pending>,
     /// What it last saw each key hold (for its swaps).
     seen: BTreeMap<Key, Value>,
@@ -455,8 +520,9 @@ struct Workload {
     history: Vec<(Key, Operation<RegisterOp, Out>)>,
     /// Reads asked, by context: the client's index and its command.
     asked: BTreeMap<u64, (usize, u64, Key)>,
-    /// Reads asked by ReadIndex, by context: when, and the leader's term.
-    read_index_asked: BTreeMap<u64, (Micros, Term)>,
+    /// Reads asked by ReadIndex, by context: when, the group, and the
+    /// leader's term.
+    read_index_asked: BTreeMap<u64, (Micros, GroupId, Term)>,
     next_ctx: u64,
 }
 
@@ -466,16 +532,17 @@ const APPLY_PER_TICK: usize = 4;
 /// A client sends its command again after this long without an answer.
 const RETRY: Micros = 30 * TICK;
 
-/// A voter's replacement under way.
+/// A voter's replacement under way, in every group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Replace {
     out: NodeId,
     new: NodeId,
-    /// The new node added as a learner and caught up: now swapped in.
+    /// The new node added as a learner and caught up everywhere: now
+    /// swapped in.
     swapping: bool,
 }
 
-/// A group of simulated nodes.
+/// A cluster of simulated nodes, each a member of every group.
 #[derive(Debug)]
 pub struct Cluster {
     /// Its nodes by id.
@@ -484,16 +551,16 @@ pub struct Cluster {
     pub net: Net,
     /// The simulated time.
     pub now: Micros,
-    /// The checks, run after every event.
-    pub check: Checker,
+    /// The checks of each group, run after every event.
+    pub checks: BTreeMap<GroupId, Checker>,
     /// What happened.
     pub stats: Stats,
     rng: SplitMix64,
-    /// The node the client last heard leads.
-    client_target: Option<NodeId>,
+    /// Where the proposer last heard each group's leader is.
+    client_target: BTreeMap<GroupId, NodeId>,
     next_command: u64,
-    /// The terms some node led, and when it was first seen leading.
-    led: BTreeMap<Term, Micros>,
+    /// The terms some node led, by group, and when first seen leading.
+    led: BTreeMap<(GroupId, Term), Micros>,
     /// Every event printed (`NUCLEUS_SIM_TRACE`).
     trace: bool,
     /// What a node added later is set up from.
@@ -501,7 +568,7 @@ pub struct Cluster {
     disk: DiskSetup,
     seed: u64,
     next_id: NodeId,
-    /// The group's voters as the last finished change left them.
+    /// The groups' voters as the last finished change left them.
     voters: Vec<NodeId>,
     replacing: Option<Replace>,
     /// Voters replaced a second, in [`chaos`](Self::chaos) (0: none).
@@ -509,6 +576,12 @@ pub struct Cluster {
     /// Clients' operations a second, in [`chaos`](Self::chaos).
     pub kv_ops_per_second: u64,
     workload: Workload,
+    groups: Vec<GroupId>,
+    /// Idle groups quiesce.
+    pub quiescence: bool,
+    /// The checks across nodes after every event (the lease's, log
+    /// matching) — off only to measure what the nodes cost.
+    pub checking: bool,
 }
 
 /// How the nodes' disks behave, by the seed.
@@ -525,8 +598,21 @@ struct DiskSetup {
 pub const TICK: Micros = 10_000;
 
 impl Cluster {
-    /// `n` nodes (ids 1..=n) configured by `config`, from `seed`.
+    /// `n` nodes (ids 1..=n) of one group configured by `config`, from
+    /// `seed`.
     pub fn new(seed: u64, n: u64, faults: Faults, config: impl Fn(Config) -> Config) -> Self {
+        Self::with_groups(seed, n, 1, faults, config)
+    }
+
+    /// `n` nodes (ids 1..=n), each a member of `groups` groups (ids
+    /// 1..=groups), configured by `config`, from `seed`.
+    pub fn with_groups(
+        seed: u64,
+        n: u64,
+        groups: u64,
+        faults: Faults,
+        config: impl Fn(Config) -> Config,
+    ) -> Self {
         let rng = SplitMix64::new(seed ^ 0x5157_0000);
         // Snapshots and segment rewrites often, as the seed says.
         let compact_every = [5, 20, 100, u64::MAX][rng.below(4) as usize];
@@ -559,7 +645,7 @@ impl Cluster {
                 .map(|id| Client {
                     id,
                     seq: 0,
-                    target: None,
+                    target: BTreeMap::new(),
                     pending: None,
                     seen: BTreeMap::new(),
                 })
@@ -568,14 +654,17 @@ impl Cluster {
             modes,
             ..Workload::default()
         };
+        // Idle groups quiesced, or not.
+        let quiescence = rng.below(2) == 0;
+        let groups: Vec<GroupId> = (1..=groups).collect();
         let mut c = Self {
             nodes: BTreeMap::new(),
             net: Net::new(seed ^ 0x4E45_5400, faults),
             now: 0,
-            check: Checker::default(),
+            checks: groups.iter().map(|&g| (g, Checker::default())).collect(),
             stats: Stats::default(),
             rng,
-            client_target: None,
+            client_target: BTreeMap::new(),
             next_command: 0,
             led: BTreeMap::new(),
             trace: std::env::var_os("NUCLEUS_SIM_TRACE").is_some(),
@@ -588,6 +677,9 @@ impl Cluster {
             replacements_per_second: 0,
             kv_ops_per_second: 0,
             workload,
+            groups,
+            quiescence,
+            checking: true,
         };
         for &id in &voters {
             c.add_node(id, &voters);
@@ -595,7 +687,20 @@ impl Cluster {
         c
     }
 
-    /// Node `id` started on a new disk, knowing `voters` as the group's
+    /// Idle groups quiesce (or not, from now).
+    pub fn set_quiescence(&mut self, on: bool) {
+        self.quiescence = on;
+        for n in self.nodes.values_mut() {
+            n.node.set_quiescence(on);
+        }
+    }
+
+    /// The groups.
+    pub fn groups(&self) -> &[GroupId] {
+        &self.groups
+    }
+
+    /// Node `id` started on a new disk, knowing `voters` as the groups'
     /// start (none for a node joining later).
     fn add_node(&mut self, id: NodeId, voters: &[NodeId]) {
         let mut cfg = self.template.clone();
@@ -614,25 +719,26 @@ impl Cluster {
         f.write_error_ppm = self.disk.io_error_ppm;
         f.sync_error_ppm = self.disk.io_error_ppm;
         fs.set_faults(f);
-        let (raft, applied, store) = boot(&fs, &cfg, self.disk.segment_limit);
-        let kv = kv_of(&applied);
+        let (node, apps) = boot(
+            &fs,
+            &cfg,
+            &self.groups,
+            self.disk.segment_limit,
+            self.quiescence,
+        );
         self.nodes.insert(
             id,
             SimNode {
-                raft,
+                node,
+                apps,
                 paused: false,
                 stopped: false,
                 next_tick: self.now + self.rng.below(period),
                 period,
                 fs,
-                store,
-                applied,
                 cfg,
                 compact_every: self.disk.compact_every,
                 segment_limit: self.disk.segment_limit,
-                kv,
-                reads: Vec::new(),
-                unapplied: std::collections::VecDeque::new(),
                 apply_lag: self.disk.apply_lag,
             },
         );
@@ -647,148 +753,185 @@ impl Cluster {
             .collect()
     }
 
-    /// Hands out what node `id` has ready: persisted, sent, applied.
+    /// Hands out what node `id` has ready, round by round: persisted,
+    /// sent, applied.
     fn drain(&mut self, id: NodeId) {
         loop {
-            let node = self.nodes.get_mut(&id).expect("a node");
-            if !node.raft.has_ready() {
+            let n = self.nodes.get_mut(&id).expect("a node");
+            if !n.node.has_ready() {
                 break;
             }
-            let rd = node.raft.ready();
-            if self.trace {
-                let l = node.raft.log();
-                eprintln!(
-                    "{:>9} n{id} {:?} t{} last {} commit {} snap {}: persist {:?} hs {:?} {} entries {:?}, send {:?}",
-                    self.now,
-                    node.raft.role(),
-                    node.raft.term(),
-                    l.last_index(),
-                    l.commit_index(),
-                    l.snapshot_point().0,
-                    rd.snapshot.as_ref().map(|s| s.index),
-                    rd.hard_state,
-                    rd.entries.len(),
-                    rd.entries.first().map(|e| (e.index, e.term)),
-                    rd.messages
-                        .iter()
-                        .map(|m| (m.to, &m.body))
-                        .map(|(t, b)| format!("{t}:{}", short(b)))
-                        .collect::<Vec<_>>()
-                );
-            }
-            let node = self.nodes.get_mut(&id).expect("a node");
-            node.store
-                .save(GROUP, rd.snapshot.as_ref(), rd.hard_state, &rd.entries);
-            let before = node.store.rewrites();
-            let synced = node.store.sync();
-            self.stats.rewrites += node.store.rewrites() - before;
-            if synced.is_err() {
-                // Nothing of this ready may be taken as durable: no
-                // message goes, the node stops — and starts again.
+            let before = n.node.store().rewrites();
+            let Ok(round) = n.node.round() else {
+                // Nothing of this round may be taken as durable: no
+                // packet goes, the node stops — and starts again.
                 self.restart(id);
                 return;
-            }
-            if let Some(s) = &rd.snapshot {
-                node.applied = decode_state(&s.data);
-                node.kv = kv_of(&node.applied);
-                node.unapplied.clear();
-                self.stats.installs += 1;
-            }
-            node.unapplied.extend(rd.committed.iter().cloned());
-            node.reads.extend(rd.reads.iter().map(|r| (r.index, r.ctx)));
-            node.raft.advance(&rd);
-            // ReadIndex's promise: the leader still led after the read was
-            // asked — no leader of a later term elected before it.
-            for r in &rd.reads {
-                if let Some((asked, term)) = self.workload.read_index_asked.remove(&r.ctx)
-                    && let Some((later, at)) =
-                        self.led.range(term + 1..).find(|(_, at)| **at < asked)
-                {
-                    panic!(
-                        "node {id} confirmed a read asked at {asked} in term {term}, \
-                         but term {later}'s leader was elected at {at}"
+            };
+            self.stats.rewrites += n.node.store().rewrites() - before;
+            self.stats.rounds += 1;
+            if self.trace {
+                for (g, rd) in &round.groups {
+                    let r = n.raft(*g);
+                    let l = r.log();
+                    eprintln!(
+                        "{:>9} n{id} g{g} {:?} t{} last {} commit {} snap {}: persist {:?} hs {:?} {} entries {:?}",
+                        self.now,
+                        r.role(),
+                        r.term(),
+                        l.last_index(),
+                        l.commit_index(),
+                        l.snapshot_point().0,
+                        rd.snapshot.as_ref().map(|s| s.index),
+                        rd.hard_state,
+                        rd.entries.len(),
+                        rd.entries.first().map(|e| (e.index, e.term)),
+                    );
+                }
+                for p in &round.packets {
+                    eprintln!(
+                        "{:>9} n{id} → n{}: {:?} quiet {:?}",
+                        self.now,
+                        p.to,
+                        p.msgs
+                            .iter()
+                            .map(|(g, m)| format!("g{g}:{}", short(&m.body)))
+                            .collect::<Vec<_>>(),
+                        p.quiet.iter().map(|q| q.group).collect::<Vec<_>>()
                     );
                 }
             }
-            let now = self.now;
-            for m in rd.messages {
-                self.net.send(now, m);
-            }
-            // Checked once what it applied is known committed.
-            self.check.observe(&self.nodes[&id].raft);
-            if rd.snapshot.is_some() {
-                for e in &self.nodes[&id].applied {
-                    self.check.applied(id, e);
+            for (g, rd) in &round.groups {
+                let app = n.apps.get_mut(g).expect("an app a group");
+                if let Some(s) = &rd.snapshot {
+                    app.applied = decode_state(&s.data);
+                    app.kv = kv_of(&app.applied);
+                    app.unapplied.clear();
+                    self.stats.installs += 1;
+                }
+                app.unapplied.extend(rd.committed.iter().cloned());
+                app.reads.extend(rd.reads.iter().map(|r| (r.index, r.ctx)));
+                // ReadIndex's promise: the leader still led after the
+                // read was asked — no leader of a later term elected
+                // before it.
+                for r in &rd.reads {
+                    if let Some((asked, rg, term)) = self.workload.read_index_asked.remove(&r.ctx)
+                        && let Some((&(_, later), at)) = self
+                            .led
+                            .range((rg, term + 1)..(rg + 1, 0))
+                            .find(|(_, at)| **at < asked)
+                    {
+                        panic!(
+                            "node {id} confirmed a read of group {rg} asked at {asked} in term {term}, \
+                             but term {later}'s leader was elected at {at}"
+                        );
+                    }
                 }
             }
-            let lag = self.nodes[&id].apply_lag;
-            if !lag && !self.apply(id, usize::MAX) {
-                return;
+            let now = self.now;
+            for p in round.packets {
+                self.stats.packets += 1;
+                self.stats.messages += p.msgs.len() as u64;
+                self.net.send(now, p);
             }
-        }
-        let node = &self.nodes[&id];
-        self.check.observe(&node.raft);
-        if node.raft.role() == Role::Leader && !self.led.contains_key(&node.raft.term()) {
-            self.led.insert(node.raft.term(), self.now);
-            self.stats.elections += 1;
+            let groups: Vec<(GroupId, bool)> = round
+                .groups
+                .iter()
+                .map(|(g, rd)| (*g, rd.snapshot.is_some()))
+                .collect();
+            for &(g, installed) in &groups {
+                let n = &self.nodes[&id];
+                let r = n.raft(g);
+                let check = self.checks.get_mut(&g).expect("a checker a group");
+                check.observe(r);
+                if installed {
+                    for e in &n.apps[&g].applied {
+                        check.applied(id, e);
+                    }
+                }
+                if r.role() == Role::Leader && !self.led.contains_key(&(g, r.term())) {
+                    self.led.insert((g, r.term()), self.now);
+                    self.stats.elections += 1;
+                }
+            }
+            if !self.nodes[&id].apply_lag {
+                for &(g, _) in &groups {
+                    if !self.apply(id, g, usize::MAX) {
+                        return;
+                    }
+                }
+            }
         }
     }
 
-    /// Node `id`'s committed entries applied to its store, its clients
-    /// answered, its reads due served, a snapshot taken if it is time.
-    /// Whether the node is still up.
-    fn apply(&mut self, id: NodeId, most: usize) -> bool {
+    /// Node `id`'s committed entries of group `g` applied to its store —
+    /// up to `most` — its clients answered, its reads due served, a
+    /// snapshot taken if it is time.  Whether the node is still up.
+    fn apply(&mut self, id: NodeId, g: GroupId, most: usize) -> bool {
         let n = self.nodes.get_mut(&id).expect("a node");
-        let take = most.min(n.unapplied.len());
-        let entries: Vec<Entry> = n.unapplied.drain(..take).collect();
+        let app = n.apps.get_mut(&g).expect("an app a group");
+        let take = most.min(app.unapplied.len());
+        let entries: Vec<Entry> = app.unapplied.drain(..take).collect();
         let mut answers = Vec::new();
         for e in &entries {
             if let Kind::Command(c) = &e.kind
                 && let Some(c) = Command::decode(c)
-                && let Some(out) = n.kv.apply(&c)
+                && let Some(out) = app.kv.apply(&c)
             {
                 answers.push((c.client, c.seq, out));
             }
         }
-        n.applied.extend(entries.iter().cloned());
+        app.applied.extend(entries.iter().cloned());
+        let check = &self.checks[&g];
         for e in &entries {
-            self.check.applied(id, e);
+            check.applied(id, e);
         }
         for (client, seq, out) in answers {
             self.answer(id, client, seq, out);
         }
-        self.serve_reads(id);
-        self.compact(id)
+        self.serve_reads(id, g);
+        self.compact(id, g)
     }
 
-    /// A leader holding its lease while a leader of a later term exists:
-    /// the lease's promise broken (checked after every event; a node
-    /// paused, or behind on its ticks after a pause, is not looked at — it
-    /// serves nothing until it caught up).
+    /// A leader holding its lease while a leader of a later term of its
+    /// group exists: the lease's promise broken (checked after every
+    /// event; a node paused, or behind on its ticks after a pause, is not
+    /// looked at — it serves nothing until it caught up).
     fn check_leases(&self) {
-        let Some(top) = self
-            .nodes
-            .values()
-            .filter(|n| n.raft.role() == Role::Leader)
-            .map(|n| n.raft.term())
-            .max()
-        else {
+        if !self.checking {
             return;
-        };
+        }
+        let mut top: BTreeMap<GroupId, Term> = BTreeMap::new();
+        for n in self.nodes.values() {
+            for (g, r) in n.node.rafts() {
+                if r.role() == Role::Leader {
+                    let t = top.entry(g).or_insert(0);
+                    *t = (*t).max(r.term());
+                }
+            }
+        }
         for n in self.nodes.values() {
             if n.paused || n.next_tick + n.period <= self.now {
                 continue;
             }
-            assert!(
-                !(n.raft.holds_lease() && n.raft.term() < top),
-                "node {} holds a lease in term {} while a leader of term {top} exists",
-                n.raft.id(),
-                n.raft.term()
-            );
+            for (g, r) in n.node.rafts() {
+                if n.node.is_quiet(g) {
+                    // Its lease clock is caught up when it wakes, before
+                    // it serves anything.
+                    continue;
+                }
+                let t = top.get(&g).copied().unwrap_or(0);
+                assert!(
+                    !(r.holds_lease() && r.term() < t),
+                    "node {} holds a lease of group {g} in term {} while a leader of term {t} exists",
+                    r.id(),
+                    r.term()
+                );
+            }
         }
     }
 
-    /// Runs one event (the earliest due: a message, then a tick); whether
+    /// Runs one event (the earliest due: a packet, then a tick); whether
     /// there was one by `until`.
     pub fn step(&mut self, until: Micros) -> bool {
         let tick = self
@@ -817,24 +960,34 @@ impl Cluster {
         self.now = self.now.max(next);
         if msg == Some(next) {
             // (None: it was lost, its link cut since it was sent.)
-            let Some(m) = self.net.pop(next) else {
+            let Some(p) = self.net.pop(next) else {
                 return true;
             };
-            let to = m.to;
+            let to = p.to;
             if let Some(n) = self.nodes.get_mut(&to)
                 && !n.paused
             {
-                n.raft.step(m);
+                n.node.step(p);
                 self.drain(to);
                 self.check_leases();
             }
         } else if let Some((_, id)) = tick {
             let n = self.nodes.get_mut(&id).expect("a node");
             n.next_tick += n.period;
-            n.raft.tick();
+            n.node.tick();
             self.drain(id);
             if self.nodes[&id].apply_lag {
-                self.apply(id, APPLY_PER_TICK);
+                let lagging: Vec<GroupId> = self.nodes[&id]
+                    .apps
+                    .iter()
+                    .filter(|(_, a)| !a.unapplied.is_empty())
+                    .map(|(&g, _)| g)
+                    .collect();
+                for g in lagging {
+                    if !self.apply(id, g, APPLY_PER_TICK) {
+                        break;
+                    }
+                }
             }
             self.check_leases();
         }
@@ -847,39 +1000,56 @@ impl Cluster {
         self.check_logs();
     }
 
-    /// Log matching over every pair of nodes.
+    /// Log matching over every pair of nodes, in every group.
     pub fn check_logs(&self) {
+        if !self.checking {
+            return;
+        }
         let ids: Vec<_> = self.nodes.keys().copied().collect();
-        for (i, a) in ids.iter().enumerate() {
-            for b in &ids[i + 1..] {
-                Checker::logs_match(&self.nodes[a].raft, &self.nodes[b].raft);
+        for &g in &self.groups {
+            for (i, a) in ids.iter().enumerate() {
+                for b in &ids[i + 1..] {
+                    Checker::logs_match(self.nodes[a].raft(g), self.nodes[b].raft(g));
+                }
             }
         }
     }
 
-    /// A command proposed where the client thinks the leader is (else at
-    /// random, following a node's hint): whether a leader took it.
+    /// A command proposed to a group at random, where the proposer thinks
+    /// its leader is (else at a node at random, following a node's hint):
+    /// whether a leader took it.
     pub fn propose(&mut self) -> bool {
+        let g = self.groups[self.rng.below(self.groups.len() as u64) as usize];
+        self.propose_to(g)
+    }
+
+    /// A command proposed to group `g`: whether a leader took it.
+    pub fn propose_to(&mut self, g: GroupId) -> bool {
         let ids = self.live();
         let target = self
             .client_target
+            .get(&g)
+            .copied()
             .filter(|t| ids.contains(t))
             .unwrap_or_else(|| ids[self.rng.below(ids.len() as u64) as usize]);
         self.next_command += 1;
         let command = self.next_command.to_be_bytes().to_vec();
-        let node = self.nodes.get_mut(&target).expect("a node");
-        if node.paused {
-            self.client_target = None;
+        let n = self.nodes.get_mut(&target).expect("a node");
+        if n.paused {
+            self.client_target.remove(&g);
             return false;
         }
-        match node.raft.propose(command) {
+        match n.node.raft_mut(g).expect("a group").propose(command) {
             Ok(_) => {
                 self.stats.proposed += 1;
                 self.drain(target);
                 true
             }
             Err(e) => {
-                self.client_target = e.leader;
+                match e.leader {
+                    Some(l) => self.client_target.insert(g, l),
+                    None => self.client_target.remove(&g),
+                };
                 false
             }
         }
@@ -891,59 +1061,48 @@ impl Cluster {
         if self.trace {
             eprintln!("{:>9} n{id} CRASH", self.now);
         }
+        let quiescence = self.quiescence;
         let n = self.nodes.get_mut(&id).expect("a node");
         n.fs.crash();
-        let (raft, applied, store) = boot(&n.fs, &n.cfg, n.segment_limit);
-        n.raft = raft;
-        n.kv = kv_of(&applied);
-        n.applied = applied;
-        n.store = store;
-        n.reads.clear();
-        n.unapplied.clear();
+        let (node, apps) = boot(&n.fs, &n.cfg, &self.groups, n.segment_limit, quiescence);
+        n.node = node;
+        n.apps = apps;
         // Its clients' connections are gone.
         for c in &mut self.workload.clients {
             if let Some(p) = &mut c.pending {
                 p.sent_to.retain(|&s| s != id);
             }
         }
-        self.check.restarted(id);
-        for e in &self.nodes[&id].applied {
-            self.check.applied(id, e);
+        for (g, check) in &mut self.checks {
+            check.restarted(id);
+            for e in &self.nodes[&id].apps[g].applied {
+                check.applied(id, e);
+            }
         }
         self.drain(id);
     }
 
-    /// A snapshot of node `id`'s state machine once enough was applied
-    /// past the last: persisted, then the log compacted.  Whether the node
-    /// is still up (a crash may strike while it writes).
-    fn compact(&mut self, id: NodeId) -> bool {
+    /// A snapshot of node `id`'s state machine of group `g` once enough
+    /// was applied past the last: persisted, then the log compacted.
+    /// Whether the node is still up (a crash may strike while it writes).
+    fn compact(&mut self, id: NodeId, g: GroupId) -> bool {
         let n = self.nodes.get_mut(&id).expect("a node");
-        let held = n.raft.log().snapshot_point().0;
-        let index = n.applied.last().map_or(0, |e| e.index);
+        let held = n.raft(g).log().snapshot_point().0;
+        let app = &n.apps[&g];
+        let index = app.applied_index();
         if index.saturating_sub(held) < n.compact_every {
             return true;
         }
-        let upto: Vec<Entry> = n
-            .applied
-            .iter()
-            .take_while(|e| e.index <= index)
-            .cloned()
-            .collect();
-        assert_eq!(
-            upto.last().map(|e| e.index),
-            Some(index),
-            "the state machine is the log's"
-        );
-        let snap = n.raft.snapshot(index, Arc::new(encode_state(&upto)));
-        n.store.save(GROUP, Some(&snap), None, &[]);
-        let before = n.store.rewrites();
-        let synced = n.store.sync();
-        self.stats.rewrites += n.store.rewrites() - before;
-        if synced.is_err() {
+        let snap = n
+            .raft(g)
+            .snapshot(index, Arc::new(encode_state(&app.applied)));
+        let before = n.node.store().rewrites();
+        let done = n.node.compact(g, snap);
+        self.stats.rewrites += n.node.store().rewrites() - before;
+        if done.is_err() {
             self.restart(id);
             return false;
         }
-        n.raft.compact(snap);
         self.stats.snapshots += 1;
         true
     }
@@ -1061,9 +1220,9 @@ impl Cluster {
         1 + self.rng.below(2_000_000 / per_second)
     }
 
-    /// Every fault healed, a calm network: the group must elect a leader,
-    /// commit a new command and bring every node to it within `millis`.
-    /// The simulated time it took.
+    /// Every fault healed, a calm network: every group must elect a
+    /// leader, commit a new command and bring every node to it within
+    /// `millis`.  The simulated time it took.
     pub fn settle(&mut self, millis: u64) -> Micros {
         self.net.heal();
         self.net.faults = Faults::CALM;
@@ -1072,73 +1231,95 @@ impl Cluster {
         }
         let start = self.now;
         let deadline = start + millis * 1_000;
-        let mut proposed: Option<(Index, Term)> = None;
+        let mut proposed: BTreeMap<GroupId, (Index, Term)> = BTreeMap::new();
+        let mut done: BTreeSet<GroupId> = BTreeSet::new();
         while self.now < deadline {
             self.run_until(self.now + TICK);
             self.reconfigure();
             if self.replacing.is_some() {
                 continue;
             }
-            let leader = self.leader();
-            let Some(l) = leader else { continue };
-            // Proposed to a leader since deposed, its entry replaced:
-            // proposed again.
-            if let Some((i, t)) = proposed
-                && self.nodes[&l].raft.log().term(i) != Some(t)
-            {
-                proposed = None;
-            }
-            let Some((want, _)) = proposed else {
-                self.client_target = Some(l);
-                if self.propose() {
-                    let log = self.nodes[&l].raft.log();
-                    proposed = Some((log.last_index(), log.last_term()));
+            for g in self.groups.clone() {
+                if done.contains(&g) {
+                    continue;
                 }
-                continue;
-            };
-            let last = self.nodes[&l].raft.log().last_index();
-            let done = self.nodes.values().filter(|n| !n.stopped).all(|n| {
-                n.raft.log().commit_index() >= want
-                    && n.raft.log().last_index() == last
-                    && n.raft.log().applied_index() == n.raft.log().commit_index()
-                    && n.unapplied.is_empty()
-            });
-            if done {
+                let Some(l) = self.leader(g) else { continue };
+                // Proposed to a leader since deposed, its entry replaced:
+                // proposed again.
+                if let Some(&(i, t)) = proposed.get(&g)
+                    && self.nodes[&l].raft(g).log().term(i) != Some(t)
+                {
+                    proposed.remove(&g);
+                }
+                let Some(&(want, _)) = proposed.get(&g) else {
+                    self.client_target.insert(g, l);
+                    if self.propose_to(g) {
+                        let log = self.nodes[&l].raft(g).log();
+                        proposed.insert(g, (log.last_index(), log.last_term()));
+                    }
+                    continue;
+                };
+                let last = self.nodes[&l].raft(g).log().last_index();
+                let converged = self.nodes.values().filter(|n| !n.stopped).all(|n| {
+                    let log = n.raft(g).log();
+                    log.commit_index() >= want
+                        && log.last_index() == last
+                        && log.applied_index() == log.commit_index()
+                        && n.apps[&g].unapplied.is_empty()
+                });
+                if converged {
+                    done.insert(g);
+                }
+            }
+            if done.len() == self.groups.len() {
                 self.check_logs();
                 return self.now - start;
             }
         }
         let state: Vec<_> = self
-            .nodes
-            .values()
-            .map(|n| {
-                (
-                    n.raft.id(),
-                    n.raft.role(),
-                    n.raft.term(),
-                    n.raft.log().last_index(),
-                    n.raft.log().commit_index(),
-                    n.stopped,
-                )
+            .groups
+            .iter()
+            .filter(|g| !done.contains(g))
+            .take(3)
+            .map(|&g| {
+                let nodes: Vec<_> = self
+                    .nodes
+                    .values()
+                    .map(|n| {
+                        let r = n.raft(g);
+                        (
+                            r.id(),
+                            r.role(),
+                            r.term(),
+                            r.log().last_index(),
+                            r.log().commit_index(),
+                            n.node.is_quiet(g),
+                            n.stopped,
+                        )
+                    })
+                    .collect();
+                (g, nodes)
             })
             .collect();
         panic!(
-            "no convergence in {millis} ms: {state:?}, replacing {:?}",
+            "no convergence in {millis} ms: {} groups not converged, e.g. {state:?}, replacing {:?}",
+            self.groups.len() - done.len(),
             self.replacing
         );
     }
 
-    /// The leader of the highest term among the nodes in service.
-    fn leader(&self) -> Option<NodeId> {
+    /// The leader of group `g` of the highest term among the nodes in
+    /// service.
+    fn leader(&self, g: GroupId) -> Option<NodeId> {
         self.nodes
             .values()
-            .filter(|n| !n.stopped && n.raft.role() == Role::Leader)
-            .max_by_key(|n| n.raft.term())
-            .map(|n| n.raft.id())
+            .filter(|n| !n.stopped && n.raft(g).role() == Role::Leader)
+            .max_by_key(|n| n.raft(g).term())
+            .map(|n| n.raft(g).id())
     }
 
     /// A voter's replacement begun, if none is under way: a new node,
-    /// joining as a learner.
+    /// joining every group as a learner.
     pub fn start_replacement(&mut self) {
         if self.replacing.is_some() {
             return;
@@ -1157,12 +1338,12 @@ impl Cluster {
         });
     }
 
-    /// The replacement under way moved on, by the leader: the membership
-    /// it needs next proposed, or, once committed, the next stage begun —
-    /// and at the end the node replaced stopped.
+    /// The replacement under way moved on, by each group's leader: the
+    /// membership a group needs next proposed; once every group's is
+    /// committed, the next stage begun — and at the end the node replaced
+    /// stopped.
     fn reconfigure(&mut self) {
         let Some(r) = self.replacing else { return };
-        let Some(l) = self.leader() else { return };
         let mut voters: Vec<NodeId> = self.voters.clone();
         let learners = if r.swapping {
             voters.retain(|&v| v != r.out);
@@ -1177,53 +1358,70 @@ impl Cluster {
             outgoing: Vec::new(),
             learners,
         };
-        let raft = &self.nodes[&l].raft;
-        if raft.membership() == &target {
-            if !raft.membership_committed() {
-                return;
-            }
-            if !r.swapping {
-                if raft.caught_up(r.new) {
-                    self.replacing = Some(Replace {
-                        swapping: true,
-                        ..r
-                    });
+        let mut ready = true;
+        for g in self.groups.clone() {
+            let Some(l) = self.leader(g) else {
+                ready = false;
+                continue;
+            };
+            let raft = self.nodes[&l].raft(g);
+            if raft.membership() == &target {
+                if !raft.membership_committed() || (!r.swapping && !raft.caught_up(r.new)) {
+                    ready = false;
                 }
-                return;
+                continue;
             }
-            let n = self.nodes.get_mut(&r.out).expect("a node");
-            n.stopped = true;
-            n.paused = true;
-            self.voters = target.voters;
-            self.replacing = None;
-            self.stats.replaced += 1;
-            if self.trace {
-                eprintln!("{:>9} n{} replaced by n{}", self.now, r.out, r.new);
+            ready = false;
+            let n = self.nodes.get_mut(&l).expect("a node");
+            if n.node
+                .raft_mut(g)
+                .expect("a group")
+                .change_membership(&target.voters, &target.learners)
+                .is_ok()
+            {
+                self.drain(l);
             }
+        }
+        if !ready {
             return;
         }
-        let n = self.nodes.get_mut(&l).expect("a node");
-        if n.raft
-            .change_membership(&target.voters, &target.learners)
-            .is_ok()
-        {
-            self.drain(l);
+        if !r.swapping {
+            self.replacing = Some(Replace {
+                swapping: true,
+                ..r
+            });
+            return;
         }
+        let n = self.nodes.get_mut(&r.out).expect("a node");
+        n.stopped = true;
+        n.paused = true;
+        self.voters = target.voters;
+        self.replacing = None;
+        self.stats.replaced += 1;
+        if self.trace {
+            eprintln!("{:>9} n{} replaced by n{}", self.now, r.out, r.new);
+        }
+    }
+
+    /// The group holding `key`.
+    fn group_of(&self, key: Key) -> GroupId {
+        self.groups[(key % self.groups.len() as u64) as usize]
     }
 
     /// An idle client, if any, calls its next operation: a put, a swap
     /// from what it last saw the key hold, or a read.
     pub fn kv_op(&mut self) {
-        let w = &mut self.workload;
-        let idle: Vec<usize> = (0..w.clients.len())
-            .filter(|&i| w.clients[i].pending.is_none())
+        let idle: Vec<usize> = (0..self.workload.clients.len())
+            .filter(|&i| self.workload.clients[i].pending.is_none())
             .collect();
         if idle.is_empty() {
             return;
         }
         let i = idle[self.rng.below(idle.len() as u64) as usize];
-        let key = self.rng.below(w.keys);
+        let key = self.rng.below(self.workload.keys);
+        let group = self.group_of(key);
         let roll = self.rng.below(10);
+        let w = &mut self.workload;
         let mode = w.modes[self.rng.below(w.modes.len() as u64) as usize];
         let c = &mut w.clients[i];
         c.seq += 1;
@@ -1257,6 +1455,7 @@ impl Cluster {
         c.pending = Some(Pending {
             op: w.history.len() - 1,
             cmd,
+            group,
             sent_to: Vec::new(),
             retry_at: 0,
             mode,
@@ -1277,56 +1476,67 @@ impl Cluster {
         }
     }
 
-    /// Client `i`'s command sent where it thinks the leader is (else to a
-    /// node at random): a read asked by ReadIndex or served by the lease,
-    /// or a command proposed.  A node that does not lead names the one it
-    /// heard of, tried at the next tick.
+    /// Client `i`'s command sent where it thinks its group's leader is
+    /// (else to a node at random): a read asked by ReadIndex or served by
+    /// the lease, or a command proposed.  A node that does not lead names
+    /// the one it heard of, tried at the next tick.
     fn send_op(&mut self, i: usize) {
         let ids = self.live();
         let c = &mut self.workload.clients[i];
+        let Some(p) = c.pending.as_mut() else { return };
+        let g = p.group;
         let target = c
             .target
+            .get(&g)
+            .copied()
             .filter(|t| ids.contains(t))
             .unwrap_or_else(|| ids[self.rng.below(ids.len() as u64) as usize]);
-        let Some(p) = c.pending.as_mut() else { return };
         p.retry_at = self.now + RETRY;
         let (cmd, mode) = (p.cmd, p.mode);
-        let node = self.nodes.get_mut(&target).expect("a node");
-        if node.paused {
+        let n = self.nodes.get_mut(&target).expect("a node");
+        if n.paused {
             // Lost: it answers nothing until the client tries again.
-            c.target = None;
+            c.target.remove(&g);
             return;
         }
         p.sent_to.push(target);
+        let raft = n.node.raft_mut(g).expect("a group");
         let refused = match cmd.op {
             Op::Get { key } if mode != ReadMode::Log => {
                 let ctx = self.workload.next_ctx;
                 self.workload.next_ctx += 1;
                 self.workload.asked.insert(ctx, (i, cmd.seq, key));
                 let lease = if mode == ReadMode::Lease {
-                    node.raft.lease_read()
+                    raft.lease_read()
                 } else {
                     None
                 };
                 if let Some(index) = lease {
                     self.stats.lease_reads += 1;
-                    node.reads.push((index, ctx));
-                    self.serve_reads(target);
+                    n.apps
+                        .get_mut(&g)
+                        .expect("an app a group")
+                        .reads
+                        .push((index, ctx));
+                    self.serve_reads(target, g);
                     None
                 } else {
                     self.stats.index_reads += 1;
                     self.workload
                         .read_index_asked
-                        .insert(ctx, (self.now, node.raft.term()));
-                    node.raft.read_index(ctx).err()
+                        .insert(ctx, (self.now, g, raft.term()));
+                    raft.read_index(ctx).err()
                 }
             }
-            _ => node.raft.propose(cmd.encode()).err(),
+            _ => raft.propose(cmd.encode()).err(),
         };
         let c = &mut self.workload.clients[i];
         match refused {
             Some(e) => {
-                c.target = e.leader;
+                match e.leader {
+                    Some(l) => c.target.insert(g, l),
+                    None => c.target.remove(&g),
+                };
                 if let Some(p) = c.pending.as_mut() {
                     p.sent_to.retain(|&s| s != target);
                     p.retry_at = self.now + TICK;
@@ -1358,23 +1568,29 @@ impl Cluster {
             Some(v) => c.seen.insert(key, v),
             None => c.seen.remove(&key),
         };
+        c.target.insert(p.group, id);
         c.pending = None;
-        c.target = Some(id);
         self.stats.ops += 1;
     }
 
-    /// Node `id`'s confirmed reads whose index it applied, answered from
-    /// its store.
-    fn serve_reads(&mut self, id: NodeId) {
-        let n = self.nodes.get_mut(&id).expect("a node");
-        let applied = n.applied.last().map_or(0, |e| e.index);
-        let (due, wait): (Vec<_>, Vec<_>) = n.reads.drain(..).partition(|&(i, _)| i <= applied);
-        n.reads = wait;
+    /// Node `id`'s confirmed reads of group `g` whose index it applied,
+    /// answered from its store.
+    fn serve_reads(&mut self, id: NodeId, g: GroupId) {
+        let app = self
+            .nodes
+            .get_mut(&id)
+            .expect("a node")
+            .apps
+            .get_mut(&g)
+            .expect("an app a group");
+        let applied = app.applied_index();
+        let (due, wait): (Vec<_>, Vec<_>) = app.reads.drain(..).partition(|&(i, _)| i <= applied);
+        app.reads = wait;
         for (_, ctx) in due {
             let Some((i, seq, key)) = self.workload.asked.remove(&ctx) else {
                 continue;
             };
-            let value = self.nodes[&id].kv.get(key);
+            let value = self.nodes[&id].apps[&g].kv.get(key);
             let client = self.workload.clients[i].id;
             self.answer(id, client, seq, value);
         }
@@ -1412,15 +1628,25 @@ impl Cluster {
         (h.len(), h.iter().filter(|(_, o)| o.ret.is_some()).count())
     }
 
-    /// The commands every node applied, in order (they agree: checked).
+    /// The commands committed, every group's, in group order (each
+    /// group's nodes agree: checked).
     pub fn commands(&self) -> Vec<Vec<u8>> {
-        self.check
-            .committed()
-            .iter()
+        self.checks
+            .values()
+            .flat_map(|c| c.committed())
             .filter_map(|e| match &e.kind {
                 Kind::Command(c) => Some(c.clone()),
                 Kind::Noop | Kind::Membership(_) => None,
             })
             .collect()
+    }
+
+    /// The groups quiesced on the nodes in service, summed.
+    pub fn quiet_groups(&self) -> usize {
+        self.nodes
+            .values()
+            .filter(|n| !n.stopped)
+            .map(|n| n.node.quiet_groups())
+            .sum()
     }
 }

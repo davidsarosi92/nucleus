@@ -1,0 +1,403 @@
+//! Many groups on one node (PLAN.md §M19 R5): multi-raft.
+//!
+//! A node holds a member of each of its ranges' groups.  What is costly
+//! per group is shared per node:
+//!
+//! - **One write and one sync a round** for every group's hard state and
+//!   entries — the node's [`LogStore`] (TiKV's batch system).
+//! - **One packet a destination a round**: the messages of every group
+//!   bound for the same node travel together, so a tick's heartbeats of
+//!   a thousand groups between two nodes are one packet (CockroachDB's
+//!   coalesced heartbeats, generalized to every message of a round).
+//!   Each node sends every peer node a packet every tick, empty if need
+//!   be: the peers hear it is alive.
+//! - **Quiescence**: a leader whose group is idle ([`Raft::is_idle`])
+//!   stops ticking it and tells its followers, which stop too if their
+//!   log is the leader's ([`Raft::quiesce`]) — no heartbeats at all for
+//!   the group until something happens (CockroachDB's quiescence, TiKV's
+//!   hibernate regions).  Any message for the group, a proposal or a read
+//!   wakes it; quiesced followers whose leader's node is not heard for an
+//!   election timeout wake, so a leader's death is noticed.
+//! - **Work only where there is some**: a round looks only at the groups
+//!   touched since the last (a message, a tick, a proposal), a tick only
+//!   at the groups awake; a quiesced group's lease clock is caught up when
+//!   it wakes ([`Raft::quiet_ticks`]) — CockroachDB's scheduler of ranges
+//!   with work, in miniature.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{Index, LogStore, Message, NodeId, Raft, Ready, Role, Term};
+
+/// A group: one range's.
+pub type GroupId = u64;
+
+/// A leader's notice that its group is idle at `commit`, in `term`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quiesce {
+    #[allow(missing_docs)]
+    pub group: GroupId,
+    #[allow(missing_docs)]
+    pub term: Term,
+    #[allow(missing_docs)]
+    pub commit: Index,
+}
+
+/// What one node sends another in a round: every group's messages, and
+/// notices of groups quiesced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packet {
+    /// The sending node.
+    pub from: NodeId,
+    /// The node it is for.
+    pub to: NodeId,
+    /// Messages, each with its group.
+    pub msgs: Vec<(GroupId, Message)>,
+    /// Groups the sender leads that went quiet.
+    pub quiet: Vec<Quiesce>,
+}
+
+/// A round's work: each group's [`Ready`] — persisted and advanced
+/// already, its messages taken into the packets — for the caller to
+/// install and apply, and the packets to send.
+#[derive(Debug, Default)]
+pub struct Round {
+    /// The groups that had something, with what (messages taken).
+    pub groups: Vec<(GroupId, Ready)>,
+    /// One packet a destination.
+    pub packets: Vec<Packet>,
+}
+
+#[derive(Debug)]
+struct Group {
+    raft: Raft,
+    /// Not ticked: idle (a leader) or told so by its leader.
+    quiet: bool,
+    /// The node's ticks when it quiesced.
+    quiet_since: u64,
+}
+
+/// A node's groups.
+#[derive(Debug)]
+pub struct MultiNode {
+    id: NodeId,
+    groups: BTreeMap<GroupId, Group>,
+    store: LogStore,
+    /// Ticks of this node's clock.
+    ticks: u64,
+    /// When each node was last heard, in this node's ticks.
+    heard: BTreeMap<NodeId, u64>,
+    /// Nodes silent for an election timeout (their quiesced groups woken).
+    silent: BTreeSet<NodeId>,
+    election_ticks: u32,
+    /// Idle groups quiesce.
+    quiescence: bool,
+    /// The groups not quiesced: ticked.
+    awake: BTreeSet<GroupId>,
+    /// The groups touched since the last round: looked at by the next.
+    touched: BTreeSet<GroupId>,
+    /// Notices to send.
+    notices: Vec<(NodeId, Quiesce)>,
+    /// A packet to every peer node due (a tick passed).
+    ping: bool,
+    /// The nodes its groups have members on (grown as memberships are
+    /// seen; one removed everywhere still gets its empty packet).
+    peers: BTreeSet<NodeId>,
+}
+
+impl MultiNode {
+    /// Node `id`, persisting through `store`; quiesced followers wake
+    /// once their leader's node was silent for `election_ticks`.
+    pub fn new(id: NodeId, store: LogStore, election_ticks: u32, quiescence: bool) -> Self {
+        Self {
+            id,
+            groups: BTreeMap::new(),
+            store,
+            ticks: 0,
+            heard: BTreeMap::new(),
+            silent: BTreeSet::new(),
+            election_ticks,
+            quiescence,
+            awake: BTreeSet::new(),
+            touched: BTreeSet::new(),
+            notices: Vec::new(),
+            ping: false,
+            peers: BTreeSet::new(),
+        }
+    }
+
+    /// The node.
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// Its store.
+    pub fn store(&mut self) -> &mut LogStore {
+        &mut self.store
+    }
+
+    /// Idle groups quiesce (or not, from now: every group woken).
+    pub fn set_quiescence(&mut self, on: bool) {
+        self.quiescence = on;
+        if !on {
+            let quiet: Vec<GroupId> = self.awake_not();
+            for g in quiet {
+                self.wake(g);
+            }
+        }
+    }
+
+    fn awake_not(&self) -> Vec<GroupId> {
+        self.groups
+            .iter()
+            .filter(|(_, g)| g.quiet)
+            .map(|(&g, _)| g)
+            .collect()
+    }
+
+    /// Group `g` woken, if quiesced (its lease clock caught up), and
+    /// looked at by the next round.
+    fn wake(&mut self, g: GroupId) {
+        let Some(grp) = self.groups.get_mut(&g) else {
+            return;
+        };
+        if grp.quiet {
+            grp.quiet = false;
+            grp.raft.quiet_ticks(self.ticks - grp.quiet_since);
+            self.awake.insert(g);
+        }
+        self.touched.insert(g);
+    }
+
+    /// Group `g` quiesced now.
+    fn quiet(&mut self, g: GroupId) {
+        if let Some(grp) = self.groups.get_mut(&g) {
+            grp.quiet = true;
+            grp.quiet_since = self.ticks;
+            self.awake.remove(&g);
+        }
+    }
+
+    /// Group `g`'s state machine snapshotted (by [`Raft::snapshot`]):
+    /// persisted, then the member's log compacted (the group stays as
+    /// quiet as it was).
+    pub fn compact(&mut self, g: GroupId, snapshot: crate::Snapshot) -> std::io::Result<()> {
+        self.store.save(g, Some(&snapshot), None, &[]);
+        self.store.sync()?;
+        if let Some(grp) = self.groups.get_mut(&g) {
+            grp.raft.compact(snapshot);
+        }
+        Ok(())
+    }
+
+    /// Group `g`'s member added (or replaced).
+    pub fn add(&mut self, g: GroupId, raft: Raft) {
+        self.groups.insert(
+            g,
+            Group {
+                raft,
+                quiet: false,
+                quiet_since: 0,
+            },
+        );
+        self.awake.insert(g);
+        self.touched.insert(g);
+        self.see_members(g);
+    }
+
+    /// Group `g`'s member taken away.
+    pub fn remove(&mut self, g: GroupId) -> Option<Raft> {
+        self.awake.remove(&g);
+        self.touched.remove(&g);
+        self.groups.remove(&g).map(|g| g.raft)
+    }
+
+    /// Group `g`'s member, as it is (a quiesced one's lease clock is
+    /// behind until it wakes: ask through [`raft_mut`](Self::raft_mut)).
+    pub fn raft(&self, g: GroupId) -> Option<&Raft> {
+        self.groups.get(&g).map(|g| &g.raft)
+    }
+
+    /// Group `g`'s member, to propose or read through: the group wakes.
+    pub fn raft_mut(&mut self, g: GroupId) -> Option<&mut Raft> {
+        self.wake(g);
+        self.groups.get_mut(&g).map(|g| &mut g.raft)
+    }
+
+    /// Every group's member.
+    pub fn rafts(&self) -> impl Iterator<Item = (GroupId, &Raft)> {
+        self.groups.iter().map(|(&g, grp)| (g, &grp.raft))
+    }
+
+    /// Whether group `g` is quiesced here.
+    pub fn is_quiet(&self, g: GroupId) -> bool {
+        self.groups.get(&g).is_some_and(|g| g.quiet)
+    }
+
+    /// The groups quiesced here.
+    pub fn quiet_groups(&self) -> usize {
+        self.groups.len() - self.awake.len()
+    }
+
+    /// Group `g`'s members among the peers.
+    fn see_members(&mut self, g: GroupId) {
+        if let Some(grp) = self.groups.get(&g) {
+            let id = self.id;
+            self.peers.extend(
+                grp.raft
+                    .membership()
+                    .members()
+                    .into_iter()
+                    .filter(|&p| p != id),
+            );
+        }
+    }
+
+    /// One tick of the node's clock: every group awake ticked, or, if it
+    /// leads and is idle, quiesced (its followers told); the quiesced
+    /// followers of a node newly silent for an election timeout woken.
+    pub fn tick(&mut self) {
+        self.ticks += 1;
+        self.ping = true;
+        let awake: Vec<GroupId> = self.awake.iter().copied().collect();
+        for g in awake {
+            let r = &mut self.groups.get_mut(&g).expect("awake: held").raft;
+            if self.quiescence && r.is_idle() {
+                let q = Quiesce {
+                    group: g,
+                    term: r.term(),
+                    commit: r.log().commit_index(),
+                };
+                for p in r.membership().members() {
+                    if p != self.id {
+                        self.notices.push((p, q));
+                    }
+                }
+                // This tick counted on waking.
+                self.quiet(g);
+                if let Some(grp) = self.groups.get_mut(&g) {
+                    grp.quiet_since -= 1;
+                }
+                continue;
+            }
+            r.tick();
+            self.touched.insert(g);
+        }
+        let e = u64::from(self.election_ticks);
+        let newly: Vec<NodeId> = self
+            .heard
+            .iter()
+            .filter(|&(n, &at)| self.ticks - at >= e && !self.silent.contains(n))
+            .map(|(&n, _)| n)
+            .collect();
+        for n in newly {
+            self.silent.insert(n);
+            let woken: Vec<GroupId> = self
+                .groups
+                .iter()
+                .filter(|(_, g)| {
+                    g.quiet && g.raft.role() != Role::Leader && g.raft.leader() == Some(n)
+                })
+                .map(|(&g, _)| g)
+                .collect();
+            for g in woken {
+                self.wake(g);
+            }
+        }
+    }
+
+    /// A packet from another node: each message to its group (waking it;
+    /// a group not here drops it), then the notices of groups quiesced.
+    pub fn step(&mut self, p: Packet) {
+        if p.to != self.id {
+            return;
+        }
+        self.heard.insert(p.from, self.ticks);
+        self.silent.remove(&p.from);
+        for (g, m) in p.msgs {
+            if self.groups.contains_key(&g) {
+                self.wake(g);
+                self.groups.get_mut(&g).expect("held").raft.step(m);
+            }
+        }
+        for q in p.quiet {
+            if let Some(grp) = self.groups.get_mut(&q.group)
+                && grp.raft.quiesce(p.from, q.term, q.commit)
+            {
+                // (Its commit may have moved: handed out next round.)
+                self.touched.insert(q.group);
+                self.quiet(q.group);
+            }
+        }
+    }
+
+    /// Whether a round has anything to do.
+    pub fn has_ready(&self) -> bool {
+        self.ping
+            || !self.notices.is_empty()
+            || self
+                .touched
+                .iter()
+                .any(|g| self.groups.get(g).is_some_and(|g| g.raft.has_ready()))
+    }
+
+    /// A round: the ready of every group touched since the last, persisted
+    /// with one sync, each member advanced, the messages packed by
+    /// destination (every peer node gets one a tick).  A failed write or
+    /// sync: nothing of the round may be taken as durable — no message is
+    /// sent; the node must stop.
+    pub fn round(&mut self) -> std::io::Result<Round> {
+        let mut groups = Vec::new();
+        for g in std::mem::take(&mut self.touched) {
+            let Some(grp) = self.groups.get_mut(&g) else {
+                continue;
+            };
+            if grp.raft.has_ready() {
+                let rd = grp.raft.ready();
+                self.store
+                    .save(g, rd.snapshot.as_ref(), rd.hard_state, &rd.entries);
+                groups.push((g, rd));
+            }
+        }
+        if !groups.is_empty() {
+            self.store.sync()?;
+        }
+        let mut out: BTreeMap<NodeId, Packet> = BTreeMap::new();
+        let from = self.id;
+        let packet = |to: NodeId| Packet {
+            from,
+            to,
+            msgs: Vec::new(),
+            quiet: Vec::new(),
+        };
+        for (g, rd) in &mut groups {
+            self.groups
+                .get_mut(g)
+                .expect("a group of the round")
+                .raft
+                .advance(rd);
+            // Advancing may leave more to do (a leader's commit).
+            self.touched.insert(*g);
+            let id = self.id;
+            let members = self.groups[g].raft.membership().members();
+            self.peers.extend(members.into_iter().filter(|&p| p != id));
+            for m in rd.messages.drain(..) {
+                out.entry(m.to)
+                    .or_insert_with(|| packet(m.to))
+                    .msgs
+                    .push((*g, m));
+            }
+        }
+        for (to, q) in self.notices.drain(..) {
+            out.entry(to).or_insert_with(|| packet(to)).quiet.push(q);
+        }
+        if std::mem::take(&mut self.ping) {
+            for &p in &self.peers {
+                out.entry(p).or_insert_with(|| packet(p));
+            }
+        }
+        Ok(Round {
+            groups,
+            packets: out.into_values().collect(),
+        })
+    }
+}

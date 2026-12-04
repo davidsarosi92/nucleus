@@ -1,19 +1,21 @@
-//! Raft under the deterministic simulator (PLAN.md §M19 R1–R4): a calm
-//! group, CheckQuorum and pre-vote at work, voters replaced, and runs of
-//! faults from many seeds — every one checked after every event, required
-//! to converge once healed, and its clients' history required to be
-//! linearizable.  `NUCLEUS_SIM_CASES` sets how many seeds, `NUCLEUS_SEED`
+//! Raft under the deterministic simulator (PLAN.md §M19 R1–R5): a calm
+//! group, CheckQuorum and pre-vote at work, quiescence, voters replaced,
+//! and runs of faults from many seeds, with one group or many on every
+//! node — every one checked after every event, required to converge once
+//! healed, and its clients' history required to be linearizable.  `NUCLEUS_SIM_CASES` sets how many seeds, `NUCLEUS_SEED`
 //! runs one.
 
 use nucleus_platform::{Rng, SplitMix64};
 use nucleus_raft::sim::{Cluster, Faults, TICK};
 use nucleus_raft::{Config, Role};
 
+/// Group 1's leader of the highest term.
 fn leader(c: &Cluster) -> Option<u64> {
     c.nodes
         .values()
-        .find(|n| n.raft.role() == Role::Leader)
-        .map(|n| n.raft.id())
+        .filter(|n| n.raft(1).role() == Role::Leader)
+        .max_by_key(|n| n.raft(1).term())
+        .map(|n| n.raft(1).id())
 }
 
 #[test]
@@ -28,7 +30,7 @@ fn a_calm_group_elects_and_commits() {
     // 100 commands and the settle's own, every node applied them.
     assert_eq!(c.commands().len(), 102);
     for n in c.nodes.values() {
-        assert_eq!(n.applied.len(), c.check.committed().len());
+        assert_eq!(n.apps[&1].applied.len(), c.checks[&1].committed().len());
     }
 }
 
@@ -37,6 +39,8 @@ fn a_calm_group_elects_and_commits() {
 #[test]
 fn a_leader_cut_off_steps_down() {
     let mut c = Cluster::new(2, 3, Faults::CALM, |c| c);
+    // (A quiesced leader does not tick: it is the next test's.)
+    c.set_quiescence(false);
     c.settle(5_000);
     let old = leader(&c).expect("a leader");
     for &b in &[1, 2, 3] {
@@ -47,12 +51,49 @@ fn a_leader_cut_off_steps_down() {
     }
     c.run_until(c.now + 25 * TICK);
     assert_ne!(
-        c.nodes[&old].raft.role(),
+        c.nodes[&old].raft(1).role(),
         Role::Leader,
         "still leads without a majority"
     );
     let new = leader(&c).expect("the others elect one");
     assert_ne!(new, old);
+}
+
+/// Idle groups quiesce — no heartbeats, only each node's one packet a
+/// tick to each other — and a quiesced group whose leader's node falls
+/// silent wakes and elects another; a command wakes a group.
+#[test]
+fn idle_groups_quiesce_and_wake() {
+    let mut c = Cluster::with_groups(5, 3, 50, Faults::CALM, |c| c);
+    c.set_quiescence(true);
+    c.settle(5_000);
+    c.run_until(c.now + 30 * TICK);
+    assert_eq!(c.quiet_groups(), 3 * 50, "every group quiet on every node");
+    let (packets, messages) = (c.stats.packets, c.stats.messages);
+    c.run_until(c.now + 100 * TICK);
+    // A second: a packet a tick from each node to each other, nothing in
+    // them.
+    let sent = c.stats.packets - packets;
+    assert!(sent <= 6 * 100 + 6, "{sent} packets in 100 ticks");
+    assert_eq!(c.stats.messages, messages, "a quiet group sends nothing");
+    // A command wakes its group; it commits and quiesces again.
+    assert!(c.propose_to(7) || c.propose_to(7));
+    c.run_until(c.now + 30 * TICK);
+    assert_eq!(c.quiet_groups(), 3 * 50);
+    // Group 1's leader cut off: its followers hear its node no more, wake,
+    // and elect another.
+    let old = leader(&c).expect("a leader");
+    let term = c.nodes[&old].raft(1).term();
+    for &b in &[1, 2, 3] {
+        if b != old {
+            c.net.cut(old, b);
+            c.net.cut(b, old);
+        }
+    }
+    c.run_until(c.now + 60 * TICK);
+    let new = leader(&c).expect("a leader elected");
+    assert_ne!(new, old);
+    assert!(c.nodes[&new].raft(1).term() > term);
 }
 
 /// A node cut off and back does not depose a working leader: with
@@ -70,7 +111,7 @@ fn a_node_back_from_a_partition_does_not_depose_the_leader() {
         });
         c.settle(5_000);
         let l = leader(&c).expect("a leader");
-        let term = c.nodes[&l].raft.term();
+        let term = c.nodes[&l].raft(1).term();
         let lone = if l == 1 { 2 } else { 1 };
         for &b in &[1, 2, 3] {
             if b != lone {
@@ -88,11 +129,11 @@ fn a_node_back_from_a_partition_does_not_depose_the_leader() {
         c.run_until(c.now + 50 * TICK);
         if pre_vote {
             assert_eq!(leader(&c), Some(l), "deposed");
-            assert_eq!(c.nodes[&l].raft.term(), term);
-            assert_eq!(c.nodes[&lone].raft.term(), term, "its term rose");
+            assert_eq!(c.nodes[&l].raft(1).term(), term);
+            assert_eq!(c.nodes[&lone].raft(1).term(), term, "its term rose");
         } else {
             assert!(
-                c.nodes[&lone].raft.term() > term,
+                c.nodes[&lone].raft(1).term() > term,
                 "without pre-vote its term rises"
             );
         }
@@ -130,9 +171,12 @@ fn every_voter_replaced_in_turn() {
     assert_eq!(live.len(), 3);
     assert!(live.iter().all(|&id| id > 3));
     let l = leader(&c).expect("a leader");
-    assert_eq!(c.nodes[&l].raft.membership().voters, live);
+    assert_eq!(c.nodes[&l].raft(1).membership().voters, live);
     for id in &live {
-        assert_eq!(c.nodes[id].applied.len(), c.check.committed().len());
+        assert_eq!(
+            c.nodes[id].apps[&1].applied.len(),
+            c.checks[&1].committed().len()
+        );
     }
     assert!(
         c.commands().len() as u64 > 20 * rounds,
@@ -179,7 +223,9 @@ fn raft_under_faults() {
         // Appends of one entry make a leader's match stop at each older
         // term's entry (where Figure 8's commit by counting would bite).
         let max_append = [1, 3, 64][r.below(3) as usize];
-        let mut c = Cluster::new(seed, n, net, |c: Config| Config {
+        // One group, or many on every node (multi-raft).
+        let groups = [1, 1, 3, 10][r.below(4) as usize];
+        let mut c = Cluster::with_groups(seed, n, groups, net, |c: Config| Config {
             pre_vote,
             check_quorum,
             max_append,
@@ -217,7 +263,7 @@ fn raft_under_faults() {
             }
             Err(e) => {
                 eprintln!(
-                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}, {replacements} replacements a second"
+                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}, {replacements} replacements a second"
                 );
                 std::panic::resume_unwind(e);
             }
@@ -230,4 +276,38 @@ fn raft_under_faults() {
          the slowest to settle {} ms",
         worst / 1_000
     );
+}
+
+/// What many groups cost a node, measured (`--ignored --nocapture`): 3
+/// nodes, 1 to 1,000 groups, 100 commands a second spread over them, a
+/// calm network — packets (one a destination a round), Raft messages
+/// (what packets would be one a message), rounds (a sync each, at most),
+/// and the wall time a simulated second takes, with and without
+/// quiescence.
+#[test]
+#[ignore]
+fn multi_raft_costs() {
+    println!("groups quiescence | packets/s messages/s rounds/s | wall ms per simulated s");
+    for groups in [1, 10, 100, 1_000] {
+        for quiescence in [false, true] {
+            let mut c = Cluster::with_groups(9, 3, groups, Faults::CALM, |c| c);
+            c.set_quiescence(quiescence);
+            c.checking = false;
+            c.settle(30_000);
+            c.chaos(1_000, 0, 100);
+            let before = c.stats;
+            let wall = std::time::Instant::now();
+            let seconds = 5;
+            c.chaos(seconds * 1_000, 0, 100);
+            let wall = wall.elapsed().as_secs_f64() * 1_000.0 / seconds as f64;
+            let s = c.stats;
+            let per = |a: u64, b: u64| (a - b) / seconds;
+            println!(
+                "{groups:>6} {quiescence:>10} | {:>9} {:>10} {:>8} | {wall:>8.1}",
+                per(s.packets, before.packets),
+                per(s.messages, before.messages),
+                per(s.rounds, before.rounds),
+            );
+        }
+    }
 }

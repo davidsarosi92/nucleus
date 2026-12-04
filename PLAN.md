@@ -310,7 +310,7 @@ are marked ✅.
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
-| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds |
+| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence) |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
@@ -18114,6 +18114,44 @@ style) across a thousand seeds without failure.
       it, an older command applied late (equivalent under the simulator:
       a client resends only its last command, and Raft's log order never
       commits an older copy after a newer one).
+
+    R5 is cut in three: **R5a** many groups on a node (one log, packets,
+    quiescence), measured; **R5b** ranges as groups — splits and merges
+    as commands of a range's log, a key's history checked across them;
+    **R5c** §M19's measurements and close.
+
+    **R5a ✅ (2026-12-04).**  As built (DOCS §6.7):
+    - `MultiNode`: a node's groups; a *round* persists every touched
+      group's ready with one sync and packs all messages one *packet* a
+      destination node (CockroachDB's coalesced heartbeats, generalized);
+      every node sends each peer node a packet a tick, empty if need be.
+    - Quiescence (CockroachDB's; TiKV's hibernate regions): an idle leader
+      (`Raft::is_idle`) stops ticking its group and notifies its
+      followers, which stop if their log ends at its commit with an entry
+      of its term (`Raft::quiesce`).  A message, proposal or read wakes a
+      group; the quiesced followers of a node silent for an election
+      timeout wake.  Timers stand while quiet; the lease clock is caught
+      up on waking (`Raft::quiet_ticks`).  Rounds look only at groups
+      touched, ticks only at groups awake.
+    - The simulator's nodes are `MultiNode`s, each a member of every
+      group (one, three or ten by seed, quiescence by seed); a checker a
+      group; clients' keys spread over the groups.  A test written for
+      CheckQuorum now turns quiescence off (a quiesced leader cut off is
+      deposed by its woken followers instead — the next test's).
+    - Measured, 3 nodes, 100 commands a second: packets stay 1,400–1,950
+      a second from 1 to 1,000 groups (messages: up to 389,000 awake,
+      880 quiesced); a simulated second costs 389 ms of wall time for
+      1,000 groups awake, 2.1 ms quiesced — what one group costs.
+      First, the node looked at every group every tick and round: 425 ms
+      quiesced; only touched and awake groups since.
+    - 1,000 seeds in 22 s (the ten-group seeds' checks across nodes after
+      every event dominate).  Mutants killed 5 of 6: a round not synced,
+      quiet followers never woken by a silent leader's node, the lease
+      clock not caught up on waking, idle with followers behind, a message
+      not waking its group; equivalent: a follower quiescing without its
+      log's check (the leader quiesces only once every member
+      acknowledged its whole log, durable and not cut back in its term —
+      the check stays, as a guard).
 
 ### §M20 — Cluster membership + placement ⬜
 

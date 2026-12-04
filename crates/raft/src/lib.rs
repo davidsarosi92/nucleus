@@ -36,6 +36,7 @@ mod core;
 pub mod kv;
 pub mod linearizable;
 mod log;
+pub mod multi;
 pub mod sim;
 mod store;
 

@@ -2378,6 +2378,41 @@ ticks' possible drift (`clock_drift_percent`, 10 % by default).  The
 ticks must count the time that passed: after a pause, every tick
 missed.
 
+**Many groups on a node** (`nucleus_raft::multi::MultiNode`, multi-raft):
+a node holds a member of each of its ranges' groups, and shares what is
+costly per group.  A *round* persists the ready of every group touched
+since the last with one write and one sync (the `LogStore`), advances
+each, and packs the messages one *packet* a destination node — a tick's
+heartbeats of a thousand groups between two nodes are one packet
+(CockroachDB's coalesced heartbeats, generalized to every message of a
+round); every node sends every peer node a packet each tick, empty if
+need be, so its peers hear it is alive.  *Quiescence* (CockroachDB's;
+TiKV's hibernate regions): a leader whose group is idle
+(`Raft::is_idle` — every member holds its whole log, all committed,
+applied and persisted, nothing waiting, no membership change under way)
+stops ticking it and sends its followers a notice, on which a follower
+whose log ends at the leader's commit with an entry of the leader's term
+stops too (`Raft::quiesce`: its log is then the leader's, so it may take
+that commit).  Any message for the group, a proposal or a read wakes it;
+the quiesced followers of a node silent for an election timeout wake and
+elect another leader.  A quiesced group's timers stand (a follower keeps
+its promise, a leader its CheckQuorum window) but its lease clock is
+caught up when it wakes (`Raft::quiet_ticks`), before it serves
+anything.  A round looks only at the groups touched since the last, a
+tick only at those awake: an idle group costs nothing.  Measured
+(`multi_raft_costs`, 3 nodes, 100 commands a second, a simulated second):
+
+| groups | packets | messages | wall time, awake | wall time, quiesced |
+|---|---|---|---|---|
+| 1 | 1,400–1,550 | 880–1,160 | 2.7 ms | 2.5 ms |
+| 10 | 1,400–1,950 | 880–4,600 | 3.7 ms | 1.9 ms |
+| 100 | 1,400–1,950 | 880–39,500 | 25.6 ms | 1.4 ms |
+| 1,000 | 1,400–1,950 | 880–389,000 | 389 ms | 2.1 ms |
+
+Packets stay at one a destination a round whatever the groups (without
+packing, they would be the messages); quiesced, 1,000 groups cost what
+one does.
+
 **A key-value store** (`nucleus_raft::kv`): puts, compare-and-swaps
 (which return what the key held) and reads through the log, each a
 client's numbered command.  Client sessions (the thesis, §6.3): the
@@ -11699,6 +11734,10 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-04 — multi-raft (§M19 R5a, §6.7):** `MultiNode`, a node's
+  groups in one log with one sync a round, their messages one packet a
+  destination, idle groups quiesced; 1,000 quiesced groups cost what
+  one does.
 - **2026-12-04 — Raft reads and a linearizable KV (§M19 R4, §6.7):**
   ReadIndex by rounds of heartbeats, lease reads on a promise that
   survives restarts and raised terms, a key-value store with client
