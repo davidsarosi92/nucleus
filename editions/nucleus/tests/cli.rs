@@ -2529,12 +2529,17 @@ fn a_cluster_seen_whole_and_by_its_checks() {
     );
     assert_eq!(sample(&m, "nucleus_replication_writable"), 1.0);
     assert_eq!(sample(&m, "nucleus_cluster_leased"), 1.0);
+    // Each member has answered the primary lately: once — a member started
+    // after the primary answers its next round, not at once (the lease
+    // needed one of the two).
     for member in ["b", "w"] {
-        let answered = sample(
-            &m,
-            &format!("nucleus_cluster_member_answered_seconds{{member=\"{member}\"}}"),
-        );
-        assert!(answered < 5.0, "{member} answered {answered} s ago");
+        until(&format!("{member} answering the primary"), &|| {
+            let (_, m) = get(&ma, "/metrics").unwrap();
+            sample(
+                &m,
+                &format!("nucleus_cluster_member_answered_seconds{{member=\"{member}\"}}"),
+            ) < 5.0
+        });
     }
     assert_eq!(
         sample(&m, "nucleus_replication_slot_connected{slot=\"b\"}"),
