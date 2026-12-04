@@ -248,6 +248,7 @@ are marked ✅.
 | D24 | How devices sync with a server (§M16.7) | ✅ **One `SYNC` exchange, the device's state and the rules in the engine, the network the driver's** (2026-12-02, taken on the user's word to do §M16.7, as recommended): a device's database (§M14.23) holds *shapes* — one table's rows a query selects, read on the server as the device's user, so row-level security decides what it holds — and an *outbox* of its own writes, captured as a changefeed captures them.  The driver asks its local database for a request (`SYNC REQUEST`), runs it on the server (`SYNC $1`) and gives the answer back (`SYNC APPLY $1`): three statements, so every driver and transport carries sync as it is, and the browser's engine needs no network of its own.  The server applies the outbox's writes in one transaction, exactly once per device (Replicache's last mutation id), under the table's rule — the server wins unless the row is as the device saw it, the last writer by hybrid logical clocks, or a module's merge function — and answers, in the same snapshot, each write's outcome with the row as the shape now reads it (Realm's compensating writes) and each shape's changes since the device's position, read as the difference between the shape at that commit and now (time travel, §M14.14); past the history's retention the shape is sent whole | the server keeping each device's copy (memory per device); changes read from changefeeds (a feed per table, and rows that leave a shape by a policy or another table's write are missed); CRDTs for every table (convergence without the server's constraints and policies) |
 | D25 | How replicas follow a primary (§M17.5) | ✅ **Logical: the primary's WAL decoded into commits of user keys, applied by the replica's own engine at the same commit timestamps** (2026-12-02, taken on the user's word to do §M17.5, as recommended): the store's WAL already logs key batches, so a decoder on the primary turns them into each commit's writes (a big transaction's spilled intents gathered until its commit record, the vacuum's rewrites and deletes passed over) and streams them over `ncp`; the replica applies each as a commit at the primary's timestamp, so snapshots, `AS OF`, live queries and the catalog cache work there as they do on the primary, its history and vacuum are its own (no feedback, no reader cancelled), its storage engines and keys may differ, and it starts from a snapshot (§M14.18's backup form) and the decoded commits after it (prior art: PostgreSQL's logical decoding and its reorder buffer, MySQL's row-based binary log, Debezium) | physical: the WAL's records replayed into a copy of the data file (PostgreSQL's streaming replication) — rejected: fresh ranges written without the WAL (D16) would be missing, the primary's vacuum would delete versions the replica's readers need (PostgreSQL's `hot_standby_feedback` and query cancellations), branches are not in the WAL, and the engine's state that commits keep in memory (spilled transactions, watches, streams' heads) would have to be rebuilt record by record |
 | D26 | How the keyspace is cut into ranges (§M18) | **Logical ranges over one store a node; descriptors as keys (`00 26`, keyed by end key) with a generation; a ranged KV implementation (router, location cache, range servers over a transport) beside the local one; sizes approximate and checked periodically; splits at forced boundaries and units the layer above names; load splits by sampled keys** (2026-12-04, proposed with §M18's study; taken on the user's word to do §M18) | physical ranges, each a store of its own (HBase's regions' files): a split would copy or link data and a commit across ranges would need two-phase commit on one node — before §M21 has it; exact per-write range statistics (CockroachDB's): a cost on every commit for what a periodic estimate decides as well; hash sharding by default (YugabyteDB): loses ordered scans across a table, kept for §M22 as an option |
+| D27 | How ranges are replicated (§M19) | **Raft per range (multi-raft): the protocol a pure state machine (etcd's design), a node's groups persisted in one write a round (TiKV's batch system), pre-vote, CheckQuorum, ReadIndex, leader leases, joint consensus; tested in a deterministic simulator of nodes (FoundationDB's, TigerBeetle's) with a linearizability checker (WGL, P-compositionality)** (2026-12-04, proposed with §M19's study; taken on the user's word to go on to §M19) | FoundationDB's unbundled logs: one log write for many shards, but a recovery that rebuilds the log set and a transaction pipeline nucleus does not have — the write-batching it buys is kept by persisting all groups at once; Paxos per range (Spanner's): no gain over Raft for a leader-based group, less prior art to check against; one member at a time for membership: cannot replace a member atomically |
 
 ---
 
@@ -309,7 +310,7 @@ are marked ✅.
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
-| | M19 | Per-range Raft replication | ⬜ |
+| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5 |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
@@ -17822,7 +17823,7 @@ merges among concurrent transactions lose and duplicate nothing
 (simulator, crashes at every point); load splits find the hot keys of a
 skewed workload; the router costs at most 3 % on one node.
 
-### §M19 — Raft replication ⬜
+### §M19 — Raft replication 🔄
 
 - Raft per range (leader election, log replication, snapshots, membership change).
 - The Raft log runs **inside the deterministic simulator**, with injected
@@ -17830,6 +17831,114 @@ skewed workload; the router costs at most 3 % on one node.
 
 **Done when:** the simulator runs a linearizability check (Porcupine/Knossos
 style) across a thousand seeds without failure.
+
+- *Study (2026-12-04).*  As agreed for §F3, the systems first, then the
+  design (sources: their documentation and papers; no code read).
+  - *What others do.*
+    - **Raft** (Ongaro and Ousterhout, USENIX ATC 2014; Ongaro's thesis,
+      2014): a leader per term, a log replicated to a majority, commit
+      once a majority holds an entry of the leader's term.  The thesis
+      adds what production needs: *pre-vote* (a partitioned member does
+      not raise terms and depose a working leader), *CheckQuorum* (a
+      leader that hears no majority steps down), *leader leases* and
+      *ReadIndex* reads (linearizable reads without a log write), client
+      sessions that make retried commands apply once (§6.3), snapshots
+      and log compaction, and membership changes — one member at a time
+      (with the 2015 correction: a new leader first commits an entry of
+      its term before changing members) or *joint consensus*.
+    - **etcd's raft library** (its documentation): the protocol as a pure
+      state machine — `Step(message)`, `Tick()`, and a `Ready` of what to
+      persist, send and apply — no I/O, no threads, no clock of its own;
+      the caller persists, then sends, then applies.  Learners (members
+      that follow without voting) and joint consensus (`ConfChangeV2`).
+      Deterministic by construction, so testable under a simulator.
+    - **CockroachDB** (docs: replication layer; "Scaling Raft", 2015):
+      a Raft group per range (multi-raft): heartbeats between two nodes
+      coalesced into one message a tick whatever the ranges they share
+      (O(nodes), not O(ranges)); idle ranges *quiesce* (no heartbeats
+      until a write); a range's *lease* — granted by a Raft command, tied
+      to the node's liveness epoch for user ranges and to a time for
+      system ranges — lets one replica serve reads without a round trip;
+      atomic replication changes by joint consensus (2019).
+    - **TiKV** (deep dive: multi-raft; PingCAP's design posts): a Region
+      is a Raft group (raft-rs, etcd's design ported); a batch system
+      drives every group of a node: each round, one write batch persists
+      all groups' appended entries, then their messages are sent, then
+      committed entries applied; connections shared by groups;
+      *hibernate regions* (TiKV's quiescence); a separate Raft log store
+      (raft-engine) beside the state.
+    - **FoundationDB** (SIGMOD 2021): *unbundled* — no consensus per
+      shard; a commit is written to every log server of its tags, storage
+      servers pull from the logs, and a failure ends the epoch: the
+      cluster controller recruits a new set of logs (recovery in seconds,
+      Paxos only for the coordinators' state).  Its strength is the
+      transaction pipeline it serves (sequencer, resolvers); its
+      simulator (Flow, deterministic, the whole cluster in one process)
+      is the model for testing distributed code.
+    - **TigerBeetle** (VOPR docs): Viewstamped Replication tested by a
+      deterministic simulator that runs many clusters in one process from
+      a seed — packets dropped, delayed, reordered, partitions, storage
+      faults; a *state checker* watching every replica's transitions; a
+      liveness mode that heals faults and requires convergence.
+    - **Spanner / YugabyteDB**: Paxos (Spanner) or Raft (YugabyteDB) per
+      tablet with leader leases; YugabyteDB's analysis against
+      FoundationDB (a competitor's model) argues a leader-based group
+      keeps a shard writable through one failure of three where a log
+      set must be rebuilt.
+    - **Linearizability checking**: Wing and Gong's search (1993),
+      Lowe's pruning of seen states (WGL, 2017), and Horn and Kroening's
+      *P-compositionality* (FORTE 2015): a map is linearizable exactly
+      when each key's history is, so a history is checked key by key —
+      Porcupine's algorithm, orders of magnitude faster than Knossos on
+      Jepsen's histories (its own benchmark).
+  - *What nucleus takes.*
+    - **Per-range Raft** (multi-raft), not unbundled logs: the range is
+      already the unit (§M18) and will be the unit of placement (§M20);
+      §M21's transactions are CockroachDB's kind (intents, parallel
+      commits) and want a leaseholder per range; FoundationDB's logs come
+      with its own transaction pipeline and recovery, which nucleus does
+      not have.  What unbundling buys — one log write for many shards —
+      is kept by batching: a node persists all its groups' entries in one
+      write a round (TiKV's batch system).
+    - **The protocol as a pure state machine** (etcd's design, written
+      fresh): `step`, `tick`, and what to persist, send and apply; time
+      and randomness from the `Platform`.  The same code runs under the
+      simulator and in the server.
+    - Pre-vote, CheckQuorum, ReadIndex and leader leases; client sessions
+      (a command's id applied once); snapshots of a range's keys and log
+      truncation; learners and **joint consensus** (a member replaced in
+      one change — what §M20's placement needs).
+    - **A deterministic simulator of nodes** (FoundationDB's and
+      TigerBeetle's approach): not OS threads scheduled at random but
+      nodes as state machines driven by one loop — a simulated network
+      (delay, loss, reordering, duplication, partitions one way or both),
+      the simulated clock and file system (crashes at any point, §M2's
+      `SimFs`), all from a seed; checks after every event (election
+      safety, log matching, leader completeness, state-machine safety)
+      and a liveness mode (faults healed, the cluster must converge).
+    - **A linearizability checker** in `nucleus-testkit`: WGL with
+      P-compositionality (key by key), written fresh.
+    - Coalesced heartbeats and quiescence for many ranges a node.
+  - *Not here*: placing replicas on nodes and the members' liveness
+    (§M20); transactions across ranges (§M21); a network transport
+    between servers — the groups talk through the simulator and an
+    in-process transport here, a socket transport comes with §M20's
+    nodes.  §M17.5's whole-database replicas stay as they are until
+    §M20 can replace them.
+  - Steps (proposed):
+    - **R1** — the Raft core and the simulator: elections (pre-vote,
+      CheckQuorum), replication, commit; the simulated network and its
+      faults, the safety checks after every event; a seed replays a run.
+    - **R2** — durability: the hard state and the log persisted (one
+      write a round for all groups), crashes and restarts at every point
+      in the simulator; snapshots and log truncation.
+    - **R3** — membership: learners, joint consensus, a member replaced
+      under load and faults.
+    - **R4** — a linearizable KV over Raft: client sessions, ReadIndex
+      and lease reads; the linearizability checker; a thousand seeds.
+    - **R5** — multi-raft: a group per range of §M18's store, splits and
+      merges as commands of the range's log, coalesced heartbeats,
+      quiescence; measured, and §M19 closed.
 
 ### §M20 — Cluster membership + placement ⬜
 
