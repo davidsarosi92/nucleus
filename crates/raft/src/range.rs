@@ -29,14 +29,17 @@
 //!   split trigger and its initial log index (its documentation).  A
 //!   member that never applied the split has nothing below that index:
 //!   its leader sends it a snapshot.
-//! - **Merge**, in two steps (CockroachDB's subsume, its documentation):
-//!   the right-hand range is *frozen* by a command of its own log
-//!   (`Admin::Freeze`; it answers nothing more), then the left-hand range
-//!   takes its keys and sessions in by a command carrying the frozen
-//!   state ([`Image`] in `Admin::Merge`) — so the right-hand members need
-//!   not be caught up or colocated (R6b replaces this by a merge with the
-//!   keys in place).  The right-hand range is then removed for good on
-//!   each node.
+//! - **Merge**, with the keys in place (CockroachDB's, its
+//!   documentation): the two ranges' members on the same nodes, the
+//!   right-hand range is *frozen* by a command of its own log
+//!   (`Admin::Freeze`; it answers nothing more); once every member of it
+//!   applied the freeze (CockroachDB's wait for application), the
+//!   left-hand range takes it in by a command naming its frozen
+//!   descriptor (`Admin::Merge`): on each node, the right-hand member's
+//!   keys stay where they are, the left's now, its sessions join the
+//!   left's, and it is removed for good.  The right-hand member a node
+//!   holds is so kept until the left one there applied the merge
+//!   ([`overlap`] and the routing's garbage collection spare it).
 //!
 //! Each admin command names the generation it expects, so a copy
 //! committed twice (a retry) or late takes no effect.
@@ -252,12 +255,12 @@ pub enum Admin {
         /// The generation it is for.
         generation: u64,
     },
-    /// The right neighbour's frozen state taken in.
+    /// The right neighbour taken in, its keys where they are.
     Merge {
         #[allow(missing_docs)]
         right: GroupId,
-        /// Its state, frozen.
-        state: Box<Image>,
+        /// Its descriptor, frozen.
+        span: Descriptor,
         /// The generation it is for (the left range's).
         generation: u64,
     },
@@ -293,12 +296,12 @@ impl Admin {
             }
             Admin::Merge {
                 right,
-                state,
+                span,
                 generation,
             } => {
                 w.u8(3);
                 w.u64(*right);
-                state.encode(&mut w);
+                w.bytes(&span.encode());
                 w.u64(*generation);
             }
         }
@@ -332,7 +335,7 @@ impl Admin {
             },
             3 => Admin::Merge {
                 right: r.u64()?,
-                state: Box::new(Image::decode(&mut r)?),
+                span: Descriptor::decode(r.bytes()?).ok()?,
                 generation: r.u64()?,
             },
             _ => return None,
@@ -507,25 +510,34 @@ impl Range {
             }
             Admin::Merge {
                 right,
-                state,
+                span,
                 generation,
             } if generation == d.generation
                 && !self.frozen
-                && state.range.frozen
-                && d.end.as_ref() == Some(&state.range.desc.start) =>
+                && d.end.as_ref() == Some(&span.start) =>
             {
-                let r = &state.range.desc;
-                self.desc.end = r.end.clone();
-                self.desc.generation = d.generation.max(r.generation) + 1;
-                // The right range's keys as frozen, over what its member
-                // here held; each client's later command kept (a client
-                // has one command out, so the later is the last it was
-                // answered).
-                clear(t, r)?;
-                for (k, v) in &state.pairs {
-                    t.put(k, v)?;
+                // The right range's member here, frozen as the merge
+                // names it: every member applied the freeze before the
+                // merge was proposed, and a node keeps it until this.
+                let here = load(t, right)?;
+                if here
+                    .as_ref()
+                    .is_none_or(|h| !h.range.frozen || h.range.desc != span)
+                {
+                    return Err(nucleus_kv::Error::Storage(
+                        format!(
+                            "range {id} merges range {right} as {span:?}, held here as {:?}",
+                            here.map(|h| h.range)
+                        )
+                        .into(),
+                    ));
                 }
-                for &(client, seq, out) in &state.sessions {
+                self.desc.end = span.end.clone();
+                self.desc.generation = d.generation.max(span.generation) + 1;
+                // Its sessions joined: each client's later command kept
+                // (a client has one command out, so the later is the last
+                // it was answered).
+                for (client, seq, out) in sessions(t, right)? {
                     if session(t, id, client)?.is_none_or(|(s, _)| seq > s) {
                         set_session(t, id, client, seq, out)?;
                     }
@@ -801,11 +813,13 @@ fn future<'a>(g: GroupId, d: &'a Descriptor, history: &'a [Change]) -> Vec<&'a D
 }
 
 /// What a snapshot of range `g` as `desc` may do on a node whose other
-/// ranges' members (initialized ones: `local`) it meets, as the ranges'
-/// `history` says — each side over the keys it holds or will take in once
-/// its log catches up (the snapshot may be older than a merge too): the
-/// members it replaces — of ranges merged away — or `None` if it meets a
-/// live one (refused until the two agree).
+/// ranges' members (initialized ones: `local`) it meets: the members it
+/// replaces — of ranges merged away, over keys it holds (a member merged
+/// away sharing none is kept: a merge in this range's log, or another's
+/// here, may yet take its keys in where they are) — or `None` if it meets
+/// a live one, each side over the keys it holds or will take in once its
+/// log catches up, as the ranges' `history` says (the snapshot may be
+/// older than a merge too): refused until the two agree.
 pub fn overlap(
     g: GroupId,
     desc: &Descriptor,
@@ -815,13 +829,14 @@ pub fn overlap(
     let mine = future(g, desc, history);
     let mut gone = Vec::new();
     for (o, d) in local {
-        let theirs = future(*o, d, history);
-        if !mine.iter().any(|a| theirs.iter().any(|b| overlaps(a, b))) {
+        if merged_away(*o, history) {
+            if overlaps(desc, d) {
+                gone.push(*o);
+            }
             continue;
         }
-        if merged_away(*o, history) {
-            gone.push(*o);
-        } else {
+        let theirs = future(*o, d, history);
+        if mine.iter().any(|a| theirs.iter().any(|b| overlaps(a, b))) {
             return None;
         }
     }
@@ -954,28 +969,30 @@ mod tests {
             run(&db, &mut r, &put(2, 1, 9, 1)),
             Effect::Moved { client: 2, seq: 1 }
         );
-        let t = db.begin(TxnOptions::read_only()).unwrap();
-        let state = Image::read(t.as_ref(), 2).unwrap().unwrap();
-        drop(t);
-        assert!(state.range.frozen);
+        let frozen = Range {
+            desc: r.desc.clone(),
+            frozen: true,
+        };
+        assert_eq!(r, frozen);
         let merge = Admin::Merge {
             right: 2,
-            state: Box::new(state),
+            span: r.desc.clone(),
             generation: 1,
         };
         assert_eq!(Admin::decode(&merge.encode()), Some(merge.clone()));
-        // A store holding the left range alone takes the right one's keys
-        // in from the command.
+        // A store whose right range is not frozen as the merge names it
+        // (not held, or not frozen): the merge cannot take place there —
+        // never so, as every member applied the freeze first.
         let other = engine();
         let mut l2 = Range::new(desc(1, 0, Some(5), 1));
         let mut t = other.begin(TxnOptions::default()).unwrap();
         create(t.as_mut(), &l2, &[1, 2, 3], 20).unwrap();
         t.commit().unwrap();
-        assert_eq!(
-            run(&other, &mut l2, &merge.encode()),
-            Effect::Merged { right: 2 }
-        );
-        assert_eq!((read(&other, 8), read(&other, 9)), (Some(80), Some(90)));
+        let mut t = other.begin(TxnOptions::default()).unwrap();
+        assert!(l2.apply(t.as_mut(), &merge.encode()).is_err());
+        create(t.as_mut(), &Range::new(desc(2, 5, None, 1)), &[1, 2, 3], 20).unwrap();
+        assert!(l2.apply(t.as_mut(), &merge.encode()).is_err());
+        drop(t);
         assert_eq!(
             run(&db, &mut l, &merge.encode()),
             Effect::Merged { right: 2 }
@@ -1102,6 +1119,12 @@ mod tests {
         assert_eq!(
             overlap(0, &d(0, Some(7), 5), &[(2, d(5, None, 1))], &history),
             Some(vec![2])
+        );
+        // The left range's snapshot from before the merge: the right
+        // one's member kept, its keys for the merge to take in.
+        assert_eq!(
+            overlap(1, &d(0, Some(5), 1), &[(2, d(5, None, 1))], &history),
+            Some(vec![])
         );
         // The right range's snapshot on a node whose left range has not
         // applied the split: refused.

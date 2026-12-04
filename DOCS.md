@@ -2465,15 +2465,23 @@ member held and the keys of its span.
   log index.  Every range starts so, the first ones too, so a member
   added later always starts from a snapshot of the range as it is,
   never by replaying the range's past.
-- *Merge*, in two steps (CockroachDB's subsume): the right-hand range is
-  frozen by a command of its own log (`Admin::Freeze`), then the left
-  one takes its keys and sessions in by a command carrying the frozen
-  state (`Admin::Merge`, the right-hand range's keys and sessions as
-  frozen), so the right-hand members need be neither caught up nor on
-  the same nodes; the right-hand group is then removed on each node for
-  good — a tombstone in the store and in the node's log store, so a
-  late message never brings it back.  (R6b replaces this by CockroachDB's
-  merge with the keys in place.)
+- *Merge*, with the keys in place (CockroachDB's, §M19 R6b): the two
+  ranges' members on the same nodes, the right-hand range is frozen by a
+  command of its own log (`Admin::Freeze`; it answers nothing more);
+  once every member of it applied the freeze (CockroachDB's wait for
+  application), the left one proposes `Admin::Merge`, naming the frozen
+  descriptor and carrying no data: on each node the right-hand member's
+  keys stay where they are, the left's now, its sessions join the
+  left's (each client's later command kept), and it is removed for good
+  — a tombstone in the store and in the node's log store, so a late
+  message never brings it back.  A node's right-hand member is so kept
+  until its left one applied the merge: the routing's garbage
+  collection spares it while a member of the range it merged into is
+  behind the merge here (CockroachDB's replica GC does so), and a
+  snapshot replaces a member of a range merged away only where the two
+  share keys.  A left-hand member that found its right-hand one not
+  frozen as the merge names it would be a bug — the store refuses, the
+  simulator panics; 5,000 seeds never did.
 - Each admin command names the generation it expects: a copy committed
   twice, or late, takes no effect.
 
@@ -2495,8 +2503,13 @@ tell the cases apart (a range that took a neighbour in and split again
 holds part of its keys only): the simulator found each simpler rule
 wrong in turn.  A leader whose
 member needs a snapshot first takes a fresh one (`Raft::needs_snapshot`)
+and sends only that (`Config::fresh_snapshots`, `Raft::send_snapshots`)
 — CockroachDB sends snapshots made at the moment; an old one may name
-keys that moved since and be refused for ever.  A node restarted applies
+keys that moved since and be refused for ever, or predate a merge its
+member could not then apply (its right-hand member long gone).  The
+members a snapshot replaces go when it is installed, in the same
+transaction of the store — not when it arrives: a member whose log
+holds what the snapshot carries already ignores it.  A node restarted applies
 again at once what its persisted commit covers, as a durable store
 would hold it, so its ranges never go back before a split or merge.
 
@@ -2511,13 +2524,14 @@ at 200 operations a second, 20 simulated seconds):
 
 | changes a second | split | merge | commands moved | p50 | p99 | max |
 |---|---|---|---|---|---|---|
-| 0 | — | — | 0 | 2.0 ms | 3.4 ms | 18.3 ms |
-| 1 | 7 ms | 27 ms | 2 | 2.1 ms | 3.7 ms | 32.1 ms |
-| 4 | 6 ms | 27 ms | 40 | 2.1 ms | 21.8 ms | 38.4 ms |
+| 0 | — | — | 0 | 2.0 ms | 3.5 ms | 18.3 ms |
+| 1 | 6 ms | 34 ms | 8 | 2.0 ms | 3.7 ms | 41.4 ms |
+| 4 | 8 ms | 34 ms | 71 | 2.1 ms | 27.3 ms | 67.4 ms |
 
 A split is a commit and an election; a merge two commits (the freeze,
-then the merge), during which the right-hand range's keys wait — the
-tail.  First, without the eager election, the promise forgone and the
+then the merge) and the wait for every member to apply the freeze,
+during which the right-hand range's keys wait — the tail (a merge
+carrying the frozen state took 27 ms, the slowest operation 38 ms).  First, without the eager election, the promise forgone and the
 removed member's answer, a split took 28 ms, a merge 132 ms, and the
 slowest operation 785 ms.
 
@@ -11838,6 +11852,10 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-04 — merges in place (§M19 R6b, §6.7):** a merge names the
+  frozen right-hand range, its keys taken over where they lie once every
+  member applied the freeze; snapshots made only when sent; members a
+  snapshot replaces removed when it is installed.
 - **2026-12-04 — Raft ranges on the storage engine (§M19 R6a, §6.7):** a
   node's ranges share its store (`nucleus_kv::Database`), their state
   beside their keys under `00 27 <id>`; an entry applied in one

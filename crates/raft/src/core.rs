@@ -36,6 +36,12 @@ pub struct Config {
     /// How far, in per cent, two members' ticks may differ in length: a
     /// lease is cut short by it.
     pub clock_drift_percent: u32,
+    /// A leader sends a member only snapshots its caller made for it
+    /// ([`Raft::send_snapshots`]), not the last one kept: a state machine
+    /// whose log may hold what an old snapshot cannot be caught up by (a
+    /// range's merge, its keys taken in where they are) — CockroachDB
+    /// makes a range's snapshot when it sends it.
+    pub fresh_snapshots: bool,
 }
 
 impl Config {
@@ -53,6 +59,7 @@ impl Config {
             seed: id,
             max_append: 64,
             clock_drift_percent: 10,
+            fresh_snapshots: false,
         }
     }
 
@@ -897,7 +904,12 @@ impl Raft {
         }
         let prev_index = pr.next - 1;
         let Some(prev_term) = self.log.term(prev_index) else {
-            // Compacted away: the snapshot instead, one at a time.
+            // Compacted away: the snapshot instead, one at a time (one
+            // made for it, if asked: [`send_snapshots`](Self::send_snapshots)).
+            if self.cfg.fresh_snapshots {
+                pr.probe = true;
+                return;
+            }
             let snapshot = self
                 .snapshot
                 .clone()
@@ -1271,6 +1283,40 @@ impl Raft {
             && self.progress.iter().any(|(&p, pr)| {
                 p != self.cfg.id && self.log.term(pr.next.saturating_sub(1)).is_none()
             })
+    }
+
+    /// A leader's last snapshot sent to every member waiting for one
+    /// ([`needs_snapshot`](Self::needs_snapshot)) — its caller made it of
+    /// the state as it is now ([`Config::fresh_snapshots`]).
+    pub fn send_snapshots(&mut self) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        let waiting: Vec<NodeId> = self
+            .progress
+            .iter()
+            .filter(|&(&p, pr)| {
+                p != self.cfg.id
+                    && !pr.probe_sent
+                    && self.log.term(pr.next.saturating_sub(1)).is_none()
+            })
+            .map(|(&p, _)| p)
+            .collect();
+        for p in waiting {
+            let pr = self.progress.get_mut(&p).expect("listed");
+            pr.probe = true;
+            pr.probe_sent = true;
+            self.send(
+                p,
+                self.term,
+                Body::Snapshot {
+                    snapshot: snapshot.clone(),
+                },
+            );
+        }
     }
 
     /// Whether there is anything for the caller to do.

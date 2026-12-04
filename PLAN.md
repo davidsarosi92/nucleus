@@ -18319,6 +18319,38 @@ style) across a thousand seeds without failure.
     - **R6b** merges in place (colocation, the wait for the right's
       members, the freeze applied before the merge on every node); a
       lagging member's snapshot over a merged span.
+
+      **R6b ✅ (2026-12-04).**  As built (DOCS §6.7):
+      - `Admin::Merge` names the right range's frozen descriptor, no
+        data: on each node the left takes the right member's keys where
+        they lie and its sessions, the right member tombstoned in the
+        same transaction; the store refuses a merge whose right member
+        here is not frozen as named (a bug, never seen).
+      - The coordinator proposes the merge once every voter applied the
+        freeze (CockroachDB's wait for application); the voters are
+        every range's (replacements and range changes never overlap), so
+        the two ranges are colocated.
+      - The right member kept until its left applied the merge: the
+        routing's GC spares it while a member of the range it merged
+        into is behind the merge on that node; a snapshot replaces a
+        member merged away only where they share keys now (`overlap`).
+      - Two holes found on the way, each by the simulator at once:
+        seed 19 — a leader sent its old stored snapshot (the range's
+        first) to a new member, which then met a merge in the log with
+        no right member: snapshots now only made when sent
+        (`Config::fresh_snapshots`, `Raft::send_snapshots`; CockroachDB
+        sends snapshots made at the moment); seed 259 — members
+        replaced when a snapshot arrived, though the core then ignored
+        it (its log held the index already): replaced now when it is
+        installed, in the install's transaction.
+      - 5,000 seeds in 124 s: 7,517 merges in place, 87,748 crashes,
+        linearizable, every store check passed; members subsumed by
+        snapshots fell from 5,653 to 612.  Mutants 6 of 6 killed.
+      - The cost (`range_change_costs`): a merge 34 ms (27 ms carrying
+        the state), waiting for every member's freeze; at four changes
+        a second the clients' p99 27 ms, the slowest 67 ms (22 ms, 38 ms
+        before); splits 6–8 ms.  The price of not sending a range's data
+        through its log.
     - **R6c** seeds (1,000 and 5,000), mutants, `range_change_costs`
       and `multi_raft_costs` again (what the engine costs), the docs;
       close §M19.

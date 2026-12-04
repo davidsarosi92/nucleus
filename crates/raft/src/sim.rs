@@ -400,6 +400,9 @@ fn group_config(cfg: &Config, g: GroupId) -> Config {
     let mut c = cfg.clone();
     c.seed = cfg.seed.wrapping_mul(7_919).wrapping_add(g);
     c.voters = Vec::new();
+    // A range's snapshots made when sent: an old one may predate a merge
+    // its member could not then apply.
+    c.fresh_snapshots = true;
     c
 }
 
@@ -871,11 +874,11 @@ enum Change {
         right: GroupId,
         generation: u64,
     },
-    /// `right`, frozen as `state`, being merged into `left`.
+    /// `right`, frozen as `span`, being merged into `left`.
     Absorb {
         left: GroupId,
         right: GroupId,
-        state: Box<Image>,
+        span: Descriptor,
         generation: u64,
     },
 }
@@ -1179,15 +1182,38 @@ impl Cluster {
                 }
             }
             let mut crashed = false;
+            let mut removed = Vec::new();
             for (g, rd) in &round.groups {
-                let app = n.apps.get_mut(g).expect("an app a group");
                 if let Some(s) = &rd.snapshot {
-                    // Installed in the store once the log persisted it.
+                    // Installed in the store once the log persisted it,
+                    // with the members of ranges merged away it replaces
+                    // (CockroachDB subsumes them so, applying a snapshot).
                     let (image, applied) = decode_state(&s.data);
-                    if or_crash(n.db.write(|t| image.install(t, s.index))).is_none() {
+                    let local: Vec<(GroupId, Descriptor)> = n
+                        .apps
+                        .iter()
+                        .filter(|(o, a)| *o != g && a.ready)
+                        .map(|(&o, a)| (o, a.range().desc.clone()))
+                        .collect();
+                    let gone = crate::range::overlap(*g, &image.range.desc, &local, &self.history)
+                        .expect("a snapshot let in meets no live range");
+                    let installed = n.db.write(|t| {
+                        for &o in &gone {
+                            crate::range::destroy(t, o)?;
+                        }
+                        image.install(t, s.index)
+                    });
+                    if or_crash(installed).is_none() {
                         crashed = true;
                         break;
                     }
+                    for o in gone {
+                        n.node.destroy(o);
+                        n.apps.remove(&o);
+                        self.stats.subsumed += 1;
+                        removed.push(o);
+                    }
+                    let app = n.apps.get_mut(g).expect("an app a group");
                     let reads = std::mem::take(&mut app.reads);
                     *app = App {
                         applied,
@@ -1196,6 +1222,10 @@ impl Cluster {
                     };
                     self.stats.installs += 1;
                 }
+                // (Gone: replaced by a snapshot installed this round.)
+                let Some(app) = n.apps.get_mut(g) else {
+                    continue;
+                };
                 app.unapplied.extend(rd.committed.iter().cloned());
                 app.reads.extend(rd.reads.iter().map(|r| (r.index, r.ctx)));
                 // ReadIndex's promise: the leader still led after the
@@ -1219,6 +1249,9 @@ impl Cluster {
                 self.restart(id);
                 return;
             }
+            for o in removed {
+                self.gone_here(id, o);
+            }
             let now = self.now;
             for p in round.packets {
                 self.stats.packets += 1;
@@ -1232,7 +1265,9 @@ impl Cluster {
                 .collect();
             for &(g, installed) in &groups {
                 let n = &self.nodes[&id];
-                let r = n.raft(g);
+                let Some(r) = n.node.raft(g) else {
+                    continue;
+                };
                 let check = self
                     .checks
                     .entry(g)
@@ -1256,15 +1291,20 @@ impl Cluster {
                 }
             }
             // A member needs a snapshot: one made now, of the range as it
-            // is (sent at the leader's next try).
+            // is, and sent.
             for &(g, _) in &groups {
                 if self.nodes[&id]
                     .node
                     .raft(g)
                     .is_some_and(|r| r.needs_snapshot())
-                    && !self.compact_now(id, g, true)
                 {
-                    return;
+                    if !self.compact_now(id, g, true) {
+                        return;
+                    }
+                    let n = self.nodes.get_mut(&id).expect("a node");
+                    if let Some(r) = n.node.raft_mut(g) {
+                        r.send_snapshots();
+                    }
                 }
             }
         }
@@ -1374,7 +1414,19 @@ impl Cluster {
         let mut removed = Vec::new();
         for (g, m) in p.msgs {
             if merged.contains(&g) {
-                if !n.node.is_tombstoned(g) {
+                // A member of a range merged away: removed — unless the
+                // range it merged into has a member here that has yet to
+                // apply the merge, which takes its keys in where they are
+                // (CockroachDB's replica GC spares it so too).
+                let awaited = history.iter().any(|c| {
+                    matches!(c, crate::range::Change::Merge { left, right, generation, .. }
+                    if *right == g
+                        && n.node.has(*left)
+                        && n.apps.get(left).is_none_or(|a| {
+                            !a.ready || a.range().desc.generation < *generation
+                        }))
+                });
+                if !awaited && !n.node.is_tombstoned(g) {
                     or_crash(n.db.write(|t| crate::range::destroy(t, g)))?;
                     n.node.destroy(g);
                     n.apps.remove(&g);
@@ -1407,17 +1459,10 @@ impl Cluster {
                     .map(|(&o, a)| (o, a.range().desc.clone()))
                     .chain(admitted.iter().filter(|(o, _)| *o != g).cloned())
                     .collect();
+                // (The members it replaces go when it is installed, if it
+                // is: its member may hold what it carries already.)
                 match crate::range::overlap(g, &desc, &local, history) {
-                    Some(gone) => {
-                        admitted.push((g, desc));
-                        for o in gone {
-                            or_crash(n.db.write(|t| crate::range::destroy(t, o)))?;
-                            n.node.destroy(o);
-                            n.apps.remove(&o);
-                            self.stats.subsumed += 1;
-                            removed.push(o);
-                        }
-                    }
+                    Some(_) => admitted.push((g, desc)),
                     None => {
                         if self.trace {
                             eprintln!(
@@ -2146,25 +2191,37 @@ impl Cluster {
                 right,
                 generation,
             } => {
-                // Its state, from a member that applied the freeze.
-                let frozen = self
-                    .nodes
-                    .values()
-                    .filter(|n| {
-                        n.apps.get(&right).is_some_and(|a| {
-                            a.ready && a.range().frozen && a.range().desc.generation == generation
-                        })
+                let frozen = |n: &SimNode| {
+                    n.apps.get(&right).is_some_and(|a| {
+                        a.ready && a.range().frozen && a.range().desc.generation == generation
                     })
-                    .find_map(|n| or_crash(n.db.read(|t| Image::read(t, right))).flatten());
-                if let Some(state) = frozen {
+                };
+                // Every member applied the freeze — the keys at rest on
+                // each (CockroachDB waits so before it merges): the merge
+                // proposed.
+                if self
+                    .voters
+                    .iter()
+                    .all(|v| self.nodes.get(v).is_some_and(frozen))
+                {
+                    let span = self
+                        .nodes
+                        .values()
+                        .find(|n| frozen(n))
+                        .map(|n| n.apps[&right].range().desc.clone())
+                        .expect("frozen");
                     let lgen = self.meta.values().find(|v| v.0 == left).expect("routed").1;
                     self.change = Some(Change::Absorb {
                         left,
                         right,
-                        state: Box::new(state),
+                        span,
                         generation: lgen,
                     });
                     self.change_retry = self.now;
+                    return;
+                }
+                if self.nodes.values().any(frozen) {
+                    // Committed: the others catching up.
                     return;
                 }
                 (right, Admin::Freeze { generation })
@@ -2172,12 +2229,12 @@ impl Cluster {
             Change::Absorb {
                 left,
                 right,
-                state,
+                span,
                 generation,
             } => {
                 if self.applied_generation(left) > generation {
                     let start = self.meta.iter().find(|(_, v)| v.0 == left).map(|(&k, _)| k);
-                    let span = &state.range.desc;
+                    let span = &span;
                     self.meta
                         .remove(&key_number(&span.start).expect("a client key"));
                     self.meta.insert(
@@ -2199,7 +2256,7 @@ impl Cluster {
                 }
                 let merge = Admin::Merge {
                     right,
-                    state,
+                    span,
                     generation,
                 };
                 (left, merge)
