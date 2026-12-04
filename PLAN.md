@@ -249,6 +249,7 @@ are marked ✅.
 | D25 | How replicas follow a primary (§M17.5) | ✅ **Logical: the primary's WAL decoded into commits of user keys, applied by the replica's own engine at the same commit timestamps** (2026-12-02, taken on the user's word to do §M17.5, as recommended): the store's WAL already logs key batches, so a decoder on the primary turns them into each commit's writes (a big transaction's spilled intents gathered until its commit record, the vacuum's rewrites and deletes passed over) and streams them over `ncp`; the replica applies each as a commit at the primary's timestamp, so snapshots, `AS OF`, live queries and the catalog cache work there as they do on the primary, its history and vacuum are its own (no feedback, no reader cancelled), its storage engines and keys may differ, and it starts from a snapshot (§M14.18's backup form) and the decoded commits after it (prior art: PostgreSQL's logical decoding and its reorder buffer, MySQL's row-based binary log, Debezium) | physical: the WAL's records replayed into a copy of the data file (PostgreSQL's streaming replication) — rejected: fresh ranges written without the WAL (D16) would be missing, the primary's vacuum would delete versions the replica's readers need (PostgreSQL's `hot_standby_feedback` and query cancellations), branches are not in the WAL, and the engine's state that commits keep in memory (spilled transactions, watches, streams' heads) would have to be rebuilt record by record |
 | D26 | How the keyspace is cut into ranges (§M18) | **Logical ranges over one store a node; descriptors as keys (`00 26`, keyed by end key) with a generation; a ranged KV implementation (router, location cache, range servers over a transport) beside the local one; sizes approximate and checked periodically; splits at forced boundaries and units the layer above names; load splits by sampled keys** (2026-12-04, proposed with §M18's study; taken on the user's word to do §M18) | physical ranges, each a store of its own (HBase's regions' files): a split would copy or link data and a commit across ranges would need two-phase commit on one node — before §M21 has it; exact per-write range statistics (CockroachDB's): a cost on every commit for what a periodic estimate decides as well; hash sharding by default (YugabyteDB): loses ordered scans across a table, kept for §M22 as an option |
 | D27 | How ranges are replicated (§M19) | **Raft per range (multi-raft): the protocol a pure state machine (etcd's design), a node's groups persisted in one write a round (TiKV's batch system), pre-vote, CheckQuorum, ReadIndex, leader leases, joint consensus; tested in a deterministic simulator of nodes (FoundationDB's, TigerBeetle's) with a linearizability checker (WGL, P-compositionality)** (2026-12-04, proposed with §M19's study; taken on the user's word to go on to §M19) | FoundationDB's unbundled logs: one log write for many shards, but a recovery that rebuilds the log set and a transaction pipeline nucleus does not have — the write-batching it buys is kept by persisting all groups at once; Paxos per range (Spanner's): no gain over Raft for a leader-based group, less prior art to check against; one member at a time for membership: cannot replace a member atomically |
+| D28 | How nodes join and replicas are placed (§M20) | **A central placement driver inside the cluster: the leader of the system range, whose keys hold the nodes, the rules and the descriptors; nodes heartbeat it; it sends operators (add a learner, swap by joint consensus, remove, move a leadership) that each range's leader carries out; rules per span (replicas, locality constraints, spread over the most diverse localities); a node dead only after minutes; `ncp` between servers** (2026-12-04, proposed with §M20's study; taken on the user's word to go on to §M20) | Gossip and an allocator per range (CockroachDB's): views only eventually the same and two deciders for one range, for a scale nucleus does not have; an external coordinator (etcd, ZooKeeper): a second system to run; CRUSH's computed placement: every map change moves data |
 
 ---
 
@@ -311,7 +312,7 @@ are marked ✅.
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
-| | M20 | Cluster membership + placement | ⬜ |
+| | M20 | Cluster membership + placement | 🚧 study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); steps C1–C5 |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
@@ -18369,13 +18370,165 @@ style) across a thousand seeds without failure.
     servers, the meta ranges replicated; to §M21: timestamps from the
     leader, transactions across ranges.
 
-### §M20 — Cluster membership + placement ⬜
+### §M20 — Cluster membership + placement 🚧
 
 - Node join/leave, gossip or a central placement driver.
 - Replica placement rules.
 - From §M19: a transport between servers for the Raft packets; a
   range's snapshot streamed from the engine (now one message, read in
   one transaction); the groups behind the server's `Ranged` KV.
+
+**Done when:** servers on a network form a cluster — nodes join, leave
+and fail — and every range is kept to its placement rules through it;
+the simulator checks it, with linearizability, across a thousand seeds,
+and a cluster of real servers on one machine keeps serving its keys
+with a node killed.
+
+- *Study (2026-12-04).*  As agreed for §F3, the systems first, then the
+  design (sources: their documentation and papers; no code read).
+  - *What others do.*
+    - **CockroachDB** (docs: architecture, replication layer, zone
+      configs; the leader-leases blog post and SIGMOD 2026 paper):
+      decentralized.  Nodes find each other by *gossip* (addresses,
+      store descriptors with capacity), each range's leaseholder runs
+      the *allocator* for its range (the replicate queue: up- and
+      down-replicating, replacing dead or decommissioning nodes'
+      replicas; the store rebalancer by load), and *zone configs* say
+      per span how many replicas, which locality constraints, where
+      leases prefer to be; replicas spread over the most diverse
+      localities first.  Liveness was a replicated *node liveness range*
+      heartbeated by every node, its epochs behind the ranges' leases;
+      *leader leases* (2024–25) tie a range's lease to its Raft leader
+      and rest on *store liveness*, support given pairwise between
+      stores — no single range every lease depends on.  A node is
+      *dead* for placement only after minutes (5 by default), long
+      after Raft has moved its leaderships.  `cockroach start --join`
+      and a one-time `cockroach init`; decommissioning drains a node's
+      replicas before it leaves.
+    - **TiKV / PD** (TiDB docs: scheduling; PingCAP's posts): a central
+      *placement driver* — a small Raft cluster of its own (embedded
+      etcd) — that every store heartbeats (capacity, load) and every
+      region leader reports to (its peers, size, load).  PD decides,
+      and sends *operators* — add a peer, remove a peer, transfer a
+      leader — that the region's leader carries out as Raft commands;
+      a store unheard is *disconnected*, then *down* after
+      `max-store-down-time` (30 minutes), its peers replaced then; the
+      number of operators in flight is throttled.  *Placement rules*:
+      per key range, a count of replicas per role with label
+      constraints and a level to spread over (zone, rack, host).
+    - **YugabyteDB** (docs: architecture): the *YB-Master*, a Raft group
+      of three, holds the catalog and where every tablet lives; tablet
+      servers heartbeat it; its load balancer applies the placement
+      policy (cloud, region, zone; a minimum per zone) and replaces a
+      dead server's tablets after a timeout (15 minutes).
+    - **Kafka's KRaft** (docs; KIP-500, KIP-631): ZooKeeper replaced by
+      the cluster's own Raft quorum of controllers whose log is the
+      metadata; brokers register and heartbeat the active controller,
+      are *fenced* while unheard; a broker cut off from the controller
+      goes on serving.
+    - **FoundationDB** (docs: data distribution; SIGMOD 2021): a
+      singleton *data distributor*, recruited by the cluster controller,
+      assigns shards to *teams* of storage servers chosen across fault
+      zones (and machine teams), moves shards to restore replication or
+      balance bytes.
+    - **Copysets** (Cidon et al., USENIX ATC 2013): with replicas placed
+      at random over many ranges, nearly any three nodes lost together
+      lose some range; placing within a few fixed sets of nodes makes
+      that rare — what FoundationDB's teams do.
+    - **Gossip and failure detection**: SWIM (Das, Gupta and Motivala,
+      DSN 2002: probes, indirect probes, membership spread by
+      infection), Lifeguard (HashiCorp, 2017), the φ accrual detector
+      (Hayashibara et al., 2004; Cassandra) — for clusters too large or
+      too flat for a central view.
+    - **Ceph's CRUSH** (Weil et al., SC 2006): placement computed from a
+      cluster map and a hierarchy of failure domains, the map kept by a
+      Paxos quorum of monitors.
+  - *What nucleus takes.*
+    - **A central placement driver inside the cluster** (PD's, the
+      YB-Master's, KRaft's controller): its state is the keys of the
+      *system range* — the cluster's id, its nodes (id, address,
+      locality, state), the next node and range ids, the placement
+      rules, and §M18's descriptors (the meta ranges replicated, so the
+      addressing is the cluster's own) — replicated by Raft like any
+      range, five members when there are five nodes; the driver is that
+      range's leader, so a new leader is the new driver, at once, with
+      nothing to rebuild.  No external etcd or ZooKeeper (principle:
+      one system).  One decider sees every node and serializes the
+      changes — no two allocators moving one range, no views that
+      disagree; at nucleus's sizes (3 to a few hundred nodes) O(nodes)
+      heartbeats to one place are cheap (PD runs thousands of stores
+      so).  Gossip and SWIM are not taken: they answer a scale and a
+      flatness nucleus does not have, at the cost of views that are
+      only eventually the same — harder to reason about and to check.
+    - **Data does not wait for the driver.**  A range's reads and
+      writes rest on its Raft group alone — its leader's lease
+      (§M19: CheckQuorum, a lease from a majority's answers, every
+      node's packet a tick telling its peers it lives — CockroachDB's
+      leader leases on store liveness, which it came to in 2024).  The
+      driver only decides where replicas go; while it is being
+      re-elected, nothing serves slower.
+    - **Two speeds of failure** (all three systems): Raft moves a
+      leadership within an election timeout; the driver marks a node
+      *suspect* when unheard for seconds and *dead* only after
+      `dead_after` (5 minutes by default, CockroachDB's), then replaces
+      its replicas — a restart or a blip moves no data.
+    - **Operators carried out by the range's leader** (PD's): add a
+      learner, catch it up (a snapshot), swap it in by joint consensus
+      (§M19 R3: a member replaced in one change), remove a member,
+      transfer the leadership — one change at a time a range, a limit
+      on snapshots in flight a node.
+    - **Placement rules per span** (CockroachDB's zone configs, PD's
+      placement rules), stored as keys of the system range: replicas
+      (3 by default, 5 for the system range), locality constraints
+      (required, prohibited), and spreading — each replica in the
+      locality least used by the range's others, compared tier by tier
+      (CockroachDB's diversity); then the node with the fewest replicas.
+      Nodes carry `--locality region=…,zone=…`.  Copysets are noted, not
+      taken yet: at a few nodes they change nothing; §M23's rebalancing
+      revisits them.
+    - **Join and leave**: `nucleus cluster init` once on a first node
+      (the cluster id, node 1, the system range); `nucleus server
+      --join host:port` asks the driver for a node id and is placed;
+      `nucleus cluster decommission <node>` moves its replicas away,
+      then it leaves; a node of another cluster is refused by its id.
+    - **The transport**: `ncp` between servers (principle 11 — no
+      second protocol): a node's packets (one a destination a round,
+      §M19 R5a) over one connection a peer, authenticated as §M17.5's
+      members are; snapshots on a connection of their own, in chunks,
+      so a large one does not hold back heartbeats (CockroachDB and
+      TiKV keep them apart).
+  - *Not here*: transactions across ranges — the SQL engine stays on
+    one node's store until §M21 makes commits across ranges atomic
+    (intents, parallel commits); what a cluster serves before that is
+    the replicated key-value store, each operation within a range,
+    linearizable.  Rebalancing by load, slow nodes and Jepsen-style
+    tests on a real network: §M23.  §M17.5's whole-database replicas
+    stay the high availability of SQL until then.
+  - Steps (proposed):
+    - **C1** — the node out of the simulator: a `Node` (the groups, the
+      store, applying, snapshots, reconciling log and store, the admin
+      commands) driven through messages in, ticks, a round out — the
+      simulator drives it, so the server will run the code the seeds
+      checked; the key-value commands on byte keys (get, put, delete,
+      compare-and-swap, a scan within a range).
+    - **C2** — the system range and the driver: the cluster's records,
+      node ids, heartbeats with capacity and the ranges led, node
+      states (live, suspect, dead, decommissioning, gone), the
+      descriptors there (routing from them, not from the simulator).
+    - **C3** — placement: the rules, the operators, up-replication when
+      nodes join, replacing a dead or decommissioned node's replicas,
+      new ranges placed after a split; checked in the simulator after
+      settling (every range on its rules over live nodes) with the
+      clients still linearizable.
+    - **C4** — the transport and the server: `ncp` between servers,
+      snapshots streamed, `nucleus cluster init`, `--join`,
+      `--locality`, `decommission`; the replicated KV served to clients
+      (the router to leaders, refusals retried) and from `nucleus kv`;
+      `nc_catalog.nodes` and the ranges' replicas.
+    - **C5** — a cluster of real servers on 127.0.0.1: a node killed
+      and restarted, one decommissioned, one lost for good; measured
+      (time to replace a node's replicas, the driver's heartbeats);
+      §M20 closed.
 
 ### §M21 — Distributed transactions ⬜
 
