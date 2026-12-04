@@ -122,8 +122,10 @@ transaction histories are checked by Jepsen's Elle, and it builds for
 Linux, macOS, Windows, WASI, iOS and Android, with devices kept in sync
 with a server, and runs as a primary with read replicas and automatic
 failover.  The distributed layer has begun: the keyspace is cut into
-ranges, the unit later layers will replicate and place.  It is not yet
-meant for production.
+ranges, and Raft replication for them — elections, membership changes,
+reads by lease, splits and merges — is built and checked for
+linearizability across thousands of simulated runs with faults; it is
+not yet wired into the server.  It is not yet meant for production.
 
 ## Building
 

@@ -310,7 +310,7 @@ are marked ✅.
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
-| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds |
+| | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms) and closed — binding to §M18's store and a transport left to §M20 |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
@@ -17823,7 +17823,7 @@ merges among concurrent transactions lose and duplicate nothing
 (simulator, crashes at every point); load splits find the hot keys of a
 skewed workload; the router costs at most 3 % on one node.
 
-### §M19 — Raft replication 🔄
+### §M19 — Raft replication ✅
 
 - Raft per range (leader election, log replication, snapshots, membership change).
 - The Raft log runs **inside the deterministic simulator**, with injected
@@ -18199,10 +18199,51 @@ style) across a thousand seeds without failure.
       generation's check (a guard: one change at a time, a late copy
       cannot follow the next split in the log).
 
+    **R5c ✅ (2026-12-04).**  Measured and closed (DOCS §6.7):
+    - `range_change_costs` first: a split 28 ms, a merge 132 ms, the
+      clients' p99 122 ms at one change a second, the slowest 785 ms at
+      four.  Chased, one cause at a time: the coordinator stepping every
+      5 ticks (now every tick, at once on starting); a new range waiting
+      an election timeout for a leader — the left range's leader now
+      stands for it on applying the split (`Raft::campaign_now`,
+      CockroachDB's eager campaign), and members that never answered a
+      leader of the range forgo the promise (`Raft::promised_none`;
+      before, members created by a message refused the pre-vote); a
+      member removed by a merge dropping its clients' commands silently
+      (a 300 ms retry; now they are told, as CockroachDB answers that the
+      range is not here); a node not holding the range yet treated as
+      lost (now: not here, ask again at the next tick).
+    - Now: a split 7 ms, a merge 27 ms; the clients' p99 3.7 ms at one
+      change a second (3.4 ms without), the slowest 38 ms at four — a
+      merge's freeze.  `multi_raft_costs` again: 1,000 groups quiesced
+      cost 1.4 ms a simulated second, as one does.
+    - The changed timing found one more hole in the overlap rule (seed
+      2649 of 5,000): a snapshot older than a merge its own range's log
+      will apply — the rule now weighs both sides' futures.  5,000 seeds
+      in 84 s: 8,545 splits, 9,001 merges, linearizable; 1,000 in 18 s.
+    - Mutants of R5c killed 3 of 3 (two by unit tests of the rule, one —
+      a split dropping a promise its member gave — by a direct test);
+      the latency changes are measured, not tested.
+    - **Not done here** (recorded for §M20): binding the groups to
+      §M18's ranges of the storage engine (byte keys, its
+      `Descriptor`), and a transport between servers.  The ranges here
+      are the simulator's (numeric keys, a store in memory) under the
+      same rules (generation, the left side keeping its id).
+
+    **§M19 ✅ (2026-12-04).**  Done when met: the simulator checks
+    linearizability over a thousand seeds (and five thousand) without
+    failure, with faults, crashes, membership changes and splits and
+    merges under the clients.
+
 ### §M20 — Cluster membership + placement ⬜
 
 - Node join/leave, gossip or a central placement driver.
 - Replica placement rules.
+- From §M19 (R5c): the Raft groups bound to §M18's ranges of the storage
+  engine — byte keys and its `Descriptor`, a range's snapshot streamed
+  from the engine, the node's ranges' no-overlap rule (`range::overlap`)
+  against the engine's — and a transport between servers for the
+  packets.
 
 ### §M21 — Distributed transactions ⬜
 

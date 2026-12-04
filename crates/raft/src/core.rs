@@ -505,6 +505,24 @@ impl Raft {
         }
     }
 
+    /// A member of a group just begun (a range split off) that never
+    /// heard a leader of it: it promised no leader a lease, and may vote
+    /// at once — else every new group waits an election timeout for its
+    /// first leader.
+    pub fn promised_none(&mut self) {
+        self.since_leader = self.cfg.election_ticks;
+    }
+
+    /// Stands for election now, if it may stand and does not lead: the
+    /// member of a range split off on the node leading the range it came
+    /// from (CockroachDB campaigns so, its documentation), so the new
+    /// range has a leader at once.
+    pub fn campaign_now(&mut self) {
+        if self.role != Role::Leader && self.promotable() {
+            self.campaign(self.cfg.pre_vote);
+        }
+    }
+
     /// Whether a majority was heard since the last check (resetting it).
     fn quorum_active(&mut self) -> bool {
         let id = self.cfg.id;

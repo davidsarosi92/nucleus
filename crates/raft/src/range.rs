@@ -422,13 +422,11 @@ pub fn merged_away(g: GroupId, history: &[Change]) -> bool {
         .any(|c| matches!(c, Change::Merge { right, .. } if *right == g))
 }
 
-/// Whether a member of range `g` as `d` holds keys of `desc`, or will
-/// once its log catches up: itself or a range it splits off taking them
-/// in by a merge, as `history` says happened since its generation.
-fn meets(desc: &Desc, g: GroupId, d: &Desc, history: &[Change]) -> bool {
-    if desc.overlaps(d) {
-        return true;
-    }
+/// The keys a member of range `g` as `d` holds, and those it will take
+/// in once its log catches up — itself, or a range it splits off, by a
+/// merge — as `history` says happened since its generation.
+fn future(g: GroupId, d: &Desc, history: &[Change]) -> Vec<Desc> {
+    let mut spans = vec![*d];
     let mut lineage = std::collections::BTreeSet::from([g]);
     // Its own changes count from its generation on; those of the ranges
     // it splits off, from their start.
@@ -447,27 +445,34 @@ fn meets(desc: &Desc, g: GroupId, d: &Desc, history: &[Change]) -> bool {
                 span,
                 generation,
                 ..
-            } if lineage.contains(&left) && ahead(left, generation) && desc.overlaps(&span) => {
-                return true;
-            }
+            } if lineage.contains(&left) && ahead(left, generation) => spans.push(span),
             _ => {}
         }
     }
-    false
+    spans
 }
 
-/// What a snapshot of a range `desc` may do on a node whose other
+/// What a snapshot of range `g` as `desc` may do on a node whose other
 /// ranges' members (initialized ones: `local`) it meets, as the ranges'
-/// `history` says: the members it replaces — of ranges merged away — or
-/// `None` if it meets a live one (refused until that member caught up).
-pub fn overlap(desc: &Desc, local: &[(GroupId, Desc)], history: &[Change]) -> Option<Vec<GroupId>> {
+/// `history` says — each side over the keys it holds or will take in once
+/// its log catches up (the snapshot may be older than a merge too): the
+/// members it replaces — of ranges merged away — or `None` if it meets a
+/// live one (refused until the two agree).
+pub fn overlap(
+    g: GroupId,
+    desc: &Desc,
+    local: &[(GroupId, Desc)],
+    history: &[Change],
+) -> Option<Vec<GroupId>> {
+    let mine = future(g, desc, history);
     let mut gone = Vec::new();
-    for &(g, d) in local {
-        if !meets(desc, g, &d, history) {
+    for &(o, d) in local {
+        let theirs = future(o, &d, history);
+        if !mine.iter().any(|a| theirs.iter().any(|b| a.overlaps(b))) {
             continue;
         }
-        if merged_away(g, history) {
-            gone.push(g);
+        if merged_away(o, history) {
+            gone.push(o);
         } else {
             return None;
         }
@@ -608,6 +613,7 @@ mod tests {
         // holds part of its keys only.
         assert_eq!(
             overlap(
+                0,
                 &d(0, None, 3),
                 &[(2, d(5, None, 1)), (3, d(9, Some(9), 0))],
                 &history
@@ -615,23 +621,23 @@ mod tests {
             Some(vec![2])
         );
         assert_eq!(
-            overlap(&d(0, Some(7), 5), &[(2, d(5, None, 1))], &history),
+            overlap(0, &d(0, Some(7), 5), &[(2, d(5, None, 1))], &history),
             Some(vec![2])
         );
         // The right range's snapshot on a node whose left range has not
         // applied the split: refused.
         assert_eq!(
-            overlap(&d(5, None, 1), &[(1, d(0, None, 0))], &history),
+            overlap(0, &d(5, None, 1), &[(1, d(0, None, 0))], &history),
             None
         );
         // An old snapshot of the left range, before the split, on a node
         // holding the right range: refused.
         assert_eq!(
-            overlap(&d(0, None, 0), &[(3, d(5, None, 1))], &history),
+            overlap(0, &d(0, None, 0), &[(3, d(5, None, 1))], &history),
             None
         );
         assert_eq!(
-            overlap(&d(0, Some(5), 1), &[(3, d(5, None, 1))], &history),
+            overlap(0, &d(0, Some(5), 1), &[(3, d(5, None, 1))], &history),
             Some(vec![])
         );
         // Range 4's snapshot on a node whose range 1 has yet to apply the
@@ -643,11 +649,11 @@ mod tests {
             generation: 4,
         });
         assert_eq!(
-            overlap(&d(6, None, 4), &[(1, d(0, Some(5), 1))], &history),
+            overlap(0, &d(6, None, 4), &[(1, d(0, Some(5), 1))], &history),
             None
         );
         assert_eq!(
-            overlap(&d(6, None, 4), &[(1, d(0, Some(6), 4))], &history),
+            overlap(0, &d(6, None, 4), &[(1, d(0, Some(6), 4))], &history),
             Some(vec![])
         );
         // Range 1, lagging before a split at 1 into range 5, which then
@@ -667,11 +673,36 @@ mod tests {
             },
         ];
         assert_eq!(
-            overlap(&d(9, None, 3), &[(1, d(0, Some(8), 0))], &history),
+            overlap(0, &d(9, None, 3), &[(1, d(0, Some(8), 0))], &history),
             None
         );
         assert_eq!(
-            overlap(&d(9, None, 3), &[(1, d(0, Some(1), 1))], &history),
+            overlap(0, &d(9, None, 3), &[(1, d(0, Some(1), 1))], &history),
+            Some(vec![])
+        );
+        // The snapshot older than a merge: range 4 as [3, 4) before it
+        // took range 6 ([4, ∞)) in and split range 7 off at 4 again — on
+        // a node holding range 7, refused (range 4 will take [4, ∞) in);
+        // range 4 as it is now, let in.
+        let history = [
+            Change::Merge {
+                left: 4,
+                right: 6,
+                span: d(4, None, 5),
+                generation: 6,
+            },
+            Change::Split {
+                left: 4,
+                right: 7,
+                generation: 7,
+            },
+        ];
+        assert_eq!(
+            overlap(4, &d(3, Some(4), 5), &[(7, d(4, None, 7))], &history),
+            None
+        );
+        assert_eq!(
+            overlap(4, &d(3, Some(4), 7), &[(7, d(4, None, 7))], &history),
             Some(vec![])
         );
     }

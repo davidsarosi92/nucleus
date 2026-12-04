@@ -459,7 +459,11 @@ fn start_range(
         commit: INIT_INDEX,
     };
     let log = Log::restore((INIT_INDEX, INIT_TERM), Vec::new(), INIT_INDEX, INIT_INDEX);
-    let raft = Raft::new(group_config(cfg, right), hard, log, Some(snap.clone()));
+    let mut raft = Raft::new(group_config(cfg, right), hard, log, Some(snap.clone()));
+    if old.term < INIT_TERM {
+        // It never answered a leader of the range: no promise to keep.
+        raft.promised_none();
+    }
     node.remove(right);
     node.init(right, raft, &snap, hard);
     apps.insert(right, App::new(state, INIT_INDEX));
@@ -621,6 +625,11 @@ pub struct Stats {
     pub snapshots_refused: u64,
     /// Members of ranges merged away replaced by a snapshot.
     pub subsumed: u64,
+    /// Simulated time from a split begun to its routing changed, summed.
+    pub split_micros: u64,
+    /// Simulated time from a merge begun (the freeze) to its routing
+    /// changed, summed.
+    pub merge_micros: u64,
 }
 
 /// How a client's reads are served.
@@ -771,6 +780,8 @@ pub struct Cluster {
     change: Option<Change>,
     /// When the change under way is proposed again.
     change_retry: Micros,
+    /// When it began.
+    change_started: Micros,
     /// Ranges split or merged a second, in [`chaos`](Self::chaos).
     pub range_changes_per_second: u64,
     /// Idle groups quiesce.
@@ -889,6 +900,7 @@ impl Cluster {
             merged: BTreeSet::new(),
             change: None,
             change_retry: 0,
+            change_started: 0,
             range_changes_per_second: 0,
             quiescence,
             checking: true,
@@ -1121,19 +1133,47 @@ impl Cluster {
                     right,
                     voters,
                     state,
-                } => self.split_here(id, right, &voters, *state),
+                } => {
+                    self.split_here(id, right, &voters, *state);
+                    // The left range's leader stands for the right one at
+                    // once.
+                    let n = self.nodes.get_mut(&id).expect("a node");
+                    if n.node.raft(g).is_some_and(|r| r.role() == Role::Leader)
+                        && let Some(r) = n.node.raft_mut(right)
+                    {
+                        r.campaign_now();
+                    }
+                }
                 Effect::Merged { right } => {
                     let n = self.nodes.get_mut(&id).expect("a node");
                     if !n.node.is_tombstoned(right) {
                         n.node.destroy(right);
                     }
                     n.apps.remove(&right);
+                    self.gone_here(id, right);
                 }
                 Effect::Frozen | Effect::None => {}
             }
         }
         self.serve_reads(id, g);
         self.compact(id, g)
+    }
+
+    /// Group `g`'s member on node `id` removed: the clients waiting on it
+    /// there are told the range is not here (CockroachDB answers so), and
+    /// ask again where the routing says.
+    fn gone_here(&mut self, id: NodeId, g: GroupId) {
+        let waiting: Vec<(u64, u64)> = self
+            .workload
+            .clients
+            .iter()
+            .filter_map(|c| c.pending.as_ref().map(|p| (c.id, p)))
+            .filter(|(_, p)| p.group == g && p.sent_to.contains(&id))
+            .map(|(c, p)| (c, p.cmd.seq))
+            .collect();
+        for (client, seq) in waiting {
+            self.moved(id, client, seq);
+        }
     }
 
     /// Node `id` applied a split: group `right`'s member started.
@@ -1156,12 +1196,14 @@ impl Cluster {
         // Snapshots let in from this packet: installed together, so each
         // is checked against the others too.
         let mut admitted: Vec<(GroupId, Desc)> = Vec::new();
+        let mut removed = Vec::new();
         for (g, m) in p.msgs {
             if merged.contains(&g) {
                 if !n.node.is_tombstoned(g) {
                     n.node.destroy(g);
                     n.apps.remove(&g);
                     self.stats.subsumed += 1;
+                    removed.push(g);
                 }
                 continue;
             }
@@ -1169,12 +1211,14 @@ impl Cluster {
                 if n.node.is_tombstoned(g) {
                     continue;
                 }
-                let raft = Raft::new(
+                let mut raft = Raft::new(
                     group_config(&n.cfg, g),
                     HardState::default(),
                     Log::restore((0, 0), Vec::new(), 0, 0),
                     None,
                 );
+                // New: it answered no leader of the group.
+                raft.promised_none();
                 n.node.add(g, raft);
                 n.apps.insert(g, App::default());
             }
@@ -1187,13 +1231,14 @@ impl Cluster {
                     .map(|(&o, a)| (o, a.range.desc))
                     .chain(admitted.iter().copied().filter(|(o, _)| *o != g))
                     .collect();
-                match crate::range::overlap(&desc, &local, history) {
+                match crate::range::overlap(g, &desc, &local, history) {
                     Some(gone) => {
                         admitted.push((g, desc));
                         for o in gone {
                             n.node.destroy(o);
                             n.apps.remove(&o);
                             self.stats.subsumed += 1;
+                            removed.push(o);
                         }
                     }
                     None => {
@@ -1211,6 +1256,9 @@ impl Cluster {
             msgs.push((g, m));
         }
         p.msgs = msgs;
+        for g in removed {
+            self.gone_here(id, g);
+        }
         p
     }
 
@@ -1555,7 +1603,6 @@ impl Cluster {
             self.run_until(until);
             if self.now >= next_drive {
                 self.reconfigure();
-                self.drive_ranges();
                 next_drive = self.now + 5 * TICK;
             }
             if self.now >= next_change {
@@ -1564,6 +1611,7 @@ impl Cluster {
             }
             if self.now >= next_retry {
                 self.retry_ops();
+                self.drive_ranges();
                 next_retry = self.now + TICK;
             }
             if self.now >= next_op {
@@ -1857,6 +1905,9 @@ impl Cluster {
             });
         }
         self.change_retry = self.now;
+        self.change_started = self.now;
+        // Proposed at once, not at the next drive.
+        self.drive_ranges();
     }
 
     /// The split or merge under way moved on: done once a member applied
@@ -1886,6 +1937,7 @@ impl Cluster {
                     });
                     self.change = None;
                     self.stats.splits += 1;
+                    self.stats.split_micros += self.now - self.change_started;
                     return;
                 }
                 let split = Admin::Split {
@@ -1943,6 +1995,7 @@ impl Cluster {
                     });
                     self.change = None;
                     self.stats.merges += 1;
+                    self.stats.merge_micros += self.now - self.change_started;
                     return;
                 }
                 let merge = Admin::Merge {
@@ -2063,9 +2116,16 @@ impl Cluster {
         p.retry_at = self.now + RETRY;
         let (cmd, mode) = (p.cmd, p.mode);
         let n = self.nodes.get_mut(&target).expect("a node");
-        if n.paused || !n.node.has(g) {
+        if n.paused {
             // Lost: it answers nothing until the client tries again.
             c.target.remove(&g);
+            return;
+        }
+        if !n.node.has(g) {
+            // Not here (yet: the split not applied there): it says so, and
+            // the client tries elsewhere at the next tick.
+            c.target.remove(&g);
+            p.retry_at = self.now + TICK;
             return;
         }
         p.sent_to.push(target);
@@ -2213,6 +2273,20 @@ impl Cluster {
         Ok(())
     }
 
+    /// The clients' keys: 0 up to `n` (the seed draws one to three).
+    pub fn set_keys(&mut self, n: u64) {
+        self.workload.keys = n.max(1);
+    }
+
+    /// How long each answered operation took, from call to answer.
+    pub fn latencies(&self) -> Vec<Micros> {
+        self.workload
+            .history
+            .iter()
+            .filter_map(|(_, o)| o.ret.map(|(at, _)| at - o.call))
+            .collect()
+    }
+
     /// The clients' operations called, and answered.
     pub fn kv_ops(&self) -> (usize, usize) {
         let h = &self.workload.history;
@@ -2275,6 +2349,25 @@ mod tests {
             let h = node.raft(9).expect("made").hard_state();
             assert_eq!((h.term, h.vote), want);
             assert!(apps[&9].ready);
+            // A member that answered a leader of the range keeps its
+            // promise (no vote for another within an election timeout);
+            // one that never did votes at once.
+            let r = node.raft_mut(9).expect("made");
+            r.step(crate::Message {
+                from: 3,
+                to: 1,
+                term: 8,
+                body: Body::Vote {
+                    last_index: INIT_INDEX,
+                    last_term: INIT_TERM,
+                },
+            });
+            let granted = r
+                .ready()
+                .messages
+                .iter()
+                .any(|m| m.body == Body::VoteResp { granted: true });
+            assert_eq!(granted, term < INIT_TERM, "term {term}");
             // Again (a restart's replay): the range it holds stays.
             apps.get_mut(&9).expect("held").index = 42;
             start_range(&mut node, &mut apps, &cfg, 9, &[1, 2, 3], state);

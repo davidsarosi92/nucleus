@@ -323,3 +323,49 @@ fn multi_raft_costs() {
         }
     }
 }
+
+/// What splits and merges cost, measured (`--ignored --nocapture`): 3
+/// nodes, a calm network, five clients on 8 keys at 200 operations a
+/// second, ranges split or merged 0, 1 or 4 times a second for 20
+/// simulated seconds — how long a change takes (begun to routed), the
+/// commands refused as moved, and the clients' latency.
+#[test]
+#[ignore]
+fn range_change_costs() {
+    println!("changes/s | splits merges | split ms merge ms | moved | ops p50 ms p99 ms max ms");
+    for per_second in [0, 1, 4] {
+        let mut c = Cluster::new(3, 3, Faults::CALM, |c| c);
+        c.set_quiescence(false);
+        c.set_keys(8);
+        c.kv_ops_per_second = 200;
+        c.range_changes_per_second = per_second;
+        c.settle(30_000);
+        c.chaos(20_000, 0, 0);
+        c.settle(30_000);
+        if let Err(e) = c.check_linearizable() {
+            panic!("{e}");
+        }
+        let s = c.stats;
+        let mut l = c.latencies();
+        l.sort_unstable();
+        let at = |q: f64| l[((l.len() - 1) as f64 * q) as usize] as f64 / 1_000.0;
+        let avg = |sum: u64, n: u64| {
+            if n == 0 {
+                0.0
+            } else {
+                sum as f64 / n as f64 / 1_000.0
+            }
+        };
+        println!(
+            "{per_second:>9} | {:>6} {:>6} | {:>8.0} {:>8.0} | {:>5} | {:>7.1} {:>6.1} {:>6.1}",
+            s.splits,
+            s.merges,
+            avg(s.split_micros, s.splits),
+            avg(s.merge_micros, s.merges),
+            s.moved,
+            at(0.5),
+            at(0.99),
+            at(1.0),
+        );
+    }
+}

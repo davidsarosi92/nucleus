@@ -2404,10 +2404,10 @@ tick only at those awake: an idle group costs nothing.  Measured
 
 | groups | packets | messages | wall time, awake | wall time, quiesced |
 |---|---|---|---|---|
-| 1 | 1,400–1,550 | 880–1,160 | 2.7 ms | 2.5 ms |
-| 10 | 1,400–1,950 | 880–4,600 | 3.7 ms | 1.9 ms |
-| 100 | 1,400–1,950 | 880–39,500 | 25.6 ms | 1.4 ms |
-| 1,000 | 1,400–1,950 | 880–389,000 | 389 ms | 2.1 ms |
+| 1 | 1,410–1,560 | 880–1,160 | 3.6 ms | 2.5 ms |
+| 10 | 1,410–1,940 | 890–4,640 | 3.1 ms | 1.4 ms |
+| 100 | 1,410–1,940 | 880–39,600 | 23.2 ms | 1.8 ms |
+| 1,000 | 1,410–1,940 | 880–390,000 | 317 ms | 1.4 ms |
 
 Packets stay at one a destination a round whatever the groups (without
 packing, they would be the messages); quiesced, 1,000 groups cost what
@@ -2454,17 +2454,44 @@ checked after every event.  The danger is a snapshot: a range's
 snapshot may meet, on a node, another range's member over keys it holds
 or *will* hold once its log catches up — taking keys in by a merge, or
 splitting off a range that will.  `range::overlap` decides from the
-routing's history of splits and merges: a member of a range merged away
-goes (CockroachDB's replica GC queue; the merge carried its state); a
-member of a live range makes the snapshot refused until it caught up.
-Neither containment nor generations alone tell the cases apart (a range
-that took a neighbour in and split again holds part of its keys only):
-the simulator found each simpler rule wrong in turn.  A leader whose
+routing's history of splits and merges — on both sides, for the
+snapshot too may be older than a merge its range's log will apply: a
+member of a range merged away goes (CockroachDB's replica GC queue; the
+merge carried its state); a member of a live range makes the snapshot
+refused until the two agree.  Neither containment nor generations alone
+tell the cases apart (a range that took a neighbour in and split again
+holds part of its keys only): the simulator found each simpler rule
+wrong in turn.  A leader whose
 member needs a snapshot first takes a fresh one (`Raft::needs_snapshot`)
 — CockroachDB sends snapshots made at the moment; an old one may name
 keys that moved since and be refused for ever.  A node restarted applies
 again at once what its persisted commit covers, as a durable store
 would hold it, so its ranges never go back before a split or merge.
+
+A new range has a leader at once: the node leading the range it split
+from stands for it on applying the split (`Raft::campaign_now`,
+CockroachDB's way), and a member that never answered a leader of the
+range promised no lease, so it votes at once (`Raft::promised_none`);
+a member removed by a merge tells the clients waiting on it that the
+range is not here, and they ask again where the routing says.  Measured
+(`range_change_costs`, 3 nodes, a calm network, five clients on 8 keys
+at 200 operations a second, 20 simulated seconds):
+
+| changes a second | split | merge | commands moved | p50 | p99 | max |
+|---|---|---|---|---|---|---|
+| 0 | — | — | 0 | 2.0 ms | 3.4 ms | 18.3 ms |
+| 1 | 7 ms | 27 ms | 2 | 2.1 ms | 3.7 ms | 32.1 ms |
+| 4 | 6 ms | 27 ms | 40 | 2.1 ms | 21.8 ms | 38.4 ms |
+
+A split is a commit and an election; a merge two commits (the freeze,
+then the merge), during which the right-hand range's keys wait — the
+tail.  First, without the eager election, the promise forgone and the
+removed member's answer, a split took 28 ms, a merge 132 ms, and the
+slowest operation 785 ms.
+
+**Not yet:** the ranges here are the simulator's own (keys as numbers,
+a store in memory); binding the groups to §M18's ranges of the storage
+engine, and a transport between servers, are §M20's.
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it
@@ -11778,6 +11805,11 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-04 — §M19 closed (R5c, §6.7):** a new range's leader at once
+  (eager election, no promise for members that gave none), clients told
+  when a member is removed, snapshots checked on both sides' futures;
+  splits 7 ms, merges 27 ms, the slowest operation 38 ms under four
+  changes a second.
 - **2026-12-04 — ranges as groups (§M19 R5b, §6.7):** splits and merges
   as commands of a range's log (freeze, then merge carrying the frozen
   state), refused commands moved, tombstones, snapshots checked against
