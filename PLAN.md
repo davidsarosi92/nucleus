@@ -310,7 +310,7 @@ are marked ✅.
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
-| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults |
+| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
@@ -17968,6 +17968,53 @@ style) across a thousand seeds without failure.
     - 1,000 seeds by default (5 s in release, 7 s in debug); 2,000: 970,000 commands,
       6,600 elections, 84,000 faults, 10,000 crashes, the slowest to
       settle 790 ms.
+
+    **R2 ✅ (2026-12-04).**  As built (DOCS §6.7):
+    - `LogStore`: a node's groups in one append-only file of records
+      (`[length][crc32c][group][tag][body]`: hard state, entries,
+      snapshot), saved per group and written with one write and one sync
+      a round for all of them (TiKV's batch system).  Recovery reads the
+      records in order and truncates at the first short or damaged one
+      (only what was never synced follows).  Past its limit — or twice
+      the live state last rewritten, if more — a segment is rewritten:
+      every group's live state into a new one between *begin* and *end*
+      records, synced, the older removed; recovery starts at the newest
+      segment that is whole, so a rewrite cut short anywhere, or its
+      older segments half removed, leaves the state as it was.
+    - Snapshots: `Raft::compact` drops the log up to the state machine's
+      snapshot (persisted first); a leader sends it to a member that
+      needs entries it no longer holds (one at a time, as a probe); the
+      member ignores it if committed as far, takes it as a commit if its
+      log holds the snapshot's last entry, else installs it in place of
+      its log (`Ready::snapshot`, persisted and installed before what
+      follows).
+    - The simulator's nodes persist through `LogStore` on their own
+      `SimFs`: a crash loses what was not synced (all of it, or torn by
+      sectors, by the seed), strikes at a random one of a disk's next 20
+      operations (inside a sync, a segment's rewrite, a recovery), and
+      writes and syncs fail now and then (the node stops, as at a crash:
+      a failed sync forgets its writes).  The state machine is snapshotted
+      every 5, 20 or 100 entries or never, segments rewritten past 2 KB,
+      20 KB or never — by the seed.
+    - Its first failure was a real bug: the store's directory, made by
+      its first open, was not synced into its parent — a crash took the
+      directory and every segment, and a node came back blank (a leader
+      without the committed entries; the checker caught it).  Each new
+      directory is now synced into its parent.  Read before the first
+      run: segments half removed after a rewrite would have failed
+      recovery (a continuation without its start) — recovery now starts
+      at the newest whole segment; a live state past the limit would
+      have been rewritten at every sync — the limit grows to twice it.
+    - 1,000 seeds in 4 s (release); 10,000: 3.8 M commands, 57,000
+      elections, 418,000 faults, 132,000 crashes, 589,000 snapshots,
+      84,000 installed, 365,000 segments rewritten, in 43 s.
+    - Mutants killed: a ready's sync skipped, a rewrite's segment not
+      synced, a new directory not synced (by the store's test), checksums
+      ignored, a snapshot taken as a commit without its term, an older
+      snapshot installed, an install keeping a conflicting log; a torn
+      tail not cut off at recovery survived the simulator (its leftovers
+      return only if the next write ends exactly at a sound record) and
+      was killed by a direct test.
 
 ### §M20 — Cluster membership + placement ⬜
 

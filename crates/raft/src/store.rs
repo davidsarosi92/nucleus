@@ -1,0 +1,499 @@
+//! A node's Raft storage: every group's hard state, snapshot and log in
+//! one append-only file of records, written once a round for all groups
+//! (TiKV's batch system: one write and one sync, however many groups had
+//! something to persist).
+//!
+//! A record is `[length u32][crc32c u32][group u64][tag u8][body]`, the
+//! checksum over everything after it.  Recovery reads the records in
+//! order and stops at the first that is short, damaged or empty — a torn
+//! write's zeros make an empty record whose checksum holds — truncating
+//! the file there: only what was never synced, so never acknowledged,
+//! follows.  When a segment outgrows its limit the live state of every
+//! group is written to a new segment between a *begin* and an *end*
+//! record, synced, and the older segments removed; a new segment without
+//! its end (a crash while it was written) is discarded whole.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nucleus_platform::{File, FileSystem, OpenMode};
+
+use crate::codec::{Reader, Writer};
+use crate::{Entry, HardState, Index, Snapshot};
+
+const HARD_STATE: u8 = 1;
+const ENTRIES: u8 = 2;
+const SNAPSHOT: u8 = 3;
+const BEGIN: u8 = 4;
+const END: u8 = 5;
+
+/// A group's state as persisted.
+#[derive(Debug, Clone, Default)]
+pub struct GroupState {
+    /// Its term, vote and commit.
+    pub hard: HardState,
+    /// The snapshot its log follows.
+    pub snapshot: Option<Snapshot>,
+    /// Its log after the snapshot.
+    pub entries: Vec<Entry>,
+}
+
+impl GroupState {
+    fn apply(&mut self, tag: u8, r: &mut Reader<'_>) -> Option<()> {
+        match tag {
+            HARD_STATE => self.hard = r.hard_state()?,
+            ENTRIES => {
+                let n = r.u32()?;
+                let mut es = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    es.push(r.entry()?);
+                }
+                if let Some(first) = es.first() {
+                    self.entries.retain(|e| e.index < first.index);
+                    let after = self.snapshot.as_ref().map_or(0, |s| s.index);
+                    let next = self.entries.last().map_or(after, |e| e.index) + 1;
+                    if first.index != next {
+                        return None;
+                    }
+                    self.entries.extend(es);
+                }
+            }
+            SNAPSHOT => {
+                let s = r.snapshot()?;
+                let holds = self
+                    .entries
+                    .iter()
+                    .any(|e| e.index == s.index && e.term == s.term);
+                if holds {
+                    self.entries.retain(|e| e.index > s.index);
+                } else {
+                    self.entries.clear();
+                }
+                self.snapshot = Some(s);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// The index of its last entry.
+    pub fn last_index(&self) -> Index {
+        self.entries
+            .last()
+            .map(|e| e.index)
+            .or(self.snapshot.as_ref().map(|s| s.index))
+            .unwrap_or(0)
+    }
+}
+
+/// A node's Raft storage.
+pub struct LogStore {
+    fs: Arc<dyn FileSystem>,
+    dir: PathBuf,
+    segment: u64,
+    file: Box<dyn File>,
+    size: u64,
+    limit: u64,
+    /// The size past which the segment is rewritten: the limit, or twice
+    /// the live state last rewritten if more (else a live state past the
+    /// limit is rewritten at every sync).
+    rewrite_at: u64,
+    /// Segments rewritten since opened.
+    rewrites: u64,
+    /// Records written since the last sync.
+    pending: Vec<u8>,
+    /// Every group's state as persisted (with what is pending): what a
+    /// new segment starts from.
+    groups: BTreeMap<u64, GroupState>,
+}
+
+impl std::fmt::Debug for LogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogStore")
+            .field("dir", &self.dir)
+            .field("segment", &self.segment)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+fn segment_path(dir: &Path, n: u64) -> PathBuf {
+    dir.join(format!("raft-{n:016}.log"))
+}
+
+/// The segments in `dir`, in order.
+fn segment_numbers(fs: &dyn FileSystem, dir: &Path) -> io::Result<Vec<u64>> {
+    let mut v: Vec<u64> = fs
+        .list_dir(dir)?
+        .iter()
+        .filter_map(|n| {
+            n.to_str()?
+                .strip_prefix("raft-")?
+                .strip_suffix(".log")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    v.sort_unstable();
+    Ok(v)
+}
+
+fn record(group: u64, tag: u8, body: &[u8], out: &mut Vec<u8>) {
+    let mut payload = Vec::with_capacity(9 + body.len());
+    payload.extend_from_slice(&group.to_le_bytes());
+    payload.push(tag);
+    payload.extend_from_slice(body);
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .expect("under 4 GiB")
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(&nucleus_kernels::crc32c(&payload).to_le_bytes());
+    out.extend_from_slice(&payload);
+}
+
+/// The records of `data` that are whole and sound: `(group, tag, body)`,
+/// and where the sound ones end.
+fn records(data: &[u8]) -> (Vec<(u64, u8, &[u8])>, usize) {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 8 <= data.len() {
+        let len = u32::from_le_bytes(data[at..at + 4].try_into().expect("4")) as usize;
+        let crc = u32::from_le_bytes(data[at + 4..at + 8].try_into().expect("4"));
+        let Some(payload) = data.get(at + 8..at + 8 + len) else {
+            break;
+        };
+        if len < 9 || nucleus_kernels::crc32c(payload) != crc {
+            break;
+        }
+        let group = u64::from_le_bytes(payload[..8].try_into().expect("8"));
+        out.push((group, payload[8], &payload[9..]));
+        at += 8 + len;
+    }
+    (out, at)
+}
+
+impl LogStore {
+    /// The store in `dir` (made if absent), recovered; a segment is
+    /// rewritten once past `limit` bytes.
+    pub fn open(fs: Arc<dyn FileSystem>, dir: &Path, limit: u64) -> io::Result<Self> {
+        // Each directory made durable in its parent: else a crash loses
+        // it and every segment in it.
+        let mut missing = Vec::new();
+        let mut d = Some(dir);
+        while let Some(p) = d {
+            if fs.exists(p)? {
+                break;
+            }
+            missing.push(p);
+            d = p.parent();
+        }
+        if !missing.is_empty() {
+            fs.create_dir_all(dir)?;
+            for p in missing.iter().rev() {
+                if let Some(parent) = p.parent() {
+                    fs.sync_dir(parent)?;
+                }
+            }
+        }
+        let mut segments = Vec::new();
+        for n in segment_numbers(fs.as_ref(), dir)? {
+            let file = fs.open(&segment_path(dir, n), OpenMode::ReadWrite)?;
+            let mut data = vec![0; file.size()? as usize];
+            file.read_exact_at(&mut data, 0)?;
+            segments.push((n, file, data));
+        }
+        let whole = |data: &[u8]| {
+            let (recs, _) = records(data);
+            recs.first().is_some_and(|r| r.1 == BEGIN) && recs.iter().any(|r| r.1 == END)
+        };
+        // The state starts at the newest segment rewritten whole; older
+        // ones (a rewrite's leftovers) and a newer one begun but cut short
+        // go.  None whole: nothing was ever made durable.
+        let start = segments.iter().rposition(|(_, _, d)| whole(d));
+        let mut gone = Vec::new();
+        for (k, (n, _, data)) in segments.iter().enumerate() {
+            let (recs, _) = records(data);
+            let begun = recs.first().is_some_and(|r| r.1 == BEGIN);
+            if start.is_none_or(|st| k < st || (k > st && begun)) {
+                gone.push(*n);
+            }
+        }
+        let mut groups: BTreeMap<u64, GroupState> = BTreeMap::new();
+        let mut current: Option<(u64, u64)> = None;
+        let kept: Vec<_> = segments
+            .into_iter()
+            .filter(|(n, _, _)| !gone.contains(n))
+            .collect();
+        let last = kept.last().map(|(n, _, _)| *n);
+        for (n, file, data) in kept {
+            let (recs, sound) = records(&data);
+            if sound < data.len() && Some(n) != last {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("raft log segment {n} damaged at {sound}"),
+                ));
+            }
+            for (group, tag, body) in recs {
+                if tag == BEGIN || tag == END {
+                    continue;
+                }
+                let mut r = Reader::new(body);
+                let g = groups.entry(group).or_default();
+                if g.apply(tag, &mut r).is_none() || !r.done() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("raft log segment {n}: a bad record"),
+                    ));
+                }
+            }
+            if sound < data.len() {
+                file.set_len(sound as u64)?;
+                file.sync()?;
+            }
+            current = Some((n, sound as u64));
+        }
+        if !gone.is_empty() {
+            for n in &gone {
+                fs.remove_file(&segment_path(dir, *n))?;
+            }
+            fs.sync_dir(dir)?;
+        }
+        let (segment, size) = match current {
+            Some(c) => c,
+            None => {
+                // A new store: a first segment begun and ended.
+                let mut buf = Vec::new();
+                record(0, BEGIN, &[], &mut buf);
+                record(0, END, &[], &mut buf);
+                let n = gone.iter().max().map_or(1, |n| n + 1);
+                let f = fs.open(&segment_path(dir, n), OpenMode::Create)?;
+                f.set_len(0)?;
+                f.write_all_at(&buf, 0)?;
+                f.sync()?;
+                fs.sync_dir(dir)?;
+                (n, buf.len() as u64)
+            }
+        };
+        let file = fs.open(&segment_path(dir, segment), OpenMode::ReadWrite)?;
+        Ok(Self {
+            fs,
+            dir: dir.to_path_buf(),
+            segment,
+            file,
+            size,
+            limit,
+            rewrite_at: limit.max(2 * size),
+            rewrites: 0,
+            pending: Vec::new(),
+            groups,
+        })
+    }
+
+    /// Every group's state as persisted (recovered, and what was saved
+    /// since).
+    pub fn groups(&self) -> &BTreeMap<u64, GroupState> {
+        &self.groups
+    }
+
+    /// A group's ready to persist: its snapshot, hard state and entries
+    /// (in that order, as [`crate::Ready`] says), written at the next
+    /// [`sync`](Self::sync).
+    pub fn save(
+        &mut self,
+        group: u64,
+        snapshot: Option<&Snapshot>,
+        hard: Option<HardState>,
+        entries: &[Entry],
+    ) {
+        let g = self.groups.entry(group).or_default();
+        if let Some(s) = snapshot {
+            let mut w = Writer::default();
+            w.snapshot(s);
+            g.apply(SNAPSHOT, &mut Reader::new(&w.0))
+                .expect("own record");
+            record(group, SNAPSHOT, &w.0, &mut self.pending);
+        }
+        if let Some(h) = hard {
+            let mut w = Writer::default();
+            w.hard_state(&h);
+            g.hard = h;
+            record(group, HARD_STATE, &w.0, &mut self.pending);
+        }
+        if !entries.is_empty() {
+            let mut w = Writer::default();
+            w.u32(u32::try_from(entries.len()).expect("fewer"));
+            for e in entries {
+                w.entry(e);
+            }
+            g.apply(ENTRIES, &mut Reader::new(&w.0))
+                .expect("entries follow the log");
+            record(group, ENTRIES, &w.0, &mut self.pending);
+        }
+    }
+
+    /// What was saved written and synced: one write, one sync.  On an
+    /// error nothing since the last sync may be taken as durable (a
+    /// failed sync forgets its writes): the caller stops, as at a crash.
+    pub fn sync(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let buf = std::mem::take(&mut self.pending);
+        self.file.write_all_at(&buf, self.size)?;
+        self.file.sync()?;
+        self.size += buf.len() as u64;
+        if self.size > self.rewrite_at {
+            self.rewrite()?;
+        }
+        Ok(())
+    }
+
+    /// Every group's live state into a new segment, the older removed.
+    fn rewrite(&mut self) -> io::Result<()> {
+        let mut buf = Vec::new();
+        record(0, BEGIN, &[], &mut buf);
+        for (&group, g) in &self.groups {
+            if let Some(s) = &g.snapshot {
+                let mut w = Writer::default();
+                w.snapshot(s);
+                record(group, SNAPSHOT, &w.0, &mut buf);
+            }
+            let mut w = Writer::default();
+            w.hard_state(&g.hard);
+            record(group, HARD_STATE, &w.0, &mut buf);
+            if !g.entries.is_empty() {
+                let mut w = Writer::default();
+                w.u32(u32::try_from(g.entries.len()).expect("fewer"));
+                for e in &g.entries {
+                    w.entry(e);
+                }
+                record(group, ENTRIES, &w.0, &mut buf);
+            }
+        }
+        record(0, END, &[], &mut buf);
+        let next = self.segment + 1;
+        let path = segment_path(&self.dir, next);
+        let f = self.fs.open(&path, OpenMode::Create)?;
+        f.set_len(0)?;
+        f.write_all_at(&buf, 0)?;
+        f.sync()?;
+        self.fs.sync_dir(&self.dir)?;
+        // Every older segment, a crash's leftovers too.
+        for n in segment_numbers(self.fs.as_ref(), &self.dir)? {
+            if n < next {
+                self.fs.remove_file(&segment_path(&self.dir, n))?;
+            }
+        }
+        self.fs.sync_dir(&self.dir)?;
+        self.segment = next;
+        self.file = f;
+        self.size = buf.len() as u64;
+        self.rewrite_at = self.limit.max(2 * self.size);
+        self.rewrites += 1;
+        Ok(())
+    }
+
+    /// Segments rewritten since opened.
+    pub fn rewrites(&self) -> u64 {
+        self.rewrites
+    }
+
+    /// The size of the segment being written.
+    pub fn segment_size(&self) -> u64 {
+        self.size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Kind;
+    use nucleus_platform::sim::SimFs;
+
+    fn entry(index: Index, term: u64) -> Entry {
+        Entry {
+            term,
+            index,
+            kind: Kind::Command(vec![index as u8; 40]),
+        }
+    }
+
+    fn open(fs: &SimFs, limit: u64) -> LogStore {
+        LogStore::open(Arc::new(fs.clone()), Path::new("/raft"), limit).expect("opens")
+    }
+
+    /// What was synced is there after a crash, through segment rewrites;
+    /// what was not is gone.
+    #[test]
+    fn synced_state_survives_a_crash() {
+        for limit in [500, 1 << 30] {
+            let fs = SimFs::new(7);
+            let mut s = open(&fs, limit);
+            for i in 1..=50 {
+                let hs = HardState {
+                    term: 1,
+                    vote: Some(1),
+                    commit: i - 1,
+                };
+                s.save(1, None, Some(hs), &[entry(i, 1)]);
+                s.sync().expect("syncs");
+            }
+            s.save(1, None, None, &[entry(51, 1)]);
+            fs.crash();
+            let s = open(&fs, limit);
+            let g = &s.groups()[&1];
+            assert_eq!(g.last_index(), 50, "limit {limit}");
+            assert_eq!(g.hard.commit, 49);
+            assert_eq!(g.entries.len(), 50);
+        }
+    }
+
+    /// A torn tail is cut off at recovery: its leftovers never come back
+    /// behind what is written next, even a sound record among them.
+    #[test]
+    fn a_torn_tails_leftovers_never_come_back() {
+        let fs = SimFs::new(3);
+        let mut s = open(&fs, 1 << 30);
+        let hs = |term| HardState {
+            term,
+            vote: None,
+            commit: 0,
+        };
+        s.save(1, None, Some(hs(2)), &[]);
+        s.sync().expect("syncs");
+        // What a torn write may leave: a damaged record as long as a hard
+        // state's, then a sound one of an older term.
+        let mut tail = Vec::new();
+        record(1, HARD_STATE, &[0; 24], &mut tail);
+        let damaged = tail.len();
+        tail.iter_mut().for_each(|b| *b = 0xFF);
+        let mut w = Writer::default();
+        w.hard_state(&hs(1));
+        record(1, HARD_STATE, &w.0, &mut tail);
+        let f = fs
+            .open(&segment_path(Path::new("/raft"), 1), OpenMode::ReadWrite)
+            .unwrap();
+        f.write_all_at(&tail, s.segment_size()).unwrap();
+        f.sync().unwrap();
+        drop((f, s));
+        let mut s = open(&fs, 1 << 30);
+        assert_eq!(s.groups()[&1].hard.term, 2);
+        // The next record exactly over the damaged one.
+        let mut w = Writer::default();
+        w.hard_state(&hs(3));
+        let mut next = Vec::new();
+        record(1, HARD_STATE, &w.0, &mut next);
+        assert_eq!(next.len(), damaged);
+        s.save(1, None, Some(hs(3)), &[]);
+        s.sync().expect("syncs");
+        drop(s);
+        assert_eq!(
+            open(&fs, 1 << 30).groups()[&1].hard.term,
+            3,
+            "a term went back"
+        );
+    }
+}

@@ -17,9 +17,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use std::path::Path;
+use std::sync::Arc;
+
+use nucleus_platform::sim::{CrashMode, SimFs};
 use nucleus_platform::{Rng, SplitMix64};
 
-use crate::{Config, Entry, HardState, Index, Kind, Log, Message, NodeId, Raft, Role, Term};
+use crate::codec::{Reader, Writer};
+use crate::{
+    Config, Entry, Index, Kind, Log, LogStore, Message, NodeId, Raft, Role, Snapshot, Term,
+};
+
+/// The group every simulated node runs (one a node until §M19 R5).
+const GROUP: u64 = 1;
+
+/// Where a node keeps its Raft log on its file system.
+const DIR: &str = "/raft";
 
 /// Microseconds of simulated time.
 pub type Micros = u64;
@@ -138,24 +151,84 @@ pub struct SimNode {
     next_tick: Micros,
     /// Its clock's tick, a little off the others'.
     period: Micros,
-    /// What it persisted: survives a crash.
-    hard: HardState,
-    disk: Vec<Entry>,
-    /// What its state machine applied since it last started.
+    /// Its disk: what was synced survives a crash.
+    pub fs: SimFs,
+    store: LogStore,
+    /// Its state machine: every entry applied, in order (a snapshot holds
+    /// them all).
     pub applied: Vec<Entry>,
     cfg: Config,
+    /// A snapshot once this many entries were applied past the last.
+    compact_every: u64,
+    segment_limit: u64,
 }
 
-impl SimNode {
-    fn persist(&mut self, hs: Option<HardState>, entries: &[Entry]) {
-        if let Some(h) = hs {
-            assert!(h.term >= self.hard.term, "a term went back");
-            self.hard = h;
+/// A message's body in brief, for traces.
+fn short(b: &crate::Body) -> String {
+    use crate::Body as B;
+    match b {
+        B::PreVote { .. } => "prevote".into(),
+        B::PreVoteResp { granted } => format!("prevote={granted}"),
+        B::Vote { .. } => "vote".into(),
+        B::VoteResp { granted } => format!("vote={granted}"),
+        B::Append {
+            prev_index,
+            entries,
+            commit,
+            ..
+        } => format!("app@{prev_index}+{}c{commit}", entries.len()),
+        B::AppendResp { index, refused, .. } => {
+            format!("ack{}{index}", if *refused { "!" } else { "" })
         }
-        if let Some(first) = entries.first() {
-            self.disk.truncate((first.index - 1) as usize);
-            self.disk.extend_from_slice(entries);
-        }
+        B::Snapshot { snapshot } => format!("snap@{}", snapshot.index),
+        B::Heartbeat { commit } => format!("hb c{commit}"),
+        B::HeartbeatResp { .. } => "hb-ack".into(),
+    }
+}
+
+/// A state machine's entries as a snapshot's data.
+fn encode_state(entries: &[Entry]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(u32::try_from(entries.len()).expect("fewer"));
+    for e in entries {
+        w.entry(e);
+    }
+    w.0
+}
+
+fn decode_state(data: &[u8]) -> Vec<Entry> {
+    let mut r = Reader::new(data);
+    let n = r.u32().expect("a snapshot");
+    (0..n)
+        .map(|_| r.entry().expect("a snapshot's entry"))
+        .collect()
+}
+
+/// A node started from what its disk holds: (member, state machine,
+/// store).  A crash scheduled on the disk may strike while it reads:
+/// then again.
+fn boot(fs: &SimFs, cfg: &Config, limit: u64) -> (Raft, Vec<Entry>, LogStore) {
+    loop {
+        let store = match LogStore::open(Arc::new(fs.clone()), Path::new(DIR), limit) {
+            Ok(s) => s,
+            Err(e) => {
+                assert!(
+                    nucleus_platform::sim::sim_fault(&e).is_some(),
+                    "the raft log unreadable: {e}"
+                );
+                fs.crash();
+                continue;
+            }
+        };
+        let g = store.groups().get(&GROUP).cloned().unwrap_or_default();
+        let point = g.snapshot.as_ref().map_or((0, 0), |s| (s.index, s.term));
+        let applied = g
+            .snapshot
+            .as_ref()
+            .map_or_else(Vec::new, |s| decode_state(&s.data));
+        let log = Log::restore(point, g.entries, g.hard.commit, point.0);
+        let raft = Raft::new(cfg.clone(), g.hard, log, g.snapshot);
+        return (raft, applied, store);
     }
 }
 
@@ -190,7 +263,8 @@ impl Checker {
             if self.was_leader.get(&id) != Some(&r.term()) {
                 self.was_leader.insert(id, r.term());
                 // Leader completeness: it holds every committed entry.
-                for e in &self.committed {
+                let held = r.log().snapshot_point();
+                for e in self.committed.iter().filter(|e| e.index > held.0) {
                     assert_eq!(
                         r.log().entry(e.index),
                         Some(e),
@@ -270,6 +344,12 @@ pub struct Stats {
     pub faults: u64,
     /// Nodes crashed and restarted.
     pub crashes: u64,
+    /// Snapshots taken (the log compacted).
+    pub snapshots: u64,
+    /// Snapshots a follower installed from its leader.
+    pub installs: u64,
+    /// Log segments rewritten.
+    pub rewrites: u64,
 }
 
 /// A group of simulated nodes.
@@ -291,6 +371,8 @@ pub struct Cluster {
     next_command: u64,
     /// The terms some node led.
     led: BTreeSet<Term>,
+    /// Every event printed (`NUCLEUS_SIM_TRACE`).
+    trace: bool,
 }
 
 /// A tick: 10 ms (elections after 100 to 200 ms).
@@ -300,6 +382,12 @@ impl Cluster {
     /// `n` nodes (ids 1..=n) configured by `config`, from `seed`.
     pub fn new(seed: u64, n: u64, faults: Faults, config: impl Fn(Config) -> Config) -> Self {
         let rng = SplitMix64::new(seed ^ 0x5157_0000);
+        // Snapshots and segment rewrites often, as the seed says.
+        let compact_every = [5, 20, 100, u64::MAX][rng.below(4) as usize];
+        let segment_limit = [2_000, 20_000, 1 << 30][rng.below(3) as usize];
+        let torn = rng.below(2) == 0;
+        // Failed writes and syncs, now and then, as the seed says.
+        let io_error_ppm = [0, 0, 1_000, 10_000][rng.below(4) as usize];
         let voters: Vec<NodeId> = (1..=n).collect();
         let mut nodes = BTreeMap::new();
         for &id in &voters {
@@ -308,17 +396,30 @@ impl Cluster {
             let cfg = config(cfg);
             // Each clock within 5 % of true.
             let period = TICK - TICK / 20 + rng.below(TICK / 10 + 1);
+            let fs = SimFs::new(seed.wrapping_mul(131).wrapping_add(id));
+            let mut f = fs.faults();
+            f.crash_mode = if torn {
+                CrashMode::Torn
+            } else {
+                CrashMode::DropUnsynced
+            };
+            f.write_error_ppm = io_error_ppm;
+            f.sync_error_ppm = io_error_ppm;
+            fs.set_faults(f);
+            let (raft, applied, store) = boot(&fs, &cfg, segment_limit);
             nodes.insert(
                 id,
                 SimNode {
-                    raft: Raft::new(cfg.clone(), HardState::default(), Log::default()),
+                    raft,
                     paused: false,
                     next_tick: rng.below(period),
                     period,
-                    hard: HardState::default(),
-                    disk: Vec::new(),
-                    applied: Vec::new(),
+                    fs,
+                    store,
+                    applied,
                     cfg,
+                    compact_every,
+                    segment_limit,
                 },
             );
         }
@@ -332,6 +433,7 @@ impl Cluster {
             client_target: None,
             next_command: 0,
             led: BTreeSet::new(),
+            trace: std::env::var_os("NUCLEUS_SIM_TRACE").is_some(),
         }
     }
 
@@ -343,10 +445,44 @@ impl Cluster {
                 break;
             }
             let rd = node.raft.ready();
-            node.persist(rd.hard_state, &rd.entries);
-            for e in &rd.committed {
-                node.applied.push(e.clone());
+            if self.trace {
+                let l = node.raft.log();
+                eprintln!(
+                    "{:>9} n{id} {:?} t{} last {} commit {} snap {}: persist {:?} hs {:?} {} entries {:?}, send {:?}",
+                    self.now,
+                    node.raft.role(),
+                    node.raft.term(),
+                    l.last_index(),
+                    l.commit_index(),
+                    l.snapshot_point().0,
+                    rd.snapshot.as_ref().map(|s| s.index),
+                    rd.hard_state,
+                    rd.entries.len(),
+                    rd.entries.first().map(|e| (e.index, e.term)),
+                    rd.messages
+                        .iter()
+                        .map(|m| (m.to, &m.body))
+                        .map(|(t, b)| format!("{t}:{}", short(b)))
+                        .collect::<Vec<_>>()
+                );
             }
+            let node = self.nodes.get_mut(&id).expect("a node");
+            node.store
+                .save(GROUP, rd.snapshot.as_ref(), rd.hard_state, &rd.entries);
+            let before = node.store.rewrites();
+            let synced = node.store.sync();
+            self.stats.rewrites += node.store.rewrites() - before;
+            if synced.is_err() {
+                // Nothing of this ready may be taken as durable: no
+                // message goes, the node stops — and starts again.
+                self.restart(id);
+                return;
+            }
+            if let Some(s) = &rd.snapshot {
+                node.applied = decode_state(&s.data);
+                self.stats.installs += 1;
+            }
+            node.applied.extend(rd.committed.iter().cloned());
             node.raft.advance(&rd);
             let now = self.now;
             for m in rd.messages {
@@ -354,8 +490,17 @@ impl Cluster {
             }
             // Checked once what it applied is known committed.
             self.check.observe(&self.nodes[&id].raft);
-            for e in &rd.committed {
-                self.check.applied(id, e);
+            if rd.snapshot.is_some() {
+                for e in &self.nodes[&id].applied {
+                    self.check.applied(id, e);
+                }
+            } else {
+                for e in &rd.committed {
+                    self.check.applied(id, e);
+                }
+            }
+            if !self.compact(id) {
+                return;
             }
         }
         let node = &self.nodes[&id];
@@ -458,12 +603,60 @@ impl Cluster {
     /// Node `id` crashed and started again from what it persisted.
     pub fn restart(&mut self, id: NodeId) {
         self.stats.crashes += 1;
+        if self.trace {
+            eprintln!("{:>9} n{id} CRASH", self.now);
+        }
         let n = self.nodes.get_mut(&id).expect("a node");
-        let log = Log::restore((0, 0), n.disk.clone(), n.hard.commit, 0);
-        n.raft = Raft::new(n.cfg.clone(), n.hard, log);
-        n.applied.clear();
+        n.fs.crash();
+        let (raft, applied, store) = boot(&n.fs, &n.cfg, n.segment_limit);
+        n.raft = raft;
+        n.applied = applied;
+        n.store = store;
         self.check.restarted(id);
+        for e in &self.nodes[&id].applied {
+            self.check.applied(id, e);
+        }
         self.drain(id);
+    }
+
+    /// A snapshot of node `id`'s state machine once enough was applied
+    /// past the last: persisted, then the log compacted.  Whether the node
+    /// is still up (a crash may strike while it writes).
+    fn compact(&mut self, id: NodeId) -> bool {
+        let n = self.nodes.get_mut(&id).expect("a node");
+        let log = n.raft.log();
+        let (index, held) = (log.applied_index(), log.snapshot_point().0);
+        if index.saturating_sub(held) < n.compact_every {
+            return true;
+        }
+        let term = log.term(index).expect("applied is held");
+        let upto: Vec<Entry> = n
+            .applied
+            .iter()
+            .take_while(|e| e.index <= index)
+            .cloned()
+            .collect();
+        assert_eq!(
+            upto.last().map(|e| e.index),
+            Some(index),
+            "the state machine is the log's"
+        );
+        let snap = Snapshot {
+            index,
+            term,
+            data: Arc::new(encode_state(&upto)),
+        };
+        n.store.save(GROUP, Some(&snap), None, &[]);
+        let before = n.store.rewrites();
+        let synced = n.store.sync();
+        self.stats.rewrites += n.store.rewrites() - before;
+        if synced.is_err() {
+            self.restart(id);
+            return false;
+        }
+        n.raft.compact(snap);
+        self.stats.snapshots += 1;
+        true
     }
 
     /// A random fault: a link cut one way or both, a node cut off, a
@@ -472,7 +665,7 @@ impl Cluster {
         self.stats.faults += 1;
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         let pick = |r: &SplitMix64| ids[r.below(ids.len() as u64) as usize];
-        match self.rng.below(8) {
+        match self.rng.below(9) {
             0 => {
                 let (a, b) = (pick(&self.rng), pick(&self.rng));
                 self.net.cut(a, b);
@@ -513,6 +706,13 @@ impl Cluster {
             6 => {
                 let a = pick(&self.rng);
                 self.restart(a);
+            }
+            7 => {
+                // A crash at one of the disk's next operations, whatever
+                // it is then.
+                let a = pick(&self.rng);
+                let at = 1 + self.rng.below(20);
+                self.nodes[&a].fs.crash_after_ops(at);
             }
             _ => self.net.heal(),
         }

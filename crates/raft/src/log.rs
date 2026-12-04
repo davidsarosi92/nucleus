@@ -169,6 +169,37 @@ impl Log {
         self.slice(from, to).to_vec()
     }
 
+    /// The entries up to `index` dropped: a snapshot of the state machine
+    /// there stands for them (`index` at most what was applied).
+    pub(crate) fn compact(&mut self, index: Index) {
+        if index <= self.snap.0 {
+            return;
+        }
+        assert!(index <= self.applied, "compacted past what was applied");
+        let term = self.term(index).expect("held");
+        self.entries.drain(..(index - self.snap.0) as usize);
+        self.snap = (index, term);
+    }
+
+    /// A snapshot at `point` installed: the log after it, if it holds the
+    /// snapshot's last entry, kept; else emptied there.  Committed and
+    /// applied up to it.
+    pub(crate) fn install(&mut self, point: (Index, Term)) {
+        let (index, term) = point;
+        if self.term(index) == Some(term) && index >= self.snap.0 {
+            self.entries.drain(..(index - self.snap.0) as usize);
+            self.stable = self.stable.max(index);
+            self.unstable = self.unstable.max(index + 1);
+        } else {
+            self.entries.clear();
+            self.stable = index;
+            self.unstable = index + 1;
+        }
+        self.snap = point;
+        self.commit = self.commit.max(index);
+        self.applied = self.applied.max(index);
+    }
+
     /// Where a follower's log and the leader's may agree, given the leader
     /// asked at `index` with `term` and was refused: the last index at or
     /// before it whose term is at most `term` (etcd's `findConflictByTerm`:

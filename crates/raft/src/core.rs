@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use nucleus_platform::{Rng, SplitMix64};
 
 use crate::log::Log;
-use crate::{Body, Entry, Index, Kind, Message, NodeId, Term};
+use crate::{Body, Entry, Index, Kind, Message, NodeId, Snapshot, Term};
 
 /// Heartbeat rounds a follower may fall behind what was sent it before
 /// the leader takes its appends as lost and probes again.
@@ -83,13 +83,17 @@ pub struct NotLeader {
     pub leader: Option<NodeId>,
 }
 
-/// What a member asks of its caller, in this order: persist `hard_state`
-/// and `entries` (`entries[0]` and after replace what is persisted from its
-/// index), then send `messages`, then apply `committed`; then
-/// [`Raft::advance`].  A vote, an acknowledgment, a leader's own count of
-/// an entry: none is given before what it rests on is durable.
+/// What a member asks of its caller, in this order: persist `snapshot`
+/// (and install it in the state machine: it replaces the state, and the
+/// log up to it), `hard_state` and `entries` (`entries[0]` and after
+/// replace what is persisted from its index), then send `messages`, then
+/// apply `committed`; then [`Raft::advance`].  A vote, an
+/// acknowledgment, a leader's own count of an entry: none is given before
+/// what it rests on is durable.
 #[derive(Debug, Default)]
 pub struct Ready {
+    /// A snapshot from the leader to persist and install.
+    pub snapshot: Option<Snapshot>,
     /// The hard state to persist, if it changed.
     pub hard_state: Option<HardState>,
     /// Entries to persist.
@@ -103,7 +107,8 @@ pub struct Ready {
 impl Ready {
     /// Nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.hard_state.is_none()
+        self.snapshot.is_none()
+            && self.hard_state.is_none()
             && self.entries.is_empty()
             && self.messages.is_empty()
             && self.committed.is_empty()
@@ -149,12 +154,22 @@ pub struct Raft {
     msgs: Vec<Message>,
     /// The hard state as last handed out.
     saved: HardState,
+    /// The latest snapshot: the log holds the entries after it.
+    snapshot: Option<Snapshot>,
+    /// A snapshot from the leader not yet handed out to install.
+    installing: Option<Snapshot>,
 }
 
 impl Raft {
-    /// A member as `hard` and `log` restore it (a new one: both empty).
-    pub fn new(cfg: Config, hard: HardState, log: Log) -> Self {
+    /// A member as `hard`, `log` and the `snapshot` the log follows
+    /// restore it (a new one: all empty).
+    pub fn new(cfg: Config, hard: HardState, log: Log, snapshot: Option<Snapshot>) -> Self {
         assert!(cfg.voters.contains(&cfg.id), "a member votes in its group");
+        assert_eq!(
+            snapshot.as_ref().map_or((0, 0), |s| (s.index, s.term)),
+            log.snapshot_point(),
+            "the log follows its snapshot"
+        );
         assert!(cfg.election_ticks > cfg.heartbeat_ticks && cfg.heartbeat_ticks > 0);
         let mut log = log;
         log.commit = log.commit.max(hard.commit.min(log.last_index()));
@@ -173,6 +188,8 @@ impl Raft {
             rng,
             msgs: Vec::new(),
             saved: hard,
+            snapshot,
+            installing: None,
             cfg,
         };
         r.reset_timeout();
@@ -439,7 +456,14 @@ impl Raft {
         }
         let prev_index = pr.next - 1;
         let Some(prev_term) = self.log.term(prev_index) else {
-            // Compacted away: a snapshot is §M19 R2's.
+            // Compacted away: the snapshot instead, one at a time.
+            let snapshot = self
+                .snapshot
+                .clone()
+                .expect("a compacted log has its snapshot");
+            pr.probe = true;
+            pr.probe_sent = true;
+            self.send(to, self.term, Body::Snapshot { snapshot });
             return;
         };
         let to_index = last.min(prev_index + self.cfg.max_append.max(1));
@@ -563,6 +587,10 @@ impl Raft {
             } => {
                 self.hear_leader(m.from);
                 self.handle_append(m.from, prev_index, prev_term, &entries, commit);
+            }
+            Body::Snapshot { snapshot } => {
+                self.hear_leader(m.from);
+                self.handle_snapshot(m.from, snapshot);
             }
             Body::Heartbeat { commit } => {
                 self.hear_leader(m.from);
@@ -727,9 +755,52 @@ impl Raft {
         }
     }
 
+    /// The leader's snapshot: ignored if this member committed as far,
+    /// taken as a commit if its log holds the snapshot's last entry (the
+    /// entries before it match), else installed in place of the log.
+    fn handle_snapshot(&mut self, from: NodeId, s: Snapshot) {
+        let index = if s.index <= self.log.commit {
+            self.log.commit
+        } else if self.log.term(s.index) == Some(s.term) {
+            self.log.commit = s.index;
+            s.index
+        } else {
+            self.log.install((s.index, s.term));
+            self.snapshot = Some(s.clone());
+            self.installing = Some(s.clone());
+            s.index
+        };
+        self.send(
+            from,
+            self.term,
+            Body::AppendResp {
+                index,
+                refused: false,
+                hint: 0,
+            },
+        );
+    }
+
+    /// The state machine's snapshot at `snapshot.index` (at most what was
+    /// applied), persisted by the caller: the log's entries up to it
+    /// dropped, the snapshot sent to members that need them.
+    pub fn compact(&mut self, snapshot: Snapshot) {
+        if snapshot.index <= self.log.snapshot_point().0 {
+            return;
+        }
+        assert_eq!(
+            self.log.term(snapshot.index),
+            Some(snapshot.term),
+            "a snapshot of another log"
+        );
+        self.log.compact(snapshot.index);
+        self.snapshot = Some(snapshot);
+    }
+
     /// Whether there is anything for the caller to do.
     pub fn has_ready(&self) -> bool {
-        !self.msgs.is_empty()
+        self.installing.is_some()
+            || !self.msgs.is_empty()
             || self.hard_state() != self.saved
             || self.log.last_index() >= self.unstable_from()
             || self.log.commit > self.log.applied
@@ -747,6 +818,7 @@ impl Raft {
         let hard_state = (hs != self.saved).then_some(hs);
         self.saved = hs;
         Ready {
+            snapshot: self.installing.take(),
             hard_state,
             entries: self.log.take_unstable(),
             messages: std::mem::take(&mut self.msgs),
@@ -797,7 +869,7 @@ mod tests {
             vote: None,
             commit: 0,
         };
-        Raft::new(cfg, hard, Log::restore((0, 0), entries, 0, 0))
+        Raft::new(cfg, hard, Log::restore((0, 0), entries, 0, 0), None)
     }
 
     fn msg(from: NodeId, to: NodeId, term: Term, body: Body) -> Message {

@@ -108,6 +108,7 @@ fn raft_under_faults() {
         None => (0..cases).collect(),
     };
     let (mut commands, mut elections, mut crashes, mut faults) = (0, 0, 0, 0);
+    let (mut snapshots, mut installs, mut rewrites) = (0, 0, 0);
     let mut worst = 0;
     for seed in seeds {
         let r = SplitMix64::new(seed);
@@ -142,6 +143,9 @@ fn raft_under_faults() {
                 elections += stats.elections;
                 crashes += stats.crashes;
                 faults += stats.faults;
+                snapshots += stats.snapshots;
+                installs += stats.installs;
+                rewrites += stats.rewrites;
             }
             Err(e) => {
                 eprintln!(
@@ -152,7 +156,8 @@ fn raft_under_faults() {
         }
     }
     eprintln!(
-        "{commands} commands committed, {elections} elections, {faults} faults, {crashes} crashes; \
+        "{commands} commands committed, {elections} elections, {faults} faults, {crashes} crashes, \
+         {snapshots} snapshots, {installs} installed, {rewrites} log rewrites; \
          the slowest to settle {} ms",
         worst / 1_000
     );

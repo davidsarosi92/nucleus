@@ -2268,8 +2268,8 @@ counting, a split's parts not taken as hot.
 ### 6.7 Raft (`nucleus-raft`, §M19)
 
 Ranges are to be replicated by Raft, a group a range (D27).  The crate
-holds the protocol and the simulator it is tested in; R2–R5 add
-durability, membership, a linearizable KV and the groups of a node's
+holds the protocol, its storage and the simulator it is tested in;
+R3–R5 add membership, a linearizable KV and the groups of a node's
 ranges.
 
 **The protocol** (`nucleus_raft::Raft`) is a pure state machine, as
@@ -2307,14 +2307,49 @@ additions (Ongaro, 2014):
   nothing; one that differs replaces the tail from where it differs,
   never a committed entry.
 
+**Storage** (`nucleus_raft::LogStore`): a node keeps all its groups in
+one append-only file of records — `[length u32][crc32c u32][group
+u64][tag u8][body]`, a hard state, a run of entries or a snapshot — on
+the platform's `FileSystem`.  Each group's `Ready` is saved, and all are
+written with one write and one sync a round (TiKV's batch system: the
+cost of a sync shared by every group with something to persist).
+Recovery reads the records in order and stops at the first that is
+short or whose checksum fails (a torn write's zeros make an empty
+record, refused by its length), truncating the file there: what follows
+was never synced, so never acknowledged.  Once a segment is past its
+limit — or twice the live state last rewritten, if that is more — the
+live state of every group is written to a new segment between a
+*begin* and an *end* record, synced, and the older segments removed;
+recovery starts at the newest segment that is whole, so a rewrite cut
+short, or older segments half removed, leave the state as it was.  A
+directory the store makes is synced into its parent.
+
+**Snapshots**: the caller persists its state machine's snapshot at an
+applied index and hands it to `Raft::compact`, which drops the log up
+to it.  A leader whose member needs entries it no longer holds sends
+the snapshot instead (one at a time, as a probe).  The member ignores
+it if it committed as far, takes it as a commit if its log holds the
+snapshot's last entry (the log matching property: then everything
+before matches), and otherwise installs it in place of its log —
+handed out as `Ready::snapshot`, persisted and installed in the state
+machine before anything after it.
+
 **The simulator** (`nucleus_raft::sim`) runs nodes as state machines
 driven by one loop, every event at a simulated time — FoundationDB's
 and TigerBeetle's way (their documentation) — not threads the OS
 schedules: each node's clock ticks a little fast or slow (within 5 %),
 messages arrive after a random delay (so out of order), are lost,
 duplicated, cut on one link or both ways, nodes are cut off,
-partitioned, paused, and crashed — started again from what they
-persisted.  All of it from one seed: a failure is replayed by its seed
+partitioned, paused, and crashed.  Each node persists through a
+`LogStore` on its own simulated file system (§M2's `SimFs`): a crash
+loses what was not synced — all of it, or torn by sectors, as the seed
+says — and may strike at any of a disk's next operations, inside a
+sync, a segment's rewrite or a recovery; writes and syncs fail now and
+then (the node stops then, as at a crash: a failed sync forgets its
+writes).  A node starts again from what its disk holds — its snapshot,
+hard state and log.  Snapshots are taken every 5, 20 or 100 applied
+entries or never, segments rewritten past 2 KB, 20 KB or never, by the
+seed.  All of it from one seed: a failure is replayed by its seed
 (`NUCLEUS_SEED`).  After every event its checker asserts one leader a
 term (election safety), a new leader holding every committed entry
 (leader completeness), every node's committed and applied entries one
@@ -2338,7 +2373,17 @@ term's entry committed by counting (Figure 8: by the simulator once
 appends of one entry let a leader's match stop at an older term's entry,
 and by a direct test), a follower committing past what it shares (a
 direct test), a repeated append truncating.  An equivalent mutant: a
-late refusal taken (slower, not wrong).
+late refusal taken (slower, not wrong).  Storage and snapshots (R2):
+1,000 seeds in 4 s (release); 10,000 commit 3.8 M commands through
+132,000 crashes, 589,000 snapshots, 84,000 installed and 365,000
+segments rewritten, in 43 s.  Mutants killed: a ready's sync skipped, a
+rewrite's segment not synced, a new directory not synced into its parent
+(by `store::tests`), checksums ignored at recovery, a snapshot taken as a
+commit without its term's check, an older snapshot installed over a
+committed log, an install keeping a conflicting log, and a torn tail not
+cut off at recovery (survived the simulator — its leftovers come back
+only when the next write ends exactly at a sound record among them — and
+killed by a direct test).
 
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
@@ -11557,6 +11602,11 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-04 — Raft durability (§M19 R2, §6.7):** `LogStore`, every
+  group of a node in one checksummed append-only log, one write and one
+  sync a round; segments rewritten whole; snapshots and log compaction,
+  a snapshot sent to a member behind; the simulator's nodes on their own
+  simulated disks, crashing at any operation.
 - **2026-12-04 — Raft (§M19 R1, §6.7):** `nucleus-raft`, the protocol as
   a pure state machine (pre-vote, CheckQuorum, a `Ready` persisted before
   its messages go), and a deterministic simulator of nodes — delays,

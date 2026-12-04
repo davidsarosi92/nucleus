@@ -16,12 +16,15 @@
 //! for an election timeout steps down, and a member that heard a leader
 //! within one ignores votes (the leader is still in its lease).
 
+mod codec;
 mod core;
 mod log;
 pub mod sim;
+mod store;
 
 pub use crate::core::{Config, HardState, NotLeader, Raft, Ready, Role};
 pub use crate::log::Log;
+pub use crate::store::{GroupState, LogStore};
 
 /// A member of a group.
 pub type NodeId = u64;
@@ -39,6 +42,18 @@ pub struct Entry {
     pub index: Index,
     /// What it holds.
     pub kind: Kind,
+}
+
+/// A state machine's state at a point of the log: it stands for every
+/// entry up to `index`, which a log may then drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The last entry it includes.
+    pub index: Index,
+    /// That entry's term.
+    pub term: Term,
+    /// The state, as the state machine writes it.
+    pub data: std::sync::Arc<Vec<u8>>,
 }
 
 /// What an entry holds.
@@ -122,6 +137,12 @@ pub enum Body {
     Heartbeat {
         #[allow(missing_docs)]
         commit: Index,
+    },
+    /// The leader's snapshot, for a member that needs entries it no longer
+    /// holds; answered as an append taken up to its index.
+    Snapshot {
+        #[allow(missing_docs)]
+        snapshot: Snapshot,
     },
     /// The member's last index.
     HeartbeatResp {
