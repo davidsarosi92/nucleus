@@ -11,7 +11,7 @@ use std::sync::Arc;
 use nucleus_kv::{Database, Kv, KvTxn, Options, TxnOptions};
 use nucleus_platform::sim::SimPlatform;
 use nucleus_platform::{Rng, SplitMix64};
-use nucleus_range::{Balanced, Descriptor, Ranged, Sizes};
+use nucleus_range::{Balanced, Descriptor, LoadRules, Ranged, Sizes};
 
 fn db() -> Arc<dyn Kv> {
     Arc::new(Database::open_in_memory(Options::default()).unwrap())
@@ -324,7 +324,7 @@ fn splits_and_merges_survive_a_crash_at_any_io_point() {
 fn balance_until_still(s: &nucleus_range::RangeStore, sizes: Sizes) -> (u64, u64) {
     let (mut splits, mut merges) = (0, 0);
     for _ in 0..60 {
-        let b = s.balance(sizes).unwrap();
+        let b = s.balance(sizes, LoadRules::OFF).unwrap();
         s.check().unwrap();
         if b == Balanced::default() {
             return (splits, merges);
@@ -379,7 +379,11 @@ fn ranges_split_and_merge_by_size() {
         "{splits} splits, {count} ranges"
     );
     sized_as_asked(s, sizes);
-    assert_eq!(s.balance(sizes).unwrap(), Balanced::default(), "settled");
+    assert_eq!(
+        s.balance(sizes, LoadRules::OFF).unwrap(),
+        Balanced::default(),
+        "settled"
+    );
     let t = r.begin(TxnOptions::read_only()).unwrap();
     let keys = user(all(t.as_ref(), Bound::Unbounded, Bound::Unbounded));
     assert_eq!(keys.len() as u64, n);
@@ -429,7 +433,10 @@ fn a_small_range_is_not_merged_into_a_large_one() {
         sized[0] < sizes.merge && sized[1] < sizes.split && sized[1] > sizes.merged,
         "{sized:?}"
     );
-    assert_eq!(s.balance(sizes).unwrap(), Balanced::default());
+    assert_eq!(
+        s.balance(sizes, LoadRules::OFF).unwrap(),
+        Balanced::default()
+    );
     assert_eq!(s.ranges().len(), 2);
 }
 
@@ -439,7 +446,13 @@ fn a_small_range_is_not_merged_into_a_large_one() {
 fn the_background_size_check_loses_nothing() {
     let r = Arc::new(Ranged::new(db()).unwrap());
     let sizes = Sizes::split_past(16 << 10);
-    let b = r.balance_every(sizes, std::time::Duration::from_millis(1));
+    // Load splits too, at a low threshold, their holds short.
+    let load = LoadRules {
+        per_second: 2000.0,
+        parts: 4,
+        hold: std::time::Duration::from_millis(20),
+    };
+    let b = r.balance_every(sizes, load, std::time::Duration::from_millis(1));
     let writers: Vec<_> = (0..3u64)
         .map(|w| {
             let r = Arc::clone(&r);

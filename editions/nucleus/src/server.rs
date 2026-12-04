@@ -57,6 +57,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut ranges = false;
     let mut range_sizes = nucleus_range::Sizes::DEFAULT;
     let mut range_check = std::time::Duration::from_secs(10);
+    let mut range_load = nucleus_range::LoadRules::DEFAULT;
     let mut secrets_key = None::<String>;
     let mut subject_keys = None::<String>;
     let mut key_options = crate::keys::KeyOptions::default();
@@ -148,6 +149,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     return Err(format!("--range-split {v}: above 0"));
                 }
                 range_sizes = nucleus_range::Sizes::split_past(n as u64);
+            }
+            "--range-load" => {
+                let v = rest.next().ok_or("--range-load needs requests a second")?;
+                range_load.per_second = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .ok_or_else(|| format!("--range-load {v}: requests a second, 0 for none"))?;
             }
             "--range-check" => {
                 let v = rest.next().ok_or("--range-check needs a duration")?;
@@ -784,14 +793,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let kv: Arc<dyn Kv> = Arc::new(db);
     // The keyspace cut into ranges (PLAN.md §M18): every read and write
     // routed.
-    // The ranges split and merged by size in the background (S3) while
-    // the server runs.
+    // The ranges split and merged by size (S3) and load (S4) in the
+    // background while the server runs.
     let mut _balancer = None;
     let kv: Arc<dyn Kv> = if ranges {
         let r = nucleus_range::Ranged::new(kv)
             .map_err(|e| e.to_string())?
             .with_layout(nucleus_sql::ranges::layout());
-        _balancer = Some(r.balance_every(range_sizes, range_check));
+        _balancer = Some(r.balance_every(range_sizes, range_load, range_check));
         Arc::new(r)
     } else {
         kv

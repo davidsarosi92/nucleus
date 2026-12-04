@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Instant;
 
 use nucleus_kv::{Error, KeyLayout, Kv, KvTxn, Result, TxnOptions, prefix_end};
 
 use crate::desc::{self, Descriptor};
+use crate::load::{Load, LoadRules, Verdict};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -20,16 +22,18 @@ fn storage(msg: impl Into<String>) -> Error {
     Error::Storage(msg.into().into())
 }
 
-/// The ranges as they are, keyed by end key ([`desc::end_order`]).
+/// The ranges as they are, keyed by end key ([`desc::end_order`]); by id
+/// each with its load, counted afresh from each change.
 #[derive(Default)]
 struct Map {
     by_end: BTreeMap<Vec<u8>, Arc<Descriptor>>,
-    by_id: BTreeMap<u64, Arc<Descriptor>>,
+    by_id: BTreeMap<u64, (Arc<Descriptor>, Arc<Load>)>,
 }
 
 impl Map {
     fn insert(&mut self, d: Arc<Descriptor>) {
-        self.by_id.insert(d.id, Arc::clone(&d));
+        self.by_id
+            .insert(d.id, (Arc::clone(&d), Arc::new(Load::default())));
         self.by_end.insert(d.order(), d);
     }
 
@@ -56,6 +60,9 @@ pub struct RangeStore {
     made: [AtomicU64; 2],
     /// Where a range may end, as the layer above says (none: anywhere).
     layout: RwLock<Option<Arc<dyn KeyLayout>>>,
+    /// Ranges a load split made, kept from merges until then (in memory:
+    /// a restart lets them merge).
+    held: Mutex<BTreeMap<u64, Instant>>,
 }
 
 /// A request's range, refused: the range holding its key now.
@@ -101,15 +108,32 @@ impl Default for Sizes {
 /// What a pass of [`RangeStore::balance`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Balanced {
-    /// Ranges split.
+    /// Ranges split, by size or by load.
     pub splits: u64,
+    /// Of them, by load.
+    pub load_splits: u64,
+    /// Hot ranges a load split would not spread (one direction, requests
+    /// crossing every cut, one key holding the load) ...
+    pub refused: u64,
+    /// ... and why, the last of them.
+    pub refusal: Option<&'static str>,
     /// Ranges merged into the one before.
     pub merges: u64,
+}
+
+impl Balanced {
+    /// Whether it changed the ranges.
+    pub fn changed(&self) -> bool {
+        self.splits + self.merges > 0
+    }
 }
 
 impl std::ops::AddAssign for Balanced {
     fn add_assign(&mut self, o: Self) {
         self.splits += o.splits;
+        self.load_splits += o.load_splits;
+        self.refused += o.refused;
+        self.refusal = o.refusal.or(self.refusal);
         self.merges += o.merges;
     }
 }
@@ -156,6 +180,7 @@ impl RangeStore {
             changing: Mutex::new(()),
             made: [AtomicU64::new(0), AtomicU64::new(0)],
             layout: RwLock::new(None),
+            held: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -198,14 +223,74 @@ impl RangeStore {
     }
 
     /// A range server's check: range `id` at `generation` still is (its
-    /// keys unchanged); else the range now holding `key`.
+    /// keys unchanged) — the request counted in its load; else the range
+    /// now holding `key`.
     pub fn serve(&self, id: u64, generation: u64, key: &[u8]) -> std::result::Result<(), Mismatch> {
+        self.serve_request(id, generation, key, None)
+    }
+
+    /// [`serve`](Self::serve) for a scan from `key` to `end` (`None`: on
+    /// past the range's end), which a load split weighs as crossing the
+    /// cuts inside it.
+    pub fn serve_scan(
+        &self,
+        id: u64,
+        generation: u64,
+        key: &[u8],
+        end: Option<&[u8]>,
+    ) -> std::result::Result<(), Mismatch> {
+        self.serve_request(id, generation, key, Some(end))
+    }
+
+    fn serve_request(
+        &self,
+        id: u64,
+        generation: u64,
+        key: &[u8],
+        span: Option<Option<&[u8]>>,
+    ) -> std::result::Result<(), Mismatch> {
         let m = self.map.read().unwrap_or_else(|e| e.into_inner());
         match m.by_id.get(&id) {
-            Some(d) if d.generation == generation => Ok(()),
+            Some((d, load)) if d.generation == generation => {
+                load.note(key, span);
+                Ok(())
+            }
             _ => Err(Mismatch(Arc::clone(
                 m.holding(key).expect("the ranges cover every key"),
             ))),
+        }
+    }
+
+    /// Range `id`'s requests a second at the last pass of the check
+    /// (`None`: no such range).
+    pub fn load(&self, id: u64) -> Option<f64> {
+        let m = self.map.read().unwrap_or_else(|e| e.into_inner());
+        m.by_id.get(&id).map(|(_, l)| l.rate())
+    }
+
+    fn load_of(&self, id: u64) -> Option<Arc<Load>> {
+        let m = self.map.read().unwrap_or_else(|e| e.into_inner());
+        m.by_id.get(&id).map(|(_, l)| Arc::clone(l))
+    }
+
+    /// Ranges `ids`, just made, counted from `now` ([`Load::begin`]).
+    fn begun(&self, ids: &[u64], now: Instant, hot: bool) {
+        for &id in ids {
+            if let Some(l) = self.load_of(id) {
+                l.begin(now, hot);
+            }
+        }
+    }
+
+    fn is_held(&self, id: u64, now: Instant) -> bool {
+        let mut h = lock(&self.held);
+        match h.get(&id) {
+            Some(&until) if until > now => true,
+            Some(_) => {
+                h.remove(&id);
+                false
+            }
+            None => false,
         }
     }
 
@@ -362,26 +447,67 @@ impl RangeStore {
         t.approx_bytes(&d.start, d.end.as_deref())
     }
 
-    /// One pass of the periodic size check (PLAN.md §M18 S3; TiKV's split
+    /// One pass of the periodic check (PLAN.md §M18 S3, S4; TiKV's split
     /// checker and PD's merges, FoundationDB's data distributor): each
-    /// range past `sizes.split` split once ([`split_key`](Self::split_key)
-    /// says where), then from the first range on, one below `sizes.merge`
-    /// merged with the next while the two hold under `sizes.merged` —
-    /// across a table's start too (small tables share a range), never
-    /// across a forced or sticky one.  Sizes are estimates read from the
-    /// store's indexes; nothing is counted on a commit.  A replica's
-    /// ranges are its primary's to change: nothing.
-    pub fn balance(&self, sizes: Sizes) -> Result<Balanced> {
+    /// range's load taken — one hot two passes in a row split where its
+    /// sample says, in up to `load.parts` parts, which are kept from
+    /// merges for `load.hold` — else one past `sizes.split` split once by
+    /// size ([`split_key`](Self::split_key) says where); then from the
+    /// first range on, one below `sizes.merge` merged with the next while
+    /// the two hold under `sizes.merged` and serve under half the load
+    /// threshold — across a table's start too (small tables share a
+    /// range), never across a forced or sticky one.  Sizes are estimates
+    /// read from the store's indexes, loads requests its servers counted;
+    /// nothing is added to a commit.  A replica's ranges are its
+    /// primary's to change: nothing.
+    pub fn balance(&self, sizes: Sizes, load: LoadRules) -> Result<Balanced> {
+        self.balance_at(sizes, load, Instant::now())
+    }
+
+    /// [`balance`](Self::balance) as at `now` (a test's clock): the load
+    /// rates are the requests counted since the last pass over the time
+    /// between them.
+    pub fn balance_at(&self, sizes: Sizes, load: LoadRules, now: Instant) -> Result<Balanced> {
         let mut done = Balanced::default();
         if self.is_replica() {
             return Ok(done);
         }
         for d in self.ranges() {
+            // Load first (PLAN.md §M18 S4): every range's rate is taken
+            // each pass, a hot one's split where its sample says.
+            if let Some(l) = self.load_of(d.id) {
+                match l.pass(now, &load, &d.start) {
+                    Verdict::Split(cuts) => {
+                        let mut made = false;
+                        for c in cuts {
+                            if let Some((left, right)) = self.split(&c, false)? {
+                                self.begun(&[left.id, right.id], now, true);
+                                let until = now + load.hold;
+                                let mut h = lock(&self.held);
+                                h.insert(left.id, until);
+                                h.insert(right.id, until);
+                                done.splits += 1;
+                                done.load_splits += 1;
+                                made = true;
+                            }
+                        }
+                        if made {
+                            continue;
+                        }
+                    }
+                    Verdict::Refused(why) => {
+                        done.refused += 1;
+                        done.refusal = Some(why);
+                    }
+                    Verdict::Cool | Verdict::Warm => {}
+                }
+            }
             if let Some(n) = self.size(&d)?
                 && n > sizes.split
                 && let Some(at) = self.split_key(&d)?
-                && self.split(&at, false)?.is_some()
+                && let Some((left, right)) = self.split(&at, false)?
             {
+                self.begun(&[left.id, right.id], now, false);
                 done.splits += 1;
             }
         }
@@ -392,13 +518,22 @@ impl RangeStore {
                 break;
             };
             let right = self.holding(&end);
+            // Cool enough together: under half the load threshold (the
+            // merged range is not split by load again at once).
+            let cool = !load.on()
+                || self.load(left.id).unwrap_or(0.0) + self.load(right.id).unwrap_or(0.0)
+                    < load.per_second / 2.0;
             let small = !right.forced
                 && !right.sticky
+                && cool
+                && !self.is_held(left.id, now)
+                && !self.is_held(right.id, now)
                 && match (self.size(&left)?, self.size(&right)?) {
                     (Some(l), Some(r)) => l < sizes.merge && l + r < sizes.merged,
                     _ => false,
                 };
-            if small && self.merge(&left.start, false)?.is_some() {
+            if small && let Some(m) = self.merge(&left.start, false)? {
+                self.begun(&[m.id], now, false);
                 done.merges += 1;
                 // The merged range may take its next neighbour too.
                 at.clone_from(&left.start);

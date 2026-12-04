@@ -11,7 +11,11 @@
   256MB) a range is split — at a table's start first — and below a
   quarter of it merged with the next while the two hold under half,
   checked every `--range-check` (default 10s); `nc_catalog.ranges.bytes`
-  says about how many bytes each holds.
+  says about how many bytes each holds.  A range serving more than
+  `--range-load` requests a second (default 2500) at two checks in a row
+  is split by load where its sampled requests are, in up to eight parts
+  at once — not for a sequential insert, scans crossing every cut, or
+  one hot key; `nc_catalog.ranges.load` says what each serves.
 - A cluster's vote weighs the epoch of the candidate's last commit
   before its timestamp (Raft's election restriction whole, PLAN.md
   §M17.5): a former primary with commits past the fork no longer refuses

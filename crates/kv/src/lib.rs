@@ -679,7 +679,7 @@ pub trait Kv: Send + Sync {
 }
 
 /// A range of a store cut into ranges ([`Kv::ranges`], PLAN.md §M18).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RangeInfo {
     /// Its id.
     pub id: u64,
@@ -696,6 +696,8 @@ pub struct RangeInfo {
     /// About how many bytes it holds ([`KvTxn::approx_bytes`]); `None`:
     /// the store cannot tell.
     pub bytes: Option<u64>,
+    /// The requests a second its server counted, at the last check.
+    pub load: Option<f64>,
 }
 
 /// How the layer above lays out its keys, for a store cut into ranges

@@ -2114,7 +2114,8 @@ split each on its own (`42809`); a database not cut into ranges refuses
 (`0A000`).  **`nc_catalog.ranges`** (`range_id`, `start_key`, `end_key`
 — `bytea`, the last one's end null —, `generation`, `sticky`, `forced`,
 `table_name` — the table its start lies in, `bytes` — about how many it
-holds): empty when the database is not cut into ranges.  The KV contract carries it: `Kv::ranges()`,
+holds, `load` — the requests a second its server counted at the last
+check): empty when the database is not cut into ranges.  The KV contract carries it: `Kv::ranges()`,
 `split_range(at)`, `unsplit_range(at)` (the local store: none, refused).
 
 **Sizes** (§M18 S3).  A range's size is estimated, not counted on a
@@ -2142,11 +2143,44 @@ defaults: split past 256 MiB, merge below 64 MiB into under 128 MiB —
 the gap between them keeps a merged range from splitting again.  A
 replica's pass does nothing (its primary's records rule).
 
+**Load** (§M18 S4).  A range's server counts the requests it serves —
+each key read or written, each piece of a scan — in counters striped
+over cache lines (threads serving one hot range do not share one), kept
+beside the descriptor and counted afresh from each split or merge.  Each
+check takes every range's rate (requests a second since the check
+before).  A range past `LoadRules::per_second` is *hot*: from then on one
+request in four is offered to a reservoir of 128 (Vitter's algorithm R)
+— a key, or a scan's span.  Hot at two checks in a row, it is split
+where the sample says: the distinct sampled keys weighted by their
+requests, a cut allowed only where at most a quarter of the requests
+cross it (CockroachDB's test of few requests crossing the new boundary),
+cut into up to `parts` parts — `⌈rate / threshold⌉` of them, not halved
+round after round — whose heaviest is as light as can be: exact
+**chains-on-chains partitioning** (Pınar and Aykanat, JPDC 2004: a binary
+search over the bottleneck, each tried by a greedy probe cutting each part
+as late as allowed).  Refused, with the reason in the check's result:
+one direction (more than 80 % of the offers a new highest or lowest key —
+a sequential insert, which a split moves along), requests crossing every
+cut (scans of the whole range: each part's load counts every request
+that touches it), one key holding nine tenths of the load (a key at less
+than that ends in a part of its own, as Spanner isolates a hot row).  A
+load split's parts count as hot from the split on, so a part still hot
+is split again at the next check, and are kept from merges for
+`hold`; ranges merge only when together they serve under half the
+threshold.  Defaults (`LoadRules::DEFAULT`): 2,500 requests a second
+(CockroachDB's `load_qps_threshold`), 8 parts, held 5 minutes
+(its `by_load_merge_delay`); the hold is in memory (a restart lets them
+merge).  Measured (`crates/range/tests/load.rs`, 80 % of the reads on a
+tenth of 10,000 keys, a test clock, five seeds): at 8× the threshold `k`
+parts settle in 5.4 checks against halving's 8.0, at 32× in 11.0 against
+13.8, as many ranges in the end.
+
 **The server**: `nucleus server --ranges` cuts its database into ranges
 (its branches too) with the SQL layer's layout, and runs the size check
 in the background (`Ranged::balance_every`, a thread, a pass over every
 branch of the database open in the process): `--range-split <size>`
-(default `256MB`; merges below a quarter of it into under half) every
+(default `256MB`; merges below a quarter of it into under half), by load
+past `--range-load <requests/s>` (default `2500`, `0` none) every
 `--range-check <duration>` (default `10s`).  Without `--ranges` the store
 is the local one, unchanged.  A replica keeps its ranges in memory, as
 loaded.  On TPC-H SF1's column tables (1.2 GB estimated) a first pass
@@ -2174,6 +2208,17 @@ splitting in the background.  Mutants, all killed: splits blind to
 tables, merges past `merged`, overflow chains not counted, the thinned
 level not scaled back, the memtable's sampled rest not counted, a run's
 blocks counted from its first.
+
+**Load tests.**  Chains-on-chains against brute force (3,000 random
+weight sequences with forbidden cuts); a hot range split where its load
+is, until no range is hot, `k` parts against halving; a sequential
+insert, scans of the whole range and one hot key left whole, each with
+its reason; a load split's parts held from merges, then merged once cool
+and the hold over; a part still hot split again at the next check; the
+rates requests a second; in SQL, reads on 500 of a table's rows cutting
+it among them.  Mutants killed: spans counted as points, no direction
+test, no hold, the greedy probe cutting early, rates not per second, no
+counting, a split's parts not taken as hot.
 
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
@@ -11392,13 +11437,15 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
-- **2026-12-04 — ranges (§M18 S1–S3, §6.6):** the keyspace cut into
+- **2026-12-04 — ranges (§M18 S1–S4, §6.6):** the keyspace cut into
   logical ranges, descriptors as keys, a ranged `Kv` with its router;
   where a range may end (`KeyLayout`: units, forced boundaries),
   `ALTER TABLE … SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`; sizes
   estimated from the store's indexes (`approx_bytes`) and splits (tables
-  first) and merges by size in the background; `nucleus server --ranges`
-  (`--range-split`, `--range-check`).
+  first) and merges by size in the background; load splits — requests
+  counted by each range's server, sampled while hot, cut into `k` parts
+  at once by chains-on-chains partitioning; `nucleus server --ranges`
+  (`--range-split`, `--range-load`, `--range-check`).
 - **2026-12-02 — failover fixes (issue #29):** a vote given, and
   standing oneself, count as hearing a primary for a lease, so a member
   just elected is not replaced at once; a promoted replica takes writes

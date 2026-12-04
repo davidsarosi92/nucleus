@@ -295,7 +295,12 @@ fn size_splits_keep_tables_apart_and_small_tables_together() {
     run(&mut s, "INSERT INTO z VALUES (1), (2)");
     let sizes = nucleus_range::Sizes::split_past(256 << 10);
     let mut passes = 0;
-    while r.store().balance(sizes).unwrap() != nucleus_range::Balanced::default() {
+    while r
+        .store()
+        .balance(sizes, nucleus_range::LoadRules::OFF)
+        .unwrap()
+        != nucleus_range::Balanced::default()
+    {
         r.store().check().unwrap();
         passes += 1;
         assert!(passes < 40, "never settles");
@@ -344,5 +349,64 @@ fn size_splits_keep_tables_apart_and_small_tables_together() {
     assert_eq!(
         texts(&mut s, "SELECT count(*), sum(length(v)) FROM big"),
         ["20000 1280000"]
+    );
+}
+
+/// §M18 S4: reads on a few of a table's rows split its range by load,
+/// the cuts among those rows (each range starting at a row's key), and
+/// `nc_catalog.ranges.load` says what each serves.
+#[test]
+fn hot_rows_split_their_table_by_load() {
+    let r = ranged();
+    let mut s = Session::new(Arc::clone(&r) as Arc<dyn Kv>);
+    run(&mut s, "CREATE TABLE t (k int PRIMARY KEY, v text)");
+    run(
+        &mut s,
+        "INSERT INTO t SELECT g, repeat('x', 100) FROM generate_series(1, 10000) g",
+    );
+    let rules = nucleus_range::LoadRules {
+        per_second: 500.0,
+        parts: 8,
+        hold: std::time::Duration::from_secs(300),
+    };
+    let no_sizes = nucleus_range::Sizes {
+        split: u64::MAX,
+        merge: 0,
+        merged: 0,
+    };
+    let t0 = std::time::Instant::now();
+    let mut splits = 0;
+    for sec in 1..=4u64 {
+        // A "second": 4000 reads of rows 4000 to 4499.
+        for i in 0..4000u64 {
+            let k = 4000 + (i * 37) % 500;
+            assert_eq!(
+                texts(&mut s, &format!("SELECT length(v) FROM t WHERE k = {k}")),
+                ["100"]
+            );
+        }
+        let b = r
+            .store()
+            .balance_at(no_sizes, rules, t0 + std::time::Duration::from_secs(sec))
+            .unwrap();
+        r.store().check().unwrap();
+        splits += b.load_splits;
+    }
+    assert!(splits >= 2, "{splits} load splits");
+    // The cuts inside t: between rows 4000 and 4499.
+    let cuts = texts(
+        &mut s,
+        "SELECT count(*) FROM nc_catalog.ranges WHERE table_name = 't' AND length(start_key) > 5",
+    );
+    let n: u64 = cuts[0].parse().unwrap();
+    assert!(n >= 2, "{n} ranges start inside t");
+    let row = texts(
+        &mut s,
+        "SELECT count(*) FILTER (WHERE load IS NULL), max(load) > 0 FROM nc_catalog.ranges",
+    );
+    assert_eq!(row, ["0 t"]);
+    assert_eq!(
+        texts(&mut s, "SELECT count(*), sum(k) FROM t"),
+        ["10000 50005000"]
     );
 }

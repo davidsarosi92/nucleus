@@ -18,6 +18,7 @@
 //! intents and transaction records replace that when ranges live apart.
 
 pub mod desc;
+mod load;
 mod store;
 
 use std::collections::BTreeMap;
@@ -32,6 +33,7 @@ use nucleus_kv::{
 use nucleus_platform::{Rng, SplitMix64};
 
 pub use desc::Descriptor;
+pub use load::{LoadRules, bottleneck_cuts};
 pub use store::{Balanced, Mismatch, RangeStore, Sizes};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -78,7 +80,13 @@ pub struct Balancer {
 }
 
 impl Balancer {
-    fn start(instance: u64, own: Weak<RangeStore>, sizes: Sizes, every: Duration) -> Self {
+    fn start(
+        instance: u64,
+        own: Weak<RangeStore>,
+        sizes: Sizes,
+        load: LoadRules,
+        every: Duration,
+    ) -> Self {
         let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let s = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
@@ -100,7 +108,7 @@ impl Balancer {
                         stores_of(instance)
                     };
                     for st in stores {
-                        if let Err(e) = st.balance(sizes) {
+                        if let Err(e) = st.balance(sizes, load) {
                             eprintln!("nucleus: the ranges' size check: {e}");
                         }
                     }
@@ -162,6 +170,16 @@ impl Router {
     /// The range holding `key`, as its server agrees: looked up when not
     /// cached, cut again when refused.
     pub fn route(&self, key: &[u8]) -> Arc<Descriptor> {
+        self.route_request(key, None)
+    }
+
+    /// [`route`](Self::route) for a scan from `key` to `end` (`None`: no
+    /// end), so its server counts it as one.
+    pub fn route_scan(&self, key: &[u8], end: Option<&[u8]>) -> Arc<Descriptor> {
+        self.route_request(key, Some(end))
+    }
+
+    fn route_request(&self, key: &[u8], span: Option<Option<&[u8]>>) -> Arc<Descriptor> {
         let mut d = match self.cached(key) {
             Some(d) => d,
             None => {
@@ -171,7 +189,11 @@ impl Router {
             }
         };
         loop {
-            match self.store.serve(d.id, d.generation, key) {
+            let served = match span {
+                None => self.store.serve(d.id, d.generation, key),
+                Some(end) => self.store.serve_scan(d.id, d.generation, key, end),
+            };
+            match served {
                 Ok(()) => return d,
                 Err(Mismatch(now)) => {
                     self.refused
@@ -244,13 +266,15 @@ impl Ranged {
         self
     }
 
-    /// Splits and merges its database's ranges by size from now on, a
-    /// pass every `every` ([`Balancer`]) until the handle is dropped.
-    pub fn balance_every(&self, sizes: Sizes, every: Duration) -> Balancer {
+    /// Splits and merges its database's ranges by size and load from now
+    /// on, a pass every `every` ([`Balancer`]) until the handle is
+    /// dropped.
+    pub fn balance_every(&self, sizes: Sizes, load: LoadRules, every: Duration) -> Balancer {
         Balancer::start(
             self.inner.instance(),
             Arc::downgrade(self.store()),
             sizes,
+            load,
             every,
         )
     }
@@ -433,6 +457,7 @@ impl Kv for Ranged {
                     sticky: d.sticky,
                     forced: d.forced,
                     bytes: self.store().size(d).ok().flatten(),
+                    load: self.store().load(d.id),
                 })
                 .collect(),
         ))
@@ -524,7 +549,11 @@ impl Pieces<'_> {
             (Bound::Excluded(s), Bound::Excluded(e)) if s >= e => return None,
             _ => {}
         }
-        let d = self.txn.router.route(at);
+        let scan_end = match &self.end {
+            Bound::Included(k) | Bound::Excluded(k) => Some(k.as_slice()),
+            Bound::Unbounded => None,
+        };
+        let d = self.txn.router.route_scan(at, scan_end);
         let (end, rest) = match (&d.end, &self.end) {
             (None, e) => (e.clone(), None),
             (Some(de), Bound::Unbounded) => (Bound::Excluded(de.clone()), Some(de.clone())),

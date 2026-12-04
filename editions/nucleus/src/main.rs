@@ -88,7 +88,8 @@ usage:
                      [--sync ordered|full] [--wal minimal|full] [--cache <size>]
                      [--index-cache <size>] [--secrets-key <file>] [--subject-keys <file>]
                      [--history <duration>] [--ranges [--range-split <size>]
-                      [--range-check <duration>]] [--backup-key <file>]
+                      [--range-load <requests/s>] [--range-check <duration>]]
+                     [--backup-key <file>]
                      [--root-key <file> | --root-key-env <var> | --root-passphrase-env <var>
                       | --root-kms <scheme>:<key>]
                      [--old-key-files remove|keep|manual] [--encrypt-backups yes|no]
@@ -192,7 +193,9 @@ usage:
                                     distributed layer's first step), each
                                     split past --range-split bytes
                                     (default 256MB), merged below a quarter
-                                    of it, checked each --range-check
+                                    of it, split by load past --range-load
+                                    requests a second (default 2500; 0
+                                    none), checked each --range-check
                                     (default 10s);
                                     --backup-to backs up
                                     each --backup-every (1d, 6h) to a

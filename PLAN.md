@@ -308,7 +308,7 @@ are marked ✅.
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
-| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`) |
+| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`) |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
@@ -17693,6 +17693,46 @@ A distributed implementation of the KV contract.  F1/F2 code is unchanged.
       thinned level not scaled, the memtable's sampled rest dropped, a
       run's blocks counted from its first.
     - Not yet: load (S4); the size check's cost measured under load (S5).
+
+    **S4 ✅ (2026-12-04).**  As built (DOCS §6.6, `nucleus_range::load`):
+    - Counted by the range's server (`RangeStore::serve`, `serve_scan` for
+      a scan's piece with its span): one counter striped over 8 cache
+      lines, beside the descriptor, fresh at each split or merge.  Bytes
+      read and written, in the study's list, are not counted: the server's
+      check sees keys, not values — requests alone, as CockroachDB's QPS.
+    - Each check (S3's pass, now `balance(sizes, load)`) takes each
+      range's rate.  Hot past `LoadRules::per_second`: one request in four
+      offered to a reservoir of 128 (algorithm R).  Hot two checks in a
+      row: `decide` — distinct sampled keys weighted, cuts allowed where at
+      most a quarter of the requests cross, `⌈rate / threshold⌉` parts (at
+      most `parts`) by exact chains-on-chains (`bottleneck_cuts`: binary
+      search over the bottleneck, greedy probe cutting as late as
+      allowed; checked against brute force on 3,000 sequences).
+    - Refusals: one direction (> 80 % of the offers a new high or low);
+      the load as served — each request in every part it touches — still
+      ≥ 90 % in one part: "the requests cross every cut" or "one key holds
+      the load".  The first version weighed a scan at its start key only:
+      the scan test split off the scans' first keys, every part still
+      serving every scan — so each part's load is counted as served.
+    - A load split's parts begin hot and sampled (`Load::begin`): without
+      it a part had a blind first check (no rate yet) and was split two
+      checks later than it could be; held from merges for `hold` (in
+      memory); merges also need the two under half the threshold.
+    - `k` parts against halving, measured (80 % of the reads on a tenth of
+      10,000 keys, a test clock, five seeds, checks until two in a row
+      change nothing and none is hot): 8× the threshold — `k` 5.4 checks,
+      11.4 ranges; halving 8.0 checks, 12.2 ranges; 32× — `k` 11.0 checks,
+      47.6 ranges; halving 13.8, 47.8.  So `k` at once (up to 8) is kept:
+      two to three checks sooner (20 to 30 s at the default check), as
+      many ranges.  The rest of the gap is the sample: 128 requests over
+      8 parts is 16 a part, so parts land near the threshold and some
+      split again.
+    - `nucleus server --range-load <requests/s>` (2500; 0 none);
+      `nc_catalog.ranges.load`.
+    - Tests and mutants: DOCS §6.6.  An equivalent mutant left: the
+      explicit "hot two checks" test, implied by sampling being armed at
+      the first.
+    - Not yet: the router's and the counters' cost measured (S5).
 
 **Done when:** every SQL and document suite passes through the ranged KV
 with ranges small enough to split each table many times; splits and
