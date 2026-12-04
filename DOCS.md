@@ -31,6 +31,7 @@
 | `crates/storage` | `nucleus-storage` | page format, pager, buffer pool, B+tree, WAL, store, engines behind it (§4.6) | §M1–§M4 ✅, §M14.28 L1 |
 | `crates/txn` | `nucleus-txn` | MVCC, snapshot isolation, GC | §M5 ✅ |
 | `crates/kv` | `nucleus-kv` | the KV contract and the local `Database` | §M6 ✅ |
+| `crates/range` | `nucleus-range` | the keyspace cut into ranges: descriptors, the router, splits and merges — a KV implementation over the local one (§6.6) | §M18 |
 | `crates/kernels` | `nucleus-kernels` | the vectorized executor's batch kernels, compiled per CPU level and chosen at run time; a neural network's forward pass (f32 matrix product, GELU, softmax, layer normalization) | §M14.20, §M14.22 |
 | `crates/sql` | `nucleus-sql` | types, encodings, catalog (`nc_catalog`), parser, binder, optimizer, executor, sessions; the extension API (`ext`) | §M7–§M14.5, §M14.19 |
 | `crates/wire` | `nucleus-wire` | the nucleus protocol's wire format, for both ends: versions, message kinds, value tags, frames, values, the columnar layout (§10) | §M14.20 W8 |
@@ -2034,6 +2035,59 @@ without JSON (`406`).  The tools offered: `--mcp-allow-writes`,
 (resource metadata) is not served.  Checked with the official
 TypeScript SDK's Streamable HTTP client.
 
+### 6.6 Ranges (`nucleus-range`, §M18)
+
+The keyspace cut into **ranges** — the unit §F3 replicates and places
+(PLAN.md D26).  On one node they are logical: a range is a span of keys
+and its descriptor, its keys stay in the one store, and a split or a
+merge is a transaction over descriptors that moves nothing.
+
+**Descriptors are keys** (principle 8, DOCS §8.2): `00 26 02 01 <end>`
+holds the range ending at `<end>` (`00 26 02 02` the last one) — keyed
+by end key, as CockroachDB's meta2 records and Bigtable's METADATA rows,
+so the first record after `01 <key>` names the range holding `key`.  A
+descriptor holds its id, start and end, a *generation* raised by every
+split and merge (TiKV's region epoch), and whether its start was set by
+hand (sticky).  A new database has one range, `[ , )`, id 1.  Being
+keys, the descriptors are copied with a branch (it begins with its
+parent's ranges and splits on its own) and by a backup, and replicated.
+
+**`RangeStore`** — one per open branch in a process — holds the ranges
+as they are, loaded from their records, and makes the changes: `split
+(at, sticky)` (the left keeps its id, the right takes the next one, both
+a generation on; at a range's start it does nothing but set sticky) and
+`merge(key, force)` (the range holding `key` consumes the next, keeping
+its id, a generation past both; a sticky start stays unless forced) —
+each one transaction over the records, made in memory once it
+committed.  `serve(id, generation, key)` is a range server's check: a
+request cut for that range at that generation runs; any other is
+refused with the range holding its key now.
+
+**`Ranged`** is a `Kv` over the local one (principle 12): its
+transactions route every read and write through the **router** — a
+location cache in front of the servers, filled by lookups, corrected by
+each refusal (the refused part cut again; CockroachDB's `DistSender`,
+TiKV's region cache).  A scan, chunked or not, a `first`, a range's
+validation are cut at each range's end and go on in the next, looked up
+as it is reached; each part runs within its range's keys alone, as its
+server would hold them once ranges live apart (a router that did not go
+on loses rows: what the tests see).  The parts run on the store's one
+transaction, so commits stay atomic across ranges as the store's are
+(§M21 replaces this when ranges live apart).  Parallel scans' workers
+read the store's snapshot directly (cutting their work by range is
+§M22's).
+
+**Tests.** The ranged KV against the store under random reads, writes,
+scans (bounds of every kind, chunked, seeks across ranges) and
+`get_many`, ranges split and merged at random between operations —
+inside transactions, so their caches go stale; a stale cache refused
+and corrected; ranges across a reopen and in a branch.  Every
+sqllogictest script also runs through it with **changing ranges**
+(`Ranged::with_chaos`): after about a third of the commits a split at a
+key the commit wrote, after a tenth a merge — 462 splits, 201 merges and
+585 parts refused and cut again over the scripts, every answer the
+same.
+
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
 `nucleus-dos-settings`: `Layer` (`machine`, `user/<uid>`), `Settings` over
@@ -2429,6 +2483,8 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 25 00` | a replica's position in its primary's log, in each commit it applies: version, restart LSN, commit, slot (§9, §M17.5) |
 | `00 25 01` | the database's epochs: version, then each epoch after the first and the last commit before it (§9 "Failover", §M17.5 R4) |
 | `00 25 02` | the database's identity: 8 random bytes, made when a primary first serves replicas (§9 "Failover", §M17.5 R4b) |
+| `00 26 00` | the next range id (`u64`) (§6.6, §M18) |
+| `00 26 02 01 <end>`, `00 26 02 02` | a range's descriptor, keyed by its end key (`02`: the last range): version, id, generation, sticky, start, end (§6.6) |
 | `01 <table id> 00000000 <pk>` | the row |
 | `01 <table id> <index id> <index values> [<pk>]` | index entry → encoded pk |
 | `01 <table id> FFFFFFFF <pk> <column u16> <chunk u32>` | a chunk of a value stored out of line |

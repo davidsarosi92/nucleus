@@ -18,6 +18,8 @@ regex.workspace = true
 # Path only: the test kit depends on this crate, so a published copy
 # leaves the dev-dependency (and the tests that use it) out.
 nucleus-testkit = { path = "../testkit" }
+# The suites run through the ranged KV too (PLAN.md §M18).
+nucleus-range = { path = "../range" }
 # Without fork and timeout (subprocesses): the tests run on WebAssembly too.
 proptest = { version = "1.12.0", default-features = false, features = ["std", "bit-set"] }
 

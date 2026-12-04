@@ -1,0 +1,14 @@
+[package]
+name = "nucleus-range"
+description = "nucleus's keyspace cut into ranges: descriptors, a router, splits and merges (PLAN.md §M18)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nucleus-kv.workspace = true
+nucleus-platform.workspace = true
+
+[lints]
+workspace = true

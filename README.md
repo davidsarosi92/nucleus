@@ -44,6 +44,11 @@ inside a program, a browser page or a phone app.
   encrypted backups with point-in-time restore, and encryption at rest
   with KMS or HSM keys.  Also Prometheus metrics, SCRAM, TLS, OIDC and
   LDAP logins, and a hash-chained audit log.
+- **Replicas and failover**: read replicas, synchronous or not, that
+  follow every branch; automatic failover by election (a witness may
+  vote) without losing a confirmed commit; drivers that find the new
+  primary on their own; `nucleus cluster status`, health checks and
+  alert rules.
 - **Everywhere**: a server, an embedded library (Python, JavaScript,
   Rust), WebAssembly in the browser (OPFS), and iOS and Android, each
   able to hold a server's rows offline and sync them back.  Over
@@ -67,6 +72,7 @@ against theirs.  The method and every number are in
 | Reads by key | even with PostgreSQL |
 | Vector search, SIFT-1M (HNSW) | **0.57×** pgvector's time per search at a recall as high (0.93), 1.9× its inserts |
 | BM25 ranking, BEIR and MS MARCO | ParadeDB's ranking quality or better, **3–6×** faster |
+| Synchronous replication | a commit in **0.31 ms** with one replica on the same machine |
 
 ## Quick start
 
@@ -115,8 +121,9 @@ WebAssembly in the page, with a guided tour.
 transaction histories are checked by Jepsen's Elle, and it builds for
 Linux, macOS, Windows, WASI, iOS and Android, with devices kept in sync
 with a server, and runs as a primary with read replicas and automatic
-failover.  A distributed layer comes next.  It is not yet meant for
-production.
+failover.  The distributed layer has begun: the keyspace is cut into
+ranges, the unit later layers will replicate and place.  It is not yet
+meant for production.
 
 ## Building
 

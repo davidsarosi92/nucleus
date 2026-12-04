@@ -55,18 +55,53 @@ fn sqllogictest_scripts_on_lsm_tables() {
     scripts_into(None, false, Some("lsm"));
 }
 
+/// The scripts again through the ranged KV (PLAN.md §M18 S1), its ranges
+/// split at a key a commit wrote after about a third of the commits and
+/// merged after a tenth — ranges of a few keys, changing under the
+/// sessions' open transactions: the same results.
+#[test]
+fn sqllogictest_scripts_on_changing_ranges() {
+    let made = std::cell::RefCell::new(Vec::new());
+    run_scripts(None, false, None, |i| {
+        let r = Arc::new(nucleus_range::Ranged::with_chaos(db(), i, 300, 100).unwrap());
+        made.borrow_mut()
+            .push((Arc::clone(r.store()), Arc::clone(r.router())));
+        r
+    });
+    let (splits, merges, refused) = made.borrow().iter().fold((0, 0, 0), |a, (s, r)| {
+        let (x, y) = s.made();
+        (a.0 + x, a.1 + y, a.2 + r.refused())
+    });
+    eprintln!("{splits} splits, {merges} merges, {refused} parts refused and cut again");
+    if std::env::var("SLT").is_err() {
+        assert!(
+            splits > 300 && merges > 100 && refused > 100,
+            "{splits} splits, {merges} merges, {refused} refused"
+        );
+    }
+}
+
 fn scripts_with(batch: Option<usize>) {
     scripts_into(batch, false, None);
 }
 
 fn scripts_into(batch: Option<usize>, batches: bool, engine: Option<&str>) {
+    run_scripts(batch, batches, engine, |_| db());
+}
+
+fn run_scripts(
+    batch: Option<usize>,
+    batches: bool,
+    engine: Option<&str>,
+    make: impl Fn(u64) -> Arc<dyn Kv>,
+) {
     let mut failures = Vec::new();
     let mut ran = 0;
     for (name, script) in nucleus_testkit::core_scripts() {
         if !nucleus_testkit::picked(name) {
             continue;
         }
-        let db = db();
+        let db = make(ran);
         let mut connect = || -> Box<dyn Connection> {
             let mut s = Session::new(Arc::clone(&db));
             if let Some(n) = batch {

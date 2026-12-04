@@ -16,6 +16,7 @@ nucleus-platform = { version = "0.1.0", path = "crates/platform" }
 nucleus-storage = { version = "0.1.0", path = "crates/storage" }
 nucleus-txn = { version = "0.1.0", path = "crates/txn" }
 nucleus-kv = { version = "0.1.0", path = "crates/kv" }
+nucleus-range = { version = "0.1.0", path = "crates/range" }
 nucleus-sql = { version = "0.1.0", path = "crates/sql" }
 nucleus-server = { version = "0.1.0", path = "crates/server" }
 nucleus-client = { version = "0.1.0", path = "crates/client" }

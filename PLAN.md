@@ -308,7 +308,7 @@ are marked ✅.
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
-| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5 |
+| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
@@ -17566,6 +17566,44 @@ A distributed implementation of the KV contract.  F1/F2 code is unchanged.
     - **S5** — measured and closed: the router's cost on point reads,
       writes, scans and TPC-H (target: within the noise of the local
       `Kv`, at most 3 %), splits and merges under load, `DOCS.md`.
+
+    **S1 ✅ (2026-12-04).**  As built (DOCS §6.6, crate `nucleus-range`):
+    - `Descriptor` (version 1: id, generation, sticky, start, end) under
+      `00 26 02 01 <end>` (`00 26 02 02` the last range), `00 26 00` the
+      next id; a new database's first range `[ , )` written when it
+      first opens ranged (kept in memory alone on a replica).
+    - `RangeStore`, one per open branch in the process (a registry by
+      the database's instance and branch): the ranges in memory as their
+      records hold them, `split(at, sticky)` and `merge(key, force)` as
+      transactions over the records, made in memory after the commit;
+      `serve(id, generation, key)`, the range server's check; `check()`
+      compares memory with the records.
+    - `Ranged`, a `Kv` over the local one: the router's location cache,
+      filled by lookups and corrected by refusals; reads, writes,
+      `get_many`, scans (iterators and chunks, with seeks and
+      `count_only`), `first` and `validate_range` cut at each range's
+      end, each part run within its range's keys alone — what its server
+      holds once ranges live apart — on the store's one transaction.
+      The "transport" is a call into `RangeStore::serve` here; a
+      transport of its own comes with §M19's simulated network.
+    - Tests: the ranged KV against the store under random operations,
+      splits and merges between them inside open transactions (200
+      seeds); a stale cache refused once and corrected; ranges across a
+      reopen and in a branch, which starts with its parent's and splits
+      on its own; every sqllogictest script through **changing ranges**
+      (`Ranged::with_chaos`: after about a third of the commits a split
+      at a key the commit wrote, after a tenth a merge) — 462 splits,
+      201 merges, 585 parts refused and cut again, the same answers.
+    - Found by the tests: on one node a router cutting a scan wrongly
+      still read the right rows (one store under all ranges), so the
+      tests could not see it; each part now runs within its range's keys
+      alone. Mutants, all killed: no cut at a range's end, no going on
+      to the next range (the SQL scripts hang), a seek past the open
+      range's end kept in it — the first and third only by the ranged
+      KV's own tests (SQL scans are bounded; its seeks stay in a table).
+    - Not yet: the ranged KV as a server option, `SPLIT AT`,
+      `nc_catalog.ranges` (S2); parallel scans' workers read the store's
+      snapshot directly (cut by range in §M22).
 
 **Done when:** every SQL and document suite passes through the ranged KV
 with ranges small enough to split each table many times; splits and

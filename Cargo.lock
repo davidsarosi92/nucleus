@@ -1067,6 +1067,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nucleus-range"
+version = "0.1.0"
+dependencies = [
+ "nucleus-kv",
+ "nucleus-platform",
+]
+
+[[package]]
 name = "nucleus-rest"
 version = "0.1.0"
 dependencies = [
@@ -1119,6 +1127,7 @@ dependencies = [
  "nucleus-kernels",
  "nucleus-kv",
  "nucleus-platform",
+ "nucleus-range",
  "nucleus-testkit",
  "proptest",
  "regex",
