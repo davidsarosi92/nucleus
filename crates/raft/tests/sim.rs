@@ -1,7 +1,7 @@
-//! Raft under the deterministic simulator (PLAN.md §M19 R1): a calm
-//! group, CheckQuorum and pre-vote at work, and runs of faults from many
-//! seeds — every one checked after every event and required to converge
-//! once healed.  `NUCLEUS_SIM_CASES` sets how many seeds, `NUCLEUS_SEED`
+//! Raft under the deterministic simulator (PLAN.md §M19 R1–R3): a calm
+//! group, CheckQuorum and pre-vote at work, voters replaced, and runs of
+//! faults from many seeds — every one checked after every event and
+//! required to converge once healed.  `NUCLEUS_SIM_CASES` sets how many seeds, `NUCLEUS_SEED`
 //! runs one.
 
 use nucleus_platform::{Rng, SplitMix64};
@@ -90,6 +90,47 @@ fn a_node_back_from_a_partition_does_not_depose_the_leader() {
     }
 }
 
+/// Voters replaced one after another under a stream of commands — each
+/// new node a learner first, then swapped in by a joint membership — until
+/// none of the group's first three is left; no command lost.
+#[test]
+fn every_voter_replaced_in_turn() {
+    let mut c = Cluster::new(4, 3, Faults::CALM, |c| c);
+    c.settle(5_000);
+    let mut rounds = 0;
+    while [1, 2, 3].iter().any(|id| !c.nodes[id].stopped) {
+        rounds += 1;
+        assert!(rounds < 30, "replacements stalled");
+        let before = c.stats.replaced;
+        c.start_replacement();
+        for _ in 0..100 {
+            if c.stats.replaced > before {
+                break;
+            }
+            c.chaos(100, 0, 200);
+        }
+        assert!(c.stats.replaced > before, "a replacement stalled for 10 s");
+    }
+    c.settle(5_000);
+    let live: Vec<u64> = c
+        .nodes
+        .iter()
+        .filter(|(_, n)| !n.stopped)
+        .map(|(&id, _)| id)
+        .collect();
+    assert_eq!(live.len(), 3);
+    assert!(live.iter().all(|&id| id > 3));
+    let l = leader(&c).expect("a leader");
+    assert_eq!(c.nodes[&l].raft.membership().voters, live);
+    for id in &live {
+        assert_eq!(c.nodes[id].applied.len(), c.check.committed().len());
+    }
+    assert!(
+        c.commands().len() as u64 > 20 * rounds,
+        "commands committed through the changes"
+    );
+}
+
 /// Runs of faults from many seeds: each a group of 1, 3 or 5, a network
 /// losing, duplicating and delaying messages as the seed says, links
 /// cut, partitions, nodes paused and crashed, commands proposed all the
@@ -108,7 +149,7 @@ fn raft_under_faults() {
         None => (0..cases).collect(),
     };
     let (mut commands, mut elections, mut crashes, mut faults) = (0, 0, 0, 0);
-    let (mut snapshots, mut installs, mut rewrites) = (0, 0, 0);
+    let (mut snapshots, mut installs, mut rewrites, mut replaced) = (0, 0, 0, 0);
     let mut worst = 0;
     for seed in seeds {
         let r = SplitMix64::new(seed);
@@ -131,6 +172,9 @@ fn raft_under_faults() {
             ..c
         });
         let faults_per_second = [0, 2, 10, 30][r.below(4) as usize];
+        // Voters replaced (as a learner first, then by a joint membership).
+        c.replacements_per_second = [0, 0, 1, 3][r.below(4) as usize];
+        let replacements = c.replacements_per_second;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.chaos(4_000, faults_per_second, 200);
             let took = c.settle(60_000);
@@ -146,10 +190,11 @@ fn raft_under_faults() {
                 snapshots += stats.snapshots;
                 installs += stats.installs;
                 rewrites += stats.rewrites;
+                replaced += stats.replaced;
             }
             Err(e) => {
                 eprintln!(
-                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}"
+                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}, {replacements} replacements a second"
                 );
                 std::panic::resume_unwind(e);
             }
@@ -157,7 +202,7 @@ fn raft_under_faults() {
     }
     eprintln!(
         "{commands} commands committed, {elections} elections, {faults} faults, {crashes} crashes, \
-         {snapshots} snapshots, {installs} installed, {rewrites} log rewrites; \
+         {snapshots} snapshots, {installs} installed, {rewrites} log rewrites, {replaced} voters replaced; \
          the slowest to settle {} ms",
         worst / 1_000
     );

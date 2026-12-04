@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{Entry, HardState, Kind, Snapshot};
+use crate::{Entry, HardState, Kind, Membership, NodeId, Snapshot};
 
 #[derive(Default)]
 pub(crate) struct Writer(pub(crate) Vec<u8>);
@@ -30,7 +30,22 @@ impl Writer {
                 self.u8(1);
                 self.bytes(c);
             }
+            Kind::Membership(m) => {
+                self.u8(2);
+                self.membership(m);
+            }
         }
+    }
+    fn ids(&mut self, ids: &[NodeId]) {
+        self.u32(u32::try_from(ids.len()).expect("fewer"));
+        for &i in ids {
+            self.u64(i);
+        }
+    }
+    pub(crate) fn membership(&mut self, m: &Membership) {
+        self.ids(&m.voters);
+        self.ids(&m.outgoing);
+        self.ids(&m.learners);
     }
     pub(crate) fn hard_state(&mut self, h: &HardState) {
         self.u64(h.term);
@@ -41,6 +56,7 @@ impl Writer {
     pub(crate) fn snapshot(&mut self, s: &Snapshot) {
         self.u64(s.index);
         self.u64(s.term);
+        self.membership(&s.membership);
         self.bytes(&s.data);
     }
 }
@@ -83,9 +99,21 @@ impl<'a> Reader<'a> {
         let kind = match self.u8()? {
             0 => Kind::Noop,
             1 => Kind::Command(self.bytes()?.to_vec()),
+            2 => Kind::Membership(self.membership()?),
             _ => return None,
         };
         Some(Entry { term, index, kind })
+    }
+    fn ids(&mut self) -> Option<Vec<NodeId>> {
+        let n = self.u32()?;
+        (0..n).map(|_| self.u64()).collect()
+    }
+    pub(crate) fn membership(&mut self) -> Option<Membership> {
+        Some(Membership {
+            voters: self.ids()?,
+            outgoing: self.ids()?,
+            learners: self.ids()?,
+        })
     }
     pub(crate) fn hard_state(&mut self) -> Option<HardState> {
         let term = self.u64()?;
@@ -100,7 +128,13 @@ impl<'a> Reader<'a> {
     pub(crate) fn snapshot(&mut self) -> Option<Snapshot> {
         let index = self.u64()?;
         let term = self.u64()?;
+        let membership = self.membership()?;
         let data = Arc::new(self.bytes()?.to_vec());
-        Some(Snapshot { index, term, data })
+        Some(Snapshot {
+            index,
+            term,
+            membership,
+            data,
+        })
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use nucleus_platform::{Rng, SplitMix64};
 
 use crate::log::Log;
-use crate::{Body, Entry, Index, Kind, Message, NodeId, Snapshot, Term};
+use crate::{Body, Entry, Index, Kind, Membership, Message, NodeId, Snapshot, Term};
 
 /// Heartbeat rounds a follower may fall behind what was sent it before
 /// the leader takes its appends as lost and probes again.
@@ -16,7 +16,8 @@ const STALLS: u32 = 3;
 pub struct Config {
     /// This member.
     pub id: NodeId,
-    /// The group's voters, this member among them.
+    /// The group's voters when it began (a member that joins later: none
+    /// — it learns the membership from its leader's log).
     pub voters: Vec<NodeId>,
     /// Ticks without hearing a leader before a member stands, at least
     /// (each member waits a random time between this and twice it).
@@ -81,6 +82,17 @@ pub enum Role {
 pub struct NotLeader {
     /// The leader it last heard of.
     pub leader: Option<NodeId>,
+}
+
+/// A membership change refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeRefused {
+    /// Only the leader changes the membership.
+    NotLeader(NotLeader),
+    /// The last change is not committed yet, or the group is joint.
+    Pending,
+    /// No voters, or a learner among the voters (old or new).
+    Invalid,
 }
 
 /// What a member asks of its caller, in this order: persist `snapshot`
@@ -158,13 +170,16 @@ pub struct Raft {
     snapshot: Option<Snapshot>,
     /// A snapshot from the leader not yet handed out to install.
     installing: Option<Snapshot>,
+    /// The membership in effect: the log's last (committed or not).
+    membership: Membership,
+    /// Where it comes from: its entry (0: the snapshot, or the start).
+    membership_at: (Index, Term),
 }
 
 impl Raft {
     /// A member as `hard`, `log` and the `snapshot` the log follows
     /// restore it (a new one: all empty).
     pub fn new(cfg: Config, hard: HardState, log: Log, snapshot: Option<Snapshot>) -> Self {
-        assert!(cfg.voters.contains(&cfg.id), "a member votes in its group");
         assert_eq!(
             snapshot.as_ref().map_or((0, 0), |s| (s.index, s.term)),
             log.snapshot_point(),
@@ -190,10 +205,113 @@ impl Raft {
             saved: hard,
             snapshot,
             installing: None,
+            membership: Membership::default(),
+            membership_at: (0, 0),
             cfg,
         };
+        r.refresh_membership(true);
         r.reset_timeout();
         r
+    }
+
+    /// The membership as of `index`: its last entry at or before it, else
+    /// the snapshot's, else the start's; and that entry's place.
+    fn membership_as_of(&self, index: Index) -> (Membership, (Index, Term)) {
+        let held = self.log.snapshot_point().0;
+        let mut i = index.min(self.log.last_index());
+        while i > held {
+            let e = self.log.entry(i).expect("held");
+            if let Kind::Membership(m) = &e.kind {
+                return (m.clone(), (e.index, e.term));
+            }
+            i -= 1;
+        }
+        let m = match &self.snapshot {
+            Some(s) => s.membership.clone(),
+            None => Membership::of(&self.cfg.voters),
+        };
+        (m, (0, 0))
+    }
+
+    /// The membership again from the log: always if `rescan`, else if
+    /// its entry was replaced, or newer ones follow `from`.
+    fn refresh_membership(&mut self, rescan: bool) {
+        let (at, term) = self.membership_at;
+        let replaced = at > self.log.snapshot_point().0 && self.log.term(at) != Some(term);
+        if !(rescan || replaced) {
+            return;
+        }
+        let (m, place) = self.membership_as_of(self.log.last_index());
+        self.membership_at = place;
+        if m != self.membership {
+            self.membership = m;
+            if self.role == Role::Leader {
+                self.track_members();
+            }
+        }
+    }
+
+    /// A leader's progress for every member now, no other.
+    fn track_members(&mut self) {
+        let members = self.membership.members();
+        let id = self.cfg.id;
+        self.progress.retain(|p, _| *p == id || members.contains(p));
+        let next = self.log.last_index() + 1;
+        for m in members {
+            self.progress.entry(m).or_insert(Progress {
+                matched: 0,
+                next,
+                probe: true,
+                probe_sent: false,
+                active: true,
+                stalls: 0,
+            });
+        }
+    }
+
+    /// Whether this member may stand: a voter of the membership in
+    /// effect, or of the one before while that is not committed here — a
+    /// leader removed may lose its lease before its last change commits,
+    /// and is still needed to commit it (the thesis, §4.2.2).
+    fn promotable(&self) -> bool {
+        let id = self.cfg.id;
+        self.membership.votes(id)
+            || (!self.membership_committed()
+                && self.membership_as_of(self.membership_at.0 - 1).0.votes(id))
+    }
+
+    /// The membership in effect.
+    pub fn membership(&self) -> &Membership {
+        &self.membership
+    }
+
+    /// Whether the membership in effect is committed (here).
+    pub fn membership_committed(&self) -> bool {
+        self.membership_at.0 <= self.log.commit
+    }
+
+    /// A leader's: whether member `id` holds the log up to the commit.
+    pub fn caught_up(&self, id: NodeId) -> bool {
+        self.role == Role::Leader
+            && self
+                .progress
+                .get(&id)
+                .is_some_and(|p| p.matched >= self.log.commit)
+    }
+
+    /// The snapshot of the state machine at `index` (applied here), its
+    /// state `data`: for the caller to persist, then to [`compact`](Self::compact).
+    pub fn snapshot(&self, index: Index, data: std::sync::Arc<Vec<u8>>) -> Snapshot {
+        assert!(
+            index <= self.log.applied_index(),
+            "a snapshot past what was applied"
+        );
+        Snapshot {
+            index,
+            term: self.log.term(index).expect("held"),
+            membership: self.membership_as_of(index).0,
+            data,
+        }
     }
 
     /// This member.
@@ -230,10 +348,6 @@ impl Raft {
         }
     }
 
-    fn quorum(&self) -> usize {
-        self.cfg.voters.len() / 2 + 1
-    }
-
     fn reset_timeout(&mut self) {
         let e = self.cfg.election_ticks;
         self.timeout = e + self.rng.below(u64::from(e)) as u32;
@@ -255,12 +369,23 @@ impl Raft {
         });
     }
 
+    /// Every other member.
     fn peers(&self) -> Vec<NodeId> {
-        self.cfg
-            .voters
-            .iter()
-            .copied()
-            .filter(|&v| v != self.cfg.id)
+        let id = self.cfg.id;
+        self.membership
+            .members()
+            .into_iter()
+            .filter(|&v| v != id)
+            .collect()
+    }
+
+    /// Every other voter.
+    fn voters(&self) -> Vec<NodeId> {
+        let id = self.cfg.id;
+        self.membership
+            .members()
+            .into_iter()
+            .filter(|&v| v != id && self.membership.votes(v))
             .collect()
     }
 
@@ -278,7 +403,7 @@ impl Raft {
 
     /// One tick of the caller's clock.
     pub fn tick(&mut self) {
-        self.elapsed += 1;
+        self.elapsed = self.elapsed.saturating_add(1);
         match self.role {
             Role::Leader => {
                 self.heartbeat_elapsed += 1;
@@ -294,7 +419,9 @@ impl Raft {
                 }
             }
             _ => {
-                if self.elapsed >= self.timeout {
+                // A learner, a member removed or not yet added never
+                // stands (and keeps counting: the lease it heard ends).
+                if self.elapsed >= self.timeout && self.promotable() {
                     self.campaign(self.cfg.pre_vote);
                 }
             }
@@ -304,14 +431,16 @@ impl Raft {
     /// Whether a majority was heard since the last check (resetting it).
     fn quorum_active(&mut self) -> bool {
         let id = self.cfg.id;
-        let mut n = 0;
-        for (&p, pr) in self.progress.iter_mut() {
-            if p == id || pr.active {
-                n += 1;
-            }
+        let active: std::collections::BTreeSet<NodeId> = self
+            .progress
+            .iter()
+            .filter(|(p, pr)| **p == id || pr.active)
+            .map(|(p, _)| *p)
+            .collect();
+        for pr in self.progress.values_mut() {
             pr.active = false;
         }
-        n >= self.quorum()
+        self.membership.quorum(|v| active.contains(&v))
     }
 
     fn campaign(&mut self, pre: bool) {
@@ -344,7 +473,7 @@ impl Raft {
         if self.tally() {
             return;
         }
-        for p in self.peers() {
+        for p in self.voters() {
             self.send(p, term, body.clone());
         }
     }
@@ -352,16 +481,15 @@ impl Raft {
     /// Counts the votes: won (and acted on), lost (a follower again), or
     /// still open.  Whether it decided.
     fn tally(&mut self) -> bool {
-        let yes = self.votes.values().filter(|&&g| g).count();
-        let no = self.votes.len() - yes;
-        if yes >= self.quorum() {
+        let votes = &self.votes;
+        if self.membership.quorum(|v| votes.get(&v) == Some(&true)) {
             if self.role == Role::PreCandidate {
                 self.campaign(false);
             } else {
                 self.become_leader();
             }
             true
-        } else if no >= self.quorum() {
+        } else if self.membership.refused(|v| votes.get(&v) == Some(&false)) {
             self.become_follower(self.term, None);
             true
         } else {
@@ -375,24 +503,8 @@ impl Raft {
         self.elapsed = 0;
         self.heartbeat_elapsed = 0;
         let next = self.log.last_index() + 1;
-        self.progress = self
-            .cfg
-            .voters
-            .iter()
-            .map(|&v| {
-                (
-                    v,
-                    Progress {
-                        matched: 0,
-                        next,
-                        probe: true,
-                        probe_sent: false,
-                        active: true,
-                        stalls: 0,
-                    },
-                )
-            })
-            .collect();
+        self.progress.clear();
+        self.track_members();
         // Its own entries count once persisted (`advance`).
         let own = self.log.stable_index();
         if let Some(pr) = self.progress.get_mut(&self.cfg.id) {
@@ -414,14 +526,86 @@ impl Raft {
                 leader: self.leader,
             });
         }
+        Ok(self.append(Kind::Command(command)))
+    }
+
+    /// The leader's entry appended and sent: its index.
+    fn append(&mut self, kind: Kind) -> Index {
         let index = self.log.last_index() + 1;
+        let membership = matches!(kind, Kind::Membership(_));
         self.log.push(Entry {
             term: self.term,
             index,
-            kind: Kind::Command(command),
+            kind,
         });
+        if membership {
+            self.refresh_membership(true);
+        }
         self.broadcast_append();
-        Ok(index)
+        index
+    }
+
+    /// A change of membership to `voters` and `learners`, if this member
+    /// leads and the last change is committed: through a joint membership
+    /// if the voters change (left by the leader once it commits), else at
+    /// once.  The index of its entry.
+    pub fn change_membership(
+        &mut self,
+        voters: &[NodeId],
+        learners: &[NodeId],
+    ) -> Result<Index, ChangeRefused> {
+        if self.role != Role::Leader {
+            return Err(ChangeRefused::NotLeader(NotLeader {
+                leader: self.leader,
+            }));
+        }
+        if self.membership.is_joint() || !self.membership_committed() {
+            return Err(ChangeRefused::Pending);
+        }
+        let old = &self.membership.voters;
+        if voters.is_empty()
+            || learners
+                .iter()
+                .any(|l| voters.contains(l) || old.contains(l))
+        {
+            return Err(ChangeRefused::Invalid);
+        }
+        let sorted = |v: &[NodeId]| {
+            let mut v = v.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let (voters, learners) = (sorted(voters), sorted(learners));
+        let mut old = old.clone();
+        old.sort_unstable();
+        let next = Membership {
+            outgoing: if voters == old { Vec::new() } else { old },
+            voters,
+            learners,
+        };
+        Ok(self.append(Kind::Membership(next)))
+    }
+
+    /// The commit moved (a leader's): followers told; a joint membership
+    /// now committed left; a leader no longer a voter of the committed
+    /// membership steps down (the thesis, §4.2.2).
+    fn committed_more(&mut self) {
+        self.broadcast_append_or_commit();
+        if !self.membership_committed() {
+            return;
+        }
+        if self.membership.is_joint() {
+            let m = &self.membership;
+            let next = Membership {
+                voters: m.voters.clone(),
+                outgoing: Vec::new(),
+                learners: m.learners.clone(),
+            };
+            self.append(Kind::Membership(next));
+        } else if !self.membership.votes(self.cfg.id) {
+            self.become_follower(self.term, None);
+        }
     }
 
     fn broadcast_append(&mut self) {
@@ -490,9 +674,10 @@ impl Raft {
     /// majority holds, if of its own term (§5.4.2: an older term's entry
     /// is committed only by one of the leader's own after it).
     fn maybe_commit(&mut self) -> bool {
-        let mut m: Vec<Index> = self.progress.values().map(|p| p.matched).collect();
-        m.sort_unstable_by(|a, b| b.cmp(a));
-        let q = m[self.quorum() - 1];
+        let progress = &self.progress;
+        let q = self
+            .membership
+            .committed(|v| progress.get(&v).map_or(0, |p| p.matched));
         if q > self.log.commit && self.log.term(q) == Some(self.term) {
             self.log.commit = q;
             true
@@ -503,7 +688,10 @@ impl Raft {
 
     /// A message from another member.
     pub fn step(&mut self, m: Message) {
-        if m.to != self.cfg.id || !self.cfg.voters.contains(&m.from) {
+        // From anyone: a member joining knows no membership yet; what a
+        // non-member says counts nowhere (votes are counted by the
+        // membership, acknowledgments by the leader's members).
+        if m.to != self.cfg.id {
             return;
         }
         // Terms first.
@@ -659,6 +847,10 @@ impl Raft {
             return;
         }
         self.log.merge(entries);
+        let newer = entries
+            .iter()
+            .any(|e| matches!(e.kind, Kind::Membership(_)) && e.index > self.membership_at.0);
+        self.refresh_membership(newer);
         let matched = prev_index + entries.len() as Index;
         let c = commit.min(matched);
         if c > self.log.commit {
@@ -705,7 +897,7 @@ impl Raft {
             }
             if self.maybe_commit() {
                 // Followers learn the commit now, not at the next round.
-                self.broadcast_append_or_commit();
+                self.committed_more();
             }
         }
         self.send_append(from);
@@ -768,6 +960,7 @@ impl Raft {
             self.log.install((s.index, s.term));
             self.snapshot = Some(s.clone());
             self.installing = Some(s.clone());
+            self.refresh_membership(true);
             s.index
         };
         self.send(
@@ -837,7 +1030,7 @@ impl Raft {
                     pr.matched = pr.matched.max(own);
                 }
                 if self.maybe_commit() {
-                    self.broadcast_append_or_commit();
+                    self.committed_more();
                 }
             }
         }
@@ -872,6 +1065,18 @@ mod tests {
         Raft::new(cfg, hard, Log::restore((0, 0), entries, 0, 0), None)
     }
 
+    /// Ticks until `r` stands (bounded: a member that never stands fails
+    /// here, not by hanging).
+    fn stand(r: &mut Raft) {
+        for _ in 0..1_000 {
+            if r.role() == Role::Candidate {
+                return;
+            }
+            r.tick();
+        }
+        panic!("member {} never stood", r.id());
+    }
+
     fn msg(from: NodeId, to: NodeId, term: Term, body: Body) -> Message {
         Message {
             from,
@@ -887,9 +1092,7 @@ mod tests {
     #[test]
     fn an_older_terms_entry_is_not_committed_by_counting() {
         let mut r = member(1, 3, &[1, 2]);
-        while r.role() != Role::Candidate {
-            r.tick();
-        }
+        stand(&mut r);
         let term = r.term();
         r.step(msg(2, 1, term, Body::VoteResp { granted: true }));
         assert_eq!(r.role(), Role::Leader);
@@ -975,5 +1178,173 @@ mod tests {
         f.step(append(1, 1, vec![entry(2, 3)]));
         assert_eq!(f.log().last_index(), 2, "the differing tail replaced");
         assert_eq!(f.log().term(2), Some(3));
+    }
+
+    /// A member whose log ends in a joint membership (1, 2, 3 → 1, 4, 5),
+    /// term 3.
+    fn joint_member(id: NodeId) -> Raft {
+        let joint = Entry {
+            term: 2,
+            index: 2,
+            kind: Kind::Membership(Membership {
+                voters: vec![1, 4, 5],
+                outgoing: vec![1, 2, 3],
+                learners: vec![],
+            }),
+        };
+        let mut cfg = Config::new(id, &[1, 2, 3]);
+        cfg.pre_vote = false;
+        let hard = HardState {
+            term: 3,
+            vote: None,
+            commit: 0,
+        };
+        Raft::new(
+            cfg,
+            hard,
+            Log::restore((0, 0), vec![entry(1, 1), joint], 0, 0),
+            None,
+        )
+    }
+
+    fn ack(from: NodeId, term: Term, index: Index) -> Message {
+        msg(
+            from,
+            1,
+            term,
+            Body::AppendResp {
+                index,
+                refused: false,
+                hint: 0,
+            },
+        )
+    }
+
+    /// In a joint membership an election needs a majority of each set of
+    /// voters, and so does a commit; then the leader leaves the joint
+    /// membership by itself.
+    #[test]
+    fn a_joint_membership_needs_both_majorities() {
+        let mut r = joint_member(1);
+        assert!(r.membership().is_joint());
+        stand(&mut r);
+        let term = r.term();
+        let votes: BTreeMap<NodeId, ()> = r.ready().messages.iter().map(|m| (m.to, ())).collect();
+        assert_eq!(
+            votes.keys().copied().collect::<Vec<_>>(),
+            vec![2, 3, 4, 5],
+            "votes asked of both sets"
+        );
+        // 1, 2, 3: the old voters' majority, not the new ones'.
+        r.step(msg(2, 1, term, Body::VoteResp { granted: true }));
+        r.step(msg(3, 1, term, Body::VoteResp { granted: true }));
+        assert_eq!(r.role(), Role::Candidate, "won by one set's majority");
+        r.step(msg(4, 1, term, Body::VoteResp { granted: true }));
+        assert_eq!(r.role(), Role::Leader);
+        let rd = r.ready();
+        r.advance(&rd);
+        // Its no-op (3) held by 1, 2, 3: not by a majority of 1, 4, 5.
+        r.step(ack(2, term, 3));
+        r.step(ack(3, term, 3));
+        assert_eq!(r.log().commit_index(), 0, "committed by one set's majority");
+        r.step(ack(5, term, 3));
+        assert_eq!(r.log().commit_index(), 3);
+        // The joint membership committed: left at once.
+        let last = r.log().entry(r.log().last_index()).expect("held").clone();
+        assert_eq!(last.kind, Kind::Membership(Membership::of(&[1, 4, 5])));
+        assert_eq!(r.membership(), &Membership::of(&[1, 4, 5]));
+    }
+
+    /// A vote refused by a majority of either set loses the election.
+    #[test]
+    fn a_joint_election_is_lost_by_either_sets_refusal() {
+        let mut r = joint_member(1);
+        stand(&mut r);
+        let term = r.term();
+        r.step(msg(4, 1, term, Body::VoteResp { granted: false }));
+        r.step(msg(2, 1, term, Body::VoteResp { granted: true }));
+        r.step(msg(3, 1, term, Body::VoteResp { granted: true }));
+        assert_eq!(r.role(), Role::Candidate);
+        r.step(msg(5, 1, term, Body::VoteResp { granted: false }));
+        assert_eq!(r.role(), Role::Follower, "the new voters' majority refused");
+    }
+
+    /// … and by the old voters' refusal as well.
+    #[test]
+    fn a_joint_election_is_lost_by_the_old_voters_refusal() {
+        let mut r = joint_member(1);
+        stand(&mut r);
+        let term = r.term();
+        r.step(msg(4, 1, term, Body::VoteResp { granted: true }));
+        r.step(msg(2, 1, term, Body::VoteResp { granted: false }));
+        assert_eq!(r.role(), Role::Candidate);
+        r.step(msg(3, 1, term, Body::VoteResp { granted: false }));
+        assert_eq!(r.role(), Role::Follower, "the old voters' majority refused");
+    }
+
+    /// A learner, and a member that joins knowing no membership, never
+    /// stand; a member removed stands only while its removal is not
+    /// committed.
+    #[test]
+    fn who_stands() {
+        let mut learner = Raft::new(
+            Config::new(9, &[1, 2, 3]),
+            HardState::default(),
+            Log::restore(
+                (0, 0),
+                vec![Entry {
+                    term: 1,
+                    index: 1,
+                    kind: Kind::Membership(Membership {
+                        voters: vec![1, 2, 3],
+                        outgoing: vec![],
+                        learners: vec![9],
+                    }),
+                }],
+                1,
+                0,
+            ),
+            None,
+        );
+        let mut joining = Raft::new(
+            Config::new(9, &[]),
+            HardState::default(),
+            Log::default(),
+            None,
+        );
+        for _ in 0..1000 {
+            learner.tick();
+            joining.tick();
+        }
+        assert_eq!(learner.role(), Role::Follower);
+        assert_eq!(joining.role(), Role::Follower);
+        // Removed (1, 2, 3 → 2, 3, 4) but not committed: stands.
+        let removal = |commit| {
+            let e = Entry {
+                term: 1,
+                index: 2,
+                kind: Kind::Membership(Membership::of(&[2, 3, 4])),
+            };
+            let mut cfg = Config::new(1, &[1, 2, 3]);
+            cfg.pre_vote = false;
+            let hard = HardState {
+                term: 1,
+                vote: None,
+                commit,
+            };
+            Raft::new(
+                cfg,
+                hard,
+                Log::restore((0, 0), vec![entry(1, 1), e], commit, 0),
+                None,
+            )
+        };
+        let (mut pending, mut done) = (removal(1), removal(2));
+        for _ in 0..1000 {
+            pending.tick();
+            done.tick();
+        }
+        assert_eq!(pending.role(), Role::Candidate);
+        assert_eq!(done.role(), Role::Follower);
     }
 }

@@ -14,6 +14,10 @@
 //! sequence (state-machine safety), and every two logs agreeing up to
 //! their last common entry (log matching).  [`Cluster::settle`] heals
 //! every fault and requires the group to converge (liveness).
+//!
+//! Membership changes under the same faults: a voter replaced by a new
+//! node — added as a learner, caught up, then swapped in by a joint
+//! membership — and the removed node stopped once the change commits.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,7 +29,7 @@ use nucleus_platform::{Rng, SplitMix64};
 
 use crate::codec::{Reader, Writer};
 use crate::{
-    Config, Entry, Index, Kind, Log, LogStore, Message, NodeId, Raft, Role, Snapshot, Term,
+    Config, Entry, Index, Kind, Log, LogStore, Membership, Message, NodeId, Raft, Role, Term,
 };
 
 /// The group every simulated node runs (one a node until §M19 R5).
@@ -148,6 +152,8 @@ pub struct SimNode {
     pub raft: Raft,
     /// Stopped: no ticks, messages to it lost (a process paused).
     pub paused: bool,
+    /// Removed from the group and shut down for good.
+    pub stopped: bool,
     next_tick: Micros,
     /// Its clock's tick, a little off the others'.
     period: Micros,
@@ -350,6 +356,17 @@ pub struct Stats {
     pub installs: u64,
     /// Log segments rewritten.
     pub rewrites: u64,
+    /// Voters replaced.
+    pub replaced: u64,
+}
+
+/// A voter's replacement under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Replace {
+    out: NodeId,
+    new: NodeId,
+    /// The new node added as a learner and caught up: now swapped in.
+    swapping: bool,
 }
 
 /// A group of simulated nodes.
@@ -373,6 +390,25 @@ pub struct Cluster {
     led: BTreeSet<Term>,
     /// Every event printed (`NUCLEUS_SIM_TRACE`).
     trace: bool,
+    /// What a node added later is set up from.
+    template: Config,
+    disk: DiskSetup,
+    seed: u64,
+    next_id: NodeId,
+    /// The group's voters as the last finished change left them.
+    voters: Vec<NodeId>,
+    replacing: Option<Replace>,
+    /// Voters replaced a second, in [`chaos`](Self::chaos) (0: none).
+    pub replacements_per_second: u64,
+}
+
+/// How the nodes' disks behave, by the seed.
+#[derive(Debug, Clone, Copy)]
+struct DiskSetup {
+    compact_every: u64,
+    segment_limit: u64,
+    torn: bool,
+    io_error_ppm: u32,
 }
 
 /// A tick: 10 ms (elections after 100 to 200 ms).
@@ -389,42 +425,15 @@ impl Cluster {
         // Failed writes and syncs, now and then, as the seed says.
         let io_error_ppm = [0, 0, 1_000, 10_000][rng.below(4) as usize];
         let voters: Vec<NodeId> = (1..=n).collect();
-        let mut nodes = BTreeMap::new();
-        for &id in &voters {
-            let mut cfg = Config::new(id, &voters);
-            cfg.seed = seed.wrapping_mul(31).wrapping_add(id);
-            let cfg = config(cfg);
-            // Each clock within 5 % of true.
-            let period = TICK - TICK / 20 + rng.below(TICK / 10 + 1);
-            let fs = SimFs::new(seed.wrapping_mul(131).wrapping_add(id));
-            let mut f = fs.faults();
-            f.crash_mode = if torn {
-                CrashMode::Torn
-            } else {
-                CrashMode::DropUnsynced
-            };
-            f.write_error_ppm = io_error_ppm;
-            f.sync_error_ppm = io_error_ppm;
-            fs.set_faults(f);
-            let (raft, applied, store) = boot(&fs, &cfg, segment_limit);
-            nodes.insert(
-                id,
-                SimNode {
-                    raft,
-                    paused: false,
-                    next_tick: rng.below(period),
-                    period,
-                    fs,
-                    store,
-                    applied,
-                    cfg,
-                    compact_every,
-                    segment_limit,
-                },
-            );
-        }
-        Self {
-            nodes,
+        let disk = DiskSetup {
+            compact_every,
+            segment_limit,
+            torn,
+            io_error_ppm,
+        };
+        let template = config(Config::new(0, &voters));
+        let mut c = Self {
+            nodes: BTreeMap::new(),
             net: Net::new(seed ^ 0x4E45_5400, faults),
             now: 0,
             check: Checker::default(),
@@ -434,7 +443,65 @@ impl Cluster {
             next_command: 0,
             led: BTreeSet::new(),
             trace: std::env::var_os("NUCLEUS_SIM_TRACE").is_some(),
+            template,
+            disk,
+            seed,
+            next_id: n + 1,
+            voters: voters.clone(),
+            replacing: None,
+            replacements_per_second: 0,
+        };
+        for &id in &voters {
+            c.add_node(id, &voters);
         }
+        c
+    }
+
+    /// Node `id` started on a new disk, knowing `voters` as the group's
+    /// start (none for a node joining later).
+    fn add_node(&mut self, id: NodeId, voters: &[NodeId]) {
+        let mut cfg = self.template.clone();
+        cfg.id = id;
+        cfg.voters = voters.to_vec();
+        cfg.seed = self.seed.wrapping_mul(31).wrapping_add(id);
+        // Each clock within 5 % of true.
+        let period = TICK - TICK / 20 + self.rng.below(TICK / 10 + 1);
+        let fs = SimFs::new(self.seed.wrapping_mul(131).wrapping_add(id));
+        let mut f = fs.faults();
+        f.crash_mode = if self.disk.torn {
+            CrashMode::Torn
+        } else {
+            CrashMode::DropUnsynced
+        };
+        f.write_error_ppm = self.disk.io_error_ppm;
+        f.sync_error_ppm = self.disk.io_error_ppm;
+        fs.set_faults(f);
+        let (raft, applied, store) = boot(&fs, &cfg, self.disk.segment_limit);
+        self.nodes.insert(
+            id,
+            SimNode {
+                raft,
+                paused: false,
+                stopped: false,
+                next_tick: self.now + self.rng.below(period),
+                period,
+                fs,
+                store,
+                applied,
+                cfg,
+                compact_every: self.disk.compact_every,
+                segment_limit: self.disk.segment_limit,
+            },
+        );
+    }
+
+    /// The nodes still in service (not removed).
+    fn live(&self) -> Vec<NodeId> {
+        self.nodes
+            .iter()
+            .filter(|(_, n)| !n.stopped)
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     /// Hands out what node `id` has ready: persisted, sent, applied.
@@ -575,10 +642,10 @@ impl Cluster {
     /// A command proposed where the client thinks the leader is (else at
     /// random, following a node's hint): whether a leader took it.
     pub fn propose(&mut self) -> bool {
-        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        let ids = self.live();
         let target = self
             .client_target
-            .filter(|t| self.nodes.contains_key(t))
+            .filter(|t| ids.contains(t))
             .unwrap_or_else(|| ids[self.rng.below(ids.len() as u64) as usize]);
         self.next_command += 1;
         let command = self.next_command.to_be_bytes().to_vec();
@@ -629,7 +696,6 @@ impl Cluster {
         if index.saturating_sub(held) < n.compact_every {
             return true;
         }
-        let term = log.term(index).expect("applied is held");
         let upto: Vec<Entry> = n
             .applied
             .iter()
@@ -641,11 +707,7 @@ impl Cluster {
             Some(index),
             "the state machine is the log's"
         );
-        let snap = Snapshot {
-            index,
-            term,
-            data: Arc::new(encode_state(&upto)),
-        };
+        let snap = n.raft.snapshot(index, Arc::new(encode_state(&upto)));
         n.store.save(GROUP, Some(&snap), None, &[]);
         let before = n.store.rewrites();
         let synced = n.store.sync();
@@ -663,7 +725,7 @@ impl Cluster {
     /// partition, a node paused or resumed, a crash, or everything healed.
     pub fn fault(&mut self) {
         self.stats.faults += 1;
-        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        let ids = self.live();
         let pick = |r: &SplitMix64| ids[r.below(ids.len() as u64) as usize];
         match self.rng.below(9) {
             0 => {
@@ -700,7 +762,7 @@ impl Cluster {
             }
             5 => {
                 for n in self.nodes.values_mut() {
-                    n.paused = false;
+                    n.paused = n.stopped;
                 }
             }
             6 => {
@@ -723,9 +785,23 @@ impl Cluster {
         let end = self.now + millis * 1_000;
         let mut next_fault = self.now + self.exp(faults_per_second);
         let mut next_propose = self.now + self.exp(proposals_per_second);
+        let mut next_replace = self.now + self.exp(self.replacements_per_second);
+        let mut next_drive = self.now;
         while self.now < end {
-            let until = next_fault.min(next_propose).min(end);
+            let until = next_fault
+                .min(next_propose)
+                .min(next_replace)
+                .min(next_drive)
+                .min(end);
             self.run_until(until);
+            if self.now >= next_drive {
+                self.reconfigure();
+                next_drive = self.now + 5 * TICK;
+            }
+            if self.now >= next_replace {
+                self.start_replacement();
+                next_replace = self.now + self.exp(self.replacements_per_second);
+            }
             if self.now >= next_propose {
                 self.propose();
                 next_propose = self.now + self.exp(proposals_per_second);
@@ -753,18 +829,18 @@ impl Cluster {
         self.net.heal();
         self.net.faults = Faults::CALM;
         for n in self.nodes.values_mut() {
-            n.paused = false;
+            n.paused = n.stopped;
         }
         let start = self.now;
         let deadline = start + millis * 1_000;
         let mut proposed: Option<(Index, Term)> = None;
         while self.now < deadline {
             self.run_until(self.now + TICK);
-            let leader = self
-                .nodes
-                .values()
-                .find(|n| n.raft.role() == Role::Leader)
-                .map(|n| n.raft.id());
+            self.reconfigure();
+            if self.replacing.is_some() {
+                continue;
+            }
+            let leader = self.leader();
             let Some(l) = leader else { continue };
             // Proposed to a leader since deposed, its entry replaced:
             // proposed again.
@@ -782,7 +858,7 @@ impl Cluster {
                 continue;
             };
             let last = self.nodes[&l].raft.log().last_index();
-            let done = self.nodes.values().all(|n| {
+            let done = self.nodes.values().filter(|n| !n.stopped).all(|n| {
                 n.raft.log().commit_index() >= want
                     && n.raft.log().last_index() == last
                     && n.raft.log().applied_index() == n.raft.log().commit_index()
@@ -802,10 +878,97 @@ impl Cluster {
                     n.raft.term(),
                     n.raft.log().last_index(),
                     n.raft.log().commit_index(),
+                    n.stopped,
                 )
             })
             .collect();
-        panic!("no convergence in {millis} ms: {state:?}");
+        panic!(
+            "no convergence in {millis} ms: {state:?}, replacing {:?}",
+            self.replacing
+        );
+    }
+
+    /// The leader of the highest term among the nodes in service.
+    fn leader(&self) -> Option<NodeId> {
+        self.nodes
+            .values()
+            .filter(|n| !n.stopped && n.raft.role() == Role::Leader)
+            .max_by_key(|n| n.raft.term())
+            .map(|n| n.raft.id())
+    }
+
+    /// A voter's replacement begun, if none is under way: a new node,
+    /// joining as a learner.
+    pub fn start_replacement(&mut self) {
+        if self.replacing.is_some() {
+            return;
+        }
+        let out = self.voters[self.rng.below(self.voters.len() as u64) as usize];
+        let new = self.next_id;
+        self.next_id += 1;
+        self.add_node(new, &[]);
+        if self.trace {
+            eprintln!("{:>9} replacing n{out} by n{new}", self.now);
+        }
+        self.replacing = Some(Replace {
+            out,
+            new,
+            swapping: false,
+        });
+    }
+
+    /// The replacement under way moved on, by the leader: the membership
+    /// it needs next proposed, or, once committed, the next stage begun —
+    /// and at the end the node replaced stopped.
+    fn reconfigure(&mut self) {
+        let Some(r) = self.replacing else { return };
+        let Some(l) = self.leader() else { return };
+        let mut voters: Vec<NodeId> = self.voters.clone();
+        let learners = if r.swapping {
+            voters.retain(|&v| v != r.out);
+            voters.push(r.new);
+            voters.sort_unstable();
+            Vec::new()
+        } else {
+            vec![r.new]
+        };
+        let target = Membership {
+            voters,
+            outgoing: Vec::new(),
+            learners,
+        };
+        let raft = &self.nodes[&l].raft;
+        if raft.membership() == &target {
+            if !raft.membership_committed() {
+                return;
+            }
+            if !r.swapping {
+                if raft.caught_up(r.new) {
+                    self.replacing = Some(Replace {
+                        swapping: true,
+                        ..r
+                    });
+                }
+                return;
+            }
+            let n = self.nodes.get_mut(&r.out).expect("a node");
+            n.stopped = true;
+            n.paused = true;
+            self.voters = target.voters;
+            self.replacing = None;
+            self.stats.replaced += 1;
+            if self.trace {
+                eprintln!("{:>9} n{} replaced by n{}", self.now, r.out, r.new);
+            }
+            return;
+        }
+        let n = self.nodes.get_mut(&l).expect("a node");
+        if n.raft
+            .change_membership(&target.voters, &target.learners)
+            .is_ok()
+        {
+            self.drain(l);
+        }
     }
 
     /// The commands every node applied, in order (they agree: checked).
@@ -815,7 +978,7 @@ impl Cluster {
             .iter()
             .filter_map(|e| match &e.kind {
                 Kind::Command(c) => Some(c.clone()),
-                Kind::Noop => None,
+                Kind::Noop | Kind::Membership(_) => None,
             })
             .collect()
     }

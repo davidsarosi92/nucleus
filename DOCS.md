@@ -2268,8 +2268,8 @@ counting, a split's parts not taken as hot.
 ### 6.7 Raft (`nucleus-raft`, §M19)
 
 Ranges are to be replicated by Raft, a group a range (D27).  The crate
-holds the protocol, its storage and the simulator it is tested in;
-R3–R5 add membership, a linearizable KV and the groups of a node's
+holds the protocol, its storage, membership changes and the simulator
+it is tested in; R4–R5 add a linearizable KV and the groups of a node's
 ranges.
 
 **The protocol** (`nucleus_raft::Raft`) is a pure state machine, as
@@ -2334,6 +2334,26 @@ before matches), and otherwise installs it in place of its log —
 handed out as `Ready::snapshot`, persisted and installed in the state
 machine before anything after it.
 
+**Membership** (`Raft::change_membership`): a group's members are
+voters and learners (which take the log and never vote or stand).  The
+membership is an entry of the log, in effect as soon as a member holds
+it, committed or not (the thesis, §4.1) — so a member whose log is cut
+back returns to the membership before it, and a snapshot carries the
+membership as of its index.  A change of voters passes through a
+*joint* membership (the paper, §6): old and new voters both vote, and an
+election or a commit needs a majority of each; once the joint entry
+commits, the leader appends the new membership by itself.  One change at
+a time: the leader refuses another while the last is not committed (or
+is joint).  A node added later starts knowing no membership — it learns
+it from its leader's appends or snapshot — and does not stand until it
+is a voter.  A leader not among the new voters keeps leading until the
+new membership commits, then steps down (§4.2.2); a member removed
+stands only while its removal is not yet committed in its log — it may
+be the one needed to commit it (a leader that lost its lease before the
+new membership committed, the only member holding it).  Replacing a
+member: add the new node as a learner, wait until it is caught up
+(`Raft::caught_up`), then change the voters.
+
 **The simulator** (`nucleus_raft::sim`) runs nodes as state machines
 driven by one loop, every event at a simulated time — FoundationDB's
 and TigerBeetle's way (their documentation) — not threads the OS
@@ -2349,7 +2369,9 @@ then (the node stops then, as at a crash: a failed sync forgets its
 writes).  A node starts again from what its disk holds — its snapshot,
 hard state and log.  Snapshots are taken every 5, 20 or 100 applied
 entries or never, segments rewritten past 2 KB, 20 KB or never, by the
-seed.  All of it from one seed: a failure is replayed by its seed
+seed.  Voters are replaced under the same faults: a new node joins as
+a learner, is caught up, is swapped in by a joint membership, and the
+node it replaces is stopped once the change commits.  All of it from one seed: a failure is replayed by its seed
 (`NUCLEUS_SEED`).  After every event its checker asserts one leader a
 term (election safety), a new leader holding every committed entry
 (leader completeness), every node's committed and applied entries one
@@ -2383,7 +2405,13 @@ commit without its term's check, an older snapshot installed over a
 committed log, an install keeping a conflicting log, and a torn tail not
 cut off at recovery (survived the simulator — its leftovers come back
 only when the next write ends exactly at a sound record among them — and
-killed by a direct test).
+killed by a direct test).  Membership (R3): 10,000 seeds replace 12,654 voters
+among 3.8 M commands in 58 s; mutants killed: a quorum, a commit or a
+refusal blind to the outgoing voters, the joint membership left before
+it commits, changes not serialized, voters changed without a joint
+membership, a membership kept after its entry was cut back, learners
+standing, a removed leader never standing or leading on, a snapshot's
+membership wrong or ignored.
 
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
@@ -11602,6 +11630,9 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-04 — Raft membership (§M19 R3, §6.7):** joint consensus
+  and learners; a voter replaced (learner, caught up, swapped in) under
+  the simulator's faults.
 - **2026-12-04 — Raft durability (§M19 R2, §6.7):** `LogStore`, every
   group of a node in one checksummed append-only log, one write and one
   sync a round; segments rewritten whole; snapshots and log compaction,

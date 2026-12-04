@@ -15,6 +15,12 @@
 //! a working leader — and *CheckQuorum* — a leader that hears no majority
 //! for an election timeout steps down, and a member that heard a leader
 //! within one ignores votes (the leader is still in its lease).
+//!
+//! Membership changes by *joint consensus* (the paper, §6; the thesis,
+//! §4.3): a [`Membership`] entry takes effect when it is in a member's
+//! log, committed or not; a change of voters passes through a joint
+//! membership, in which every decision needs a majority of the old voters
+//! and one of the new.  Learners take the log but do not vote.
 
 mod codec;
 mod core;
@@ -22,7 +28,7 @@ mod log;
 pub mod sim;
 mod store;
 
-pub use crate::core::{Config, HardState, NotLeader, Raft, Ready, Role};
+pub use crate::core::{ChangeRefused, Config, HardState, NotLeader, Raft, Ready, Role};
 pub use crate::log::Log;
 pub use crate::store::{GroupState, LogStore};
 
@@ -52,6 +58,8 @@ pub struct Snapshot {
     pub index: Index,
     /// That entry's term.
     pub term: Term,
+    /// The group's membership as of that entry.
+    pub membership: Membership,
     /// The state, as the state machine writes it.
     pub data: std::sync::Arc<Vec<u8>>,
 }
@@ -64,6 +72,81 @@ pub enum Kind {
     Noop,
     /// A command for the state machine.
     Command(Vec<u8>),
+    /// The group's membership from this entry on.
+    Membership(Membership),
+}
+
+/// Who is in a group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Membership {
+    /// The voters (in a joint membership, the incoming ones).
+    pub voters: Vec<NodeId>,
+    /// In a joint membership, the outgoing voters; else empty.
+    pub outgoing: Vec<NodeId>,
+    /// Members that take the log and do not vote.
+    pub learners: Vec<NodeId>,
+}
+
+impl Membership {
+    /// Voters only.
+    pub fn of(voters: &[NodeId]) -> Self {
+        Self {
+            voters: voters.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    /// Joint: two sets of voters, each with its majority.
+    pub fn is_joint(&self) -> bool {
+        !self.outgoing.is_empty()
+    }
+
+    /// Whether `id` votes (in either set).
+    pub fn votes(&self, id: NodeId) -> bool {
+        self.voters.contains(&id) || self.outgoing.contains(&id)
+    }
+
+    /// Every member: voters of both sets and learners.
+    pub fn members(&self) -> std::collections::BTreeSet<NodeId> {
+        self.voters
+            .iter()
+            .chain(&self.outgoing)
+            .chain(&self.learners)
+            .copied()
+            .collect()
+    }
+
+    /// Whether those `yes` make a majority (of each set, if joint).
+    pub fn quorum(&self, yes: impl Fn(NodeId) -> bool) -> bool {
+        let majority = |set: &[NodeId]| {
+            set.is_empty() || set.iter().filter(|&&v| yes(v)).count() > set.len() / 2
+        };
+        !self.voters.is_empty() && majority(&self.voters) && majority(&self.outgoing)
+    }
+
+    /// Whether those `no` leave no majority to be had (in some set).
+    pub fn refused(&self, no: impl Fn(NodeId) -> bool) -> bool {
+        let lost = |set: &[NodeId]| {
+            !set.is_empty() && set.iter().filter(|&&v| no(v)).count() >= set.len() - set.len() / 2
+        };
+        lost(&self.voters) || lost(&self.outgoing)
+    }
+
+    /// The highest index a majority (of each set) holds, by `matched`.
+    pub fn committed(&self, matched: impl Fn(NodeId) -> Index) -> Index {
+        let of = |set: &[NodeId]| {
+            if set.is_empty() {
+                return Index::MAX;
+            }
+            let mut m: Vec<Index> = set.iter().map(|&v| matched(v)).collect();
+            m.sort_unstable_by(|a, b| b.cmp(a));
+            m[set.len() / 2]
+        };
+        if self.voters.is_empty() {
+            return 0;
+        }
+        of(&self.voters).min(of(&self.outgoing))
+    }
 }
 
 /// A message between members.

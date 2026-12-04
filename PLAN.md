@@ -310,7 +310,7 @@ are marked ✅.
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
-| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation |
+| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
@@ -18015,6 +18015,44 @@ style) across a thousand seeds without failure.
       tail not cut off at recovery survived the simulator (its leftovers
       return only if the next write ends exactly at a sound record) and
       was killed by a direct test.
+
+    **R3 ✅ (2026-12-04).**  As built (DOCS §6.7):
+    - `Membership` (voters, outgoing voters when joint, learners) as an
+      entry of the log, in effect once held (the thesis, §4.1), so a log
+      cut back returns to the membership before; a snapshot carries the
+      membership as of its index.  `Raft::change_membership`: a change of
+      voters through a joint membership (the paper, §6) — elections,
+      commits and CheckQuorum need a majority of each set — left by the
+      leader itself once the joint entry commits; one change at a time.
+      Learners take the log and never stand; a node added later knows no
+      membership until its leader's log tells it.  A leader not among the
+      new voters leads until the new membership commits, then steps down.
+    - The simulator replaces voters under the same faults: the new node
+      a learner, caught up (`Raft::caught_up`), then swapped in; the old
+      one stopped once the change commits.  A test replaces every voter
+      of a group in turn under a stream of commands.
+    - Two bugs, both found by the simulator in a group of one: a learner
+      reset its election timer at every timeout and so stayed "in lease"
+      forever, ignoring the candidate it had to vote for (the timer now
+      runs on); and a leader that appended the new membership without
+      itself, then lost its lease before it committed, never stood again
+      — while the one new voter, holding less of the log, could not win
+      without its vote.  The thesis's rule (§4.2.2) taken: a member
+      removed may stand while its removal is not committed in its log —
+      narrowed to members that were voters before it, so learners and
+      new nodes still never stand.
+    - 1,000 seeds in 6 s; 10,000: 3.8 M commands, 12,654 voters
+      replaced, 137,000 crashes, in 58 s.  Mutants killed: a quorum, a
+      commit or a refusal blind to the outgoing voters (the last by a
+      direct test: liveness only), the joint membership left before it
+      commits, changes not serialized, voters changed without a joint
+      membership, a membership kept after its entry was cut back,
+      learners standing, a removed leader never standing, one that keeps
+      leading, a snapshot carrying a later membership, an installed
+      snapshot's membership ignored.
+    - The mutation runner's timeout could not kill a hung run (memcap.sh
+      runs its job in a process group of its own); it now kills every
+      descendant's group, and the unit tests' tick loops are bounded.
 
 ### §M20 — Cluster membership + placement ⬜
 
