@@ -389,6 +389,10 @@ fn drop_all(points: &mut BTreeMap<Vec<u8>, Val>, keys: Vec<Vec<u8>>) {
 /// parts ([`Engine::split_keys`]): about a block's of small rows.
 const SPLIT_STRIDE: usize = 64;
 
+/// The most memtable entries an LSM tree's size estimate sums one by one
+/// ([`Engine::approx_bytes`]).
+const APPROX_POINTS: usize = 4096;
+
 /// The bytes of a memtable's ascending tail past which it is spilled as a
 /// run (a few KiB in the unit tests, so the model test spills often).
 pub const SPILL: usize = if cfg!(test) { 1 << 10 } else { 64 << 20 };
@@ -2342,6 +2346,58 @@ impl Engine for LsmEngine {
             .collect())
     }
 
+    /// The runs' blocks over the range (whole: an edge block counted as a
+    /// block) and the memtables' entries in it — the first
+    /// [`APPROX_POINTS`] summed, past them the sampled keys' count standing
+    /// for the rest; a memtable's ascending tail by its share of the tail's
+    /// bytes.  Read from the indexes in memory: no block read.
+    fn approx_bytes(&self, start: &[u8], end: Option<&[u8]>) -> Result<Option<u64>> {
+        if end.is_some_and(|e| e <= start) {
+            return Ok(Some(0));
+        }
+        let mut total = 0u64;
+        for r in self.levels.runs() {
+            if r.index.is_empty() || r.last.as_slice() < start {
+                continue;
+            }
+            // Block i holds [first i, first i + 1).
+            let from = r
+                .index
+                .partition_point(|b| b.first.as_slice() <= start)
+                .max(1)
+                - 1;
+            for b in &r.index[from..] {
+                if end.is_some_and(|e| b.first.as_slice() >= e) {
+                    break;
+                }
+                total += u64::from(b.len);
+            }
+        }
+        let span = (
+            Bound::Included(start),
+            end.map_or(Bound::Unbounded, Bound::Excluded),
+        );
+        for m in self.mems() {
+            let tail = m.tail_span(span.0, span.1);
+            if !m.tail.is_empty() {
+                total +=
+                    (m.tail_bytes as u64).saturating_mul(tail.len() as u64) / m.tail.len() as u64;
+            }
+            let mut seen = 0usize;
+            let mut bytes = 0u64;
+            for (k, v) in m.points.range::<[u8], _>(span).take(APPROX_POINTS + 1) {
+                seen += 1;
+                bytes += entry_bytes(k, v) as u64;
+            }
+            if seen > APPROX_POINTS {
+                let sampled = m.sample.range::<[u8], _>(span).count() * SPLIT_STRIDE;
+                bytes = bytes * sampled.max(seen) as u64 / seen as u64;
+            }
+            total += bytes;
+        }
+        Ok(Some(total))
+    }
+
     fn apply_filtered(&mut self, ops: &Ops, filter: &dyn LeafFilter) -> Result<()> {
         self.apply(ops)?;
         self.mem.drop_garbage(ops, filter);
@@ -3003,6 +3059,88 @@ mod tests {
         assert!(spills > 0, "never a spill");
         let batches = BATCHES.load(std::sync::atomic::Ordering::Relaxed);
         assert!(batches > 0, "never a scan a batch at a time");
+    }
+
+    /// The size estimate (PLAN.md §M18 S3) against the bytes put: close
+    /// for a wide range wherever the entries are — the memtable's map
+    /// (past the entries summed one by one), its ascending tail, the runs
+    /// a save and spills wrote — and nothing past the last key.
+    #[test]
+    fn approx_bytes_counts_memtables_and_runs() {
+        let p = SimPlatform::new(3);
+        let fs = p.fs();
+        let dir = Path::new("/lsm");
+        fs.create_dir_all(dir).unwrap();
+        let rng = SplitMix64::new(3);
+        let room = TestRoom {
+            fs,
+            dir,
+            n: Default::default(),
+        };
+        let mut e = LsmEngine::new();
+        let mut model: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let k = |i: u64| format!("k{i:07}").into_bytes();
+        let value = |rng: &SplitMix64| -> Vec<u8> {
+            (0..20 + rng.below(200))
+                .map(|_| rng.below(256) as u8)
+                .collect()
+        };
+        let check = |e: &LsmEngine, model: &BTreeMap<Vec<u8>, usize>, ctx: &str| {
+            let exact = |s: &[u8], t: Option<&[u8]>| -> u64 {
+                let t = t.map_or(Bound::Unbounded, Bound::Excluded);
+                model
+                    .range::<[u8], _>((Bound::Included(s), t))
+                    .map(|(k, v)| (k.len() + v) as u64)
+                    .sum()
+            };
+            for _ in 0..50 {
+                let a = rng.below(40_000);
+                let b = a + rng.below(40_000 - a);
+                let (s, t) = (k(a), (rng.below(5) != 0).then(|| k(b)));
+                let want = exact(&s, t.as_deref());
+                let got = e.approx_bytes(&s, t.as_deref()).unwrap().unwrap();
+                if want > 200_000 {
+                    let r = got as f64 / want as f64;
+                    assert!((0.5..2.0).contains(&r), "{ctx}: {got} against {want}");
+                }
+            }
+            let r = e.approx_bytes(b"", None).unwrap().unwrap() as f64 / exact(b"", None) as f64;
+            assert!((0.7..1.5).contains(&r), "{ctx}: the whole {r}");
+            assert_eq!(e.approx_bytes(b"z", None).unwrap(), Some(0), "{ctx}");
+        };
+        // In no order, one by one: the memtable's map.
+        for _ in 0..10_000 {
+            let (key, v) = (k(rng.below(40_000)), value(&rng));
+            model.insert(key.clone(), v.len());
+            e.apply(&[(key, Some(v))]).unwrap();
+        }
+        assert!(e.mem.points.len() > 2 * APPROX_POINTS, "not in the map");
+        check(&e, &model, "in the map");
+        // Saved: a run.
+        e.prepare().unwrap();
+        e.saver()(fs, dir, &dir.join("m-1"), "0-1-1").unwrap();
+        // The run written, not yet taken in: the entries set apart counted.
+        check(&e, &model, "saved, set apart");
+        e.apply(&[]).unwrap();
+        while let Some(j) = e.job() {
+            if let Some(d) = j(&room).unwrap() {
+                e.install(d).unwrap();
+            }
+        }
+        assert!(!e.files().is_empty(), "no run written");
+        assert!(e.mems().all(Memtable::is_empty), "entries left in memory");
+        check(&e, &model, "saved");
+        // Ascending past the last key: the tail, spilled.
+        for i in 40_000..60_000u64 {
+            let v = value(&rng);
+            model.insert(k(i), v.len());
+            e.apply(&[(k(i), Some(v))]).unwrap();
+            while let Some(j) = e.spill() {
+                let d = j(&room).unwrap().expect("a spill");
+                e.install(d).unwrap();
+            }
+        }
+        check(&e, &model, "loaded");
     }
 
     /// The block cache keeps within its bytes, finds what it holds, and

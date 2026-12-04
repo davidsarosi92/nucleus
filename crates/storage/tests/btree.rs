@@ -1057,3 +1057,72 @@ fn a_first_entry_read_alone_is_a_ranges_first() {
         );
     }
 }
+
+/// `approx_bytes` (PLAN.md §M18 S3) against the bytes summed entry by
+/// entry: exact over a range of up to 64 leaves (each read), close over a
+/// wide one (64 sampled, the leaves counted from the internal nodes) —
+/// within half and twice where, as here, one value in fifty overflows and
+/// those hold most of the bytes — and about right on the whole.
+#[test]
+fn approx_bytes_is_close_to_the_bytes() {
+    harness::run("btree_approx_bytes", 4, |seed| {
+        let p = platform(seed);
+        let mut tree = new_tree(&p, 512);
+        let rng = SplitMix64::new(seed);
+        // Past APPROX_LEVEL (1024) leaves over the whole: a level thinned.
+        let n = 100_000 + rng.below(40_000) as usize;
+        let mut model: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        for i in 0..n {
+            let k = format!("{:08}", i * 3).into_bytes();
+            // Mostly small, now and then a value of overflow pages.
+            let len = if rng.below(50) == 0 {
+                3000 + rng.below(20_000) as usize
+            } else {
+                rng.below(200) as usize
+            };
+            let v: Vec<u8> = (0..len).map(|_| rng.below(256) as u8).collect();
+            tree.insert(&k, &v).unwrap();
+            model.insert(k, v.len());
+        }
+        let exact = |s: &[u8], e: Option<&[u8]>| -> u64 {
+            let end = e.map_or(Bound::Unbounded, Bound::Excluded);
+            model
+                .range::<[u8], _>((Bound::Included(s), end))
+                .map(|(k, v)| (k.len() + v) as u64)
+                .sum()
+        };
+        let (mut est_sum, mut exact_sum) = (0f64, 0f64);
+        for _ in 0..200 {
+            let a = rng.below(n as u64 * 3);
+            let b = a + rng.below(n as u64 * 3 + 1 - a);
+            let start = format!("{a:08}").into_bytes();
+            let end = (rng.below(6) != 0).then(|| format!("{b:08}").into_bytes());
+            let got = tree.approx_bytes(&start, end.as_deref()).unwrap();
+            let want = exact(&start, end.as_deref());
+            let leaves = tree
+                .split_keys(&start, end.as_deref(), 1 << 20, 1)
+                .unwrap()
+                .len()
+                + 1;
+            if leaves <= 60 {
+                assert_eq!(got, want, "{leaves} leaves over {start:?}..{end:?}");
+            } else {
+                let r = got as f64 / want as f64;
+                assert!(
+                    (0.5..2.0).contains(&r),
+                    "{got} against {want} over {leaves} leaves"
+                );
+                est_sum += got as f64;
+                exact_sum += want as f64;
+            }
+        }
+        let all = tree.approx_bytes(b"", None).unwrap() as f64 / exact(b"", None) as f64;
+        assert!((0.5..2.0).contains(&all), "the whole tree: {all}");
+        if exact_sum > 0.0 {
+            let r = est_sum / exact_sum;
+            assert!((0.9..1.1).contains(&r), "on the whole {r}");
+        }
+        assert_eq!(tree.approx_bytes(b"9", None).unwrap(), 0);
+        assert_eq!(tree.approx_bytes(b"5", Some(b"4")).unwrap(), 0);
+    });
+}

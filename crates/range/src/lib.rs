@@ -32,7 +32,7 @@ use nucleus_kv::{
 use nucleus_platform::{Rng, SplitMix64};
 
 pub use desc::Descriptor;
-pub use store::{Mismatch, RangeStore};
+pub use store::{Balanced, Mismatch, RangeStore, Sizes};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -58,6 +58,68 @@ fn store_of(kv: &Arc<dyn Kv>) -> Result<Arc<RangeStore>> {
     let s = Arc::new(RangeStore::open(Arc::clone(kv))?);
     stores.insert(key, Arc::downgrade(&s));
     Ok(s)
+}
+
+/// The ranges' authorities of `instance`'s branches open in this process.
+fn stores_of(instance: u64) -> Vec<Arc<RangeStore>> {
+    lock(&STORES)
+        .range((instance, String::new())..)
+        .take_while(|((i, _), _)| *i == instance)
+        .filter_map(|(_, w)| w.upgrade())
+        .collect()
+}
+
+/// The periodic size check in the background (PLAN.md §M18 S3): every
+/// so often a [`RangeStore::balance`] pass over each branch of its
+/// database open in this process.  Stopped when dropped.
+pub struct Balancer {
+    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Balancer {
+    fn start(instance: u64, own: Weak<RangeStore>, sizes: Sizes, every: Duration) -> Self {
+        let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let s = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("ranges".into())
+            .spawn(move || {
+                loop {
+                    let (flag, cv) = &*s;
+                    let stopped = cv
+                        .wait_timeout_while(lock(flag), every, |stopped| !*stopped)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    if *stopped {
+                        return;
+                    }
+                    drop(stopped);
+                    let stores = if instance == 0 {
+                        own.upgrade().into_iter().collect()
+                    } else {
+                        stores_of(instance)
+                    };
+                    for st in stores {
+                        if let Err(e) = st.balance(sizes) {
+                            eprintln!("nucleus: the ranges' size check: {e}");
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for Balancer {
+    fn drop(&mut self) {
+        let (flag, cv) = &*self.stop;
+        *lock(flag) = true;
+        cv.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// Where requests go: a location cache in front of the ranges' servers.
@@ -180,6 +242,17 @@ impl Ranged {
         self.store().set_layout(Arc::clone(&layout));
         self.layout = Some(layout);
         self
+    }
+
+    /// Splits and merges its database's ranges by size from now on, a
+    /// pass every `every` ([`Balancer`]) until the handle is dropped.
+    pub fn balance_every(&self, sizes: Sizes, every: Duration) -> Balancer {
+        Balancer::start(
+            self.inner.instance(),
+            Arc::downgrade(self.store()),
+            sizes,
+            every,
+        )
     }
 
     /// Its ranges' authority.
@@ -359,6 +432,7 @@ impl Kv for Ranged {
                     generation: d.generation,
                     sticky: d.sticky,
                     forced: d.forced,
+                    bytes: self.store().size(d).ok().flatten(),
                 })
                 .collect(),
         ))
@@ -732,6 +806,10 @@ impl KvTxn for RangedTxn {
 
     fn split_points(&self, start: &[u8], end: Option<&[u8]>, parts: usize) -> Result<Vec<Vec<u8>>> {
         self.inner.split_points(start, end, parts)
+    }
+
+    fn approx_bytes(&self, start: &[u8], end: Option<&[u8]>) -> Result<Option<u64>> {
+        self.inner.approx_bytes(start, end)
     }
 
     fn split_points_fine(

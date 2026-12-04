@@ -62,6 +62,62 @@ pub struct RangeStore {
 #[derive(Debug)]
 pub struct Mismatch(pub Arc<Descriptor>);
 
+/// When ranges split and merge by size (PLAN.md §M18 S3): a range past
+/// `split` bytes is split; one below `merge` is merged with the next when
+/// the two hold under `merged` — the gap between them (hysteresis) keeps a
+/// merged range from splitting again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sizes {
+    /// A range past these bytes is split.
+    pub split: u64,
+    /// A range below these bytes is merged with the next ...
+    pub merge: u64,
+    /// ... when the two hold fewer than these.
+    pub merged: u64,
+}
+
+impl Sizes {
+    /// 256 MiB, 64 MiB, 128 MiB (TiKV's region size since 8.4; CockroachDB's
+    /// are 512 and 128): revisited by §M19's snapshot measurements.
+    pub const DEFAULT: Self = Self::split_past(256 << 20);
+
+    /// Splits past `split` bytes; merges below a quarter of it into under
+    /// half of it.
+    pub const fn split_past(split: u64) -> Self {
+        Self {
+            split,
+            merge: split / 4,
+            merged: split / 2,
+        }
+    }
+}
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// What a pass of [`RangeStore::balance`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Balanced {
+    /// Ranges split.
+    pub splits: u64,
+    /// Ranges merged into the one before.
+    pub merges: u64,
+}
+
+impl std::ops::AddAssign for Balanced {
+    fn add_assign(&mut self, o: Self) {
+        self.splits += o.splits;
+        self.merges += o.merges;
+    }
+}
+
+/// The most boundaries a size split weighs ([`RangeStore::split_key`]);
+/// more are thinned evenly.
+const SPLIT_CANDIDATES: usize = 64;
+
 impl RangeStore {
     /// The ranges of `kv`'s branch, read from their records — the first
     /// one written when there are none (a database that never had any),
@@ -297,6 +353,108 @@ impl RangeStore {
         let mut m = self.map.write().unwrap_or_else(|e| e.into_inner());
         m.insert(Arc::new(d));
         Ok(true)
+    }
+
+    /// About how many bytes range `d` holds, as stored
+    /// ([`KvTxn::approx_bytes`]); `None`: the store cannot tell.
+    pub fn size(&self, d: &Descriptor) -> Result<Option<u64>> {
+        let t = self.kv.begin(TxnOptions::read_only())?;
+        t.approx_bytes(&d.start, d.end.as_deref())
+    }
+
+    /// One pass of the periodic size check (PLAN.md §M18 S3; TiKV's split
+    /// checker and PD's merges, FoundationDB's data distributor): each
+    /// range past `sizes.split` split once ([`split_key`](Self::split_key)
+    /// says where), then from the first range on, one below `sizes.merge`
+    /// merged with the next while the two hold under `sizes.merged` —
+    /// across a table's start too (small tables share a range), never
+    /// across a forced or sticky one.  Sizes are estimates read from the
+    /// store's indexes; nothing is counted on a commit.  A replica's
+    /// ranges are its primary's to change: nothing.
+    pub fn balance(&self, sizes: Sizes) -> Result<Balanced> {
+        let mut done = Balanced::default();
+        if self.is_replica() {
+            return Ok(done);
+        }
+        for d in self.ranges() {
+            if let Some(n) = self.size(&d)?
+                && n > sizes.split
+                && let Some(at) = self.split_key(&d)?
+                && self.split(&at, false)?.is_some()
+            {
+                done.splits += 1;
+            }
+        }
+        let mut at = Vec::new();
+        loop {
+            let left = self.holding(&at);
+            let Some(end) = left.end.clone() else {
+                break;
+            };
+            let right = self.holding(&end);
+            let small = !right.forced
+                && !right.sticky
+                && match (self.size(&left)?, self.size(&right)?) {
+                    (Some(l), Some(r)) => l < sizes.merge && l + r < sizes.merged,
+                    _ => false,
+                };
+            if small && self.merge(&left.start, false)?.is_some() {
+                done.merges += 1;
+                // The merged range may take its next neighbour too.
+                at.clone_from(&left.start);
+                continue;
+            }
+            at = end;
+        }
+        Ok(done)
+    }
+
+    /// Where range `d` splits by size: tables first — at the boundary of
+    /// the layer above (a table's start) that balances it best, any with
+    /// bytes on both sides, so a large table comes apart from the small
+    /// ones beside it (CockroachDB's and Spanner's splits keep tables
+    /// apart; here small tables may share a range, merged) — else, within
+    /// one table, about its middle by bytes (the store's
+    /// [`KvTxn::split_points_fine`]), which [`split`](Self::split) rounds
+    /// down to a unit's start.  `None`: nowhere (a range of one leaf).
+    pub fn split_key(&self, d: &Descriptor) -> Result<Option<Vec<u8>>> {
+        let t = self.kv.begin(TxnOptions::read_only())?;
+        let end = d.end.as_deref();
+        if let Some(l) = self.layout() {
+            let mut cuts: Vec<Vec<u8>> = l
+                .boundaries(t.as_ref(), &d.start, end)?
+                .into_iter()
+                .map(|(k, _)| k)
+                .filter(|k| *k > d.start && end.is_none_or(|e| k.as_slice() < e))
+                .collect();
+            if cuts.len() > SPLIT_CANDIDATES {
+                let n = cuts.len();
+                cuts = (0..SPLIT_CANDIDATES)
+                    .map(|j| std::mem::take(&mut cuts[j * n / SPLIT_CANDIDATES]))
+                    .collect();
+            }
+            // The bytes left of each cut, from the pieces between them.
+            let mut left = Vec::with_capacity(cuts.len());
+            let mut sum = 0u64;
+            let mut from = d.start.as_slice();
+            for c in &cuts {
+                sum += t.approx_bytes(from, Some(c))?.unwrap_or(0);
+                left.push(sum);
+                from = c;
+            }
+            let total = sum + t.approx_bytes(from, end)?.unwrap_or(0);
+            let best = cuts
+                .iter()
+                .zip(&left)
+                .map(|(c, &l)| (l.min(total - l), c))
+                .max_by_key(|(smaller, _)| *smaller);
+            if let Some((smaller, c)) = best
+                && smaller > 0
+            {
+                return Ok(Some(c.clone()));
+            }
+        }
+        Ok(t.split_points_fine(&d.start, end, 2)?.into_iter().next())
     }
 
     fn write(&self, delete: &[&Descriptor], put: &[&Descriptor]) -> Result<()> {

@@ -87,7 +87,8 @@ usage:
                      [--trusted-proxy <cidr> …] [--max-connections <n>] [--insecure]
                      [--sync ordered|full] [--wal minimal|full] [--cache <size>]
                      [--index-cache <size>] [--secrets-key <file>] [--subject-keys <file>]
-                     [--history <duration>] [--ranges] [--backup-key <file>]
+                     [--history <duration>] [--ranges [--range-split <size>]
+                      [--range-check <duration>]] [--backup-key <file>]
                      [--root-key <file> | --root-key-env <var> | --root-passphrase-env <var>
                       | --root-kms <scheme>:<key>]
                      [--old-key-files remove|keep|manual] [--encrypt-backups yes|no]
@@ -188,7 +189,11 @@ usage:
                                     default none); --ranges cuts the
                                     keyspace into ranges (ALTER TABLE …
                                     SPLIT AT, nc_catalog.ranges; the
-                                    distributed layer's first step);
+                                    distributed layer's first step), each
+                                    split past --range-split bytes
+                                    (default 256MB), merged below a quarter
+                                    of it, checked each --range-check
+                                    (default 10s);
                                     --backup-to backs up
                                     each --backup-every (1d, 6h) to a
                                     repository (BACKUP TO's), each

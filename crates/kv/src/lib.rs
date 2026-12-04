@@ -693,6 +693,9 @@ pub struct RangeInfo {
     pub sticky: bool,
     /// Its start is a boundary no merge takes away (a route's).
     pub forced: bool,
+    /// About how many bytes it holds ([`KvTxn::approx_bytes`]); `None`:
+    /// the store cannot tell.
+    pub bytes: Option<u64>,
 }
 
 /// How the layer above lays out its keys, for a store cut into ranges
@@ -1014,6 +1017,17 @@ pub trait KvTxn: Send {
     fn split_points(&self, start: &[u8], end: Option<&[u8]>, parts: usize) -> Result<Vec<Vec<u8>>> {
         let _ = (start, end, parts);
         Ok(Vec::new())
+    }
+
+    /// About how many bytes the store holds for the keys in `[start, end)`
+    /// (`end` `None`: no bound) — every version kept, as stored — read
+    /// cheaply from its indexes (a few dozen pages), for a range's periodic
+    /// size check (PLAN.md §M18 S3); `None` (the default) when the
+    /// implementation cannot tell.  This transaction's own writes are not
+    /// counted.
+    fn approx_bytes(&self, start: &[u8], end: Option<&[u8]>) -> Result<Option<u64>> {
+        let _ = (start, end);
+        Ok(None)
     }
 
     /// [`split_points`](Self::split_points) with parts as small as a few
@@ -2010,6 +2024,10 @@ impl KvTxn for LocalTxn {
 
     fn split_points(&self, start: &[u8], end: Option<&[u8]>, parts: usize) -> Result<Vec<Vec<u8>>> {
         Ok(self.0.split_points(start, end, parts, SPLIT_MIN_LEAVES)?)
+    }
+
+    fn approx_bytes(&self, start: &[u8], end: Option<&[u8]>) -> Result<Option<u64>> {
+        Ok(self.0.approx_bytes(start, end)?)
     }
 
     fn split_points_fine(

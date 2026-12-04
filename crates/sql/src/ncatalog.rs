@@ -207,6 +207,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("sticky", B),
             ("forced", B),
             ("table_name", T),
+            ("bytes", I),
         ],
     ),
     (
@@ -1000,7 +1001,8 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
         }
         "ranges" => {
             // The ranges the database's store is cut into (PLAN.md §M18):
-            // none when it is not; each with the table its start lies in.
+            // none when it is not; each with the table its start lies in
+            // and about how many bytes it holds (§M18 S3).
             if let Some(kv) = crate::datetime::current_kv()
                 && let Some(ranges) = kv.ranges()?
             {
@@ -1018,6 +1020,9 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         Value::Bool(r.sticky),
                         Value::Bool(r.forced),
                         table,
+                        r.bytes.map_or(Value::Null, |n| {
+                            Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
+                        }),
                     ]);
                 }
             }

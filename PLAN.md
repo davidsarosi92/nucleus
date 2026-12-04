@@ -308,7 +308,7 @@ are marked ✅.
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
-| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point |
+| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`) |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
@@ -17642,6 +17642,57 @@ A distributed implementation of the KV contract.  F1/F2 code is unchanged.
       automatic splits' rule, S3's; `nc_split_range` / `nc_merge_range`
       (the store's methods serve the tests); a replica's ranges follow the
       primary's records only as loaded (§M19 replicates ranges each).
+
+    **S3 ✅ (2026-12-04).**  As built (DOCS §6.6):
+    - Sizes estimated, never counted on a commit: the KV contract's
+      `approx_bytes(start, end)` (default: cannot tell), each engine's over
+      its part (`Engine::approx_bytes`, `Tables::approx_bytes`).  The
+      B+tree's (`BTree::approx_bytes`): the leaves over the range counted
+      from the internal nodes, a level past 1024 nodes thinned evenly and
+      the count scaled back, then 64 leaves read, evenly spread, for their
+      bytes in the range (an overflow chain by its length in the cell) —
+      PLAN's "pages × fill", about a hundred pages.  32 leaves sampled
+      first: one value in fifty overflowing, holding most of the bytes,
+      gave 0.59 of the truth over a range of 806 leaves; 64 keep the tests'
+      ranges within ±25 %, exact up to a few dozen leaves.  The LSM tree's:
+      its runs' blocks over the range from their indexes, its memtables'
+      entries (4096 summed, then the sampled keys standing for the rest),
+      the tail by its share of the tail's bytes.
+    - `RangeStore::balance(Sizes)`: each range past `split` split once a
+      pass; then from the left a range below `merge` merged with the next
+      while both hold under `merged` (CockroachDB's merge into the left).
+      Defaults 256 / 64 / 128 MiB (`Sizes::split_past(n)`: n, n/4, n/2).
+    - Where a size split goes — **tables first**: the table start (the
+      layout's boundary) balancing the range best, any with bytes on both
+      sides; within one table the store's split points' middle, rounded to
+      a unit.  A first rule took a table start only when its smaller side
+      held an eighth of the bytes: the SQL test showed a large table never
+      starting a range of its own when small tables came before it (each
+      cut fell inside it, the small ones always under an eighth) — so any
+      balancing table start is taken.  Small tables still share a range:
+      merges cross table starts that are not forced.
+    - `Ranged::balance_every(sizes, every)`: a thread, a pass over each
+      branch of its database open in the process; a replica's pass does
+      nothing.  `nucleus server --ranges` runs it, `--range-split <size>`
+      (256MB), `--range-check <duration>` (10s).  `nc_catalog.ranges.bytes`.
+    - Measured on a copy of TPC-H SF1's column tables (1.2 GB estimated):
+      four ranges at the first pass — the catalog and small tables
+      (74 MiB), `orders` (87), `lineitem` 484 and 562 — and six for
+      `lineitem` (129–243 MiB) two passes later; listing the eight ranges
+      with their sizes ~35 ms over `ncsql` (the first, cold, 400 ms).
+    - Tests: the estimates against sums entry by entry (B+tree past 1024
+      leaves with overflow values; LSM map, tail, saved and spilled runs);
+      ranges split to size and settled (a second pass changes nothing),
+      emptied, vacuumed and merged back, every key read; a small range
+      kept beside one the two would make too large; the background check
+      under three writers reading their own writes; SQL tables first and
+      small tables together; the server splitting in the background.
+      Mutants, all killed (two only after tests were added for them: a
+      small range beside a large one, the memtable's map path): splits
+      blind to tables, merges past `merged`, overflow not counted, the
+      thinned level not scaled, the memtable's sampled rest dropped, a
+      run's blocks counted from its first.
+    - Not yet: load (S4); the size check's cost measured under load (S5).
 
 **Done when:** every SQL and document suite passes through the ranged KV
 with ranges small enough to split each table many times; splits and

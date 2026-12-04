@@ -185,6 +185,13 @@ type Patches<'t> = Vec<(usize, &'t [u8])>;
 /// Leaves a rekeying's worker looks through at least.
 const REKEY_RUN: usize = 64;
 
+/// The most nodes of a level [`BTree::approx_bytes`] reads; a wider level
+/// is thinned evenly to these.
+const APPROX_LEVEL: usize = 1024;
+
+/// The most leaves [`BTree::approx_bytes`] reads for their bytes.
+const APPROX_LEAVES: usize = 64;
+
 /// The key ends [`BTree::rekey`] rewrites: pairs of an old end and the
 /// new one, all of one length.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -721,6 +728,93 @@ impl BTree {
         Ok((1..parts)
             .map(|j| keys[j * keys.len() / parts].clone())
             .collect())
+    }
+
+    /// About how many bytes the entries with keys in `[start, end)` (`end`
+    /// `None`: no bound) take — keys and stored values, an overflowing
+    /// value's chain included.  The leaves over the range counted from the
+    /// internal nodes (a level past [`APPROX_LEVEL`] nodes thinned evenly,
+    /// the count scaled back), and up to [`APPROX_LEAVES`] of them read
+    /// for their bytes in the range: "pages × fill" for a range's periodic
+    /// size check (PLAN.md §M18 S3), at most about a hundred pages read,
+    /// never every leaf.  An estimate — exact over a range of a few dozen
+    /// leaves; noisier where a few large values (overflow pages) hold most
+    /// of the bytes, since a leaf sampled holds few of them.
+    pub fn approx_bytes(&self, start: &[u8], end: Option<&[u8]>) -> Result<u64> {
+        if end.is_some_and(|e| e <= start) {
+            return Ok(0);
+        }
+        let mut level = vec![self.root];
+        let mut scale = 1.0f64;
+        loop {
+            if level.len() > APPROX_LEVEL {
+                scale *= level.len() as f64 / APPROX_LEVEL as f64;
+                level = (0..APPROX_LEVEL)
+                    .map(|j| level[j * level.len() / APPROX_LEVEL])
+                    .collect();
+            }
+            let mut next = Vec::new();
+            for &id in &level {
+                let r = self.pool.fetch(id)?;
+                let page = r.read();
+                let corrupt = |reason| Error::Corrupt { page: id, reason };
+                let v = View::new(&page).map_err(corrupt)?;
+                if v.is_leaf() {
+                    // Every node of a level is at one depth: all leaves.
+                    return self.leaves_bytes(&level, scale, start, end);
+                }
+                for i in v.child_index(start).map_err(corrupt)?..=v.len() {
+                    if i > 0
+                        && let Some(e) = end
+                        && v.key(i - 1).map_err(corrupt)?.order(e).is_ge()
+                    {
+                        break;
+                    }
+                    next.push(v.child(i).map_err(corrupt)?);
+                }
+            }
+            level = next;
+        }
+    }
+
+    /// [`approx_bytes`](Self::approx_bytes)' last step: `leaves` (standing
+    /// for `scale` times as many) sampled.
+    fn leaves_bytes(
+        &self,
+        leaves: &[PageId],
+        scale: f64,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<u64> {
+        let n = leaves.len();
+        let picks = n.min(APPROX_LEAVES);
+        let mut bytes = 0u64;
+        for j in 0..picks {
+            let id = leaves[j * n / picks];
+            let r = self.pool.fetch(id)?;
+            let page = r.read();
+            let corrupt = |reason| Error::Corrupt { page: id, reason };
+            let v = View::new(&page).map_err(corrupt)?;
+            for i in 0..v.len() {
+                let k = v.key(i).map_err(corrupt)?;
+                if k.order(start).is_lt() {
+                    continue;
+                }
+                if end.is_some_and(|e| k.order(e).is_ge()) {
+                    break;
+                }
+                let stored = match v.value(i).map_err(corrupt)? {
+                    ValRef::Inline(b) => b.len() as u64,
+                    ValRef::Packed { block, .. } => block.len() as u64,
+                    ValRef::Overflow { len, .. } => len,
+                };
+                bytes += k.len() as u64 + stored;
+            }
+        }
+        if picks == 0 {
+            return Ok(0);
+        }
+        Ok((bytes as f64 * n as f64 / picks as f64 * scale) as u64)
     }
 
     /// A cursor, positioned before the first entry.

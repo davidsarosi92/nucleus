@@ -4421,6 +4421,17 @@ impl Transaction {
         Ok(out)
     }
 
+    /// About how many bytes the store holds for user keys in `[start, end)`
+    /// — every version, as stored ([`nucleus_storage::Tables::approx_bytes`]);
+    /// this transaction's own writes not counted.  `None`: an engine over
+    /// part of it cannot tell.
+    pub fn approx_bytes(&self, start: &[u8], end: Option<&[u8]>) -> Result<Option<u64>> {
+        let tree = self.engine.store.read()?;
+        let lo = first_version(start);
+        let hi = end.map(first_version);
+        Ok(tree.approx_bytes(&lo, hi.as_deref())?)
+    }
+
     /// The keys and values in `(start, end)`, ascending, as this transaction
     /// sees them.
     pub fn scan(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Scan<'_>> {

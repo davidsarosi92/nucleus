@@ -11,7 +11,7 @@ use std::sync::Arc;
 use nucleus_kv::{Database, Kv, KvTxn, Options, TxnOptions};
 use nucleus_platform::sim::SimPlatform;
 use nucleus_platform::{Rng, SplitMix64};
-use nucleus_range::{Descriptor, Ranged};
+use nucleus_range::{Balanced, Descriptor, Ranged, Sizes};
 
 fn db() -> Arc<dyn Kv> {
     Arc::new(Database::open_in_memory(Options::default()).unwrap())
@@ -318,4 +318,170 @@ fn splits_and_merges_survive_a_crash_at_any_io_point() {
             }
         });
     }
+}
+
+/// Passes of the size check until one changes nothing.
+fn balance_until_still(s: &nucleus_range::RangeStore, sizes: Sizes) -> (u64, u64) {
+    let (mut splits, mut merges) = (0, 0);
+    for _ in 0..60 {
+        let b = s.balance(sizes).unwrap();
+        s.check().unwrap();
+        if b == Balanced::default() {
+            return (splits, merges);
+        }
+        splits += b.splits;
+        merges += b.merges;
+    }
+    panic!("the ranges never settle");
+}
+
+/// Every range at most the split size; no small range beside one it
+/// would merge with.
+fn sized_as_asked(s: &nucleus_range::RangeStore, sizes: Sizes) {
+    let ranges = s.ranges();
+    let bytes: Vec<u64> = ranges.iter().map(|d| s.size(d).unwrap().unwrap()).collect();
+    for (d, &n) in ranges.iter().zip(&bytes) {
+        assert!(n <= sizes.split, "range {} holds {n}", d.id);
+    }
+    for w in bytes.windows(2) {
+        assert!(
+            !(w[0] < sizes.merge && w[0] + w[1] < sizes.merged),
+            "two ranges left apart: {w:?}"
+        );
+    }
+}
+
+/// §M18 S3: past the split size a range is split, about in the middle by
+/// bytes, until every one fits; once settled another pass changes
+/// nothing (the merge size well below: no range splits and merges back
+/// and forth); emptied, they merge again; every key read through them.
+#[test]
+fn ranges_split_and_merge_by_size() {
+    let r = Ranged::new(db()).unwrap();
+    let s = r.store();
+    let sizes = Sizes::split_past(64 << 10);
+    let rng = SplitMix64::new(9);
+    let n = 20_000u64;
+    for batch in 0..n / 1000 {
+        let mut t = r.begin(TxnOptions::default()).unwrap();
+        for i in batch * 1000..(batch + 1) * 1000 {
+            let v: Vec<u8> = (0..200).map(|_| rng.below(256) as u8).collect();
+            t.put(&key(i), &v).unwrap();
+        }
+        t.commit().unwrap();
+    }
+    let (splits, _) = balance_until_still(s, sizes);
+    let count = s.ranges().len();
+    // About 4.2 MB: 64 ranges at least, each past a quarter of 64 KiB
+    // or beside a neighbour too large to take.
+    assert!(
+        splits >= 64 && (64..=300).contains(&count),
+        "{splits} splits, {count} ranges"
+    );
+    sized_as_asked(s, sizes);
+    assert_eq!(s.balance(sizes).unwrap(), Balanced::default(), "settled");
+    let t = r.begin(TxnOptions::read_only()).unwrap();
+    let keys = user(all(t.as_ref(), Bound::Unbounded, Bound::Unbounded));
+    assert_eq!(keys.len() as u64, n);
+    drop(t);
+
+    // Nine keys in ten deleted, their versions gone: merges.
+    let mut t = r.begin(TxnOptions::default()).unwrap();
+    for i in (0..n).filter(|i| i % 10 != 0) {
+        t.delete(&key(i)).unwrap();
+    }
+    t.commit().unwrap();
+    r.vacuum().unwrap();
+    let (_, merges) = balance_until_still(s, sizes);
+    let left = s.ranges().len();
+    assert!(
+        merges > 0 && left * 4 < count,
+        "{merges} merges, {count} → {left} ranges"
+    );
+    sized_as_asked(s, sizes);
+    let t = r.begin(TxnOptions::read_only()).unwrap();
+    let keys = user(all(t.as_ref(), Bound::Unbounded, Bound::Unbounded));
+    assert_eq!(keys.len() as u64, n / 10);
+}
+
+/// A small range beside one the two would make too large stays apart:
+/// merged, they would hold more than `merged` (and past `split`, cut
+/// again).
+#[test]
+fn a_small_range_is_not_merged_into_a_large_one() {
+    let r = Ranged::new(db()).unwrap();
+    let s = r.store();
+    let sizes = Sizes::split_past(64 << 10);
+    let mut t = r.begin(TxnOptions::default()).unwrap();
+    for i in 0..300u64 {
+        // k0000..k0019 small, then about 60 KB.
+        let len = if i < 20 { 100 } else { 210 };
+        t.put(&key(i), &vec![i as u8; len]).unwrap();
+    }
+    t.commit().unwrap();
+    s.split(&key(20), false).unwrap().unwrap();
+    let sized: Vec<u64> = s
+        .ranges()
+        .iter()
+        .map(|d| s.size(d).unwrap().unwrap())
+        .collect();
+    assert!(
+        sized[0] < sizes.merge && sized[1] < sizes.split && sized[1] > sizes.merged,
+        "{sized:?}"
+    );
+    assert_eq!(s.balance(sizes).unwrap(), Balanced::default());
+    assert_eq!(s.ranges().len(), 2);
+}
+
+/// The size check in the background while transactions write and read:
+/// ranges split and merge under them, nothing lost or doubled.
+#[test]
+fn the_background_size_check_loses_nothing() {
+    let r = Arc::new(Ranged::new(db()).unwrap());
+    let sizes = Sizes::split_past(16 << 10);
+    let b = r.balance_every(sizes, std::time::Duration::from_millis(1));
+    let writers: Vec<_> = (0..3u64)
+        .map(|w| {
+            let r = Arc::clone(&r);
+            std::thread::spawn(move || {
+                let rng = SplitMix64::new(w);
+                for batch in 0..100u64 {
+                    let mut t = r.begin(TxnOptions::default()).unwrap();
+                    for i in 0..50u64 {
+                        let n = (batch * 50 + i) * 3 + w;
+                        let v: Vec<u8> = (0..100).map(|_| rng.below(256) as u8).collect();
+                        t.put(&key(n), &v).unwrap();
+                    }
+                    t.commit().unwrap();
+                    // And a read across ranges: what it wrote, all there.
+                    let t = r.begin(TxnOptions::read_only()).unwrap();
+                    let mine = user(all(t.as_ref(), Bound::Unbounded, Bound::Unbounded))
+                        .iter()
+                        .filter(|(k, _)| {
+                            std::str::from_utf8(&k[1..])
+                                .unwrap()
+                                .parse::<u64>()
+                                .unwrap()
+                                % 3
+                                == w
+                        })
+                        .count() as u64;
+                    assert_eq!(mine, (batch + 1) * 50);
+                }
+            })
+        })
+        .collect();
+    for w in writers {
+        w.join().unwrap();
+    }
+    drop(b);
+    let s = r.store();
+    s.check().unwrap();
+    let (splits, _) = s.made();
+    assert!(splits >= 20, "{splits} splits");
+    let t = r.begin(TxnOptions::read_only()).unwrap();
+    assert_eq!(
+        user(all(t.as_ref(), Bound::Unbounded, Bound::Unbounded)).len(),
+        15_000
+    );
 }

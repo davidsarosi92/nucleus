@@ -6,7 +6,12 @@
   the distributed layer's unit (PLAN.md §M18): `ALTER TABLE t SPLIT AT
   VALUES (…)`, `UNSPLIT AT VALUES (…)`, `UNSPLIT ALL`, and
   `nc_catalog.ranges`.  Ranges never cut a row's long values or a column
-  segment; a table on the LSM engine has ranges of its own.
+  segment; a table on the LSM engine has ranges of its own.  Ranges split
+  and merge by size in the background: past `--range-split` (default
+  256MB) a range is split — at a table's start first — and below a
+  quarter of it merged with the next while the two hold under half,
+  checked every `--range-check` (default 10s); `nc_catalog.ranges.bytes`
+  says about how many bytes each holds.
 - A cluster's vote weighs the epoch of the candidate's last commit
   before its timestamp (Raft's election restriction whole, PLAN.md
   §M17.5): a former primary with commits past the fork no longer refuses

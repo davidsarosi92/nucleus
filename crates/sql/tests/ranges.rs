@@ -262,3 +262,87 @@ fn routes_and_partitions_keep_their_boundaries() {
     r.store().check().unwrap();
     assert_eq!(texts(&mut s, "SELECT count(*) FROM logs"), ["100"]);
 }
+
+/// §M18 S3: the size check splits at tables' starts first — a range
+/// holding several tables is cut between them, one table's alone inside
+/// it — and leaves small tables sharing a range; `nc_catalog.ranges`
+/// says what each range holds.
+#[test]
+fn size_splits_keep_tables_apart_and_small_tables_together() {
+    let r = ranged();
+    let mut s = Session::new(Arc::clone(&r) as Arc<dyn Kv>);
+    for i in 1..=5 {
+        run(
+            &mut s,
+            &format!("CREATE TABLE s{i} (k int PRIMARY KEY, v text)"),
+        );
+        run(
+            &mut s,
+            &format!("INSERT INTO s{i} SELECT g, 'v' FROM generate_series(1, 20) g"),
+        );
+    }
+    run(&mut s, "CREATE TABLE big (k int PRIMARY KEY, v text)");
+    run(
+        &mut s,
+        "INSERT INTO big SELECT g, md5(g::text) || md5((g * 7)::text) FROM generate_series(1, 20000) g",
+    );
+    run(&mut s, "CREATE TABLE mid (k int PRIMARY KEY, v text)");
+    run(
+        &mut s,
+        "INSERT INTO mid SELECT g, md5(g::text) || md5((g * 3)::text) FROM generate_series(1, 4000) g",
+    );
+    run(&mut s, "CREATE TABLE z (k int PRIMARY KEY)");
+    run(&mut s, "INSERT INTO z VALUES (1), (2)");
+    let sizes = nucleus_range::Sizes::split_past(256 << 10);
+    let mut passes = 0;
+    while r.store().balance(sizes).unwrap() != nucleus_range::Balanced::default() {
+        r.store().check().unwrap();
+        passes += 1;
+        assert!(passes < 40, "never settles");
+    }
+    // Where ranges start: per table, how many inside it, and whether one
+    // at its start (a table's start key: `01` and its id, five bytes).
+    let per_table = |s: &mut Session, name: &str| -> (i64, bool) {
+        let row = texts(
+            s,
+            &format!(
+                "SELECT count(*) FILTER (WHERE length(start_key) > 5), \
+                 count(*) FILTER (WHERE length(start_key) = 5) > 0 \
+                 FROM nc_catalog.ranges WHERE table_name = '{name}'"
+            ),
+        );
+        let mut it = row[0].split(' ');
+        (it.next().unwrap().parse().unwrap(), it.next() == Some("t"))
+    };
+    // big (about 1.6 MB) cut inside, at its start too: tables first.
+    let (inside, at_start) = per_table(&mut s, "big");
+    assert!(
+        inside >= 5 && at_start,
+        "big: {inside} inside, at its start {at_start}"
+    );
+    // mid (about 330 KB): apart from big, cut once or not at all.
+    let (inside, at_start) = per_table(&mut s, "mid");
+    assert!(
+        inside <= 1 && at_start,
+        "mid: {inside} inside, at its start {at_start}"
+    );
+    // The small tables share: none cut, few starting a range.
+    let mut starts = 0;
+    for name in ["s1", "s2", "s3", "s4", "s5", "z"] {
+        let (inside, at_start) = per_table(&mut s, name);
+        assert_eq!(inside, 0, "{name} cut");
+        starts += i32::from(at_start);
+    }
+    assert!(starts <= 2, "{starts} small tables start a range");
+    // What each holds: about the whole between them.
+    let row = texts(
+        &mut s,
+        "SELECT count(*) FILTER (WHERE bytes IS NULL), max(bytes) <= 262144, sum(bytes) > 1500000 \
+         FROM nc_catalog.ranges",
+    );
+    assert_eq!(row, ["0 t t"]);
+    assert_eq!(
+        texts(&mut s, "SELECT count(*), sum(length(v)) FROM big"),
+        ["20000 1280000"]
+    );
+}

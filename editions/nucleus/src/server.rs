@@ -55,6 +55,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut cache_bytes = None;
     let mut history_time = std::time::Duration::ZERO;
     let mut ranges = false;
+    let mut range_sizes = nucleus_range::Sizes::DEFAULT;
+    let mut range_check = std::time::Duration::from_secs(10);
     let mut secrets_key = None::<String>;
     let mut subject_keys = None::<String>;
     let mut key_options = crate::keys::KeyOptions::default();
@@ -139,6 +141,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 cache_bytes = Some(nucleus_sql::dbsettings::memory(v).map_err(|e| e.message)?);
             }
             "--ranges" => ranges = true,
+            "--range-split" => {
+                let v = rest.next().ok_or("--range-split needs a size")?;
+                let n = nucleus_sql::dbsettings::memory(v).map_err(|e| e.message)?;
+                if n == 0 {
+                    return Err(format!("--range-split {v}: above 0"));
+                }
+                range_sizes = nucleus_range::Sizes::split_past(n as u64);
+            }
+            "--range-check" => {
+                let v = rest.next().ok_or("--range-check needs a duration")?;
+                let us = nucleus_sql::dbsettings::duration(v).map_err(|e| e.message)?;
+                if us <= 0 {
+                    return Err(format!("--range-check {v}: above 0"));
+                }
+                range_check = std::time::Duration::from_micros(us as u64);
+            }
             "--history" => {
                 let v = rest.next().ok_or("--history needs a duration")?;
                 let us = nucleus_sql::dbsettings::duration(v).map_err(|e| e.message)?;
@@ -766,12 +784,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let kv: Arc<dyn Kv> = Arc::new(db);
     // The keyspace cut into ranges (PLAN.md §M18): every read and write
     // routed.
+    // The ranges split and merged by size in the background (S3) while
+    // the server runs.
+    let mut _balancer = None;
     let kv: Arc<dyn Kv> = if ranges {
-        Arc::new(
-            nucleus_range::Ranged::new(kv)
-                .map_err(|e| e.to_string())?
-                .with_layout(nucleus_sql::ranges::layout()),
-        )
+        let r = nucleus_range::Ranged::new(kv)
+            .map_err(|e| e.to_string())?
+            .with_layout(nucleus_sql::ranges::layout());
+        _balancer = Some(r.balance_every(range_sizes, range_check));
+        Arc::new(r)
     } else {
         kv
     };

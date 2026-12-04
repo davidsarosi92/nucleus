@@ -2113,20 +2113,67 @@ transaction (as a branch is made); a partitioned table's partitions are
 split each on its own (`42809`); a database not cut into ranges refuses
 (`0A000`).  **`nc_catalog.ranges`** (`range_id`, `start_key`, `end_key`
 — `bytea`, the last one's end null —, `generation`, `sticky`, `forced`,
-`table_name` — the table its start lies in): empty when the database is
-not cut into ranges.  The KV contract carries it: `Kv::ranges()`,
+`table_name` — the table its start lies in, `bytes` — about how many it
+holds): empty when the database is not cut into ranges.  The KV contract carries it: `Kv::ranges()`,
 `split_range(at)`, `unsplit_range(at)` (the local store: none, refused).
 
+**Sizes** (§M18 S3).  A range's size is estimated, not counted on a
+commit (TiKV's approximate sizes, FoundationDB's sampled ones): the KV
+contract's `approx_bytes(start, end)` — every version kept, keys and
+values as stored — asked of each engine over its part.  The B+tree
+counts the leaves over the range from its internal nodes (a level of
+more than 1024 nodes thinned evenly, the count scaled back) and reads up
+to 64 of them, evenly spread, for their bytes in the range, an
+overflowing value's chain counted by the length its cell holds:
+"pages × fill", about a hundred pages read, exact over a range of a few
+dozen leaves; noisier (within ±25 % in the tests) where a few large
+values hold most of the bytes.  An LSM tree adds its runs' blocks over
+the range from their indexes in memory and its memtables' entries (the
+first 4096 summed, past them its sampled keys standing for the rest).
+`RangeStore::balance(sizes)` is one pass of the periodic check: each
+range past `split` bytes split once — **tables first**, at the table
+start (the layout's boundary) that balances it best, so a large table
+comes apart from the small ones beside it; within one table about its
+middle by bytes (the store's split points), rounded to a unit — then,
+from the first range on, a range below `merge` merged with the next
+while the two hold under `merged`, across a table's start too (small
+tables share a range) but never across a forced or sticky one.  The
+defaults: split past 256 MiB, merge below 64 MiB into under 128 MiB —
+the gap between them keeps a merged range from splitting again.  A
+replica's pass does nothing (its primary's records rule).
+
 **The server**: `nucleus server --ranges` cuts its database into ranges
-(its branches too) with the SQL layer's layout; without it the store is
-the local one, unchanged.  A replica keeps its ranges in memory, as
-loaded.
+(its branches too) with the SQL layer's layout, and runs the size check
+in the background (`Ranged::balance_every`, a thread, a pass over every
+branch of the database open in the process): `--range-split <size>`
+(default `256MB`; merges below a quarter of it into under half) every
+`--range-check <duration>` (default `10s`).  Without `--ranges` the store
+is the local one, unchanged.  A replica keeps its ranges in memory, as
+loaded.  On TPC-H SF1's column tables (1.2 GB estimated) a first pass
+found four ranges — the catalog and small tables (74 MiB), `orders`,
+`lineitem` in two of 484 and 562 MiB — and the next two cut `lineitem`
+into six of 129 to 243 MiB within seconds, `orders` and the small tables
+left whole.
 
 **Crashes.**  A crash at every I/O operation of a workload of writes,
 splits, merges and unsplits (dropped unsynced writes, torn writes):
 reopened, the ranges cover the keys and are those some step left, with
 that step's data — a split or a merge is one transaction (a mutant
 writing a split's two records in two is caught).
+
+**Size tests.**  The B+tree's estimate against the bytes summed entry by
+entry (random ranges of trees past 1024 leaves, one value in fifty in
+overflow pages), the LSM tree's in its map, its tail, its runs written
+by a save and by spills; ranges loaded past the split size split until
+each fits, settle (another pass changes nothing), emptied and vacuumed
+merge again, every key read through them; a small range left beside one
+the two would make too large; the background check under three writers
+reading what they wrote; in SQL, a large table cut apart from five small
+ones and a middle-sized one, the small ones sharing a range; the server
+splitting in the background.  Mutants, all killed: splits blind to
+tables, merges past `merged`, overflow chains not counted, the thinned
+level not scaled back, the memtable's sampled rest not counted, a run's
+blocks counted from its first.
 
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
@@ -11345,6 +11392,13 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-04 — ranges (§M18 S1–S3, §6.6):** the keyspace cut into
+  logical ranges, descriptors as keys, a ranged `Kv` with its router;
+  where a range may end (`KeyLayout`: units, forced boundaries),
+  `ALTER TABLE … SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`; sizes
+  estimated from the store's indexes (`approx_bytes`) and splits (tables
+  first) and merges by size in the background; `nucleus server --ranges`
+  (`--range-split`, `--range-check`).
 - **2026-12-02 — failover fixes (issue #29):** a vote given, and
   standing oneself, count as hearing a primary for a lease, so a member
   just elected is not replaced at once; a promoted replica takes writes

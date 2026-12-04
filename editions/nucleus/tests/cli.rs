@@ -2241,7 +2241,8 @@ fn a_server_cut_into_ranges() {
     let start = |ranges: bool| {
         let mut args = vec!["server", d, "--listen", "127.0.0.1:0"];
         if ranges {
-            args.push("--ranges");
+            // Split past 64 kB, checked often (S3's size check).
+            args.extend(["--ranges", "--range-split", "64kB", "--range-check", "50ms"]);
         }
         let mut server = Kill(
             Command::new(env!("CARGO_BIN_EXE_nucleus"))
@@ -2290,6 +2291,35 @@ fn a_server_cut_into_ranges() {
     let (server, addr) = start(true);
     let (ok, out) = sql(&addr, sticky);
     assert!(ok && out.contains(" 3"), "{out}");
+    // Grown past the split size: split in the background.
+    let (ok, out) = sql(
+        &addr,
+        "INSERT INTO t SELECT i, md5(i::text) || md5((i * 7)::text) FROM generate_series(1001, 20000) i",
+    );
+    assert!(ok, "{out}");
+    let by_size = "SELECT count(*) FROM nc_catalog.ranges WHERE table_name = 't' AND NOT sticky";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (ok, out) = sql(&addr, by_size);
+        let n: i64 = out
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .next()
+            .unwrap_or(0);
+        if ok && n >= 10 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not split by size: {out}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let (ok, out) = sql(&addr, "SELECT count(*), sum(id) FROM t");
+    assert!(
+        ok && out.contains("20000") && out.contains("200010000"),
+        "{out}"
+    );
     drop(server);
     // Not cut into ranges: refused, the view empty.
     let (server, addr) = start(false);

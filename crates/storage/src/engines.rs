@@ -95,6 +95,14 @@ pub trait Engine: Send + Sync {
         let _ = (start, end, parts, min_blocks);
         Ok(Vec::new())
     }
+    /// About how many bytes its entries with keys in `[start, end)` take
+    /// (keys and values as stored): a range's periodic size check
+    /// (PLAN.md §M18 S3), from what it can read cheaply.  None by default:
+    /// it cannot tell.
+    fn approx_bytes(&self, start: &[u8], end: Option<&[u8]>) -> Result<Option<u64>> {
+        let _ = (start, end);
+        Ok(None)
+    }
     /// Whether it holds no entry.
     fn is_empty(&self) -> bool;
     /// A copy, for a branch made from this one's.
@@ -530,6 +538,19 @@ impl Engine for MapEngine {
         Ok(())
     }
 
+    fn approx_bytes(&self, start: &[u8], end: Option<&[u8]>) -> Result<Option<u64>> {
+        if end.is_some_and(|e| e <= start) {
+            return Ok(Some(0));
+        }
+        let end = end.map_or(Bound::Unbounded, Bound::Excluded);
+        Ok(Some(
+            self.map
+                .range::<[u8], _>((Bound::Included(start), end))
+                .map(|(k, v)| (k.len() + v.len()) as u64)
+                .sum(),
+        ))
+    }
+
     fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -780,6 +801,29 @@ impl Tables {
             p if p.iter().any(|p| p.engine.is_some()) => Ok(Vec::new()),
             _ => self.tree.split_keys(start, end, parts, min_leaves),
         }
+    }
+
+    /// About how many bytes the entries in `[start, end)` take, each
+    /// engine's part asked of it ([`BTree::approx_bytes`] for the B+tree's);
+    /// `None` when an engine over part of it cannot tell.
+    pub fn approx_bytes(&self, start: &[u8], end: Option<&[u8]>) -> Result<Option<u64>> {
+        let end_b = end.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut total = 0u64;
+        for p in self.pieces(Bound::Included(start), end_b) {
+            let s = bound_key(&p.start, start);
+            let e = match &p.end {
+                Bound::Included(k) | Bound::Excluded(k) => Some(k.as_slice()),
+                Bound::Unbounded => None,
+            };
+            total += match p.engine {
+                Some(i) => match self.engines[i].approx_bytes(s, e)? {
+                    Some(n) => n,
+                    None => return Ok(None),
+                },
+                None => self.tree.approx_bytes(s, e)?,
+            };
+        }
+        Ok(Some(total))
     }
 
     /// Where these tables and `base`'s may differ: [`BTree::diff_ranges`]
