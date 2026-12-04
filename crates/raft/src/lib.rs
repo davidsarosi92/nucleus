@@ -37,6 +37,7 @@
 
 mod codec;
 mod core;
+pub mod driver;
 pub mod kv;
 pub mod linearizable;
 mod log;

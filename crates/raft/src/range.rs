@@ -430,7 +430,7 @@ impl Range {
                     });
                 }
             }
-            if !self.serves(c.op.key()) {
+            if c.op.keys().iter().any(|k| !self.serves(k)) {
                 return Ok(Effect::Moved {
                     client: c.client,
                     seq: c.seq,
@@ -566,6 +566,15 @@ fn execute(t: &mut dyn KvTxn, op: &Op) -> Result<Out> {
             was
         }
         Op::Get { key } => t.get(key)?,
+        Op::Batch { writes } => {
+            for (k, v) in writes {
+                match v {
+                    Some(v) => t.put(k, v)?,
+                    None => t.delete(k)?,
+                }
+            }
+            None
+        }
     })
 }
 

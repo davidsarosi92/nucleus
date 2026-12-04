@@ -34,6 +34,7 @@ use std::sync::Arc;
 use nucleus_kv::{Database, Kv as _, KvTxn, TxnOptions};
 
 use crate::codec::{Reader, Writer};
+use crate::driver::{Ack, Control, Driver, Heartbeat, Report, SYSTEM, Timing};
 use crate::kv::{Key, Out};
 use crate::multi::{GroupId, MultiNode, Packet, Round};
 use crate::range::{Change, Descriptor, Effect, INIT_INDEX, INIT_TERM, Image, Range};
@@ -288,6 +289,16 @@ pub struct Setup {
     /// Every entry applied kept, and carried by snapshots (the
     /// simulator's checks; never in a server).
     pub keep_history: bool,
+    /// The records the system range starts with
+    /// ([`crate::driver::initial_records`]), on a node of the first
+    /// voters.
+    pub system_records: Vec<(Vec<u8>, Vec<u8>)>,
+    /// How long the driver waits, if this node runs it.
+    pub timing: Timing,
+    /// Where the node is reached.
+    pub address: Vec<u8>,
+    /// Where it stands (`region=…,zone=…`).
+    pub locality: Vec<u8>,
 }
 
 /// A node: its groups, their ranges and the store they share.
@@ -311,6 +322,19 @@ pub struct Node {
     pub counts: Counts,
     /// Its events printed (`NUCLEUS_SIM_TRACE`).
     pub trace: bool,
+    /// The routing's history, as far as the driver told it.
+    routing: Routing,
+    /// The driver, while this node leads the system range.
+    driver: Option<Driver>,
+    /// Where the driver was last heard of.
+    driver_hint: Option<NodeId>,
+    timing: Timing,
+    address: Vec<u8>,
+    locality: Vec<u8>,
+    /// Its cluster's id (0: not yet told).
+    cluster: u64,
+    /// Refused by the driver: of another cluster, or its id another's.
+    pub refused: bool,
 }
 
 impl Node {
@@ -339,12 +363,20 @@ impl Node {
             events: Vec::new(),
             counts: Counts::default(),
             trace: false,
+            routing: Routing::default(),
+            driver: None,
+            driver_hint: None,
+            timing: setup.timing,
+            address: setup.address.clone(),
+            locality: setup.locality.clone(),
+            cluster: 0,
+            refused: false,
         };
-        n.recover(&setup.initial)?;
+        n.recover(&setup.initial, &setup.system_records)?;
         Ok(n)
     }
 
-    fn recover(&mut self, initial: &[Descriptor]) -> Fallible<()> {
+    fn recover(&mut self, initial: &[Descriptor], records: &[(Vec<u8>, Vec<u8>)]) -> Fallible<()> {
         use crate::range::{create, destroy, is_destroyed, load, stored};
         let states = self.groups.store().groups().clone();
         let mut unstarted = Vec::new();
@@ -410,7 +442,15 @@ impl Node {
                 if !self.groups.has(g) && !self.groups.is_tombstoned(g) {
                     let range = Range::new(d.clone());
                     let voters = self.cfg.voters.clone();
-                    self.db.write(|t| create(t, &range, &voters, INIT_INDEX))?;
+                    self.db.write(|t| {
+                        create(t, &range, &voters, INIT_INDEX)?;
+                        if g == SYSTEM {
+                            for (k, v) in records {
+                                t.put(k, v)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
                     self.start_range(g)?;
                 }
             }
@@ -595,7 +635,7 @@ impl Node {
     /// says — its committed entries queued to apply, its confirmed reads
     /// to serve.  The groups removed, whose waiting clients the caller
     /// sends elsewhere.  Its packets are the caller's to send.
-    pub fn take(&mut self, round: &Round, routing: &Routing) -> Fallible<Vec<GroupId>> {
+    pub fn take(&mut self, round: &Round) -> Fallible<Vec<GroupId>> {
         let mut removed = Vec::new();
         for (g, rd) in &round.groups {
             if let Some(s) = &rd.snapshot {
@@ -606,8 +646,9 @@ impl Node {
                     .filter(|(o, a)| *o != g && a.ready)
                     .map(|(&o, a)| (o, a.range().desc.clone()))
                     .collect();
-                let gone = crate::range::overlap(*g, &image.range.desc, &local, &routing.history)
-                    .expect("a snapshot let in meets no live range");
+                let gone =
+                    crate::range::overlap(*g, &image.range.desc, &local, &self.routing.history)
+                        .expect("a snapshot let in meets no live range");
                 self.db.write(|t| {
                     for &o in &gone {
                         crate::range::destroy(t, o)?;
@@ -789,7 +830,14 @@ impl Node {
     /// which (CockroachDB's replica GC queue asks its meta ranges).  A
     /// member removed goes from the store first (its keys, unless a merge
     /// gave them away).
-    pub fn admit(&mut self, mut p: Packet, routing: &Routing) -> Fallible<Packet> {
+    pub fn admit(&mut self, p: Packet) -> Fallible<Packet> {
+        let routing = std::mem::take(&mut self.routing);
+        let r = self.admit_with(p, &routing);
+        self.routing = routing;
+        r
+    }
+
+    fn admit_with(&mut self, mut p: Packet, routing: &Routing) -> Fallible<Packet> {
         let (merged, history) = (&routing.merged, &routing.history);
         let mut msgs = Vec::with_capacity(p.msgs.len());
         // Snapshots let in from this packet: installed together, so each
@@ -865,6 +913,190 @@ impl Node {
         self.events.extend(removed.into_iter().map(Event::Gone));
         Ok(p)
     }
+
+    /// The routing's history, as far as the driver told it.
+    pub fn routing(&self) -> &Routing {
+        &self.routing
+    }
+
+    /// The driver, if this node runs it.
+    pub fn driver(&self) -> Option<&Driver> {
+        self.driver.as_ref()
+    }
+
+    /// The driver, to ask a change of.
+    pub fn driver_mut(&mut self) -> Option<&mut Driver> {
+        self.driver.as_mut()
+    }
+
+    /// Where its heartbeat goes: the system range's leader as its member
+    /// knows, else where the driver was last heard of.
+    fn driver_at(&self) -> Option<NodeId> {
+        self.groups
+            .raft(SYSTEM)
+            .and_then(Raft::leader)
+            .or(self.driver_hint)
+    }
+
+    /// Its heartbeat to the driver ([`Heartbeat`]): alive, the ranges it
+    /// leads, its members frozen.  `None` for the driver's own node (taken
+    /// in at once); the destination `None` if it knows no driver (the
+    /// caller sends it to a node it knows).
+    pub fn heartbeat(&mut self) -> Option<(Option<NodeId>, Control)> {
+        let mut led = Vec::new();
+        let mut frozen = Vec::new();
+        for (g, r) in self.groups.rafts() {
+            let Some(app) = self.apps.get(&g).filter(|a| a.ready) else {
+                continue;
+            };
+            let range = app.range();
+            if range.frozen {
+                frozen.push((g, range.desc.generation));
+            }
+            if r.role() == Role::Leader {
+                let m = r.membership();
+                led.push(Report {
+                    range: g,
+                    term: r.term(),
+                    desc: range.desc.clone(),
+                    frozen: range.frozen,
+                    voters: m.voters.clone(),
+                    learners: m.learners.clone(),
+                    changing: !m.outgoing.is_empty() || !r.membership_committed(),
+                });
+            }
+        }
+        let hb = Heartbeat {
+            node: self.id(),
+            cluster: self.cluster,
+            address: self.address.clone(),
+            locality: self.locality.clone(),
+            history_len: self.routing.history.len() as u64,
+            led,
+            frozen,
+        };
+        if let Some(d) = self.driver.as_mut() {
+            let ack = d.heartbeat(hb);
+            let id = self.id();
+            self.take_ack(id, ack);
+            return None;
+        }
+        Some((self.driver_at(), Control::Heartbeat(hb)))
+    }
+
+    /// The driver's answer taken in: the history it did not hold.
+    fn take_ack(&mut self, from: NodeId, ack: Ack) {
+        self.driver_hint = Some(from);
+        if ack.refused {
+            self.refused = true;
+            return;
+        }
+        self.cluster = ack.cluster;
+        let held = self.routing.history.len() as u64;
+        if ack.history_from <= held {
+            let skip = (held - ack.history_from) as usize;
+            for c in ack.history.into_iter().skip(skip) {
+                if let Change::Merge { right, .. } = &c {
+                    self.routing.merged.insert(*right);
+                }
+                self.routing.history.push(c);
+            }
+        }
+    }
+
+    /// A control message from node `from` taken in: what to send back.
+    /// (An admin command proposed here wants a round after.)
+    pub fn control(&mut self, from: NodeId, msg: Control) -> Vec<(NodeId, Control)> {
+        match msg {
+            Control::Heartbeat(hb) => match self.driver.as_mut() {
+                Some(d) => vec![(from, Control::Ack(d.heartbeat(hb)))],
+                None => vec![(
+                    from,
+                    Control::NotDriver {
+                        hint: self.groups.raft(SYSTEM).and_then(Raft::leader),
+                    },
+                )],
+            },
+            Control::Ack(ack) => {
+                self.take_ack(from, ack);
+                Vec::new()
+            }
+            Control::Admin { range, command } => {
+                if let Some(r) = self.groups.raft_mut(range)
+                    && r.role() == Role::Leader
+                {
+                    // (Refused or lost: the driver sends it again.)
+                    let _ = r.propose(command);
+                }
+                Vec::new()
+            }
+            Control::NotDriver { hint } => {
+                self.driver_hint = hint;
+                Vec::new()
+            }
+        }
+    }
+
+    /// The driver's turn, at a tick: started once this node leads the
+    /// system range and applied every entry of its term so far, stopped
+    /// once it does not; its writes proposed here.  What to send.  (Its
+    /// writes want a round after.)
+    pub fn drive(&mut self) -> Fallible<Vec<(NodeId, Control)>> {
+        let lead = self
+            .groups
+            .raft(SYSTEM)
+            .filter(|r| r.role() == Role::Leader)
+            .map(|r| {
+                let commit = r.log().commit_index();
+                (r.term(), commit, r.log().term(commit) == Some(r.term()))
+            });
+        let Some((term, commit, own)) = lead else {
+            self.driver = None;
+            return Ok(Vec::new());
+        };
+        let applied = self.apps.get(&SYSTEM).filter(|a| a.ready).map(|a| a.index);
+        if self.driver.as_ref().is_none_or(|d| d.term() != term) {
+            self.driver = None;
+            // Its term's entry committed and everything applied: the
+            // records hold all that a driver before it wrote.
+            if !own || applied.is_none_or(|a| a < commit) {
+                return Ok(Vec::new());
+            }
+            let (id, timing) = (self.id(), self.timing);
+            let d = self.db.read(|t| Driver::load(t, id, term, timing))?;
+            self.driver = Some(d);
+        }
+        let applied = applied.unwrap_or(0);
+        let actions = self.driver.as_mut().expect("just made").tick(applied);
+        let mut out = Vec::new();
+        for a in actions {
+            match a {
+                crate::driver::Action::Write(cmd) => {
+                    match self.groups.raft_mut(SYSTEM).map(|r| r.propose(cmd)) {
+                        Some(Ok(index)) => {
+                            if let Some(d) = self.driver.as_mut() {
+                                d.proposed(index);
+                            }
+                        }
+                        // No longer the leader: no longer the driver.
+                        _ => {
+                            self.driver = None;
+                            break;
+                        }
+                    }
+                }
+                crate::driver::Action::Send(to, msg) => {
+                    if to == self.id() {
+                        let id = self.id();
+                        out.extend(self.control(id, msg));
+                    } else {
+                        out.push((to, msg));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -897,6 +1129,10 @@ mod tests {
                 compact_every: u64::MAX,
                 quiescence: false,
                 keep_history: false,
+                system_records: Vec::new(),
+                timing: Timing::default(),
+                address: Vec::new(),
+                locality: Vec::new(),
             };
             let mut node = Node::open(groups, Engine::new(db), &setup).expect("opens");
             let hard = HardState {

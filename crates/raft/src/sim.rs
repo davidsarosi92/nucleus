@@ -28,9 +28,12 @@
 //!
 //! Ranges split and merge under it all ([`crate::range`]): each group is
 //! a range of keys, split and merged by commands of its log, one change
-//! at a time, the clients routed by the ranges as the last change seen
-//! left them, refused and sent on when a key moved.  A node's ranges
-//! never overlapping is checked after every event.
+//! at a time, asked of the driver on the system range's leader
+//! ([`crate::driver`]), which runs them and records them; nodes heartbeat
+//! it over the same network and learn the routing's history from its
+//! answers.  The clients route by the driver's descriptors, refused and
+//! sent on when a key moved.  A node's ranges never overlapping is
+//! checked after every event.
 //!
 //! Clients of a key-value store ([`crate::kv`]) run through it all, each
 //! key in one range: each client a command at a time — puts,
@@ -52,11 +55,12 @@ use nucleus_kv::{Database, Options};
 use nucleus_platform::sim::{CrashMode, SimFs, SimPlatform};
 use nucleus_platform::{Rng, SplitMix64};
 
+use crate::driver::{Control, Driver, Request, SYSTEM, Timing};
 use crate::kv::{Command, Op};
 use crate::linearizable::{Operation, Register, RegisterOp};
 use crate::multi::{GroupId, MultiNode, Packet};
 use crate::node::{Engine, Event, Fallible, Fault, Node, Routing, Setup};
-use crate::range::{Admin, Descriptor, INIT_INDEX, Image, key, key_number};
+use crate::range::{Descriptor, INIT_INDEX, Image, key, key_number};
 use crate::{Config, Entry, Index, Kind, LogStore, Membership, NodeId, Raft, Role, Term};
 
 /// A client's key in the simulator: a number (the store's key is
@@ -155,10 +159,36 @@ impl Faults {
     };
 }
 
+/// What the network carries.
+#[derive(Debug, Clone)]
+pub enum Wire {
+    /// A node's Raft messages to another.
+    Raft(Packet),
+    /// A control message: heartbeats, the driver's.
+    Control {
+        #[allow(missing_docs)]
+        from: NodeId,
+        #[allow(missing_docs)]
+        to: NodeId,
+        #[allow(missing_docs)]
+        msg: Control,
+    },
+}
+
+impl Wire {
+    /// From where, to where.
+    fn ends(&self) -> (NodeId, NodeId) {
+        match self {
+            Wire::Raft(p) => (p.from, p.to),
+            Wire::Control { from, to, .. } => (*from, *to),
+        }
+    }
+}
+
 /// The simulated network between nodes.
 #[derive(Debug)]
 pub struct Net {
-    queue: BTreeMap<(Micros, u64), Packet>,
+    queue: BTreeMap<(Micros, u64), Wire>,
     seq: u64,
     /// Links cut, from → to.
     cut: BTreeSet<(NodeId, NodeId)>,
@@ -194,9 +224,9 @@ impl Net {
     }
 
     /// `p` sent at `now`.
-    pub fn send(&mut self, now: Micros, p: Packet) {
+    pub fn send(&mut self, now: Micros, p: Wire) {
         self.sent += 1;
-        if self.cut.contains(&(p.from, p.to)) || self.rng.chance_ppm(self.faults.loss_ppm) {
+        if self.cut.contains(&p.ends()) || self.rng.chance_ppm(self.faults.loss_ppm) {
             self.lost += 1;
             return;
         }
@@ -216,14 +246,14 @@ impl Net {
     }
 
     /// The next packet due by `now` (lost if its link was cut since).
-    pub fn pop(&mut self, now: Micros) -> Option<Packet> {
+    pub fn pop(&mut self, now: Micros) -> Option<Wire> {
         loop {
             let (&k, _) = self.queue.iter().next()?;
             if k.0 > now {
                 return None;
             }
             let p = self.queue.remove(&k).expect("just seen");
-            if self.cut.contains(&(p.from, p.to)) {
+            if self.cut.contains(&p.ends()) {
                 self.lost += 1;
                 continue;
             }
@@ -252,6 +282,8 @@ pub struct SimNode {
     /// Removed from the groups and shut down for good.
     pub stopped: bool,
     next_tick: Micros,
+    /// Its ticks so far.
+    ticks: u64,
     /// Its clock's tick, a little off the others'.
     period: Micros,
     /// Its disk: what was synced survives a crash.
@@ -304,11 +336,34 @@ fn short(b: &crate::Body) -> String {
     }
 }
 
-/// The ranges the cluster starts with, `g0` of them: one key each from
-/// 0, the last to no end.
-fn initial_desc(g: GroupId, g0: u64) -> Descriptor {
-    crate::range::desc(g, g - 1, (g < g0).then_some(g), 0)
+/// The ranges the cluster starts with: the system range, and `g0` of
+/// the clients' keys (ids from 2), one key each from 0 — the first from
+/// the clients' first key, the last to no end.
+fn initial_descs(g0: u64) -> Vec<Descriptor> {
+    let mut v = vec![crate::driver::system_desc()];
+    for i in 0..g0 {
+        v.push(Descriptor {
+            id: i + 2,
+            start: if i == 0 { vec![0x01] } else { key(i) },
+            end: (i + 1 < g0).then(|| key(i + 1)),
+            generation: 0,
+            sticky: false,
+            forced: false,
+        });
+    }
+    v
 }
+
+/// The driver's timing in the simulator: suspect after half a second
+/// unheard, dead after five.
+const SIM_TIMING: Timing = Timing {
+    suspect_after: 50,
+    dead_after: 500,
+    retry: 20,
+};
+
+/// A node's heartbeat to the driver, every this many of its ticks.
+const HEARTBEAT_TICKS: u64 = 5;
 
 /// A node started from what its disk holds — its Raft log and its store
 /// (PLAN.md §M19 R6, [`Node::open`]).  A crash scheduled on the disk may
@@ -567,32 +622,6 @@ const APPLY_PER_TICK: usize = 4;
 /// A client sends its command again after this long without an answer.
 const RETRY: Micros = 30 * TICK;
 
-/// A range's split or merge under way (one at a time, none while a voter
-/// is replaced).
-#[derive(Debug, Clone)]
-enum Change {
-    /// `left` split at `at` into `right`.
-    Split {
-        left: GroupId,
-        at: Key,
-        right: GroupId,
-        generation: u64,
-    },
-    /// `right` being frozen, to merge into `left`.
-    Freeze {
-        left: GroupId,
-        right: GroupId,
-        generation: u64,
-    },
-    /// `right`, frozen as `span`, being merged into `left`.
-    Absorb {
-        left: GroupId,
-        right: GroupId,
-        span: Descriptor,
-        generation: u64,
-    },
-}
-
 /// A voter's replacement under way, in every group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Replace {
@@ -639,21 +668,21 @@ pub struct Cluster {
     workload: Workload,
     /// The groups live: the ranges'.
     groups: Vec<GroupId>,
-    /// The groups the cluster started with (1..=g0).
-    g0: u64,
-    /// Where each range starts: its group and generation, as the last
-    /// split or merge seen applied left them (what clients route by —
-    /// CockroachDB's meta ranges, in miniature).
-    meta: BTreeMap<Key, (GroupId, u64)>,
-    next_group: GroupId,
-    /// Every split and merge done, and the ranges merged away (what a
-    /// node asks of the routing before a snapshot replaces members).
+    /// The ranges the cluster started with.
+    initial: Vec<Descriptor>,
+    /// The system range's first records.
+    system_records: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Where each clients' range starts, as the driver last had it (what
+    /// clients route by — a lookup of the meta records, in miniature).
+    meta: BTreeMap<Vec<u8>, GroupId>,
+    /// Every split and merge recorded, and the ranges merged away — the
+    /// furthest any driver had it (what the checks go by).
     routing: Routing,
-    change: Option<Change>,
-    /// When the change under way is proposed again.
-    change_retry: Micros,
-    /// When it began.
+    /// When the last change was asked of the driver.
     change_started: Micros,
+    /// The groups whose membership the replacement's step under way has
+    /// reached, committed.
+    reconfigured: BTreeSet<GroupId>,
     /// Ranges split or merged a second, in [`chaos`](Self::chaos).
     pub range_changes_per_second: u64,
     /// Idle groups quiesce.
@@ -735,9 +764,14 @@ impl Cluster {
         };
         // Idle groups quiesced, or not.
         let quiescence = rng.below(2) == 0;
-        let g0 = groups;
-        let groups: Vec<GroupId> = (1..=groups).collect();
-        let meta = groups.iter().map(|&g| (g - 1, (g, 0))).collect();
+        let initial = initial_descs(groups);
+        let system_records = crate::driver::initial_records(seed | 1 << 40, &initial);
+        let groups: Vec<GroupId> = initial.iter().map(|d| d.id).collect();
+        let meta = initial
+            .iter()
+            .filter(|d| d.id != SYSTEM)
+            .map(|d| (d.start.clone(), d.id))
+            .collect();
         let mut c = Self {
             nodes: BTreeMap::new(),
             net: Net::new(seed ^ 0x4E45_5400, faults),
@@ -762,13 +796,12 @@ impl Cluster {
             kv_ops_per_second: 0,
             workload,
             groups,
-            g0,
+            initial,
+            system_records,
             meta,
-            next_group: g0 + 1,
             routing: Routing::default(),
-            change: None,
-            change_retry: 0,
             change_started: 0,
+            reconfigured: BTreeSet::new(),
             range_changes_per_second: 0,
             quiescence,
             checking: true,
@@ -814,10 +847,14 @@ impl Cluster {
         fs.set_faults(f);
         let setup = Setup {
             config: cfg,
-            initial: (1..=self.g0).map(|g| initial_desc(g, self.g0)).collect(),
+            initial: self.initial.clone(),
             compact_every: self.disk.compact_every,
             quiescence: self.quiescence,
             keep_history: true,
+            system_records: self.system_records.clone(),
+            timing: SIM_TIMING,
+            address: id.to_be_bytes().to_vec(),
+            locality: Vec::new(),
         };
         let node = boot(&fs, &setup, self.disk.segment_limit, self.trace);
         self.nodes.insert(
@@ -827,6 +864,7 @@ impl Cluster {
                 paused: false,
                 stopped: false,
                 next_tick: self.now + self.rng.below(period),
+                ticks: 0,
                 period,
                 fs,
                 setup,
@@ -929,7 +967,7 @@ impl Cluster {
                     );
                 }
             }
-            let taken = n.node.take(&round, &self.routing);
+            let taken = n.node.take(&round);
             let Some(removed) = self.outcome(id, taken) else {
                 return;
             };
@@ -965,7 +1003,7 @@ impl Cluster {
             for p in round.packets {
                 self.stats.packets += 1;
                 self.stats.messages += p.msgs.len() as u64;
-                self.net.send(now, p);
+                self.net.send(now, Wire::Raft(p));
             }
             for &(g, installed) in &groups {
                 let n = &self.nodes[&id];
@@ -1134,14 +1172,26 @@ impl Cluster {
             let Some(p) = self.net.pop(next) else {
                 return true;
             };
-            let to = p.to;
+            let to = p.ends().1;
             if self.nodes.get(&to).is_some_and(|n| !n.paused) {
-                let n = self.nodes.get_mut(&to).expect("a node");
-                let admitted = n.node.admit(p, &self.routing);
-                if let Some(p) = self.outcome(to, admitted) {
-                    let n = self.nodes.get_mut(&to).expect("a node");
-                    n.node.step(p);
-                    self.drain(to);
+                match p {
+                    Wire::Raft(p) => {
+                        let n = self.nodes.get_mut(&to).expect("a node");
+                        let admitted = n.node.admit(p);
+                        if let Some(p) = self.outcome(to, admitted) {
+                            let n = self.nodes.get_mut(&to).expect("a node");
+                            n.node.step(p);
+                            self.drain(to);
+                        }
+                    }
+                    Wire::Control { from, msg, .. } => {
+                        let n = self.nodes.get_mut(&to).expect("a node");
+                        let replies = n.node.control(from, msg);
+                        for (r, m) in replies {
+                            self.send_control(to, r, m);
+                        }
+                        self.drain(to);
+                    }
                 }
                 self.check_leases();
                 self.check_ranges();
@@ -1165,6 +1215,7 @@ impl Cluster {
                     }
                 }
             }
+            self.control_tick(id);
             self.check_leases();
             self.check_ranges();
         }
@@ -1358,7 +1409,7 @@ impl Cluster {
             }
             if self.now >= next_retry {
                 self.retry_ops();
-                self.drive_ranges();
+                self.observe();
                 next_retry = self.now + TICK;
             }
             if self.now >= next_op {
@@ -1405,8 +1456,8 @@ impl Cluster {
         while self.now < deadline {
             self.run_until(self.now + TICK);
             self.reconfigure();
-            self.drive_ranges();
-            if self.replacing.is_some() || self.change.is_some() {
+            self.observe();
+            if self.replacing.is_some() || !self.driver_idle() {
                 continue;
             }
             for g in self.groups.clone() {
@@ -1474,15 +1525,19 @@ impl Cluster {
                 (g, nodes)
             })
             .collect();
+        let driver = self.driver_node().map(|id| {
+            (
+                id,
+                self.nodes[&id]
+                    .node
+                    .driver()
+                    .and_then(|d| d.intent().cloned()),
+            )
+        });
         panic!(
-            "no convergence in {millis} ms: {} groups not converged, e.g. {state:?}, replacing {:?}, changing {:?}",
+            "no convergence in {millis} ms: {} groups not converged, e.g. {state:?}, replacing {:?}, the driver and its change {driver:?}",
             self.groups.len() - done.len(),
             self.replacing,
-            self.change.as_ref().map(|c| match c {
-                Change::Split { left, right, .. } => ("split", *left, *right),
-                Change::Freeze { left, right, .. } => ("freeze", *left, *right),
-                Change::Absorb { left, right, .. } => ("absorb", *left, *right),
-            })
         );
     }
 
@@ -1501,7 +1556,7 @@ impl Cluster {
     /// A voter's replacement begun, if none is under way: a new node,
     /// joining every group as a learner.
     pub fn start_replacement(&mut self) {
-        if self.replacing.is_some() || self.change.is_some() {
+        if self.replacing.is_some() || !self.driver_idle() {
             return;
         }
         let out = self.voters[self.rng.below(self.voters.len() as u64) as usize];
@@ -1540,6 +1595,9 @@ impl Cluster {
         };
         let mut ready = true;
         for g in self.groups.clone() {
+            if self.reconfigured.contains(&g) {
+                continue;
+            }
             let Some(l) = self.leader(g) else {
                 ready = false;
                 continue;
@@ -1548,6 +1606,11 @@ impl Cluster {
             if raft.membership() == &target {
                 if !raft.membership_committed() || (!r.swapping && !raft.caught_up(r.new)) {
                     ready = false;
+                } else {
+                    // Done here for good: a voter removed may campaign on
+                    // (without pre-vote) and leave a group leaderless a
+                    // while — every group need not lead at once.
+                    self.reconfigured.insert(g);
                 }
                 continue;
             }
@@ -1565,6 +1628,7 @@ impl Cluster {
         if !ready {
             return;
         }
+        self.reconfigured.clear();
         if !r.swapping {
             self.replacing = Some(Replace {
                 swapping: true,
@@ -1585,206 +1649,140 @@ impl Cluster {
 
     /// The group holding `key`, as the clients' routing says.
     fn group_of(&self, key: Key) -> GroupId {
-        self.meta
-            .range(..=key)
+        *self
+            .meta
+            .range(..=crate::range::key(key))
             .next_back()
-            .expect("a range from 0")
+            .expect("a range from the first key")
             .1
-            .0
     }
 
-    /// The generation of group `g`'s range the furthest member applied
-    /// (0: none holds it).
-    fn applied_generation(&self, g: GroupId) -> u64 {
+    /// The node running the driver of the highest term, if any.
+    fn driver_node(&self) -> Option<NodeId> {
         self.nodes
-            .values()
-            .filter_map(|n| n.node.apps.get(&g).filter(|a| a.ready))
-            .map(|a| a.range().desc.generation)
+            .iter()
+            .filter(|(_, n)| !n.stopped)
+            .filter_map(|(&id, n)| n.node.driver().map(|d| (d.term(), id)))
             .max()
-            .unwrap_or(0)
+            .map(|(_, id)| id)
     }
 
-    /// A split or a merge begun, if none and no replacement is under way:
-    /// a range split at a key at random (at most one past the clients'
-    /// keys), or two neighbours merged.
+    /// Whether a driver runs, nothing under way.
+    fn driver_idle(&self) -> bool {
+        self.driver_node()
+            .is_some_and(|id| self.nodes[&id].node.driver().is_some_and(Driver::is_idle))
+    }
+
+    /// What the driver records, taken: the routing the checks go by, the
+    /// clients' routing, the groups live; the splits and merges done
+    /// counted.
+    fn observe(&mut self) {
+        let Some(id) = self.driver_node() else { return };
+        let d = self.nodes[&id].node.driver().expect("a driver");
+        let held = self.routing.history.len();
+        if d.history().len() > held {
+            for c in &d.history()[held..] {
+                match c {
+                    crate::range::Change::Split { .. } => {
+                        self.stats.splits += 1;
+                        self.stats.split_micros += self.now - self.change_started;
+                    }
+                    crate::range::Change::Merge { .. } => {
+                        self.stats.merges += 1;
+                        self.stats.merge_micros += self.now - self.change_started;
+                    }
+                }
+                if self.trace {
+                    eprintln!("{:>9} recorded {c:?}", self.now);
+                }
+            }
+            self.routing.history = d.history().to_vec();
+            self.routing.merged = d.merged();
+        }
+        self.meta = d
+            .ranges()
+            .values()
+            .filter(|r| r.id != SYSTEM)
+            .map(|r| (r.start.clone(), r.id))
+            .collect();
+        self.groups = d.ranges().keys().copied().collect();
+    }
+
+    /// A control message sent.
+    fn send_control(&mut self, from: NodeId, to: NodeId, msg: Control) {
+        self.net.send(self.now, Wire::Control { from, to, msg });
+    }
+
+    /// Node `id`'s tick, for the driver: its heartbeat now and then, the
+    /// driver's turn if it runs it.
+    fn control_tick(&mut self, id: NodeId) {
+        let live = self.live();
+        let n = self.nodes.get_mut(&id).expect("a node");
+        n.ticks += 1;
+        if n.ticks.is_multiple_of(HEARTBEAT_TICKS)
+            && let Some((to, msg)) = n.node.heartbeat()
+        {
+            // No driver known: a node at random asked.
+            let to = to.unwrap_or_else(|| live[self.rng.below(live.len() as u64) as usize]);
+            if to != id {
+                self.send_control(id, to, msg);
+            }
+        }
+        let n = self.nodes.get_mut(&id).expect("a node");
+        let r = n.node.drive();
+        if let Some(out) = self.outcome(id, r) {
+            for (to, msg) in out {
+                self.send_control(id, to, msg);
+            }
+            self.drain(id);
+        }
+    }
+
+    /// A split or a merge asked of the driver, if it runs, nothing is
+    /// under way and no replacement: a range split at a key at random (at
+    /// most one past the clients' keys), or two neighbours merged.
     pub fn start_change(&mut self) {
-        if self.change.is_some() || self.replacing.is_some() {
+        if self.replacing.is_some() || !self.driver_idle() {
             return;
         }
-        let ranges: Vec<(Key, GroupId, u64)> = self
-            .meta
-            .iter()
-            .map(|(&k, &(g, generation))| (k, g, generation))
-            .collect();
-        if ranges.len() < 2 || self.rng.below(2) == 0 {
+        let Some(d) = self.driver_node() else { return };
+        let ranges: Vec<(Vec<u8>, GroupId)> =
+            self.meta.iter().map(|(k, &g)| (k.clone(), g)).collect();
+        let request = if ranges.len() < 2 || self.rng.below(2) == 0 {
             let i = self.rng.below(ranges.len() as u64) as usize;
-            let (start, left, generation) = ranges[i];
-            let end = ranges.get(i + 1).map(|r| r.0);
-            let at = start
+            let (start, left) = ranges[i].clone();
+            let end = ranges.get(i + 1).map(|r| r.0.clone());
+            let from = key_number(&start).unwrap_or(0);
+            let at = from
                 + 1
                 + self
                     .rng
-                    .below(self.workload.keys.saturating_sub(start).max(1));
-            if end.is_some_and(|e| at >= e) {
+                    .below(self.workload.keys.saturating_sub(from).max(1));
+            if end.is_some_and(|e| key(at) >= e) {
                 return;
             }
-            let right = self.next_group;
-            self.next_group += 1;
             if self.trace {
-                eprintln!("{:>9} split g{left} at {at} into g{right}", self.now);
+                eprintln!("{:>9} split g{left} at {at}", self.now);
             }
-            self.change = Some(Change::Split {
-                left,
-                at,
-                right,
-                generation,
-            });
+            Request::Split {
+                range: left,
+                at: key(at),
+            }
         } else {
             let i = self.rng.below(ranges.len() as u64 - 1) as usize;
-            let (left, right) = (ranges[i].1, ranges[i + 1].1);
             if self.trace {
-                eprintln!("{:>9} merge g{right} into g{left}", self.now);
+                eprintln!(
+                    "{:>9} merge g{} into g{}",
+                    self.now,
+                    ranges[i + 1].1,
+                    ranges[i].1
+                );
             }
-            self.change = Some(Change::Freeze {
-                left,
-                right,
-                generation: ranges[i + 1].2,
-            });
-        }
-        self.change_retry = self.now;
+            Request::Merge { left: ranges[i].1 }
+        };
+        let n = self.nodes.get_mut(&d).expect("a node");
+        n.node.driver_mut().expect("a driver").request(request);
         self.change_started = self.now;
-        // Proposed at once, not at the next drive.
-        self.drive_ranges();
-    }
-
-    /// The split or merge under way moved on: done once a member applied
-    /// it (the routing updated), else its command proposed to the range's
-    /// leader (again, after a while: a copy too many takes no effect).
-    fn drive_ranges(&mut self) {
-        let Some(change) = self.change.clone() else {
-            return;
-        };
-        let (g, admin) = match change {
-            Change::Split {
-                left,
-                at,
-                right,
-                generation,
-            } => {
-                if self.applied_generation(left) > generation {
-                    let start = self.meta.iter().find(|(_, v)| v.0 == left).map(|(&k, _)| k);
-                    self.meta
-                        .insert(start.expect("routed"), (left, generation + 1));
-                    self.meta.insert(at, (right, generation + 1));
-                    self.groups.push(right);
-                    self.routing.history.push(crate::range::Change::Split {
-                        left,
-                        right,
-                        generation: generation + 1,
-                    });
-                    self.change = None;
-                    self.stats.splits += 1;
-                    self.stats.split_micros += self.now - self.change_started;
-                    return;
-                }
-                let split = Admin::Split {
-                    at: key(at),
-                    right,
-                    voters: self.voters.clone(),
-                    generation,
-                };
-                (left, split)
-            }
-            Change::Freeze {
-                left,
-                right,
-                generation,
-            } => {
-                let frozen = |n: &SimNode| {
-                    n.node.apps.get(&right).is_some_and(|a| {
-                        a.ready && a.range().frozen && a.range().desc.generation == generation
-                    })
-                };
-                // Every member applied the freeze — the keys at rest on
-                // each (CockroachDB waits so before it merges): the merge
-                // proposed.
-                if self
-                    .voters
-                    .iter()
-                    .all(|v| self.nodes.get(v).is_some_and(frozen))
-                {
-                    let span = self
-                        .nodes
-                        .values()
-                        .find(|n| frozen(n))
-                        .map(|n| n.node.apps[&right].range().desc.clone())
-                        .expect("frozen");
-                    let lgen = self.meta.values().find(|v| v.0 == left).expect("routed").1;
-                    self.change = Some(Change::Absorb {
-                        left,
-                        right,
-                        span,
-                        generation: lgen,
-                    });
-                    self.change_retry = self.now;
-                    return;
-                }
-                if self.nodes.values().any(frozen) {
-                    // Committed: the others catching up.
-                    return;
-                }
-                (right, Admin::Freeze { generation })
-            }
-            Change::Absorb {
-                left,
-                right,
-                span,
-                generation,
-            } => {
-                if self.applied_generation(left) > generation {
-                    let start = self.meta.iter().find(|(_, v)| v.0 == left).map(|(&k, _)| k);
-                    let span = &span;
-                    self.meta
-                        .remove(&key_number(&span.start).expect("a client key"));
-                    self.meta.insert(
-                        start.expect("routed"),
-                        (left, generation.max(span.generation) + 1),
-                    );
-                    self.groups.retain(|&x| x != right);
-                    self.routing.merged.insert(right);
-                    self.routing.history.push(crate::range::Change::Merge {
-                        left,
-                        right,
-                        span: span.clone(),
-                        generation: generation.max(span.generation) + 1,
-                    });
-                    self.change = None;
-                    self.stats.merges += 1;
-                    self.stats.merge_micros += self.now - self.change_started;
-                    return;
-                }
-                let merge = Admin::Merge {
-                    right,
-                    span,
-                    generation,
-                };
-                (left, merge)
-            }
-        };
-        if self.now < self.change_retry {
-            return;
-        }
-        let Some(l) = self.leader(g) else { return };
-        let n = self.nodes.get_mut(&l).expect("a node");
-        if n.node
-            .raft_mut(g)
-            .expect("its leader")
-            .propose(admin.encode())
-            .is_ok()
-        {
-            self.change_retry = self.now + 20 * TICK;
-            self.drain(l);
-        }
     }
 
     /// An idle client, if any, calls its next operation: a put, a swap
@@ -1962,7 +1960,7 @@ impl Cluster {
         let held = match &p.cmd.op {
             Op::Put { value, .. } => Some(value.clone()),
             Op::Cas { from, to, .. } if out == *from => to.clone(),
-            Op::Cas { .. } | Op::Get { .. } | Op::Delete { .. } => out,
+            Op::Cas { .. } | Op::Get { .. } | Op::Delete { .. } | Op::Batch { .. } => out,
         };
         match number(held) {
             Some(v) => c.seen.insert(key, v),

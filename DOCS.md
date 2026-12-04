@@ -2560,9 +2560,42 @@ seeds of the history checker did not see it.  `Raft::lease_read` now
 takes the member mutably, so a `MultiNode`'s is reached only through
 `raft_mut`, which wakes it).
 
-**Not yet:** a transport between servers (§M20); the meta ranges
-replicated (the simulator's routing is the addressing, §M20);
-timestamps from the leader (§M21).
+**The system range and the driver** (`nucleus_raft::driver`, §M20 C2,
+D28).  Group 1 holds the span `00 28`–`01` — clients' keys start at
+`01` — and in it the cluster's records: the cluster (its id, the next
+range id), each node (address, locality, state: active,
+decommissioning, gone), the history of splits and merges, each range's
+descriptor, and the change under way.  They are written through its log
+like any range's keys.  The **driver** is a state machine on that
+range's leader: it starts once an entry of the leader's term has
+committed and the node applied everything — before that, a new
+leader's commit index may be behind the cluster's — and stops when the
+node no longer leads.  It writes one `Op::Batch` at a time, each
+applied before the next, each holding the state it changes whole.
+
+Every node sends it a **heartbeat**: that it is alive, the ranges it
+leads (term, descriptor, membership, whether frozen), which of its
+members are frozen, and how much of the split-and-merge history it
+holds.  The answer carries the history it lacks.  A node's routing —
+what it asks before a snapshot may replace a member — is that cached
+history, a prefix of the driver's: a stale one only refuses more.  A
+node unknown is registered on its first heartbeat under the random
+64-bit id it chose (as FoundationDB's processes do: no allocation
+round); one of another cluster, or whose id another address holds, is
+refused.  A node unheard turns suspect, then dead.
+
+**Splits and merges** are the driver's: it writes the intent first (a
+split's new range id taken with it), sends the admin command to the
+range's leader and again after a while, sees it applied in the
+leader's report (the generation past), then writes the history, the
+descriptors and the intent's removal at once.  A merge first freezes the
+right-hand range and waits until every voter reports its member frozen.
+A driver elected mid-change finds the intent and carries it on.  Data
+never waits for the driver: ranges elect, serve and lease without it.
+
+**Not yet:** placement — replicas onto nodes by rules, a dead node's
+replaced (§M20 C3); a transport between servers (§M20 C4); timestamps
+from the leader (§M21).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it

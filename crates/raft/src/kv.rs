@@ -50,13 +50,22 @@ pub enum Op {
         #[allow(missing_docs)]
         key: Key,
     },
+    /// Write every key of `writes` (a value, or `None`: removed), all at
+    /// once — keys of one range.
+    Batch {
+        #[allow(missing_docs)]
+        writes: Vec<(Key, Option<Value>)>,
+    },
 }
 
 impl Op {
-    /// The key it touches.
-    pub fn key(&self) -> &[u8] {
+    /// The keys it touches.
+    pub fn keys(&self) -> Vec<&[u8]> {
         match self {
-            Op::Put { key, .. } | Op::Cas { key, .. } | Op::Delete { key } | Op::Get { key } => key,
+            Op::Put { key, .. } | Op::Cas { key, .. } | Op::Delete { key } | Op::Get { key } => {
+                vec![key]
+            }
+            Op::Batch { writes } => writes.iter().map(|(k, _)| k.as_slice()).collect(),
         }
     }
 }
@@ -121,6 +130,14 @@ impl Command {
                 w.u8(4);
                 w.bytes(key);
             }
+            Op::Batch { writes } => {
+                w.u8(5);
+                w.u32(u32::try_from(writes.len()).expect("fewer"));
+                for (k, v) in writes {
+                    w.bytes(k);
+                    put_value(&mut w, v.as_ref());
+                }
+            }
         }
         w.0
     }
@@ -149,6 +166,14 @@ impl Command {
             4 => Op::Delete {
                 key: r.bytes()?.to_vec(),
             },
+            5 => {
+                let n = r.u32()?;
+                let mut writes = Vec::new();
+                for _ in 0..n {
+                    writes.push((r.bytes()?.to_vec(), get_value(&mut r)?));
+                }
+                Op::Batch { writes }
+            }
             _ => return None,
         };
         r.done().then_some(Self { client, seq, op })
@@ -166,7 +191,8 @@ impl Command {
 }
 
 /// A command's result: for a `Get`, the value; for a `Cas` or a
-/// `Delete`, what the key held before; for a `Put`, `None`.
+/// `Delete`, what the key held before; for a `Put` or a `Batch`,
+/// `None`.
 pub type Out = Option<Value>;
 
 #[cfg(test)]
@@ -192,6 +218,10 @@ mod tests {
             },
             Op::Get { key: Vec::new() },
             Op::Delete { key: vec![0xff] },
+            Op::Batch {
+                writes: vec![(b"a".to_vec(), Some(b"1".to_vec())), (b"b".to_vec(), None)],
+            },
+            Op::Batch { writes: Vec::new() },
         ] {
             let c = Command {
                 client: 7,

@@ -18556,6 +18556,59 @@ with a node killed.
       linearizable.  A mutant (a delete that removes nothing) killed at
       the first seed.
 
+    **C2 ✅ (2026-12-04).**  As built (DOCS §6.7):
+    - The system range: group 1, the span `00 28`–`01` (clients' keys
+      from `01`), its records written through the log like any range's —
+      the cluster (its id, the next range id), the nodes (address,
+      locality, state), the history of splits and merges, the ranges'
+      descriptors, and the change under way (its intent).  A new
+      cluster's first voters create it with its records.
+    - `driver::Driver`: a state machine on the system range's leader,
+      started once its term's first entry commits and the node applied
+      everything (a leader's commit index is not known to be the
+      cluster's before then — thesis §6.4), dropped when it no longer
+      leads.  Its writes are `Op::Batch` commands, one at a time, each
+      applied before the next or before it acts on it; each writes the
+      state whole, so an entry of a driver before it applied late
+      changes nothing it relied on.
+    - Nodes heartbeat it every half second in the simulator: alive, the
+      ranges they lead (term, descriptor, membership, frozen), their
+      members frozen, how much of the history they hold.  A node
+      unknown is registered on its first heartbeat under the random
+      64-bit id it chose (FoundationDB's UIDs: no allocation round);
+      one of another cluster, or with an id another address holds,
+      refused.  Unheard nodes turn suspect, then dead (C3 acts on
+      that).  The answer carries the history the node lacks: its
+      routing (what `admit` and `take` ask before a snapshot replaces a
+      member) is now its own, a prefix of the driver's — a stale one
+      only refuses more.
+    - Splits and merges run by the driver: the intent written first (a
+      split's new range id taken with it), the admin command sent to
+      the range's leader (again after a while), completion seen in the
+      leader's report (the generation past), then the history, the
+      descriptors and the intent's removal in one write.  A merge
+      freezes the right-hand range and waits until every voter reports
+      its member frozen.  A driver elected mid-change finds the intent
+      and carries it on.  The simulator no longer routes or orders
+      anything: it asks the driver, and the clients route by the
+      driver's descriptors.
+    - The simulator: 5,000 seeds in 150 s, 1.75 M commands, 92,600
+      crashes, 4,170 voters replaced, 4,082 splits and 4,217 merges
+      through the driver, 990,000 client operations, linearizable; the
+      slowest to settle 4.3 s (9.9 s before: a replacement step now
+      counts each group done once its membership committed, rather than
+      waiting for every group to have a leader at one moment — a
+      removed voter without pre-vote keeps campaigning, and with the
+      system range one group more, seed 3026 took 18.9 s).  Mutants: a
+      merge proposed without waiting for every member frozen — killed
+      at seed 12; a driver started before its term's entry committed —
+      survived 3,000 seeds (its writes are whole, so a stale load
+      rarely matters; the case it guards against, a commit index behind
+      the cluster's while a change was under way, is a window the
+      simulator seldom opens).  Unit tests drive the driver directly:
+      joining, refusals, liveness, a split and a merge through their
+      intents, a driver reloaded mid-change.
+
 ### §M21 — Distributed transactions ⬜
 
 - HLC timestamps (swapping in the principle-3 type).

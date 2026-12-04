@@ -1,8 +1,9 @@
 //! Raft under the deterministic simulator (PLAN.md §M19 R1–R5): a calm
 //! group, CheckQuorum and pre-vote at work, quiescence, voters replaced,
 //! and runs of faults from many seeds, with one group or many on every
-//! node and ranges split and merged — every one checked after every event, required to converge once
-//! healed, and its clients' history required to be linearizable.  `NUCLEUS_SIM_CASES` sets how many seeds, `NUCLEUS_SEED`
+//! node and ranges split and merged through the driver (§M20 C2) — every
+//! one checked after every event, required to converge once healed, and
+//! its clients' history required to be linearizable.  `NUCLEUS_SIM_CASES` sets how many seeds, `NUCLEUS_SEED`
 //! runs one.
 
 use nucleus_platform::{Rng, SplitMix64};
@@ -23,17 +24,36 @@ fn a_calm_group_elects_and_commits() {
     let mut c = Cluster::new(1, 3, Faults::CALM, |c| c);
     c.settle(5_000);
     for _ in 0..100 {
-        assert!(c.propose());
+        // (A node's disk may fail now and then, by the seed: a leader
+        // lost, the next one named by the refusal.)
+        let taken = (0..20).any(|_| {
+            let ok = c.propose_to(2);
+            if !ok {
+                c.run_until(c.now + 10_000);
+            }
+            ok
+        });
+        assert!(taken, "no leader took the command");
         c.run_until(c.now + 1_000);
     }
     c.settle(5_000);
-    // 100 commands and the settle's own, every node applied them.
-    assert_eq!(c.commands().len(), 102);
-    for n in c.nodes.values() {
-        assert_eq!(
-            n.node.apps[&1].applied.len(),
-            c.checks[&1].committed().len()
-        );
+    // 100 commands and the settle's own two, every node applied them
+    // (the clients' range; the system range holds the driver's writes).
+    let commands = |g: u64| {
+        c.checks[&g]
+            .committed()
+            .iter()
+            .filter(|e| matches!(e.kind, nucleus_raft::Kind::Command(_)))
+            .count()
+    };
+    assert_eq!(commands(2), 102);
+    for g in [1, 2] {
+        for n in c.nodes.values() {
+            assert_eq!(
+                n.node.apps[&g].applied.len(),
+                c.checks[&g].committed().len()
+            );
+        }
     }
 }
 
@@ -71,7 +91,8 @@ fn idle_groups_quiesce_and_wake() {
     c.set_quiescence(true);
     c.settle(5_000);
     c.run_until(c.now + 30 * TICK);
-    assert_eq!(c.quiet_groups(), 3 * 50, "every group quiet on every node");
+    // (And the system range.)
+    assert_eq!(c.quiet_groups(), 3 * 51, "every group quiet on every node");
     let (packets, messages) = (c.stats.packets, c.stats.messages);
     c.run_until(c.now + 100 * TICK);
     // A second: a packet a tick from each node to each other, nothing in
@@ -82,7 +103,7 @@ fn idle_groups_quiesce_and_wake() {
     // A command wakes its group; it commits and quiesces again.
     assert!(c.propose_to(7) || c.propose_to(7));
     c.run_until(c.now + 30 * TICK);
-    assert_eq!(c.quiet_groups(), 3 * 50);
+    assert_eq!(c.quiet_groups(), 3 * 51);
     // Group 1's leader cut off: its followers hear its node no more, wake,
     // and elect another.
     let old = leader(&c).expect("a leader");
@@ -155,11 +176,12 @@ fn every_voter_replaced_in_turn() {
         rounds += 1;
         assert!(rounds < 30, "replacements stalled");
         let before = c.stats.replaced;
-        c.start_replacement();
         for _ in 0..100 {
             if c.stats.replaced > before {
                 break;
             }
+            // (Begun only while a driver runs, idle: asked again until.)
+            c.start_replacement();
             c.chaos(100, 0, 200);
         }
         assert!(c.stats.replaced > before, "a replacement stalled for 10 s");
