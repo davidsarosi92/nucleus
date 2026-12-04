@@ -15,7 +15,9 @@
   `--range-load` requests a second (default 2500) at two checks in a row
   is split by load where its sampled requests are, in up to eight parts
   at once — not for a sequential insert, scans crossing every cut, or
-  one hot key; `nc_catalog.ranges.load` says what each serves.
+  one hot key; `nc_catalog.ranges.load` says what each serves.  Reads,
+  writes and scans through ranges cost within the noise of a server
+  without them (TPC-H at scale 1: 1.004×).
 - A cluster's vote weighs the epoch of the candidate's last commit
   before its timestamp (Raft's election restriction whole, PLAN.md
   §M17.5): a former primary with commits past the fork no longer refuses

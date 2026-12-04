@@ -2077,6 +2077,51 @@ transaction, so commits stay atomic across ranges as the store's are
 read the store's snapshot directly (cutting their work by range is
 §M22's).
 
+**The router's cost** (§M18 S5).  A router's location cache is a
+*view* of the ranges, kept by each thread for each store (by the store's
+id, at most eight): every change of the ranges publishes a new view and
+then raises the store's *epoch*.  A request whose thread's view is of the
+epoch now is routed in it — the range servers' check of each range's
+generation, short-cut on one node: no range changed since the view was
+taken — at the cost of one load of a word only splits and merges write.
+In the view: the range the transaction routed to last, tried first by
+the view's own ends; else a search over the ends kept in one buffer, the
+eight bytes past their common prefix as big-endian words searched
+branch-free, ends compared whole only between equal words.  A request
+whose view is older asks the range's server ([`RangeStore::serve`]), is
+refused and cut again if the range changed, and the thread takes the view
+afresh.  Nothing shared is written per request but the range's counter: a
+stripe of it a thread (eight, on a cache line each, the stripe also
+holding whether the range is sampled), and a transaction counts its
+reference on one of eight handles on the router, not on the router
+itself.  The first router took a lock and a reference count on shared
+lines and allocated per request: 8 threads reading one range ran 60 %
+slower than the local store.  Measured (`crates/range/tests/cost.rs`,
+1M keys of 100 B, in memory, rounds interleaved, medians; percent against
+the local `Kv`):
+
+| | one range | 1,000 ranges |
+|---|---:|---:|
+| point reads, 100 a transaction, 1 thread | +1.6 % | +8.6 % |
+| the same, 8 threads | +1.1 % | +12.0 % |
+| point reads, one a transaction, 1 thread | −2.7 % | +2.5 % |
+| the same, 8 threads | +0.3 % | +2.5 % |
+| single-key commits | −1.0 % | +0.4 % |
+| full scans | +1.4 % | +8.2 % |
+
+The round-to-round spread is ±3 %.  A thousand ranges of a thousand keys
+(116 kB each) is a stress, not a layout: at the default sizes (256 MiB)
+that many ranges hold 64 GB or more.  There each read pays a search over
+a thousand ends and a counter line of its own (about 18 ns in all,
+measured apart), and a scan opens a piece at each range's end.  TPC-H at
+scale 1 through `nucleus server --ranges` against the same
+build without (`bench/phases.py reads --nucleus-args=--ranges`, five
+runs): every query within the noise, the geometric mean 1.004.  Splits
+and merges while 8 threads read across 100 ranges: 79 a second cost the
+reads 8 %, 733 a second 20 % (each change makes every thread's view
+stale once); the background check takes 34 ms a pass over 1,000 ranges,
+every 10 s by default.
+
 **Tests.** The ranged KV against the store under random reads, writes,
 scans (bounds of every kind, chunked, seeks across ranges) and
 `get_many`, ranges split and merged at random between operations —
@@ -11437,7 +11482,7 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
-- **2026-12-04 — ranges (§M18 S1–S4, §6.6):** the keyspace cut into
+- **2026-12-04 — ranges (§M18, §6.6):** the keyspace cut into
   logical ranges, descriptors as keys, a ranged `Kv` with its router;
   where a range may end (`KeyLayout`: units, forced boundaries),
   `ALTER TABLE … SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`; sizes
@@ -11445,7 +11490,10 @@ checks `psql` with and without TLS.
   first) and merges by size in the background; load splits — requests
   counted by each range's server, sampled while hot, cut into `k` parts
   at once by chains-on-chains partitioning; `nucleus server --ranges`
-  (`--range-split`, `--range-load`, `--range-check`).
+  (`--range-split`, `--range-load`, `--range-check`); the router's cost
+  measured and cut to the noise on one range (a thread's view of the
+  ranges checked by the store's epoch, a branch-free search over the
+  ends, nothing shared written per request but a striped counter).
 - **2026-12-02 — failover fixes (issue #29):** a vote given, and
   standing oneself, count as hearing a primary for a lease, so a member
   just elected is not replaced at once; a promoted replica takes writes

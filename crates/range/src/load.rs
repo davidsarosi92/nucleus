@@ -54,7 +54,7 @@ impl Default for LoadRules {
 
 /// Counters striped over this many cache lines, so that threads serving
 /// one hot range do not contend on one.
-const STRIPES: usize = 8;
+pub(crate) const STRIPES: usize = 8;
 
 /// While sampling, one request in this many is offered to the reservoir.
 const SAMPLE_EVERY: u32 = 4;
@@ -65,9 +65,14 @@ pub(crate) const RESERVOIR: usize = 128;
 /// The fewest requests offered before a load split is decided.
 const MIN_OFFERED: u64 = 32;
 
+/// A stripe of a range's counter, and a copy of whether the range is
+/// sampled: a request reads and writes one cache line.
 #[repr(align(128))]
 #[derive(Default)]
-struct Stripe(AtomicU64);
+struct Stripe {
+    count: AtomicU64,
+    sampling: AtomicBool,
+}
 
 static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 
@@ -75,6 +80,11 @@ thread_local! {
     static STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % STRIPES;
     static TICK: Cell<u32> = const { Cell::new(0) };
     static RNG: Cell<u64> = const { Cell::new(0) };
+}
+
+/// This thread's counter stripe.
+pub(crate) fn stripe() -> usize {
+    STRIPE.with(|&s| s)
 }
 
 /// A random number from a thread's own generator (xorshift, seeded from
@@ -131,6 +141,7 @@ struct Pass {
 #[derive(Default)]
 pub(crate) struct Load {
     counts: [Stripe; STRIPES],
+    /// Whether its requests are sampled (the stripes hold copies).
     sampling: AtomicBool,
     sampler: Mutex<Sampler>,
     pass: Mutex<Pass>,
@@ -153,8 +164,15 @@ impl Load {
     /// A request served: counted, and while it runs hot offered to the
     /// sample now and then.
     pub(crate) fn note(&self, key: &[u8], span: Option<Option<&[u8]>>) {
-        STRIPE.with(|&s| self.counts[s].0.fetch_add(1, Ordering::Relaxed));
-        if !self.sampling.load(Ordering::Relaxed) {
+        self.note_on(stripe(), key, span);
+    }
+
+    /// [`note`](Self::note) on counter stripe `stripe` ([`stripe`]: a
+    /// router keeps its thread's, a thread-local's cost spared a request).
+    pub(crate) fn note_on(&self, stripe: usize, key: &[u8], span: Option<Option<&[u8]>>) {
+        let stripe = &self.counts[stripe % STRIPES];
+        stripe.count.fetch_add(1, Ordering::Relaxed);
+        if !stripe.sampling.load(Ordering::Relaxed) {
             return;
         }
         let offer = TICK.with(|t| {
@@ -211,13 +229,22 @@ impl Load {
         p.count = self.count();
         p.at = Some(now);
         p.hot = u32::from(hot);
-        self.sampling.store(hot, Ordering::Relaxed);
+        self.set_sampling(hot);
+    }
+
+    /// Sampling turned on or off, its stripes' copies too; whether it was.
+    fn set_sampling(&self, on: bool) -> bool {
+        let was = self.sampling.swap(on, Ordering::Relaxed);
+        for s in &self.counts {
+            s.sampling.store(on, Ordering::Relaxed);
+        }
+        was
     }
 
     fn count(&self) -> u64 {
         self.counts
             .iter()
-            .map(|s| s.0.load(Ordering::Relaxed))
+            .map(|s| s.count.load(Ordering::Relaxed))
             .sum()
     }
 
@@ -241,13 +268,13 @@ impl Load {
         p.at = Some(now);
         if !rules.on() || p.rate <= rules.per_second {
             p.hot = 0;
-            if self.sampling.swap(false, Ordering::Relaxed) {
+            if self.set_sampling(false) {
                 *lock(&self.sampler) = Sampler::default();
             }
             return Verdict::Cool;
         }
         p.hot += 1;
-        if !self.sampling.swap(true, Ordering::Relaxed) {
+        if !self.set_sampling(true) {
             return Verdict::Warm;
         }
         let mut s = lock(&self.sampler);

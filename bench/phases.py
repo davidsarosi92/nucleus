@@ -31,6 +31,10 @@ worktree with its own target directory:
     (cd ../base && CARGO_TARGET_DIR=$PWD/../nucleus/target/base cargo build --release)
     bench/phases.py reads --nucleus target/release/nucleus --base target/base/release/nucleus --data DIR
 
+One build against itself with a server option — `--base` the same
+binary, `--nucleus-args "--ranges"` — measures what the option costs
+(PLAN.md §M18 S5).
+
 Profiles: macOS `sample <server pid> <seconds> -file out.txt` while a
 query repeats.
 """
@@ -124,6 +128,8 @@ def main():
     ap.add_argument("what", choices=["load", "reads", "clickbench"])
     ap.add_argument("--nucleus", required=True)
     ap.add_argument("--base", default=None, help="the build to compare with")
+    ap.add_argument("--nucleus-args", default="", help="more server options for --nucleus (e.g. --ranges)")
+    ap.add_argument("--base-args", default="", help="more server options for --base")
     ap.add_argument("--pg", action="store_true", help="PostgreSQL beside them")
     ap.add_argument("--pg-data", default=os.path.join(method.ROOT, "target", "bench-pg"))
     ap.add_argument("--data", required=True,
@@ -138,9 +144,9 @@ def main():
     a = ap.parse_args()
     systems = []
     try:
-        systems.append(NucleusSystem(a.nucleus, "nucleus"))
+        systems.append(NucleusSystem(a.nucleus, "nucleus", extra=a.nucleus_args.split()))
         if a.base:
-            systems.append(NucleusSystem(a.base, "base"))
+            systems.append(NucleusSystem(a.base, "base", extra=a.base_args.split()))
         if a.pg:
             systems.append(PostgresSystem(a.pg_data))
         env = method.environment({s.name: dict(s.describe(), binary=getattr(s, "binary", None))

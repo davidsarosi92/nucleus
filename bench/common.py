@@ -143,12 +143,13 @@ class Nucleus:
 
     sockets = 0
 
-    def __init__(self, binary, name, work, cache=None):
+    def __init__(self, binary, name, work, cache=None, extra=()):
         self.name = name
         self.db = os.path.join(work, f"db-{name.replace(' ', '-')}")
         args = [binary, "server", self.db, "--listen", address(0), "--no-auth"]
         if cache:
             args += ["--cache", cache]
+        args += list(extra)
         self.socket = None
         if takes_socket(binary):
             # A short path: a socket's is bounded (104 bytes on macOS).
@@ -256,9 +257,12 @@ class NucleusSystem:
     # A query's plan, its estimates stripped (`plan_of`).
     explain = "EXPLAIN "
 
-    def __init__(self, binary, name="nucleus", embedded=False):
+    def __init__(self, binary, name="nucleus", embedded=False, extra=()):
         self.binary, self.embedded = binary, embedded
         self.name = name
+        # More of the server's options (`--ranges`, …): one build A/B
+        # against itself with a setting.
+        self.extra = tuple(extra)
         self.work = tempfile.mkdtemp(prefix="nucleus-bench-")
         self.server = self.session = None
         self.cache = None if embedded else page_cache()
@@ -277,7 +281,7 @@ class NucleusSystem:
         if self.embedded:
             self.client = [self.binary, "sql", os.path.join(self.work, "db")]
         else:
-            self.server = Nucleus(self.binary, "db", self.work, self.cache)
+            self.server = Nucleus(self.binary, "db", self.work, self.cache, self.extra)
             self.client = self.server.client
         self.session = Session(self.client)
 

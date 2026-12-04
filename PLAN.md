@@ -308,7 +308,7 @@ are marked ✅.
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
-| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`) |
+| **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
@@ -17374,7 +17374,7 @@ drivers fail over without application changes.
 
 A distributed implementation of the KV contract.  F1/F2 code is unchanged.
 
-### §M18 — Range partitioning (single node) 🔄
+### §M18 — Range partitioning (single node) ✅
 
 - Split the keyspace into contiguous ranges; range descriptors live in the
   KV (meta range).
@@ -17732,7 +17732,89 @@ A distributed implementation of the KV contract.  F1/F2 code is unchanged.
     - Tests and mutants: DOCS §6.6.  An equivalent mutant left: the
       explicit "hot two checks" test, implied by sampling being armed at
       the first.
-    - Not yet: the router's and the counters' cost measured (S5).
+    - The router's and the counters' cost: measured in S5.
+
+    **S5 ✅ (2026-12-04).**  Measured and closed (DOCS §6.6 "The router's
+    cost"):
+    - `crates/range/tests/cost.rs` (`#[ignore]`, by hand): 1M keys of
+      100 B in memory; the local `Kv`, the ranged one over one range, a
+      second local database and the ranged one over 1,000 ranges; point
+      reads (1 and 8 threads, 100 to a transaction and one), single-key
+      commits, full scans; 15 rounds interleaved, medians and minima.
+    - The first router cost too much.  Point reads on 8 threads over one
+      range ran 60 % slower than the local store, over 1,000 ranges 60 %,
+      on one thread +3 % and +28 %.  Each request took the router cache's
+      `RwLock`, cloned an `Arc<Descriptor>` (one count all threads
+      wrote), and asked the store's `serve` (its map's lock).  Taken in
+      turn, each measured:
+      - the store's **epoch** (an `AtomicU64` raised after each change,
+        once the new `View` is out — publish, then announce, as RCU's
+        readers see a new version whole): a router whose view is of the
+        epoch now skips the server's check, the generations it checks
+        being unchanged; the view borrowed, not cloned (8 threads, one
+        range: +60 → +3.5 %);
+      - the view's ends in one buffer, then as **words**: the eight
+        bytes past the ends' common prefix as big-endian `u64`s (the
+        poor man's normalized keys of Graefe's "Modern B-Tree
+        Techniques", 2011), searched **branch-free** (Khuong and Morin,
+        "Array Layouts for Comparison-Based Searching", 2017), whole ends
+        compared only between equal words: 68 → 15 ns a search over 1,000
+        ranges (`store::tests::route_steps_cost`);
+      - the last range tried first by the view's own ends (not the
+        descriptor's keys, two pointers away);
+      - whether a range is sampled copied into each counter stripe: a
+        request touches one cache line, not two;
+      - the view kept by the **thread** (a `thread_local!` by the store's
+        id, at most 8), not by the transaction: a transaction took the
+        view's `RwLock` and two counts on lines all threads wrote — 6 %
+        on 8 threads' transactions of one read (→ 3–5 %);
+      - a transaction's reference counted on one of eight **handles** on
+        the router, 128-aligned, by the thread's stripe (the striped
+        counters of Java's `LongAdder`), not on the router (→ +0.3 %).
+    - Now (percent against the local `Kv`, medians; the spread between
+      rounds ±3 %): one range — reads 100 a transaction +1.6 % (1 thread),
+      +1.1 % (8); one a transaction −2.7 %, +0.3 %; commits −1.0 %; scans
+      +1.4 %.  1,000 ranges — reads +8.6 %, +12.0 %; one a transaction
+      +2.5 %, +2.5 %; commits +0.4 %; scans +8.2 %.  A thousand ranges of
+      116 kB is a stress (at the default 256 MiB, 64 GB or more): a read
+      there pays a search over a thousand ends and a counter line of its
+      own (≈ 18 ns, apart), a scan a piece opened at each range's end.
+    - TPC-H scale 1 (`bench/phases.py reads`, new `--nucleus-args` /
+      `--base-args`: one build against itself with `--ranges`, five
+      runs): all 44 within the noise, geometric mean 1.004.  Q9 came out
+      1.09–1.12× twice — and 1.11× in one of two control runs of the build
+      against itself *without* ranges: each load's `ANALYZE` samples at
+      random, and Q9's plan (its join order) follows; not the ranges.
+    - Splits and merges under load (`reads_while_ranges_change`, 8
+      threads' point reads over 100 ranges): 79 changes a second cost the
+      reads 8 %, 733 a second 20 % (each change makes every thread's view
+      stale once).  The background check (`the_checks_cost`): 34 ms a
+      pass over 1,000 ranges (sizes from the indexes, loads), every 10 s
+      by default; passes back to back slow 8 threads' reads 13–24 %.
+    - The Mongo wire suite through chaotic ranges (a split after every
+      commit, a merge after a third; a one-off edit, not kept): passes,
+      12 splits, 7 merges, `check()` clean.
+    - Tests: the view's search against a walk over the ranges (ends with
+      long common prefixes, of every length, keys on and between them;
+      `holds` at the index and beside it); two stores of the same epoch
+      on one thread, each request counted by its own store's range.
+      Mutants, all killed: the equal-word walk dropped, `holds`' end
+      bound inclusive, the lower bound's last step, keys outside the
+      common prefix sent to the last range, the halving's comparison,
+      the thread's views not keyed by store (killed only incidentally
+      until the two-stores test).
+    - Found on the way, not §M18's: the local `Kv`'s short read-only
+      transactions scale negatively — one read a transaction, 1.1 µs on
+      one thread, 12 µs a thread on 8 (two process-wide mutexes on begin
+      and drop, `active` and `began`): issue #30.
+    - Done when, checked: the SQL scripts run through ranges split and
+      merged under them (S1, S2: 464 splits, 201 merges, 374 parts
+      refused); the document suite once, as above; splits and merges
+      among transactions lose and duplicate nothing (S1's random test,
+      S2's crash at every point); load splits find the hot keys (S4);
+      the router at most 3 % on one node — on one range and on TPC-H, yes;
+      over 1,000 tiny ranges, reads of many keys to a transaction and
+      scans no (+8–12 %), recorded above.
 
 **Done when:** every SQL and document suite passes through the ranged KV
 with ranges small enough to split each table many times; splits and

@@ -309,3 +309,38 @@ fn a_part_still_hot_splits_at_the_next_check() {
         "its parts, four times past: split again"
     );
 }
+
+/// Two stores' ranges routed on one thread, of the same epoch (both cut
+/// once): each request counted by its own store's range — a thread's
+/// views are kept a store (PLAN.md §M18 S5).
+#[test]
+fn a_threads_views_are_kept_apart_by_store() {
+    let (a, b) = (loaded(), loaded());
+    for r in [&a, &b] {
+        r.store().split(&key(KEYS / 2), false).unwrap();
+    }
+    let rules = LoadRules {
+        per_second: 1e9,
+        ..rules(8)
+    };
+    let t0 = Instant::now();
+    for r in [&a, &b] {
+        r.store().balance_at(NO_SIZES, rules, t0).unwrap();
+    }
+    // Through `a` below the cut, through `b` above it, in turn.
+    for i in 0..100 {
+        second(&a, 1, &mut || i);
+        second(&b, 1, &mut || KEYS - 1 - i);
+    }
+    let rates = |r: &Ranged| {
+        let s = r.store();
+        s.balance_at(NO_SIZES, rules, t0 + Duration::from_secs(1))
+            .unwrap();
+        s.ranges()
+            .iter()
+            .map(|d| s.load(d.id).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rates(&a), [100.0, 0.0]);
+    assert_eq!(rates(&b), [0.0, 100.0]);
+}

@@ -226,8 +226,23 @@ struct Chaos {
 pub struct Ranged {
     inner: Arc<dyn Kv>,
     router: Arc<Router>,
+    /// Handles on the router for its transactions, one a counter stripe:
+    /// a transaction counts a reference on its thread's, not on one all
+    /// threads write (PLAN.md §M18 S5).
+    handles: Vec<Arc<Handle>>,
     chaos: Option<Arc<Mutex<Chaos>>>,
     layout: Option<Arc<dyn KeyLayout>>,
+}
+
+/// A reference to a router on a cache line of its own.
+#[repr(align(128))]
+struct Handle(Arc<Router>);
+
+impl std::ops::Deref for Handle {
+    type Target = Router;
+    fn deref(&self) -> &Router {
+        &self.0
+    }
 }
 
 impl Ranged {
@@ -236,9 +251,14 @@ impl Ranged {
         let store = store_of(&kv)?;
         // A layout given to another handle on the branch holds here too.
         let layout = store.layout();
+        let router = Arc::new(Router::new(store));
+        let handles = (0..load::STRIPES)
+            .map(|_| Arc::new(Handle(Arc::clone(&router))))
+            .collect();
         Ok(Self {
             inner: kv,
-            router: Arc::new(Router::new(store)),
+            router,
+            handles,
             chaos: None,
             layout,
         })
@@ -299,11 +319,14 @@ impl Ranged {
     }
 
     fn txn(&self, inner: Box<dyn KvTxn>) -> Box<dyn KvTxn> {
+        let stripe = load::stripe();
         Box::new(RangedTxn {
             inner,
-            router: Arc::clone(&self.router),
+            router: Arc::clone(&self.handles[stripe % self.handles.len()]),
             chaos: self.chaos.clone(),
             written: Vec::new(),
+            last: std::cell::Cell::new(0),
+            stripe,
         })
     }
 }
@@ -483,13 +506,117 @@ const WRITTEN_KEPT: usize = 8;
 /// transaction.
 struct RangedTxn {
     inner: Box<dyn KvTxn>,
-    router: Arc<Router>,
+    router: Arc<Handle>,
     chaos: Option<Arc<Mutex<Chaos>>>,
     /// Keys it wrote, for its chaos to split at.
     written: Vec<Vec<u8>>,
+    /// The range of its thread's view it routed to last, tried first (a row and
+    /// its index entries, a scan's next piece, often share one).
+    last: std::cell::Cell<usize>,
+    /// Its thread's stripe of the ranges' counters.
+    stripe: usize,
+}
+
+/// The most views a thread keeps (one a store it routed in: a branch's,
+/// a test's).
+const THREAD_VIEWS: usize = 8;
+
+thread_local! {
+    /// Each thread's location cache: a view of the ranges a store, by the
+    /// store's id — taken once a change, not per transaction (a view held
+    /// by a transaction cost each one a lock and two counts on lines all
+    /// threads wrote: 6 % on statements of one read, PLAN.md §M18 S5).
+    static VIEWS: std::cell::RefCell<Vec<(u64, Arc<store::View>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// This thread's view of store `id`'s ranges, of whatever epoch.
+fn thread_view(id: u64) -> Option<Arc<store::View>> {
+    VIEWS.with(|v| {
+        v.borrow()
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, v)| Arc::clone(v))
+    })
+}
+
+/// This thread's view of store `id`'s ranges, now `view` (the oldest
+/// other dropped past [`THREAD_VIEWS`]).
+fn set_thread_view(id: u64, view: Arc<store::View>) {
+    VIEWS.with(|v| {
+        let mut v = v.borrow_mut();
+        v.retain(|(i, _)| *i != id);
+        if v.len() >= THREAD_VIEWS {
+            v.remove(0);
+        }
+        v.push((id, view));
+    });
 }
 
 impl RangedTxn {
+    /// Routes a request at `key` (`span`: a scan's, as
+    /// [`RangeStore::serve_scan`]) to its range's server, counted there;
+    /// the range when `want`.  Its thread's view of the ranges is its
+    /// location cache: of the store's epoch now, every range in it is as
+    /// it was —
+    /// the servers' check of each one's generation, short-cut on one node
+    /// by one load of a word only a split or a merge writes (PLAN.md §M18
+    /// S5: the router's cost).  Else the range it names is checked by its
+    /// server, refused and cut again when it changed, and the view taken
+    /// afresh.
+    fn route_in(
+        &self,
+        key: &[u8],
+        span: Option<Option<&[u8]>>,
+        want: bool,
+    ) -> Option<Arc<Descriptor>> {
+        let store = &self.router.store;
+        loop {
+            let now = store.epoch();
+            // The common case in the thread's view, borrowed: nothing
+            // shared is written but the range's own counter.
+            let routed = VIEWS.with(|views| {
+                let views = views.borrow();
+                let v = views
+                    .iter()
+                    .find(|(id, v)| *id == store.id() && v.epoch == now)?;
+                let v = &v.1;
+                let mut i = self.last.get();
+                if !v.holds(i, key) {
+                    i = v.index(key);
+                    self.last.set(i);
+                }
+                let (d, load) = v.range(i).expect("the ranges cover every key");
+                load.note_on(self.stripe, key, span);
+                Some(want.then(|| Arc::clone(d)))
+            });
+            if let Some(d) = routed {
+                return d;
+            }
+            if let Some(v) = thread_view(store.id()) {
+                let (d, load) = v.holding(key);
+                match store.serve_as(d, key, span) {
+                    Ok(()) => {
+                        load.note_on(self.stripe, key, span);
+                        let d = Arc::clone(d);
+                        set_thread_view(store.id(), store.view());
+                        return want.then_some(d);
+                    }
+                    Err(Mismatch(_)) => {
+                        self.router
+                            .refused
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            set_thread_view(store.id(), store.view());
+        }
+    }
+
+    fn route_key(&self, key: &[u8]) {
+        self.route_in(key, None, false);
+    }
+
     fn note(&mut self, key: &[u8]) {
         if self.chaos.is_some() && self.written.len() < WRITTEN_KEPT {
             self.written.push(key.to_vec());
@@ -553,7 +680,10 @@ impl Pieces<'_> {
             Bound::Included(k) | Bound::Excluded(k) => Some(k.as_slice()),
             Bound::Unbounded => None,
         };
-        let d = self.txn.router.route_scan(at, scan_end);
+        let d = self
+            .txn
+            .route_in(at, Some(scan_end), true)
+            .expect("a range wanted");
         let (end, rest) = match (&d.end, &self.end) {
             (None, e) => (e.clone(), None),
             (Some(de), Bound::Unbounded) => (Bound::Excluded(de.clone()), Some(de.clone())),
@@ -738,7 +868,7 @@ impl KvTxn for RangedTxn {
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.router.route(key);
+        self.route_key(key);
         self.inner.get(key)
     }
 
@@ -746,7 +876,7 @@ impl KvTxn for RangedTxn {
         let mut last: Option<Arc<Descriptor>> = None;
         for k in keys {
             if last.as_ref().is_none_or(|d| !d.contains(k)) {
-                last = Some(self.router.route(k));
+                last = self.route_in(k, None, true);
             }
         }
         self.inner.get_many(keys, out)
@@ -760,7 +890,7 @@ impl KvTxn for RangedTxn {
     }
 
     fn get_validated(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.router.route(key);
+        self.route_key(key);
         self.inner.get_validated(key)
     }
 
@@ -851,13 +981,13 @@ impl KvTxn for RangedTxn {
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.router.route(key);
+        self.route_key(key);
         self.note(key);
         self.inner.put(key, value)
     }
 
     fn append(&mut self, head: &[u8], entries: &[u8], value: &[u8], fill: Fill) -> Result<()> {
-        self.router.route(head);
+        self.route_key(head);
         self.inner.append(head, entries, value, fill)
     }
 
@@ -870,13 +1000,13 @@ impl KvTxn for RangedTxn {
     }
 
     fn delete(&mut self, key: &[u8]) -> Result<()> {
-        self.router.route(key);
+        self.route_key(key);
         self.note(key);
         self.inner.delete(key)
     }
 
     fn put_new(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
-        self.router.route(key);
+        self.route_key(key);
         self.note(key);
         self.inner.put_new(key, value)
     }
@@ -916,6 +1046,7 @@ impl KvTxn for RangedTxn {
             router,
             chaos,
             written,
+            ..
         } = *self;
         let ts = inner.commit()?;
         if let Some(chaos) = chaos {

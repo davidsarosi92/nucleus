@@ -50,6 +50,120 @@ impl Map {
     }
 }
 
+/// The ranges as of one change, for routing without a lock (PLAN.md §M18
+/// S5): in key order, each with its load; `epoch` the change's.
+pub(crate) struct View {
+    pub(crate) epoch: u64,
+    ranges: Vec<(Arc<Descriptor>, Arc<Load>)>,
+    /// The ranges' ends but the last's, one after another in one buffer
+    /// (the `i`th at `at[i]..at[i + 1]`).
+    ends: Vec<u8>,
+    at: Vec<u32>,
+    /// What every end begins with, and each end's next eight bytes past
+    /// it as a big-endian word (zeros past its end): searched first,
+    /// branch-free; a word's order is its end's where the words differ.
+    common: Vec<u8>,
+    words: Vec<u64>,
+}
+
+/// Up to eight bytes of `b` from `from` as a big-endian word, zeros past
+/// its end.
+fn word(b: &[u8], from: usize) -> u64 {
+    let mut w = [0u8; 8];
+    if from < b.len() {
+        let n = (b.len() - from).min(8);
+        w[..n].copy_from_slice(&b[from..from + n]);
+    }
+    u64::from_be_bytes(w)
+}
+
+impl View {
+    fn of(m: &Map, epoch: u64) -> Self {
+        let ranges: Vec<(Arc<Descriptor>, Arc<Load>)> = m
+            .by_end
+            .values()
+            .map(|d| (Arc::clone(d), Arc::clone(&m.by_id[&d.id].1)))
+            .collect();
+        let (mut ends, mut at) = (Vec::new(), vec![0u32]);
+        let mut common: Option<&[u8]> = None;
+        for (d, _) in &ranges {
+            if let Some(e) = &d.end {
+                ends.extend_from_slice(e);
+                at.push(u32::try_from(ends.len()).unwrap_or(u32::MAX));
+                common = Some(match common {
+                    None => e,
+                    Some(c) => &c[..c.iter().zip(e).take_while(|(a, b)| a == b).count()],
+                });
+            }
+        }
+        let common = common.unwrap_or_default().to_vec();
+        let words = ranges
+            .iter()
+            .filter_map(|(d, _)| d.end.as_deref())
+            .map(|e| word(e, common.len()))
+            .collect();
+        Self {
+            epoch,
+            ranges,
+            ends,
+            at,
+            common,
+            words,
+        }
+    }
+
+    fn end(&self, i: usize) -> &[u8] {
+        &self.ends[self.at[i] as usize..self.at[i + 1] as usize]
+    }
+
+    /// The range holding `key`, and its load: the first whose end is
+    /// past it (the last has none).
+    pub(crate) fn holding(&self, key: &[u8]) -> &(Arc<Descriptor>, Arc<Load>) {
+        &self.ranges[self.index(key)]
+    }
+
+    /// [`holding`](Self::holding)'s place among the ranges.
+    pub(crate) fn index(&self, key: &[u8]) -> usize {
+        let n = self.words.len();
+        let c = self.common.len();
+        if key.len() < c || key[..c] != self.common[..] {
+            // Below or above every end at once.
+            return if key < self.common.as_slice() { 0 } else { n };
+        }
+        // The first end whose word is not below the key's (branch-free
+        // halving), then past those of the same word whose ends are not
+        // past the key.
+        if n == 0 {
+            return 0;
+        }
+        let kw = word(key, c);
+        let (mut base, mut size) = (0usize, n);
+        while size > 1 {
+            let half = size / 2;
+            let mid = base + half;
+            base = if self.words[mid] < kw { mid } else { base };
+            size -= half;
+        }
+        let mut i = base + usize::from(self.words[base] < kw);
+        while i < n && self.words[i] == kw && self.end(i) <= key {
+            i += 1;
+        }
+        i
+    }
+
+    /// Range `i` and its load, if there is one.
+    pub(crate) fn range(&self, i: usize) -> Option<&(Arc<Descriptor>, Arc<Load>)> {
+        self.ranges.get(i)
+    }
+
+    /// Whether range `i` holds `key`, by the view's own ends (no
+    /// descriptor's keys followed).
+    pub(crate) fn holds(&self, i: usize, key: &[u8]) -> bool {
+        let n = self.words.len();
+        i <= n && (i == 0 || self.end(i - 1) <= key) && (i == n || key < self.end(i))
+    }
+}
+
 /// The ranges of one branch.
 pub struct RangeStore {
     kv: Arc<dyn Kv>,
@@ -63,7 +177,17 @@ pub struct RangeStore {
     /// Ranges a load split made, kept from merges until then (in memory:
     /// a restart lets them merge).
     held: Mutex<BTreeMap<u64, Instant>>,
+    /// Raised by every change of the ranges, once its [`View`] is out:
+    /// a router whose view is of this epoch knows every range it names is
+    /// as it was — each one's generation unchanged — from one load of a
+    /// word no request writes.
+    epoch: AtomicU64,
+    view: RwLock<Arc<View>>,
+    /// Unique in the process: the key of a thread's views.
+    id: u64,
 }
+
+static STORES: AtomicU64 = AtomicU64::new(0);
 
 /// A request's range, refused: the range holding its key now.
 #[derive(Debug)]
@@ -174,13 +298,17 @@ impl RangeStore {
             t.rollback();
         }
         check_cover(&map)?;
+        let view = RwLock::new(Arc::new(View::of(&map, 1)));
         Ok(Self {
             kv,
+            epoch: AtomicU64::new(1),
+            view,
             map: RwLock::new(map),
             changing: Mutex::new(()),
             made: [AtomicU64::new(0), AtomicU64::new(0)],
             layout: RwLock::new(None),
             held: Mutex::new(BTreeMap::new()),
+            id: STORES.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -195,6 +323,40 @@ impl RangeStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The ranges changed (`m` held for writing): their view out, then the
+    /// epoch raised.
+    fn publish(&self, m: &Map) {
+        let epoch = self.epoch.load(Ordering::Relaxed) + 1;
+        *self.view.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(View::of(m, epoch));
+        self.epoch.store(epoch, Ordering::Release);
+    }
+
+    /// The epoch of the ranges now ([`View`]).
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Unique among the stores of the process.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The ranges now, for a router.
+    pub(crate) fn view(&self) -> Arc<View> {
+        Arc::clone(&self.view.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// [`serve`](Self::serve) or [`serve_scan`](Self::serve_scan), as a
+    /// router with a stale view asks it.
+    pub(crate) fn serve_as(
+        &self,
+        d: &Descriptor,
+        key: &[u8],
+        span: Option<Option<&[u8]>>,
+    ) -> std::result::Result<(), Mismatch> {
+        self.serve_request(d.id, d.generation, key, span)
     }
 
     /// Whether its database is a replica, which writes no records.
@@ -345,6 +507,7 @@ impl RangeStore {
                 self.write(&[], &[&d])?;
                 let mut m = self.map.write().unwrap_or_else(|e| e.into_inner());
                 m.insert(Arc::new(d));
+                self.publish(&m);
             }
             return Ok(None);
         }
@@ -374,6 +537,7 @@ impl RangeStore {
         m.remove(&old);
         m.insert(Arc::clone(&left));
         m.insert(Arc::clone(&right));
+        self.publish(&m);
         self.made[0].fetch_add(1, Ordering::Relaxed);
         Ok(Some((left, right)))
     }
@@ -418,6 +582,7 @@ impl RangeStore {
         m.remove(&left);
         m.remove(&right);
         m.insert(Arc::clone(&merged));
+        self.publish(&m);
         self.made[1].fetch_add(1, Ordering::Relaxed);
         Ok(Some(merged))
     }
@@ -437,6 +602,7 @@ impl RangeStore {
         self.write(&[], &[&d])?;
         let mut m = self.map.write().unwrap_or_else(|e| e.into_inner());
         m.insert(Arc::new(d));
+        self.publish(&m);
         Ok(true)
     }
 
@@ -668,4 +834,92 @@ fn check_cover(m: &Map) -> Result<()> {
         return Err(storage("the last range has an end"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nucleus_kv::{Database, Options};
+    use nucleus_platform::{Rng, SplitMix64};
+
+    /// The view's search against a walk over the ranges: ends sharing
+    /// long prefixes, of every length, keys on them and between.
+    #[test]
+    fn the_views_search_is_a_walks() {
+        let rng = SplitMix64::new(5);
+        for round in 0..300 {
+            let kv: Arc<dyn Kv> = Arc::new(Database::open_in_memory(Options::default()).unwrap());
+            let s = RangeStore::open(kv).unwrap();
+            let alphabet = [b'a', b'b', 0u8, 0xff];
+            let draw = || -> Vec<u8> {
+                let mut k = if round % 2 == 0 {
+                    b"prefix-common/".to_vec()
+                } else {
+                    Vec::new()
+                };
+                for _ in 0..rng.below(12) {
+                    k.push(alphabet[rng.below(4) as usize]);
+                }
+                k
+            };
+            for _ in 0..rng.below(40) {
+                let k = draw();
+                if !k.is_empty() && !k.starts_with(desc::PREFIX) {
+                    s.split(&k, false).unwrap();
+                }
+            }
+            let v = s.view();
+            for _ in 0..300 {
+                let k = draw();
+                let want = s.holding(&k);
+                assert_eq!(v.holding(&k).0.id, want.id, "{k:?}");
+                let i = v.index(&k);
+                assert!(v.holds(i, &k));
+                assert!(i == 0 || !v.holds(i - 1, &k));
+                assert!(!v.holds(i + 1, &k));
+                assert!(want.contains(&k));
+            }
+        }
+    }
+
+    /// The router's steps timed apart over 1000 ranges: the view's search
+    /// and a request counted (PLAN.md §M18 S5).  Run by hand.
+    #[test]
+    #[ignore = "a measurement: run by hand"]
+    fn route_steps_cost() {
+        let kv: Arc<dyn Kv> = Arc::new(Database::open_in_memory(Options::default()).unwrap());
+        let s = RangeStore::open(kv).unwrap();
+        let key = |n: u64| format!("user{n:012}").into_bytes();
+        for i in 1..1000u64 {
+            s.split(&key(i * 1000), false).unwrap();
+        }
+        let v = s.view();
+        let rng = SplitMix64::new(1);
+        let keys: Vec<Vec<u8>> = (0..1_000_000).map(|_| key(rng.below(1_000_000))).collect();
+        for _ in 0..3 {
+            let t = Instant::now();
+            let mut sum = 0u64;
+            for k in &keys {
+                sum += v.holding(k).0.id;
+            }
+            let search = t.elapsed();
+            let t = Instant::now();
+            for k in &keys {
+                v.holding(k).1.note(k, None);
+            }
+            let both = t.elapsed();
+            let t = Instant::now();
+            for k in &keys {
+                std::hint::black_box(s.epoch());
+                std::hint::black_box(k);
+            }
+            let epoch = t.elapsed();
+            eprintln!(
+                "per request: search {:.1} ns, search + count {:.1} ns, epoch {:.1} ns ({sum})",
+                search.as_nanos() as f64 / 1e6,
+                both.as_nanos() as f64 / 1e6,
+                epoch.as_nanos() as f64 / 1e6
+            );
+        }
+    }
 }
