@@ -168,6 +168,79 @@ impl Kv {
     pub fn get(&self, key: Key) -> Option<Value> {
         self.map.get(&key).copied()
     }
+
+    /// What the session says of `c`: applied before (`Some(Some(out))`,
+    /// answered as it was), older than its client's last (`Some(None)`),
+    /// or new (`None`).
+    pub fn seen(&self, c: &Command) -> Option<Option<Out>> {
+        let &(seq, out) = self.sessions.get(&c.client)?;
+        match c.seq.cmp(&seq) {
+            std::cmp::Ordering::Less => Some(None),
+            std::cmp::Ordering::Equal => Some(Some(out)),
+            std::cmp::Ordering::Greater => None,
+        }
+    }
+
+    /// The keys from `at` on taken out, into a store of their own; the
+    /// sessions go to both (a command retried is answered on either side).
+    pub fn split_off(&mut self, at: Key) -> Kv {
+        Kv {
+            map: self.map.split_off(&at),
+            sessions: self.sessions.clone(),
+        }
+    }
+
+    /// `other`'s keys taken in (they do not overlap), and its sessions:
+    /// each client's later command kept (a client has one command out, so
+    /// the later is the last it was answered).
+    pub fn absorb(&mut self, other: Kv) {
+        self.map.extend(other.map);
+        for (client, (seq, out)) in other.sessions {
+            let e = self.sessions.entry(client).or_insert((seq, out));
+            if seq > e.0 {
+                *e = (seq, out);
+            }
+        }
+    }
+
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        w.u32(u32::try_from(self.map.len()).expect("fewer"));
+        for (&k, &v) in &self.map {
+            w.u64(k);
+            w.u64(v);
+        }
+        w.u32(u32::try_from(self.sessions.len()).expect("fewer"));
+        for (&c, &(seq, out)) in &self.sessions {
+            w.u64(c);
+            w.u64(seq);
+            match out {
+                Some(v) => {
+                    w.u8(1);
+                    w.u64(v);
+                }
+                None => w.u8(0),
+            }
+        }
+    }
+
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Option<Kv> {
+        let mut kv = Kv::default();
+        for _ in 0..r.u32()? {
+            let k = r.u64()?;
+            kv.map.insert(k, r.u64()?);
+        }
+        for _ in 0..r.u32()? {
+            let c = r.u64()?;
+            let seq = r.u64()?;
+            let out = match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                _ => return None,
+            };
+            kv.sessions.insert(c, (seq, out));
+        }
+        Some(kv)
+    }
 }
 
 #[cfg(test)]

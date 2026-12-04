@@ -2422,6 +2422,50 @@ elsewhere — is answered with the first's result and not applied again,
 and an older one is ignored, so each takes effect at most once, between
 its call and its answer.
 
+**Ranges as groups** (`nucleus_raft::range`): each range of keys
+`[start, end)` is one group's state machine — its keys, a *generation*
+raised by every split and merge, and its store — and it splits and
+merges by commands of its own log.  A client's command for a key the
+range no longer holds (it split or merged since the client looked) is
+refused (*moved*), not applied, and the client asks again where the
+routing now says; a range frozen for a merge refuses everything.  So a
+key's history runs unbroken across splits and merges.
+
+- *Split* (`Admin::Split`): the range keeps `[start, at)`; the keys from
+  `at` on and a copy of the sessions make the new range.  Every member
+  applies the split at the same index, so each starts the new group
+  from the same state, as a snapshot at a fixed first index (10, term
+  5) with the same members — CockroachDB's split trigger and initial
+  log index.  Every range starts so, the first ones too, so a member
+  added later always starts from a snapshot of the range as it is,
+  never by replaying the range's past.
+- *Merge*, in two steps (CockroachDB's subsume): the right-hand range is
+  frozen by a command of its own log (`Admin::Freeze`), then the left
+  one takes its keys and sessions in by a command carrying the frozen
+  state (`Admin::Merge`), so the right-hand members need be neither
+  caught up nor on the same nodes; the right-hand group is then removed
+  on each node for good — a tombstone in the node's log store, so a
+  late message never brings it back.
+- Each admin command names the generation it expects: a copy committed
+  twice, or late, takes no effect.
+
+*A node's ranges never share a key*, as no store shared by them may —
+checked after every event.  The danger is a snapshot: a range's
+snapshot may meet, on a node, another range's member over keys it holds
+or *will* hold once its log catches up — taking keys in by a merge, or
+splitting off a range that will.  `range::overlap` decides from the
+routing's history of splits and merges: a member of a range merged away
+goes (CockroachDB's replica GC queue; the merge carried its state); a
+member of a live range makes the snapshot refused until it caught up.
+Neither containment nor generations alone tell the cases apart (a range
+that took a neighbour in and split again holds part of its keys only):
+the simulator found each simpler rule wrong in turn.  A leader whose
+member needs a snapshot first takes a fresh one (`Raft::needs_snapshot`)
+— CockroachDB sends snapshots made at the moment; an old one may name
+keys that moved since and be refused for ever.  A node restarted applies
+again at once what its persisted commit covers, as a durable store
+would hold it, so its ranges never go back before a split or merge.
+
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it
 returned — could have taken effect one at a time in an order that
@@ -11734,6 +11778,11 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-04 — ranges as groups (§M19 R5b, §6.7):** splits and merges
+  as commands of a range's log (freeze, then merge carrying the frozen
+  state), refused commands moved, tombstones, snapshots checked against
+  what a node's lagging ranges will hold; a node's ranges never overlap
+  (checked); 5,000 seeds with splits and merges under faults.
 - **2026-12-04 — multi-raft (§M19 R5a, §6.7):** `MultiNode`, a node's
   groups in one log with one sync a round, their messages one packet a
   destination, idle groups quiesced; 1,000 quiesced groups cost what

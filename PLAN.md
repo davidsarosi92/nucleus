@@ -310,7 +310,7 @@ are marked ✅.
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
-| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence) |
+| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
@@ -18152,6 +18152,52 @@ style) across a thousand seeds without failure.
       log's check (the leader quiesces only once every member
       acknowledged its whole log, durable and not cut back in its term —
       the check stays, as a guard).
+
+    **R5b ✅ (2026-12-04).**  As built (DOCS §6.7 "Ranges as groups"):
+    - `range::Range`: a range's keys `[start, end)`, generation, frozen
+      flag and store; `Admin::{Split, Freeze, Merge}` as commands of its
+      log, each naming the generation it is for.  Clients' commands for
+      keys not held (or a frozen range) are refused *moved*; reads too.
+      Splits copy the sessions to both sides; merges keep each client's
+      later command.  A merge carries the frozen right-hand state (not
+      CockroachDB's colocated, caught-up replicas).
+    - Every range — the first ones too — starts as a snapshot at index
+      10, term 5 (CockroachDB's initial log index), so a member added
+      later starts from a snapshot of the range as it is.
+    - `LogStore` tombstones; `MultiNode::{init, destroy, has}`;
+      `Raft::needs_snapshot` (the host takes a fresh snapshot first).
+    - `range::overlap`: a snapshot may replace members of ranges merged
+      away, and is refused while it meets a live range's member over
+      keys it holds or will hold (by a merge its log has yet to apply,
+      itself or a range it splits off), as the routing's history says.
+      The simulator's new check — a node's ranges never overlap — found
+      each simpler rule wrong in turn: containment plus generations (a
+      range that took a neighbour in and split again holds part of its
+      keys only), pending merges of the lagging member alone (its split
+      makes a range that merges later), a packet's snapshots checked one
+      by one, members of the first ranges added later replaying the
+      ranges' past (hence every range from a snapshot), old stored
+      snapshots naming keys that moved (refused for ever; hence fresh
+      ones).  A restarted node applies again at once what its persisted
+      commit covers (as a durable store would hold it).
+    - Simulator: one split or merge at a time (none while a voter is
+      replaced), by seed 0–10 a second; routing by the last change seen;
+      a checker a range from index 10.  5,000 seeds in 81 s: 6,249
+      splits, 6,693 merges, 15,627 commands moved, 15,470 snapshots
+      refused, linearizable.  One seed (pre-vote and CheckQuorum both
+      off) settles in 34 s: the voter being replaced, removed and
+      lagging, deposes leaders until its replacement ends (the thesis,
+      §4.2.3 — known since R3).
+    - Mutants killed 14 of 14: by the history — a split without the
+      sessions, a merge without the right's sessions or keys, a command
+      or a read for a key not held served, a frozen range serving; by
+      the overlap check — a snapshot over a live range, a lagging
+      range's future ignored, a split clobbering the range it made, a
+      restart's ranges back before their splits, a packet's snapshots
+      checked alone; by liveness — old snapshots only; by direct tests —
+      a split forgetting the new member's vote, a merge without its
+      generation's check (a guard: one change at a time, a late copy
+      cannot follow the next split in the log).
 
 ### §M20 — Cluster membership + placement ⬜
 

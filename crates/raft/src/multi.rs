@@ -204,6 +204,38 @@ impl MultiNode {
         self.see_members(g);
     }
 
+    /// Group `g`'s member started from `snapshot` (a range split off,
+    /// PLAN.md §M19 R5b), as `hard` says: persisted with the next sync,
+    /// before anything it sends.
+    pub fn init(
+        &mut self,
+        g: GroupId,
+        raft: Raft,
+        snapshot: &crate::Snapshot,
+        hard: crate::HardState,
+    ) {
+        self.store.save(g, Some(snapshot), Some(hard), &[]);
+        self.add(g, raft);
+    }
+
+    /// Whether a member of group `g` is here.
+    pub fn has(&self, g: GroupId) -> bool {
+        self.groups.contains_key(&g)
+    }
+
+    /// Whether group `g` was removed here for good.
+    pub fn is_tombstoned(&self, g: GroupId) -> bool {
+        self.store.is_tombstoned(g)
+    }
+
+    /// Group `g`'s member removed for good (its range merged away): its
+    /// state dropped, its id refused from now on (persisted with the next
+    /// sync).
+    pub fn destroy(&mut self, g: GroupId) {
+        self.remove(g);
+        self.store.tombstone(g);
+    }
+
     /// Group `g`'s member taken away.
     pub fn remove(&mut self, g: GroupId) -> Option<Raft> {
         self.awake.remove(&g);

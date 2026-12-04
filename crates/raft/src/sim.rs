@@ -25,8 +25,14 @@
 //! by a joint membership — and the removed node stopped once every
 //! group's change commits.
 //!
+//! Ranges split and merge under it all ([`crate::range`]): each group is
+//! a range of keys, split and merged by commands of its log, one change
+//! at a time, the clients routed by the ranges as the last change seen
+//! left them, refused and sent on when a key moved.  A node's ranges
+//! never overlapping is checked after every event.
+//!
 //! Clients of a key-value store ([`crate::kv`]) run through it all, each
-//! key in one group: each client a command at a time — puts,
+//! key in one range: each client a command at a time — puts,
 //! compare-and-swaps, reads by ReadIndex, by lease or through the log, as
 //! the seed says — sent where the client thinks the key's leader is, sent
 //! again elsewhere when no answer comes.  Every call and answer is
@@ -45,10 +51,14 @@ use nucleus_platform::sim::{CrashMode, SimFs};
 use nucleus_platform::{Rng, SplitMix64};
 
 use crate::codec::{Reader, Writer};
-use crate::kv::{Command, Key, Kv, Op, Out, Value};
+use crate::kv::{Command, Key, Op, Out, Value};
 use crate::linearizable::{Operation, Register, RegisterOp};
 use crate::multi::{GroupId, MultiNode, Packet};
-use crate::{Config, Entry, Index, Kind, Log, LogStore, Membership, NodeId, Raft, Role, Term};
+use crate::range::{Admin, Desc, Effect, INIT_INDEX, INIT_TERM, Range};
+use crate::{
+    Body, Config, Entry, HardState, Index, Kind, Log, LogStore, Membership, NodeId, Raft, Role,
+    Snapshot, Term,
+};
 
 /// Where a node keeps its Raft log on its file system.
 const DIR: &str = "/raft";
@@ -170,13 +180,19 @@ impl Net {
     }
 }
 
-/// A group's state machine on a node.
+/// A group's state machine on a node: its range.
 #[derive(Debug, Default)]
 pub struct App {
-    /// Every entry applied, in order (a snapshot holds them all).
+    /// Every entry of the group's log applied, in order (a snapshot holds
+    /// them all, for the checks).
     pub applied: Vec<Entry>,
-    /// The key-value store they make.
-    pub kv: Kv,
+    /// The last index applied.
+    pub index: Index,
+    /// The range they make.
+    pub range: Range,
+    /// It holds its range's state: else a member created by a message,
+    /// waiting for a snapshot (or its range's split).
+    pub ready: bool,
     /// Entries committed and handed out, not yet applied.
     unapplied: VecDeque<Entry>,
     /// Reads confirmed, waiting for their index to be applied: (index,
@@ -185,18 +201,28 @@ pub struct App {
 }
 
 impl App {
-    fn of(applied: Vec<Entry>) -> Self {
-        let kv = kv_of(&applied);
+    /// Range `range` as of index `index`.
+    fn new(range: Range, index: Index) -> Self {
+        Self {
+            index,
+            range,
+            ready: true,
+            ..Self::default()
+        }
+    }
+
+    /// From a snapshot of it.
+    fn from_snapshot(s: &Snapshot) -> Self {
+        let (range, applied) = decode_state(&s.data);
         Self {
             applied,
-            kv,
-            ..Self::default()
+            ..Self::new(range, s.index)
         }
     }
 
     /// The last entry applied.
     fn applied_index(&self) -> Index {
-        self.applied.last().map_or(0, |e| e.index)
+        self.index
     }
 }
 
@@ -232,19 +258,6 @@ impl SimNode {
     }
 }
 
-/// The store as `entries` leave it.
-fn kv_of(entries: &[Entry]) -> Kv {
-    let mut kv = Kv::default();
-    for e in entries {
-        if let Kind::Command(c) = &e.kind
-            && let Some(c) = Command::decode(c)
-        {
-            kv.apply(&c);
-        }
-    }
-    kv
-}
-
 /// A message's body in brief, for traces.
 fn short(b: &crate::Body) -> String {
     use crate::Body as B;
@@ -268,9 +281,11 @@ fn short(b: &crate::Body) -> String {
     }
 }
 
-/// A state machine's entries as a snapshot's data.
-fn encode_state(entries: &[Entry]) -> Vec<u8> {
+/// A range and the entries applied to it as a snapshot's data (the range
+/// first: [`snapshot_desc`] reads it alone).
+fn encode_state(range: &Range, entries: &[Entry]) -> Vec<u8> {
     let mut w = Writer::default();
+    range.encode(&mut w);
     w.u32(u32::try_from(entries.len()).expect("fewer"));
     for e in entries {
         w.entry(e);
@@ -278,28 +293,53 @@ fn encode_state(entries: &[Entry]) -> Vec<u8> {
     w.0
 }
 
-fn decode_state(data: &[u8]) -> Vec<Entry> {
+fn decode_state(data: &[u8]) -> (Range, Vec<Entry>) {
     let mut r = Reader::new(data);
+    let range = Range::decode(&mut r).expect("a snapshot's range");
     let n = r.u32().expect("a snapshot");
-    (0..n)
+    let entries = (0..n)
         .map(|_| r.entry().expect("a snapshot's entry"))
-        .collect()
+        .collect();
+    (range, entries)
 }
 
-/// Group `g`'s member's setup on a node set up by `cfg`.
+/// The keys of the range a snapshot is of.
+fn snapshot_desc(data: &[u8]) -> Desc {
+    Range::decode(&mut Reader::new(data))
+        .expect("a snapshot's range")
+        .desc
+}
+
+/// The ranges the cluster starts with, `g0` of them: one key each from
+/// 0, the last to no end.
+fn initial_desc(g: GroupId, g0: u64) -> Desc {
+    Desc {
+        start: g - 1,
+        end: (g < g0).then_some(g),
+        generation: 0,
+    }
+}
+
+/// Group `g`'s member's setup on a node set up by `cfg`: no voters of
+/// its own — every group starts from a snapshot, which names them.
 fn group_config(cfg: &Config, g: GroupId) -> Config {
     let mut c = cfg.clone();
     c.seed = cfg.seed.wrapping_mul(7_919).wrapping_add(g);
+    c.voters = Vec::new();
     c
 }
 
-/// A node started from what its disk holds: its groups (`groups`, each
-/// from its persisted state or new) and their state machines.  A crash
-/// scheduled on the disk may strike while it reads: then again.
+/// A node started from what its disk holds: every group it persisted
+/// (not removed for good), and — a node the cluster started with — the
+/// `g0` groups it started with, new if not persisted; and their state
+/// machines — each with what its group's log committed applied again at
+/// once (as a durable store would hold it: a node's ranges never go back
+/// to before a split or a merge they applied).  A crash scheduled on the
+/// disk may strike while it reads: then again.
 fn boot(
     fs: &SimFs,
     cfg: &Config,
-    groups: &[GroupId],
+    g0: u64,
     limit: u64,
     quiescence: bool,
 ) -> (MultiNode, BTreeMap<GroupId, App>) {
@@ -318,22 +358,111 @@ fn boot(
         let states = store.groups().clone();
         let mut node = MultiNode::new(cfg.id, store, cfg.election_ticks, quiescence);
         let mut apps = BTreeMap::new();
-        for &g in groups {
-            let st = states.get(&g).cloned().unwrap_or_default();
+        for (&g, st) in &states {
+            let st = st.clone();
             let point = st.snapshot.as_ref().map_or((0, 0), |s| (s.index, s.term));
-            let applied = st
+            let app = st
                 .snapshot
                 .as_ref()
-                .map_or_else(Vec::new, |s| decode_state(&s.data));
-            let log = Log::restore(point, st.entries, st.hard.commit, point.0);
+                .map_or_else(App::default, App::from_snapshot);
+            let applied = if app.ready { st.hard.commit } else { point.0 };
+            let log = Log::restore(point, st.entries, st.hard.commit, applied);
             node.add(
                 g,
                 Raft::new(group_config(cfg, g), st.hard, log, st.snapshot),
             );
-            apps.insert(g, App::of(applied));
+            apps.insert(g, app);
+        }
+        // A node the cluster started with: the ranges it started with, as
+        // a snapshot each at [`INIT_INDEX`] (CockroachDB bootstraps its
+        // first ranges so too) — new, if never persisted.
+        if !cfg.voters.is_empty() {
+            for g in 1..=g0 {
+                if !node.has(g) {
+                    let state = Range::new(initial_desc(g, g0));
+                    start_range(&mut node, &mut apps, cfg, g, &cfg.voters, state);
+                }
+            }
+        }
+        let ids: Vec<GroupId> = apps.keys().copied().collect();
+        for g in ids {
+            // (Merged away by a group applied before.)
+            let (Some(r), Some(app)) = (node.raft(g), apps.get_mut(&g)) else {
+                continue;
+            };
+            let entries = r
+                .log()
+                .slice(app.index + 1, r.log().applied_index())
+                .to_vec();
+            let Some(last) = entries.last() else { continue };
+            app.index = last.index;
+            let mut effects = Vec::new();
+            for e in &entries {
+                if let Kind::Command(c) = &e.kind {
+                    effects.push(app.range.apply(c));
+                }
+            }
+            app.applied.extend(entries);
+            for effect in effects {
+                match effect {
+                    Effect::Split {
+                        right,
+                        voters,
+                        state,
+                    } => start_range(&mut node, &mut apps, cfg, right, &voters, *state),
+                    Effect::Merged { right } => {
+                        if !node.is_tombstoned(right) {
+                            node.destroy(right);
+                        }
+                        apps.remove(&right);
+                    }
+                    _ => {}
+                }
+            }
         }
         return (node, apps);
     }
+}
+
+/// Group `right`'s member started from `state` as a snapshot at
+/// [`INIT_INDEX`], of members `voters` (a split applied, or the cluster
+/// started) — unless it holds the range already (from a snapshot, or
+/// from before a restart) or the group was removed for good.  A member
+/// created by a message before keeps its term and vote.
+fn start_range(
+    node: &mut MultiNode,
+    apps: &mut BTreeMap<GroupId, App>,
+    cfg: &Config,
+    right: GroupId,
+    voters: &[NodeId],
+    state: Range,
+) {
+    if node.is_tombstoned(right) || apps.get(&right).is_some_and(|a| a.ready) {
+        return;
+    }
+    let old = node
+        .raft(right)
+        .map_or_else(HardState::default, |r| r.hard_state());
+    let snap = Snapshot {
+        index: INIT_INDEX,
+        term: INIT_TERM,
+        membership: Membership::of(voters),
+        data: Arc::new(encode_state(&state, &[])),
+    };
+    let hard = HardState {
+        term: old.term.max(INIT_TERM),
+        vote: if old.term >= INIT_TERM {
+            old.vote
+        } else {
+            None
+        },
+        commit: INIT_INDEX,
+    };
+    let log = Log::restore((INIT_INDEX, INIT_TERM), Vec::new(), INIT_INDEX, INIT_INDEX);
+    let raft = Raft::new(group_config(cfg, right), hard, log, Some(snap.clone()));
+    node.remove(right);
+    node.init(right, raft, &snap, hard);
+    apps.insert(right, App::new(state, INIT_INDEX));
 }
 
 /// The checks of Raft's properties (Raft §5.2–§5.4, Figure 3), for one
@@ -349,9 +478,20 @@ pub struct Checker {
     was_leader: BTreeMap<NodeId, Term>,
     /// Events checked.
     pub events: u64,
+    /// The index the group's log starts after (a range split off starts
+    /// at [`INIT_INDEX`]).
+    base: Index,
 }
 
 impl Checker {
+    /// For a group whose log starts after `base`.
+    pub fn with_base(base: Index) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+
     /// The entries known committed.
     pub fn committed(&self) -> &[Entry] {
         &self.committed
@@ -383,14 +523,15 @@ impl Checker {
         let commit = r.log().commit_index();
         let seen = self.seen_commit.get(&id).copied().unwrap_or(0);
         if commit > seen {
-            for i in seen.max(r.log().snapshot_point().0) + 1..=commit {
+            let base = self.base;
+            for i in seen.max(r.log().snapshot_point().0).max(base) + 1..=commit {
                 let e = r.log().entry(i).expect("a committed entry is held");
-                match self.committed.get((i - 1) as usize) {
+                match self.committed.get((i - base - 1) as usize) {
                     Some(c) => assert_eq!(c, e, "node {id} committed another entry at {i}"),
                     None => {
                         assert_eq!(
                             i,
-                            self.committed.len() as Index + 1,
+                            base + self.committed.len() as Index + 1,
                             "a gap in the committed entries"
                         );
                         self.committed.push(e.clone());
@@ -403,7 +544,8 @@ impl Checker {
 
     fn applied(&self, id: NodeId, e: &Entry) {
         assert_eq!(
-            self.committed.get((e.index - 1) as usize),
+            self.committed
+                .get(e.index.wrapping_sub(self.base + 1) as usize),
             Some(e),
             "node {id} applied what is not committed at {}",
             e.index
@@ -469,6 +611,16 @@ pub struct Stats {
     pub messages: u64,
     /// Rounds (each one sync of a node's log, if it had anything).
     pub rounds: u64,
+    /// Ranges split.
+    pub splits: u64,
+    /// Ranges merged.
+    pub merges: u64,
+    /// Clients' commands refused by a range not holding their key.
+    pub moved: u64,
+    /// Snapshots refused: they overlapped a range lagging behind a split.
+    pub snapshots_refused: u64,
+    /// Members of ranges merged away replaced by a snapshot.
+    pub subsumed: u64,
 }
 
 /// How a client's reads are served.
@@ -532,6 +684,32 @@ const APPLY_PER_TICK: usize = 4;
 /// A client sends its command again after this long without an answer.
 const RETRY: Micros = 30 * TICK;
 
+/// A range's split or merge under way (one at a time, none while a voter
+/// is replaced).
+#[derive(Debug, Clone)]
+enum Change {
+    /// `left` split at `at` into `right`.
+    Split {
+        left: GroupId,
+        at: Key,
+        right: GroupId,
+        generation: u64,
+    },
+    /// `right` being frozen, to merge into `left`.
+    Freeze {
+        left: GroupId,
+        right: GroupId,
+        generation: u64,
+    },
+    /// `right`, frozen as `state`, being merged into `left`.
+    Absorb {
+        left: GroupId,
+        right: GroupId,
+        state: Box<Range>,
+        generation: u64,
+    },
+}
+
 /// A voter's replacement under way, in every group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Replace {
@@ -576,7 +754,25 @@ pub struct Cluster {
     /// Clients' operations a second, in [`chaos`](Self::chaos).
     pub kv_ops_per_second: u64,
     workload: Workload,
+    /// The groups live: the ranges'.
     groups: Vec<GroupId>,
+    /// The groups the cluster started with (1..=g0).
+    g0: u64,
+    /// Where each range starts: its group and generation, as the last
+    /// split or merge seen applied left them (what clients route by —
+    /// CockroachDB's meta ranges, in miniature).
+    meta: BTreeMap<Key, (GroupId, u64)>,
+    next_group: GroupId,
+    /// Every split and merge done, in order (what a node asks of the
+    /// routing before a snapshot replaces members).
+    history: Vec<crate::range::Change>,
+    /// The ranges merged away.
+    merged: BTreeSet<GroupId>,
+    change: Option<Change>,
+    /// When the change under way is proposed again.
+    change_retry: Micros,
+    /// Ranges split or merged a second, in [`chaos`](Self::chaos).
+    pub range_changes_per_second: u64,
     /// Idle groups quiesce.
     pub quiescence: bool,
     /// The checks across nodes after every event (the lease's, log
@@ -656,12 +852,20 @@ impl Cluster {
         };
         // Idle groups quiesced, or not.
         let quiescence = rng.below(2) == 0;
+        let g0 = groups;
         let groups: Vec<GroupId> = (1..=groups).collect();
+        let meta = groups
+            .iter()
+            .map(|&g| (initial_desc(g, g0).start, (g, 0)))
+            .collect();
         let mut c = Self {
             nodes: BTreeMap::new(),
             net: Net::new(seed ^ 0x4E45_5400, faults),
             now: 0,
-            checks: groups.iter().map(|&g| (g, Checker::default())).collect(),
+            checks: groups
+                .iter()
+                .map(|&g| (g, Checker::with_base(INIT_INDEX)))
+                .collect(),
             stats: Stats::default(),
             rng,
             client_target: BTreeMap::new(),
@@ -678,6 +882,14 @@ impl Cluster {
             kv_ops_per_second: 0,
             workload,
             groups,
+            g0,
+            meta,
+            next_group: g0 + 1,
+            history: Vec::new(),
+            merged: BTreeSet::new(),
+            change: None,
+            change_retry: 0,
+            range_changes_per_second: 0,
             quiescence,
             checking: true,
         };
@@ -719,13 +931,7 @@ impl Cluster {
         f.write_error_ppm = self.disk.io_error_ppm;
         f.sync_error_ppm = self.disk.io_error_ppm;
         fs.set_faults(f);
-        let (node, apps) = boot(
-            &fs,
-            &cfg,
-            &self.groups,
-            self.disk.segment_limit,
-            self.quiescence,
-        );
+        let (node, apps) = boot(&fs, &cfg, self.g0, self.disk.segment_limit, self.quiescence);
         self.nodes.insert(
             id,
             SimNode {
@@ -804,9 +1010,9 @@ impl Cluster {
             for (g, rd) in &round.groups {
                 let app = n.apps.get_mut(g).expect("an app a group");
                 if let Some(s) = &rd.snapshot {
-                    app.applied = decode_state(&s.data);
-                    app.kv = kv_of(&app.applied);
-                    app.unapplied.clear();
+                    let reads = std::mem::take(&mut app.reads);
+                    *app = App::from_snapshot(s);
+                    app.reads = reads;
                     self.stats.installs += 1;
                 }
                 app.unapplied.extend(rd.committed.iter().cloned());
@@ -842,7 +1048,10 @@ impl Cluster {
             for &(g, installed) in &groups {
                 let n = &self.nodes[&id];
                 let r = n.raft(g);
-                let check = self.checks.get_mut(&g).expect("a checker a group");
+                let check = self
+                    .checks
+                    .entry(g)
+                    .or_insert_with(|| Checker::with_base(INIT_INDEX));
                 check.observe(r);
                 if installed {
                     for e in &n.apps[&g].applied {
@@ -861,6 +1070,18 @@ impl Cluster {
                     }
                 }
             }
+            // A member needs a snapshot: one made now, of the range as it
+            // is (sent at the leader's next try).
+            for &(g, _) in &groups {
+                if self.nodes[&id]
+                    .node
+                    .raft(g)
+                    .is_some_and(|r| r.needs_snapshot())
+                    && !self.compact_now(id, g, true)
+                {
+                    return;
+                }
+            }
         }
     }
 
@@ -869,28 +1090,128 @@ impl Cluster {
     /// snapshot taken if it is time.  Whether the node is still up.
     fn apply(&mut self, id: NodeId, g: GroupId, most: usize) -> bool {
         let n = self.nodes.get_mut(&id).expect("a node");
-        let app = n.apps.get_mut(&g).expect("an app a group");
+        // (Removed already: merged away by an entry of this round.)
+        let Some(app) = n.apps.get_mut(&g) else {
+            return true;
+        };
         let take = most.min(app.unapplied.len());
         let entries: Vec<Entry> = app.unapplied.drain(..take).collect();
-        let mut answers = Vec::new();
+        if entries.is_empty() {
+            self.serve_reads(id, g);
+            return true;
+        }
+        assert!(app.ready, "node {id} applies group {g} without its state");
+        let mut effects = Vec::new();
         for e in &entries {
-            if let Kind::Command(c) = &e.kind
-                && let Some(c) = Command::decode(c)
-                && let Some(out) = app.kv.apply(&c)
-            {
-                answers.push((c.client, c.seq, out));
+            if let Kind::Command(c) = &e.kind {
+                effects.push(app.range.apply(c));
             }
         }
+        app.index = entries.last().expect("some").index;
         app.applied.extend(entries.iter().cloned());
         let check = &self.checks[&g];
         for e in &entries {
             check.applied(id, e);
         }
-        for (client, seq, out) in answers {
-            self.answer(id, client, seq, out);
+        for effect in effects {
+            match effect {
+                Effect::Answer { client, seq, out } => self.answer(id, client, seq, out),
+                Effect::Moved { client, seq } => self.moved(id, client, seq),
+                Effect::Split {
+                    right,
+                    voters,
+                    state,
+                } => self.split_here(id, right, &voters, *state),
+                Effect::Merged { right } => {
+                    let n = self.nodes.get_mut(&id).expect("a node");
+                    if !n.node.is_tombstoned(right) {
+                        n.node.destroy(right);
+                    }
+                    n.apps.remove(&right);
+                }
+                Effect::Frozen | Effect::None => {}
+            }
         }
         self.serve_reads(id, g);
         self.compact(id, g)
+    }
+
+    /// Node `id` applied a split: group `right`'s member started.
+    fn split_here(&mut self, id: NodeId, right: GroupId, voters: &[NodeId], state: Range) {
+        let n = self.nodes.get_mut(&id).expect("a node");
+        start_range(&mut n.node, &mut n.apps, &n.cfg, right, voters, state);
+    }
+
+    /// A packet to node `id` let in: a member made for a group it does not
+    /// have (unless removed for good, or merged away — the message
+    /// dropped, a member of it removed); a range's snapshot over another
+    /// range's member replaces it if that range was merged away, or is
+    /// dropped if that range is live ([`crate::range::overlap`]) — the
+    /// routing says which (CockroachDB's replica GC queue asks its meta
+    /// ranges).
+    fn admit(&mut self, id: NodeId, mut p: Packet) -> Packet {
+        let (merged, history) = (&self.merged, &self.history);
+        let n = self.nodes.get_mut(&id).expect("a node");
+        let mut msgs = Vec::with_capacity(p.msgs.len());
+        // Snapshots let in from this packet: installed together, so each
+        // is checked against the others too.
+        let mut admitted: Vec<(GroupId, Desc)> = Vec::new();
+        for (g, m) in p.msgs {
+            if merged.contains(&g) {
+                if !n.node.is_tombstoned(g) {
+                    n.node.destroy(g);
+                    n.apps.remove(&g);
+                    self.stats.subsumed += 1;
+                }
+                continue;
+            }
+            if !n.node.has(g) {
+                if n.node.is_tombstoned(g) {
+                    continue;
+                }
+                let raft = Raft::new(
+                    group_config(&n.cfg, g),
+                    HardState::default(),
+                    Log::restore((0, 0), Vec::new(), 0, 0),
+                    None,
+                );
+                n.node.add(g, raft);
+                n.apps.insert(g, App::default());
+            }
+            if let Body::Snapshot { snapshot } = &m.body {
+                let desc = snapshot_desc(&snapshot.data);
+                let local: Vec<(GroupId, Desc)> = n
+                    .apps
+                    .iter()
+                    .filter(|(o, a)| **o != g && a.ready)
+                    .map(|(&o, a)| (o, a.range.desc))
+                    .chain(admitted.iter().copied().filter(|(o, _)| *o != g))
+                    .collect();
+                match crate::range::overlap(&desc, &local, history) {
+                    Some(gone) => {
+                        admitted.push((g, desc));
+                        for o in gone {
+                            n.node.destroy(o);
+                            n.apps.remove(&o);
+                            self.stats.subsumed += 1;
+                        }
+                    }
+                    None => {
+                        if self.trace {
+                            eprintln!(
+                                "{:>9} n{id} g{g} snapshot {desc:?} refused: {local:?}",
+                                self.now
+                            );
+                        }
+                        self.stats.snapshots_refused += 1;
+                        continue;
+                    }
+                }
+            }
+            msgs.push((g, m));
+        }
+        p.msgs = msgs;
+        p
     }
 
     /// A leader holding its lease while a leader of a later term of its
@@ -931,6 +1252,34 @@ impl Cluster {
         }
     }
 
+    /// A node's ranges overlapping: two of its members holding the same
+    /// key, as no store shared by a node's ranges may (checked after every
+    /// event; members of ranges merged away are garbage, not looked at).
+    fn check_ranges(&self) {
+        if !self.checking {
+            return;
+        }
+        for (id, n) in &self.nodes {
+            let mut held: Vec<(Desc, GroupId)> = n
+                .apps
+                .iter()
+                .filter(|(g, a)| a.ready && !self.merged.contains(g))
+                .map(|(&g, a)| (a.range.desc, g))
+                .collect();
+            held.sort_unstable_by_key(|(d, _)| d.start);
+            for w in held.windows(2) {
+                assert!(
+                    !w[0].0.overlaps(&w[1].0),
+                    "node {id}: group {}'s {:?} overlaps group {}'s {:?}",
+                    w[0].1,
+                    w[0].0,
+                    w[1].1,
+                    w[1].0
+                );
+            }
+        }
+    }
+
     /// Runs one event (the earliest due: a packet, then a tick); whether
     /// there was one by `until`.
     pub fn step(&mut self, until: Micros) -> bool {
@@ -964,12 +1313,13 @@ impl Cluster {
                 return true;
             };
             let to = p.to;
-            if let Some(n) = self.nodes.get_mut(&to)
-                && !n.paused
-            {
+            if self.nodes.get(&to).is_some_and(|n| !n.paused) {
+                let p = self.admit(to, p);
+                let n = self.nodes.get_mut(&to).expect("a node");
                 n.node.step(p);
                 self.drain(to);
                 self.check_leases();
+                self.check_ranges();
             }
         } else if let Some((_, id)) = tick {
             let n = self.nodes.get_mut(&id).expect("a node");
@@ -990,6 +1340,7 @@ impl Cluster {
                 }
             }
             self.check_leases();
+            self.check_ranges();
         }
         true
     }
@@ -1005,11 +1356,11 @@ impl Cluster {
         if !self.checking {
             return;
         }
-        let ids: Vec<_> = self.nodes.keys().copied().collect();
         for &g in &self.groups {
-            for (i, a) in ids.iter().enumerate() {
-                for b in &ids[i + 1..] {
-                    Checker::logs_match(self.nodes[a].raft(g), self.nodes[b].raft(g));
+            let members: Vec<&Raft> = self.nodes.values().filter_map(|n| n.node.raft(g)).collect();
+            for (i, a) in members.iter().enumerate() {
+                for b in &members[i + 1..] {
+                    Checker::logs_match(a, b);
                 }
             }
         }
@@ -1035,7 +1386,7 @@ impl Cluster {
         self.next_command += 1;
         let command = self.next_command.to_be_bytes().to_vec();
         let n = self.nodes.get_mut(&target).expect("a node");
-        if n.paused {
+        if n.paused || !n.node.has(g) {
             self.client_target.remove(&g);
             return false;
         }
@@ -1064,7 +1415,7 @@ impl Cluster {
         let quiescence = self.quiescence;
         let n = self.nodes.get_mut(&id).expect("a node");
         n.fs.crash();
-        let (node, apps) = boot(&n.fs, &n.cfg, &self.groups, n.segment_limit, quiescence);
+        let (node, apps) = boot(&n.fs, &n.cfg, self.g0, n.segment_limit, quiescence);
         n.node = node;
         n.apps = apps;
         // Its clients' connections are gone.
@@ -1075,8 +1426,16 @@ impl Cluster {
         }
         for (g, check) in &mut self.checks {
             check.restarted(id);
-            for e in &self.nodes[&id].apps[g].applied {
-                check.applied(id, e);
+            // What it applied again at once: committed as far as its
+            // persisted commit says (a leader's, its round cut short,
+            // known to no one else yet).
+            if let Some(r) = self.nodes[&id].node.raft(*g) {
+                check.observe(r);
+            }
+            if let Some(app) = self.nodes[&id].apps.get(g) {
+                for e in &app.applied {
+                    check.applied(id, e);
+                }
             }
         }
         self.drain(id);
@@ -1086,16 +1445,24 @@ impl Cluster {
     /// was applied past the last: persisted, then the log compacted.
     /// Whether the node is still up (a crash may strike while it writes).
     fn compact(&mut self, id: NodeId, g: GroupId) -> bool {
+        self.compact_now(id, g, false)
+    }
+
+    /// A snapshot of node `id`'s state machine of group `g`, if anything
+    /// was applied past the last and `now` or enough was.  Whether the
+    /// node is still up.
+    fn compact_now(&mut self, id: NodeId, g: GroupId, now: bool) -> bool {
         let n = self.nodes.get_mut(&id).expect("a node");
-        let held = n.raft(g).log().snapshot_point().0;
-        let app = &n.apps[&g];
+        let (Some(r), Some(app)) = (n.node.raft(g), n.apps.get(&g)) else {
+            return true;
+        };
+        let held = r.log().snapshot_point().0;
         let index = app.applied_index();
-        if index.saturating_sub(held) < n.compact_every {
+        let due = if now { 1 } else { n.compact_every };
+        if !app.ready || index.saturating_sub(held) < due {
             return true;
         }
-        let snap = n
-            .raft(g)
-            .snapshot(index, Arc::new(encode_state(&app.applied)));
+        let snap = r.snapshot(index, Arc::new(encode_state(&app.range, &app.applied)));
         let before = n.node.store().rewrites();
         let done = n.node.compact(g, snap);
         self.stats.rewrites += n.node.store().rewrites() - before;
@@ -1173,6 +1540,7 @@ impl Cluster {
         let mut next_propose = self.now + self.exp(proposals_per_second);
         let mut next_replace = self.now + self.exp(self.replacements_per_second);
         let mut next_op = self.now + self.exp(self.kv_ops_per_second);
+        let mut next_change = self.now + self.exp(self.range_changes_per_second);
         let mut next_drive = self.now;
         let mut next_retry = self.now;
         while self.now < end {
@@ -1180,13 +1548,19 @@ impl Cluster {
                 .min(next_propose)
                 .min(next_replace)
                 .min(next_op)
+                .min(next_change)
                 .min(next_drive)
                 .min(next_retry)
                 .min(end);
             self.run_until(until);
             if self.now >= next_drive {
                 self.reconfigure();
+                self.drive_ranges();
                 next_drive = self.now + 5 * TICK;
+            }
+            if self.now >= next_change {
+                self.start_change();
+                next_change = self.now + self.exp(self.range_changes_per_second);
             }
             if self.now >= next_retry {
                 self.retry_ops();
@@ -1236,7 +1610,8 @@ impl Cluster {
         while self.now < deadline {
             self.run_until(self.now + TICK);
             self.reconfigure();
-            if self.replacing.is_some() {
+            self.drive_ranges();
+            if self.replacing.is_some() || self.change.is_some() {
                 continue;
             }
             for g in self.groups.clone() {
@@ -1261,11 +1636,14 @@ impl Cluster {
                 };
                 let last = self.nodes[&l].raft(g).log().last_index();
                 let converged = self.nodes.values().filter(|n| !n.stopped).all(|n| {
-                    let log = n.raft(g).log();
+                    let (Some(r), Some(app)) = (n.node.raft(g), n.apps.get(&g)) else {
+                        return false;
+                    };
+                    let log = r.log();
                     log.commit_index() >= want
                         && log.last_index() == last
                         && log.applied_index() == log.commit_index()
-                        && n.apps[&g].unapplied.is_empty()
+                        && app.unapplied.is_empty()
                 });
                 if converged {
                     done.insert(g);
@@ -1285,9 +1663,9 @@ impl Cluster {
                 let nodes: Vec<_> = self
                     .nodes
                     .values()
-                    .map(|n| {
-                        let r = n.raft(g);
-                        (
+                    .filter_map(|n| {
+                        let r = n.node.raft(g)?;
+                        Some((
                             r.id(),
                             r.role(),
                             r.term(),
@@ -1295,16 +1673,21 @@ impl Cluster {
                             r.log().commit_index(),
                             n.node.is_quiet(g),
                             n.stopped,
-                        )
+                        ))
                     })
                     .collect();
                 (g, nodes)
             })
             .collect();
         panic!(
-            "no convergence in {millis} ms: {} groups not converged, e.g. {state:?}, replacing {:?}",
+            "no convergence in {millis} ms: {} groups not converged, e.g. {state:?}, replacing {:?}, changing {:?}",
             self.groups.len() - done.len(),
-            self.replacing
+            self.replacing,
+            self.change.as_ref().map(|c| match c {
+                Change::Split { left, right, .. } => ("split", *left, *right),
+                Change::Freeze { left, right, .. } => ("freeze", *left, *right),
+                Change::Absorb { left, right, .. } => ("absorb", *left, *right),
+            })
         );
     }
 
@@ -1313,15 +1696,17 @@ impl Cluster {
     fn leader(&self, g: GroupId) -> Option<NodeId> {
         self.nodes
             .values()
-            .filter(|n| !n.stopped && n.raft(g).role() == Role::Leader)
-            .max_by_key(|n| n.raft(g).term())
-            .map(|n| n.raft(g).id())
+            .filter(|n| !n.stopped)
+            .filter_map(|n| n.node.raft(g))
+            .filter(|r| r.role() == Role::Leader)
+            .max_by_key(|r| r.term())
+            .map(|r| r.id())
     }
 
     /// A voter's replacement begun, if none is under way: a new node,
     /// joining every group as a learner.
     pub fn start_replacement(&mut self) {
-        if self.replacing.is_some() {
+        if self.replacing.is_some() || self.change.is_some() {
             return;
         }
         let out = self.voters[self.rng.below(self.voters.len() as u64) as usize];
@@ -1403,9 +1788,185 @@ impl Cluster {
         }
     }
 
-    /// The group holding `key`.
+    /// The group holding `key`, as the clients' routing says.
     fn group_of(&self, key: Key) -> GroupId {
-        self.groups[(key % self.groups.len() as u64) as usize]
+        self.meta
+            .range(..=key)
+            .next_back()
+            .expect("a range from 0")
+            .1
+            .0
+    }
+
+    /// The generation of group `g`'s range the furthest member applied
+    /// (0: none holds it).
+    fn applied_generation(&self, g: GroupId) -> u64 {
+        self.nodes
+            .values()
+            .filter_map(|n| n.apps.get(&g).filter(|a| a.ready))
+            .map(|a| a.range.desc.generation)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// A split or a merge begun, if none and no replacement is under way:
+    /// a range split at a key at random (at most one past the clients'
+    /// keys), or two neighbours merged.
+    pub fn start_change(&mut self) {
+        if self.change.is_some() || self.replacing.is_some() {
+            return;
+        }
+        let ranges: Vec<(Key, GroupId, u64)> = self
+            .meta
+            .iter()
+            .map(|(&k, &(g, generation))| (k, g, generation))
+            .collect();
+        if ranges.len() < 2 || self.rng.below(2) == 0 {
+            let i = self.rng.below(ranges.len() as u64) as usize;
+            let (start, left, generation) = ranges[i];
+            let end = ranges.get(i + 1).map(|r| r.0);
+            let at = start
+                + 1
+                + self
+                    .rng
+                    .below(self.workload.keys.saturating_sub(start).max(1));
+            if end.is_some_and(|e| at >= e) {
+                return;
+            }
+            let right = self.next_group;
+            self.next_group += 1;
+            if self.trace {
+                eprintln!("{:>9} split g{left} at {at} into g{right}", self.now);
+            }
+            self.change = Some(Change::Split {
+                left,
+                at,
+                right,
+                generation,
+            });
+        } else {
+            let i = self.rng.below(ranges.len() as u64 - 1) as usize;
+            let (left, right) = (ranges[i].1, ranges[i + 1].1);
+            if self.trace {
+                eprintln!("{:>9} merge g{right} into g{left}", self.now);
+            }
+            self.change = Some(Change::Freeze {
+                left,
+                right,
+                generation: ranges[i + 1].2,
+            });
+        }
+        self.change_retry = self.now;
+    }
+
+    /// The split or merge under way moved on: done once a member applied
+    /// it (the routing updated), else its command proposed to the range's
+    /// leader (again, after a while: a copy too many takes no effect).
+    fn drive_ranges(&mut self) {
+        let Some(change) = self.change.clone() else {
+            return;
+        };
+        let (g, admin) = match change {
+            Change::Split {
+                left,
+                at,
+                right,
+                generation,
+            } => {
+                if self.applied_generation(left) > generation {
+                    let start = self.meta.iter().find(|(_, v)| v.0 == left).map(|(&k, _)| k);
+                    self.meta
+                        .insert(start.expect("routed"), (left, generation + 1));
+                    self.meta.insert(at, (right, generation + 1));
+                    self.groups.push(right);
+                    self.history.push(crate::range::Change::Split {
+                        left,
+                        right,
+                        generation: generation + 1,
+                    });
+                    self.change = None;
+                    self.stats.splits += 1;
+                    return;
+                }
+                let split = Admin::Split {
+                    at,
+                    right,
+                    voters: self.voters.clone(),
+                    generation,
+                };
+                (left, split)
+            }
+            Change::Freeze {
+                left,
+                right,
+                generation,
+            } => {
+                let frozen = self
+                    .nodes
+                    .values()
+                    .filter_map(|n| n.apps.get(&right))
+                    .find(|a| a.ready && a.range.frozen && a.range.desc.generation == generation)
+                    .map(|a| a.range.clone());
+                if let Some(state) = frozen {
+                    let lgen = self.meta.values().find(|v| v.0 == left).expect("routed").1;
+                    self.change = Some(Change::Absorb {
+                        left,
+                        right,
+                        state: Box::new(state),
+                        generation: lgen,
+                    });
+                    self.change_retry = self.now;
+                    return;
+                }
+                (right, Admin::Freeze { generation })
+            }
+            Change::Absorb {
+                left,
+                right,
+                state,
+                generation,
+            } => {
+                if self.applied_generation(left) > generation {
+                    let start = self.meta.iter().find(|(_, v)| v.0 == left).map(|(&k, _)| k);
+                    self.meta.remove(&state.desc.start);
+                    self.meta.insert(
+                        start.expect("routed"),
+                        (left, generation.max(state.desc.generation) + 1),
+                    );
+                    self.groups.retain(|&x| x != right);
+                    self.merged.insert(right);
+                    self.history.push(crate::range::Change::Merge {
+                        left,
+                        right,
+                        span: state.desc,
+                        generation: generation.max(state.desc.generation) + 1,
+                    });
+                    self.change = None;
+                    self.stats.merges += 1;
+                    return;
+                }
+                let merge = Admin::Merge {
+                    right,
+                    state,
+                    generation,
+                };
+                (left, merge)
+            }
+        };
+        if self.now < self.change_retry {
+            return;
+        }
+        let Some(l) = self.leader(g) else { return };
+        let n = self.nodes.get_mut(&l).expect("a node");
+        if n.node
+            .raft_mut(g)
+            .expect("its leader")
+            .propose(admin.encode())
+            .is_ok()
+        {
+            self.change_retry = self.now + 20 * TICK;
+            self.drain(l);
+        }
     }
 
     /// An idle client, if any, calls its next operation: a put, a swap
@@ -1482,9 +2043,17 @@ impl Cluster {
     /// the one it heard of, tried at the next tick.
     fn send_op(&mut self, i: usize) {
         let ids = self.live();
+        let Some(key) = self.workload.clients[i]
+            .pending
+            .as_ref()
+            .map(|p| p.cmd.op.key())
+        else {
+            return;
+        };
+        let g = self.group_of(key);
         let c = &mut self.workload.clients[i];
         let Some(p) = c.pending.as_mut() else { return };
-        let g = p.group;
+        p.group = g;
         let target = c
             .target
             .get(&g)
@@ -1494,7 +2063,7 @@ impl Cluster {
         p.retry_at = self.now + RETRY;
         let (cmd, mode) = (p.cmd, p.mode);
         let n = self.nodes.get_mut(&target).expect("a node");
-        if n.paused {
+        if n.paused || !n.node.has(g) {
             // Lost: it answers nothing until the client tries again.
             c.target.remove(&g);
             return;
@@ -1573,6 +2142,23 @@ impl Cluster {
         self.stats.ops += 1;
     }
 
+    /// Node `id` refuses a client's `seq`-th command: its range does not
+    /// hold the key (now) — asked again where the routing says, at the
+    /// next tick.
+    fn moved(&mut self, id: NodeId, client: u64, seq: u64) {
+        let Some(c) = self.workload.clients.iter_mut().find(|c| c.id == client) else {
+            return;
+        };
+        let Some(p) = c.pending.as_mut() else { return };
+        if p.cmd.seq != seq || !p.sent_to.contains(&id) {
+            return;
+        }
+        p.sent_to.retain(|&s| s != id);
+        p.retry_at = self.now + TICK;
+        c.target.remove(&p.group);
+        self.stats.moved += 1;
+    }
+
     /// Node `id`'s confirmed reads of group `g` whose index it applied,
     /// answered from its store.
     fn serve_reads(&mut self, id: NodeId, g: GroupId) {
@@ -1590,9 +2176,14 @@ impl Cluster {
             let Some((i, seq, key)) = self.workload.asked.remove(&ctx) else {
                 continue;
             };
-            let value = self.nodes[&id].apps[&g].kv.get(key);
             let client = self.workload.clients[i].id;
-            self.answer(id, client, seq, value);
+            let range = &self.nodes[&id].apps[&g].range;
+            if range.serves(key) {
+                let value = range.kv.get(key);
+                self.answer(id, client, seq, value);
+            } else {
+                self.moved(id, client, seq);
+            }
         }
     }
 
@@ -1648,5 +2239,46 @@ impl Cluster {
             .filter(|n| !n.stopped)
             .map(|n| n.node.quiet_groups())
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A split applied where a message made the new group's member before:
+    /// it keeps the term and vote it persisted (else it could vote twice
+    /// in a term); a member of a term before the range's start votes
+    /// afresh; a member holding the range already is not touched.
+    #[test]
+    fn a_split_keeps_the_new_members_vote() {
+        for (term, vote, want) in [(7, Some(2), (7, Some(2))), (3, Some(2), (INIT_TERM, None))] {
+            let fs = SimFs::new(1);
+            let store = LogStore::open(Arc::new(fs), Path::new(DIR), 1 << 20).expect("opens");
+            let cfg = Config::new(1, &[1, 2, 3]);
+            let mut node = MultiNode::new(1, store, cfg.election_ticks, false);
+            let mut apps = BTreeMap::new();
+            let hard = HardState {
+                term,
+                vote,
+                commit: 0,
+            };
+            let log = Log::restore((0, 0), Vec::new(), 0, 0);
+            node.add(9, Raft::new(group_config(&cfg, 9), hard, log, None));
+            apps.insert(9, App::default());
+            let state = Range::new(Desc {
+                start: 5,
+                end: None,
+                generation: 1,
+            });
+            start_range(&mut node, &mut apps, &cfg, 9, &[1, 2, 3], state.clone());
+            let h = node.raft(9).expect("made").hard_state();
+            assert_eq!((h.term, h.vote), want);
+            assert!(apps[&9].ready);
+            // Again (a restart's replay): the range it holds stays.
+            apps.get_mut(&9).expect("held").index = 42;
+            start_range(&mut node, &mut apps, &cfg, 9, &[1, 2, 3], state);
+            assert_eq!(apps[&9].index, 42);
+        }
     }
 }

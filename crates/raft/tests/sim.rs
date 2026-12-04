@@ -1,7 +1,7 @@
 //! Raft under the deterministic simulator (PLAN.md §M19 R1–R5): a calm
 //! group, CheckQuorum and pre-vote at work, quiescence, voters replaced,
 //! and runs of faults from many seeds, with one group or many on every
-//! node — every one checked after every event, required to converge once
+//! node and ranges split and merged — every one checked after every event, required to converge once
 //! healed, and its clients' history required to be linearizable.  `NUCLEUS_SIM_CASES` sets how many seeds, `NUCLEUS_SEED`
 //! runs one.
 
@@ -205,7 +205,8 @@ fn raft_under_faults() {
     let (mut commands, mut elections, mut crashes, mut faults) = (0, 0, 0, 0);
     let (mut snapshots, mut installs, mut rewrites, mut replaced) = (0, 0, 0, 0);
     let (mut ops, mut answered, mut lease_reads, mut index_reads) = (0, 0, 0, 0);
-    let mut worst = 0;
+    let (mut splits, mut merges, mut moved, mut refused, mut subsumed) = (0, 0, 0, 0, 0);
+    let (mut worst, mut worst_seed) = (0, 0);
     for seed in seeds {
         let r = SplitMix64::new(seed);
         let n = [1, 3, 3, 5, 5][r.below(5) as usize];
@@ -237,6 +238,9 @@ fn raft_under_faults() {
         let replacements = c.replacements_per_second;
         // Clients of the store all the while.
         c.kv_ops_per_second = 200;
+        // Ranges split and merged (one at a time) under it all.
+        c.range_changes_per_second = [0, 0, 2, 10][r.below(4) as usize];
+        let changes = c.range_changes_per_second;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.chaos(4_000, faults_per_second, 100);
             let took = c.settle(60_000);
@@ -251,7 +255,9 @@ fn raft_under_faults() {
                 answered += done;
                 lease_reads += stats.lease_reads;
                 index_reads += stats.index_reads;
-                worst = worst.max(took);
+                if took > worst {
+                    (worst, worst_seed) = (took, seed);
+                }
                 commands += n_commands;
                 elections += stats.elections;
                 crashes += stats.crashes;
@@ -260,10 +266,15 @@ fn raft_under_faults() {
                 installs += stats.installs;
                 rewrites += stats.rewrites;
                 replaced += stats.replaced;
+                splits += stats.splits;
+                merges += stats.merges;
+                moved += stats.moved;
+                refused += stats.snapshots_refused;
+                subsumed += stats.subsumed;
             }
             Err(e) => {
                 eprintln!(
-                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}, {replacements} replacements a second"
+                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}, {replacements} replacements, {changes} range changes a second"
                 );
                 std::panic::resume_unwind(e);
             }
@@ -272,8 +283,9 @@ fn raft_under_faults() {
     eprintln!(
         "{commands} commands committed, {elections} elections, {faults} faults, {crashes} crashes, \
          {snapshots} snapshots, {installs} installed, {rewrites} log rewrites, {replaced} voters replaced; \
+         {splits} splits, {merges} merges ({moved} commands moved, {refused} snapshots refused, {subsumed} members subsumed); \
          {ops} client operations ({answered} answered, {index_reads} ReadIndex, {lease_reads} by lease), linearizable; \
-         the slowest to settle {} ms",
+         the slowest to settle {} ms (seed {worst_seed})",
         worst / 1_000
     );
 }

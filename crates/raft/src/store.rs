@@ -12,6 +12,10 @@
 //! group is written to a new segment between a *begin* and an *end*
 //! record, synced, and the older segments removed; a new segment without
 //! its end (a crash while it was written) is discarded whole.
+//!
+//! A group removed for good (its range merged into another, PLAN.md §M19
+//! R5b) leaves a *tombstone*: its state goes, and the id is refused
+//! from then on — a late message must not bring the group back.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -28,6 +32,7 @@ const ENTRIES: u8 = 2;
 const SNAPSHOT: u8 = 3;
 const BEGIN: u8 = 4;
 const END: u8 = 5;
+const TOMBSTONE: u8 = 6;
 
 /// A group's state as persisted.
 #[derive(Debug, Clone, Default)]
@@ -107,6 +112,8 @@ pub struct LogStore {
     /// Every group's state as persisted (with what is pending): what a
     /// new segment starts from.
     groups: BTreeMap<u64, GroupState>,
+    /// The groups removed for good.
+    tombstones: std::collections::BTreeSet<u64>,
 }
 
 impl std::fmt::Debug for LogStore {
@@ -222,6 +229,7 @@ impl LogStore {
             }
         }
         let mut groups: BTreeMap<u64, GroupState> = BTreeMap::new();
+        let mut tombstones = std::collections::BTreeSet::new();
         let mut current: Option<(u64, u64)> = None;
         let kept: Vec<_> = segments
             .into_iter()
@@ -238,6 +246,11 @@ impl LogStore {
             }
             for (group, tag, body) in recs {
                 if tag == BEGIN || tag == END {
+                    continue;
+                }
+                if tag == TOMBSTONE {
+                    groups.remove(&group);
+                    tombstones.insert(group);
                     continue;
                 }
                 let mut r = Reader::new(body);
@@ -289,6 +302,7 @@ impl LogStore {
             rewrites: 0,
             pending: Vec::new(),
             groups,
+            tombstones,
         })
     }
 
@@ -296,6 +310,19 @@ impl LogStore {
     /// since).
     pub fn groups(&self) -> &BTreeMap<u64, GroupState> {
         &self.groups
+    }
+
+    /// Group `group` removed for good: its state dropped, its id refused
+    /// from now on (written at the next [`sync`](Self::sync)).
+    pub fn tombstone(&mut self, group: u64) {
+        self.groups.remove(&group);
+        self.tombstones.insert(group);
+        record(group, TOMBSTONE, &[], &mut self.pending);
+    }
+
+    /// Whether group `group` was removed for good.
+    pub fn is_tombstoned(&self, group: u64) -> bool {
+        self.tombstones.contains(&group)
     }
 
     /// A group's ready to persist: its snapshot, hard state and entries
@@ -308,6 +335,7 @@ impl LogStore {
         hard: Option<HardState>,
         entries: &[Entry],
     ) {
+        debug_assert!(!self.tombstones.contains(&group), "a group removed");
         let g = self.groups.entry(group).or_default();
         if let Some(s) = snapshot {
             let mut w = Writer::default();
@@ -372,6 +400,9 @@ impl LogStore {
                 }
                 record(group, ENTRIES, &w.0, &mut buf);
             }
+        }
+        for &group in &self.tombstones {
+            record(group, TOMBSTONE, &[], &mut buf);
         }
         record(0, END, &[], &mut buf);
         let next = self.segment + 1;
@@ -453,6 +484,37 @@ mod tests {
 
     /// A torn tail is cut off at recovery: its leftovers never come back
     /// behind what is written next, even a sound record among them.
+    #[test]
+    fn a_tombstone_outlives_crashes_and_rewrites() {
+        for limit in [300, 1 << 30] {
+            let fs = SimFs::new(9);
+            let mut s = open(&fs, limit);
+            for g in [1, 2] {
+                s.save(g, None, None, &[entry(1, 1)]);
+            }
+            s.sync().expect("syncs");
+            s.tombstone(2);
+            // Not synced: the group is back after a crash.
+            fs.crash();
+            let mut s = open(&fs, limit);
+            assert!(s.groups().contains_key(&2) && !s.is_tombstoned(2));
+            s.tombstone(2);
+            s.sync().expect("syncs");
+            // Rewrites carry it on.
+            for i in 2..=40 {
+                s.save(1, None, None, &[entry(i, 1)]);
+                s.sync().expect("syncs");
+            }
+            fs.crash();
+            let s = open(&fs, limit);
+            assert!(
+                !s.groups().contains_key(&2) && s.is_tombstoned(2),
+                "limit {limit}"
+            );
+            assert_eq!(s.groups()[&1].last_index(), 40);
+        }
+    }
+
     #[test]
     fn a_torn_tails_leftovers_never_come_back() {
         let fs = SimFs::new(3);

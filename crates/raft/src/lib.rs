@@ -30,6 +30,10 @@
 //! for clock drift), in which no other leader can be elected.  [`kv`] is
 //! a key-value state machine with client sessions over it, and
 //! [`linearizable`] checks what clients saw.
+//!
+//! Many groups on a node share its log, its packets and their idle time
+//! ([`multi`]); each group is a range of keys, split and merged by
+//! commands of its own log ([`range`]).
 
 mod codec;
 mod core;
@@ -37,6 +41,7 @@ pub mod kv;
 pub mod linearizable;
 mod log;
 pub mod multi;
+pub mod range;
 pub mod sim;
 mod store;
 

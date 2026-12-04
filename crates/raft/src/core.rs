@@ -1243,6 +1243,18 @@ impl Raft {
         self.snapshot = Some(snapshot);
     }
 
+    /// A leader's: whether a member needs entries compacted away — a
+    /// snapshot.  The caller may take a fresh one first ([`compact`](Self::compact)
+    /// at what it applied), so the member gets the state as it is, not as
+    /// it was at the last snapshot (CockroachDB sends snapshots made at
+    /// the moment; a range's keys may have moved since an old one).
+    pub fn needs_snapshot(&self) -> bool {
+        self.role == Role::Leader
+            && self.progress.iter().any(|(&p, pr)| {
+                p != self.cfg.id && self.log.term(pr.next.saturating_sub(1)).is_none()
+            })
+    }
+
     /// Whether there is anything for the caller to do.
     pub fn has_ready(&self) -> bool {
         self.installing.is_some()
