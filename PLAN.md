@@ -18680,6 +18680,24 @@ with a node killed.
       node was away (replica ids needed); liveness carried over from one
       driver to the next.
 
+    **C4a ✅ (2026-12-04): the wire.**  C4 goes in three parts: the
+    frames (C4a), a server running a node over TCP (C4b), the commands
+    and catalogs (C4c).
+    - `nucleus_raft::wire::Frame`: a round's packet or a control
+      message as bytes — fixed-width, as the log store encodes entries
+      and snapshots; a frame that does not decode whole is refused (the
+      tests cut every encoding at every byte).  The simulator's network
+      now carries every frame through its bytes, so every seed checks
+      the encoding a server will send.
+    - A **directory** in the driver's answers: the nodes (address,
+      locality, state) and the ranges with their voters, versioned (the
+      driver's term, then a count of changes), sent only to a node whose
+      version differs — what a server routes messages and clients by.
+      A `NotDriver` answer names the leader's address too, so a node
+      joining by one address finds the driver.
+    - 2,000 seeds through the bytes: 689,000 commands, 36,500 crashes,
+      linearizable.
+
 ### §M21 — Distributed transactions ⬜
 
 - HLC timestamps (swapping in the principle-3 type).

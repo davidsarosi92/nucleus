@@ -36,7 +36,7 @@ impl Writer {
             }
         }
     }
-    fn ids(&mut self, ids: &[NodeId]) {
+    pub(crate) fn ids(&mut self, ids: &[NodeId]) {
         self.u32(u32::try_from(ids.len()).expect("fewer"));
         for &i in ids {
             self.u64(i);
@@ -104,7 +104,7 @@ impl<'a> Reader<'a> {
         };
         Some(Entry { term, index, kind })
     }
-    fn ids(&mut self) -> Option<Vec<NodeId>> {
+    pub(crate) fn ids(&mut self) -> Option<Vec<NodeId>> {
         let n = self.u32()?;
         (0..n).map(|_| self.u64()).collect()
     }

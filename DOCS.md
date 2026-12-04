@@ -2635,6 +2635,17 @@ away stays on that node, idle (a replica collector, as CockroachDB's,
 needs replica ids, so that a range added again to a node is not taken
 for the member removed: not yet).
 
+**On the wire** (`nucleus_raft::wire`, §M20 C4).  What nodes send each
+other is a `Frame`: a round's packet of Raft messages, or a control
+message — `[tag u8][from u64][to u64][body]`, fixed-width and
+little-endian as the log store writes, refused unless it decodes whole.
+The simulator sends every frame through its bytes.  The driver's answers
+carry a **directory** when the node's is out of date: every node's
+address, locality and state, every range's descriptor and voters, with a
+version (the driver's term, then a count of changes) — what a server
+routes by.  A node that is not the driver answers a heartbeat with the
+leader it knows of the system range, and its address.
+
 **Not yet:** a transport between servers (§M20 C4); rebalancing ranges
 over nodes that joined (§M23); collecting removed replicas; timestamps
 from the leader (§M21).

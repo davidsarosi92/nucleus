@@ -34,7 +34,7 @@ use std::sync::Arc;
 use nucleus_kv::{Database, Kv as _, KvTxn, TxnOptions};
 
 use crate::codec::{Reader, Writer};
-use crate::driver::{Ack, Control, Driver, Heartbeat, Report, SYSTEM, Timing};
+use crate::driver::{Ack, Control, Directory, Driver, Heartbeat, Report, SYSTEM, Timing};
 use crate::kv::{Key, Out};
 use crate::multi::{GroupId, MultiNode, Packet, Round};
 use crate::range::{Change, Descriptor, Effect, INIT_INDEX, INIT_TERM, Image, Range};
@@ -330,6 +330,10 @@ pub struct Node {
     driver_hint: Option<NodeId>,
     /// Heartbeats sent since the driver last answered (mod 8).
     unanswered: u8,
+    /// Who is where, as the driver last told it.
+    directory: Option<Directory>,
+    /// Addresses heard of otherwise: from heartbeats, from hints.
+    addresses: BTreeMap<NodeId, Vec<u8>>,
     timing: Timing,
     address: Vec<u8>,
     locality: Vec<u8>,
@@ -369,6 +373,8 @@ impl Node {
             driver: None,
             driver_hint: None,
             unanswered: 0,
+            directory: None,
+            addresses: BTreeMap::new(),
             timing: setup.timing,
             address: setup.address.clone(),
             locality: setup.locality.clone(),
@@ -923,6 +929,28 @@ impl Node {
         self.locality = locality.to_vec();
     }
 
+    /// Who is where, as the driver last told it.
+    pub fn directory(&self) -> Option<&Directory> {
+        self.directory.as_ref()
+    }
+
+    /// Node `n`'s address, as the directory says or as heard otherwise.
+    pub fn address_of(&self, n: NodeId) -> Option<Vec<u8>> {
+        if n == self.id() {
+            return Some(self.address.clone());
+        }
+        self.directory
+            .as_ref()
+            .and_then(|d| d.address(n))
+            .map(<[u8]>::to_vec)
+            .or_else(|| self.addresses.get(&n).cloned())
+    }
+
+    /// Where the driver may be: its node, if known.
+    pub fn driver_hint(&self) -> Option<NodeId> {
+        self.driver_hint
+    }
+
     /// The routing's history, as far as the driver told it.
     pub fn routing(&self) -> &Routing {
         &self.routing
@@ -996,6 +1024,7 @@ impl Node {
             history_len: self.routing.history.len() as u64,
             led,
             frozen,
+            directory: self.directory.as_ref().map_or(0, |d| d.version),
         };
         if let Some(d) = self.driver.as_mut() {
             let ack = d.heartbeat(hb);
@@ -1015,6 +1044,9 @@ impl Node {
             return;
         }
         self.cluster = ack.cluster;
+        if let Some(d) = ack.directory {
+            self.directory = Some(d);
+        }
         let held = self.routing.history.len() as u64;
         if ack.history_from <= held {
             let skip = (held - ack.history_from) as usize;
@@ -1031,15 +1063,17 @@ impl Node {
     /// (An admin command proposed here wants a round after.)
     pub fn control(&mut self, from: NodeId, msg: Control) -> Vec<(NodeId, Control)> {
         match msg {
-            Control::Heartbeat(hb) => match self.driver.as_mut() {
-                Some(d) => vec![(from, Control::Ack(d.heartbeat(hb)))],
-                None => vec![(
-                    from,
-                    Control::NotDriver {
-                        hint: self.groups.raft(SYSTEM).and_then(Raft::leader),
-                    },
-                )],
-            },
+            Control::Heartbeat(hb) => {
+                self.addresses.insert(hb.node, hb.address.clone());
+                match self.driver.as_mut() {
+                    Some(d) => vec![(from, Control::Ack(d.heartbeat(hb)))],
+                    None => {
+                        let hint = self.groups.raft(SYSTEM).and_then(Raft::leader);
+                        let hint = hint.map(|h| (h, self.address_of(h).unwrap_or_default()));
+                        vec![(from, Control::NotDriver { hint })]
+                    }
+                }
+            }
             Control::Ack(ack) => {
                 self.take_ack(from, ack);
                 Vec::new()
@@ -1072,7 +1106,12 @@ impl Node {
                 Vec::new()
             }
             Control::NotDriver { hint } => {
-                self.driver_hint = hint;
+                if let Some((h, address)) = &hint
+                    && !address.is_empty()
+                {
+                    self.addresses.insert(*h, address.clone());
+                }
+                self.driver_hint = hint.map(|h| h.0);
                 Vec::new()
             }
         }

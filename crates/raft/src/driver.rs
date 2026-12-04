@@ -133,7 +133,7 @@ pub struct NodeRecord {
 }
 
 impl NodeRecord {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(1);
         w.bytes(&self.address);
@@ -146,7 +146,7 @@ impl NodeRecord {
         w.0
     }
 
-    fn decode(v: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(v: &[u8]) -> Option<Self> {
         let mut r = Reader::new(v);
         (r.u8()? == 1).then_some(())?;
         let n = Self {
@@ -517,6 +517,36 @@ pub struct Heartbeat {
     pub led: Vec<Report>,
     /// Its members frozen for a merge: (range, generation).
     pub frozen: Vec<(GroupId, u64)>,
+    /// The version of the directory it holds (0: none).
+    pub directory: u64,
+}
+
+/// Who is where: the nodes and the ranges with their voters, as the
+/// driver last had them — what a server routes clients and messages by.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Directory {
+    /// Its version: another means something changed (a new driver's
+    /// differ from every one before).
+    pub version: u64,
+    /// The nodes.
+    pub nodes: Vec<(NodeId, NodeRecord)>,
+    /// The ranges, each with its voters as last reported (none: not yet).
+    pub ranges: Vec<(Descriptor, Vec<NodeId>)>,
+}
+
+impl Directory {
+    /// Node `n`'s address.
+    pub fn address(&self, n: NodeId) -> Option<&[u8]> {
+        self.nodes
+            .iter()
+            .find(|(id, _)| *id == n)
+            .map(|(_, r)| &r.address[..])
+    }
+
+    /// The range holding `key`, and its voters.
+    pub fn range_of(&self, key: &[u8]) -> Option<&(Descriptor, Vec<NodeId>)> {
+        self.ranges.iter().find(|(d, _)| d.contains(key))
+    }
 }
 
 /// The driver's answer to a heartbeat.
@@ -530,6 +560,8 @@ pub struct Ack {
     pub history: Vec<Change>,
     /// The node is refused: of another cluster, or its id another's.
     pub refused: bool,
+    /// The directory, if the node's is not the driver's.
+    pub directory: Option<Directory>,
 }
 
 /// A message between a node and the driver.
@@ -560,8 +592,9 @@ pub enum Control {
     },
     /// A node not running the driver → the sender: try there.
     NotDriver {
-        /// The system range's leader, as it knows.
-        hint: Option<NodeId>,
+        /// The system range's leader, as it knows, and its address (empty:
+        /// not known).
+        hint: Option<(NodeId, Vec<u8>)>,
     },
 }
 
@@ -667,6 +700,8 @@ pub struct Driver {
     requests: VecDeque<Request>,
     /// Its writes' client id and number (a client a driver's term).
     seq: u64,
+    /// Changes to the directory so far.
+    changes: u64,
 }
 
 impl Driver {
@@ -746,6 +781,7 @@ impl Driver {
             retry_at: 0,
             requests: VecDeque::new(),
             seq: 0,
+            changes: 0,
         })
     }
 
@@ -822,6 +858,7 @@ impl Driver {
                     return;
                 };
                 if rec.state == NodeState::Active {
+                    self.changes += 1;
                     rec.state = NodeState::Decommissioning;
                     let v = rec.encode();
                     self.pending
@@ -887,6 +924,7 @@ impl Driver {
                 history_from: 0,
                 history: Vec::new(),
                 refused,
+                directory: None,
             };
         }
         if !self.nodes.contains_key(&hb.node) {
@@ -898,6 +936,7 @@ impl Driver {
             self.pending
                 .push_back(vec![(record(NODE, Some(hb.node)), Some(rec.encode()))]);
             self.nodes.insert(hb.node, rec);
+            self.changes += 1;
         }
         self.heard.insert(hb.node, self.now);
         for r in hb.led {
@@ -905,6 +944,13 @@ impl Driver {
                 r.term > o.term || (r.term == o.term && r.desc.generation >= o.desc.generation)
             });
             if newer {
+                if self
+                    .reports
+                    .get(&r.range)
+                    .is_none_or(|o| o.voters != r.voters)
+                {
+                    self.changes += 1;
+                }
                 self.reporter.insert(r.range, hb.node);
                 self.reported.insert(r.range, self.now);
                 self.reports.insert(r.range, r);
@@ -925,6 +971,28 @@ impl Driver {
             history_from: from,
             history: self.history[from as usize..].to_vec(),
             refused: false,
+            directory: (hb.directory != self.version()).then(|| self.directory()),
+        }
+    }
+
+    /// The directory's version: its term's, and the changes since.
+    fn version(&self) -> u64 {
+        (self.term << 32) | (self.changes & 0xffff_ffff)
+    }
+
+    /// Who is where, now.
+    pub fn directory(&self) -> Directory {
+        Directory {
+            version: self.version(),
+            nodes: self.nodes.iter().map(|(&n, r)| (n, r.clone())).collect(),
+            ranges: self
+                .ranges
+                .values()
+                .map(|d| {
+                    let voters = self.reports.get(&d.id).map(|r| r.voters.clone());
+                    (d.clone(), voters.unwrap_or_default())
+                })
+                .collect(),
         }
     }
 
@@ -1160,6 +1228,7 @@ impl Driver {
                     ];
                     self.ranges.insert(*right, d);
                     self.intent = None;
+                    self.changes += 1;
                     out.push(self.write(writes));
                     return;
                 }
@@ -1247,6 +1316,7 @@ impl Driver {
         }
         self.history.push(change);
         self.intent = None;
+        self.changes += 1;
         out.push(self.write(writes));
     }
 
@@ -1508,6 +1578,7 @@ impl Driver {
             if self.holds(n) {
                 continue;
             }
+            self.changes += 1;
             let rec = self.nodes.get_mut(&n).expect("a node");
             rec.state = NodeState::Gone;
             let v = rec.encode();
@@ -1608,6 +1679,7 @@ mod tests {
             history_len: 0,
             led,
             frozen,
+            directory: 0,
         }
     }
 
@@ -1706,6 +1778,19 @@ mod tests {
         let out = d.tick(0);
         written(&mut d, &db, &out, 1);
         assert_eq!(load(&db).nodes()[&4].state, NodeState::Active);
+        // The directory: sent while the node's is not the driver's.
+        let dir = ack.directory.expect("a new node gets the directory");
+        assert_eq!(dir.address(4), Some(&b"\0\0\0\0\0\0\0\x04"[..]));
+        assert_eq!(dir.range_of(&[2]).map(|r| r.0.id), Some(2));
+        assert_eq!(dir.range_of(&[0x00, 0x28, 1]).map(|r| r.0.id), Some(SYSTEM));
+        let mut hb = heartbeat(4, Vec::new(), Vec::new());
+        hb.directory = dir.version;
+        assert_eq!(d.heartbeat(hb.clone()).directory, None, "up to date");
+        d.request(Request::Decommission(4));
+        assert!(
+            d.heartbeat(hb).directory.is_some(),
+            "a node's state changed"
+        );
         let mut other = heartbeat(4, Vec::new(), Vec::new());
         other.address = b"elsewhere".to_vec();
         assert!(d.heartbeat(other).refused, "its id another node's");

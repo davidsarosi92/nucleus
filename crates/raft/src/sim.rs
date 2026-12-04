@@ -58,9 +58,10 @@ use nucleus_platform::{Rng, SplitMix64};
 use crate::driver::{Control, NodeState, Request, SYSTEM, Timing};
 use crate::kv::{Command, Op};
 use crate::linearizable::{Operation, Register, RegisterOp};
-use crate::multi::{GroupId, MultiNode, Packet};
+use crate::multi::{GroupId, MultiNode};
 use crate::node::{Engine, Event, Fallible, Fault, Node, Routing, Setup};
 use crate::range::{Descriptor, INIT_INDEX, Image, key, key_number};
+use crate::wire::Frame;
 use crate::{Config, Entry, Index, Kind, LogStore, NodeId, Raft, Role, Term};
 
 /// A client's key in the simulator: a number (the store's key is
@@ -159,36 +160,10 @@ impl Faults {
     };
 }
 
-/// What the network carries.
-#[derive(Debug, Clone)]
-pub enum Wire {
-    /// A node's Raft messages to another.
-    Raft(Packet),
-    /// A control message: heartbeats, the driver's.
-    Control {
-        #[allow(missing_docs)]
-        from: NodeId,
-        #[allow(missing_docs)]
-        to: NodeId,
-        #[allow(missing_docs)]
-        msg: Control,
-    },
-}
-
-impl Wire {
-    /// From where, to where.
-    fn ends(&self) -> (NodeId, NodeId) {
-        match self {
-            Wire::Raft(p) => (p.from, p.to),
-            Wire::Control { from, to, .. } => (*from, *to),
-        }
-    }
-}
-
 /// The simulated network between nodes.
 #[derive(Debug)]
 pub struct Net {
-    queue: BTreeMap<(Micros, u64), Wire>,
+    queue: BTreeMap<(Micros, u64), Frame>,
     seq: u64,
     /// Links cut, from → to.
     cut: BTreeSet<(NodeId, NodeId)>,
@@ -224,7 +199,9 @@ impl Net {
     }
 
     /// `p` sent at `now`.
-    pub fn send(&mut self, now: Micros, p: Wire) {
+    pub fn send(&mut self, now: Micros, p: Frame) {
+        // As a server sends it: in bytes (every seed checks the encoding).
+        let p = Frame::decode(&p.encode()).expect("a frame decodes as encoded");
         self.sent += 1;
         if self.cut.contains(&p.ends()) || self.rng.chance_ppm(self.faults.loss_ppm) {
             self.lost += 1;
@@ -246,7 +223,7 @@ impl Net {
     }
 
     /// The next packet due by `now` (lost if its link was cut since).
-    pub fn pop(&mut self, now: Micros) -> Option<Wire> {
+    pub fn pop(&mut self, now: Micros) -> Option<Frame> {
         loop {
             let (&k, _) = self.queue.iter().next()?;
             if k.0 > now {
@@ -1047,7 +1024,7 @@ impl Cluster {
             for p in round.packets {
                 self.stats.packets += 1;
                 self.stats.messages += p.msgs.len() as u64;
-                self.net.send(now, Wire::Raft(p));
+                self.net.send(now, Frame::Raft(p));
             }
             for &(g, installed) in &groups {
                 let n = &self.nodes[&id];
@@ -1219,7 +1196,7 @@ impl Cluster {
             let to = p.ends().1;
             if self.nodes.get(&to).is_some_and(|n| !n.paused) {
                 match p {
-                    Wire::Raft(p) => {
+                    Frame::Raft(p) => {
                         let n = self.nodes.get_mut(&to).expect("a node");
                         let admitted = n.node.admit(p);
                         if let Some(p) = self.outcome(to, admitted) {
@@ -1228,7 +1205,7 @@ impl Cluster {
                             self.drain(to);
                         }
                     }
-                    Wire::Control { from, msg, .. } => {
+                    Frame::Control { from, msg, .. } => {
                         let n = self.nodes.get_mut(&to).expect("a node");
                         let replies = n.node.control(from, msg);
                         for (r, m) in replies {
@@ -1734,7 +1711,7 @@ impl Cluster {
 
     /// A control message sent.
     fn send_control(&mut self, from: NodeId, to: NodeId, msg: Control) {
-        self.net.send(self.now, Wire::Control { from, to, msg });
+        self.net.send(self.now, Frame::Control { from, to, msg });
     }
 
     /// Node `id`'s tick, for the driver: its heartbeat now and then, the
