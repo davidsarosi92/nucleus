@@ -243,6 +243,14 @@ pub enum Admin {
         /// The generation it is for.
         generation: u64,
     },
+    /// A freeze undone, the merge given up (a member found dead before
+    /// every member applied the freeze): the range thawed, its generation
+    /// past — so a freeze for it, sent before and arriving late, finds
+    /// nothing to freeze.
+    Unfreeze {
+        /// The generation it is for.
+        generation: u64,
+    },
     /// The right neighbour taken in, its keys where they are.
     Merge {
         #[allow(missing_docs)]
@@ -282,6 +290,10 @@ impl Admin {
                 w.u8(2);
                 w.u64(*generation);
             }
+            Admin::Unfreeze { generation } => {
+                w.u8(4);
+                w.u64(*generation);
+            }
             Admin::Merge {
                 right,
                 span,
@@ -319,6 +331,9 @@ impl Admin {
                 }
             }
             2 => Admin::Freeze {
+                generation: r.u64()?,
+            },
+            4 => Admin::Unfreeze {
                 generation: r.u64()?,
             },
             3 => Admin::Merge {
@@ -495,6 +510,12 @@ impl Range {
                 self.frozen = true;
                 self.save(t)?;
                 Ok(Effect::Frozen)
+            }
+            Admin::Unfreeze { generation } if generation == d.generation => {
+                self.frozen = false;
+                self.desc.generation += 1;
+                self.save(t)?;
+                Ok(Effect::None)
             }
             Admin::Merge {
                 right,
@@ -1000,6 +1021,8 @@ mod tests {
             generation: 1,
         };
         assert_eq!(Admin::decode(&merge.encode()), Some(merge.clone()));
+        let unfreeze = Admin::Unfreeze { generation: 4 };
+        assert_eq!(Admin::decode(&unfreeze.encode()), Some(unfreeze));
         // A store whose right range is not frozen as the merge names it
         // (not held, or not frozen): the merge cannot take place there —
         // never so, as every member applied the freeze first.

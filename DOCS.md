@@ -2277,8 +2277,9 @@ ranges.
 etcd's raft library is (its documentation; written fresh): fed messages
 (`step`), ticks of the caller's clock (`tick`) and commands (`propose`),
 it does no I/O and keeps no clock.  What it needs done it hands out as a
-`Ready`: the hard state (term, vote, commit) and entries to persist —
-`entries[0]` and after replace what is persisted from its index — the
+`Ready`: the entries and the hard state (term, vote, commit) to
+persist, the entries first — `entries[0]` and after replace what is
+persisted from its index — the
 messages to send once they are, the committed entries to apply; then
 `advance`.  So nothing is promised before it is durable: a vote, a
 follower's acknowledgment, and a leader's count of its own entry all
@@ -2317,7 +2318,12 @@ cost of a sync shared by every group with something to persist).
 Recovery reads the records in order and stops at the first that is
 short or whose checksum fails (a torn write's zeros make an empty
 record, refused by its length), truncating the file there: what follows
-was never synced, so never acknowledged.  Once a segment is past its
+was never synced, so never acknowledged.  A round's records are written
+entries before hard state, as etcd's WAL saves them: a torn write keeps
+a prefix, and a hard state's commit kept over a log that lost what it
+commits would apply the entries it was replacing (the simulator found
+this in §M20 C3 — seed 1793, after the order had held for every run
+before).  Once a segment is past its
 limit — or twice the live state last rewritten, if that is more — the
 live state of every group is written to a new segment between a
 *begin* and an *end* record, synced, and the older segments removed;
@@ -2593,8 +2599,44 @@ right-hand range and waits until every voter reports its member frozen.
 A driver elected mid-change finds the intent and carries it on.  Data
 never waits for the driver: ranges elect, serve and lease without it.
 
-**Not yet:** placement — replicas onto nodes by rules, a dead node's
-replaced (§M20 C3); a transport between servers (§M20 C4); timestamps
+**Placement** (§M20 C3).  A **rule** covers a span of keys: how many
+voters its ranges have, and the locality tiers their nodes must stand
+in (`region=eu`); a new cluster starts with one rule for every key, and
+a rule set over part of another cuts it back.  From each range's latest
+report the driver decides, one step at a time, what the range needs —
+TiKV's PD has the same split, decisions in the driver, operators carried
+out by the ranges' leaders:
+
+- a voter on a node dead, leaving or outside the rule, or too few
+  voters: a learner added on the best node — fitting the rule, live, the
+  most diverse from the voters kept (the fewest locality tiers shared,
+  outermost first), then the one holding fewest replicas, as
+  CockroachDB's allocator ranks them;
+- the learner caught up: swapped in for that voter (a joint
+  membership), or added;
+- too many voters: the most crowded, then the most loaded, removed.
+
+Each step is sent to the range's leader as a membership change *from*
+the members it was decided on: stale, it is ignored.  A step is not
+recorded — the range's own membership is the state, so a new driver
+picks up from the reports.  A node unheard is suspect, never a place for
+a replica, and dead only after `dead_after` (5 minutes in a server); a
+driver just elected has heard no one, so it waits that long before
+calling any node dead.  A learner no longer needed is kept while a voter
+may yet be found dead.  **Decommissioning** a node moves every replica
+off it; once no range reports it, it is recorded gone, and its
+heartbeats are refused.  Splits need a range's members steady; merges,
+the two ranges on the same voters — the keys merge in place.  A merge
+whose member's node dies, or leaves, before every member froze is
+**given up**: an `Unfreeze` thaws the right range and moves its
+generation on, so a freeze still on its way finds nothing to freeze
+(CockroachDB aborts a merge so).  A member removed while its node was
+away stays on that node, idle (a replica collector, as CockroachDB's,
+needs replica ids, so that a range added again to a node is not taken
+for the member removed: not yet).
+
+**Not yet:** a transport between servers (§M20 C4); rebalancing ranges
+over nodes that joined (§M23); collecting removed replicas; timestamps
 from the leader (§M21).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of

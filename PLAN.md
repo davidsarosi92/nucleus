@@ -18609,6 +18609,77 @@ with a node killed.
       joining, refusals, liveness, a split and a merge through their
       intents, a driver reloaded mid-change.
 
+    **C3 ✅ (2026-12-04).**  As built (DOCS §6.7):
+    - Rules in the system range (`00 28 05 <start>`): a span's voters
+      and the locality tiers its nodes must stand in; one for every key
+      at the start, a new one cutting back those it overlaps.
+    - Placement, PD's split: the driver decides from each range's latest
+      report (now with its learners caught up), the range's leader
+      carries it out — `Control::Membership` *from* the members it was
+      decided on (stale: ignored).  A voter on a node dead, leaving or
+      outside the rule, or too few: a learner on the best node (fits,
+      live, most diverse from the voters kept, then fewest replicas —
+      CockroachDB's allocator's order), swapped in once caught up; too
+      many: the most crowded removed.  Nothing recorded: a new driver
+      picks up from the reports.  Decommissioning moves every replica
+      off, then records the node gone.  Splits wait for steady members;
+      merges need the same voters.
+    - The simulator no longer moves voters itself: a replacement adds a
+      node (it joins by its heartbeat) and decommissions one — or, with
+      three voters or more, kills one for good, for the driver to find
+      dead (2 s in the simulator; 5 minutes in a server).  Settling now
+      also waits for every range placed by its rule, and convergence is
+      over each range's members.  A test grows ranges to five voters,
+      moves them all to one region by a rule (spread over its zones),
+      then decommissions one of its nodes.
+    - Found on the way, each by a seed:
+      - **The log store's order (a safety bug since §M19 R2):** a
+        round's hard state was written before its entries; a torn write
+        kept the hard state (commit 42) and lost the entries replacing
+        stale ones of an older term, and the node applied those (seed
+        1793: "node 2 committed another entry at 11").  Entries now go
+        first, as etcd's WAL saves them; a unit test tears a round after
+        its first record (the old order fails it).  Every run before
+        passed with the old order — tens of thousands of seeds — the
+        system range's extra writes changed the timing enough.
+      - **A merge held by a dead member** (seed 3269): the freeze waits
+        for every member, so a node killed mid-merge held it — and the
+        right range frozen — for good.  A merge is now given up when a
+        voter cannot freeze: a `Thaw` intent, `Admin::Unfreeze` thawing
+        the range and moving its generation on, so a freeze still in
+        flight finds nothing (a plain thaw left that race: a late freeze
+        would have frozen it with no intent to undo it).
+      - **Heartbeats to a stale address** (seed 0): a node whose system
+        member was removed knew a leader long gone and sent there for
+        ever; heartbeats unanswered now fall back to the leader its
+        member knows, then to any node.
+      - **A new driver's liveness** (seed 674): it counted every node
+        as just heard, so a learner added for a dead voter was removed
+        as not needed and added again five seconds later; unheard nodes
+        are now suspect until they could be dead, and a learner is kept
+        while a voter is not live.
+      - **A node let go while a change could still roll back** (seed
+        7077, of the first 20,000): a node decommissioned was recorded
+        gone while a range's joint membership without it was not yet
+        committed; the change was lost with its leader, the node led the
+        range again — and its heartbeats, refused as gone's, no longer
+        reported it.  A range whose membership is changing now counts as
+        held by everyone in it.
+    - The simulator: 5,000 seeds in 143 s, 1.73 M commands, 90,000
+      crashes, 2,166 nodes replaced through the driver (decommissioned or
+      killed), 3,239 splits and 3,144 merges, 990,000 client operations,
+      linearizable; the slowest to settle 7.3 s.  20,000 seeds (after
+      the seed 7077 fix) in 569 s: 6.86 M commands, 362,000 crashes,
+      8,500 nodes replaced, 12,979 splits and 12,885 merges, 3.9 M
+      client operations, linearizable; the slowest to settle 13.1 s (a
+      dead node waited for, by a driver elected meanwhile).  Unit tests: targets diverse then unloaded, rules
+      excluding nodes, dead and leaving nodes replaced, a node recorded
+      gone, rules cut back, a merge given up.
+    - Not yet: rebalancing over nodes that join (§M23 — only ranges
+      under their rule move); collecting replicas removed while their
+      node was away (replica ids needed); liveness carried over from one
+      driver to the next.
+
 ### §M21 — Distributed transactions ⬜
 
 - HLC timestamps (swapping in the principle-3 type).

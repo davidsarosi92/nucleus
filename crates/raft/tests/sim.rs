@@ -7,6 +7,7 @@
 //! runs one.
 
 use nucleus_platform::{Rng, SplitMix64};
+use nucleus_raft::driver::{NodeState, Request, Rule};
 use nucleus_raft::sim::{Cluster, Faults, TICK};
 use nucleus_raft::{Config, Role};
 
@@ -22,18 +23,10 @@ fn leader(c: &Cluster) -> Option<u64> {
 #[test]
 fn a_calm_group_elects_and_commits() {
     let mut c = Cluster::new(1, 3, Faults::CALM, |c| c);
+    c.set_io_errors(0);
     c.settle(5_000);
     for _ in 0..100 {
-        // (A node's disk may fail now and then, by the seed: a leader
-        // lost, the next one named by the refusal.)
-        let taken = (0..20).any(|_| {
-            let ok = c.propose_to(2);
-            if !ok {
-                c.run_until(c.now + 10_000);
-            }
-            ok
-        });
-        assert!(taken, "no leader took the command");
+        assert!(c.propose_to(2));
         c.run_until(c.now + 1_000);
     }
     c.settle(5_000);
@@ -96,9 +89,9 @@ fn idle_groups_quiesce_and_wake() {
     let (packets, messages) = (c.stats.packets, c.stats.messages);
     c.run_until(c.now + 100 * TICK);
     // A second: a packet a tick from each node to each other, nothing in
-    // them.
+    // them (a clock up to 5 % fast: up to 105 ticks).
     let sent = c.stats.packets - packets;
-    assert!(sent <= 6 * 100 + 6, "{sent} packets in 100 ticks");
+    assert!(sent <= 6 * 106, "{sent} packets in 100 ticks");
     assert_eq!(c.stats.messages, messages, "a quiet group sends nothing");
     // A command wakes its group; it commits and quiesces again.
     assert!(c.propose_to(7) || c.propose_to(7));
@@ -208,6 +201,63 @@ fn every_voter_replaced_in_turn() {
         "commands committed through the changes: {} in {rounds} rounds",
         c.commands().len()
     );
+}
+
+/// Placement by rules (§M20 C3): ranges up-replicated when the rule
+/// asks for more voters and nodes join; then a rule requiring a region
+/// moves every replica onto that region's nodes, spread over its zones;
+/// then a node decommissioned has its replicas moved off and is recorded
+/// gone.
+#[test]
+fn replicas_follow_the_rules() {
+    let mut c = Cluster::with_groups(6, 3, 4, Faults::CALM, |c| c);
+    c.set_io_errors(0);
+    c.settle(10_000);
+    let east: Vec<u64> = ["a", "a", "b", "c"]
+        .iter()
+        .map(|z| c.join(&format!("region=east,zone={z}")))
+        .collect();
+    let west = c.join("region=west,zone=a");
+    c.settle(10_000);
+    // Placed already: nothing moves for a node joining.
+    for &g in c.groups() {
+        assert_eq!(c.membership(g).unwrap().voters, vec![1, 2, 3]);
+    }
+    assert!(c.ask(Request::Rule(Rule::everywhere(5))));
+    c.settle(20_000);
+    for &g in c.groups() {
+        assert_eq!(c.membership(g).unwrap().voters.len(), 5, "g{g}");
+    }
+    let mut rule = Rule::everywhere(3);
+    rule.require = vec![b"region=east".to_vec()];
+    assert!(c.ask(Request::Rule(rule)));
+    c.settle(30_000);
+    for &g in c.groups() {
+        let m = c.membership(g).unwrap();
+        assert_eq!(m.voters.len(), 3, "g{g}: {m:?}");
+        assert!(m.voters.iter().all(|v| east.contains(v)), "g{g}: {m:?}");
+        assert!(m.learners.is_empty());
+        // Over the east's three zones: never both nodes of zone a.
+        assert!(
+            !(m.voters.contains(&east[0]) && m.voters.contains(&east[1])),
+            "g{g}: {m:?}"
+        );
+    }
+    assert!(
+        !c.groups()
+            .iter()
+            .any(|&g| c.membership(g).unwrap().voters.contains(&west))
+    );
+    // A node of the east decommissioned: its replicas onto the other.
+    let out = c.membership(c.groups()[0]).unwrap().voters[0];
+    assert!(c.ask(Request::Decommission(out)));
+    c.settle(30_000);
+    for &g in c.groups() {
+        let m = c.membership(g).unwrap();
+        assert!(!m.voters.contains(&out), "g{g}: {m:?}");
+        assert!(m.voters.iter().all(|v| east.contains(v)), "g{g}: {m:?}");
+    }
+    assert_eq!(c.node_state(out), Some(NodeState::Gone));
 }
 
 /// Runs of faults from many seeds: each a group of 1, 3 or 5, a network

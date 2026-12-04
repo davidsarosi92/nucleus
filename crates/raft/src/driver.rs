@@ -65,6 +65,7 @@ const CLUSTER: u8 = 0x01;
 const NODE: u8 = 0x02;
 const HISTORY: u8 = 0x03;
 const RANGE: u8 = 0x04;
+const RULE: u8 = 0x05;
 const INTENT: u8 = 0x06;
 
 fn record(kind: u8, id: Option<u64>) -> Vec<u8> {
@@ -235,6 +236,16 @@ pub enum Intent {
         #[allow(missing_docs)]
         generation: u64,
     },
+    /// `right`, of `generation`, being thawed: the merge given up (a
+    /// member could not freeze).
+    Thaw {
+        #[allow(missing_docs)]
+        left: GroupId,
+        #[allow(missing_docs)]
+        right: GroupId,
+        #[allow(missing_docs)]
+        generation: u64,
+    },
     /// `right`, frozen as `span`, being merged into `left` of
     /// `generation`.
     Absorb {
@@ -275,6 +286,16 @@ impl Intent {
                 w.u64(*right);
                 w.u64(*generation);
             }
+            Intent::Thaw {
+                left,
+                right,
+                generation,
+            } => {
+                w.u8(4);
+                w.u64(*left);
+                w.u64(*right);
+                w.u64(*generation);
+            }
             Intent::Absorb {
                 left,
                 right,
@@ -305,6 +326,11 @@ impl Intent {
                 right: r.u64()?,
                 generation: r.u64()?,
             },
+            4 => Intent::Thaw {
+                left: r.u64()?,
+                right: r.u64()?,
+                generation: r.u64()?,
+            },
             3 => Intent::Absorb {
                 left: r.u64()?,
                 right: r.u64()?,
@@ -317,9 +343,125 @@ impl Intent {
     }
 }
 
+/// Where a span's replicas go: how many voters, on nodes whose locality
+/// holds every tier of `require` (`region=eu`), spread as widely as the
+/// nodes allow over their localities' tiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    /// The span: from `start`…
+    pub start: Vec<u8>,
+    /// …to `end` (`None`: no end).
+    pub end: Option<Vec<u8>>,
+    /// Its ranges' voters.
+    pub replicas: u8,
+    /// Tiers every replica's node must stand in (`key=value` each).
+    pub require: Vec<Vec<u8>>,
+}
+
+impl Rule {
+    /// Every key's: `replicas` voters anywhere.
+    pub fn everywhere(replicas: u8) -> Self {
+        Self {
+            start: Vec::new(),
+            end: None,
+            replicas,
+            require: Vec::new(),
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(1);
+        match &self.end {
+            Some(e) => {
+                w.u8(1);
+                w.bytes(e);
+            }
+            None => w.u8(0),
+        }
+        w.u8(self.replicas);
+        w.u32(u32::try_from(self.require.len()).expect("few"));
+        for t in &self.require {
+            w.bytes(t);
+        }
+        w.0
+    }
+
+    fn decode(start: &[u8], v: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(v);
+        (r.u8()? == 1).then_some(())?;
+        let end = match r.u8()? {
+            0 => None,
+            1 => Some(r.bytes()?.to_vec()),
+            _ => return None,
+        };
+        let replicas = r.u8()?;
+        let mut require = Vec::new();
+        for _ in 0..r.u32()? {
+            require.push(r.bytes()?.to_vec());
+        }
+        r.done().then_some(Self {
+            start: start.to_vec(),
+            end,
+            replicas,
+            require,
+        })
+    }
+
+    fn key(&self) -> Vec<u8> {
+        let mut k = record(RULE, None);
+        k.extend_from_slice(&self.start);
+        k
+    }
+
+    /// Whether it covers `key`.
+    fn covers(&self, key: &[u8]) -> bool {
+        key >= &self.start[..] && self.end.as_ref().is_none_or(|e| key < &e[..])
+    }
+
+    /// Whether a node of `locality` may hold its replicas.
+    fn admits(&self, locality: &[u8]) -> bool {
+        let tiers = tiers(locality);
+        self.require.iter().all(|t| tiers.contains(&&t[..]))
+    }
+}
+
+/// A locality's tiers, outermost first (`region=eu,zone=a`).
+fn tiers(locality: &[u8]) -> Vec<&[u8]> {
+    locality
+        .split(|&b| b == b',')
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// How many of their outermost tiers two localities share.
+fn shared(a: &[u8], b: &[u8]) -> usize {
+    tiers(a)
+        .iter()
+        .zip(tiers(b).iter())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// What a range needs, as the driver sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placement {
+    /// Placed by its rule.
+    Placed,
+    /// To wait: not reported lately, a change under way, a learner
+    /// catching up, nowhere to go.
+    Wait,
+    /// Its members to change to: voters, learners.
+    Move(Vec<NodeId>, Vec<NodeId>),
+}
+
 /// The records a new cluster's system range starts with: the cluster,
-/// and its ranges.
-pub fn initial_records(cluster: u64, ranges: &[Descriptor]) -> Vec<(Vec<u8>, Vec<u8>)> {
+/// its ranges, and one rule — `replicas` voters for every key.
+pub fn initial_records(
+    cluster: u64,
+    ranges: &[Descriptor],
+    replicas: u8,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
     let next_range = ranges.iter().map(|d| d.id).max().unwrap_or(SYSTEM) + 1;
     let mut v = vec![(
         record(CLUSTER, None),
@@ -332,6 +474,8 @@ pub fn initial_records(cluster: u64, ranges: &[Descriptor]) -> Vec<(Vec<u8>, Vec
     for d in ranges {
         v.push((record(RANGE, Some(d.id)), d.encode()));
     }
+    let rule = Rule::everywhere(replicas);
+    v.push((rule.key(), rule.encode()));
     v
 }
 
@@ -352,6 +496,8 @@ pub struct Report {
     pub learners: Vec<NodeId>,
     /// A membership change under way (joint, or not yet committed).
     pub changing: bool,
+    /// Its learners caught up with the leader.
+    pub caught_up: Vec<NodeId>,
 }
 
 /// A node to the driver, every few ticks.
@@ -400,6 +546,18 @@ pub enum Control {
         /// The command ([`Admin::encode`]).
         command: Vec<u8>,
     },
+    /// Driver → a range's leader: change its members from `from` (voters,
+    /// learners; ignored if they are not those, committed) to these.
+    Membership {
+        /// The range.
+        range: GroupId,
+        /// The members it is for.
+        from: (Vec<NodeId>, Vec<NodeId>),
+        #[allow(missing_docs)]
+        voters: Vec<NodeId>,
+        #[allow(missing_docs)]
+        learners: Vec<NodeId>,
+    },
     /// A node not running the driver → the sender: try there.
     NotDriver {
         /// The system range's leader, as it knows.
@@ -427,11 +585,16 @@ pub enum Request {
         #[allow(missing_docs)]
         at: Vec<u8>,
     },
-    /// Merge `left` with its right neighbour.
+    /// Merge `left` with its right neighbour (dropped unless both have
+    /// the same voters, nothing changing: the keys merge in place).
     Merge {
         #[allow(missing_docs)]
         left: GroupId,
     },
+    /// Move every replica off node `n`, then let it go.
+    Decommission(NodeId),
+    /// Place the span's replicas so (the rules it overlaps cut back).
+    Rule(Rule),
 }
 
 /// How long the driver waits, in ticks of its node's clock.
@@ -479,7 +642,13 @@ pub struct Driver {
     nodes: BTreeMap<NodeId, NodeRecord>,
     history: Vec<Change>,
     ranges: BTreeMap<GroupId, Descriptor>,
+    /// The rules, by start, not overlapping.
+    rules: BTreeMap<Vec<u8>, Rule>,
     intent: Option<Intent>,
+    /// When each range was last reported (its tick).
+    reported: BTreeMap<GroupId, u64>,
+    /// When a membership change was last sent for each range.
+    moved: BTreeMap<GroupId, u64>,
     /// When each node was last heard (its tick).
     heard: BTreeMap<NodeId, u64>,
     /// Each range's latest report (the highest term's).
@@ -543,6 +712,14 @@ impl Driver {
                 Descriptor::decode(&v).map_err(|_| corrupt("range"))?,
             );
         }
+        let mut rules = BTreeMap::new();
+        for (k, v) in scan(RULE)? {
+            let start = &k[PREFIX.len() + 1..];
+            rules.insert(
+                start.to_vec(),
+                Rule::decode(start, &v).ok_or_else(|| corrupt("rule"))?,
+            );
+        }
         let intent = t
             .get(&record(INTENT, None))?
             .map(|v| Intent::decode(&v).ok_or_else(|| corrupt("intent")))
@@ -555,7 +732,10 @@ impl Driver {
             nodes,
             history,
             ranges,
+            rules,
             intent,
+            reported: BTreeMap::new(),
+            moved: BTreeMap::new(),
             heard: BTreeMap::new(),
             reports: BTreeMap::new(),
             reporter: BTreeMap::new(),
@@ -607,10 +787,18 @@ impl Driver {
             && self.pending.is_empty()
     }
 
-    /// Node `n`'s liveness: from its start, a driver counts every node
-    /// as just heard (it may have been elected a moment ago).
+    /// Node `n`'s liveness.  A driver just elected has heard no one: a
+    /// node it has not heard is suspect — neither a place for a replica
+    /// nor yet dead — until it has been unheard as long as one dead.
     pub fn liveness(&self, n: NodeId) -> Liveness {
-        let since = self.now - self.heard.get(&n).copied().unwrap_or(0);
+        let Some(&at) = self.heard.get(&n) else {
+            return if self.now >= self.timing.dead_after {
+                Liveness::Dead
+            } else {
+                Liveness::Suspect
+            };
+        };
+        let since = self.now - at;
         if since >= self.timing.dead_after {
             Liveness::Dead
         } else if since >= self.timing.suspect_after {
@@ -625,9 +813,64 @@ impl Driver {
         self.reporter.get(&g).copied()
     }
 
-    /// A change asked: run when the ones before are done.
+    /// A change asked: run when the ones before are done (a
+    /// decommission or a rule written at once).
     pub fn request(&mut self, r: Request) {
-        self.requests.push_back(r);
+        match r {
+            Request::Decommission(n) => {
+                let Some(rec) = self.nodes.get_mut(&n) else {
+                    return;
+                };
+                if rec.state == NodeState::Active {
+                    rec.state = NodeState::Decommissioning;
+                    let v = rec.encode();
+                    self.pending
+                        .push_back(vec![(record(NODE, Some(n)), Some(v))]);
+                }
+            }
+            Request::Rule(rule) => {
+                // The rules it overlaps cut back to what it leaves.
+                let mut writes = Vec::new();
+                let overlapping: Vec<Rule> = self
+                    .rules
+                    .values()
+                    .filter(|o| {
+                        o.end.as_ref().is_none_or(|e| *e > rule.start)
+                            && rule.end.as_ref().is_none_or(|e| o.start < *e)
+                    })
+                    .cloned()
+                    .collect();
+                for o in overlapping {
+                    self.rules.remove(&o.start);
+                    writes.push((o.key(), None));
+                    if o.start < rule.start {
+                        let mut left = o.clone();
+                        left.end = Some(rule.start.clone());
+                        writes.push((left.key(), Some(left.encode())));
+                        self.rules.insert(left.start.clone(), left);
+                    }
+                    if let Some(end) = &rule.end
+                        && o.end.as_ref().is_none_or(|e| e > end)
+                    {
+                        let mut right = o.clone();
+                        right.start = end.clone();
+                        writes.push((right.key(), Some(right.encode())));
+                        self.rules.insert(right.start.clone(), right);
+                    }
+                }
+                // (A key removed and written again in one batch: the
+                // last write wins.)
+                writes.push((rule.key(), Some(rule.encode())));
+                self.rules.insert(rule.start.clone(), rule);
+                self.pending.push_back(writes);
+            }
+            r => self.requests.push_back(r),
+        }
+    }
+
+    /// The rules, by start.
+    pub fn rules(&self) -> &BTreeMap<Vec<u8>, Rule> {
+        &self.rules
     }
 
     /// A heartbeat taken in: the node registered if new (refused if of
@@ -663,6 +906,7 @@ impl Driver {
             });
             if newer {
                 self.reporter.insert(r.range, hb.node);
+                self.reported.insert(r.range, self.now);
                 self.reports.insert(r.range, r);
             }
         }
@@ -694,16 +938,19 @@ impl Driver {
     /// `applied` there: what to do now.
     pub fn tick(&mut self, applied: Index) -> Vec<Action> {
         self.now += 1;
+        let mut out = Vec::new();
+        self.place(&mut out);
         if self.waiting.is_some_and(|i| applied >= i) {
             self.waiting = None;
         }
         if self.waiting.is_some() {
-            return Vec::new();
+            return out;
         }
+        self.retire();
         if let Some(writes) = self.pending.pop_front() {
-            return vec![self.write(writes)];
+            out.push(self.write(writes));
+            return out;
         }
-        let mut out = Vec::new();
         if self.intent.is_none() {
             self.begin(&mut out);
         } else {
@@ -731,11 +978,22 @@ impl Driver {
     fn begin(&mut self, out: &mut Vec<Action>) {
         while let Some(r) = self.requests.pop_front() {
             let intent = match r {
+                // (Done when asked, never queued.)
+                Request::Decommission(_) | Request::Rule(_) => continue,
                 Request::Split { range, at } => {
                     let Some(d) = self.ranges.get(&range) else {
                         continue;
                     };
-                    if range == SYSTEM || at <= d.start || d.end.as_ref().is_some_and(|e| at >= *e)
+                    // (Its members steady: a split's right range takes
+                    // the voters as reported.)
+                    let steady = self
+                        .reports
+                        .get(&range)
+                        .is_some_and(|r| !r.changing && r.learners.is_empty());
+                    if range == SYSTEM
+                        || !steady
+                        || at <= d.start
+                        || d.end.as_ref().is_some_and(|e| at >= *e)
                     {
                         continue;
                     }
@@ -759,7 +1017,7 @@ impl Driver {
                     else {
                         continue;
                     };
-                    if left == SYSTEM || r.id == SYSTEM {
+                    if left == SYSTEM || r.id == SYSTEM || !self.colocated(left, r.id) {
                         continue;
                     }
                     Intent::Freeze {
@@ -837,13 +1095,32 @@ impl Driver {
                 let Some(report) = self.reports.get(right) else {
                     return;
                 };
+                // A member that cannot freeze — its node dead or leaving
+                // — would hold the merge, and the range frozen, forever:
+                // given up (CockroachDB's merge aborts so).
+                let rule = self.rule_of(*right);
+                if report.voters.iter().any(|&v| !self.fit(v, &rule)) {
+                    let next = Intent::Thaw {
+                        left: *left,
+                        right: *right,
+                        generation: *generation,
+                    };
+                    out.push(self.write(vec![(record(INTENT, None), Some(next.encode()))]));
+                    self.intent = Some(next);
+                    self.retry_at = 0;
+                    return;
+                }
                 let frozen = self.frozen.get(right);
                 let all = !report.changing
                     && report
                         .voters
                         .iter()
                         .all(|v| frozen.is_some_and(|f| f.get(v) == Some(generation)));
-                if all && report.frozen && report.desc.generation == *generation {
+                if all
+                    && report.frozen
+                    && report.desc.generation == *generation
+                    && self.colocated(*left, *right)
+                {
                     // Every member applied the freeze — the keys at rest
                     // on each (CockroachDB waits so before it merges).
                     let span = report.desc.clone();
@@ -866,6 +1143,29 @@ impl Driver {
                 (
                     *right,
                     Admin::Freeze {
+                        generation: *generation,
+                    },
+                )
+            }
+            Intent::Thaw {
+                right, generation, ..
+            } => {
+                if applied_past(*right, *generation) {
+                    // Thawed: its generation past.
+                    let mut d = self.ranges[right].clone();
+                    d.generation = generation + 1;
+                    let writes = vec![
+                        (record(INTENT, None), None),
+                        (record(RANGE, Some(*right)), Some(d.encode())),
+                    ];
+                    self.ranges.insert(*right, d);
+                    self.intent = None;
+                    out.push(self.write(writes));
+                    return;
+                }
+                (
+                    *right,
+                    Admin::Unfreeze {
                         generation: *generation,
                     },
                 )
@@ -941,11 +1241,279 @@ impl Driver {
             self.ranges.remove(&g);
             self.reports.remove(&g);
             self.reporter.remove(&g);
+            self.reported.remove(&g);
+            self.moved.remove(&g);
             self.frozen.remove(&g);
         }
         self.history.push(change);
         self.intent = None;
         out.push(self.write(writes));
+    }
+
+    /// Whether ranges `a` and `b` have the same voters, as reported,
+    /// nothing changing on either: a merge takes the keys in place.
+    fn colocated(&self, a: GroupId, b: GroupId) -> bool {
+        let steady = |g: GroupId| {
+            self.reports
+                .get(&g)
+                .filter(|r| !r.changing && r.learners.is_empty())
+                .map(|r| {
+                    let mut v = r.voters.clone();
+                    v.sort_unstable();
+                    v
+                })
+        };
+        steady(a).is_some_and(|v| Some(v) == steady(b))
+    }
+
+    /// The rule of range `g`: the one covering its start (none: one
+    /// voter, anywhere).
+    pub fn rule_of(&self, g: GroupId) -> Rule {
+        self.ranges
+            .get(&g)
+            .and_then(|d| {
+                self.rules
+                    .range(..=d.start.clone())
+                    .next_back()
+                    .map(|(_, r)| r)
+                    .filter(|r| r.covers(&d.start))
+            })
+            .cloned()
+            .unwrap_or_else(|| Rule::everywhere(1))
+    }
+
+    /// Whether node `n` may keep or take a replica under `rule`: active,
+    /// not dead, where the rule wants it.
+    fn fit(&self, n: NodeId, rule: &Rule) -> bool {
+        self.nodes.get(&n).is_some_and(|r| {
+            r.state == NodeState::Active
+                && self.liveness(n) != Liveness::Dead
+                && rule.admits(&r.locality)
+        })
+    }
+
+    /// How badly node `n` fits: the worst first (dead, then leaving, then
+    /// misplaced).
+    fn misfit(&self, n: NodeId) -> u8 {
+        match self.nodes.get(&n) {
+            None => 4,
+            Some(_) if self.liveness(n) == Liveness::Dead => 3,
+            Some(r) if r.state != NodeState::Active => 2,
+            Some(_) => 1,
+        }
+    }
+
+    /// The replicas each node holds, as reported.
+    fn replica_counts(&self) -> BTreeMap<NodeId, usize> {
+        let mut load = BTreeMap::new();
+        for r in self.reports.values() {
+            for n in r.voters.iter().chain(&r.learners) {
+                *load.entry(*n).or_default() += 1;
+            }
+        }
+        load
+    }
+
+    /// How much node `n`'s locality shares with `others`' (lower: more
+    /// diverse).
+    fn crowding(&self, n: NodeId, others: &[NodeId]) -> usize {
+        let loc = |n: NodeId| self.nodes.get(&n).map_or(&[][..], |r| &r.locality[..]);
+        others
+            .iter()
+            .filter(|&&o| o != n)
+            .map(|&o| shared(loc(n), loc(o)))
+            .sum()
+    }
+
+    /// Where a new replica of a range goes, beside `keep`, not on
+    /// `members`: a node that fits, live (not suspect), the most diverse
+    /// from `keep`, then the least loaded (CockroachDB's allocator ranks
+    /// so: constraints, diversity, then range counts).
+    fn target(
+        &self,
+        rule: &Rule,
+        keep: &[NodeId],
+        members: &[NodeId],
+        load: &BTreeMap<NodeId, usize>,
+    ) -> Option<NodeId> {
+        self.nodes
+            .keys()
+            .copied()
+            .filter(|n| {
+                !members.contains(n) && self.fit(*n, rule) && self.liveness(*n) == Liveness::Live
+            })
+            .min_by_key(|&n| {
+                (
+                    self.crowding(n, keep),
+                    load.get(&n).copied().unwrap_or(0),
+                    n,
+                )
+            })
+    }
+
+    /// What range `g` needs, from its latest report.
+    pub fn placement(&self, g: GroupId) -> Placement {
+        let fresh = self
+            .reported
+            .get(&g)
+            .is_some_and(|&at| self.now - at < self.timing.suspect_after);
+        let Some(r) = self.reports.get(&g).filter(|_| fresh) else {
+            // Not heard of lately: unknown.
+            return Placement::Wait;
+        };
+        if r.changing {
+            return Placement::Wait;
+        }
+        let rule = self.rule_of(g);
+        let want = usize::from(rule.replicas.max(1));
+        let voters = &r.voters;
+        // The worst-placed voter, if one is to go.
+        let bad = voters
+            .iter()
+            .copied()
+            .filter(|&v| !self.fit(v, &rule))
+            .max_by_key(|&v| (self.misfit(v), v));
+        if let Some(&l) = r.learners.first() {
+            if !self.fit(l, &rule) {
+                return Placement::Move(voters.clone(), Vec::new());
+            }
+            if !r.caught_up.contains(&l) {
+                return Placement::Wait;
+            }
+            let mut v = voters.clone();
+            if let Some(b) = bad {
+                v.retain(|&x| x != b);
+            } else if voters.len() >= want {
+                // Not wanted any more — unless a voter may yet be found
+                // dead (a driver just elected, a node silent a while):
+                // the learner is its replacement, caught up.
+                if voters.iter().any(|&v| self.liveness(v) != Liveness::Live) {
+                    return Placement::Wait;
+                }
+                return Placement::Move(voters.clone(), Vec::new());
+            }
+            v.push(l);
+            v.sort_unstable();
+            return Placement::Move(v, Vec::new());
+        }
+        let load = self.replica_counts();
+        if bad.is_some() || voters.len() < want {
+            let keep: Vec<NodeId> = voters.iter().copied().filter(|&v| Some(v) != bad).collect();
+            return match self.target(&rule, &keep, voters, &load) {
+                Some(t) => Placement::Move(voters.clone(), vec![t]),
+                // Nowhere to go: a misplaced voter one too many removed.
+                None if voters.len() > want => Placement::Move(keep, Vec::new()),
+                // Nowhere to go: under-replicated until a node fits.
+                None => Placement::Wait,
+            };
+        }
+        if voters.len() > want {
+            // The most crowded, then the most loaded, goes.
+            let out = voters
+                .iter()
+                .copied()
+                .max_by_key(|&v| {
+                    (
+                        self.crowding(v, voters),
+                        load.get(&v).copied().unwrap_or(0),
+                        v,
+                    )
+                })
+                .expect("voters");
+            let v = voters.iter().copied().filter(|&x| x != out).collect();
+            return Placement::Move(v, Vec::new());
+        }
+        Placement::Placed
+    }
+
+    /// Whether every range is reported lately and placed by its rule.
+    pub fn placed(&self) -> bool {
+        self.ranges
+            .keys()
+            .all(|&g| self.placement(g) == Placement::Placed)
+    }
+
+    /// Whether node `n` holds a replica, as the reports say — or might:
+    /// a range not reported lately, or one whose membership is changing
+    /// (joint, or not yet committed: it may yet go back to the members
+    /// before, as when a leader's uncommitted change is lost with it).
+    pub fn holds(&self, n: NodeId) -> bool {
+        self.ranges.keys().any(|g| {
+            let fresh = self
+                .reported
+                .get(g)
+                .is_some_and(|&at| self.now - at < self.timing.suspect_after);
+            !fresh
+                || self
+                    .reports
+                    .get(g)
+                    .is_some_and(|r| r.changing || r.voters.contains(&n) || r.learners.contains(&n))
+        })
+    }
+
+    /// Membership changes sent where ranges need them (each range's again
+    /// after a while, none of a range a split or merge is under way on —
+    /// operators carried out by the ranges' leaders, as TiKV's PD has
+    /// them).
+    fn place(&mut self, out: &mut Vec<Action>) {
+        let busy: Vec<GroupId> = match &self.intent {
+            Some(Intent::Split { left, right, .. }) => vec![*left, *right],
+            Some(
+                Intent::Freeze { left, right, .. }
+                | Intent::Thaw { left, right, .. }
+                | Intent::Absorb { left, right, .. },
+            ) => {
+                vec![*left, *right]
+            }
+            None => Vec::new(),
+        };
+        let ranges: Vec<GroupId> = self.ranges.keys().copied().collect();
+        for g in ranges {
+            if busy.contains(&g)
+                || self
+                    .moved
+                    .get(&g)
+                    .is_some_and(|&at| self.now < at + self.timing.retry)
+            {
+                continue;
+            }
+            let Placement::Move(voters, learners) = self.placement(g) else {
+                continue;
+            };
+            let (Some(r), Some(&to)) = (self.reports.get(&g), self.reporter.get(&g)) else {
+                continue;
+            };
+            out.push(Action::Send(
+                to,
+                Control::Membership {
+                    range: g,
+                    from: (r.voters.clone(), r.learners.clone()),
+                    voters,
+                    learners,
+                },
+            ));
+            self.moved.insert(g, self.now);
+        }
+    }
+
+    /// Nodes decommissioned whose replicas are all gone: recorded gone.
+    fn retire(&mut self) {
+        let leaving: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, r)| r.state == NodeState::Decommissioning)
+            .map(|(&n, _)| n)
+            .collect();
+        for n in leaving {
+            if self.holds(n) {
+                continue;
+            }
+            let rec = self.nodes.get_mut(&n).expect("a node");
+            rec.state = NodeState::Gone;
+            let v = rec.encode();
+            self.pending
+                .push_back(vec![(record(NODE, Some(n)), Some(v))]);
+        }
     }
 
     /// The ranges merged away, as recorded.
@@ -986,7 +1554,7 @@ mod tests {
             desc(2, &[1], Some(&[5])),
             desc(3, &[5], None),
         ];
-        for (k, v) in initial_records(77, &ranges) {
+        for (k, v) in initial_records(77, &ranges, 3) {
             t.put(&k, &v).unwrap();
         }
         t.commit().unwrap();
@@ -1052,6 +1620,7 @@ mod tests {
             voters: vec![1, 2, 3],
             learners: Vec::new(),
             changing: false,
+            caught_up: Vec::new(),
         }
     }
 
@@ -1103,6 +1672,11 @@ mod tests {
                 right: 3,
                 generation: 1,
             },
+            Intent::Thaw {
+                left: 2,
+                right: 3,
+                generation: 1,
+            },
             Intent::Absorb {
                 left: 2,
                 right: 3,
@@ -1112,6 +1686,11 @@ mod tests {
         ] {
             assert_eq!(Intent::decode(&i.encode()), Some(i));
         }
+        let mut rule = Rule::everywhere(5);
+        rule.start = vec![3];
+        rule.end = Some(vec![4]);
+        rule.require = vec![b"region=eu".to_vec(), b"zone=a".to_vec()];
+        assert_eq!(Rule::decode(&rule.start, &rule.encode()), Some(rule));
     }
 
     /// A node unknown is registered; one of another cluster, or naming
@@ -1241,15 +1820,18 @@ mod tests {
         assert!(d.is_idle());
         d.request(Request::Merge { left: SYSTEM });
         assert!(d.tick(index).is_empty(), "the system range never merges");
+        // (Merged only with the same voters, reported.)
         d.request(Request::Merge { left: 2 });
-        index += 1;
-        let out = d.tick(index - 1);
-        written(&mut d, &db, &out, index);
+        assert!(d.tick(index).is_empty(), "not reported: not merged");
         d.heartbeat(heartbeat(
             1,
             vec![report(&left, false), report(&right, false)],
             Vec::new(),
         ));
+        d.request(Request::Merge { left: 2 });
+        index += 1;
+        let out = d.tick(index - 1);
+        written(&mut d, &db, &out, index);
         let out = d.tick(index);
         assert!(matches!(
             &out[..],
@@ -1292,5 +1874,231 @@ mod tests {
         assert!(!after.ranges().contains_key(&3));
         assert_eq!(after.ranges()[&2], l);
         assert_eq!(after.merged(), BTreeSet::from([3]));
+    }
+
+    /// A driver with nodes `n` at the localities given, heard, and range 2
+    /// reported with `voters` and `learners` (caught up: `caught_up`).
+    fn placing(
+        nodes: &[(NodeId, &str)],
+        voters: &[NodeId],
+        learners: &[NodeId],
+        caught_up: &[NodeId],
+    ) -> Driver {
+        let db = store();
+        let mut d = load(&db);
+        for &(n, loc) in nodes {
+            let mut hb = heartbeat(n, Vec::new(), Vec::new());
+            hb.locality = loc.as_bytes().to_vec();
+            d.heartbeat(hb);
+        }
+        let mut r = report(&desc(2, &[1], Some(&[5])), false);
+        r.voters = voters.to_vec();
+        r.learners = learners.to_vec();
+        r.caught_up = caught_up.to_vec();
+        d.heartbeat(heartbeat(voters[0], vec![r], Vec::new()));
+        d
+    }
+
+    fn keep_alive(d: &mut Driver, nodes: &[NodeId], ticks: u64) {
+        for _ in 0..ticks {
+            for &n in nodes {
+                let mut hb = heartbeat(n, Vec::new(), Vec::new());
+                hb.locality = d.nodes()[&n].locality.clone();
+                d.heartbeat(hb);
+            }
+            d.tick(0);
+        }
+    }
+
+    /// A new replica goes where it adds diversity — another region over
+    /// another zone of the same — then where fewest replicas are; nodes
+    /// a rule excludes are never chosen.
+    #[test]
+    fn targets_are_diverse_then_unloaded() {
+        let at = [
+            (1, "region=eu,zone=a"),
+            (2, "region=eu,zone=b"),
+            (3, "region=eu,zone=a"),
+            (4, "region=us,zone=a"),
+            (5, "region=eu,zone=c"),
+        ];
+        // One voter short: the us node first.
+        let d = placing(&at, &[1, 2], &[], &[]);
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2], vec![4]));
+        // The us node excluded by a rule: zone c, not a again.
+        let mut d = placing(&at, &[1, 2], &[], &[]);
+        let mut rule = Rule::everywhere(3);
+        rule.require = vec![b"region=eu".to_vec()];
+        d.request(Request::Rule(rule));
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2], vec![5]));
+        // A learner caught up promoted; one not, waited for.
+        let d = placing(&at, &[1, 2], &[4], &[4]);
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 4], vec![]));
+        let d = placing(&at, &[1, 2], &[4], &[]);
+        assert_eq!(d.placement(2), Placement::Wait);
+        // Placed: nothing.
+        let d = placing(&at, &[1, 2, 4], &[], &[]);
+        assert_eq!(d.placement(2), Placement::Placed);
+        // Too many: the most crowded goes (1 and 3 share a zone).
+        let d = placing(&at, &[1, 2, 3, 4], &[], &[]);
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 4], vec![]));
+    }
+
+    /// A voter's node dead is replaced — a learner added elsewhere, then
+    /// swapped in for it; a node decommissioned the same, and once it
+    /// holds nothing it is recorded gone.  A learner on a node that may
+    /// not hold the range is dropped.
+    #[test]
+    fn dead_and_leaving_nodes_are_replaced() {
+        let at = [(1, "zone=a"), (2, "zone=b"), (3, "zone=c"), (4, "zone=d")];
+        let mut d = placing(&at, &[1, 2, 3], &[], &[]);
+        assert_eq!(d.placement(2), Placement::Placed);
+        // Node 3 silent: suspect, nothing moves; dead, replaced.
+        keep_alive(&mut d, &[1, 2, 4], 20);
+        assert_eq!(d.liveness(3), Liveness::Suspect);
+        // (Reports go stale too: report again.)
+        let mut r = report(&desc(2, &[1], Some(&[5])), false);
+        d.heartbeat(heartbeat(1, vec![r.clone()], Vec::new()));
+        assert_eq!(d.placement(2), Placement::Placed);
+        keep_alive(&mut d, &[1, 2, 4], 40);
+        assert_eq!(d.liveness(3), Liveness::Dead);
+        d.heartbeat(heartbeat(1, vec![r.clone()], Vec::new()));
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 3], vec![4]));
+        r.learners = vec![4];
+        r.caught_up = vec![4];
+        d.heartbeat(heartbeat(1, vec![r.clone()], Vec::new()));
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 4], vec![]));
+        // The membership change sent to the range's leader.
+        let out = d.tick(0);
+        assert!(
+            out.iter().any(|a| matches!(a, Action::Send(1, Control::Membership { range: 2, voters, .. }) if voters == &vec![1, 2, 4])),
+            "{out:?}"
+        );
+        // Node 2 decommissioned with no node to take its replica (node 3
+        // dead): it waits.
+        r.voters = vec![1, 2, 4];
+        r.learners = Vec::new();
+        r.caught_up = Vec::new();
+        d.heartbeat(heartbeat(1, vec![r.clone()], Vec::new()));
+        d.request(Request::Decommission(2));
+        assert_eq!(d.nodes()[&2].state, NodeState::Decommissioning);
+        assert_eq!(d.placement(2), Placement::Wait, "nowhere to go");
+        assert!(d.holds(2));
+        // A fifth node joins: the replica goes there.
+        let mut hb = heartbeat(5, Vec::new(), Vec::new());
+        hb.locality = b"zone=e".to_vec();
+        d.heartbeat(hb);
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 4], vec![5]));
+        // A learner on a node leaving is dropped.
+        r.learners = vec![2];
+        d.heartbeat(heartbeat(1, vec![r.clone()], Vec::new()));
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 4], vec![]));
+        r.learners = vec![5];
+        r.caught_up = vec![5];
+        d.heartbeat(heartbeat(1, vec![r.clone()], Vec::new()));
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 4, 5], vec![]));
+        r.voters = vec![1, 4, 5];
+        r.learners = Vec::new();
+        // Every range reported without it (the system range and range 3
+        // too): recorded gone.
+        let mut sys = report(&system_desc(), false);
+        sys.voters = vec![1, 4, 5];
+        let mut three = report(&desc(3, &[5], None), false);
+        three.voters = vec![1, 4, 5];
+        d.heartbeat(heartbeat(1, vec![r, sys, three], Vec::new()));
+        assert!(!d.holds(2));
+        let out = d.tick(0);
+        assert!(out.iter().any(|a| matches!(a, Action::Write(_))), "{out:?}");
+        assert_eq!(d.nodes()[&2].state, NodeState::Gone);
+    }
+
+    /// A rule over part of another cuts it back: the keys around keep
+    /// theirs.
+    #[test]
+    fn rules_cut_back_the_ones_they_overlap() {
+        let db = store();
+        let mut d = load(&db);
+        let rule = Rule {
+            start: vec![3],
+            end: Some(vec![4]),
+            replicas: 5,
+            require: vec![b"region=eu".to_vec()],
+        };
+        d.request(Request::Rule(rule.clone()));
+        let out = d.tick(0);
+        written(&mut d, &db, &out, 1);
+        let starts: Vec<(Vec<u8>, Option<Vec<u8>>, u8)> = load(&db)
+            .rules()
+            .values()
+            .map(|r| (r.start.clone(), r.end.clone(), r.replicas))
+            .collect();
+        assert_eq!(
+            starts,
+            vec![
+                (vec![], Some(vec![3]), 3),
+                (vec![3], Some(vec![4]), 5),
+                (vec![4], None, 3),
+            ]
+        );
+        assert_eq!(load(&db).rules()[&vec![3]], rule);
+        // Range 2 starts at 1: the first rule's.
+        assert_eq!(d.rule_of(2).replicas, 3);
+    }
+
+    /// A merge whose member dies before every member froze is given up:
+    /// the right range thawed (its generation past, so a freeze arriving
+    /// late finds nothing), the intent removed, the ranges as they were.
+    #[test]
+    fn a_merge_is_given_up_when_a_member_dies() {
+        let db = store();
+        let mut d = load(&db);
+        let (left, right) = (desc(2, &[1], Some(&[5])), desc(3, &[5], None));
+        let mut index = 0;
+        for n in [1, 2, 3] {
+            d.heartbeat(heartbeat(n, Vec::new(), Vec::new()));
+            index += 1;
+            let out = d.tick(index - 1);
+            written(&mut d, &db, &out, index);
+        }
+        let reports = |r: &Descriptor, frozen| vec![report(&left, false), report(r, frozen)];
+        d.heartbeat(heartbeat(1, reports(&right, false), Vec::new()));
+        d.request(Request::Merge { left: 2 });
+        index += 1;
+        let out = d.tick(index - 1);
+        written(&mut d, &db, &out, index);
+        assert!(matches!(d.intent(), Some(Intent::Freeze { .. })));
+        // Frozen on nodes 1 and 2; node 3 falls silent until dead.
+        let out = (0..60)
+            .map(|_| {
+                for n in [1, 2] {
+                    d.heartbeat(heartbeat(n, reports(&right, true), vec![(3, 0)]));
+                }
+                d.tick(index)
+            })
+            .find(|out| out.iter().any(|a| matches!(a, Action::Write(_))))
+            .expect("given up");
+        assert_eq!(d.liveness(3), Liveness::Dead);
+        index += 1;
+        written(&mut d, &db, &out, index);
+        assert!(matches!(d.intent(), Some(Intent::Thaw { .. })));
+        assert_eq!(load(&db).intent(), d.intent(), "recorded");
+        let out = d.tick(index);
+        let unfreeze = Admin::Unfreeze { generation: 0 }.encode();
+        assert!(
+            out.iter().any(|a| matches!(a, Action::Send(_, Control::Admin { range: 3, command }) if *command == unfreeze)),
+            "{out:?}"
+        );
+        // Thawed: its generation past.
+        let mut thawed = right.clone();
+        thawed.generation = 1;
+        d.heartbeat(heartbeat(1, reports(&thawed, false), Vec::new()));
+        let out = d.tick(index);
+        index += 1;
+        written(&mut d, &db, &out, index);
+        let after = load(&db);
+        assert_eq!(after.intent(), None);
+        assert!(after.history().is_empty());
+        assert_eq!(after.ranges()[&3], thawed);
+        assert_eq!(after.ranges()[&2], left);
     }
 }

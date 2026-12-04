@@ -55,13 +55,13 @@ use nucleus_kv::{Database, Options};
 use nucleus_platform::sim::{CrashMode, SimFs, SimPlatform};
 use nucleus_platform::{Rng, SplitMix64};
 
-use crate::driver::{Control, Driver, Request, SYSTEM, Timing};
+use crate::driver::{Control, NodeState, Request, SYSTEM, Timing};
 use crate::kv::{Command, Op};
 use crate::linearizable::{Operation, Register, RegisterOp};
 use crate::multi::{GroupId, MultiNode, Packet};
 use crate::node::{Engine, Event, Fallible, Fault, Node, Routing, Setup};
 use crate::range::{Descriptor, INIT_INDEX, Image, key, key_number};
-use crate::{Config, Entry, Index, Kind, LogStore, Membership, NodeId, Raft, Role, Term};
+use crate::{Config, Entry, Index, Kind, LogStore, NodeId, Raft, Role, Term};
 
 /// A client's key in the simulator: a number (the store's key is
 /// [`crate::range::key`] of it).
@@ -355,10 +355,10 @@ fn initial_descs(g0: u64) -> Vec<Descriptor> {
 }
 
 /// The driver's timing in the simulator: suspect after half a second
-/// unheard, dead after five.
+/// unheard, dead after two (a node paused a while is found dead too).
 const SIM_TIMING: Timing = Timing {
     suspect_after: 50,
-    dead_after: 500,
+    dead_after: 200,
     retry: 20,
 };
 
@@ -622,14 +622,14 @@ const APPLY_PER_TICK: usize = 4;
 /// A client sends its command again after this long without an answer.
 const RETRY: Micros = 30 * TICK;
 
-/// A voter's replacement under way, in every group.
+/// A node's replacement under way: a new node added, the old one
+/// decommissioned or killed for good — the driver moves its replicas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Replace {
     out: NodeId,
     new: NodeId,
-    /// The new node added as a learner and caught up everywhere: now
-    /// swapped in.
-    swapping: bool,
+    /// Killed (stopped at once, to be found dead), not decommissioned.
+    kill: bool,
 }
 
 /// A cluster of simulated nodes, each a member of every group.
@@ -658,8 +658,8 @@ pub struct Cluster {
     disk: DiskSetup,
     seed: u64,
     next_id: NodeId,
-    /// The groups' voters as the last finished change left them.
-    voters: Vec<NodeId>,
+    /// Each range's voters, by the rule.
+    replicas: u8,
     replacing: Option<Replace>,
     /// Voters replaced a second, in [`chaos`](Self::chaos) (0: none).
     pub replacements_per_second: u64,
@@ -680,9 +680,6 @@ pub struct Cluster {
     routing: Routing,
     /// When the last change was asked of the driver.
     change_started: Micros,
-    /// The groups whose membership the replacement's step under way has
-    /// reached, committed.
-    reconfigured: BTreeSet<GroupId>,
     /// Ranges split or merged a second, in [`chaos`](Self::chaos).
     pub range_changes_per_second: u64,
     /// Idle groups quiesce.
@@ -765,7 +762,8 @@ impl Cluster {
         // Idle groups quiesced, or not.
         let quiescence = rng.below(2) == 0;
         let initial = initial_descs(groups);
-        let system_records = crate::driver::initial_records(seed | 1 << 40, &initial);
+        let replicas = u8::try_from(n).expect("few nodes");
+        let system_records = crate::driver::initial_records(seed | 1 << 40, &initial, replicas);
         let groups: Vec<GroupId> = initial.iter().map(|d| d.id).collect();
         let meta = initial
             .iter()
@@ -790,7 +788,7 @@ impl Cluster {
             disk,
             seed,
             next_id: n + 1,
-            voters: voters.clone(),
+            replicas,
             replacing: None,
             replacements_per_second: 0,
             kv_ops_per_second: 0,
@@ -801,7 +799,6 @@ impl Cluster {
             meta,
             routing: Routing::default(),
             change_started: 0,
-            reconfigured: BTreeSet::new(),
             range_changes_per_second: 0,
             quiescence,
             checking: true,
@@ -818,6 +815,52 @@ impl Cluster {
         for n in self.nodes.values_mut() {
             n.node.set_quiescence(on);
             n.setup.quiescence = on;
+        }
+    }
+
+    /// A node started at `locality`, joining by its heartbeat: its id.
+    pub fn join(&mut self, locality: &str) -> NodeId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.add_node(id, &[]);
+        let n = self.nodes.get_mut(&id).expect("just added");
+        n.setup.locality = locality.as_bytes().to_vec();
+        n.node.set_locality(locality.as_bytes());
+        id
+    }
+
+    /// A request to the driver, if one runs: whether it was taken.
+    pub fn ask(&mut self, r: Request) -> bool {
+        let Some(d) = self.driver_node() else {
+            return false;
+        };
+        let n = self.nodes.get_mut(&d).expect("a node");
+        n.node.driver_mut().expect("a driver").request(r);
+        true
+    }
+
+    /// Node `n`'s state, as the driver has it.
+    pub fn node_state(&self, n: NodeId) -> Option<NodeState> {
+        let d = self.driver_node()?;
+        let driver = self.nodes[&d].node.driver()?;
+        driver.nodes().get(&n).map(|r| r.state)
+    }
+
+    /// The members of group `g` as its leader has them.
+    pub fn membership(&self, g: GroupId) -> Option<crate::Membership> {
+        self.leader(g)
+            .map(|l| self.nodes[&l].raft(g).membership().clone())
+    }
+
+    /// Disks failing writes and syncs at this rate (millionths), from
+    /// now — none for a calm run.
+    pub fn set_io_errors(&mut self, ppm: u32) {
+        self.disk.io_error_ppm = ppm;
+        for n in self.nodes.values() {
+            let mut f = n.fs.faults();
+            f.write_error_ppm = ppm;
+            f.sync_error_ppm = ppm;
+            n.fs.set_faults(f);
         }
     }
 
@@ -854,7 +897,8 @@ impl Cluster {
             system_records: self.system_records.clone(),
             timing: SIM_TIMING,
             address: id.to_be_bytes().to_vec(),
-            locality: Vec::new(),
+            locality: format!("region=r{},zone=z{}", self.rng.below(2), self.rng.below(3))
+                .into_bytes(),
         };
         let node = boot(&fs, &setup, self.disk.segment_limit, self.trace);
         self.nodes.insert(
@@ -1481,16 +1525,27 @@ impl Cluster {
                     continue;
                 };
                 let last = self.nodes[&l].raft(g).log().last_index();
-                let converged = self.nodes.values().filter(|n| !n.stopped).all(|n| {
-                    let (Some(r), Some(app)) = (n.node.raft(g), n.node.apps.get(&g)) else {
-                        return false;
-                    };
-                    let log = r.log();
-                    log.commit_index() >= want
-                        && log.last_index() == last
-                        && log.applied_index() == log.commit_index()
-                        && app.unapplied.is_empty()
-                });
+                // Over its members: every node of its membership in
+                // service.
+                let m = self.nodes[&l].raft(g).membership().clone();
+                let member = |id: &NodeId| {
+                    m.voters.contains(id) || m.outgoing.contains(id) || m.learners.contains(id)
+                };
+                let converged = self
+                    .nodes
+                    .iter()
+                    .filter(|(id, n)| !n.stopped && member(id))
+                    .map(|(_, n)| n)
+                    .all(|n| {
+                        let (Some(r), Some(app)) = (n.node.raft(g), n.node.apps.get(&g)) else {
+                            return false;
+                        };
+                        let log = r.log();
+                        log.commit_index() >= want
+                            && log.last_index() == last
+                            && log.applied_index() == log.commit_index()
+                            && app.unapplied.is_empty()
+                    });
                 if converged {
                     done.insert(g);
                 }
@@ -1553,93 +1608,58 @@ impl Cluster {
             .map(|r| r.id())
     }
 
-    /// A voter's replacement begun, if none is under way: a new node,
-    /// joining every group as a learner.
+    /// A node's replacement begun, if none is under way and the driver
+    /// runs, settled: a new node started (it joins by its heartbeat), and
+    /// a node in service decommissioned — or, with three voters or more,
+    /// killed for good, to be found dead.
     pub fn start_replacement(&mut self) {
         if self.replacing.is_some() || !self.driver_idle() {
             return;
         }
-        let out = self.voters[self.rng.below(self.voters.len() as u64) as usize];
+        let live = self.live();
+        let out = live[self.rng.below(live.len() as u64) as usize];
         let new = self.next_id;
         self.next_id += 1;
         self.add_node(new, &[]);
+        let kill = self.replicas >= 3 && self.rng.below(2) == 0;
         if self.trace {
-            eprintln!("{:>9} replacing n{out} by n{new}", self.now);
+            let how = if kill { "killed" } else { "decommissioned" };
+            eprintln!("{:>9} n{out} {how}, n{new} added", self.now);
         }
-        self.replacing = Some(Replace {
-            out,
-            new,
-            swapping: false,
-        });
+        if kill {
+            let n = self.nodes.get_mut(&out).expect("a node");
+            n.stopped = true;
+            n.paused = true;
+        }
+        self.replacing = Some(Replace { out, new, kill });
+        self.reconfigure();
     }
 
-    /// The replacement under way moved on, by each group's leader: the
-    /// membership a group needs next proposed; once every group's is
-    /// committed, the next stage begun — and at the end the node replaced
-    /// stopped.
+    /// The replacement under way followed: a decommission asked of the
+    /// driver (again, if a driver since lost it); done once the node holds
+    /// no replica and every range is placed by its rule — a node
+    /// decommissioned then recorded gone, and stopped.
     fn reconfigure(&mut self) {
         let Some(r) = self.replacing else { return };
-        let mut voters: Vec<NodeId> = self.voters.clone();
-        let learners = if r.swapping {
-            voters.retain(|&v| v != r.out);
-            voters.push(r.new);
-            voters.sort_unstable();
-            Vec::new()
-        } else {
-            vec![r.new]
-        };
-        let target = Membership {
-            voters,
-            outgoing: Vec::new(),
-            learners,
-        };
-        let mut ready = true;
-        for g in self.groups.clone() {
-            if self.reconfigured.contains(&g) {
-                continue;
-            }
-            let Some(l) = self.leader(g) else {
-                ready = false;
-                continue;
-            };
-            let raft = self.nodes[&l].raft(g);
-            if raft.membership() == &target {
-                if !raft.membership_committed() || (!r.swapping && !raft.caught_up(r.new)) {
-                    ready = false;
-                } else {
-                    // Done here for good: a voter removed may campaign on
-                    // (without pre-vote) and leave a group leaderless a
-                    // while — every group need not lead at once.
-                    self.reconfigured.insert(g);
+        let Some(d) = self.driver_node() else { return };
+        let n = self.nodes.get_mut(&d).expect("a node");
+        let driver = n.node.driver_mut().expect("a driver");
+        if !r.kill {
+            match driver.nodes().get(&r.out).map(|n| n.state) {
+                Some(NodeState::Gone) => {}
+                Some(NodeState::Decommissioning) => return,
+                Some(NodeState::Active) | None => {
+                    driver.request(Request::Decommission(r.out));
+                    return;
                 }
-                continue;
-            }
-            ready = false;
-            let n = self.nodes.get_mut(&l).expect("a node");
-            if n.node
-                .raft_mut(g)
-                .expect("a group")
-                .change_membership(&target.voters, &target.learners)
-                .is_ok()
-            {
-                self.drain(l);
             }
         }
-        if !ready {
-            return;
-        }
-        self.reconfigured.clear();
-        if !r.swapping {
-            self.replacing = Some(Replace {
-                swapping: true,
-                ..r
-            });
+        if driver.holds(r.out) || !driver.placed() {
             return;
         }
         let n = self.nodes.get_mut(&r.out).expect("a node");
         n.stopped = true;
         n.paused = true;
-        self.voters = target.voters;
         self.replacing = None;
         self.stats.replaced += 1;
         if self.trace {
@@ -1669,8 +1689,12 @@ impl Cluster {
 
     /// Whether a driver runs, nothing under way.
     fn driver_idle(&self) -> bool {
-        self.driver_node()
-            .is_some_and(|id| self.nodes[&id].node.driver().is_some_and(Driver::is_idle))
+        self.driver_node().is_some_and(|id| {
+            self.nodes[&id]
+                .node
+                .driver()
+                .is_some_and(|d| d.is_idle() && d.placed())
+        })
     }
 
     /// What the driver records, taken: the routing the checks go by, the

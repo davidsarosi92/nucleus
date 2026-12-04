@@ -325,9 +325,12 @@ impl LogStore {
         self.tombstones.contains(&group)
     }
 
-    /// A group's ready to persist: its snapshot, hard state and entries
-    /// (in that order, as [`crate::Ready`] says), written at the next
-    /// [`sync`](Self::sync).
+    /// A group's ready to persist: its snapshot, entries and hard state,
+    /// in that order, written at the next [`sync`](Self::sync).  A torn
+    /// write keeps a prefix of the records: the hard state last, so its
+    /// commit is never kept over a log that lost what it commits (etcd's
+    /// WAL saves entries before state so too).  Kept without it, the
+    /// entries are a log the node was sent and never acknowledged.
     pub fn save(
         &mut self,
         group: u64,
@@ -344,12 +347,6 @@ impl LogStore {
                 .expect("own record");
             record(group, SNAPSHOT, &w.0, &mut self.pending);
         }
-        if let Some(h) = hard {
-            let mut w = Writer::default();
-            w.hard_state(&h);
-            g.hard = h;
-            record(group, HARD_STATE, &w.0, &mut self.pending);
-        }
         if !entries.is_empty() {
             let mut w = Writer::default();
             w.u32(u32::try_from(entries.len()).expect("fewer"));
@@ -359,6 +356,12 @@ impl LogStore {
             g.apply(ENTRIES, &mut Reader::new(&w.0))
                 .expect("entries follow the log");
             record(group, ENTRIES, &w.0, &mut self.pending);
+        }
+        if let Some(h) = hard {
+            let mut w = Writer::default();
+            w.hard_state(&h);
+            g.hard = h;
+            record(group, HARD_STATE, &w.0, &mut self.pending);
         }
     }
 
@@ -557,5 +560,44 @@ mod tests {
             3,
             "a term went back"
         );
+    }
+
+    /// A round replacing entries and committing them, torn after its
+    /// first record: the new entries kept, the commit not — never a
+    /// commit over the entries it replaced (found by the simulator,
+    /// §M20 C3: seed 1793 committed a stale entry after such a crash).
+    #[test]
+    fn a_torn_round_never_commits_what_it_lost() {
+        let fs = SimFs::new(4);
+        let mut s = open(&fs, 1 << 30);
+        let e = |index, term| Entry {
+            term,
+            index,
+            kind: crate::Kind::Noop,
+        };
+        let hs = |term, commit| HardState {
+            term,
+            vote: None,
+            commit,
+        };
+        s.save(1, None, Some(hs(1, 1)), &[e(1, 1), e(2, 1), e(3, 1)]);
+        s.sync().expect("syncs");
+        let size = s.segment_size();
+        // The next round: entries 2.. replaced from term 2, committed.
+        s.save(1, None, Some(hs(2, 4)), &[e(2, 2), e(3, 2), e(4, 2)]);
+        let round = std::mem::take(&mut s.pending);
+        // Torn after its first record.
+        let first = u32::from_le_bytes(round[..4].try_into().unwrap()) as usize + 8;
+        assert!(first < round.len(), "two records");
+        let f = fs
+            .open(&segment_path(Path::new("/raft"), 1), OpenMode::ReadWrite)
+            .unwrap();
+        f.write_all_at(&round[..first], size).unwrap();
+        f.sync().unwrap();
+        drop((f, s));
+        let s = open(&fs, 1 << 30);
+        let g = &s.groups()[&1];
+        assert_eq!(g.hard.commit, 1, "the commit kept without its entries");
+        assert_eq!(g.entries.last().map(|e| (e.index, e.term)), Some((4, 2)));
     }
 }

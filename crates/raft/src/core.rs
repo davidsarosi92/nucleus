@@ -140,8 +140,10 @@ pub enum ChangeRefused {
 
 /// What a member asks of its caller, in this order: persist `snapshot`
 /// (and install it in the state machine: it replaces the state, and the
-/// log up to it), `hard_state` and `entries` (`entries[0]` and after
-/// replace what is persisted from its index), then send `messages`, then
+/// log up to it), `entries` (`entries[0]` and after replace what is
+/// persisted from its index) and `hard_state` — the entries first, or
+/// all at once: a hard state's commit must never be durable over a log
+/// that lacks what it commits — then send `messages`, then
 /// apply `committed`; then [`Raft::advance`].  A vote, an
 /// acknowledgment, a leader's own count of an entry: none is given before
 /// what it rests on is durable.

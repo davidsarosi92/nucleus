@@ -328,6 +328,8 @@ pub struct Node {
     driver: Option<Driver>,
     /// Where the driver was last heard of.
     driver_hint: Option<NodeId>,
+    /// Heartbeats sent since the driver last answered (mod 8).
+    unanswered: u8,
     timing: Timing,
     address: Vec<u8>,
     locality: Vec<u8>,
@@ -366,6 +368,7 @@ impl Node {
             routing: Routing::default(),
             driver: None,
             driver_hint: None,
+            unanswered: 0,
             timing: setup.timing,
             address: setup.address.clone(),
             locality: setup.locality.clone(),
@@ -914,6 +917,12 @@ impl Node {
         Ok(p)
     }
 
+    /// Where it stands, from now (told the driver by its heartbeats; a
+    /// node's locality is kept as it first registered).
+    pub fn set_locality(&mut self, locality: &[u8]) {
+        self.locality = locality.to_vec();
+    }
+
     /// The routing's history, as far as the driver told it.
     pub fn routing(&self) -> &Routing {
         &self.routing
@@ -929,13 +938,19 @@ impl Node {
         self.driver.as_mut()
     }
 
-    /// Where its heartbeat goes: the system range's leader as its member
-    /// knows, else where the driver was last heard of.
+    /// Where its heartbeat goes: where the driver was last heard of,
+    /// else the system range's leader as its member knows; after a few
+    /// heartbeats unanswered, the leader only, then nowhere it knows (its
+    /// member may be one removed, its leader long gone).
     fn driver_at(&self) -> Option<NodeId> {
-        self.groups
-            .raft(SYSTEM)
-            .and_then(Raft::leader)
-            .or(self.driver_hint)
+        let leader = self.groups.raft(SYSTEM).and_then(Raft::leader);
+        match self.unanswered {
+            0..=2 => self.driver_hint.or(leader),
+            3..=4 => leader,
+            _ => None,
+        }
+        // (Itself, no longer: it does not know.)
+        .filter(|&n| n != self.id())
     }
 
     /// Its heartbeat to the driver ([`Heartbeat`]): alive, the ranges it
@@ -963,9 +978,16 @@ impl Node {
                     voters: m.voters.clone(),
                     learners: m.learners.clone(),
                     changing: !m.outgoing.is_empty() || !r.membership_committed(),
+                    caught_up: m
+                        .learners
+                        .iter()
+                        .copied()
+                        .filter(|&l| r.caught_up(l))
+                        .collect(),
                 });
             }
         }
+        self.unanswered = (self.unanswered + 1) % 8;
         let hb = Heartbeat {
             node: self.id(),
             cluster: self.cluster,
@@ -987,6 +1009,7 @@ impl Node {
     /// The driver's answer taken in: the history it did not hold.
     fn take_ack(&mut self, from: NodeId, ack: Ack) {
         self.driver_hint = Some(from);
+        self.unanswered = 0;
         if ack.refused {
             self.refused = true;
             return;
@@ -1027,6 +1050,24 @@ impl Node {
                 {
                     // (Refused or lost: the driver sends it again.)
                     let _ = r.propose(command);
+                }
+                Vec::new()
+            }
+            Control::Membership {
+                range,
+                from,
+                voters,
+                learners,
+            } => {
+                if let Some(r) = self.groups.raft_mut(range)
+                    && r.role() == Role::Leader
+                    && r.membership_committed()
+                {
+                    let m = r.membership();
+                    // (For the members it was decided on, or stale.)
+                    if m.outgoing.is_empty() && (&m.voters, &m.learners) == (&from.0, &from.1) {
+                        let _ = r.change_membership(&voters, &learners);
+                    }
                 }
                 Vec::new()
             }
