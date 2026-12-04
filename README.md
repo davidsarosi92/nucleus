@@ -114,8 +114,9 @@ WebAssembly in the page, with a guided tour.
 **Status:** the single-node database is built and tested.  Its
 transaction histories are checked by Jepsen's Elle, and it builds for
 Linux, macOS, Windows, WASI, iOS and Android, with devices kept in sync
-with a server.  Read replicas and a distributed layer come next.  It is not yet meant
-for production.
+with a server, and runs as a primary with read replicas and automatic
+failover.  A distributed layer comes next.  It is not yet meant for
+production.
 
 ## Building
 

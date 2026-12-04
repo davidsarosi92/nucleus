@@ -771,6 +771,10 @@ pub mod cluster {
             /// Only asking whether it would get it (Raft's pre-vote):
             /// nothing is kept.
             pre: bool,
+            /// The epoch of its last commit — its database's newest
+            /// (Raft's last log term).  `None` from a member before it
+            /// was sent (2026-12-04), whose last commit alone is weighed.
+            last_epoch: Option<u64>,
         },
         /// The lease of the primary of `epoch`.
         Lease {
@@ -802,12 +806,16 @@ pub mod cluster {
                 candidate,
                 applied,
                 pre,
+                last_epoch,
             } => {
                 put::u64(&mut out, *system);
                 put::u64(&mut out, *epoch);
                 put::str(&mut out, candidate);
                 put::u64(&mut out, *applied);
                 out.push(u8::from(*pre));
+                if let Some(e) = last_epoch {
+                    put::u64(&mut out, *e);
+                }
                 (kind::VOTE, out)
             }
             Request::Lease {
@@ -833,6 +841,7 @@ pub mod cluster {
                 candidate: r.str()?,
                 applied: r.u64()?,
                 pre: r.u8()? == 1,
+                last_epoch: if r.is_empty() { None } else { Some(r.u64()?) },
             },
             kind::LEASE => Request::Lease {
                 system: r.u64()?,
@@ -875,6 +884,15 @@ pub mod cluster {
                     candidate: "b".into(),
                     applied: 3,
                     pre: true,
+                    last_epoch: Some(6),
+                },
+                Request::Vote {
+                    system: 1,
+                    epoch: 2,
+                    candidate: "b".into(),
+                    applied: 3,
+                    pre: false,
+                    last_epoch: None,
                 },
                 Request::Lease {
                     system: 4,

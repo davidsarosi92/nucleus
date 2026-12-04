@@ -891,6 +891,66 @@ fn a_primary_votes_for_no_replica_lacking_its_commits() {
     c.end();
 }
 
+/// A vote weighs the epoch of the candidate's last commit before its
+/// timestamp (Raft's last log term, then index; §M17.5): a primary
+/// commits ten times while its replicas hear nothing (asynchronous,
+/// leased by the witnesses), is cut off, and a replica is elected that
+/// commits fewer times than that.  That one cut off with a witness, the
+/// other replica's election needs the former primary's vote — given,
+/// though the former primary's last commit is past the candidate's by
+/// timestamp: those commits are of the older epoch, after its fork.
+#[test]
+fn a_former_primary_votes_for_a_newer_epochs_replica() {
+    let c = Cluster::new(
+        "epochs",
+        &[
+            Role::Primary,
+            Role::Replica,
+            Role::Replica,
+            Role::Witness,
+            Role::Witness,
+        ],
+        0,
+    );
+    // The replicas' streams cut; the primary's lease asked of all still.
+    c.cut_way(1, 0, true);
+    c.cut_way(2, 0, true);
+    for id in 1000..1010 {
+        sql(
+            c.db(0),
+            &format!("INSERT INTO t VALUES ({id}, 'past the fork')"),
+        )
+        .unwrap();
+    }
+    let stale = u64::from(c.db(0).engine().last_commit());
+    // (Isolated before the streams' ways heal: they would send them.)
+    c.isolate(0, true);
+    wait("a replica elected", || writes(c.db(1)) || writes(c.db(2)));
+    let (a, b) = if writes(c.db(1)) { (1, 2) } else { (2, 1) };
+    sql(c.db(a), "INSERT INTO t VALUES (2000, 'epoch 1')").unwrap();
+    let last = u64::from(c.db(a).engine().last_commit());
+    wait("the other replica following", || {
+        c.r(b).state().applied >= last
+    });
+    assert!(
+        last < stale,
+        "the new primary's last commit {last} is not before the old one's {stale}"
+    );
+    // The former primary back; the new one and a witness cut off: the
+    // other replica needs three of five — itself, a witness, the former
+    // primary.
+    c.isolate(0, false);
+    c.isolate(a, true);
+    c.isolate(4, true);
+    wait("the other replica elected", || writes(c.db(b)));
+    let there = ids(c.db(b));
+    assert!(there.contains(&2000));
+    assert!(!there.contains(&1000), "a commit past the fork");
+    assert!(!writes(c.db(0)) && !writes(c.db(a)));
+    c.heal();
+    c.end();
+}
+
 #[test]
 fn a_cut_off_primary_steps_down_before_its_replica_is_elected() {
     let c = Cluster::new("failover", &PRW, 0);

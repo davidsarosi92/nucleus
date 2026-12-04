@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A cluster's vote weighs the epoch of the candidate's last commit
+  before its timestamp (Raft's election restriction whole, PLAN.md
+  §M17.5): a former primary with commits past the fork no longer refuses
+  a newer epoch's replica, and a replica that followed it past the fork
+  is no longer elected by a member holding the newer epoch's commits.
+  The vote request (`V`) carries the epoch; a member from before it
+  refuses the longer request, so upgrade a cluster between elections.
 - `nucleus cluster status`: every member of a cluster, each asked — role,
   epoch, lease, lag or replicas, and who takes writes (PLAN.md §M17.5 R6).
   `--max-slot-log <MiB>` caps the log a replica's slot may hold;

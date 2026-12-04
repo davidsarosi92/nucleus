@@ -10190,8 +10190,15 @@ with `--peer-tls-ca`, see "Members over TLS"):
     votes once per epoch (kept in `<dir>/cluster-vote`), never within a
     lease of hearing from a primary (a lease it granted, a vote it gave,
     its own standing, or a replica's stream), never while it is a leased
-    primary, and only for a candidate whose last commit is at least its
-    own. With a majority — itself one — it promotes itself to that epoch
+    primary, and only for a candidate at least as far as itself: whose
+    last commit is of a later epoch than its own last commit, or of the
+    same epoch and not before it (Raft's last log term, then index — the
+    epochs are written in the commit that starts one, so a database's
+    newest epoch is its last commit's). A timestamp alone says nothing
+    across epochs: a former primary's commits after the fork may stand
+    past a newer epoch's, and it refused that epoch's replicas its vote;
+    a replica that went on following it past the fork would have had the
+    vote of a member holding the newer epoch's commits. With a majority — itself one — it promotes itself to that epoch
     and asks for its lease at once. A vote is a promise not to vote for
     another candidate within a lease (Raft's leader lease), so no other
     is elected meanwhile. Promoted, it takes writes only after its
@@ -10652,7 +10659,10 @@ epoch). An `E` ends the stream; so does closing the connection.
 **A cluster's members** (version 11, PLAN.md §M17.5 R4c;
 `nucleus_wire::cluster`). After a superuser's login a member asks
 another, on a connection it keeps: `V` a vote (the database's identity,
-the epoch, the candidate's name, its last commit, `u8` 1 for a pre-vote)
+the epoch, the candidate's name, its last commit, `u8` 1 for a pre-vote,
+then the epoch of its last commit — absent from a member before
+2026-12-04, whose last commit alone is then weighed; such a member
+refuses the longer `V`, so a cluster is upgraded between elections)
 or `U` a lease (the identity, the primary's epoch, its name). The answer
 is `v`: `u8` yes or no, and the newest epoch the member knows. A server
 that is no cluster's member answers `55000`.

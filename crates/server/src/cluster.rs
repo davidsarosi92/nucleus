@@ -488,6 +488,7 @@ impl Member {
                 epoch,
                 applied,
                 pre,
+                last_epoch,
                 ..
             } => {
                 let own_epoch = self
@@ -503,6 +504,7 @@ impl Member {
                     leased: self.holds_lease(),
                     heard: self.heard_lately(&s),
                     applied: *applied,
+                    applied_epoch: *last_epoch,
                     has: self.applied_for_vote(),
                 });
                 if granted && !pre {
@@ -775,20 +777,22 @@ impl Member {
     /// the others know, and so cost the primary its lease) — and is
     /// promoted with a majority's votes: whether it was.
     fn stand(&self, db: &Database) -> bool {
-        let epoch = next_epoch(
-            replication::epochs(db)
-                .ok()
-                .and_then(|e| e.last().map(|e| e.0))
-                .unwrap_or(0),
-            lock(&self.state).epoch,
-        );
         let applied = self.applied();
+        // Read after its last commit: the epoch that commit is of (the
+        // epochs are written in the commit that starts one, so the
+        // database's newest is its last commit's).
+        let own = replication::epochs(db)
+            .ok()
+            .and_then(|e| e.last().map(|e| e.0))
+            .unwrap_or(0);
+        let epoch = next_epoch(own, lock(&self.state).epoch);
         let ask = |pre| Request::Vote {
             system: self.system(),
             epoch,
             candidate: self.config.name.clone(),
             applied,
             pre,
+            last_epoch: Some(own),
         };
         let (yes, _) = self.ask_all(&ask(true), self.config.lease);
         if yes + 1 < self.majority() {
@@ -843,7 +847,10 @@ struct Ballot {
     heard: bool,
     /// The candidate's last commit.
     applied: u64,
-    /// Its own (a replica's; else 0).
+    /// The epoch of the candidate's last commit (`None`: a member that
+    /// does not say).
+    applied_epoch: Option<u64>,
+    /// Its own last commit (a witness: 0), of epoch `own_epoch`.
     has: u64,
 }
 
@@ -851,7 +858,25 @@ struct Ballot {
 /// while a primary is heard from (or is itself, leased), for a candidate
 /// that has at least what it has (Raft's election restriction).
 fn grants(b: &Ballot) -> bool {
-    b.epoch > b.known && b.epoch > b.own_epoch && !b.leased && !b.heard && b.applied >= b.has
+    b.epoch > b.known && b.epoch > b.own_epoch && !b.leased && !b.heard && up_to_date(b)
+}
+
+/// Whether the candidate has at least what the member has: its last
+/// commit of a later epoch, or of the same epoch and not before (Raft's
+/// last log term, then index).  A commit's timestamp alone says nothing
+/// across epochs: a former primary's commits after the fork (never sent
+/// on, never answered for a synchronous commit) may stand past a newer
+/// epoch's primary's, whose history has every commit answered before it
+/// — the former primary refused the newer epoch's replicas its vote, and
+/// a replica that went on following it past the fork, a commit ahead,
+/// would have had the vote of one holding commits of the newer epoch.
+/// A candidate that does not say its epoch is weighed by its last commit
+/// alone (as before).
+fn up_to_date(b: &Ballot) -> bool {
+    match b.applied_epoch {
+        Some(e) => (e, b.applied) >= (b.own_epoch, b.has),
+        None => b.applied >= b.has,
+    }
 }
 
 /// Whether a replica stands for the next epoch: seeded (one not yet has
@@ -939,6 +964,7 @@ mod tests {
             leased: false,
             heard: false,
             applied: 10,
+            applied_epoch: Some(1),
             has: 10,
         };
         assert!(grants(&ok));
@@ -954,6 +980,40 @@ mod tests {
             "a candidate behind it"
         );
         assert!(grants(&Ballot { applied: 11, ..ok }));
+        // Across epochs (Raft's last log term first): a former primary of
+        // epoch 0 with commits past the fork votes for a replica of epoch
+        // 1 behind them by timestamp; a replica of epoch 1 votes for none
+        // of epoch 0 ahead of it by timestamp.
+        let stale = Ballot {
+            own_epoch: 0,
+            has: 20,
+            ..ok
+        };
+        assert!(grants(&stale), "a newer epoch's candidate");
+        assert!(
+            !grants(&Ballot {
+                applied_epoch: Some(0),
+                ..stale
+            }),
+            "the same epoch, behind"
+        );
+        assert!(
+            !grants(&Ballot {
+                applied_epoch: Some(0),
+                applied: 30,
+                ..ok
+            }),
+            "an older epoch's candidate ahead by timestamp"
+        );
+        // A member that does not say: its last commit alone.
+        assert!(!grants(&Ballot {
+            applied_epoch: None,
+            ..stale
+        }));
+        assert!(grants(&Ballot {
+            applied_epoch: None,
+            ..ok
+        }));
     }
 
     #[test]
@@ -1012,6 +1072,7 @@ mod tests {
             candidate: "other".into(),
             applied: 0,
             pre,
+            last_epoch: Some(0),
         };
         assert!(!m.answer(&vote(true)).granted, "a vote within its lease");
         std::thread::sleep(Duration::from_millis(150));
@@ -1036,6 +1097,7 @@ mod tests {
             candidate: "r".into(),
             applied: 0,
             pre,
+            last_epoch: Some(0),
         };
         assert!(w.answer(&vote(7, 1, true)).granted);
         assert!(w.answer(&vote(7, 1, false)).granted);

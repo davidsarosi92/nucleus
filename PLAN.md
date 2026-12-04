@@ -306,7 +306,7 @@ are marked ✅.
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
-| | M17.5 | Read replicas, failover, cluster management | 🔄 (2026-12-02) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms) |
+| | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
@@ -16450,7 +16450,7 @@ only rows its policies allow.
 Decided later: wide-column, time series, graph (vectors are §M14.12).  All follow the same
 pattern: a mapping onto the ordered KV + operators in the shared executor.
 
-### §M17.5 — Read replicas, failover, management 🔄
+### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,
 the others serve reads.  Most deployments need exactly this, and it is far
@@ -17320,9 +17320,48 @@ simpler than per-range Raft (§M19), which later replaces it.
           branch are read in one batch). Mutants killed: no fast path,
           the fast path at any clock, a branch told of before the commit
           it was made at (lived until the held-back test).
-    - Left: a vote compares last commits, not (epoch, commit) as Raft's
-      (term, index) — safe, but a stale former primary may refuse a
-      candidate it should not.
+    - **The vote by (epoch, commit)** (2026-12-04, closing the
+      milestone): a vote compared last commits only. Raft compares the
+      last entry's term first; here the epoch of a member's last commit
+      is its database's newest (written in the commit that starts an
+      epoch). Timestamps alone mislead across epochs both ways: a
+      former primary's commits after the fork (never sent, never
+      answered for synchronously) can stand past a newer epoch's
+      primary's, so it refused that epoch's replicas its vote (an
+      election held back); and a replica that went on following it past
+      the fork, a commit ahead by timestamp, would have had the vote of
+      a member holding the newer epoch's commits — answered ones among
+      them (the "safe" first noted here was wrong). The vote request
+      carries the epoch (`V`, a trailing field; a member that sends none
+      is weighed by its commit, as before).
+      `a_former_primary_votes_for_a_newer_epochs_replica` (five members:
+      the primary commits ten times unseen, a replica elected commits
+      once; that one and a witness cut off, the other replica needs the
+      former primary's vote — with the old rule nobody is elected in
+      20 s) and the vote's unit rules both ways.
+    - **The *Done when* checked whole** (2026-12-04):
+      - *Replicas follow the primary under load*: R7's measurement (eight
+        writers, a replica at most 9 commits / 15 ms behind, caught up
+        in 34 ms), `a_failover_under_load_loses_no_answered_commit`.
+      - *A promotion loses no committed write in synchronous mode, crash
+        and partition tests*: partitions, one-way cuts, late links,
+        resets and pauses in the chaos tests (48 seeds run again after
+        the vote's change); real processes killed in
+        `a_primary_killed_under_synchronous_load_loses_no_answered_commit`
+        (new: a primary and two replicas, a commit waiting for one;
+        four writers, the primary `SIGKILL`ed under them; every answered
+        commit — about 500 — on the replica elected, the other
+        following it; twelve runs clean, while with the primary made
+        asynchronous one run in three lost commits, 8 of 511), and
+        `a_cluster_seen_whole_and_by_its_checks`. The planned
+        simulator with a network of its own is §M19's (`SimPlatform`
+        has none).
+      - *Drivers fail over without application changes*: R5's tests in
+        every driver (`scripts/cluster-tests.sh`: the primary killed,
+        the token kept, the statement rerun on the new primary).
+      - Left for later, not this milestone's: shared-storage readers (the
+        option above); a former primary rewound rather than seeded anew
+        (`pg_rewind`); streaming a transaction in progress.
 
 **Done when:** replicas follow the primary under load, a promotion loses no
 committed write in synchronous mode (crash and partition tests), and
@@ -18281,3 +18320,8 @@ them.
   fast, its lookups 1.5× slower.  L3a: `CREATE TABLE … WITH (engine =
   lsm)`, `default_table_engine`, the routes made by the catalog, every
   sqllogictest script run on LSM tables too.
+- **2026-12-04** — §M17.5 ✅: the vote weighs (epoch, commit), the
+  *Done when* checked with real processes killed under synchronous
+  load.  §F2 ends without its whole benchmark run (the user's word: the
+  run that §M14.31 sets at each phase's end is skipped this time);
+  §F3 begins with §M18's study.  The Windows installer stays §M28's.

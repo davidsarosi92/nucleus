@@ -2228,6 +2228,178 @@ fn a_stop_request_checkpoints() {
 /// replication's metrics, `nucleus cluster status` from any member,
 /// `nc_drop_slot`; the primary killed, the same checks show the replica
 /// elected.
+/// The milestone's *Done when* with real processes (§M17.5): a primary
+/// and two replicas, each commit waiting for one of them; four writers
+/// on the primary, killed (`SIGKILL`) under their load.  A replica is
+/// elected, every commit the writers were answered is on it, and the
+/// other replica follows it to its last commit.
+#[test]
+fn a_primary_killed_under_synchronous_load_loses_no_answered_commit() {
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = temp_dir("cluster-kill");
+    std::fs::create_dir_all(&dir).unwrap();
+    let free: Vec<u16> = {
+        let ls: Vec<_> = (0..6)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
+    };
+    let at = |i: usize| format!("127.0.0.1:{}", free[i]);
+    let names = ["a", "b", "c"];
+    let start = |i: usize| {
+        let others: Vec<String> = (0..3)
+            .filter(|&j| j != i)
+            .map(|j| format!("{}@{}", names[j], at(j)))
+            .collect();
+        let mut args: Vec<String> = [
+            "server",
+            dir.join(names[i]).to_str().unwrap(),
+            "--listen",
+            &at(i),
+            "--metrics",
+            &at(3 + i),
+            "--cluster",
+            &others.join(","),
+            "--member",
+            names[i],
+            "--lease",
+            "500",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if i == 0 {
+            args.extend(["--replication", "--sync-replicas", "1"].map(String::from));
+        } else {
+            args.extend(["--replica-of", &at(0), "--replica-slot", names[i]].map(String::from));
+            // Synchronous too once elected.
+            args.extend(["--sync-replicas", "1"].map(String::from));
+        }
+        Kill(
+            Command::new(env!("CARGO_BIN_EXE_nucleus"))
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(dir.join(format!("{}.log", names[i]))).unwrap())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut members: Vec<Option<Kill>> = (0..3).map(|i| Some(start(i))).collect();
+    let health = |i: usize, path: &str| {
+        let addr = at(3 + i);
+        std::net::TcpStream::connect(&addr).is_ok()
+            && http_get(&addr, path, None).0 == "HTTP/1.1 200 OK"
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !f() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "waiting for {what}: {}",
+                names
+                    .map(|n| std::fs::read_to_string(dir.join(format!("{n}.log")))
+                        .unwrap_or_default())
+                    .join("\n---\n")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    until("the primary leased", &|| health(0, "/health/primary"));
+    until("the replicas following", &|| {
+        health(1, "/health/replica") && health(2, "/health/replica")
+    });
+    let connect = |i: usize| {
+        nucleus_client::Client::connect(nucleus_client::Config {
+            host: "127.0.0.1".into(),
+            port: free[i],
+            ..nucleus_client::Config::default()
+        })
+    };
+    connect(0)
+        .unwrap()
+        .execute("CREATE TABLE t (id bigint PRIMARY KEY, w int)", &[])
+        .unwrap();
+    let answered: std::sync::Arc<std::sync::Mutex<Vec<i64>>> = Default::default();
+    let writers: Vec<_> = (0..4i64)
+        .map(|w| {
+            let answered = std::sync::Arc::clone(&answered);
+            let port = free[0];
+            std::thread::spawn(move || {
+                let Ok(mut c) = nucleus_client::Client::connect(nucleus_client::Config {
+                    host: "127.0.0.1".into(),
+                    port,
+                    ..nucleus_client::Config::default()
+                }) else {
+                    return;
+                };
+                let mut id = 1_000_000 * (w + 1);
+                loop {
+                    id += 1;
+                    let sql = format!("INSERT INTO t VALUES ({id}, {w})");
+                    if c.execute(&sql, &[]).is_err() {
+                        return;
+                    }
+                    answered.lock().unwrap().push(id);
+                }
+            })
+        })
+        .collect();
+    until("commits under load", &|| {
+        answered.lock().unwrap().len() >= 400
+    });
+    let mut primary = members[0].take().unwrap();
+    primary.0.kill().unwrap();
+    let _ = primary.0.wait();
+    for w in writers {
+        w.join().unwrap();
+    }
+    let answered = answered.lock().unwrap().clone();
+    until("a replica elected", &|| {
+        health(1, "/health/primary") || health(2, "/health/primary")
+    });
+    let (new, other) = if health(1, "/health/primary") {
+        (1, 2)
+    } else {
+        (2, 1)
+    };
+    let mut c = connect(new).unwrap();
+    let ids = |c: &mut nucleus_client::Client| -> std::collections::BTreeSet<i64> {
+        c.rows("SELECT id FROM t", &[])
+            .unwrap()
+            .into_iter()
+            .map(|r| match &r[0] {
+                nucleus_client::Value::Int(v) => *v,
+                v => panic!("{v:?}"),
+            })
+            .collect()
+    };
+    let there = ids(&mut c);
+    let lost: Vec<_> = answered.iter().filter(|id| !there.contains(id)).collect();
+    assert!(
+        lost.is_empty(),
+        "{} of {} answered commits lost: {:?}",
+        lost.len(),
+        answered.len(),
+        &lost[..lost.len().min(10)]
+    );
+    // Writes there (each waiting for the other replica, which follows it).
+    c.execute("INSERT INTO t VALUES (1, 0)", &[]).unwrap();
+    until("the other replica following the new primary", &|| {
+        connect(other)
+            .ok()
+            .and_then(|mut o| o.rows("SELECT count(*) FROM t WHERE id = 1", &[]).ok())
+            .is_some_and(|r| matches!(r[0][0], nucleus_client::Value::Int(1)))
+    });
+    drop(members);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_cluster_seen_whole_and_by_its_checks() {
     struct Kill(std::process::Child);
