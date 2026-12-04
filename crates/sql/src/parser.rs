@@ -3257,6 +3257,33 @@ impl<'a> Parser<'a> {
             };
             return Ok(Statement::AlterTable { table, change });
         }
+        let unsplit = self.eat_kw("unsplit");
+        if unsplit || self.eat_kw("split") {
+            let rows = if unsplit && self.eat_kw("all") {
+                Vec::new()
+            } else {
+                self.expect_kw("at")?;
+                self.expect_kw("values")?;
+                let mut rows = Vec::new();
+                loop {
+                    self.expect_op("(")?;
+                    let mut row = vec![self.expr()?];
+                    while self.eat_op(",") {
+                        row.push(self.expr()?);
+                    }
+                    self.expect_op(")")?;
+                    rows.push(row);
+                    if !self.eat_op(",") {
+                        break;
+                    }
+                }
+                rows
+            };
+            return Ok(Statement::AlterTable {
+                table,
+                change: TableChange::SplitAt { rows, unsplit },
+            });
+        }
         for (words, enable, force) in [
             (
                 &["enable", "row", "level", "security"][..],

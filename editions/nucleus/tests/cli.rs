@@ -2223,6 +2223,84 @@ fn a_stop_request_checkpoints() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A server cut into ranges (`--ranges`, PLAN.md §M18 S2): `SPLIT AT`
+/// and `nc_catalog.ranges` over the network, the ranges kept across a
+/// restart; without `--ranges`, `SPLIT AT` refused.
+#[test]
+fn a_server_cut_into_ranges() {
+    use std::io::BufRead;
+    let dir = temp_dir("ranges");
+    let d = dir.to_str().unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let start = |ranges: bool| {
+        let mut args = vec!["server", d, "--listen", "127.0.0.1:0"];
+        if ranges {
+            args.push("--ranges");
+        }
+        let mut server = Kill(
+            Command::new(env!("CARGO_BIN_EXE_nucleus"))
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut r = std::io::BufReader::new(server.0.stderr.take().unwrap());
+        loop {
+            let mut line = String::new();
+            assert_ne!(r.read_line(&mut line).unwrap(), 0);
+            if line.contains(" listening on ") {
+                let addr = line
+                    .split_whitespace()
+                    .find(|w| w.starts_with("127.0.0.1:"))
+                    .unwrap()
+                    .to_string();
+                return (server, addr);
+            }
+        }
+    };
+    let sql = |addr: &str, q: &str| {
+        let (ok, out) = ncsql(&["-h", addr, "-c", q], "");
+        (ok, out)
+    };
+    let (server, addr) = start(true);
+    let (ok, out) = ncsql(
+        &["-h", &addr],
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT);\n\
+         INSERT INTO t SELECT i, 'v' || i FROM generate_series(1, 1000) i;\n\
+         ALTER TABLE t SPLIT AT VALUES (250), (500), (750);\n",
+    );
+    assert!(ok, "{out}");
+    let sticky = "SELECT count(*) FROM nc_catalog.ranges WHERE table_name = 't' AND sticky";
+    let (ok, out) = sql(&addr, sticky);
+    assert!(ok && out.contains(" 3"), "{out}");
+    let (ok, out) = sql(
+        &addr,
+        "SELECT count(*), sum(id) FROM t WHERE id BETWEEN 200 AND 800",
+    );
+    assert!(ok && out.contains("601") && out.contains("300500"), "{out}");
+    drop(server);
+    // Restarted: the ranges are its records'.
+    let (server, addr) = start(true);
+    let (ok, out) = sql(&addr, sticky);
+    assert!(ok && out.contains(" 3"), "{out}");
+    drop(server);
+    // Not cut into ranges: refused, the view empty.
+    let (server, addr) = start(false);
+    let (ok, out) = sql(&addr, "ALTER TABLE t SPLIT AT VALUES (100)");
+    assert!(!ok && out.contains("not cut into ranges"), "{out}");
+    let (ok, out) = sql(&addr, "SELECT count(*) FROM nc_catalog.ranges");
+    assert!(ok && out.contains(" 0"), "{out}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cluster managed (PLAN.md §M17.5 R6): a primary, a replica and a
 /// witness as processes; the checks a load balancer polls, the
 /// replication's metrics, `nucleus cluster status` from any member,

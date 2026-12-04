@@ -2254,6 +2254,16 @@ pub struct Remember {
 pub enum TableChange {
     /// `RENAME TO name`.
     Rename(String),
+    /// `SPLIT AT VALUES (…), …` — ranges made to start at these primary
+    /// key values (a prefix of the key may be given), kept from merges —
+    /// or `UNSPLIT AT VALUES …` / `UNSPLIT ALL`: those starts given back
+    /// to the merges (PLAN.md §M18; CockroachDB's statements).
+    SplitAt {
+        /// The key values, a row each; empty with `UNSPLIT ALL`.
+        rows: Vec<Vec<Expr>>,
+        /// `UNSPLIT`.
+        unsplit: bool,
+    },
     /// `RENAME [COLUMN] a TO b`.
     RenameColumn {
         /// The column.

@@ -653,6 +653,74 @@ pub trait Kv: Send + Sync {
         let _ = needles;
         Ok(None)
     }
+
+    /// The ranges its keyspace is cut into, in key order (PLAN.md §M18);
+    /// `None` (the default): it is not cut into ranges.
+    fn ranges(&self) -> Result<Option<Vec<RangeInfo>>> {
+        Ok(None)
+    }
+
+    /// Makes a range start at `at`, kept from merges (`ALTER TABLE …
+    /// SPLIT AT`): whether a range was split there (`false`: one started
+    /// there, now kept).  The default: an error, the store not being cut
+    /// into ranges.
+    fn split_range(&self, at: &[u8]) -> Result<bool> {
+        let _ = at;
+        Err(no_ranges())
+    }
+
+    /// Lets merges take the start of the range beginning at `at` again
+    /// (`UNSPLIT AT`): whether one began there kept.  The default: an
+    /// error, the store not being cut into ranges.
+    fn unsplit_range(&self, at: &[u8]) -> Result<bool> {
+        let _ = at;
+        Err(no_ranges())
+    }
+}
+
+/// A range of a store cut into ranges ([`Kv::ranges`], PLAN.md §M18).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeInfo {
+    /// Its id.
+    pub id: u64,
+    /// Its first key.
+    pub start: Vec<u8>,
+    /// The key after its last (`None`: none).
+    pub end: Option<Vec<u8>>,
+    /// Raised by each split and merge of it.
+    pub generation: u64,
+    /// Its start was set by hand (`SPLIT AT`).
+    pub sticky: bool,
+    /// Its start is a boundary no merge takes away (a route's).
+    pub forced: bool,
+}
+
+/// How the layer above lays out its keys, for a store cut into ranges
+/// (PLAN.md §M18 S2; principle 12: the SQL layer registers its forms):
+/// where a range may end.
+pub trait KeyLayout: Send + Sync {
+    /// The start of the *unit* holding `key` — keys kept in one range,
+    /// as a row's long values' chunks or a column segment's columns —
+    /// read in `txn`: a range may start there and not inside.  `key`
+    /// itself when it is no unit's inside.
+    fn unit_start(&self, txn: &dyn KvTxn, key: &[u8]) -> Result<Vec<u8>>;
+
+    /// The keys after `start` and before `end` (`None`: none) where a
+    /// range should end — the starts of what the layer above keeps
+    /// apart, as tables — each with whether no merge may take it away
+    /// (a partition's), in key order.
+    fn boundaries(
+        &self,
+        txn: &dyn KvTxn,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, bool)>>;
+}
+
+fn no_ranges() -> Error {
+    Error::Storage(
+        "this database is not cut into ranges (a server started with --ranges is)".into(),
+    )
 }
 
 /// What [`Kv::scrub`] did.

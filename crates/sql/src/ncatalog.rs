@@ -198,6 +198,18 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
     ),
     ("branches", &[("name", T), ("parent", T), ("current", B)]),
     (
+        "ranges",
+        &[
+            ("range_id", I),
+            ("start_key", DataType::Bytea),
+            ("end_key", DataType::Bytea),
+            ("generation", I),
+            ("sticky", B),
+            ("forced", B),
+            ("table_name", T),
+        ],
+    ),
+    (
         "migrations",
         &[
             ("version", I),
@@ -984,6 +996,30 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     d.table.map_or(Value::Null, text),
                     text(d.sql),
                 ]);
+            }
+        }
+        "ranges" => {
+            // The ranges the database's store is cut into (PLAN.md §M18):
+            // none when it is not; each with the table its start lies in.
+            if let Some(kv) = crate::datetime::current_kv()
+                && let Some(ranges) = kv.ranges()?
+            {
+                let prefix = |t: &Table| t.data_prefix();
+                for r in ranges {
+                    let table = tables
+                        .iter()
+                        .find(|t| r.start.starts_with(&prefix(t)))
+                        .map_or(Value::Null, |t| text(t.name.clone()));
+                    out.push(vec![
+                        Value::Int(i64::try_from(r.id).unwrap_or(i64::MAX)),
+                        Value::Bytea(r.start.into()),
+                        r.end.map_or(Value::Null, |e| Value::Bytea(e.into())),
+                        Value::Int(i64::try_from(r.generation).unwrap_or(i64::MAX)),
+                        Value::Bool(r.sticky),
+                        Value::Bool(r.forced),
+                        table,
+                    ]);
+                }
             }
         }
         "branches" => {

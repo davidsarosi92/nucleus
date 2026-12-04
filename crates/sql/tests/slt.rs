@@ -63,12 +63,19 @@ fn sqllogictest_scripts_on_lsm_tables() {
 fn sqllogictest_scripts_on_changing_ranges() {
     let made = std::cell::RefCell::new(Vec::new());
     run_scripts(None, false, None, |i| {
-        let r = Arc::new(nucleus_range::Ranged::with_chaos(db(), i, 300, 100).unwrap());
+        let r = Arc::new(
+            nucleus_range::Ranged::with_chaos(db(), i, 300, 100)
+                .map(|r| r.with_layout(nucleus_sql::ranges::layout()))
+                .unwrap(),
+        );
         made.borrow_mut()
             .push((Arc::clone(r.store()), Arc::clone(r.router())));
         r
     });
     let (splits, merges, refused) = made.borrow().iter().fold((0, 0, 0), |a, (s, r)| {
+        // The records as memory holds them, no range starting inside a
+        // unit (a row's chunks, a segment's columns).
+        s.check().unwrap();
         let (x, y) = s.made();
         (a.0 + x, a.1 + y, a.2 + r.refused())
     });

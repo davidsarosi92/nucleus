@@ -27,8 +27,12 @@ pub struct Descriptor {
     /// Raised by each split and merge (TiKV's epoch `version`): a request
     /// cut for another generation is refused.
     pub generation: u64,
-    /// Its start was set by hand (`SPLIT AT`): no merge takes it away.
+    /// Its start was set by hand (`SPLIT AT`): no merge takes it away
+    /// unless forced.
     pub sticky: bool,
+    /// Its start is a boundary no merge takes away (a route's: one engine
+    /// a range).
+    pub forced: bool,
 }
 
 /// The descriptor format's version.
@@ -43,6 +47,7 @@ impl Descriptor {
             end: None,
             generation,
             sticky: false,
+            forced: false,
         }
     }
 
@@ -64,12 +69,13 @@ impl Descriptor {
         k
     }
 
-    /// Its record: version, id, generation, flags, start, end.
+    /// Its record: version, id, generation, flags (1 sticky, 2 forced),
+    /// start, end.
     pub fn encode(&self) -> Vec<u8> {
         let mut v = vec![VERSION];
         v.extend_from_slice(&self.id.to_be_bytes());
         v.extend_from_slice(&self.generation.to_be_bytes());
-        v.push(u8::from(self.sticky));
+        v.push(u8::from(self.sticky) | u8::from(self.forced) << 1);
         put_bytes(&mut v, &self.start);
         match &self.end {
             None => v.push(0),
@@ -93,11 +99,11 @@ impl Descriptor {
         };
         let id = u64_of(&mut r).ok_or_else(bad)?;
         let generation = u64_of(&mut r).ok_or_else(bad)?;
-        let sticky = match take(&mut r, 1).ok_or_else(bad)?[0] {
-            0 => false,
-            1 => true,
-            _ => return Err(bad()),
-        };
+        let flags = take(&mut r, 1).ok_or_else(bad)?[0];
+        if flags > 3 {
+            return Err(bad());
+        }
+        let (sticky, forced) = (flags & 1 != 0, flags & 2 != 0);
         let start = take_bytes(&mut r).ok_or_else(bad)?;
         let end = match take(&mut r, 1).ok_or_else(bad)?[0] {
             0 => None,
@@ -113,6 +119,7 @@ impl Descriptor {
             end,
             generation,
             sticky,
+            forced,
         })
     }
 }
@@ -171,6 +178,15 @@ mod tests {
                 end: Some(b"m\x00".to_vec()),
                 generation: 9,
                 sticky: true,
+                forced: false,
+            },
+            Descriptor {
+                id: 8,
+                start: b"b".to_vec(),
+                end: None,
+                generation: 2,
+                sticky: false,
+                forced: true,
             },
         ] {
             let v = d.encode();

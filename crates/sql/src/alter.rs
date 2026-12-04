@@ -58,6 +58,7 @@ pub(crate) fn alter_table(
         _ => {}
     }
     match change {
+        TableChange::SplitAt { rows, unsplit } => split_at(txn, reg, table, rows, *unsplit),
         TableChange::Rename(to) => {
             rename_table(txn, reg, table, to)?;
             // The sequences its columns own follow.
@@ -98,6 +99,76 @@ pub(crate) fn alter_table(
             Ok(())
         }
     }
+}
+
+/// `ALTER TABLE table SPLIT AT VALUES rows` (or `UNSPLIT`, `UNSPLIT ALL`
+/// with no rows): the ranges of the database's store made to start at
+/// each row's key — the table's primary index prefix and the values'
+/// key encoding, a prefix of the key allowed, so a split falls between
+/// rows — kept from merges, or given back to them (PLAN.md §M18).  Not
+/// part of the transaction: done as the statement runs, as a branch is
+/// made.
+fn split_at(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    table: &str,
+    rows: &[Vec<crate::ast::Expr>],
+    unsplit: bool,
+) -> Result<()> {
+    let t = catalog::table(&*txn, table)?;
+    if t.partition_by.is_some() {
+        return Err(Error::wrong_object_type(format!(
+            "\"{table}\" is partitioned: its partitions are tables of their own, each split on its own"
+        )));
+    }
+    let Some(kv) = crate::datetime::current_kv() else {
+        return Err(Error::prerequisite("no database to split"));
+    };
+    let Some(ranges) = kv.ranges()? else {
+        return Err(Error::feature(
+            "this database is not cut into ranges (a server started with --ranges is)",
+        ));
+    };
+    let mut keys = Vec::new();
+    if rows.is_empty() {
+        // `UNSPLIT ALL`: every range starting inside the table.
+        let prefix = t.data_prefix();
+        let end = nucleus_kv::prefix_end(&prefix);
+        for r in ranges {
+            if r.sticky
+                && r.start.as_slice() > prefix.as_slice()
+                && end.as_deref().is_none_or(|e| r.start.as_slice() < e)
+            {
+                keys.push(r.start);
+            }
+        }
+    }
+    for row in rows {
+        if row.len() > t.primary_key.len() {
+            return Err(Error::invalid_parameter(format!(
+                "\"{table}\"'s primary key has {} columns; {} values given",
+                t.primary_key.len(),
+                row.len()
+            )));
+        }
+        let mut values = Vec::with_capacity(row.len());
+        for (e, &col) in row.iter().zip(&t.primary_key) {
+            let (bound, _) =
+                crate::binder::Binder::new(&*txn, reg).expr(e, &crate::binder::Scope::default())?;
+            let ctx = Ctx::new(&*txn, reg, &[]);
+            let v = bound.eval(&crate::exec::env(&[], &ctx, None))?;
+            values.push(crate::dml::assign(&*txn, v, &t, col)?);
+        }
+        keys.push(catalog::row_key(&t, &values));
+    }
+    for k in keys {
+        if unsplit {
+            kv.unsplit_range(&k)?;
+        } else {
+            kv.split_range(&k)?;
+        }
+    }
+    Ok(())
 }
 
 /// The tables a column change applies to: a partitioned table's

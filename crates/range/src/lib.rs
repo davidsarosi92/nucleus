@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use nucleus_kv::{
-    Branch, Chunk, Fill, Kv, KvChunks, KvIter, KvRead, KvTxn, Result, Scratch, Timestamp,
-    TxnOptions, WriteWatch,
+    Branch, Chunk, Fill, KeyLayout, Kv, KvChunks, KvIter, KvRead, KvTxn, RangeInfo, Result,
+    Scratch, Timestamp, TxnOptions, WriteWatch,
 };
 use nucleus_platform::{Rng, SplitMix64};
 
@@ -143,16 +143,20 @@ pub struct Ranged {
     inner: Arc<dyn Kv>,
     router: Arc<Router>,
     chaos: Option<Arc<Mutex<Chaos>>>,
+    layout: Option<Arc<dyn KeyLayout>>,
 }
 
 impl Ranged {
     /// `kv` cut into ranges: its branch's ranges, as its records hold them.
     pub fn new(kv: Arc<dyn Kv>) -> Result<Self> {
         let store = store_of(&kv)?;
+        // A layout given to another handle on the branch holds here too.
+        let layout = store.layout();
         Ok(Self {
             inner: kv,
             router: Arc::new(Router::new(store)),
             chaos: None,
+            layout,
         })
     }
 
@@ -169,6 +173,15 @@ impl Ranged {
         Ok(r)
     }
 
+    /// Where its ranges may end, as the layer above lays out its keys
+    /// (the SQL layer's: `nucleus_sql::ranges::layout()`) — for its
+    /// branch's ranges and the branches reached through it.
+    pub fn with_layout(mut self, layout: Arc<dyn KeyLayout>) -> Self {
+        self.store().set_layout(Arc::clone(&layout));
+        self.layout = Some(layout);
+        self
+    }
+
     /// Its ranges' authority.
     pub fn store(&self) -> &Arc<RangeStore> {
         &self.router.store
@@ -182,6 +195,9 @@ impl Ranged {
     fn wrap(&self, kv: Arc<dyn Kv>) -> Result<Arc<dyn Kv>> {
         let mut r = Self::new(kv)?;
         r.chaos.clone_from(&self.chaos);
+        if let Some(l) = &self.layout {
+            r = r.with_layout(Arc::clone(l));
+        }
         Ok(Arc::new(r))
     }
 
@@ -330,6 +346,34 @@ impl Kv for Ranged {
     }
     fn find_bytes(&self, needles: &[Vec<u8>]) -> Result<Option<u64>> {
         self.inner.find_bytes(needles)
+    }
+    fn ranges(&self) -> Result<Option<Vec<RangeInfo>>> {
+        Ok(Some(
+            self.store()
+                .ranges()
+                .iter()
+                .map(|d| RangeInfo {
+                    id: d.id,
+                    start: d.start.clone(),
+                    end: d.end.clone(),
+                    generation: d.generation,
+                    sticky: d.sticky,
+                    forced: d.forced,
+                })
+                .collect(),
+        ))
+    }
+    fn split_range(&self, at: &[u8]) -> Result<bool> {
+        if at.is_empty() || at.starts_with(desc::PREFIX) {
+            return Err(nucleus_kv::Error::Storage(
+                "a range may not start there: the first range's start, or the ranges' own records"
+                    .into(),
+            ));
+        }
+        Ok(self.store().split(at, true)?.is_some())
+    }
+    fn unsplit_range(&self, at: &[u8]) -> Result<bool> {
+        self.store().unsplit(at)
     }
 }
 
@@ -739,7 +783,16 @@ impl KvTxn for RangedTxn {
     }
 
     fn add_engine(&mut self, start: &[u8], end: &[u8], kind: &str) -> Result<bool> {
-        self.inner.add_engine(start, end, kind)
+        let added = self.inner.add_engine(start, end, kind)?;
+        // One engine a range (§M19's snapshot of a range reads one): the
+        // route's ends are boundaries no merge takes away — made now, as
+        // the route is, whatever becomes of this transaction.
+        let store = &self.router.store;
+        if added && !store.is_replica() {
+            store.split_forced(start)?;
+            store.split_forced(end)?;
+        }
+        Ok(added)
     }
 
     fn reads_snapshot(&self) -> bool {

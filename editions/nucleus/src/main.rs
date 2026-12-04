@@ -87,7 +87,7 @@ usage:
                      [--trusted-proxy <cidr> …] [--max-connections <n>] [--insecure]
                      [--sync ordered|full] [--wal minimal|full] [--cache <size>]
                      [--index-cache <size>] [--secrets-key <file>] [--subject-keys <file>]
-                     [--history <duration>] [--backup-key <file>]
+                     [--history <duration>] [--ranges] [--backup-key <file>]
                      [--root-key <file> | --root-key-env <var> | --root-passphrase-env <var>
                       | --root-kms <scheme>:<key>]
                      [--old-key-files remove|keep|manual] [--encrypt-backups yes|no]
@@ -185,7 +185,11 @@ usage:
                                     SUBJECT (default <dir>.subject-keys); --history keeps every
                                     snapshot of that long ago readable (7d,
                                     12h, '30 minutes'; AS OF TIMESTAMP;
-                                    default none); --backup-to backs up
+                                    default none); --ranges cuts the
+                                    keyspace into ranges (ALTER TABLE …
+                                    SPLIT AT, nc_catalog.ranges; the
+                                    distributed layer's first step);
+                                    --backup-to backs up
                                     each --backup-every (1d, 6h) to a
                                     repository (BACKUP TO's), each
                                     --backup-full-every-th backup (default

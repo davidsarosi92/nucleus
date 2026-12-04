@@ -19,6 +19,7 @@ path = "src/ncsql.rs"
 nucleus-platform.workspace = true
 nucleus-crypto.workspace = true
 nucleus-kv.workspace = true
+nucleus-range.workspace = true
 nucleus-sql.workspace = true
 nucleus-server.workspace = true
 nucleus-client.workspace = true

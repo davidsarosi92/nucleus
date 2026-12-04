@@ -208,3 +208,114 @@ fn reads_through_changing_ranges_are_the_stores() {
         }
     });
 }
+
+/// Step `i` of a crash workload, decided by the seed alone: a write, a
+/// split, a merge or an unsplit.
+fn crash_step(r: &Ranged, rng: &SplitMix64) -> nucleus_kv::Result<()> {
+    let at = key(rng.below(64));
+    match rng.below(6) {
+        0 | 1 => {
+            let mut t = r.begin(TxnOptions::default())?;
+            for _ in 0..3 {
+                t.put(&key(rng.below(64)), &rng.next_u64().to_be_bytes())?;
+            }
+            t.commit()?;
+        }
+        2 | 3 => {
+            r.store().split(&at, rng.below(3) == 0)?;
+        }
+        4 => {
+            r.store().merge(&at, rng.below(2) == 0)?;
+        }
+        _ => {
+            r.store().unsplit(&at)?;
+        }
+    }
+    Ok(())
+}
+
+/// The ranges and the user's keys.
+fn crash_state(r: &Ranged) -> String {
+    let t = r.begin(TxnOptions::read_only()).unwrap();
+    format!(
+        "{:?}\n{:?}",
+        r.store().ranges(),
+        user(all(t.as_ref(), Bound::Unbounded, Bound::Unbounded))
+    )
+}
+
+/// Runs the workload until it ends or the file system crashes: the
+/// state after each step if `record`, the steps done, whether the crash
+/// hit inside one.
+fn crash_workload(p: &Arc<SimPlatform>, seed: u64, record: bool) -> (Vec<String>, usize, bool) {
+    const STEPS: usize = 50;
+    let rng = SplitMix64::new(seed);
+    let Ok(db) = Database::open_on(Arc::clone(p) as _, Path::new("/db"), crash_options()) else {
+        return (Vec::new(), 0, false);
+    };
+    let Ok(r) = Ranged::new(Arc::new(db.clone())) else {
+        return (Vec::new(), 0, false);
+    };
+    let mut states = Vec::new();
+    if record {
+        states.push(crash_state(&r));
+    }
+    for i in 0..STEPS {
+        let _ = crash_step(&r, &rng);
+        if p.sim_fs().crash_count() > 0 {
+            return (states, i, true);
+        }
+        if record {
+            states.push(crash_state(&r));
+        }
+        if i % 7 == 6 && db.checkpoint().is_err() {
+            return (states, i + 1, false);
+        }
+    }
+    (states, STEPS, false)
+}
+
+fn crash_options() -> Options {
+    Options {
+        checkpoint_wal_bytes: 8 << 10,
+        wal_segment_bytes: 4 << 10,
+        ..Options::default()
+    }
+}
+
+/// A crash at any I/O operation of splits, merges and writes: reopened,
+/// the ranges cover the keys and are those some step left, with its data
+/// (a split or a merge is one transaction over the records).
+#[test]
+fn splits_and_merges_survive_a_crash_at_any_io_point() {
+    use nucleus_platform::sim::{CrashMode, Faults};
+    for mode in [CrashMode::DropUnsynced, CrashMode::Torn] {
+        nucleus_platform::harness::run("ranges crash", 2, |seed| {
+            let dry = Arc::new(SimPlatform::new(seed));
+            let (states, done, _) = crash_workload(&dry, seed, true);
+            assert_eq!(done, 50);
+            let total = dry.sim_fs().op_count();
+            let stride = (total / 600).max(1);
+            for n in (1..=total).step_by(stride as usize) {
+                let p = Arc::new(SimPlatform::new(seed));
+                p.sim_fs().set_faults(Faults {
+                    crash_mode: mode,
+                    ..Faults::default()
+                });
+                p.sim_fs().crash_after_ops(n);
+                let (_, done, in_step) = crash_workload(&p, seed, false);
+                assert_eq!(p.sim_fs().crash_count(), 1, "op {n} of {total}");
+                let ctx = format!("seed {seed:#x}, {mode:?} crash at op {n} (step {done})");
+                let db = Database::open_on(Arc::clone(&p) as _, Path::new("/db"), crash_options())
+                    .unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
+                let r = Ranged::new(Arc::new(db)).unwrap_or_else(|e| panic!("{ctx}: ranges: {e}"));
+                let got = crash_state(&r);
+                let ok = got == states[done] || (in_step && states.get(done + 1) == Some(&got));
+                assert!(ok, "{ctx}: a state no step left:\n{got}");
+                // And it goes on splitting.
+                r.store().split(b"k0031x", false).unwrap();
+                r.store().check().unwrap();
+            }
+        });
+    }
+}

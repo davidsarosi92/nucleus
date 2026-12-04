@@ -54,6 +54,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut wal_minimal = true;
     let mut cache_bytes = None;
     let mut history_time = std::time::Duration::ZERO;
+    let mut ranges = false;
     let mut secrets_key = None::<String>;
     let mut subject_keys = None::<String>;
     let mut key_options = crate::keys::KeyOptions::default();
@@ -137,6 +138,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let v = rest.next().ok_or("--cache needs a size")?;
                 cache_bytes = Some(nucleus_sql::dbsettings::memory(v).map_err(|e| e.message)?);
             }
+            "--ranges" => ranges = true,
             "--history" => {
                 let v = rest.next().ok_or("--history needs a duration")?;
                 let us = nucleus_sql::dbsettings::duration(v).map_err(|e| e.message)?;
@@ -762,6 +764,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // The handle a stop request checkpoints (issue #17).
     let to_stop = db.clone();
     let kv: Arc<dyn Kv> = Arc::new(db);
+    // The keyspace cut into ranges (PLAN.md §M18): every read and write
+    // routed.
+    let kv: Arc<dyn Kv> = if ranges {
+        Arc::new(
+            nucleus_range::Ranged::new(kv)
+                .map_err(|e| e.to_string())?
+                .with_layout(nucleus_sql::ranges::layout()),
+        )
+    } else {
+        kv
+    };
     // The key hierarchy (PLAN.md §M14.30 K1): the keyring, the secrets'
     // key in it.
     crate::keys::install(

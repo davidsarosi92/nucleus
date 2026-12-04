@@ -8,7 +8,7 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use nucleus_kv::{Error, Kv, KvTxn, Result, TxnOptions, prefix_end};
+use nucleus_kv::{Error, KeyLayout, Kv, KvTxn, Result, TxnOptions, prefix_end};
 
 use crate::desc::{self, Descriptor};
 
@@ -54,6 +54,8 @@ pub struct RangeStore {
     changing: Mutex<()>,
     /// Splits and merges made since it opened.
     made: [AtomicU64; 2],
+    /// Where a range may end, as the layer above says (none: anywhere).
+    layout: RwLock<Option<Arc<dyn KeyLayout>>>,
 }
 
 /// A request's range, refused: the range holding its key now.
@@ -97,7 +99,21 @@ impl RangeStore {
             map: RwLock::new(map),
             changing: Mutex::new(()),
             made: [AtomicU64::new(0), AtomicU64::new(0)],
+            layout: RwLock::new(None),
         })
+    }
+
+    /// Where a range may end from now on: splits round down to a unit's
+    /// start, merges keep the layout's forced boundaries.
+    pub fn set_layout(&self, layout: Arc<dyn KeyLayout>) {
+        *self.layout.write().unwrap_or_else(|e| e.into_inner()) = Some(layout);
+    }
+
+    pub(crate) fn layout(&self) -> Option<Arc<dyn KeyLayout>> {
+        self.layout
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Whether its database is a replica, which writes no records.
@@ -137,20 +153,52 @@ impl RangeStore {
         }
     }
 
-    /// Splits the range holding `at` there: the left keeps its id, the
-    /// right takes a new one, both a generation on.  `sticky`: set by hand.
-    /// The two ranges; `None` when `at` already starts a range.
+    /// Splits the range holding `at` there — at the start of the unit
+    /// holding `at`, with a layout — the left keeping its id, the right
+    /// taking a new one, both a generation on.  `sticky`: set by hand.
+    /// The two ranges; `None` when a range starts there already (made
+    /// sticky if asked).
     pub fn split(
         &self,
         at: &[u8],
         sticky: bool,
     ) -> Result<Option<(Arc<Descriptor>, Arc<Descriptor>)>> {
+        self.cut(at, sticky, false)
+    }
+
+    /// Makes a range start at `at` that no merge takes away (a route's
+    /// boundary): a split there, or the range starting there marked.
+    pub fn split_forced(&self, at: &[u8]) -> Result<()> {
+        self.cut(at, false, true).map(drop)
+    }
+
+    fn cut(
+        &self,
+        at: &[u8],
+        sticky: bool,
+        forced: bool,
+    ) -> Result<Option<(Arc<Descriptor>, Arc<Descriptor>)>> {
         let _one = lock(&self.changing);
+        let mut t = self.kv.begin(TxnOptions::default())?;
+        let rounded;
+        let at = match self.layout() {
+            Some(l) if !forced => {
+                rounded = l.unit_start(t.as_ref(), at)?;
+                rounded.as_slice()
+            }
+            _ => at,
+        };
+        if at.is_empty() || at.starts_with(desc::PREFIX) {
+            t.rollback();
+            return Ok(None);
+        }
         let old = self.holding(at);
         if old.start.as_slice() == at {
-            if sticky && !old.sticky {
+            t.rollback();
+            if (sticky && !old.sticky) || (forced && !old.forced) {
                 let d = Descriptor {
-                    sticky: true,
+                    sticky: old.sticky || sticky,
+                    forced: old.forced || forced,
                     ..(*old).clone()
                 };
                 self.write(&[], &[&d])?;
@@ -159,7 +207,6 @@ impl RangeStore {
             }
             return Ok(None);
         }
-        let mut t = self.kv.begin(TxnOptions::default())?;
         let id = next_id(t.as_mut())?;
         let left = Descriptor {
             id: old.id,
@@ -167,6 +214,7 @@ impl RangeStore {
             end: Some(at.to_vec()),
             generation: old.generation + 1,
             sticky: old.sticky,
+            forced: old.forced,
         };
         let right = Descriptor {
             id,
@@ -174,6 +222,7 @@ impl RangeStore {
             end: old.end.clone(),
             generation: old.generation + 1,
             sticky,
+            forced,
         };
         t.put(&left.meta_key(), &left.encode())?;
         // The right's record replaces the old one (the same end key).
@@ -190,8 +239,9 @@ impl RangeStore {
 
     /// Merges the range holding `key` with the one after it — the left
     /// consumes the right (CockroachDB's merge), keeping its id, a
-    /// generation past both.  `None`: it is the last range, or the next
-    /// one was split there by hand and `force` is not set.
+    /// generation past both.  `None`: it is the last range, the next one's
+    /// start is forced (a route's, or the layout's), or it was split there
+    /// by hand and `force` is not set.
     pub fn merge(&self, key: &[u8], force: bool) -> Result<Option<Arc<Descriptor>>> {
         let _one = lock(&self.changing);
         let left = self.holding(key);
@@ -199,7 +249,16 @@ impl RangeStore {
             return Ok(None);
         };
         let right = self.holding(&end);
-        if right.sticky && !force {
+        if right.forced || (right.sticky && !force) {
+            return Ok(None);
+        }
+        let mut t = self.kv.begin(TxnOptions::default())?;
+        if let Some(l) = self.layout()
+            && l.boundaries(t.as_ref(), &left.start, right.end.as_deref())?
+                .iter()
+                .any(|(k, forced)| *forced && *k == right.start)
+        {
+            t.rollback();
             return Ok(None);
         }
         let merged = Descriptor {
@@ -208,8 +267,8 @@ impl RangeStore {
             end: right.end.clone(),
             generation: left.generation.max(right.generation) + 1,
             sticky: left.sticky,
+            forced: left.forced,
         };
-        let mut t = self.kv.begin(TxnOptions::default())?;
         t.delete(&left.meta_key())?;
         t.put(&merged.meta_key(), &merged.encode())?;
         t.commit()?;
@@ -220,6 +279,24 @@ impl RangeStore {
         m.insert(Arc::clone(&merged));
         self.made[1].fetch_add(1, Ordering::Relaxed);
         Ok(Some(merged))
+    }
+
+    /// Lets merges take the start of the range beginning at `at` again:
+    /// whether one began there, sticky.
+    pub fn unsplit(&self, at: &[u8]) -> Result<bool> {
+        let _one = lock(&self.changing);
+        let d = self.holding(at);
+        if d.start.as_slice() != at || !d.sticky {
+            return Ok(false);
+        }
+        let d = Descriptor {
+            sticky: false,
+            ..(*d).clone()
+        };
+        self.write(&[], &[&d])?;
+        let mut m = self.map.write().unwrap_or_else(|e| e.into_inner());
+        m.insert(Arc::new(d));
+        Ok(true)
     }
 
     fn write(&self, delete: &[&Descriptor], put: &[&Descriptor]) -> Result<()> {
@@ -244,6 +321,22 @@ impl RangeStore {
             return Err(storage(format!(
                 "the ranges in memory differ from their records: {ours:?} against {theirs:?}"
             )));
+        }
+        // None starts inside a unit.
+        if let Some(l) = self.layout() {
+            let t = self.kv.begin(TxnOptions::read_only())?;
+            for d in &ours[1..] {
+                if d.forced {
+                    continue;
+                }
+                let s = l.unit_start(t.as_ref(), &d.start)?;
+                if s != d.start {
+                    return Err(storage(format!(
+                        "range {} starts inside a unit: at {:?}, the unit at {s:?}",
+                        d.id, d.start
+                    )));
+                }
+            }
         }
         Ok(())
     }

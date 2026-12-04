@@ -308,7 +308,7 @@ are marked ✅.
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
-| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges |
+| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
@@ -17604,6 +17604,44 @@ A distributed implementation of the KV contract.  F1/F2 code is unchanged.
     - Not yet: the ranged KV as a server option, `SPLIT AT`,
       `nc_catalog.ranges` (S2); parallel scans' workers read the store's
       snapshot directly (cut by range in §M22).
+
+    **S2 ✅ (2026-12-04).**  As built (DOCS §6.6):
+    - The KV contract gains `KeyLayout` — `unit_start(txn, key)`,
+      `boundaries(txn, start, end)` — the layer above's say on where a
+      range may end (principle 12: registered, here given to the ranged
+      store with `Ranged::with_layout`), and `Kv::ranges`,
+      `split_range`, `unsplit_range` (the local store: none, refused) so
+      SQL reaches the ranges without depending on `nucleus-range`.
+    - SQL's layout (`nucleus_sql::ranges`): units — a row's long values'
+      chunks, its primary key read with the table's key columns (the
+      chunk keys' tail is fixed, but a separator or a sampled key may be
+      cut short anywhere, so the key is decoded, not counted from the
+      end), and a column segment's columns; boundaries — tables' starts,
+      `01`, a partition's two ends forced.
+    - The descriptor's flags gain *forced* (format still version 1, never
+      released with one flag): a route's ends, made by the ranged store
+      when `add_engine` makes the route, and kept by every merge, as are
+      the layout's forced boundaries; a split rounds down to a unit's
+      start; `check()` refuses a range starting inside a unit.
+    - `ALTER TABLE … SPLIT AT VALUES …` / `UNSPLIT AT VALUES …` /
+      `UNSPLIT ALL` (CockroachDB's), `nc_catalog.ranges` (id, span,
+      generation, sticky, forced, the table its start lies in; size and
+      load come with S3/S4), `nucleus server --ranges`.
+    - Tests: SPLIT AT on a two-column key (a prefix given), sticky kept
+      from merges, `UNSPLIT`; a split at every key of a table of long
+      values and of a column table, each range start checked apart from
+      the layout (a row's whole key, a segment's id); a route's and a
+      partition's boundaries surviving forced merges; the sqllogictest
+      scripts through changing ranges with the layout, `check()` after
+      each (464 splits, 201 merges); a crash at every I/O point (all
+      ~160 of a 50-step workload, two crash modes) — reopened, the ranges
+      and data some step left; `--ranges` over the network and across a
+      restart.  Mutants killed: no rounding, merges past a forced
+      boundary, a split's records in two transactions.
+    - Not yet: splits choose a table's start over a key inside it — the
+      automatic splits' rule, S3's; `nc_split_range` / `nc_merge_range`
+      (the store's methods serve the tests); a replica's ranges follow the
+      primary's records only as loaded (§M19 replicates ranges each).
 
 **Done when:** every SQL and document suite passes through the ranged KV
 with ranges small enough to split each table many times; splits and

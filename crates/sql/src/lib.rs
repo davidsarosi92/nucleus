@@ -93,6 +93,7 @@ pub mod parallel;
 pub mod parser;
 pub mod partition;
 pub mod quantile;
+pub mod ranges;
 
 pub mod changefeed;
 pub mod plan;

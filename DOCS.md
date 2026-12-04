@@ -2047,8 +2047,8 @@ holds the range ending at `<end>` (`00 26 02 02` the last one) — keyed
 by end key, as CockroachDB's meta2 records and Bigtable's METADATA rows,
 so the first record after `01 <key>` names the range holding `key`.  A
 descriptor holds its id, start and end, a *generation* raised by every
-split and merge (TiKV's region epoch), and whether its start was set by
-hand (sticky).  A new database has one range, `[ , )`, id 1.  Being
+split and merge (TiKV's region epoch), and two flags: its start set by
+hand (*sticky*) or a boundary no merge takes away (*forced*).  A new database has one range, `[ , )`, id 1.  Being
 keys, the descriptors are copied with a branch (it begins with its
 parent's ranges and splits on its own) and by a backup, and replicated.
 
@@ -2087,6 +2087,46 @@ sqllogictest script also runs through it with **changing ranges**
 key the commit wrote, after a tenth a merge — 462 splits, 201 merges and
 585 parts refused and cut again over the scripts, every answer the
 same.
+
+**Where a range may end** (§M18 S2).  The layer above lays out its keys,
+so it says: a `KeyLayout` (KV contract; the SQL layer's is
+`nucleus_sql::ranges::layout()`, given with `Ranged::with_layout`) has
+`unit_start(txn, key)` — the start of the *unit* holding a key, keys
+never cut apart — and `boundaries(txn, start, end)` — where ranges
+should end, each forced or not.  SQL's units are a row's long values'
+chunks (`01 <table> FFFFFFFF <pk> …`: the primary key read with the
+table's key columns from the catalog) and a column segment's columns
+(`… FFFFFFFE <segment> …`); a row and an index entry are one key each.
+Its boundaries are each table's start and where the tables begin, a
+partition's start and end forced.  A split rounds down to a unit's
+start; a merge leaves a forced boundary — a descriptor's (a route's: the
+ranged store makes a table's route ends forced as `add_engine` makes the
+route, one engine a range) or the layout's — even when forced over a
+sticky one.  `check()` also finds a range starting inside a unit.
+
+**SQL.**  `ALTER TABLE t SPLIT AT VALUES (v, …), …` makes ranges start at
+those primary key values — a prefix of the key may be given, so a split
+falls between rows — kept from merges (sticky; CockroachDB's statement);
+`UNSPLIT AT VALUES …` gives them back to the merges, `UNSPLIT ALL` every
+sticky start inside the table.  Done as the statement runs, not with its
+transaction (as a branch is made); a partitioned table's partitions are
+split each on its own (`42809`); a database not cut into ranges refuses
+(`0A000`).  **`nc_catalog.ranges`** (`range_id`, `start_key`, `end_key`
+— `bytea`, the last one's end null —, `generation`, `sticky`, `forced`,
+`table_name` — the table its start lies in): empty when the database is
+not cut into ranges.  The KV contract carries it: `Kv::ranges()`,
+`split_range(at)`, `unsplit_range(at)` (the local store: none, refused).
+
+**The server**: `nucleus server --ranges` cuts its database into ranges
+(its branches too) with the SQL layer's layout; without it the store is
+the local one, unchanged.  A replica keeps its ranges in memory, as
+loaded.
+
+**Crashes.**  A crash at every I/O operation of a workload of writes,
+splits, merges and unsplits (dropped unsynced writes, torn writes):
+reopened, the ranges cover the keys and are those some step left, with
+that step's data — a split or a merge is one transaction (a mutant
+writing a split's two records in two is caught).
 
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
@@ -7330,6 +7370,7 @@ others.  Names: 1–63 ASCII letters, digits, `-`, `_`, `.` (quote one with
 `42P04`, none `3D000`; the main branch cannot be dropped (`0A000`), nor
 one with branches of its own (`2BP01`), nor the session's own (`55006`).
 **`nc_catalog.branches`** (`name`, `parent`, `current` — the session's).
+**`nc_catalog.ranges`**: the ranges the database is cut into (§6.6).
 A client names a branch as its database: the nucleus protocol's Hello
 (`nucleus` — a driver's default —, `main` or nothing: the main one;
 another unknown: `3D000`, after the login), PostgreSQL's `database`

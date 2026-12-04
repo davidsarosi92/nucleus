@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `nucleus server --ranges` cuts the database's keyspace into ranges,
+  the distributed layer's unit (PLAN.md §M18): `ALTER TABLE t SPLIT AT
+  VALUES (…)`, `UNSPLIT AT VALUES (…)`, `UNSPLIT ALL`, and
+  `nc_catalog.ranges`.  Ranges never cut a row's long values or a column
+  segment; a table on the LSM engine has ranges of its own.
 - A cluster's vote weighs the epoch of the candidate's last commit
   before its timestamp (Raft's election restriction whole, PLAN.md
   §M17.5): a former primary with commits past the fork no longer refuses
