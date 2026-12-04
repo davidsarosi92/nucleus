@@ -63,7 +63,7 @@ use nucleus_kv::{KvTxn, Result};
 pub use nucleus_range::Descriptor;
 
 use crate::codec::{Reader, Writer};
-use crate::kv::{Command, Key, Op, Out, Value};
+use crate::kv::{Command, Op, Out, Value};
 use crate::multi::GroupId;
 use crate::{Index, NodeId, Term};
 
@@ -76,24 +76,24 @@ pub const INIT_TERM: Term = 5;
 /// with `00`).
 const USER: u8 = 0x01;
 
-/// Client key `k` in the store.
-pub fn key(k: Key) -> Vec<u8> {
+/// Numbered client key `k` in the store (the simulator's keys).
+pub fn key(k: u64) -> Vec<u8> {
     let mut b = Vec::with_capacity(9);
     b.push(USER);
     b.extend_from_slice(&k.to_be_bytes());
     b
 }
 
-/// The client key stored as `b`.
-pub fn key_number(b: &[u8]) -> Option<Key> {
+/// The numbered client key stored as `b`.
+pub fn key_number(b: &[u8]) -> Option<u64> {
     match b {
         [USER, rest @ ..] => Some(u64::from_be_bytes(rest.try_into().ok()?)),
         _ => None,
     }
 }
 
-/// Range `id` of client keys `[start, end)`, of `generation`.
-pub fn desc(id: GroupId, start: Key, end: Option<Key>, generation: u64) -> Descriptor {
+/// Range `id` of numbered client keys `[start, end)`, of `generation`.
+pub fn desc(id: GroupId, start: u64, end: Option<u64>, generation: u64) -> Descriptor {
     Descriptor {
         id,
         start: key(start),
@@ -168,27 +168,17 @@ fn drop_local(t: &mut dyn KvTxn, id: GroupId) -> Result<()> {
     Ok(())
 }
 
-fn encode_session(seq: u64, out: Out) -> Vec<u8> {
+fn encode_session(seq: u64, out: &Out) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(seq);
-    match out {
-        Some(v) => {
-            w.u8(1);
-            w.u64(v);
-        }
-        None => w.u8(0),
-    }
+    Command::encode_out(&mut w, out);
     w.0
 }
 
 fn decode_session(v: &[u8]) -> Option<(u64, Out)> {
     let mut r = Reader::new(v);
     let seq = r.u64()?;
-    let out = match r.u8()? {
-        0 => None,
-        1 => Some(r.u64()?),
-        _ => return None,
-    };
+    let out = Command::decode_out(&mut r)?;
     r.done().then_some((seq, out))
 }
 
@@ -200,7 +190,7 @@ fn session(t: &dyn KvTxn, id: GroupId, client: u64) -> Result<Option<(u64, Out)>
         .transpose()
 }
 
-fn set_session(t: &mut dyn KvTxn, id: GroupId, client: u64, seq: u64, out: Out) -> Result<()> {
+fn set_session(t: &mut dyn KvTxn, id: GroupId, client: u64, seq: u64, out: &Out) -> Result<()> {
     t.put(&session_key(id, client), &encode_session(seq, out))
 }
 
@@ -219,10 +209,8 @@ fn sessions(t: &dyn KvTxn, id: GroupId) -> Result<Vec<(u64, u64, Out)>> {
 }
 
 /// The value of client key `k` in the store.
-pub fn get(t: &dyn KvTxn, k: Key) -> Result<Option<Value>> {
-    t.get(&key(k))?
-        .map(|v| u64_of(&v).ok_or_else(|| corrupt("value")))
-        .transpose()
+pub fn get(t: &dyn KvTxn, k: &[u8]) -> Result<Option<Value>> {
+    t.get(k)
 }
 
 /// A range's state machine on a node: its descriptor and whether frozen,
@@ -401,8 +389,8 @@ impl Range {
     }
 
     /// Whether it serves client key `k` now.
-    pub fn serves(&self, k: Key) -> bool {
-        !self.frozen && self.desc.contains(&key(k))
+    pub fn serves(&self, k: &[u8]) -> bool {
+        !self.frozen && self.desc.contains(k)
     }
 
     /// Its descriptor and whether frozen written.
@@ -448,8 +436,8 @@ impl Range {
                     seq: c.seq,
                 });
             }
-            let out = execute(t, c.op)?;
-            set_session(t, id, c.client, c.seq, out)?;
+            let out = execute(t, &c.op)?;
+            set_session(t, id, c.client, c.seq, &out)?;
             return Ok(Effect::Answer {
                 client: c.client,
                 seq: c.seq,
@@ -494,7 +482,7 @@ impl Range {
                 } else if load(t, right)?.is_none() {
                     create(t, &state, &voters, INIT_INDEX)?;
                     for (client, seq, out) in sessions(t, id)? {
-                        set_session(t, right, client, seq, out)?;
+                        set_session(t, right, client, seq, &out)?;
                     }
                 }
                 Ok(Effect::Split {
@@ -539,7 +527,7 @@ impl Range {
                 // it was answered).
                 for (client, seq, out) in sessions(t, right)? {
                     if session(t, id, client)?.is_none_or(|(s, _)| seq > s) {
-                        set_session(t, id, client, seq, out)?;
+                        set_session(t, id, client, seq, &out)?;
                     }
                 }
                 // Its member here gone, its keys the left's now.
@@ -554,20 +542,30 @@ impl Range {
 }
 
 /// A client's operation run on the store: its result.
-fn execute(t: &mut dyn KvTxn, op: Op) -> Result<Out> {
+fn execute(t: &mut dyn KvTxn, op: &Op) -> Result<Out> {
     Ok(match op {
-        Op::Put { key: k, value } => {
-            t.put(&key(k), &value.to_be_bytes())?;
+        Op::Put { key, value } => {
+            t.put(key, value)?;
             None
         }
-        Op::Cas { key: k, from, to } => {
-            let was = get(t, k)?;
-            if was == Some(from) {
-                t.put(&key(k), &to.to_be_bytes())?;
+        Op::Cas { key, from, to } => {
+            let was = t.get(key)?;
+            if was == *from {
+                match to {
+                    Some(v) => t.put(key, v)?,
+                    None => t.delete(key)?,
+                }
             }
             was
         }
-        Op::Get { key: k } => get(t, k)?,
+        Op::Delete { key } => {
+            let was = t.get(key)?;
+            if was.is_some() {
+                t.delete(key)?;
+            }
+            was
+        }
+        Op::Get { key } => t.get(key)?,
     })
 }
 
@@ -698,8 +696,8 @@ impl Image {
         for (k, v) in &self.pairs {
             t.put(k, v)?;
         }
-        for &(client, seq, out) in &self.sessions {
-            set_session(t, id, client, seq, out)?;
+        for (client, seq, out) in &self.sessions {
+            set_session(t, id, *client, *seq, out)?;
         }
         Ok(())
     }
@@ -717,9 +715,9 @@ impl Image {
             w.bytes(v);
         }
         w.u32(u32::try_from(self.sessions.len()).expect("fewer"));
-        for &(client, seq, out) in &self.sessions {
-            w.u64(client);
-            w.bytes(&encode_session(seq, out));
+        for (client, seq, out) in &self.sessions {
+            w.u64(*client);
+            w.bytes(&encode_session(*seq, out));
         }
     }
 
@@ -860,16 +858,29 @@ mod tests {
         e
     }
 
-    fn read(db: &Database, k: Key) -> Option<Value> {
-        get(db.begin(TxnOptions::read_only()).unwrap().as_ref(), k).unwrap()
+    fn read(db: &Database, k: u64) -> Option<u64> {
+        get(db.begin(TxnOptions::read_only()).unwrap().as_ref(), &key(k))
+            .unwrap()
+            .map(|v| u64_of(&v).unwrap())
+    }
+
+    fn v(n: u64) -> Vec<u8> {
+        n.to_be_bytes().to_vec()
     }
 
     fn cmd(client: u64, seq: u64, op: Op) -> Vec<u8> {
         Command { client, seq, op }.encode()
     }
 
-    fn put(client: u64, seq: u64, key: Key, value: u64) -> Vec<u8> {
-        cmd(client, seq, Op::Put { key, value })
+    fn put(client: u64, seq: u64, k: u64, value: u64) -> Vec<u8> {
+        cmd(
+            client,
+            seq,
+            Op::Put {
+                key: key(k),
+                value: v(value),
+            },
+        )
     }
 
     fn answer(client: u64, seq: u64) -> Effect {
@@ -888,15 +899,15 @@ mod tests {
             7,
             2,
             Op::Cas {
-                key: 1,
-                from: 10,
-                to: 11,
+                key: key(1),
+                from: Some(v(10)),
+                to: Some(v(11)),
             },
         );
         let swapped = Effect::Answer {
             client: 7,
             seq: 2,
-            out: Some(10),
+            out: Some(v(10)),
         };
         assert_eq!(run(&db, &mut r, &put(7, 1, 1, 10)), answer(7, 1));
         assert_eq!(run(&db, &mut r, &cas), swapped);
@@ -911,9 +922,9 @@ mod tests {
         let c = Command {
             client: 7,
             seq: 3,
-            op: Op::Get { key: 1 },
+            op: Op::Get { key: key(1) },
         };
-        assert_eq!(Command::decode(&c.encode()), Some(c));
+        assert_eq!(Command::decode(&c.encode()), Some(c.clone()));
         assert_eq!(Command::decode(&5u64.to_be_bytes()), None);
     }
 
@@ -1045,7 +1056,10 @@ mod tests {
         ));
         let t = late.begin(TxnOptions::read_only()).unwrap();
         assert_eq!(
-            (get(t.as_ref(), 8).unwrap(), load(t.as_ref(), 2).unwrap()),
+            (
+                get(t.as_ref(), &key(8)).unwrap(),
+                load(t.as_ref(), 2).unwrap()
+            ),
             (None, None)
         );
     }
@@ -1066,7 +1080,7 @@ mod tests {
             range: Range::new(desc(1, 0, Some(5), 1)),
             voters: vec![1, 2],
             pairs: vec![(key(3), 33u64.to_be_bytes().to_vec())],
-            sessions: vec![(1, 9, Some(4))],
+            sessions: vec![(1, 9, Some(v(4)))],
         };
         let mut w = Writer::default();
         image.encode(&mut w);

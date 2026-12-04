@@ -2414,8 +2414,10 @@ packing, they would be the messages); quiesced, 1,000 groups cost what
 one does.
 
 **A key-value store** (`nucleus_raft::kv`): puts, compare-and-swaps
-(which return what the key held) and reads through the log, each a
-client's numbered command.  Client sessions (the thesis, §6.3): the
+(from a value or from nothing, to a value or to nothing — each
+returning what the key held), deletes (returning what was removed) and
+reads through the log, on byte keys and values, each a client's
+numbered command.  Client sessions (the thesis, §6.3): the
 state machine keeps each client's last command number and its result;
 a command committed again — its answer lost, the client retrying
 elsewhere — is answered with the first's result and not applied again,
@@ -2534,6 +2536,29 @@ during which the right-hand range's keys wait — the tail (a merge
 carrying the frozen state took 27 ms, the slowest operation 38 ms).  First, without the eager election, the promise forgone and the
 removed member's answer, a split took 28 ms, a merge 132 ms, and the
 slowest operation 785 ms.
+
+**A node** (`nucleus_raft::node::Node`, §M20 C1) is all of this for
+one node — its groups (a `MultiNode`), their ranges and the store they
+share — driven from outside by whoever owns the clock and the network:
+`tick`; `admit` then `step` for a packet (a member made for a group it
+does not hold, a snapshot let in only where it fits the node's other
+ranges, as the routing's history says); `persist` and `take` for a
+round (one sync; the packets are the caller's to send, the snapshots
+installed, the committed entries queued); `apply` (at once, or later:
+a state machine may lag its log); `send_snapshots`; and a client's
+read by `ask_read` with ReadIndex or `lease_read`.  What it has to tell
+comes out as events — a client answered or sent elsewhere, a member
+removed — and an error is a fault of its disk: it stops, and `open`
+reconciles its log and store when it starts again.  It knows nothing of
+the simulator, the network or the time: the simulator drives it, and
+the server is to run the same code.  Moved out of the simulator without
+changing a run: 1,000 seeds gave the same counts to the last command,
+election and crash before and after (which found one slip — a lease
+read through the member as it is, not woken: a quiesced group's lease
+clock is behind until it wakes, so a lease run out looks held; 1,000
+seeds of the history checker did not see it.  `Raft::lease_read` now
+takes the member mutably, so a `MultiNode`'s is reached only through
+`raft_mut`, which wakes it).
 
 **Not yet:** a transport between servers (§M20); the meta ranges
 replicated (the simulator's routing is the addressing, §M20);

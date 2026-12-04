@@ -169,7 +169,7 @@ pub fn check<M: Model>(init: &M, history: &[Operation<M::Op, M::Out>]) -> Result
 }
 
 /// A register: writes, reads that return the last value written (`None`
-/// before any), and compare-and-swaps.
+/// before any, or after a delete), compare-and-swaps and deletes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Register(pub Option<u64>);
 
@@ -183,6 +183,8 @@ pub enum RegisterOp {
     /// Write the second value if the register holds the first; returns
     /// what it held.
     Cas(u64, u64),
+    /// Empty it; returns what it held.
+    Delete,
 }
 
 impl Model for Register {
@@ -190,7 +192,10 @@ impl Model for Register {
     /// A read's value, what a swap found (a write returns `None`).
     type Out = Option<u64>;
     fn step(&self, op: &RegisterOp, out: Option<&Option<u64>>) -> Option<Self> {
-        if matches!(op, RegisterOp::Read | RegisterOp::Cas(..)) && out.is_some_and(|o| *o != self.0)
+        if matches!(
+            op,
+            RegisterOp::Read | RegisterOp::Cas(..) | RegisterOp::Delete
+        ) && out.is_some_and(|o| *o != self.0)
         {
             return None;
         }
@@ -199,6 +204,7 @@ impl Model for Register {
             RegisterOp::Read => self.clone(),
             RegisterOp::Cas(from, to) if self.0 == Some(from) => Register(Some(to)),
             RegisterOp::Cas(..) => self.clone(),
+            RegisterOp::Delete => Register(None),
         })
     }
 }
@@ -328,6 +334,46 @@ mod tests {
 
     /// The search is the same on a long history of many overlapping
     /// operations: fast, and found linearizable when it is.
+    #[test]
+    fn deletes() {
+        let init = Register(None);
+        // A delete returns what it removed; a read after finds nothing.
+        assert!(
+            check(
+                &init,
+                &[
+                    op(0, Some(1), Write(1), None),
+                    op(2, Some(3), RegisterOp::Delete, Some(1)),
+                    op(4, Some(5), Read, None),
+                ]
+            )
+            .is_ok()
+        );
+        // A delete that found nothing after a write completed before it.
+        assert!(
+            check(
+                &init,
+                &[
+                    op(0, Some(1), Write(1), None),
+                    op(2, Some(3), RegisterOp::Delete, None),
+                ]
+            )
+            .is_err()
+        );
+        // A read of the deleted value after the delete returned.
+        assert!(
+            check(
+                &init,
+                &[
+                    op(0, Some(1), Write(1), None),
+                    op(2, Some(3), RegisterOp::Delete, Some(1)),
+                    op(4, Some(5), Read, Some(1)),
+                ]
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn a_long_history() {
         let mut h = Vec::new();

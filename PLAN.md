@@ -18530,6 +18530,32 @@ with a node killed.
       (time to replace a node's replicas, the driver's heartbeats);
       §M20 closed.
 
+    **C1 ✅ (2026-12-04).**  As built (DOCS §6.7):
+    - `node::Node`: a node's groups, ranges and store, driven by `tick`,
+      `admit` / `step`, `persist` / `take`, `apply`, `send_snapshots`,
+      `ask_read` / `lease_read`; events out (answered, moved, gone),
+      faults of the disk as errors (the node stops; `open` reconciles).
+      The simulator drives it; nothing in it knows the simulator.
+    - Moved without changing a run: the same 1,000 seeds gave the same
+      counts to the last command (331,471), election and crash before and
+      after.  The first try did not: a lease read went through the
+      member as it is (`MultiNode::raft`) rather than woken
+      (`raft_mut`) — a quiesced group's lease clock is behind until it
+      wakes, so a lease run out looked held; the history checker's 1,000
+      seeds passed it, the comparison of counts found it (seed 165, one
+      read answered at once where the old code asked a round).
+      `Raft::lease_read` takes the member mutably since, so the mistake
+      no longer compiles.  Lesson: a refactor that should change nothing
+      is checked by the counts of a deterministic run, not only by the
+      checkers.
+    - Commands on byte keys and values (the store's keys of a range's
+      span); compare-and-swaps from and to nothing, deletes; the
+      simulator's clients keep numbered keys, as bytes in the store,
+      with deletes now (the register model takes them).  5,000 seeds in
+      129 s: 1.73 M commands, 88,000 crashes, 1.01 M client operations,
+      linearizable.  A mutant (a delete that removes nothing) killed at
+      the first seed.
+
 ### §M21 — Distributed transactions ⬜
 
 - HLC timestamps (swapping in the principle-3 type).

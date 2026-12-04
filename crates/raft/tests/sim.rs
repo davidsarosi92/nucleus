@@ -30,7 +30,10 @@ fn a_calm_group_elects_and_commits() {
     // 100 commands and the settle's own, every node applied them.
     assert_eq!(c.commands().len(), 102);
     for n in c.nodes.values() {
-        assert_eq!(n.apps[&1].applied.len(), c.checks[&1].committed().len());
+        assert_eq!(
+            n.node.apps[&1].applied.len(),
+            c.checks[&1].committed().len()
+        );
     }
 }
 
@@ -174,7 +177,7 @@ fn every_voter_replaced_in_turn() {
     assert_eq!(c.nodes[&l].raft(1).membership().voters, live);
     for id in &live {
         assert_eq!(
-            c.nodes[id].apps[&1].applied.len(),
+            c.nodes[id].node.apps[&1].applied.len(),
             c.checks[&1].committed().len()
         );
     }

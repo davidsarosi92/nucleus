@@ -661,8 +661,12 @@ impl Raft {
     /// round of heartbeats sent less than [`Config::lease_ticks`] ago, so
     /// no other member can have been elected since.  `None`: ask
     /// [`read_index`](Self::read_index).  Only with CheckQuorum (every
-    /// member's), on ticks that count the time that passed.
-    pub fn lease_read(&self) -> Option<Index> {
+    /// member's), on ticks that count the time that passed.  (A mutable
+    /// borrow, though it changes nothing: a member of a
+    /// [`MultiNode`](crate::multi::MultiNode) is reached so only through
+    /// `raft_mut`, which wakes a quiesced group and catches its lease
+    /// clock up first — through `raft`, a lease run out looks held.)
+    pub fn lease_read(&mut self) -> Option<Index> {
         (self.holds_lease() && self.own_term_committed()).then_some(self.log.commit)
     }
 
