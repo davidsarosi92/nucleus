@@ -310,7 +310,7 @@ are marked ✅.
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
-| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5 |
+| | M19 | Per-range Raft replication | 🔄 (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
@@ -17939,6 +17939,35 @@ style) across a thousand seeds without failure.
     - **R5** — multi-raft: a group per range of §M18's store, splits and
       merges as commands of the range's log, coalesced heartbeats,
       quiescence; measured, and §M19 closed.
+
+    **R1 ✅ (2026-12-04).**  As built (DOCS §6.7, crate `nucleus-raft`):
+    - `Raft`: `step`, `tick`, `propose`, `ready` / `advance` (persist,
+      send, apply — a vote, an acknowledgment and a leader's own count of
+      an entry wait for the write); elections with pre-vote and
+      CheckQuorum, appends sent ahead or probed, refusals with a term's
+      hint, the no-op of a new leader, commit by its own term's entries.
+    - `sim`: a network (delay, loss, duplication, cuts one way), clocks
+      within 5 %, pauses, crashes restarted from what was persisted;
+      checks after every event (election safety, leader completeness,
+      state-machine safety, log matching); `settle` for liveness.
+    - The simulator's first bugs were its own: a message lost on a link
+      cut while it travelled (`pop` gave none), time not passing while
+      every node was paused (a run spun), the settle's command proposed
+      to a leader since deposed (waited for an index never its own).  In
+      the protocol, reviewed before the first run: a late refusal could
+      move a probe's `next` back up (etcd's check taken: in probe, only the
+      refusal of the probe out); a follower's appends lost while it held
+      an older term's tail looked caught up by its last index — now a
+      follower whose appends stay untaken three heartbeats is probed.
+    - Figure 8's bug (an older term's entry committed by counting)
+      survived 2,000 seeds while appends carried 64 entries — the
+      no-op travelled with the entries before it, so a match never
+      stopped at an older term's entry; appends of 1, 3 or 64 entries
+      (`Config::max_append`, drawn by seed) kill it.  Direct tests were
+      added for it and for a follower committing past what it shares.
+    - 1,000 seeds by default (5 s in release, 7 s in debug); 2,000: 970,000 commands,
+      6,600 elections, 84,000 faults, 10,000 crashes, the slowest to
+      settle 790 ms.
 
 ### §M20 — Cluster membership + placement ⬜
 

@@ -2265,6 +2265,81 @@ it among them.  Mutants killed: spans counted as points, no direction
 test, no hold, the greedy probe cutting early, rates not per second, no
 counting, a split's parts not taken as hot.
 
+### 6.7 Raft (`nucleus-raft`, §M19)
+
+Ranges are to be replicated by Raft, a group a range (D27).  The crate
+holds the protocol and the simulator it is tested in; R2–R5 add
+durability, membership, a linearizable KV and the groups of a node's
+ranges.
+
+**The protocol** (`nucleus_raft::Raft`) is a pure state machine, as
+etcd's raft library is (its documentation; written fresh): fed messages
+(`step`), ticks of the caller's clock (`tick`) and commands (`propose`),
+it does no I/O and keeps no clock.  What it needs done it hands out as a
+`Ready`: the hard state (term, vote, commit) and entries to persist —
+`entries[0]` and after replace what is persisted from its index — the
+messages to send once they are, the committed entries to apply; then
+`advance`.  So nothing is promised before it is durable: a vote, a
+follower's acknowledgment, and a leader's count of its own entry all
+wait for the write they rest on.
+
+Raft as the paper has it (Ongaro and Ousterhout, 2014) — terms,
+randomized election timeouts (`election_ticks` to twice it), the log
+replicated by appends checked at their previous entry, commit once a
+majority holds an entry *of the leader's term* (§5.4.2; a new leader
+appends a no-op so its predecessors' entries commit) — with the thesis's
+additions (Ongaro, 2014):
+
+- **Pre-vote**: a member asks whether it could win at the next term
+  before raising its own; one cut off and back does not depose a
+  working leader by its raised term.
+- **CheckQuorum**: a leader that heard no majority for an election
+  timeout steps down; a member that heard its leader within one ignores
+  votes (the leader still holds its lease).
+- Appends sent ahead while a follower keeps up (`next` optimistic), one
+  probe at a time after a refusal; a refusal names where the logs may
+  agree (the last index at most the refused term's — etcd's
+  `findConflictByTerm`), a whole term skipped a round trip; a follower
+  whose appends are out but untaken for three heartbeats is probed again
+  (lost, or slow).  A follower commits only what it is known to share:
+  an append's last entry, a heartbeat's commit at most what the leader
+  knows it holds.  An append repeated, late or out of order changes
+  nothing; one that differs replaces the tail from where it differs,
+  never a committed entry.
+
+**The simulator** (`nucleus_raft::sim`) runs nodes as state machines
+driven by one loop, every event at a simulated time — FoundationDB's
+and TigerBeetle's way (their documentation) — not threads the OS
+schedules: each node's clock ticks a little fast or slow (within 5 %),
+messages arrive after a random delay (so out of order), are lost,
+duplicated, cut on one link or both ways, nodes are cut off,
+partitioned, paused, and crashed — started again from what they
+persisted.  All of it from one seed: a failure is replayed by its seed
+(`NUCLEUS_SEED`).  After every event its checker asserts one leader a
+term (election safety), a new leader holding every committed entry
+(leader completeness), every node's committed and applied entries one
+sequence (state-machine safety), and every two logs the same up to
+their last common entry (log matching).  `settle` heals every fault and
+requires the group to elect a leader, commit a new command and bring
+every node to it (liveness).
+
+**Tests** (`crates/raft/tests/sim.rs`, `core::tests`): a calm group;
+a leader cut off stepping down and another elected; a node back from a
+partition not deposing the leader with pre-vote (and raising its term
+without); and 1,000 seeds of faults (`NUCLEUS_SIM_CASES`) — a group of
+1, 3 or 5, a network losing up to 20 % and duplicating up to 5 %,
+delays up to 30 ms, appends of 1, 3 or 64 entries, pre-vote and
+CheckQuorum on or off — in 5 to 7 s.  2,000 seeds: 970,000 commands
+committed through 6,600 elections, 84,000 faults and 10,000 crashes.
+Mutants killed: a vote without the log's check, two votes in a term, an
+append without its previous entry's check, a heartbeat's commit not
+bounded by the follower's match, a leader without its no-op, an older
+term's entry committed by counting (Figure 8: by the simulator once
+appends of one entry let a leader's match stop at an older term's entry,
+and by a direct test), a follower committing past what it shares (a
+direct test), a repeated append truncating.  An equivalent mutant: a
+late refusal taken (slower, not wrong).
+
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
 `nucleus-dos-settings`: `Layer` (`machine`, `user/<uid>`), `Settings` over
@@ -11482,6 +11557,12 @@ checks `psql` with and without TLS.
 
 ## 12. Change log
 
+- **2026-12-04 — Raft (§M19 R1, §6.7):** `nucleus-raft`, the protocol as
+  a pure state machine (pre-vote, CheckQuorum, a `Ready` persisted before
+  its messages go), and a deterministic simulator of nodes — delays,
+  loss, duplication, partitions, pauses, crashes from one seed — checking
+  Raft's safety properties after every event and convergence once
+  healed.
 - **2026-12-04 — ranges (§M18, §6.6):** the keyspace cut into
   logical ranges, descriptors as keys, a ranged `Kv` with its router;
   where a range may end (`KeyLayout`: units, forced boundaries),
