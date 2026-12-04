@@ -259,6 +259,7 @@ fn report(w: &mut Writer, r: &Report) {
     w.ids(&r.learners);
     w.u8(u8::from(r.changing));
     w.ids(&r.caught_up);
+    w.u64(r.members_at);
 }
 
 fn read_report(r: &mut Reader<'_>) -> Option<Report> {
@@ -271,6 +272,7 @@ fn read_report(r: &mut Reader<'_>) -> Option<Report> {
         learners: r.ids()?,
         changing: bool(r)?,
         caught_up: r.ids()?,
+        members_at: r.u64()?,
     })
 }
 
@@ -293,6 +295,16 @@ fn control(w: &mut Writer, m: &Control) {
                 w.u64(generation);
             }
             w.u64(hb.directory);
+            w.u32(len(hb.silent.len()));
+            for &(n, ticks) in &hb.silent {
+                w.u64(n);
+                w.u64(ticks);
+            }
+            w.u32(len(hb.orphans.len()));
+            for &(g, at) in &hb.orphans {
+                w.u64(g);
+                w.u64(at);
+            }
         }
         Control::Ack(a) => {
             w.u8(2);
@@ -319,6 +331,11 @@ fn control(w: &mut Writer, m: &Control) {
                         w.ids(voters);
                     }
                 }
+            }
+            w.u32(len(a.collect.len()));
+            for &(g, at) in &a.collect {
+                w.u64(g);
+                w.u64(at);
             }
         }
         Control::Admin { range, command } => {
@@ -373,6 +390,20 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
                 led,
                 frozen,
                 directory: r.u64()?,
+                silent: {
+                    let mut silent = Vec::new();
+                    for _ in 0..r.u32()? {
+                        silent.push((r.u64()?, r.u64()?));
+                    }
+                    silent
+                },
+                orphans: {
+                    let mut orphans = Vec::new();
+                    for _ in 0..r.u32()? {
+                        orphans.push((r.u64()?, r.u64()?));
+                    }
+                    orphans
+                },
             })
         }
         2 => {
@@ -409,6 +440,13 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
                 history,
                 refused,
                 directory,
+                collect: {
+                    let mut collect = Vec::new();
+                    for _ in 0..r.u32()? {
+                        collect.push((r.u64()?, r.u64()?));
+                    }
+                    collect
+                },
             })
         }
         3 => Control::Admin {
@@ -561,6 +599,7 @@ mod tests {
             learners: vec![5],
             changing: true,
             caught_up: vec![5],
+            members_at: 31,
         };
         for msg in [
             Control::Heartbeat(Heartbeat {
@@ -572,6 +611,8 @@ mod tests {
                 led: vec![report.clone(), report],
                 frozen: vec![(4, 7)],
                 directory: 9,
+                silent: vec![(2, 0), (3, 500)],
+                orphans: vec![(5, 0), (6, 40)],
             }),
             Control::Ack(Ack {
                 cluster: 77,
@@ -591,6 +632,7 @@ mod tests {
                 ],
                 refused: false,
                 directory: None,
+                collect: Vec::new(),
             }),
             Control::Ack(Ack {
                 cluster: 77,
@@ -609,6 +651,7 @@ mod tests {
                     )],
                     ranges: vec![(desc(), vec![1, 2, 3]), (desc(), Vec::new())],
                 }),
+                collect: vec![(7, 12)],
             }),
             Control::Admin {
                 range: 4,

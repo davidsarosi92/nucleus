@@ -33,6 +33,7 @@ const SNAPSHOT: u8 = 3;
 const BEGIN: u8 = 4;
 const END: u8 = 5;
 const TOMBSTONE: u8 = 6;
+const FORGET: u8 = 7;
 
 /// A group's state as persisted.
 #[derive(Debug, Clone, Default)]
@@ -114,6 +115,9 @@ pub struct LogStore {
     groups: BTreeMap<u64, GroupState>,
     /// The groups removed for good.
     tombstones: std::collections::BTreeSet<u64>,
+    /// Groups forgotten, each with its last term and vote: a member made
+    /// again starts from them, so it never votes twice in a term.
+    forgotten: BTreeMap<u64, HardState>,
 }
 
 impl std::fmt::Debug for LogStore {
@@ -230,6 +234,7 @@ impl LogStore {
         }
         let mut groups: BTreeMap<u64, GroupState> = BTreeMap::new();
         let mut tombstones = std::collections::BTreeSet::new();
+        let mut forgotten: BTreeMap<u64, HardState> = BTreeMap::new();
         let mut current: Option<(u64, u64)> = None;
         let kept: Vec<_> = segments
             .into_iter()
@@ -251,6 +256,18 @@ impl LogStore {
                 if tag == TOMBSTONE {
                     groups.remove(&group);
                     tombstones.insert(group);
+                    continue;
+                }
+                if tag == FORGET {
+                    let mut r = Reader::new(body);
+                    let Some(h) = r.hard_state().filter(|_| r.done()) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("raft log segment {n}: a bad record"),
+                        ));
+                    };
+                    groups.remove(&group);
+                    forgotten.insert(group, h);
                     continue;
                 }
                 let mut r = Reader::new(body);
@@ -303,6 +320,20 @@ impl LogStore {
             pending: Vec::new(),
             groups,
             tombstones,
+            forgotten,
+        })
+        .map(|mut s: Self| {
+            // A member made again, its own term not yet saved: the term and
+            // vote it was forgotten with.
+            for (g, f) in &s.forgotten {
+                if let Some(st) = s.groups.get_mut(g)
+                    && st.hard.term < f.term
+                {
+                    st.hard.term = f.term;
+                    st.hard.vote = f.vote;
+                }
+            }
+            s
         })
     }
 
@@ -318,6 +349,23 @@ impl LogStore {
         self.groups.remove(&group);
         self.tombstones.insert(group);
         record(group, TOMBSTONE, &[], &mut self.pending);
+    }
+
+    /// Group `group`'s state dropped, its id not refused: the node may be
+    /// made a member again (written at the next [`sync`](Self::sync)).
+    pub fn forget(&mut self, group: u64, hard: HardState) {
+        self.groups.remove(&group);
+        let hard = HardState { commit: 0, ..hard };
+        let mut w = Writer::default();
+        w.hard_state(&hard);
+        self.forgotten.insert(group, hard);
+        record(group, FORGET, &w.0, &mut self.pending);
+    }
+
+    /// The term and vote group `group` was forgotten with, if it was: a
+    /// member made again starts from them.
+    pub fn forgotten(&self, group: u64) -> Option<HardState> {
+        self.forgotten.get(&group).copied()
     }
 
     /// Whether group `group` was removed for good.
@@ -386,6 +434,16 @@ impl LogStore {
     fn rewrite(&mut self) -> io::Result<()> {
         let mut buf = Vec::new();
         record(0, BEGIN, &[], &mut buf);
+        // Groups forgotten — before those made again since, which replay
+        // after them; one whose own term passed it needs it no longer.
+        let groups = &self.groups;
+        self.forgotten
+            .retain(|g, h| groups.get(g).is_none_or(|s| s.hard.term <= h.term));
+        for (&group, h) in &self.forgotten {
+            let mut w = Writer::default();
+            w.hard_state(h);
+            record(group, FORGET, &w.0, &mut buf);
+        }
         for (&group, g) in &self.groups {
             if let Some(s) = &g.snapshot {
                 let mut w = Writer::default();
@@ -407,6 +465,7 @@ impl LogStore {
         for &group in &self.tombstones {
             record(group, TOMBSTONE, &[], &mut buf);
         }
+
         record(0, END, &[], &mut buf);
         let next = self.segment + 1;
         let path = segment_path(&self.dir, next);
@@ -599,5 +658,43 @@ mod tests {
         let g = &s.groups()[&1];
         assert_eq!(g.hard.commit, 1, "the commit kept without its entries");
         assert_eq!(g.entries.last().map(|e| (e.index, e.term)), Some((4, 2)));
+    }
+
+    /// A group forgotten (its member collected, §M20) is not refused, and
+    /// keeps its term and vote — through a reopen and a rewrite, and
+    /// under a member made again whose own term is not saved yet — so a
+    /// member made again never votes twice in a term.
+    #[test]
+    fn a_forgotten_group_keeps_its_term_and_vote() {
+        let fs = SimFs::new(5);
+        let mut s = open(&fs, 1 << 30);
+        let voted = HardState {
+            term: 7,
+            vote: Some(3),
+            commit: 4,
+        };
+        s.save(1, None, Some(voted), &[entry(1, 7)]);
+        s.save(2, None, Some(voted), &[entry(1, 7)]);
+        s.sync().unwrap();
+        s.forget(1, voted);
+        s.sync().unwrap();
+        let floor = HardState { commit: 0, ..voted };
+        assert!(!s.groups().contains_key(&1));
+        assert!(!s.is_tombstoned(1));
+        assert_eq!(s.forgotten(1), Some(floor));
+        drop(s);
+        let mut s = open(&fs, 1 << 30);
+        assert!(!s.groups().contains_key(&1));
+        assert_eq!(s.forgotten(1), Some(floor));
+        // Made again: entries saved, its hard state not yet.
+        s.save(1, None, None, &[entry(1, 1)]);
+        s.sync().unwrap();
+        s.rewrite().unwrap();
+        drop(s);
+        let s = open(&fs, 1 << 30);
+        let g = &s.groups()[&1];
+        assert_eq!((g.hard.term, g.hard.vote), (7, Some(3)), "floored");
+        assert_eq!(g.entries.len(), 1, "the member made again kept");
+        assert_eq!(s.groups()[&2].hard, voted);
     }
 }

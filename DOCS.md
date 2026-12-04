@@ -2614,15 +2614,23 @@ out by the ranges' leaders:
   CockroachDB's allocator ranks them;
 - the learner caught up: swapped in for that voter (a joint
   membership), or added;
-- too many voters: the most crowded, then the most loaded, removed.
+- too many voters: the most crowded, then the most loaded, removed;
+- placed by count, but crowded — a node outside the range would share
+  fewer locality tiers with the others than the most crowded voter
+  does: a learner added there, then swapped in for that voter
+  (CockroachDB's allocator rebalances for diversity so).  Each swap
+  lowers what the voters share, so swaps end.
 
 Each step is sent to the range's leader as a membership change *from*
 the members it was decided on: stale, it is ignored.  A step is not
 recorded — the range's own membership is the state, so a new driver
 picks up from the reports.  A node unheard is suspect, never a place for
-a replica, and dead only after `dead_after` (5 minutes in a server); a
-driver just elected has heard no one, so it waits that long before
-calling any node dead.  A learner no longer needed is kept while a voter
+a replica, and dead only after `dead_after` (5 minutes in a server).
+Silence is measured by every node too — ticks since it last had a packet
+from each node it hears from — and sent in its heartbeats: a driver just
+elected takes the least silence the nodes it hears measured (a node any
+of them heard lately is not dead), so drivers following each other
+quickly still find a dead node dead.  A learner no longer needed is kept while a voter
 may yet be found dead.  **Decommissioning** a node moves every replica
 off it; once no range reports it, it is recorded gone, and its
 heartbeats are refused.  Splits need a range's members steady; merges,
@@ -2630,10 +2638,28 @@ the two ranges on the same voters — the keys merge in place.  A merge
 whose member's node dies, or leaves, before every member froze is
 **given up**: an `Unfreeze` thaws the right range and moves its
 generation on, so a freeze still on its way finds nothing to freeze
-(CockroachDB aborts a merge so).  A member removed while its node was
-away stays on that node, idle (a replica collector, as CockroachDB's,
-needs replica ids, so that a range added again to a node is not taken
-for the member removed: not yet).
+(CockroachDB aborts a merge so).
+
+**Collecting removed members.**  A member removed while its node was
+away, or lagging, never learns it: it stays — and, still a voter as it
+knows, stands for election over and over (without pre-vote it deposes
+the range's leaders).  A node tells the driver of its *orphans* —
+members that heard no leader for two election timeouts — each with the
+log index it knows its members as of.  The driver has one dropped when
+the range's leader reported lately, as of that index or later, that the
+node is no member, nothing changing (TiKV's PD has a store's stale peers
+removed so; CockroachDB has a replica GC queue).  The node drops it only
+if it still hears no leader and learned no newer members meanwhile: a
+follower that hears a leader is that leader's, which keeps what it
+acknowledged — a follower losing it would never be sent it again.
+Dropped is **forgotten**, not refused: the log store records the group
+forgotten — first, durably; then its keys go (a crash between finishes
+it) — keeping its term and vote, so a member made again later starts
+from them; and until a snapshot gives it the range again it votes for
+no one (its log is gone: members lagging in an old membership still
+count it a voter, and it would vote as if it never held what it helped
+commit).  A node the cluster started with never makes a forgotten
+range again from its initial ones.
 
 **On the wire** (`nucleus_raft::wire`, §M20 C4).  What nodes send each
 other is a `Frame`: a round's packet of Raft messages, or a control
@@ -2646,7 +2672,35 @@ version (the driver's term, then a count of changes) — what a server
 routes by.  A node that is not the driver answers a heartbeat with the
 leader it knows of the system range, and its address.
 
-**Not yet:** a transport between servers (§M20 C4); rebalancing ranges
+**A node in a server** (`nucleus_raft::host`, `nucleus_server::kvnode`,
+§M20 C4b).  A `Host` drives a `Node` on a thread of its own as the
+simulator does: ticks of a real clock (10 ms), frames in, a round after
+each, its heartbeat to the driver (every 50 ticks), the driver's turn.
+Frames go to other nodes over `ncp` (version 16): a superuser's login,
+as §M17.5's members have, then `T` messages, one frame each, never
+answered — a thread and a connection a peer, a second for frames of
+256 KiB or more (snapshots) so they do not hold back heartbeats; frames
+for a peer that is down are dropped (Raft sends again).  The node's
+files are under `<dir>/cluster-node`: its id, its Raft log, its ranges'
+store.  `nucleus cluster init <dir> --address host:port` makes a new
+cluster's first node (the system range and one range of every key from
+`01`, 3 voters wanted); `nucleus server <dir> --join host:port
+--locality region=…,zone=…` makes a node that joins — it asks the
+address it was given, which answers with where the driver is.
+
+**The replicated key-value store.**  `M` (version 16): get, put,
+delete, compare-and-set on a key from `01` (below are the cluster's
+own); a superuser for now.  Any server takes a call: it runs it if it
+leads the key's range, else forwards it to the leader it knows or a
+voter from the directory (at most 3 hops), asking again while no leader
+is known; the answer is the value, *unknown* (no answer in time, or the
+member removed under it: it may have taken effect — never run twice by
+the server), or *unavailable* (not taken effect).  A host runs calls on
+16 client ids of its own, one command out on each — a range keeps one
+result a client to answer a command sent again — so a range keeps hosts
+× 16 sessions.  `nucleus cluster kv get|put|delete|cas …` calls it.
+
+**Not yet:** rebalancing ranges
 over nodes that joined (§M23); collecting removed replicas; timestamps
 from the leader (§M21).
 

@@ -21,8 +21,10 @@ use std::io::{self, Read};
 /// server's role in `W` (a [`role`]) and the session's last commit in
 /// `R` (its commit token); 13 the routes of a replica's stream (`r`); 14
 /// the branches (`b`); 15 each branch's own branches on its stream, where
-/// they were made (`n`).
-pub const VERSION: u16 = 15;
+/// they were made (`n`); 16 a cluster's ranges: Raft's frames between
+/// nodes (`T`) and the replicated key-value store's calls (`M`, `m`;
+/// [`kv`]).
+pub const VERSION: u16 = 16;
 
 /// A server's role, in `W` from version 12 (PLAN.md §M17.5 R5).
 pub mod role {
@@ -127,6 +129,14 @@ pub mod kind {
     pub const LEASE: u8 = b'U';
     /// A member's answer to `V` or `U`.
     pub const CLUSTER_REPLY: u8 = b'v';
+    /// A frame of Raft's from another node of the cluster's ranges
+    /// (version 16, a superuser; nucleus PLAN.md §M20): taken in, not
+    /// answered — the sender writes them one after another.
+    pub const RAFT: u8 = b'T';
+    /// A call on the replicated key-value store (version 16, [`kv`]).
+    pub const KV: u8 = b'M';
+    /// Its answer.
+    pub const KV_REPLY: u8 = b'm';
 }
 
 /// Value and type tags.
@@ -909,6 +919,211 @@ pub mod cluster {
                 epoch: 7,
             };
             assert_eq!(read_reply(&reply_body(r)).unwrap(), r);
+        }
+    }
+}
+
+/// The replicated key-value store's calls (version 16, nucleus PLAN.md
+/// §M20): an `M` holds the hops it has taken (`u8`: a server not serving
+/// the key forwards it to one that may, at most a few times), the op
+/// (`u8`: 1 get, 2 put, 3 delete, 4 compare-and-set) and its fields — a
+/// key, a value, an optional value as `u8` 0, or 1 and the bytes.  The
+/// `m` answer: `u8` 0 and what the key held (optional), 1 (the outcome is
+/// not known: it may have taken effect), or 2 (not served now: no range's
+/// leader reached; ask again).
+pub mod kv {
+    use super::{Malformed, Reader, put};
+
+    /// A call.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Op {
+        /// What `key` holds, linearizably.
+        Get {
+            #[allow(missing_docs)]
+            key: Vec<u8>,
+        },
+        /// `key` set to `value`.
+        Put {
+            #[allow(missing_docs)]
+            key: Vec<u8>,
+            #[allow(missing_docs)]
+            value: Vec<u8>,
+        },
+        /// `key` removed; what it held.
+        Delete {
+            #[allow(missing_docs)]
+            key: Vec<u8>,
+        },
+        /// `key` set to `to` (`None`: removed) if it holds `from` (`None`:
+        /// nothing); what it held.
+        Cas {
+            #[allow(missing_docs)]
+            key: Vec<u8>,
+            #[allow(missing_docs)]
+            from: Option<Vec<u8>>,
+            #[allow(missing_docs)]
+            to: Option<Vec<u8>>,
+        },
+    }
+
+    /// An answer.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Reply {
+        /// Done: what the key held (a get's value, a put's nothing).
+        Done(Option<Vec<u8>>),
+        /// No answer in time: it may or may not have taken effect.
+        Unknown,
+        /// Not served now (no leader reached): it did not take effect.
+        Unavailable,
+    }
+
+    fn opt(out: &mut Vec<u8>, v: Option<&[u8]>) {
+        match v {
+            None => out.push(0),
+            Some(v) => {
+                out.push(1);
+                put::bytes(out, v);
+            }
+        }
+    }
+
+    fn read_opt(r: &mut Reader<'_>) -> Result<Option<Vec<u8>>, Malformed> {
+        match r.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(r.bytes()?.to_vec())),
+            _ => Err(Malformed("an optional value's tag")),
+        }
+    }
+
+    /// An `M`'s body.
+    pub fn encode(op: &Op, hops: u8) -> Vec<u8> {
+        let mut out = vec![hops];
+        match op {
+            Op::Get { key } => {
+                out.push(1);
+                put::bytes(&mut out, key);
+            }
+            Op::Put { key, value } => {
+                out.push(2);
+                put::bytes(&mut out, key);
+                put::bytes(&mut out, value);
+            }
+            Op::Delete { key } => {
+                out.push(3);
+                put::bytes(&mut out, key);
+            }
+            Op::Cas { key, from, to } => {
+                out.push(4);
+                put::bytes(&mut out, key);
+                opt(&mut out, from.as_deref());
+                opt(&mut out, to.as_deref());
+            }
+        }
+        out
+    }
+
+    /// An `M`'s op and hops.
+    pub fn decode(body: &[u8]) -> Result<(Op, u8), Malformed> {
+        let mut r = Reader::new(body);
+        let hops = r.u8()?;
+        let op = match r.u8()? {
+            1 => Op::Get {
+                key: r.bytes()?.to_vec(),
+            },
+            2 => Op::Put {
+                key: r.bytes()?.to_vec(),
+                value: r.bytes()?.to_vec(),
+            },
+            3 => Op::Delete {
+                key: r.bytes()?.to_vec(),
+            },
+            4 => Op::Cas {
+                key: r.bytes()?.to_vec(),
+                from: read_opt(&mut r)?,
+                to: read_opt(&mut r)?,
+            },
+            _ => return Err(Malformed("an unknown key-value op")),
+        };
+        if !r.is_empty() {
+            return Err(Malformed("a key-value call longer than its fields"));
+        }
+        Ok((op, hops))
+    }
+
+    /// An `m`'s body.
+    pub fn reply_body(r: &Reply) -> Vec<u8> {
+        let mut out = Vec::new();
+        match r {
+            Reply::Done(v) => {
+                out.push(0);
+                opt(&mut out, v.as_deref());
+            }
+            Reply::Unknown => out.push(1),
+            Reply::Unavailable => out.push(2),
+        }
+        out
+    }
+
+    /// An `m`'s answer.
+    pub fn read_reply(body: &[u8]) -> Result<Reply, Malformed> {
+        let mut r = Reader::new(body);
+        let reply = match r.u8()? {
+            0 => Reply::Done(read_opt(&mut r)?),
+            1 => Reply::Unknown,
+            2 => Reply::Unavailable,
+            _ => return Err(Malformed("an unknown key-value answer")),
+        };
+        if !r.is_empty() {
+            return Err(Malformed("a key-value answer longer than its fields"));
+        }
+        Ok(reply)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn calls_round_trip() {
+            for op in [
+                Op::Get { key: b"k".to_vec() },
+                Op::Put {
+                    key: b"k".to_vec(),
+                    value: b"v".to_vec(),
+                },
+                Op::Delete { key: Vec::new() },
+                Op::Cas {
+                    key: b"k".to_vec(),
+                    from: None,
+                    to: Some(b"to".to_vec()),
+                },
+                Op::Cas {
+                    key: b"k".to_vec(),
+                    from: Some(Vec::new()),
+                    to: None,
+                },
+            ] {
+                let b = encode(&op, 2);
+                assert_eq!(decode(&b).unwrap(), (op, 2));
+                for cut in 0..b.len() {
+                    assert!(decode(&b[..cut]).is_err());
+                }
+                let mut long = b.clone();
+                long.push(0);
+                assert!(decode(&long).is_err());
+            }
+            for r in [
+                Reply::Done(None),
+                Reply::Done(Some(b"v".to_vec())),
+                Reply::Unknown,
+                Reply::Unavailable,
+            ] {
+                let b = reply_body(&r);
+                assert_eq!(read_reply(&b).unwrap(), r);
+                for cut in 0..b.len() {
+                    assert!(read_reply(&b[..cut]).is_err());
+                }
+            }
         }
     }
 }

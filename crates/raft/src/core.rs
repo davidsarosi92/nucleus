@@ -228,6 +228,10 @@ pub struct Raft {
     /// (it may have answered a leader just before a crash): within an
     /// election timeout, it votes for no one (a leader's lease rests on it).
     since_leader: u32,
+    /// It votes for no one: a member made again where it was forgotten,
+    /// its log lost — counted a voter still by members that lag, it would
+    /// vote as if it never held what it helped commit.
+    abstain: bool,
     /// Ticks since it started.
     ticks: u64,
     /// The last round of heartbeats sent (a leader's).
@@ -274,6 +278,7 @@ impl Raft {
             membership: Membership::default(),
             membership_at: (0, 0),
             since_leader: 0,
+            abstain: false,
             ticks: 0,
             round: 0,
             rounds_sent: std::collections::VecDeque::new(),
@@ -304,6 +309,20 @@ impl Raft {
             None => Membership::of(&self.cfg.voters),
         };
         (m, (0, 0))
+    }
+
+    /// Ticks since it last heard a leader (or since it started).
+    pub fn since_leader(&self) -> u32 {
+        self.since_leader
+    }
+
+    /// Where its membership is known as of: its entry, or the snapshot's
+    /// index if it came with the snapshot.
+    pub fn membership_index(&self) -> Index {
+        match self.membership_at.0 {
+            0 => self.log.snapshot_point().0,
+            at => at,
+        }
     }
 
     /// The membership again from the log: always if `rescan`, else if
@@ -520,6 +539,12 @@ impl Raft {
     /// first leader.
     pub fn promised_none(&mut self) {
         self.since_leader = self.cfg.election_ticks;
+    }
+
+    /// Votes for no one while `on` (a member made again where it was
+    /// forgotten, until a snapshot gives it the range again).
+    pub fn abstain(&mut self, on: bool) {
+        self.abstain = on;
     }
 
     /// Stands for election now, if it may stand and does not lead: the
@@ -1012,6 +1037,7 @@ impl Raft {
                 last_term,
             } => {
                 let granted = m.term > self.term
+                    && !self.abstain
                     && !self.in_lease()
                     && self.log.is_up_to_date(last_index, last_term);
                 let term = if granted { m.term } else { self.term };
@@ -1026,6 +1052,7 @@ impl Raft {
                 // given is given again.
                 let free = self.vote.is_none() && !self.in_lease();
                 let granted = (free || self.vote == Some(m.from))
+                    && !self.abstain
                     && self.leader.is_none()
                     && self.log.is_up_to_date(last_index, last_term);
                 if granted {

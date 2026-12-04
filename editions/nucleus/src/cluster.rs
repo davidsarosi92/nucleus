@@ -16,17 +16,124 @@ usage: nucleus cluster status [connection options of nucleus sql]
   its role, epoch, lease, and lag or replicas, each asked in turn; a
   member that cannot be reached is said so. A server not in a cluster:
   itself and its replicas.
+
+usage: nucleus cluster init <dir> --address host:port [--locality k=v,...]
+                            [--replicas n]
+  makes <dir> a new cluster's first node of ranges (PLAN.md §M20): the
+  cluster's system range and one range of every key, n voters wanted
+  for each (3 by default; given as nodes join). Then start it with
+  `nucleus server --dir <dir> --listen host:port`; other servers join
+  with --join host:port.
+
+usage: nucleus cluster kv get|put|delete|cas <key> [<value>...]
+                          [connection options of nucleus sql]
+  a call on the cluster's replicated key-value store, through any of its
+  servers (a superuser). Keys and values take \\xNN escapes; keys start
+  at \\x01. cas <key> <from|-> <to|->: '-' is no value.
 ";
 
 pub fn run(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("status") => status(&args[1..]),
+        Some("init") => init(&args[1..]),
+        Some("kv") => kv(&args[1..]),
         Some("--help" | "-h" | "help") => {
             print!("{USAGE}");
             Ok(())
         }
-        _ => Err(format!("nucleus cluster: status only\n{USAGE}")),
+        _ => Err(format!("nucleus cluster: status, init or kv\n{USAGE}")),
     }
+}
+
+/// `nucleus cluster init`.
+fn init(args: &[String]) -> Result<()> {
+    let mut dir = None;
+    let mut address = None;
+    let mut locality = String::new();
+    let mut replicas = 3u8;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |what: &str| it.next().cloned().ok_or(format!("{a} needs {what}"));
+        match a.as_str() {
+            "--address" => address = Some(value("host:port")?),
+            "--locality" => locality = value("k=v,...")?,
+            "--replicas" => {
+                let n = value("a number")?;
+                replicas = n
+                    .parse()
+                    .ok()
+                    .filter(|&n: &u8| (1..=7).contains(&n))
+                    .ok_or(format!("--replicas {n}: 1 to 7"))?;
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option {s}\n{USAGE}")),
+            s => dir = Some(s.to_string()),
+        }
+    }
+    let dir = dir.ok_or(format!("cluster init: a directory\n{USAGE}"))?;
+    let address = address.ok_or("cluster init: --address host:port (where others reach it)")?;
+    let at = std::path::Path::new(&dir).join(crate::server::NODE_DIR);
+    let id = nucleus_server::kvnode::init(&at, &address, &locality, replicas)
+        .map_err(|e| format!("cluster init: {e}"))?;
+    println!("node {id:x}: a new cluster's first, at {address}");
+    Ok(())
+}
+
+/// `nucleus cluster kv`.
+fn kv(args: &[String]) -> Result<()> {
+    use nucleus_wire::kv::{Op, Reply};
+    let mut words = Vec::new();
+    let mut target = Target::new("nucleus cluster kv");
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a.starts_with('-') {
+            let mut value = |what: &str| it.next().cloned().ok_or(format!("{a} needs {what}"));
+            if !target.option(a, &mut value)? {
+                return Err(format!("unknown option {a}\n{USAGE}"));
+            }
+        } else {
+            words.push(a.as_str());
+        }
+    }
+    let bytes = |s: &str| crate::kv::unescape(s);
+    let opt = |s: &str| {
+        if s == "-" {
+            Ok(None)
+        } else {
+            bytes(s).map(Some)
+        }
+    };
+    let op = match words[..] {
+        ["get", k] => Op::Get { key: bytes(k)? },
+        ["put", k, v] => Op::Put {
+            key: bytes(k)?,
+            value: bytes(v)?,
+        },
+        ["delete", k] => Op::Delete { key: bytes(k)? },
+        ["cas", k, from, to] => Op::Cas {
+            key: bytes(k)?,
+            from: opt(from)?,
+            to: opt(to)?,
+        },
+        _ => return Err(format!("cluster kv: get, put, delete or cas\n{USAGE}")),
+    };
+    let Backend::Remote(mut client) = target.open()? else {
+        return Err("cluster kv: a server (--host), not a directory".into());
+    };
+    match client.kv(&op, 0).map_err(|e| e.to_string())? {
+        Reply::Done(Some(v)) => println!("{}", crate::kv::escape(&v)),
+        Reply::Done(None) => {
+            if matches!(op, Op::Get { .. }) {
+                println!("(none)");
+            }
+        }
+        Reply::Unknown => {
+            return Err("cluster kv: no answer in time: it may have taken effect".into());
+        }
+        Reply::Unavailable => {
+            return Err("cluster kv: unavailable (no leader reached): not taken effect".into());
+        }
+    }
+    Ok(())
 }
 
 /// The connection options given, and a target to `host` with them.

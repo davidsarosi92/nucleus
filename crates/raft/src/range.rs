@@ -668,6 +668,16 @@ pub fn is_destroyed(t: &dyn KvTxn, id: GroupId) -> Result<bool> {
     Ok(t.get(&local(id, TOMBSTONE))?.is_some())
 }
 
+/// Range `id`'s member dropped here, its id not refused (its node no
+/// longer a member: collected): its local keys deleted, and its keys
+/// unless `keep_keys` (another range here holds some of them).
+pub fn forget(t: &mut dyn KvTxn, id: GroupId, keep_keys: bool) -> Result<()> {
+    if !keep_keys && let Some(s) = load(t, id)? {
+        clear(t, &s.range.desc)?;
+    }
+    drop_local(t, id)
+}
+
 /// Range `id`'s member removed here for good: its keys deleted (if it
 /// holds any: a range merged away gave them to its left neighbour
 /// already), its local keys too, its id refused from now on.

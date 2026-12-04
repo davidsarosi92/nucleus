@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Index, LogStore, Message, NodeId, Raft, Ready, Role, Term};
+use crate::{HardState, Index, LogStore, Message, NodeId, Raft, Ready, Role, Term};
 
 /// A group: one range's.
 pub type GroupId = u64;
@@ -226,6 +226,20 @@ impl MultiNode {
     /// Whether group `g` was removed here for good.
     pub fn is_tombstoned(&self, g: GroupId) -> bool {
         self.store.is_tombstoned(g)
+    }
+
+    /// Group `g`'s member dropped, not refused from now on: its node no
+    /// longer a member (collected, PLAN.md §M20), perhaps one again later.
+    pub fn forget(&mut self, g: GroupId) {
+        if let Some(r) = self.remove(g) {
+            self.store.forget(g, r.hard_state());
+        }
+    }
+
+    /// The term and vote group `g`'s member here was forgotten with, if it
+    /// was: one made again starts from them.
+    pub fn forgotten(&self, g: GroupId) -> Option<HardState> {
+        self.store.forgotten(g)
     }
 
     /// Group `g`'s member removed for good (its range merged away): its

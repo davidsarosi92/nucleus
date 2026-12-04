@@ -70,8 +70,9 @@ impl Default for HostConfig {
 pub enum Answer {
     /// Done: what it returned.
     Done(Out),
-    /// Not served here: the range's leader, or a member, as known —
-    /// ask there (`None`: nowhere known yet; ask again later).
+    /// Not served here, not taken effect: the range's leader, or a
+    /// member, as known — ask there (`None`: nowhere known yet; ask again
+    /// later).
     Elsewhere(Option<(NodeId, Vec<u8>)>),
     /// No answer in time: it may or may not have taken effect.
     Unknown,
@@ -572,13 +573,15 @@ impl Run {
         true
     }
 
-    /// Calls on group `g`'s member here: told to ask elsewhere.
+    /// Calls on group `g`'s member here, removed: their outcome not
+    /// known — a command proposed here may yet commit on the others, so
+    /// running it again could apply it twice.
     fn gone(&mut self, g: GroupId) {
         for (_, out) in &mut self.lanes.lanes {
             if out.as_ref().is_some_and(|(og, _)| *og == g)
                 && let Some((_, w)) = out.take()
             {
-                let _ = w.reply.send(Answer::Elsewhere(None));
+                let _ = w.reply.send(Answer::Unknown);
             }
         }
     }

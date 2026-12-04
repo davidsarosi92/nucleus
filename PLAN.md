@@ -18678,7 +18678,7 @@ with a node killed.
     - Not yet: rebalancing over nodes that join (§M23 — only ranges
       under their rule move); collecting replicas removed while their
       node was away (replica ids needed); liveness carried over from one
-      driver to the next.
+      driver to the next.  (The last two done in C4b.)
 
     **C4a ✅ (2026-12-04): the wire.**  C4 goes in three parts: the
     frames (C4a), a server running a node over TCP (C4b), the commands
@@ -18698,7 +18698,7 @@ with a node killed.
     - 2,000 seeds through the bytes: 689,000 commands, 36,500 crashes,
       linearizable.
 
-    **C4b 🚧: a node run for real.**
+    **C4b ✅ (2026-12-04): a node run for real.**
     - `nucleus_raft::host::Host`: a thread drives a `Node` as the
       simulator does — ticks of a real clock, frames in, a round after
       each (persisted, sent, applied), heartbeats to the driver, the
@@ -18716,6 +18716,84 @@ with a node killed.
       bytes: the third joins and every range is up-replicated to three
       in ~0.5 s; a write through one is read through another; the
       range's leader stopped, the other two elect and serve.
+    - The server (`nucleus_server::kvnode`): the node's log and store on
+      disk under `<dir>/cluster-node`, Raft's frames over `ncp` — new
+      kinds in protocol version 16: `T` a frame (a superuser's login,
+      never answered; a peer thread and connection, a second one for
+      frames of 256 KiB and more, so a snapshot does not hold back
+      heartbeats) and `M`/`m` the replicated key-value store's calls,
+      taken by any server and forwarded to where the key's range is led
+      (at most 3 hops).  Keys from `01`: the cluster's own are below.
+      `nucleus cluster init`, `nucleus server --join --locality
+      --advertise`, `nucleus cluster kv`.  `tests/ranges.rs`: three
+      servers in one process over TCP — every range on all three in
+      2.5 s, calls through each, compare-and-set, the system keys
+      refused, a server with no ranges says so.  By hand: three
+      `nucleus server` processes; the first killed with -9, the others
+      serve at once; started again, it serves what was written meanwhile.
+    - Up-replication took 10 s at first: a change's next step waited
+      the driver's retry (3 s) after the report already showed it done.
+      A report whose members changed (or a learner caught up) now
+      clears the wait: 2.5 s, about five heartbeats (one a step).
+    - **Spreading.**  The rule test failed once steps came faster: two
+      voters ended in one zone.  Placement only looked at diversity when
+      choosing a target; voters placed by count but crowded stayed.  Now
+      a node that would share fewer locality tiers than the most crowded
+      voter is added and swapped in (CockroachDB rebalances for
+      diversity so; each swap lowers what the voters share).
+    - **Liveness carried over.**  A test's node, killed, was never found
+      dead: disk faults crashed the system range's leader faster than
+      `dead_after`, and each new driver measured silence from zero.  Every
+      node now measures silence (ticks since a packet from each node it
+      hears from) and sends it in its heartbeats; the driver takes the
+      least measure of the nodes heard lately.  (That test was meant
+      calm: its disks calmed too — nodes crashing faster than
+      `dead_after` leave a dead one indistinguishable.)
+    - **Collecting removed members** — needed once spreading removes
+      live voters: seed 1272, a voter removed while lagging never
+      learned it and, without pre-vote, stood for election 400 times,
+      deposing every leader.  Nodes report orphans (members that heard
+      no leader for two election timeouts, with the index they know
+      their members as of); the driver has one dropped when the range's
+      leader reported it no member as of that index or later, nothing
+      changing; the node drops it only if it still hears no leader and
+      learned no newer members.  Dropped is forgotten, not refused (the
+      node may be a member again).  Four bugs the seeds found on the
+      way, each a lesson on losing a log:
+      - seed 83: two leaders in a term — a member made again had lost
+        its vote; now the term and vote are kept with the forgotten
+        record, and until a snapshot gives it the range it votes for no
+        one (members lagging in an old membership count it a voter, and
+        with no log it would vote for anyone — it once helped commit
+        what it no longer holds);
+      - seed 83 again: a node the cluster started with made a forgotten
+        initial range anew, alone, at restart — never now;
+      - seeds 336, 1796: a learner collected by a stale report (made a
+        member again after the report) — its leader never sends below
+        what it acknowledged, so it never caught up; hence the index,
+        and the node's own check that it hears no leader;
+      - seed 2956: a crash between the keys going and the log's record
+        brought the range back from the log's snapshot; the log's record
+        goes first, synced (a crash before the keys go finishes at
+        restart).
+      This is the safe part of replica ids without them: a member made
+      again never votes on a log it lost, never takes over a lost one.
+    - Mutants: votes given while abstaining (seed 547), a forgotten
+      initial range made again (seed 83), keys before the log's record
+      (seed 2956) — all caught in 3,000 seeds.  The three checks before
+      a drop cover each other (each alone was found needed by a seed);
+      with all three, removing one survives 3,000 seeds — the report's
+      index is checked by a unit test.
+    - 5,000 seeds: 1.72 M commands, 90,000 crashes, 2,314 nodes
+      replaced, 3,280 splits, 3,123 merges, 3,946 members collected,
+      linearizable; the slowest to settle 6.2 s.  20,000 seeds in
+      648 s: 6.85 M commands, 362,000 crashes, 8,959 nodes replaced,
+      13,079 splits, 12,829 merges, 15,045 members collected, 3.9 M
+      client operations, linearizable; the slowest to settle 8.6 s (13.1
+      s in C3: a dead node no longer waited for by each new driver).
+    - Not yet: grants on the key-value store (a superuser now); scans;
+      large snapshots chunked (a frame is at most 1 GiB); TLS between
+      nodes follows `--peer-tls-ca`, as §M17.5's members.
 
 ### §M21 — Distributed transactions ⬜
 

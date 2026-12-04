@@ -389,6 +389,22 @@ pub fn handle_carried(
     serve(stream, kv, config, id, peer, tls_info, None)
 }
 
+/// No node of the cluster's ranges here.
+fn no_ranges() -> Error {
+    Error {
+        code: "55000",
+        message: "this server is no node of a cluster's ranges".into(),
+        hint: Some("start it with --join, or after `nucleus cluster init`".into()),
+    }
+}
+
+fn kv_key(op: &nucleus_wire::kv::Op) -> &[u8] {
+    use nucleus_wire::kv::Op;
+    match op {
+        Op::Get { key } | Op::Put { key, .. } | Op::Delete { key } | Op::Cas { key, .. } => key,
+    }
+}
+
 fn serve(
     stream: Box<dyn crate::Stream>,
     kv: Arc<dyn Kv>,
@@ -458,6 +474,69 @@ fn serve(
                 },
                 (Some(e), _) => out.write_all(&error_msg(&e, version))?,
                 (None, None) => out.write_all(&error_msg(&protocol("no cluster"), version))?,
+            }
+            out.flush()?;
+            continue;
+        }
+        if kind == nucleus_wire::kind::RAFT {
+            // Another node of the cluster's ranges (PLAN.md §M20): its
+            // frames taken in, one after another, none answered.
+            let refused = if version < 16 {
+                Some(protocol("a cluster's ranges need protocol version 16"))
+            } else if !session.who().superuser {
+                Some(nucleus_sql::access::denied(
+                    "a cluster's node needs a superuser",
+                ))
+            } else if config.kvnode.is_none() {
+                Some(no_ranges())
+            } else {
+                None
+            };
+            match (refused, &config.kvnode) {
+                (None, Some(node)) => node.deliver(body),
+                (refused, _) => {
+                    // Refused: said once, and the connection closed (the
+                    // sender writes on, unanswered).
+                    out.write_all(&error_msg(&refused.unwrap_or_else(no_ranges), version))?;
+                    return out.flush();
+                }
+            }
+            continue;
+        }
+        if kind == nucleus_wire::kind::KV {
+            // A call on the replicated key-value store (PLAN.md §M20).
+            let reply = if version < 16 {
+                Err(protocol("the key-value store needs protocol version 16"))
+            } else {
+                match (&config.kvnode, nucleus_wire::kv::decode(&body)) {
+                    (None, _) => Err(no_ranges()),
+                    (_, Err(_)) => Err(protocol("a malformed key-value call")),
+                    (Some(node), Ok((op, hops))) => {
+                        if !session.who().superuser {
+                            // (Grants on it: later.)
+                            Err(nucleus_sql::access::denied(
+                                "the key-value store needs a superuser",
+                            ))
+                        } else if !crate::kvnode::client_key(kv_key(&op)) {
+                            Err(Error {
+                                code: "22023",
+                                message: "a key-value store's key starts at byte 0x01 \
+                                          (below are the cluster's own)"
+                                    .into(),
+                                hint: None,
+                            })
+                        } else {
+                            Ok(node.call(&op, hops))
+                        }
+                    }
+                }
+            };
+            match reply {
+                Ok(r) => out.write_all(&nucleus_wire::frame(
+                    nucleus_wire::kind::KV_REPLY,
+                    &nucleus_wire::kv::reply_body(&r),
+                ))?,
+                Err(e) => out.write_all(&error_msg(&e, version))?,
             }
             out.flush()?;
             continue;

@@ -100,6 +100,13 @@ pub struct RealFs {
     sync: SyncPolicy,
 }
 
+impl RealFs {
+    /// The OS file system, its files synced as `sync` says.
+    pub fn new(sync: SyncPolicy) -> Self {
+        Self { sync }
+    }
+}
+
 /// A lock held through the OS (`flock` / `LockFileEx`) on an open file.
 struct RealLock {
     file: fs::File,

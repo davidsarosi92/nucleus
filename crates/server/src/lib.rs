@@ -16,6 +16,7 @@ pub mod cluster;
 mod columnar;
 pub mod keyfile;
 pub mod keyring;
+pub mod kvnode;
 mod native;
 pub mod replication;
 pub mod subject_keyfile;
@@ -366,6 +367,9 @@ pub struct Config {
     /// Its replica side, when it follows a primary: told to clients in
     /// the Welcome (§M17.5 R5).
     pub replica: Option<Arc<replication::Replica>>,
+    /// Its node of the cluster's ranges: Raft's frames taken in, the
+    /// replicated key-value store served (PLAN.md §M20).
+    pub kvnode: Option<Arc<kvnode::KvNode>>,
 }
 
 impl Default for Config {
@@ -395,6 +399,7 @@ impl Config {
             replication: None,
             cluster: None,
             replica: None,
+            kvnode: None,
         }
     }
 

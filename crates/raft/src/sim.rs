@@ -531,6 +531,8 @@ pub struct Stats {
     pub snapshots_refused: u64,
     /// Members of ranges merged away replaced by a snapshot.
     pub subsumed: u64,
+    /// Members collected: their node no member any more (§M20).
+    pub collected: u64,
     /// Simulated time from a split begun to its routing changed, summed.
     pub split_micros: u64,
     /// Simulated time from a merge begun (the freeze) to its routing
@@ -914,6 +916,7 @@ impl Cluster {
         self.stats.rewrites += c.rewrites;
         self.stats.snapshots_refused += c.snapshots_refused;
         self.stats.subsumed += c.subsumed;
+        self.stats.collected += c.collected;
         for e in n.node.take_events() {
             match e {
                 Event::Answer { client, seq, out } => self.answer(id, client, seq, out),

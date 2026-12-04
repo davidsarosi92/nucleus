@@ -163,6 +163,9 @@ fn a_node_back_from_a_partition_does_not_depose_the_leader() {
 #[test]
 fn every_voter_replaced_in_turn() {
     let mut c = Cluster::new(4, 3, Faults::CALM, |c| c);
+    // Calm: no disk faults either (nodes crashing faster than a dead one
+    // is found dead leave it never found).
+    c.set_io_errors(0);
     c.settle(5_000);
     let mut rounds = 0;
     while [1, 2, 3].iter().any(|id| !c.nodes[id].stopped) {
@@ -281,6 +284,7 @@ fn raft_under_faults() {
     let (mut snapshots, mut installs, mut rewrites, mut replaced) = (0, 0, 0, 0);
     let (mut ops, mut answered, mut lease_reads, mut index_reads) = (0, 0, 0, 0);
     let (mut splits, mut merges, mut moved, mut refused, mut subsumed) = (0, 0, 0, 0, 0);
+    let mut collected = 0;
     let (mut worst, mut worst_seed) = (0, 0);
     for seed in seeds {
         let r = SplitMix64::new(seed);
@@ -349,6 +353,7 @@ fn raft_under_faults() {
                 moved += stats.moved;
                 refused += stats.snapshots_refused;
                 subsumed += stats.subsumed;
+                collected += stats.collected;
             }
             Err(e) => {
                 eprintln!(
@@ -361,7 +366,7 @@ fn raft_under_faults() {
     eprintln!(
         "{commands} commands committed, {elections} elections, {faults} faults, {crashes} crashes, \
          {snapshots} snapshots, {installs} installed, {rewrites} log rewrites, {replaced} voters replaced; \
-         {splits} splits, {merges} merges ({moved} commands moved, {refused} snapshots refused, {subsumed} members subsumed); \
+         {splits} splits, {merges} merges ({moved} commands moved, {refused} snapshots refused, {subsumed} members subsumed, {collected} collected); \
          {ops} client operations ({answered} answered, {index_reads} ReadIndex, {lease_reads} by lease), linearizable; \
          the slowest to settle {} ms (seed {worst_seed})",
         worst / 1_000

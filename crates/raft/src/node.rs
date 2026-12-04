@@ -168,6 +168,8 @@ pub struct Counts {
     pub snapshots_refused: u64,
     /// Members of ranges merged away removed.
     pub subsumed: u64,
+    /// Members dropped, the driver finding their node no member.
+    pub collected: u64,
 }
 
 /// A group's state machine on a node: its range.
@@ -334,6 +336,13 @@ pub struct Node {
     directory: Option<Directory>,
     /// Addresses heard of otherwise: from heartbeats, from hints.
     addresses: BTreeMap<NodeId, Vec<u8>>,
+    /// Its ticks since it started.
+    ticks: u64,
+    /// The tick it last heard from each node.
+    heard: BTreeMap<NodeId, u64>,
+    /// Members the driver had it drop, at its next turn, with the index
+    /// they knew their members as of then.
+    to_collect: Vec<(GroupId, Index)>,
     timing: Timing,
     address: Vec<u8>,
     locality: Vec<u8>,
@@ -375,6 +384,9 @@ impl Node {
             unanswered: 0,
             directory: None,
             addresses: BTreeMap::new(),
+            ticks: 0,
+            heard: BTreeMap::new(),
+            to_collect: Vec::new(),
             timing: setup.timing,
             address: setup.address.clone(),
             locality: setup.locality.clone(),
@@ -438,6 +450,18 @@ impl Node {
         for g in self.db.read(stored)? {
             if self.groups.is_tombstoned(g) {
                 self.db.write(|t| destroy(t, g))?;
+            } else if !self.groups.has(g) && self.groups.forgotten(g).is_some() {
+                // Forgotten, the crash before its keys went: they go now
+                // (those no other range here holds).
+                let desc = self.db.read(|t| load(t, g))?.map(|s| s.range.desc);
+                let others = self.db.read(stored)?;
+                let mut shared = false;
+                for o in others.into_iter().filter(|&o| o != g) {
+                    if let (Some(d), Some(od)) = (&desc, self.db.read(|t| load(t, o))?) {
+                        shared |= crate::range::overlaps(d, &od.range.desc);
+                    }
+                }
+                self.db.write(|t| crate::range::forget(t, g, shared))?;
             } else if !self.groups.has(g) || unstarted.contains(&g) {
                 self.start_range(g)?;
             }
@@ -448,7 +472,11 @@ impl Node {
         if !self.cfg.voters.is_empty() {
             for d in initial {
                 let g = d.id;
-                if !self.groups.has(g) && !self.groups.is_tombstoned(g) {
+                // (Not one removed here since: merged away, or forgotten.)
+                if !self.groups.has(g)
+                    && !self.groups.is_tombstoned(g)
+                    && self.groups.forgotten(g).is_none()
+                {
                     let range = Range::new(d.clone());
                     let voters = self.cfg.voters.clone();
                     self.db.write(|t| {
@@ -462,6 +490,19 @@ impl Node {
                     })?;
                     self.start_range(g)?;
                 }
+            }
+        }
+        // Members made again where they were forgotten, not yet given the
+        // range by a snapshot: no vote from them.
+        let waiting: Vec<GroupId> = self
+            .apps
+            .iter()
+            .filter(|(g, a)| !a.ready && self.groups.forgotten(**g).is_some())
+            .map(|(&g, _)| g)
+            .collect();
+        for g in waiting {
+            if let Some(r) = self.groups.raft_mut(g) {
+                r.abstain(true);
             }
         }
         let ids: Vec<GroupId> = self.apps.keys().copied().collect();
@@ -602,11 +643,13 @@ impl Node {
 
     /// A tick of its clock.
     pub fn tick(&mut self) {
+        self.ticks += 1;
         self.groups.tick();
     }
 
     /// A packet, [admitted](Self::admit), stepped.
     pub fn step(&mut self, p: Packet) {
+        self.heard.insert(p.from, self.ticks);
         self.groups.step(p);
     }
 
@@ -682,6 +725,9 @@ impl Node {
                     ..App::new(image.range, s.index)
                 };
                 self.counts.installs += 1;
+                if let Some(r) = self.groups.raft_mut(*g) {
+                    r.abstain(false);
+                }
             }
             // (Gone: replaced by a snapshot installed this round.)
             let Some(app) = self.apps.get_mut(g) else {
@@ -880,12 +926,16 @@ impl Node {
                 if self.groups.is_tombstoned(g) {
                     continue;
                 }
+                // (Forgotten here before: its term and vote kept, and no
+                // vote given until a snapshot gives it the range again.)
+                let forgotten = self.groups.forgotten(g);
                 let mut raft = Raft::new(
                     group_config(&self.cfg, g),
-                    HardState::default(),
+                    forgotten.unwrap_or_default(),
                     Log::restore((0, 0), Vec::new(), 0, 0),
                     None,
                 );
+                raft.abstain(forgotten.is_some());
                 // New: it answered no leader of the group.
                 raft.promised_none();
                 self.groups.add(g, raft);
@@ -1017,6 +1067,7 @@ impl Node {
                         .copied()
                         .filter(|&l| r.caught_up(l))
                         .collect(),
+                    members_at: r.membership_index(),
                 });
             }
         }
@@ -1030,6 +1081,18 @@ impl Node {
             led,
             frozen,
             directory: self.directory.as_ref().map_or(0, |d| d.version),
+            silent: self
+                .heard
+                .iter()
+                .filter(|&(&n, _)| n != self.id())
+                .map(|(&n, &at)| (n, self.ticks - at))
+                .collect(),
+            orphans: self
+                .groups
+                .rafts()
+                .filter(|(_, r)| self.orphaned(r))
+                .map(|(g, r)| (g, r.membership_index()))
+                .collect(),
         };
         if let Some(d) = self.driver.as_mut() {
             let ack = d.heartbeat(hb);
@@ -1038,6 +1101,50 @@ impl Node {
             return None;
         }
         Some((self.driver_at(), Control::Heartbeat(hb)))
+    }
+
+    /// Whether a member is perhaps no member any more: it heard no leader
+    /// for two election timeouts.  (One that hears a leader is that
+    /// leader's follower, which keeps what it acknowledged; one that does
+    /// not acknowledged nothing in its term, or its leader is gone.)
+    fn orphaned(&self, r: &Raft) -> bool {
+        r.role() != Role::Leader && r.since_leader() >= 2 * self.cfg.election_ticks
+    }
+
+    /// Members the driver had it drop, dropped — unless one leads now, or
+    /// is gone already: its state and its keys (those no other range here
+    /// holds), its id not refused (the node may be a member again).
+    fn collect(&mut self) -> Fallible<()> {
+        for (g, at) in std::mem::take(&mut self.to_collect) {
+            let Some(r) = self.groups.raft(g) else {
+                continue;
+            };
+            // (Made a member since, perhaps: it learned of newer members,
+            // or hears a leader again.)
+            if !self.orphaned(r) || r.membership_index() > at {
+                continue;
+            }
+            let desc = self
+                .apps
+                .get(&g)
+                .filter(|a| a.ready)
+                .map(|a| a.range().desc.clone());
+            let shared = desc.as_ref().is_some_and(|d| {
+                self.apps
+                    .iter()
+                    .any(|(&o, a)| o != g && a.ready && crate::range::overlaps(&a.range().desc, d))
+            });
+            // The log's record first, durable: a crash before the keys
+            // go leaves keys open finishes forgetting; the other way round,
+            // the log's snapshot would bring the range back.
+            self.groups.forget(g);
+            self.groups.store().sync().map_err(Fault::Log)?;
+            self.db.write(|t| crate::range::forget(t, g, shared))?;
+            self.apps.remove(&g);
+            self.counts.collected += 1;
+            self.events.push(Event::Gone(g));
+        }
+        Ok(())
     }
 
     /// The driver's answer taken in: the history it did not hold.
@@ -1049,6 +1156,7 @@ impl Node {
             return;
         }
         self.cluster = ack.cluster;
+        self.to_collect.extend(ack.collect);
         if let Some(d) = ack.directory {
             self.directory = Some(d);
         }
@@ -1067,6 +1175,9 @@ impl Node {
     /// A control message from node `from` taken in: what to send back.
     /// (An admin command proposed here wants a round after.)
     pub fn control(&mut self, from: NodeId, msg: Control) -> Vec<(NodeId, Control)> {
+        if from != 0 {
+            self.heard.insert(from, self.ticks);
+        }
         match msg {
             Control::Heartbeat(hb) => {
                 self.addresses.insert(hb.node, hb.address.clone());
@@ -1127,6 +1238,7 @@ impl Node {
     /// once it does not; its writes proposed here.  What to send.  (Its
     /// writes want a round after.)
     pub fn drive(&mut self) -> Fallible<Vec<(NodeId, Control)>> {
+        self.collect()?;
         let lead = self
             .groups
             .raft(SYSTEM)

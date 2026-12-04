@@ -46,8 +46,9 @@ use nucleus_wire::{
 /// 11: replication, [`Client::replicate`]; 12: the server's role in the
 /// Welcome, [`Client::role`], and the session's commit token in each
 /// Ready, [`Client::last_commit`]; 13: the routes of a replication
-/// stream; 14: the branches in it; 15: each branch's own, where made).
-pub const PROTOCOL_VERSION: u16 = 15;
+/// stream; 14: the branches in it; 15: each branch's own, where made;
+/// 16: a cluster's ranges, [`Client::kv`] and [`Client::raft_frames`]).
+pub const PROTOCOL_VERSION: u16 = 16;
 /// A [`Cursor`]'s batch when none is given: rows the server sends before
 /// it waits for the client.
 pub const DEFAULT_FETCH: u32 = 1000;
@@ -2078,6 +2079,52 @@ impl Client {
                 k as char
             ))),
         }
+    }
+
+    /// A call on a cluster's replicated key-value store (protocol
+    /// version 16; nucleus PLAN.md §M20): its answer.  Any server of the
+    /// cluster takes it, forwarding it where its key's range is led.
+    pub fn kv(
+        &mut self,
+        op: &nucleus_wire::kv::Op,
+        hops: u8,
+    ) -> Result<nucleus_wire::kv::Reply, Error> {
+        if self.version < 16 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}: its key-value store needs 16",
+                self.version
+            )));
+        }
+        self.send(nucleus_wire::kind::KV, &nucleus_wire::kv::encode(op, hops))?;
+        let (kind, body) = self.read()?;
+        match kind {
+            b'E' => Err(Error::Server(Input::new(&body).server_error()?)),
+            nucleus_wire::kind::KV_REPLY => Ok(nucleus_wire::kv::read_reply(&body)?),
+            k => Err(Error::Protocol(format!(
+                "unexpected message {:?} for a key-value call",
+                k as char
+            ))),
+        }
+    }
+
+    /// Frames of Raft's sent to the server, a node of the cluster's
+    /// ranges (protocol version 16; a superuser's login): not answered —
+    /// a refusal comes as an error, and the server closes the connection.
+    pub fn raft_frames(&mut self, frames: &[Vec<u8>]) -> Result<(), Error> {
+        if self.version < 16 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}: a cluster's ranges need 16",
+                self.version
+            )));
+        }
+        // One write for them all.
+        let mut out = Vec::with_capacity(frames.iter().map(|f| f.len() + 5).sum());
+        for f in frames {
+            out.extend_from_slice(&frame(nucleus_wire::kind::RAFT, f));
+        }
+        self.conn.get_mut().write_all(&out)?;
+        self.conn.get_mut().flush()?;
+        Ok(())
     }
 
     /// Says Bye and closes.

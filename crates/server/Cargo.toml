@@ -14,6 +14,7 @@ nucleus-sql.workspace = true
 nucleus-wire.workspace = true
 nucleus-txn.workspace = true
 nucleus-client.workspace = true
+nucleus-raft.workspace = true
 
 [dev-dependencies]
 nucleus-platform.workspace = true

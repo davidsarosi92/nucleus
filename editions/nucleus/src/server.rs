@@ -16,6 +16,10 @@ use nucleus_server::{
     Config, DEFAULT_PASSWORD, DEFAULT_USER, FrontEnds, Password, Trust, serve_front_end,
 };
 
+/// Where in a server's directory its node of the cluster's ranges lives
+/// (PLAN.md §M20).
+pub const NODE_DIR: &str = "cluster-node";
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let Some(dir) = args.first() else {
         return Err("server: missing <dir>".into());
@@ -86,6 +90,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut lease = std::time::Duration::from_secs(5);
     let mut witness = false;
     let mut rejoin = false;
+    // A node of the cluster's ranges (§M20): the nodes to join by, where
+    // it stands, where others reach it.
+    let mut join = Vec::<String>::new();
+    let mut locality = String::new();
+    let mut advertise = None::<String>;
     let mut replica_user = DEFAULT_USER.to_string();
     let mut replica_password = std::env::var("NUCLEUS_REPLICA_PASSWORD")
         .ok()
@@ -251,6 +260,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
             }
             "--witness" => witness = true,
+            "--join" => {
+                join.extend(
+                    rest.next()
+                        .ok_or("--join needs host:port,…")?
+                        .split(',')
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            "--locality" => {
+                locality = rest
+                    .next()
+                    .ok_or("--locality needs region=…,zone=…")?
+                    .clone()
+            }
+            "--advertise" => {
+                advertise = Some(rest.next().ok_or("--advertise needs host:port")?.clone())
+            }
             "--rejoin" => rejoin = true,
             "--sync-replicas" => {
                 let n = rest.next().ok_or("--sync-replicas needs a number")?;
@@ -510,6 +537,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         replication: None,
         cluster: None,
         replica: None,
+        kvnode: None,
     };
     // A replaced primary's way back (§M17.5 R7): its directory set aside
     // once it exited so, then a replica of the cluster until promoted.
@@ -775,10 +803,48 @@ pub fn run(args: &[String]) -> Result<(), String> {
         // looking for the primary passes it by, §M17.5 R5).
         db.engine().set_replica(true);
     }
+    // A node of the cluster's ranges (§M20): one made by `nucleus
+    // cluster init`, one that ran here before, or — with --join — new.
+    let node_dir = Path::new(dir).join(NODE_DIR);
+    let kvnode = if !join.is_empty() || node_dir.join(nucleus_server::kvnode::NODE_FILE).exists() {
+        let address = advertise
+            .clone()
+            .or_else(|| listen.clone())
+            .unwrap_or_else(|| format!("127.0.0.1:{}", nucleus_server::DEFAULT_PORT));
+        let peer = nucleus_client::Config {
+            user: replica_user.clone(),
+            password: replica_password
+                .clone()
+                .or_else(|| Some(DEFAULT_PASSWORD.to_string())),
+            tls: peer_tls.clone(),
+            ..Default::default()
+        };
+        let mut c = nucleus_server::kvnode::KvConfig::new(node_dir, address.clone(), peer);
+        c.locality = locality.clone();
+        c.join = join.clone();
+        let n = nucleus_server::kvnode::KvNode::start(c).map_err(|e| format!("cluster: {e}"))?;
+        nucleus_platform::log!(
+            "nucleus: node {:x} of the cluster's ranges, at {address}{}",
+            n.id(),
+            if join.is_empty() {
+                String::new()
+            } else {
+                format!(", joining by {}", join.join(","))
+            }
+        );
+        Some(n)
+    } else if !locality.is_empty() || advertise.is_some() {
+        return Err(
+            "--locality and --advertise go with --join (or after `nucleus cluster init`)".into(),
+        );
+    } else {
+        None
+    };
     let config = Config {
         replication: primary,
         cluster: member,
         replica: replica.clone(),
+        kvnode,
         ..config
     };
     if let Some(r) = &replica {

@@ -23,6 +23,7 @@ nucleus-range.workspace = true
 nucleus-sql.workspace = true
 nucleus-server.workspace = true
 nucleus-client.workspace = true
+nucleus-wire.workspace = true
 nucleus-pg-compat.workspace = true
 nucleus-mongo-compat.workspace = true
 nucleus-ndjson.workspace = true

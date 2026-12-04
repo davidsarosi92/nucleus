@@ -498,6 +498,8 @@ pub struct Report {
     pub changing: bool,
     /// Its learners caught up with the leader.
     pub caught_up: Vec<NodeId>,
+    /// Where its members are known as of (their entry's index).
+    pub members_at: Index,
 }
 
 /// A node to the driver, every few ticks.
@@ -519,6 +521,13 @@ pub struct Heartbeat {
     pub frozen: Vec<(GroupId, u64)>,
     /// The version of the directory it holds (0: none).
     pub directory: u64,
+    /// The nodes it has heard from since it started, each with the ticks
+    /// since it last did (a packet of any kind).
+    pub silent: Vec<(NodeId, u64)>,
+    /// Ranges it holds a member of that knows no leader, or is no member
+    /// as it knows — perhaps removed while it was away — each with where
+    /// its members are known as of there.
+    pub orphans: Vec<(GroupId, Index)>,
 }
 
 /// Who is where: the nodes and the ranges with their voters, as the
@@ -562,6 +571,9 @@ pub struct Ack {
     pub refused: bool,
     /// The directory, if the node's is not the driver's.
     pub directory: Option<Directory>,
+    /// Its members to drop: the ranges' leaders reported it no member,
+    /// as of the index it knew its members as of (none learned since).
+    pub collect: Vec<(GroupId, Index)>,
 }
 
 /// A message between a node and the driver.
@@ -702,6 +714,8 @@ pub struct Driver {
     seq: u64,
     /// Changes to the directory so far.
     changes: u64,
+    /// Each node's measures of the others' silence, and when it sent them.
+    silence: BTreeMap<NodeId, (u64, Vec<(NodeId, u64)>)>,
 }
 
 impl Driver {
@@ -782,6 +796,7 @@ impl Driver {
             requests: VecDeque::new(),
             seq: 0,
             changes: 0,
+            silence: BTreeMap::new(),
         })
     }
 
@@ -826,21 +841,38 @@ impl Driver {
     /// Node `n`'s liveness.  A driver just elected has heard no one: a
     /// node it has not heard is suspect — neither a place for a replica
     /// nor yet dead — until it has been unheard as long as one dead.
+    ///
+    /// Silence is measured by every node too — ticks since it last had a
+    /// packet from each node it hears from — and sent in its heartbeats:
+    /// a driver just elected knows how long a node has been silent from
+    /// those measures (else it could not find one dead until `dead_after`
+    /// of its own, and drivers following each other faster than that
+    /// would never), and a node any of them heard lately is not dead.
     pub fn liveness(&self, n: NodeId) -> Liveness {
-        let Some(&at) = self.heard.get(&n) else {
-            return if self.now >= self.timing.dead_after {
-                Liveness::Dead
-            } else {
-                Liveness::Suspect
-            };
-        };
-        let since = self.now - at;
-        if since >= self.timing.dead_after {
+        let own = self.heard.get(&n).map(|&at| self.now - at);
+        if own.is_some_and(|s| s < self.timing.suspect_after) {
+            return Liveness::Live;
+        }
+        // The least silence measured: by this driver, and by the nodes
+        // heard from lately (theirs aged since they said).
+        let measured = self
+            .silence
+            .iter()
+            .filter(|&(&r, &(at, _))| r != n && self.now - at < self.timing.suspect_after)
+            .filter_map(|(_, (at, silent))| {
+                silent
+                    .iter()
+                    .find(|(m, _)| *m == n)
+                    .map(|(_, s)| s + (self.now - at))
+            })
+            .chain(own)
+            .min();
+        // None measured: silent at least since this driver started.
+        let silence = measured.unwrap_or(self.now);
+        if silence >= self.timing.dead_after {
             Liveness::Dead
-        } else if since >= self.timing.suspect_after {
-            Liveness::Suspect
         } else {
-            Liveness::Live
+            Liveness::Suspect
         }
     }
 
@@ -913,6 +945,7 @@ impl Driver {
     /// A heartbeat taken in: the node registered if new (refused if of
     /// another cluster, or its id another node's), its reports kept.
     pub fn heartbeat(&mut self, hb: Heartbeat) -> Ack {
+        let (node, orphans) = (hb.node, hb.orphans.clone());
         let refused = (hb.cluster != 0 && hb.cluster != self.cluster.id)
             || self
                 .nodes
@@ -925,6 +958,7 @@ impl Driver {
                 history: Vec::new(),
                 refused,
                 directory: None,
+                collect: Vec::new(),
             };
         }
         if !self.nodes.contains_key(&hb.node) {
@@ -939,17 +973,24 @@ impl Driver {
             self.changes += 1;
         }
         self.heard.insert(hb.node, self.now);
+        self.silence.insert(hb.node, (self.now, hb.silent));
         for r in hb.led {
             let newer = self.reports.get(&r.range).is_none_or(|o| {
                 r.term > o.term || (r.term == o.term && r.desc.generation >= o.desc.generation)
             });
             if newer {
-                if self
-                    .reports
-                    .get(&r.range)
-                    .is_none_or(|o| o.voters != r.voters)
-                {
+                let old = self.reports.get(&r.range);
+                if old.is_none_or(|o| o.voters != r.voters) {
                     self.changes += 1;
+                }
+                // Its members changed, or a learner caught up: the change
+                // sent is done (or another was), the next one not held
+                // back for the retry's wait.
+                if old.is_some_and(|o| {
+                    (&o.voters, &o.learners, o.changing, &o.caught_up)
+                        != (&r.voters, &r.learners, r.changing, &r.caught_up)
+                }) {
+                    self.moved.remove(&r.range);
                 }
                 self.reporter.insert(r.range, hb.node);
                 self.reported.insert(r.range, self.now);
@@ -965,6 +1006,10 @@ impl Driver {
                 .or_default()
                 .insert(hb.node, generation);
         }
+        let collect: Vec<(GroupId, Index)> = orphans
+            .into_iter()
+            .filter(|&(g, at)| self.collectable(node, g, at))
+            .collect();
         let from = hb.history_len.min(self.history.len() as u64);
         Ack {
             cluster: self.cluster.id,
@@ -972,6 +1017,7 @@ impl Driver {
             history: self.history[from as usize..].to_vec(),
             refused: false,
             directory: (hb.directory != self.version()).then(|| self.directory()),
+            collect,
         }
     }
 
@@ -1460,7 +1506,12 @@ impl Driver {
                 if voters.iter().any(|&v| self.liveness(v) != Liveness::Live) {
                     return Placement::Wait;
                 }
-                return Placement::Move(voters.clone(), Vec::new());
+                match self.spread_by(voters, l) {
+                    // In the place of the voter it spreads the range wider
+                    // than.
+                    Some(w) => v.retain(|&x| x != w),
+                    None => return Placement::Move(voters.clone(), Vec::new()),
+                }
             }
             v.push(l);
             v.sort_unstable();
@@ -1493,7 +1544,79 @@ impl Driver {
             let v = voters.iter().copied().filter(|&x| x != out).collect();
             return Placement::Move(v, Vec::new());
         }
+        // Spread: a node that would share less of its locality with the
+        // others than the most crowded voter does, added to take its
+        // place (CockroachDB's allocator rebalances for diversity so).
+        // Each swap lowers the localities the voters share, so swaps end.
+        let worst = self.most_crowded(voters);
+        let keep: Vec<NodeId> = voters.iter().copied().filter(|&v| v != worst).collect();
+        if let Some(t) = self.target(&rule, &keep, voters, &load)
+            && self.crowding(t, &keep) < self.crowding(worst, &keep)
+        {
+            return Placement::Move(voters.clone(), vec![t]);
+        }
         Placement::Placed
+    }
+
+    /// The ranges a split or merge is under way on.
+    fn busy(&self) -> Vec<GroupId> {
+        match &self.intent {
+            Some(
+                Intent::Split { left, right, .. }
+                | Intent::Freeze { left, right, .. }
+                | Intent::Thaw { left, right, .. }
+                | Intent::Absorb { left, right, .. },
+            ) => vec![*left, *right],
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether node `n`'s member of range `g`, knowing its members as of
+    /// index `at`, is to be collected: the range's leader reported lately
+    /// that `n` is no member, as of `at` or later (a report older than the
+    /// change that made it one says nothing) — no change of its members
+    /// under way, none sent lately, no split or merge on it.  (A member
+    /// that lost its log could not be a leader's follower again: the
+    /// leader never sends below what it acknowledged.)  (A member that missed its own removal never learns of it
+    /// otherwise; one that lagged still thinks itself a voter and stands
+    /// for election.  To be a voter again a node is a learner first, and
+    /// that shows in the reports first: no voter is ever collected.)
+    fn collectable(&self, n: NodeId, g: GroupId, at: Index) -> bool {
+        let fresh = self
+            .reported
+            .get(&g)
+            .is_some_and(|&at| self.now - at < self.timing.suspect_after);
+        let Some(r) = self.reports.get(&g).filter(|_| fresh) else {
+            return false;
+        };
+        self.ranges.contains_key(&g)
+            && !self.busy().contains(&g)
+            && !r.changing
+            && r.members_at >= at
+            && self.reporter.get(&g) != Some(&n)
+            && !r.voters.contains(&n)
+            && !r.learners.contains(&n)
+            && self
+                .moved
+                .get(&g)
+                .is_none_or(|&at| self.now >= at + self.timing.retry)
+    }
+
+    /// The voter sharing the most of its locality with the others.
+    fn most_crowded(&self, voters: &[NodeId]) -> NodeId {
+        voters
+            .iter()
+            .copied()
+            .max_by_key(|&v| (self.crowding(v, voters), v))
+            .expect("voters")
+    }
+
+    /// The voter a learner `l` would spread the range wider than, if one:
+    /// the most crowded, if `l` shares less with the rest than it does.
+    fn spread_by(&self, voters: &[NodeId], l: NodeId) -> Option<NodeId> {
+        let worst = self.most_crowded(voters);
+        let keep: Vec<NodeId> = voters.iter().copied().filter(|&v| v != worst).collect();
+        (self.crowding(l, &keep) < self.crowding(worst, &keep)).then_some(worst)
     }
 
     /// Whether every range is reported lately and placed by its rule.
@@ -1526,17 +1649,7 @@ impl Driver {
     /// operators carried out by the ranges' leaders, as TiKV's PD has
     /// them).
     fn place(&mut self, out: &mut Vec<Action>) {
-        let busy: Vec<GroupId> = match &self.intent {
-            Some(Intent::Split { left, right, .. }) => vec![*left, *right],
-            Some(
-                Intent::Freeze { left, right, .. }
-                | Intent::Thaw { left, right, .. }
-                | Intent::Absorb { left, right, .. },
-            ) => {
-                vec![*left, *right]
-            }
-            None => Vec::new(),
-        };
+        let busy = self.busy();
         let ranges: Vec<GroupId> = self.ranges.keys().copied().collect();
         for g in ranges {
             if busy.contains(&g)
@@ -1680,6 +1793,8 @@ mod tests {
             led,
             frozen,
             directory: 0,
+            silent: Vec::new(),
+            orphans: Vec::new(),
         }
     }
 
@@ -1693,6 +1808,7 @@ mod tests {
             learners: Vec::new(),
             changing: false,
             caught_up: Vec::new(),
+            members_at: 0,
         }
     }
 
@@ -1993,6 +2109,82 @@ mod tests {
             }
             d.tick(0);
         }
+    }
+
+    /// A driver just elected has not heard a node: it is suspect — dead
+    /// if the nodes it hears measured it silent that long, not if one of
+    /// them heard it lately.
+    #[test]
+    fn silence_is_measured_by_every_node() {
+        let at = [(1, "zone=a"), (2, "zone=b"), (4, "zone=d")];
+        let mut d = placing(&at, &[1, 2, 3], &[], &[]);
+        assert_eq!(d.liveness(3), Liveness::Suspect);
+        let says = |n: NodeId, silent: Vec<(NodeId, u64)>| Heartbeat {
+            silent,
+            ..heartbeat(n, Vec::new(), Vec::new())
+        };
+        d.heartbeat(says(1, vec![(3, 100_000), (2, 0)]));
+        assert_eq!(d.liveness(3), Liveness::Dead, "as node 1 measured");
+        d.heartbeat(says(2, vec![(3, 1)]));
+        assert_eq!(d.liveness(3), Liveness::Suspect, "node 2 heard it");
+        // Those of nodes not heard lately are not taken.
+        keep_alive(&mut d, &[1, 4], 25);
+        d.heartbeat(says(1, vec![(3, 100_000)]));
+        assert_eq!(d.liveness(3), Liveness::Dead, "node 2's measure stale");
+    }
+
+    /// A member a node holds of a range whose leader reported it no
+    /// member — as of the index the node knew its members as of, or
+    /// later — is collected; not one of a member, nor while a change is
+    /// under way, nor by a report older than what the node knew.
+    #[test]
+    fn members_missing_their_removal_are_collected() {
+        let at = [(1, "zone=a"), (2, "zone=b"), (3, "zone=c"), (4, "zone=d")];
+        let mut d = placing(&at, &[1, 2, 3], &[], &[]);
+        let mut r = report(&desc(2, &[1], Some(&[5])), false);
+        r.members_at = 7;
+        d.heartbeat(heartbeat(1, vec![r.clone()], Vec::new()));
+        let orphan = |n: NodeId, at: Index| Heartbeat {
+            orphans: vec![(2, at)],
+            ..heartbeat(n, Vec::new(), Vec::new())
+        };
+        assert_eq!(d.heartbeat(orphan(4, 5)).collect, vec![(2, 5)]);
+        assert_eq!(d.heartbeat(orphan(4, 7)).collect, vec![(2, 7)]);
+        assert!(d.heartbeat(orphan(4, 8)).collect.is_empty(), "knew later");
+        assert!(d.heartbeat(orphan(3, 5)).collect.is_empty(), "a member");
+        r.learners = vec![4];
+        d.heartbeat(heartbeat(1, vec![r.clone()], Vec::new()));
+        assert!(d.heartbeat(orphan(4, 5)).collect.is_empty(), "a learner");
+        r.learners = Vec::new();
+        r.changing = true;
+        d.heartbeat(heartbeat(1, vec![r.clone()], Vec::new()));
+        assert!(d.heartbeat(orphan(4, 5)).collect.is_empty(), "changing");
+        // Unknown ranges (merged away, never reported): not.
+        let o = Heartbeat {
+            orphans: vec![(9, 0)],
+            ..heartbeat(4, Vec::new(), Vec::new())
+        };
+        assert!(d.heartbeat(o).collect.is_empty());
+    }
+
+    /// Voters crowded in one locality while a node elsewhere would spread
+    /// the range wider: one is swapped for it, a learner first.
+    #[test]
+    fn crowded_voters_are_spread() {
+        let at = [
+            (1, "region=eu,zone=a"),
+            (2, "region=eu,zone=a"),
+            (3, "region=eu,zone=b"),
+            (4, "region=us,zone=a"),
+        ];
+        let d = placing(&at, &[1, 2, 3], &[], &[]);
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 3], vec![4]));
+        // Caught up: in the place of the most crowded.
+        let d = placing(&at, &[1, 2, 3], &[4], &[4]);
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 3, 4], vec![]));
+        // Spread already: placed.
+        let d = placing(&at, &[1, 3, 4], &[], &[]);
+        assert_eq!(d.placement(2), Placement::Placed);
     }
 
     /// A new replica goes where it adds diversity — another region over
