@@ -247,6 +247,7 @@ are marked ✅.
 | D23 | How a stream is stored and read (§M16.5) | ✅ **A stream is an append-only table whose key the commit gives** (2026-11-27, taken under "the whole of F2" without a question, as recommended): an entry's offset is its stream's next sequence number, assigned by the engine under the commit lock — dense from 1, in commit order, so every snapshot sees a gap-free prefix of the stream and a consumer that read to offset n never later finds an n−1 (an offset taken at write time, as a sequence's, commits out of order and is lost to a consumer already past it: the outbox's known flaw).  Appenders never conflict.  Its columns are declared as a table's, with `offset` and `time` (the commit's, nanoseconds) added; rows only appended, removed only from the head (retention).  A consumer group's offset is a row written in the consumer's transaction, so the work and the offset commit together (exactly once).  A changefeed is such a stream that a table's writes append to in their own transaction — not a reading of the MVCC versions, which would need an index by time over every key and lose what vacuum and the history's retention remove | offsets from a sequence (out of order); FoundationDB's versionstamps (a commit's timestamp and an index: ordered but not dense, so no gap detection, D21); changefeeds from MVCC versions or the WAL (a separate retention and an index by time to build; the WAL's records are physical) |
 | D24 | How devices sync with a server (§M16.7) | ✅ **One `SYNC` exchange, the device's state and the rules in the engine, the network the driver's** (2026-12-02, taken on the user's word to do §M16.7, as recommended): a device's database (§M14.23) holds *shapes* — one table's rows a query selects, read on the server as the device's user, so row-level security decides what it holds — and an *outbox* of its own writes, captured as a changefeed captures them.  The driver asks its local database for a request (`SYNC REQUEST`), runs it on the server (`SYNC $1`) and gives the answer back (`SYNC APPLY $1`): three statements, so every driver and transport carries sync as it is, and the browser's engine needs no network of its own.  The server applies the outbox's writes in one transaction, exactly once per device (Replicache's last mutation id), under the table's rule — the server wins unless the row is as the device saw it, the last writer by hybrid logical clocks, or a module's merge function — and answers, in the same snapshot, each write's outcome with the row as the shape now reads it (Realm's compensating writes) and each shape's changes since the device's position, read as the difference between the shape at that commit and now (time travel, §M14.14); past the history's retention the shape is sent whole | the server keeping each device's copy (memory per device); changes read from changefeeds (a feed per table, and rows that leave a shape by a policy or another table's write are missed); CRDTs for every table (convergence without the server's constraints and policies) |
 | D25 | How replicas follow a primary (§M17.5) | ✅ **Logical: the primary's WAL decoded into commits of user keys, applied by the replica's own engine at the same commit timestamps** (2026-12-02, taken on the user's word to do §M17.5, as recommended): the store's WAL already logs key batches, so a decoder on the primary turns them into each commit's writes (a big transaction's spilled intents gathered until its commit record, the vacuum's rewrites and deletes passed over) and streams them over `ncp`; the replica applies each as a commit at the primary's timestamp, so snapshots, `AS OF`, live queries and the catalog cache work there as they do on the primary, its history and vacuum are its own (no feedback, no reader cancelled), its storage engines and keys may differ, and it starts from a snapshot (§M14.18's backup form) and the decoded commits after it (prior art: PostgreSQL's logical decoding and its reorder buffer, MySQL's row-based binary log, Debezium) | physical: the WAL's records replayed into a copy of the data file (PostgreSQL's streaming replication) — rejected: fresh ranges written without the WAL (D16) would be missing, the primary's vacuum would delete versions the replica's readers need (PostgreSQL's `hot_standby_feedback` and query cancellations), branches are not in the WAL, and the engine's state that commits keep in memory (spilled transactions, watches, streams' heads) would have to be rebuilt record by record |
+| D26 | How the keyspace is cut into ranges (§M18) | **Logical ranges over one store a node; descriptors as keys (`00 26`, keyed by end key) with a generation; a ranged KV implementation (router, location cache, range servers over a transport) beside the local one; sizes approximate and checked periodically; splits at forced boundaries and units the layer above names; load splits by sampled keys** (2026-12-04, proposed with §M18's study; taken on the user's word to do §M18) | physical ranges, each a store of its own (HBase's regions' files): a split would copy or link data and a commit across ranges would need two-phase commit on one node — before §M21 has it; exact per-write range statistics (CockroachDB's): a cost on every commit for what a periodic estimate decides as well; hash sharding by default (YugabyteDB): loses ordered scans across a table, kept for §M22 as an option |
 
 ---
 
@@ -307,7 +308,7 @@ are marked ✅.
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
 | | M17 | Further models (decide later) | ⏸ |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
-| **F3 — Distributed** | M18 | Range partitioning (still single-node) | ⬜ |
+| **F3 — Distributed** | M18 | Range partitioning (still single-node) | 🔄 (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5 |
 | | M19 | Per-range Raft replication | ⬜ |
 | | M20 | Cluster membership + placement | ⬜ |
 | | M21 | Distributed transactions (HLC) | ⬜ |
@@ -17373,7 +17374,7 @@ drivers fail over without application changes.
 
 A distributed implementation of the KV contract.  F1/F2 code is unchanged.
 
-### §M18 — Range partitioning (single node) ⬜
+### §M18 — Range partitioning (single node) 🔄
 
 - Split the keyspace into contiguous ranges; range descriptors live in the
   KV (meta range).
@@ -17382,6 +17383,195 @@ A distributed implementation of the KV contract.  F1/F2 code is unchanged.
   the network comes in.
 - SQL table partitions (§M14.20) map onto ranges, so a partition and its
   storage mode can be placed as a unit later.
+
+- *Study (2026-12-04).*  §F3 begins here; as agreed for §F3 (2026-11-28),
+  the systems first, then the design.
+  - *What others do.*
+    - **CockroachDB** (docs: distribution layer, load-based splitting,
+      replication zones): ranges of contiguous keys, 512 MiB at most and
+      128 MiB at least by default (`range_max_bytes`, `range_min_bytes`;
+      64 MiB in its early versions, raised 8× in 2020 for density); a
+      two-level index at the start of the keyspace, meta1 addressing
+      meta2 and meta2 the ranges, each record keyed by its range's *end*
+      key (`meta2/M` holds `[G, M)`), so a scan from `k` finds the range
+      holding `k` at once; meta1 never split.  Nodes cache descriptors;
+      the `DistSender` cuts a batch by range and resends a part refused
+      for a stale view.  A split makes two ranges of the same members in
+      one transaction updating meta2 — no data copied; a small range is
+      merged into its left neighbour (the left consumes the right) when
+      both fit under the maximum; manual split points kept by a "sticky"
+      mark the merge queue respects (its range-merge RFC and issue
+      #37487).  **Load-based splitting**: a range past
+      `kv.range_split.load_qps_threshold` (2,500/s; CPU time in later
+      versions) samples its requests' keys and splits where two
+      heuristics agree — load balanced on both sides, few requests
+      crossing the new boundary — and gives up on a key holding ≥ 25 %
+      of the samples or on a clear direction (> 80 % one way: a
+      sequential insert, which a split does not help).
+    - **TiKV / PD** (TiDB docs): regions of 256 MiB since 8.4 (96 MiB
+      before: too many regions cost resources and speed); a split found
+      by a periodic check against approximate sizes (from the storage
+      engine's file properties, not counted per write); a region's
+      *epoch* — `version` raised by each split and merge, `conf_ver` by
+      each membership change — refuses a request made for an older
+      shape (`EpochNotMatch`), and the client drops its cached region
+      and cuts the request again.  Load base split: read QPS past 3,000,
+      or traffic or CPU past theirs, for 10 s in a row.  PD merges small
+      neighbours.
+    - **FoundationDB** (`design/data-distributor-internals.md`): shards
+      of about equal size, the map kept in its own keyspace
+      (`\xff/keyServers/<start key>` → the shard's servers, consecutive
+      start keys bounding a shard; `\xff/serverKeys/<server>/<start>`
+      the reverse); a shard's size bound grows with the database's
+      (about 40 MB to a 500 MB cap); split past it or past a write
+      bandwidth, merged when both small and cold; moves in transactions
+      under a lock key.  Its transactions are not per shard: one
+      sequencer, resolvers and logs for all (unbundled) — the other
+      architecture §M19's study weighs.
+    - **HBase** (reference guide): regions in `hbase:meta`; a stepping
+      split policy (small first splits, then 10 GB); merges by a
+      normalizer, periodic, regions at least days old.  **Bigtable**
+      (OSDI 2006, §5.1): a three-level location hierarchy (a Chubby
+      file, the root tablet, METADATA tablets) whose rows are keyed by
+      table and *end row*, clients caching locations and prefetching
+      several.
+    - **Spanner** (docs: schema and data model): "splits" of contiguous
+      rows, boundaries added and removed by size and load, never inside
+      a row with its interleaved children while they fit — a hot row is
+      isolated with its children.
+    - **YugabyteDB** (docs: tablet splitting): hash sharding by default,
+      tablets pre-split; range sharding one tablet at first; automatic
+      splitting in phases by shards per node (128 MiB while few, 10 GiB,
+      then 100 GiB) — small tables stop costing tablets.
+    - **MongoDB** (manual): chunks (ranges) of 128 MiB, inclusive lower
+      and exclusive upper bound; a chunk of one shard-key value cannot be
+      split ("jumbo"); since 7.0 an auto-merger squashes contiguous
+      chunks of one shard once their history may be dropped.
+    - Models: choosing `k` contiguous ranges of a sequence of weighted
+      keys minimizing the heaviest is *chains-on-chains partitioning*,
+      solved exactly and fast (Pınar and Aykanat, JPDC 2004: prefix sums,
+      parametric search); the two-way case is a weighted median.
+      Google's Slicer (OSDI 2016) balances by splitting hot and merging
+      cold slices in a hashed keyspace.
+  - *Common ground.*  Every one of them: ranges of contiguous keys (or
+    of hashed keys); descriptors kept as data in the system itself; a
+    location cache in every client, corrected by a refusal carrying a
+    version of the range's shape; splits as metadata (no data copied on
+    one node), merges into a neighbour; a size bound with hysteresis
+    (merge only well below the split size); load splits by sampled keys.
+    Differences: exact per-write statistics (CockroachDB) or approximate
+    sizes found by a periodic check (TiKV, FoundationDB); one fixed size
+    (most) or one growing with the data or the shard count
+    (FoundationDB, YugabyteDB); the meta index one level or two.
+  - *What nucleus has.*  The KV contract (principle 1), so a ranged
+    implementation can stand beside the local one (principle 12: the
+    KV implementation is registered), the SQL layer unchanged.  A
+    store's keys in one B+tree per branch, some tables' in the LSM tree
+    (routes, §M14.28) — one WAL a branch, a commit atomic across
+    engines.  `BTree::split_keys` already cuts a key range into parts of
+    about equal leaves from the internal nodes alone (parallel scans,
+    §M14.20) — the size split's key at the cost of a few pages.  The
+    keyspace (DOCS §8.2): reserved keys under `00`, a table's under
+    `01 <table id>`: its rows (`00000000 <pk>`), its indexes, a long
+    value's chunks (`FFFFFFFF <pk> <column> <chunk>`), a column table's
+    segments (`FFFFFFFE <segment id> <column>`: by a hash of their
+    contents, not by row) and directory (`FFFFFFFC <last key>`);
+    partitions are tables of their own.  Branches: a tree and a WAL
+    each, made copy-on-write.
+  - *What follows for nucleus.*
+    - **Ranges are logical on one node** (as CockroachDB's and TiKV's
+      share one storage engine a node): a range is a key span and its
+      descriptor; its keys stay where they are.  A split or a merge is a
+      transaction over descriptors — constant time, nothing moved.  The
+      store's one WAL a branch keeps commits atomic across ranges, as
+      now; §M21 replaces that with intents and transaction records when
+      ranges live apart.
+    - **Descriptors are data** (principle 8): `00 26 02 <end key>` →
+      the descriptor (version 1, range id, start key, generation, flags:
+      sticky, its boundary forced), keyed by end key as CockroachDB's
+      meta2 and Bigtable's METADATA; `00 26 01 <end key>` reserved for a
+      meta1 level once meta2 itself is split (§M20: on one node a few
+      thousand records fit one range); `00 26 00` the next range id.
+      Being keys, a **branch inherits its parent's ranges** as it is
+      made (copy-on-write) and splits on its own after; a replica of
+      §M17.5 holds the same descriptors; `AS OF` routes by today's.
+    - **A generation** (TiKV's epoch `version`) raised by every split
+      and merge of the range: a request names the range and generation
+      it was cut for; a range serving another refuses it with its
+      current descriptor (and its neighbours' when merged), and the
+      router corrects its cache and cuts the request again.
+    - **The router and the ranges' servers in one process**: a ranged
+      `Kv` whose transactions cut each batch, scan (forward, reverse,
+      limited, resumed past a boundary) and `split_points` by range
+      through a location cache, and send the parts over a transport —
+      in-process now, the simulator's network for §M19 — to a range
+      server per range, which checks bounds and generation and runs the
+      part on the store's transaction (one node: one transaction under
+      all parts, named in the request).  The local `Kv` stays as it is
+      for the embedded editions; the ranged one is a server option, and
+      every SQL suite runs through it with tiny ranges.
+    - **Where a range may end**: always at a table's start (a table, a
+      partition, an index of its own are units §M20 places), at a route
+      (one engine a range: §M19's snapshot of a range reads one engine),
+      and at the reserved keys' kinds; never inside a *unit* — a row
+      with its long values' chunks, a column segment's columns — which
+      the layer above says: a registered *split key* function per key
+      prefix (principle 12) rounds a candidate down to a unit's start
+      (SQL registers its row, chunk and segment forms; MongoDB's
+      "jumbo" case — a unit larger than a range — is allowed to stay
+      whole).  Many small tables cost many ranges (CockroachDB's later
+      coalescing, YugabyteDB's phases): ranges of adjacent small tables
+      may be merged across a table boundary unless the boundary is
+      forced by a setting, a partition or a route.
+    - **Sizes approximate, read periodically** (TiKV, FoundationDB), not
+      counted per write: the B+tree's internal nodes give a span's
+      leaves (pages × fill), the LSM tree its runs' block indexes; no
+      cost on a commit.  Defaults: split past 256 MiB, merge below
+      64 MiB when the merged range stays under 128 MiB (hysteresis);
+      settings, revisited by §M19's snapshot measurements.
+    - **Load** counted per range by the range server: requests and
+      bytes read and written, with a reservoir of sampled keys (each
+      with how many requests lay left of, right of and across it).
+      Past a threshold for a while, the split key by CockroachDB's two
+      tests — balance, crossings — and its refusals (one key too
+      popular, a clear direction). *Better here:* a range many times
+      past the threshold is cut into `k` parts at once by exact
+      chains-on-chains partitioning over the samples' prefix sums,
+      rather than halved round after round — measured against halving.
+      A load split is kept from merging for a while (a setting).
+    - **Manual**: `ALTER TABLE … SPLIT AT (values)` (sticky, as
+      CockroachDB's) and `UNSPLIT AT`, `nc_catalog.ranges` (id, span,
+      generation, size, load, why it ends there), `nc_split_range`,
+      `nc_merge_range` for tests and operators.
+    - Not here: placing ranges on nodes (§M20), their replication
+      (§M19 — per-range Raft or FoundationDB's unbundled logs, decided
+      there), queries cut by range (§M22), hash-sharded tables (a
+      table's keys spread by a hash prefix: considered with §M22, where
+      a hot sequential insert matters).
+  - Steps (proposed):
+    - **S1** — descriptors and the router: `00 26`, the first range, the
+      location cache, the ranged `Kv` and its transport, range servers
+      checking bounds and generations; splits and merges by hand only.
+      Checked: every SQL suite (sqllogictest scripts, documents,
+      streams, the tutorial) through the ranged `Kv` with a split every
+      few keys, answers as the local one's; the simulator's workloads
+      with splits and merges between operations and stale caches.
+    - **S2** — where a range may end: forced boundaries, the split key
+      registry and SQL's forms; `SPLIT AT` / `UNSPLIT AT`,
+      `nc_catalog.ranges`; a split or merge crashed at every point.
+    - **S3** — sizes: the periodic check, automatic splits and merges
+      with hysteresis, small tables' ranges merged.
+    - **S4** — load: counters, samples, load splits (`k` parts at once,
+      measured against halving), the merge hold-off.
+    - **S5** — measured and closed: the router's cost on point reads,
+      writes, scans and TPC-H (target: within the noise of the local
+      `Kv`, at most 3 %), splits and merges under load, `DOCS.md`.
+
+**Done when:** every SQL and document suite passes through the ranged KV
+with ranges small enough to split each table many times; splits and
+merges among concurrent transactions lose and duplicate nothing
+(simulator, crashes at every point); load splits find the hot keys of a
+skewed workload; the router costs at most 3 % on one node.
 
 ### §M19 — Raft replication ⬜
 
