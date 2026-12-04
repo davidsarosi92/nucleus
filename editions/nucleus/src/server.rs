@@ -824,7 +824,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         c.join = join.clone();
         let n = nucleus_server::kvnode::KvNode::start(c).map_err(|e| format!("cluster: {e}"))?;
         nucleus_platform::log!(
-            "nucleus: node {:x} of the cluster's ranges, at {address}{}",
+            "nucleus: node {} of the cluster's ranges, at {address}{}",
             n.id(),
             if join.is_empty() {
                 String::new()
@@ -832,6 +832,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 format!(", joining by {}", join.join(","))
             }
         );
+        nucleus_server::kvnode::publish(Some(n.clone()));
         Some(n)
     } else if !locality.is_empty() || advertise.is_some() {
         return Err(

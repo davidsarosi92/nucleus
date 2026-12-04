@@ -18795,6 +18795,41 @@ with a node killed.
       large snapshots chunked (a frame is at most 1 GiB); TLS between
       nodes follows `--peer-tls-ca`, as §M17.5's members.
 
+    **C4c ✅ (2026-12-05): seeing and managing the nodes.**
+    - `nc_catalog.nodes` (address, locality, state, voters and ranges
+      led, the driver, silence as this node measures it),
+      `nc_catalog.cluster_ranges` (keys, voters, leader, this node's
+      role — `nc_catalog.ranges` was §M18's already), `nc_decommission()`
+      on the driver's server; `nucleus cluster nodes`, `nucleus cluster
+      decommission <node> [--wait]` (finds the driver's server).  The
+      directory carries each range's leader (the node that last reported
+      it): calls forwarded there first, not to any voter.
+    - **A gone node let go of nothing.**  Decommissioned and recorded
+      gone, its heartbeats refused, it kept members removed while it
+      lagged — zombies, standing for election, which the collector never
+      reached (it only answers nodes it takes).  The driver now answers a
+      gone node *gone*; the node lets every member go and takes no more
+      messages — safe because no range holds it and none will (the
+      driver never places on a node leaving): to the cluster, the same
+      as a node stopped for good, which is what the simulator did with
+      one.  The simulator now stops a decommissioned node only once it
+      let everything go, so every replacement runs that path.
+    - **The first node never heard it was gone.**  By hand, the cluster's
+      first node decommissioned: the system range moved off it, it stood
+      down, and its heartbeats went nowhere — it knew no driver, and was
+      joined by no address.  A node knowing no driver now asks those it
+      joined by, then those its directory names, in turn.  The server
+      test decommissions the first node so (it fails without).
+    - `tests/ranges.rs`: four servers, the first one decommissioned —
+      gone in 1.4 s, every key still served by the other three, the node
+      holding nothing.  By hand through the CLI: the same, 1.6 s.
+    - `nucleus cluster nodes`, `kv`, `decommission --wait` end to end
+      (`tests/cli.rs`: four servers, the first decommissioned).
+    - 20,000 seeds in 639 s, every decommissioned node now letting go
+      before it stops: 6.85 M commands, 362,000 crashes, 8,647 nodes
+      replaced, 28,586 members let go or collected, linearizable; the
+      slowest to settle 8.6 s, as before.
+
 ### §M21 — Distributed transactions ⬜
 
 - HLC timestamps (swapping in the principle-3 type).

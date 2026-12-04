@@ -1188,6 +1188,15 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
             .expect("nc_catalog.replication registers");
         r.add_view(std::sync::Arc::new(nucleus_server::cluster::View))
             .expect("nc_catalog.cluster registers");
+        r.add_view(std::sync::Arc::new(nucleus_server::kvnode::NodesView))
+            .expect("nc_catalog.nodes registers");
+        r.add_view(std::sync::Arc::new(nucleus_server::kvnode::RangesView))
+            .expect("nc_catalog.cluster_ranges registers");
+        r.add_function(
+            &["nc_decommission"],
+            std::sync::Arc::new(nucleus_server::kvnode::Decommission),
+        )
+        .expect("nc_decommission registers");
         r.add_function(
             &["nc_promote"],
             std::sync::Arc::new(nucleus_server::replication::Promote),

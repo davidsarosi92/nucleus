@@ -10,7 +10,7 @@
 
 use crate::codec::{Reader, Writer};
 use crate::driver::{
-    Ack, Control, Directory, Heartbeat, NodeRecord, Report, decode_change, encode_change,
+    Ack, Control, DirRange, Directory, Heartbeat, NodeRecord, Report, decode_change, encode_change,
 };
 use crate::multi::{Packet, Quiesce};
 use crate::range::Descriptor;
@@ -315,6 +315,7 @@ fn control(w: &mut Writer, m: &Control) {
                 w.bytes(&encode_change(c));
             }
             w.u8(u8::from(a.refused));
+            w.u8(u8::from(a.gone));
             match &a.directory {
                 None => w.u8(0),
                 Some(d) => {
@@ -326,9 +327,11 @@ fn control(w: &mut Writer, m: &Control) {
                         w.bytes(&r.encode());
                     }
                     w.u32(len(d.ranges.len()));
-                    for (desc, voters) in &d.ranges {
-                        w.bytes(&desc.encode());
-                        w.ids(voters);
+                    for r in &d.ranges {
+                        w.bytes(&r.desc.encode());
+                        w.ids(&r.voters);
+                        // Nodes are numbered from 1: 0 is none.
+                        w.u64(r.leader.unwrap_or(0));
                     }
                 }
             }
@@ -414,6 +417,7 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
                 history.push(decode_change(r.bytes()?)?);
             }
             let refused = bool(r)?;
+            let gone = bool(r)?;
             let directory = match r.u8()? {
                 0 => None,
                 1 => {
@@ -424,7 +428,14 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
                     }
                     let mut ranges = Vec::new();
                     for _ in 0..r.u32()? {
-                        ranges.push((Descriptor::decode(r.bytes()?).ok()?, r.ids()?));
+                        let desc = Descriptor::decode(r.bytes()?).ok()?;
+                        let voters = r.ids()?;
+                        let leader = r.u64()?;
+                        ranges.push(DirRange {
+                            desc,
+                            voters,
+                            leader: (leader != 0).then_some(leader),
+                        });
                     }
                     Some(Directory {
                         version,
@@ -439,6 +450,7 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
                 history_from,
                 history,
                 refused,
+                gone,
                 directory,
                 collect: {
                     let mut collect = Vec::new();
@@ -631,6 +643,7 @@ mod tests {
                     },
                 ],
                 refused: false,
+                gone: false,
                 directory: None,
                 collect: Vec::new(),
             }),
@@ -639,6 +652,7 @@ mod tests {
                 history_from: 0,
                 history: Vec::new(),
                 refused: true,
+                gone: true,
                 directory: Some(Directory {
                     version: 3 << 32 | 5,
                     nodes: vec![(
@@ -649,7 +663,18 @@ mod tests {
                             state: crate::driver::NodeState::Decommissioning,
                         },
                     )],
-                    ranges: vec![(desc(), vec![1, 2, 3]), (desc(), Vec::new())],
+                    ranges: vec![
+                        DirRange {
+                            desc: desc(),
+                            voters: vec![1, 2, 3],
+                            leader: Some(2),
+                        },
+                        DirRange {
+                            desc: desc(),
+                            voters: Vec::new(),
+                            leader: None,
+                        },
+                    ],
                 }),
                 collect: vec![(7, 12)],
             }),

@@ -30,6 +30,17 @@ usage: nucleus cluster kv get|put|delete|cas <key> [<value>...]
   a call on the cluster's replicated key-value store, through any of its
   servers (a superuser). Keys and values take \\xNN escapes; keys start
   at \\x01. cas <key> <from|-> <to|->: '-' is no value.
+
+usage: nucleus cluster nodes [connection options of nucleus sql]
+  the cluster's nodes of ranges as the server connected to knows them
+  (nc_catalog.nodes): address, locality, state, the voters each holds
+  and the ranges it leads, how long since that server heard from it.
+
+usage: nucleus cluster decommission <node> [--wait]
+                                    [connection options of nucleus sql]
+  moves every replica off the node, then lets it go for good (it may not
+  come back); asked of the server whose node runs the cluster's driver,
+  found through the one connected to. --wait: until it is gone.
 ";
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -37,11 +48,15 @@ pub fn run(args: &[String]) -> Result<()> {
         Some("status") => status(&args[1..]),
         Some("init") => init(&args[1..]),
         Some("kv") => kv(&args[1..]),
+        Some("nodes") => nodes(&args[1..]),
+        Some("decommission") => decommission(&args[1..]),
         Some("--help" | "-h" | "help") => {
             print!("{USAGE}");
             Ok(())
         }
-        _ => Err(format!("nucleus cluster: status, init or kv\n{USAGE}")),
+        _ => Err(format!(
+            "nucleus cluster: status, init, kv, nodes or decommission\n{USAGE}"
+        )),
     }
 }
 
@@ -74,7 +89,7 @@ fn init(args: &[String]) -> Result<()> {
     let at = std::path::Path::new(&dir).join(crate::server::NODE_DIR);
     let id = nucleus_server::kvnode::init(&at, &address, &locality, replicas)
         .map_err(|e| format!("cluster init: {e}"))?;
-    println!("node {id:x}: a new cluster's first, at {address}");
+    println!("node {id}: a new cluster's first, at {address}");
     Ok(())
 }
 
@@ -133,6 +148,149 @@ fn kv(args: &[String]) -> Result<()> {
             return Err("cluster kv: unavailable (no leader reached): not taken effect".into());
         }
     }
+    Ok(())
+}
+
+/// `nucleus cluster nodes`: the cluster's nodes of ranges, as the server
+/// connected to knows them (`nc_catalog.nodes`).
+fn nodes(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "--help") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    let mut b = target(args, None)?.open()?;
+    let all = rows(
+        &mut b,
+        "SELECT node_id, address, locality, state, self, driver, voters, leaders, silent_ms \
+         FROM nc_catalog.nodes ORDER BY address, node_id",
+    )?;
+    b.close()?;
+    if all.is_empty() {
+        return Err("cluster nodes: the server runs no node of the cluster's ranges".into());
+    }
+    let mut table = vec![
+        [
+            "node", "address", "locality", "state", "voters", "leads", "silent",
+        ]
+        .map(String::from),
+    ];
+    for r in &all {
+        let c = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+        let mut node = c(0);
+        if truthy(&r.get(4).cloned().flatten()) {
+            node.push_str(" (this)");
+        }
+        if truthy(&r.get(5).cloned().flatten()) {
+            node.push_str(" (driver)");
+        }
+        let silent = match r.get(8).cloned().flatten() {
+            None => "never heard".to_string(),
+            Some(ms) => format!("{ms} ms"),
+        };
+        table.push([node, c(1), c(2), c(3), c(6), c(7), silent]);
+    }
+    let widths: Vec<usize> = (0..7)
+        .map(|i| {
+            table
+                .iter()
+                .map(|r| r[i].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    for r in &table {
+        let cells: Vec<String> = r
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        println!("{}", cells.join("  ").trim_end());
+    }
+    Ok(())
+}
+
+/// `nucleus cluster decommission <node> [--wait]`: asked of the server
+/// whose node runs the driver (found through the one connected to);
+/// with `--wait`, until the node is gone.
+fn decommission(args: &[String]) -> Result<()> {
+    let mut node = None;
+    let mut wait = false;
+    let mut options = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--help" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            "--wait" => wait = true,
+            _ if a.starts_with('-') => {
+                options.push(a.clone());
+                options.extend(it.next().cloned());
+            }
+            _ if node.is_none() => {
+                node = Some(
+                    a.parse::<u64>()
+                        .map_err(|_| format!("cluster decommission: {a} is no node id"))?,
+                );
+            }
+            _ => return Err(format!("cluster decommission: one node\n{USAGE}")),
+        }
+    }
+    let node = node.ok_or(format!("cluster decommission: which node?\n{USAGE}"))?;
+    let mut b = target(&options, None)?.open()?;
+    let mut tries = 0;
+    loop {
+        let driver = rows(
+            &mut b,
+            "SELECT address, self FROM nc_catalog.nodes WHERE driver",
+        )?;
+        let asked = match driver.first() {
+            Some(r) if !truthy(&r.get(1).cloned().flatten()) => {
+                let at = r.first().cloned().flatten().unwrap_or_default();
+                let mut d = target(&options, Some(&at))?.open()?;
+                let out = rows(&mut d, &format!("SELECT nc_decommission({node})"));
+                d.close()?;
+                out
+            }
+            _ => rows(&mut b, &format!("SELECT nc_decommission({node})")),
+        };
+        match asked {
+            Ok(_) => break,
+            // The driver moved meanwhile: found again.
+            Err(e) if e.contains("does not run the driver") && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(e) => return Err(format!("cluster decommission: {e}")),
+        }
+    }
+    println!("node {node}: decommissioning");
+    if wait {
+        let mut last = String::new();
+        loop {
+            let r = rows(
+                &mut b,
+                &format!("SELECT state, voters FROM nc_catalog.nodes WHERE node_id = {node}"),
+            )?;
+            let c = |i: usize| r.first().and_then(|r| r.get(i).cloned().flatten());
+            let state = c(0).unwrap_or_else(|| "gone".into());
+            if state == "gone" {
+                println!("node {node}: gone");
+                break;
+            }
+            let now = format!(
+                "node {node}: {state}, {} voters left",
+                c(1).unwrap_or_default()
+            );
+            if now != last {
+                println!("{now}");
+                last = now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    b.close()?;
     Ok(())
 }
 

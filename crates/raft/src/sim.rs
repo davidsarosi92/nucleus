@@ -1618,7 +1618,8 @@ impl Cluster {
     /// The replacement under way followed: a decommission asked of the
     /// driver (again, if a driver since lost it); done once the node holds
     /// no replica and every range is placed by its rule — a node
-    /// decommissioned then recorded gone, and stopped.
+    /// decommissioned then recorded gone, told so, every member let go,
+    /// and stopped.
     fn reconfigure(&mut self) {
         let Some(r) = self.replacing else { return };
         let Some(d) = self.driver_node() else { return };
@@ -1638,6 +1639,9 @@ impl Cluster {
             return;
         }
         let n = self.nodes.get_mut(&r.out).expect("a node");
+        if !r.kill && !n.node.left() {
+            return;
+        }
         n.stopped = true;
         n.paused = true;
         self.replacing = None;

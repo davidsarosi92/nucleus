@@ -93,6 +93,12 @@ pub struct Status {
     pub groups: Vec<(GroupId, Role)>,
     /// Whether it runs the driver.
     pub driver: bool,
+    /// Where it last found the driver, if not here.
+    pub driver_hint: Option<NodeId>,
+    /// The nodes it hears from, each with the ticks since it last did.
+    pub silent: Vec<(NodeId, u64)>,
+    /// Gone (decommissioned), every member let go.
+    pub left: bool,
     /// Why it stopped, if it did.
     pub failed: Option<String>,
 }
@@ -438,19 +444,33 @@ impl Run {
         {
             match to {
                 Some(to) => self.send_control(to, msg),
-                // No driver known: a join address asked (it answers with
-                // where the driver is).
-                None if !self.config.join.is_empty() => {
-                    let address = self.config.join[self.join_at % self.config.join.len()].clone();
-                    self.join_at += 1;
-                    let frame = Frame::Control {
-                        from: self.node.id(),
-                        to: 0,
-                        msg,
-                    };
-                    self.outbox.send(0, &address, frame.encode());
+                // No driver known: a node asked in turn — one it joined
+                // by, or one the directory names (it answers with where
+                // the driver is; the first node joined by none, and the
+                // driver may have moved off it).
+                None => {
+                    let me = self.node.id();
+                    let mut asked: Vec<Vec<u8>> = self.config.join.clone();
+                    if let Some(d) = self.node.directory() {
+                        asked.extend(
+                            d.nodes
+                                .iter()
+                                .filter(|(n, _)| *n != me)
+                                .map(|(_, r)| r.address.clone())
+                                .filter(|a| !a.is_empty()),
+                        );
+                    }
+                    if !asked.is_empty() {
+                        let address = asked[self.join_at % asked.len()].clone();
+                        self.join_at += 1;
+                        let frame = Frame::Control {
+                            from: me,
+                            to: 0,
+                            msg,
+                        };
+                        self.outbox.send(0, &address, frame.encode());
+                    }
                 }
-                None => {}
             }
         }
         let driven = self.node.drive();
@@ -528,11 +548,16 @@ impl Run {
         }
     }
 
-    /// Where a key's range is, as the directory says: one of its voters.
+    /// Where a key's range is, as the directory says: its leader, else
+    /// one of its voters.
     fn elsewhere_for(&self, key: &[u8]) -> Option<(NodeId, Vec<u8>)> {
         let d = self.node.directory()?;
-        let (_, voters) = d.range_of(key)?;
-        let v = *voters.iter().find(|&&v| v != self.node.id())?;
+        let r = d.range_of(key)?;
+        let me = self.node.id();
+        let v = r
+            .leader
+            .filter(|&l| l != me)
+            .or_else(|| r.voters.iter().copied().find(|&v| v != me))?;
         Some((v, d.address(v)?.to_vec()))
     }
 
@@ -620,5 +645,8 @@ impl Run {
         s.directory = self.node.directory().cloned();
         s.groups = self.node.rafts().map(|(g, r)| (g, r.role())).collect();
         s.driver = self.node.driver().is_some();
+        s.driver_hint = self.node.driver_hint();
+        s.silent = self.node.silent();
+        s.left = self.node.left();
     }
 }

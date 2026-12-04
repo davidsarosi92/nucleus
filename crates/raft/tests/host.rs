@@ -107,7 +107,7 @@ fn a_cluster_starts_grows_and_serves() {
         hosts.values().all(|h| {
             h.status()
                 .directory
-                .is_some_and(|d| d.nodes.len() == 3 && d.ranges.iter().all(|(_, v)| v.len() == 3))
+                .is_some_and(|d| d.nodes.len() == 3 && d.ranges.iter().all(|r| r.voters.len() == 3))
         })
     });
     let cluster = hosts[&1].status().cluster;

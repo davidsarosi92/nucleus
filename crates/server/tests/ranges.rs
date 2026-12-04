@@ -42,41 +42,13 @@ fn wait(what: &str, mut done: impl FnMut() -> bool) {
 #[test]
 fn three_servers_serve_the_replicated_store() {
     let root = temp("three");
-    let listeners: Vec<TcpListener> = (0..3)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let ports: Vec<u16> = listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().port())
-        .collect();
-    let address = |i: usize| format!("127.0.0.1:{}", ports[i]);
-    init(&root.join("n0"), &address(0), "zone=a", 3).unwrap();
-    let mut nodes = Vec::new();
-    for (i, listener) in listeners.into_iter().enumerate() {
-        let peer = nucleus_client::Config {
-            password: Some("nucleus".into()),
-            ..Default::default()
-        };
-        let mut c = KvConfig::new(root.join(format!("n{i}")), address(i), peer);
-        c.locality = format!("zone={}", ["a", "b", "c"][i]);
-        if i > 0 {
-            c.join = vec![address(0)];
-        }
-        let node = KvNode::start(c).unwrap();
-        nodes.push(Arc::clone(&node));
-        let config = Config {
-            kvnode: Some(node),
-            ..Config::default()
-        };
-        let kv: Arc<dyn Kv> = Arc::new(Database::open_in_memory(Options::in_memory()).unwrap());
-        std::thread::spawn(move || nucleus_server::serve(listener, kv, config));
-    }
+    let (nodes, ports) = servers(&root, &["a", "b", "c"]);
     let started = Instant::now();
     wait("every range on all three", || {
         nodes.iter().all(|n| {
             n.status()
                 .directory
-                .is_some_and(|d| d.nodes.len() == 3 && d.ranges.iter().all(|(_, v)| v.len() == 3))
+                .is_some_and(|d| d.nodes.len() == 3 && d.ranges.iter().all(|r| r.voters.len() == 3))
         })
     });
     eprintln!("replicated to three in {:?}", started.elapsed());
@@ -131,5 +103,117 @@ fn three_servers_serve_the_replicated_store() {
     std::thread::spawn(move || nucleus_server::serve(plain, kv, Config::default()));
     let e = client(port).kv(&get(&[1]), 0).unwrap_err();
     assert!(e.to_string().contains("no node"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Servers started on 127.0.0.1, the first one the cluster's first node,
+/// the others joining by its address; each with its node and port.
+fn servers(root: &std::path::Path, zones: &[&str]) -> (Vec<Arc<KvNode>>, Vec<u16>) {
+    let listeners: Vec<TcpListener> = zones
+        .iter()
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<u16> = listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect();
+    let address = |i: usize| format!("127.0.0.1:{}", ports[i]);
+    init(
+        &root.join("n0"),
+        &address(0),
+        &format!("zone={}", zones[0]),
+        3,
+    )
+    .unwrap();
+    let mut nodes = Vec::new();
+    for (i, listener) in listeners.into_iter().enumerate() {
+        let peer = nucleus_client::Config {
+            password: Some("nucleus".into()),
+            ..Default::default()
+        };
+        let mut c = KvConfig::new(root.join(format!("n{i}")), address(i), peer);
+        c.locality = format!("zone={}", zones[i]);
+        if i > 0 {
+            c.join = vec![address(0)];
+        }
+        let node = KvNode::start(c).unwrap();
+        nodes.push(Arc::clone(&node));
+        let config = Config {
+            kvnode: Some(node),
+            ..Config::default()
+        };
+        let kv: Arc<dyn Kv> = Arc::new(Database::open_in_memory(Options::in_memory()).unwrap());
+        std::thread::spawn(move || nucleus_server::serve(listener, kv, config));
+    }
+    (nodes, ports)
+}
+
+/// A node decommissioned: its replicas move to the fourth node, it is
+/// recorded gone, what was written is still served; the node, told it is
+/// gone, holds nothing.
+#[test]
+fn a_node_decommissioned_leaves() {
+    use nucleus_raft::driver::{NodeState, Request};
+    let root = temp("decommission");
+    let (nodes, ports) = servers(&root, &["a", "b", "c", "d"]);
+    wait("every range on three of four", || {
+        nodes.iter().all(|n| {
+            n.status()
+                .directory
+                .is_some_and(|d| d.nodes.len() == 4 && d.ranges.iter().all(|r| r.voters.len() == 3))
+        })
+    });
+    let mut c = client(ports[3]);
+    for i in 0..20u8 {
+        let op = Op::Put {
+            key: vec![0x01, i],
+            value: vec![i],
+        };
+        assert_eq!(c.kv(&op, 0).unwrap(), Reply::Done(None));
+    }
+    // The first node goes: it holds the system range, and joined by no
+    // address — told it is gone only if it finds the driver moved off it
+    // through the directory (found so: it never did, at first).
+    let d = nodes[0].status().directory.unwrap();
+    let leaving = 0;
+    let id = nodes[leaving].id();
+    assert!(d.ranges.iter().all(|r| r.voters.contains(&id)));
+    let started = Instant::now();
+    assert!(
+        nodes.iter().any(|n| n.ask(Request::Decommission(id))),
+        "one node runs the driver"
+    );
+    let gone = |n: &Arc<KvNode>| {
+        n.status().directory.is_some_and(|d| {
+            d.nodes
+                .iter()
+                .any(|(m, r)| *m == id && r.state == NodeState::Gone)
+                && d.ranges
+                    .iter()
+                    .all(|r| r.voters.len() == 3 && !r.voters.contains(&id))
+        })
+    };
+    wait("the node gone", || {
+        nodes
+            .iter()
+            .enumerate()
+            .all(|(i, n)| i == leaving || gone(n))
+    });
+    eprintln!("decommissioned in {:?}", started.elapsed());
+    for (i, &port) in ports.iter().enumerate() {
+        if i == leaving {
+            continue;
+        }
+        let mut c = client(port);
+        for k in 0..20u8 {
+            let op = Op::Get { key: vec![0x01, k] };
+            assert_eq!(c.kv(&op, 0).unwrap(), Reply::Done(Some(vec![k])));
+        }
+    }
+    // Told it is gone, it lets every member go.
+    wait("the node left", || {
+        let s = nodes[leaving].status();
+        s.left && s.groups.is_empty()
+    });
     let _ = std::fs::remove_dir_all(&root);
 }

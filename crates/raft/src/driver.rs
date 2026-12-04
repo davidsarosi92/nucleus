@@ -539,8 +539,19 @@ pub struct Directory {
     pub version: u64,
     /// The nodes.
     pub nodes: Vec<(NodeId, NodeRecord)>,
-    /// The ranges, each with its voters as last reported (none: not yet).
-    pub ranges: Vec<(Descriptor, Vec<NodeId>)>,
+    /// The ranges.
+    pub ranges: Vec<DirRange>,
+}
+
+/// A range in the [`Directory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirRange {
+    /// Its keys.
+    pub desc: Descriptor,
+    /// Its voters, as last reported (none: not yet).
+    pub voters: Vec<NodeId>,
+    /// The node that reported them, its leader then.
+    pub leader: Option<NodeId>,
 }
 
 impl Directory {
@@ -553,8 +564,8 @@ impl Directory {
     }
 
     /// The range holding `key`, and its voters.
-    pub fn range_of(&self, key: &[u8]) -> Option<&(Descriptor, Vec<NodeId>)> {
-        self.ranges.iter().find(|(d, _)| d.contains(key))
+    pub fn range_of(&self, key: &[u8]) -> Option<&DirRange> {
+        self.ranges.iter().find(|r| r.desc.contains(key))
     }
 }
 
@@ -567,8 +578,11 @@ pub struct Ack {
     pub history_from: u64,
     /// The history from there.
     pub history: Vec<Change>,
-    /// The node is refused: of another cluster, or its id another's.
+    /// The node is refused: of another cluster, or its id another's, or
+    /// gone.
     pub refused: bool,
+    /// The node is gone (decommissioned): no range holds it, none will.
+    pub gone: bool,
     /// The directory, if the node's is not the driver's.
     pub directory: Option<Directory>,
     /// Its members to drop: the ranges' leaders reported it no member,
@@ -946,17 +960,24 @@ impl Driver {
     /// another cluster, or its id another node's), its reports kept.
     pub fn heartbeat(&mut self, hb: Heartbeat) -> Ack {
         let (node, orphans) = (hb.node, hb.orphans.clone());
-        let refused = (hb.cluster != 0 && hb.cluster != self.cluster.id)
+        let gone = hb.cluster == self.cluster.id
+            && self
+                .nodes
+                .get(&hb.node)
+                .is_some_and(|n| n.state == NodeState::Gone);
+        let refused = gone
+            || (hb.cluster != 0 && hb.cluster != self.cluster.id)
             || self
                 .nodes
                 .get(&hb.node)
-                .is_some_and(|n| n.address != hb.address || n.state == NodeState::Gone);
+                .is_some_and(|n| n.address != hb.address);
         if refused {
             return Ack {
                 cluster: self.cluster.id,
                 history_from: 0,
                 history: Vec::new(),
                 refused,
+                gone,
                 directory: None,
                 collect: Vec::new(),
             };
@@ -980,7 +1001,9 @@ impl Driver {
             });
             if newer {
                 let old = self.reports.get(&r.range);
-                if old.is_none_or(|o| o.voters != r.voters) {
+                if old.is_none_or(|o| o.voters != r.voters)
+                    || self.reporter.get(&r.range) != Some(&hb.node)
+                {
                     self.changes += 1;
                 }
                 // Its members changed, or a learner caught up: the change
@@ -1016,6 +1039,7 @@ impl Driver {
             history_from: from,
             history: self.history[from as usize..].to_vec(),
             refused: false,
+            gone: false,
             directory: (hb.directory != self.version()).then(|| self.directory()),
             collect,
         }
@@ -1034,9 +1058,14 @@ impl Driver {
             ranges: self
                 .ranges
                 .values()
-                .map(|d| {
-                    let voters = self.reports.get(&d.id).map(|r| r.voters.clone());
-                    (d.clone(), voters.unwrap_or_default())
+                .map(|d| DirRange {
+                    desc: d.clone(),
+                    voters: self
+                        .reports
+                        .get(&d.id)
+                        .map(|r| r.voters.clone())
+                        .unwrap_or_default(),
+                    leader: self.reporter.get(&d.id).copied(),
                 })
                 .collect(),
         }
@@ -1897,8 +1926,11 @@ mod tests {
         // The directory: sent while the node's is not the driver's.
         let dir = ack.directory.expect("a new node gets the directory");
         assert_eq!(dir.address(4), Some(&b"\0\0\0\0\0\0\0\x04"[..]));
-        assert_eq!(dir.range_of(&[2]).map(|r| r.0.id), Some(2));
-        assert_eq!(dir.range_of(&[0x00, 0x28, 1]).map(|r| r.0.id), Some(SYSTEM));
+        assert_eq!(dir.range_of(&[2]).map(|r| r.desc.id), Some(2));
+        assert_eq!(
+            dir.range_of(&[0x00, 0x28, 1]).map(|r| r.desc.id),
+            Some(SYSTEM)
+        );
         let mut hb = heartbeat(4, Vec::new(), Vec::new());
         hb.directory = dir.version;
         assert_eq!(d.heartbeat(hb.clone()).directory, None, "up to date");
@@ -2287,6 +2319,15 @@ mod tests {
         let out = d.tick(0);
         assert!(out.iter().any(|a| matches!(a, Action::Write(_))), "{out:?}");
         assert_eq!(d.nodes()[&2].state, NodeState::Gone);
+        // Its heartbeats refused, it told it is gone; another cluster's
+        // node refused, not told so.
+        let mut hb = heartbeat(2, Vec::new(), Vec::new());
+        hb.cluster = d.cluster();
+        let ack = d.heartbeat(hb.clone());
+        assert!(ack.refused && ack.gone);
+        hb.cluster = d.cluster() ^ 1;
+        let ack = d.heartbeat(hb);
+        assert!(ack.refused && !ack.gone);
     }
 
     /// A rule over part of another cuts it back: the keys around keep

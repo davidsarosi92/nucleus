@@ -2751,3 +2751,139 @@ fn a_cluster_seen_whole_and_by_its_checks() {
     drop(_witness);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Servers as nodes of the cluster's ranges (PLAN.md §M20 C4): `nucleus
+/// cluster init`, three servers joining the first; `nucleus cluster kv`
+/// through any; `nucleus cluster nodes`, `nc_catalog.cluster_ranges`;
+/// the first node — the driver's — decommissioned with `nucleus cluster
+/// decommission --wait` through another, its keys still served.
+#[test]
+fn nodes_of_ranges_joined_seen_and_decommissioned() {
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = temp_dir("ranges-nodes");
+    std::fs::create_dir_all(&dir).unwrap();
+    let free: Vec<u16> = {
+        let ls: Vec<_> = (0..4)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
+    };
+    let at = |i: usize| format!("127.0.0.1:{}", free[i]);
+    let d = |i: usize| dir.join(format!("n{i}")).to_str().unwrap().to_string();
+    let (ok, out) = nucleus(
+        &[
+            "cluster",
+            "init",
+            &d(0),
+            "--address",
+            &at(0),
+            "--locality",
+            "zone=a",
+        ],
+        "",
+    );
+    assert!(ok && out.contains("a new cluster's first"), "{out}");
+    let mut servers = Vec::new();
+    for i in 0..4 {
+        let zone = format!("zone={}", ["a", "b", "c", "d"][i]);
+        let mut args = vec!["server".to_string(), d(i), "--listen".into(), at(i)];
+        if i > 0 {
+            args.extend(["--join".into(), at(0)]);
+        }
+        args.extend(["--locality".into(), zone]);
+        servers.push(Kill(
+            Command::new(env!("CARGO_BIN_EXE_nucleus"))
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(dir.join(format!("n{i}.log"))).unwrap())
+                .spawn()
+                .unwrap(),
+        ));
+    }
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !f() {
+            assert!(std::time::Instant::now() < end, "{what}: not in 60 s");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    };
+    let sql = |i: usize, q: &str| nucleus(&["sql", "-h", &at(i), "-c", q], "");
+    // A one-row, one-column answer's value.
+    let one = |i: usize, q: &str| {
+        let (_, out) = sql(i, q);
+        out.lines().nth(2).unwrap_or_default().trim().to_string()
+    };
+    until("every range on three nodes of four", &|| {
+        one(
+            1,
+            "SELECT count(*) FROM nc_catalog.cluster_ranges WHERE voters LIKE '%,%,%'",
+        ) == "2"
+            && one(1, "SELECT count(*) FROM nc_catalog.nodes") == "4"
+    });
+    for i in 0..4 {
+        let key = format!("\\x01k{i}");
+        let (ok, out) = nucleus(
+            &["cluster", "kv", "put", &key, &format!("v{i}"), "-h", &at(i)],
+            "",
+        );
+        assert!(ok, "{out}");
+    }
+    let (ok, out) = nucleus(&["cluster", "kv", "get", "\\x01k0", "-h", &at(3)], "");
+    assert!(ok && out == "v0\n", "{out}");
+    let (ok, out) = nucleus(&["cluster", "kv", "put", "\\x00x", "v", "-h", &at(1)], "");
+    assert!(!ok, "the cluster's own keys: {out}");
+    let (ok, nodes) = nucleus(&["cluster", "nodes", "-h", &at(2)], "");
+    assert!(ok && nodes.lines().count() == 5, "{nodes}");
+    assert!(
+        nodes.contains("(this)") && nodes.contains("(driver)"),
+        "{nodes}"
+    );
+    let first = nodes
+        .lines()
+        .find(|l| l.contains(&at(0)))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    // Not on the driver's server: refused, naming it.
+    let (_, out) = sql(2, &format!("SELECT nc_decommission({first})"));
+    if !nodes
+        .lines()
+        .any(|l| l.contains(&at(2)) && l.contains("(driver)"))
+    {
+        assert!(out.contains("does not run the driver"), "{out}");
+    }
+    let (_, out) = sql(2, "SELECT nc_decommission(12345)");
+    assert!(out.contains("not in the cluster"), "{out}");
+    let (ok, out) = nucleus(
+        &["cluster", "decommission", &first, "--wait", "-h", &at(2)],
+        "",
+    );
+    assert!(
+        ok && out.ends_with(&format!("node {first}: gone\n")),
+        "{out}"
+    );
+    for i in 1..4 {
+        for k in 0..4 {
+            let (ok, out) = nucleus(
+                &["cluster", "kv", "get", &format!("\\x01k{k}"), "-h", &at(i)],
+                "",
+            );
+            assert!(ok && out == format!("v{k}\n"), "{out}");
+        }
+    }
+    // The node gone holds nothing, and says so.
+    until("the first node let go", &|| {
+        one(0, "SELECT count(role) FROM nc_catalog.cluster_ranges") == "0"
+            && one(0, "SELECT state FROM nc_catalog.nodes WHERE self") == "gone"
+    });
+    let (ok, out) = nucleus(&["cluster", "decommission", &first, "-h", &at(1)], "");
+    assert!(!ok && out.contains("gone already"), "{out}");
+    drop(servers);
+    let _ = std::fs::remove_dir_all(&dir);
+}

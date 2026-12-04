@@ -175,6 +175,8 @@ pub struct KvNode {
     /// Connections for calls forwarded, by address.
     pool: Mutex<BTreeMap<String, Vec<nucleus_client::Client>>>,
     call_timeout: Duration,
+    /// A tick of its clock.
+    tick: Duration,
 }
 
 impl std::fmt::Debug for KvNode {
@@ -222,6 +224,7 @@ impl KvNode {
             peer: config.peer,
             pool: Mutex::new(BTreeMap::new()),
             call_timeout,
+            tick: config.tick,
         }))
     }
 
@@ -312,6 +315,261 @@ impl KvNode {
             Err(_) if matches!(op, WireOp::Get { .. }) => Err(Sent::No),
             Err(_) => Err(Sent::Maybe),
         }
+    }
+}
+
+/// This server's node, for `nc_catalog.nodes`, `nc_catalog.cluster_ranges` and
+/// `nc_decommission()`.
+static PUBLISHED: Mutex<Option<Arc<KvNode>>> = Mutex::new(None);
+
+/// Makes this server's node seen in the catalogs.
+pub fn publish(node: Option<Arc<KvNode>>) {
+    *lock(&PUBLISHED) = node;
+}
+
+/// This server's node, if published.
+pub fn published() -> Option<Arc<KvNode>> {
+    lock(&PUBLISHED).clone()
+}
+
+fn bigint(n: u64) -> nucleus_sql::Value {
+    nucleus_sql::Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+fn text(b: &[u8]) -> nucleus_sql::Value {
+    nucleus_sql::Value::Text(String::from_utf8_lossy(b).into_owned())
+}
+
+/// `nc_catalog.nodes`: the cluster's nodes of ranges, as this server's
+/// node was last told (empty if it runs none) — each one's address,
+/// locality and state, the voters it holds, whether it runs the driver,
+/// and how long since this node last heard from it.
+#[derive(Debug)]
+pub struct NodesView;
+
+impl nucleus_sql::ext::CatalogView for NodesView {
+    fn schema(&self) -> &str {
+        "nc_catalog"
+    }
+
+    fn name(&self) -> &str {
+        "nodes"
+    }
+
+    fn columns(&self) -> Vec<(String, nucleus_sql::DataType)> {
+        use nucleus_sql::DataType as T;
+        [
+            ("node_id", T::BigInt),
+            ("address", T::Text),
+            ("locality", T::Text),
+            ("state", T::Text),
+            ("self", T::Bool),
+            ("driver", T::Bool),
+            ("voters", T::BigInt),
+            ("leaders", T::BigInt),
+            ("silent_ms", T::BigInt),
+        ]
+        .into_iter()
+        .map(|(n, t)| (n.to_string(), t))
+        .collect()
+    }
+
+    fn rows(
+        &self,
+        _cx: &nucleus_sql::ext::CallContext<'_>,
+    ) -> nucleus_sql::Result<Vec<nucleus_sql::Row>> {
+        use nucleus_raft::driver::NodeState;
+        use nucleus_sql::Value as V;
+        let Some(k) = published() else {
+            return Ok(Vec::new());
+        };
+        let s = k.status();
+        let Some(d) = &s.directory else {
+            return Ok(Vec::new());
+        };
+        let driver = if s.driver {
+            Some(s.node)
+        } else {
+            s.driver_hint
+        };
+        let tick = k.tick.as_millis() as u64;
+        Ok(d.nodes
+            .iter()
+            .map(|&(n, ref r)| {
+                let voters = d.ranges.iter().filter(|g| g.voters.contains(&n)).count();
+                let leaders = d.ranges.iter().filter(|g| g.leader == Some(n)).count();
+                let silent = s.silent.iter().find(|&&(m, _)| m == n);
+                vec![
+                    bigint(n),
+                    text(&r.address),
+                    text(&r.locality),
+                    V::Text(
+                        match r.state {
+                            // (Told it is gone, its directory stale.)
+                            _ if n == s.node && s.left => "gone",
+                            NodeState::Active => "active",
+                            NodeState::Decommissioning => "decommissioning",
+                            NodeState::Gone => "gone",
+                        }
+                        .into(),
+                    ),
+                    V::Bool(n == s.node),
+                    V::Bool(driver == Some(n)),
+                    bigint(voters as u64),
+                    bigint(leaders as u64),
+                    if n == s.node {
+                        bigint(0)
+                    } else {
+                        silent.map_or(V::Null, |&(_, t)| bigint(t.saturating_mul(tick)))
+                    },
+                ]
+            })
+            .collect())
+    }
+}
+
+/// `nc_catalog.cluster_ranges`: the cluster's ranges, as this server's
+/// node was last told — each one's keys (`start_key` to `end_key`, none:
+/// the last), its voters, the node that leads it, and this node's role
+/// in it (none: it holds no member).  (`nc_catalog.ranges`
+/// is a database's own, §M18.)
+#[derive(Debug)]
+pub struct RangesView;
+
+impl nucleus_sql::ext::CatalogView for RangesView {
+    fn schema(&self) -> &str {
+        "nc_catalog"
+    }
+
+    fn name(&self) -> &str {
+        "cluster_ranges"
+    }
+
+    fn columns(&self) -> Vec<(String, nucleus_sql::DataType)> {
+        use nucleus_sql::DataType as T;
+        [
+            ("range_id", T::BigInt),
+            ("start_key", T::Bytea),
+            ("end_key", T::Bytea),
+            ("voters", T::Text),
+            ("leader", T::BigInt),
+            ("role", T::Text),
+        ]
+        .into_iter()
+        .map(|(n, t)| (n.to_string(), t))
+        .collect()
+    }
+
+    fn rows(
+        &self,
+        _cx: &nucleus_sql::ext::CallContext<'_>,
+    ) -> nucleus_sql::Result<Vec<nucleus_sql::Row>> {
+        use nucleus_sql::Value as V;
+        let Some(k) = published() else {
+            return Ok(Vec::new());
+        };
+        let s = k.status();
+        let Some(d) = &s.directory else {
+            return Ok(Vec::new());
+        };
+        Ok(d.ranges
+            .iter()
+            .map(|r| {
+                let voters: Vec<String> = r.voters.iter().map(u64::to_string).collect();
+                vec![
+                    bigint(r.desc.id),
+                    V::Bytea(r.desc.start.clone().into()),
+                    r.desc
+                        .end
+                        .as_ref()
+                        .map_or(V::Null, |e| V::Bytea(e.clone().into())),
+                    V::Text(voters.join(",")),
+                    r.leader.map_or(V::Null, bigint),
+                    s.groups
+                        .iter()
+                        .find(|&&(g, _)| g == r.desc.id)
+                        .map_or(V::Null, |&(_, role)| {
+                            V::Text(format!("{role:?}").to_lowercase())
+                        }),
+                ]
+            })
+            .collect())
+    }
+}
+
+/// `nc_decommission(node)`: every replica moved off the node, then it is
+/// let go (gone for good: it may not come back).  Run on the server
+/// whose node runs the driver — elsewhere refused, naming that server.
+/// A superuser's.
+pub struct Decommission;
+
+impl nucleus_sql::ext::ScalarFunction for Decommission {
+    fn name(&self) -> &str {
+        "nc_decommission"
+    }
+
+    fn arity(&self) -> std::ops::RangeInclusive<usize> {
+        1..=1
+    }
+
+    fn resolve(
+        &self,
+        _: &[nucleus_sql::ext::ArgInfo],
+    ) -> nucleus_sql::Result<nucleus_sql::ext::Signature> {
+        Ok(nucleus_sql::ext::Signature::new(
+            vec![nucleus_sql::ext::Arg::Convert(
+                nucleus_sql::DataType::BigInt,
+            )],
+            nucleus_sql::ext::Returns::Type(Some(nucleus_sql::DataType::Text)),
+        ))
+    }
+
+    fn call(
+        &self,
+        _: &nucleus_sql::ext::CallContext<'_>,
+        args: &[nucleus_sql::Value],
+    ) -> nucleus_sql::Result<nucleus_sql::Value> {
+        use nucleus_raft::driver::NodeState;
+        nucleus_sql::ext::require_superuser("nc_decommission()")?;
+        let n = match args.first() {
+            Some(nucleus_sql::Value::Int(n)) if *n > 0 => *n as u64,
+            Some(nucleus_sql::Value::Int(_)) => {
+                return Err(nucleus_sql::Error::prerequisite("no such node"));
+            }
+            _ => return Ok(nucleus_sql::Value::Null),
+        };
+        let pre = nucleus_sql::Error::prerequisite;
+        let Some(k) = published() else {
+            return Err(pre("this server runs no node of the cluster's ranges"));
+        };
+        let s = k.status();
+        let record = s
+            .directory
+            .as_ref()
+            .and_then(|d| d.nodes.iter().find(|(m, _)| *m == n))
+            .map(|(_, r)| r);
+        match record.map(|r| r.state) {
+            None => return Err(pre(&format!("node {n} is not in the cluster"))),
+            Some(NodeState::Gone) => return Err(pre(&format!("node {n} is gone already"))),
+            Some(NodeState::Decommissioning) => {
+                return Ok(nucleus_sql::Value::Text("decommissioning".into()));
+            }
+            Some(NodeState::Active) => {}
+        }
+        if k.ask(Request::Decommission(n)) {
+            return Ok(nucleus_sql::Value::Text("decommissioning".into()));
+        }
+        let at = s.driver_hint.and_then(|h| {
+            let d = s.directory.as_ref()?;
+            Some(format!(
+                " — node {h}, at {}",
+                String::from_utf8_lossy(d.address(h)?)
+            ))
+        });
+        Err(pre(&format!(
+            "this server's node does not run the driver: ask the one that does{}",
+            at.unwrap_or_default()
+        )))
     }
 }
 

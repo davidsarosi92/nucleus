@@ -350,6 +350,9 @@ pub struct Node {
     cluster: u64,
     /// Refused by the driver: of another cluster, or its id another's.
     pub refused: bool,
+    /// Told by the driver it is gone (decommissioned): it lets every
+    /// member go, takes no more messages, sends no more heartbeats.
+    left: bool,
 }
 
 impl Node {
@@ -392,6 +395,7 @@ impl Node {
             locality: setup.locality.clone(),
             cluster: 0,
             refused: false,
+            left: false,
         };
         n.recover(&setup.initial, &setup.system_records)?;
         Ok(n)
@@ -649,6 +653,9 @@ impl Node {
 
     /// A packet, [admitted](Self::admit), stepped.
     pub fn step(&mut self, p: Packet) {
+        if self.left {
+            return;
+        }
         self.heard.insert(p.from, self.ticks);
         self.groups.step(p);
     }
@@ -885,7 +892,11 @@ impl Node {
     /// which (CockroachDB's replica GC queue asks its meta ranges).  A
     /// member removed goes from the store first (its keys, unless a merge
     /// gave them away).
-    pub fn admit(&mut self, p: Packet) -> Fallible<Packet> {
+    pub fn admit(&mut self, mut p: Packet) -> Fallible<Packet> {
+        if self.left {
+            p.msgs.clear();
+            return Ok(p);
+        }
         let routing = std::mem::take(&mut self.routing);
         let r = self.admit_with(p, &routing);
         self.routing = routing;
@@ -977,6 +988,16 @@ impl Node {
     /// node's locality is kept as it first registered).
     pub fn set_locality(&mut self, locality: &[u8]) {
         self.locality = locality.to_vec();
+    }
+
+    /// The nodes it has heard from since it started, each with the ticks
+    /// since it last did.
+    pub fn silent(&self) -> Vec<(NodeId, u64)> {
+        self.heard
+            .iter()
+            .filter(|&(&n, _)| n != self.id())
+            .map(|(&n, &at)| (n, self.ticks - at))
+            .collect()
     }
 
     /// Its cluster's id (0: not yet told).
@@ -1081,12 +1102,7 @@ impl Node {
             led,
             frozen,
             directory: self.directory.as_ref().map_or(0, |d| d.version),
-            silent: self
-                .heard
-                .iter()
-                .filter(|&(&n, _)| n != self.id())
-                .map(|(&n, &at)| (n, self.ticks - at))
-                .collect(),
+            silent: self.silent(),
             orphans: self
                 .groups
                 .rafts()
@@ -1124,26 +1140,45 @@ impl Node {
             if !self.orphaned(r) || r.membership_index() > at {
                 continue;
             }
-            let desc = self
-                .apps
-                .get(&g)
-                .filter(|a| a.ready)
-                .map(|a| a.range().desc.clone());
-            let shared = desc.as_ref().is_some_and(|d| {
-                self.apps
-                    .iter()
-                    .any(|(&o, a)| o != g && a.ready && crate::range::overlaps(&a.range().desc, d))
-            });
-            // The log's record first, durable: a crash before the keys
-            // go leaves keys open finishes forgetting; the other way round,
-            // the log's snapshot would bring the range back.
-            self.groups.forget(g);
-            self.groups.store().sync().map_err(Fault::Log)?;
-            self.db.write(|t| crate::range::forget(t, g, shared))?;
-            self.apps.remove(&g);
-            self.counts.collected += 1;
-            self.events.push(Event::Gone(g));
+            self.let_go(g)?;
         }
+        if self.left {
+            let all: Vec<GroupId> = self.groups.rafts().map(|(g, _)| g).collect();
+            for g in all {
+                self.let_go(g)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether it was told it is gone (decommissioned) — and holds no
+    /// member any more.
+    pub fn left(&self) -> bool {
+        self.left && self.groups.rafts().next().is_none()
+    }
+
+    /// Its member of `g` forgotten (not refused: it may be a member
+    /// again).
+    fn let_go(&mut self, g: GroupId) -> Fallible<()> {
+        let desc = self
+            .apps
+            .get(&g)
+            .filter(|a| a.ready)
+            .map(|a| a.range().desc.clone());
+        let shared = desc.as_ref().is_some_and(|d| {
+            self.apps
+                .iter()
+                .any(|(&o, a)| o != g && a.ready && crate::range::overlaps(&a.range().desc, d))
+        });
+        // The log's record first, durable: a crash before the keys
+        // go leaves keys open finishes forgetting; the other way round,
+        // the log's snapshot would bring the range back.
+        self.groups.forget(g);
+        self.groups.store().sync().map_err(Fault::Log)?;
+        self.db.write(|t| crate::range::forget(t, g, shared))?;
+        self.apps.remove(&g);
+        self.counts.collected += 1;
+        self.events.push(Event::Gone(g));
         Ok(())
     }
 
@@ -1153,6 +1188,10 @@ impl Node {
         self.unanswered = 0;
         if ack.refused {
             self.refused = true;
+            // No range holds it, none will (it is never placed again):
+            // what it holds is no one's, and taking messages it would
+            // make members again.
+            self.left |= ack.gone;
             return;
         }
         self.cluster = ack.cluster;

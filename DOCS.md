@@ -2633,7 +2633,12 @@ of them heard lately is not dead), so drivers following each other
 quickly still find a dead node dead.  A learner no longer needed is kept while a voter
 may yet be found dead.  **Decommissioning** a node moves every replica
 off it; once no range reports it, it is recorded gone, and its
-heartbeats are refused.  Splits need a range's members steady; merges,
+heartbeats are refused — answered *gone*: the node then lets every
+member it still holds go (one removed while it lagged, say) and takes no
+more messages — to the cluster, the same as a node stopped for good, as
+no range holds it and none will.  A node that knows no driver asks the
+nodes it joined by, then those its directory names, in turn (the first
+node joined by none, and the driver may have moved off it).  Splits need a range's members steady; merges,
 the two ranges on the same voters — the keys merge in place.  A merge
 whose member's node dies, or leaves, before every member froze is
 **given up**: an `Unfreeze` thaws the right range and moves its
@@ -2667,7 +2672,7 @@ message — `[tag u8][from u64][to u64][body]`, fixed-width and
 little-endian as the log store writes, refused unless it decodes whole.
 The simulator sends every frame through its bytes.  The driver's answers
 carry a **directory** when the node's is out of date: every node's
-address, locality and state, every range's descriptor and voters, with a
+address, locality and state, every range's descriptor, voters and leader, with a
 version (the driver's term, then a count of changes) — what a server
 routes by.  A node that is not the driver answers a heartbeat with the
 leader it knows of the system range, and its address.
@@ -2700,9 +2705,30 @@ the server), or *unavailable* (not taken effect).  A host runs calls on
 result a client to answer a command sent again — so a range keeps hosts
 × 16 sessions.  `nucleus cluster kv get|put|delete|cas …` calls it.
 
+**Seeing and managing the nodes** (§M20 C4c), as the server asked knows
+them — its node's directory, not asked of the driver:
+- **`nc_catalog.nodes`**: `node_id`, `address`, `locality`, `state`
+  (`active`, `decommissioning`, `gone`), `self`, `driver` (runs the
+  driver, as last heard), `voters` (the ranges it is a voter of),
+  `leaders` (those it leads), `silent_ms` (since this node last had a
+  packet from it; null: never — nodes that share no range need not
+  talk).
+- **`nc_catalog.cluster_ranges`**: `range_id`, `start_key`, `end_key`
+  (null: the last), `voters` (ids, comma-separated), `leader` (the node
+  that last reported it), `role` (this node's member: `leader`,
+  `follower`, …; null: none).  (`nc_catalog.ranges` is a database's own
+  ranges, §6.6.)
+- **`nc_decommission(node)`** (a superuser): asked of the server whose
+  node runs the driver — elsewhere refused, naming it; a node not in the
+  cluster, or gone, refused.  **`nucleus cluster nodes`** prints the
+  first; **`nucleus cluster decommission <node> [--wait]`** finds the
+  driver's server through the one it connects to and asks it there
+  (again, if the driver moved), and with `--wait` follows the node's
+  voters down to gone.  The leaving node may be the driver's own: the
+  system range moves off it, and the driver with it.
+
 **Not yet:** rebalancing ranges
-over nodes that joined (§M23); collecting removed replicas; timestamps
-from the leader (§M21).
+over nodes that joined (§M23); timestamps from the leader (§M21).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it
