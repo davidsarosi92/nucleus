@@ -1,0 +1,621 @@
+//! A node run for real (PLAN.md §M20 C4b): a thread of its own drives a
+//! [`Node`] as the simulator does — ticks of a real clock, frames from
+//! other nodes, a round after each, its committed entries applied, its
+//! heartbeats to the driver and the driver's turn — and serves clients'
+//! commands, routed by the directory.  How frames reach other nodes is
+//! the caller's ([`Outbox`]): a server's connections, or a test's
+//! channels.
+//!
+//! **Clients' sessions.**  A range keeps one result per client and
+//! ignores a command older than the client's last (`crate::kv`), so a
+//! client has one command out at a time.  The host is many clients'
+//! front: it runs its calls on [`LANES`] client ids of its own, each
+//! with one command out — a call waits for a free lane — so the
+//! sessions a range keeps stay as many as hosts × lanes.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use nucleus_platform::FileSystem;
+
+use crate::driver::{Control, Directory, Request};
+use crate::kv::{Command, Op, Out};
+use crate::multi::{GroupId, MultiNode};
+use crate::node::{Engine, Event, Fallible, Node, Setup};
+use crate::store::LogStore;
+use crate::wire::Frame;
+use crate::{NodeId, Role};
+
+/// Client ids a host runs calls on, each one command out at a time.
+pub const LANES: u64 = 16;
+
+/// How a host reaches other nodes.
+pub trait Outbox: Send + 'static {
+    /// Frame `frame` (encoded) to node `to`, at `address` (empty: not
+    /// known — the caller may drop it).  Best effort: Raft and the driver
+    /// send again what is lost.
+    fn send(&mut self, to: NodeId, address: &[u8], frame: Vec<u8>);
+}
+
+/// How a host runs.
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    /// A tick of its clock.
+    pub tick: Duration,
+    /// Its heartbeat to the driver, every this many ticks.
+    pub heartbeat_ticks: u64,
+    /// Addresses of nodes to ask while it knows no driver (`--join`).
+    pub join: Vec<Vec<u8>>,
+    /// A call's longest wait.
+    pub call_timeout: Duration,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_millis(10),
+            heartbeat_ticks: 50,
+            join: Vec::new(),
+            call_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// A call's outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// Done: what it returned.
+    Done(Out),
+    /// Not served here: the range's leader, or a member, as known —
+    /// ask there (`None`: nowhere known yet; ask again later).
+    Elsewhere(Option<(NodeId, Vec<u8>)>),
+    /// No answer in time: it may or may not have taken effect.
+    Unknown,
+    /// The node stopped.
+    Stopped,
+}
+
+/// What a host is, for whoever asks (a catalog, a status).
+#[derive(Debug, Clone, Default)]
+pub struct Status {
+    /// The node's id.
+    pub node: NodeId,
+    /// Its cluster (0: not yet told).
+    pub cluster: u64,
+    /// The directory, as last told.
+    pub directory: Option<Directory>,
+    /// The groups it holds, with its role in each.
+    pub groups: Vec<(GroupId, Role)>,
+    /// Whether it runs the driver.
+    pub driver: bool,
+    /// Why it stopped, if it did.
+    pub failed: Option<String>,
+}
+
+/// Where frames for a host go in: cloneable, for a transport's threads.
+#[derive(Clone)]
+pub struct Inlet(Sender<Input>);
+
+impl Inlet {
+    /// A frame from another node, taken in.
+    pub fn deliver(&self, frame: Vec<u8>) {
+        let _ = self.0.send(Input::Frame(frame));
+    }
+}
+
+impl std::fmt::Debug for Inlet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Inlet")
+    }
+}
+
+/// The setup of a new cluster's first node `id`: the system range and
+/// one range of the clients' keys (from `01`), it their one voter, a rule
+/// of `replicas` voters for every key — nodes joining are given replicas
+/// until there are as many.
+pub fn first_node(id: NodeId, address: &[u8], locality: &[u8], replicas: u8) -> Setup {
+    use std::hash::BuildHasher;
+    let ranges = vec![
+        crate::driver::system_desc(),
+        crate::range::Descriptor {
+            id: crate::driver::SYSTEM + 1,
+            start: vec![0x01],
+            end: None,
+            generation: 0,
+            sticky: false,
+            forced: false,
+        },
+    ];
+    let cluster = std::collections::hash_map::RandomState::new().hash_one(id) | 1;
+    Setup {
+        config: crate::Config::new(id, &[id]),
+        system_records: crate::driver::initial_records(cluster, &ranges, replicas),
+        initial: ranges,
+        ..joining_node(id, address, locality)
+    }
+}
+
+/// The setup of node `id` joining a cluster: no ranges of its own until
+/// the driver places some on it.
+pub fn joining_node(id: NodeId, address: &[u8], locality: &[u8]) -> Setup {
+    Setup {
+        config: crate::Config::new(id, &[]),
+        initial: Vec::new(),
+        compact_every: 1_000,
+        quiescence: true,
+        keep_history: false,
+        system_records: Vec::new(),
+        timing: crate::driver::Timing::default(),
+        address: address.to_vec(),
+        locality: locality.to_vec(),
+    }
+}
+
+enum Input {
+    Frame(Vec<u8>),
+    Call(Op, Sender<Answer>),
+    Ask(Request, Sender<bool>),
+    Stop,
+}
+
+/// A node running on a thread of its own.
+pub struct Host {
+    tx: Sender<Input>,
+    status: Arc<Mutex<Status>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host")
+            .field("status", &self.status())
+            .finish()
+    }
+}
+
+/// A node's storage opened: its Raft log under `dir` on `fs`, its ranges
+/// in `db`.
+pub fn open_node(
+    fs: Arc<dyn FileSystem>,
+    dir: &Path,
+    db: nucleus_kv::Database,
+    setup: &Setup,
+) -> Fallible<Node> {
+    let store = LogStore::open(fs, dir, 64 << 20).map_err(crate::node::Fault::Log)?;
+    let cfg = &setup.config;
+    let groups = MultiNode::new(cfg.id, store, cfg.election_ticks, setup.quiescence);
+    Node::open(groups, Engine::new(db), setup)
+}
+
+impl Host {
+    /// `node` started on a thread of its own.
+    pub fn start(node: Node, outbox: impl Outbox, config: HostConfig) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(Status {
+            node: node.id(),
+            ..Status::default()
+        }));
+        let s = Arc::clone(&status);
+        let thread = std::thread::Builder::new()
+            .name(format!("raft node {:x}", node.id()))
+            .spawn(move || {
+                let mut run = Run {
+                    node,
+                    outbox: Box::new(outbox),
+                    config,
+                    status: s,
+                    lanes: Lanes::new(),
+                    ticks: 0,
+                    join_at: 0,
+                };
+                run.run(&rx);
+            })
+            .expect("a thread");
+        Self {
+            tx,
+            status,
+            thread: Some(thread),
+        }
+    }
+
+    /// A frame from another node, taken in.
+    pub fn deliver(&self, frame: Vec<u8>) {
+        let _ = self.tx.send(Input::Frame(frame));
+    }
+
+    /// Where frames for it go in.
+    pub fn inlet(&self) -> Inlet {
+        Inlet(self.tx.clone())
+    }
+
+    /// A client's command run: its answer (waits).
+    pub fn call(&self, op: Op) -> Answer {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Input::Call(op, tx)).is_err() {
+            return Answer::Stopped;
+        }
+        rx.recv().unwrap_or(Answer::Stopped)
+    }
+
+    /// A request to the driver: whether this node runs it (and took it).
+    pub fn ask(&self, r: Request) -> bool {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Input::Ask(r, tx)).is_err() {
+            return false;
+        }
+        rx.recv().unwrap_or(false)
+    }
+
+    /// What it is now.
+    pub fn status(&self) -> Status {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Stopped, its thread joined.
+    pub fn stop(mut self) {
+        self.halt();
+    }
+
+    fn halt(&mut self) {
+        let _ = self.tx.send(Input::Stop);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+/// A call waiting: for a lane, or for its answer.
+struct Waiting {
+    op: Op,
+    reply: Sender<Answer>,
+    deadline: Instant,
+}
+
+/// The host's client ids, each one command out at a time.
+struct Lanes {
+    /// Its client ids' base: random, the top bit clear (a driver's are set).
+    base: u64,
+    /// Per lane: its last number, and the call out on it with its group.
+    lanes: Vec<(u64, Option<(GroupId, Waiting)>)>,
+    queue: VecDeque<Waiting>,
+}
+
+impl Lanes {
+    fn new() -> Self {
+        use std::hash::BuildHasher;
+        let r = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+        // Room for the lanes below, the top bit clear.
+        let base = (r & (u64::MAX >> 1)) & !(LANES.next_power_of_two() - 1);
+        Self {
+            base,
+            lanes: (0..LANES).map(|_| (0, None)).collect(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn lane_of(&self, client: u64) -> Option<usize> {
+        (client & !(LANES.next_power_of_two() - 1) == self.base)
+            .then(|| (client - self.base) as usize)
+            .filter(|&l| l < self.lanes.len())
+    }
+}
+
+struct Run {
+    node: Node,
+    outbox: Box<dyn Outbox>,
+    config: HostConfig,
+    status: Arc<Mutex<Status>>,
+    lanes: Lanes,
+    ticks: u64,
+    /// Which join address the next heartbeat with no driver known goes to.
+    join_at: usize,
+}
+
+impl Run {
+    fn run(&mut self, rx: &Receiver<Input>) {
+        let mut next = Instant::now() + self.config.tick;
+        loop {
+            let now = Instant::now();
+            if now >= next {
+                next += self.config.tick;
+                if next < now {
+                    // Far behind (a pause): one tick, not a burst.
+                    next = now + self.config.tick;
+                }
+                if !self.tick() {
+                    break;
+                }
+                continue;
+            }
+            match rx.recv_timeout(next - now) {
+                Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(input) => {
+                    if !self.take(input) {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        // Everyone waiting told.
+        for (_, out) in &mut self.lanes.lanes {
+            if let Some((_, w)) = out.take() {
+                let _ = w.reply.send(Answer::Stopped);
+            }
+        }
+        for w in self.lanes.queue.drain(..) {
+            let _ = w.reply.send(Answer::Stopped);
+        }
+    }
+
+    /// A fault of its disk: the node stops (a server restarts it).
+    fn fail<T>(&mut self, r: Fallible<T>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(f) => {
+                self.status.lock().unwrap_or_else(|e| e.into_inner()).failed =
+                    Some(format!("{f:?}"));
+                None
+            }
+        }
+    }
+
+    fn take(&mut self, input: Input) -> bool {
+        match input {
+            Input::Frame(bytes) => match Frame::decode(&bytes) {
+                Some(Frame::Raft(p)) if p.to == self.node.id() => {
+                    let admitted = self.node.admit(p);
+                    let Some(p) = self.fail(admitted) else {
+                        return false;
+                    };
+                    self.node.step(p);
+                }
+                Some(Frame::Control { from, to, msg }) if to == self.node.id() || to == 0 => {
+                    let replies = self.node.control(from, msg);
+                    for (r, m) in replies {
+                        self.send_control(r, m);
+                    }
+                }
+                // Not for this node, or not a frame: dropped.
+                _ => {}
+            },
+            Input::Call(op, reply) => {
+                let w = Waiting {
+                    op,
+                    reply,
+                    deadline: Instant::now() + self.config.call_timeout,
+                };
+                self.lanes.queue.push_back(w);
+                self.dispatch();
+            }
+            Input::Ask(r, reply) => {
+                let taken = match self.node.driver_mut() {
+                    Some(d) => {
+                        d.request(r);
+                        true
+                    }
+                    None => false,
+                };
+                let _ = reply.send(taken);
+            }
+            Input::Stop => return false,
+        }
+        self.drain()
+    }
+
+    fn send_control(&mut self, to: NodeId, msg: Control) {
+        let address = self.node.address_of(to).unwrap_or_default();
+        let frame = Frame::Control {
+            from: self.node.id(),
+            to,
+            msg,
+        };
+        self.outbox.send(to, &address, frame.encode());
+    }
+
+    fn tick(&mut self) -> bool {
+        self.ticks += 1;
+        self.node.tick();
+        if !self.drain() {
+            return false;
+        }
+        if self.ticks.is_multiple_of(self.config.heartbeat_ticks)
+            && let Some((to, msg)) = self.node.heartbeat()
+        {
+            match to {
+                Some(to) => self.send_control(to, msg),
+                // No driver known: a join address asked (it answers with
+                // where the driver is).
+                None if !self.config.join.is_empty() => {
+                    let address = self.config.join[self.join_at % self.config.join.len()].clone();
+                    self.join_at += 1;
+                    let frame = Frame::Control {
+                        from: self.node.id(),
+                        to: 0,
+                        msg,
+                    };
+                    self.outbox.send(0, &address, frame.encode());
+                }
+                None => {}
+            }
+        }
+        let driven = self.node.drive();
+        let Some(out) = self.fail(driven) else {
+            return false;
+        };
+        for (to, msg) in out {
+            self.send_control(to, msg);
+        }
+        // Calls out of time: answered so.
+        let now = Instant::now();
+        for (_, out) in &mut self.lanes.lanes {
+            if out.as_ref().is_some_and(|(_, w)| w.deadline <= now)
+                && let Some((_, w)) = out.take()
+            {
+                let _ = w.reply.send(Answer::Unknown);
+            }
+        }
+        self.dispatch();
+        if !self.drain() {
+            return false;
+        }
+        self.publish();
+        true
+    }
+
+    /// Calls waiting started on the lanes free.
+    fn dispatch(&mut self) {
+        while !self.lanes.queue.is_empty() {
+            let Some(lane) = self.lanes.lanes.iter().position(|(_, o)| o.is_none()) else {
+                return;
+            };
+            let w = self.lanes.queue.pop_front().expect("one");
+            let Some(&key) = w.op.keys().first() else {
+                let _ = w.reply.send(Answer::Done(None));
+                continue;
+            };
+            // The range here holding the key, if it leads it.
+            let local = self
+                .node
+                .apps
+                .iter()
+                .find(|(_, a)| a.ready && a.range().desc.contains(key))
+                .map(|(&g, _)| g);
+            let Some(g) = local else {
+                let elsewhere = self.elsewhere_for(key);
+                let _ = w.reply.send(Answer::Elsewhere(elsewhere));
+                continue;
+            };
+            let raft = self.node.raft_mut(g).expect("held");
+            if raft.role() != Role::Leader {
+                let leader = raft.leader();
+                let hint = leader.map(|l| (l, self.node.address_of(l).unwrap_or_default()));
+                let _ = w
+                    .reply
+                    .send(Answer::Elsewhere(hint.or_else(|| self.elsewhere_for(key))));
+                continue;
+            }
+            let (seq, _) = &mut self.lanes.lanes[lane];
+            *seq += 1;
+            let cmd = Command {
+                client: self.lanes.base + lane as u64,
+                seq: *seq,
+                op: w.op.clone(),
+            };
+            match raft.propose(cmd.encode()) {
+                Ok(_) => self.lanes.lanes[lane].1 = Some((g, w)),
+                Err(e) => {
+                    let hint = e
+                        .leader
+                        .map(|l| (l, self.node.address_of(l).unwrap_or_default()));
+                    let _ = w.reply.send(Answer::Elsewhere(hint));
+                }
+            }
+        }
+    }
+
+    /// Where a key's range is, as the directory says: one of its voters.
+    fn elsewhere_for(&self, key: &[u8]) -> Option<(NodeId, Vec<u8>)> {
+        let d = self.node.directory()?;
+        let (_, voters) = d.range_of(key)?;
+        let v = *voters.iter().find(|&&v| v != self.node.id())?;
+        Some((v, d.address(v)?.to_vec()))
+    }
+
+    /// Rounds until nothing is left: persisted, sent, applied; answers
+    /// given.  False if the node stopped.
+    fn drain(&mut self) -> bool {
+        loop {
+            let r = self.node.persist();
+            let Some(round) = self.fail(r) else {
+                return false;
+            };
+            let Some(round) = round else { break };
+            let taken = self.node.take(&round);
+            let Some(removed) = self.fail(taken) else {
+                return false;
+            };
+            for g in removed {
+                self.gone(g);
+            }
+            let groups: Vec<GroupId> = round.groups.iter().map(|(g, _)| *g).collect();
+            for p in round.packets {
+                let address = self.node.address_of(p.to).unwrap_or_default();
+                let to = p.to;
+                self.outbox.send(to, &address, Frame::Raft(p).encode());
+            }
+            for g in groups {
+                let r = self.node.apply(g, usize::MAX);
+                if self.fail(r).is_none() {
+                    return false;
+                }
+                let r = self.node.send_snapshots(g);
+                if self.fail(r).is_none() {
+                    return false;
+                }
+            }
+            self.events();
+        }
+        true
+    }
+
+    /// Calls on group `g`'s member here: told to ask elsewhere.
+    fn gone(&mut self, g: GroupId) {
+        for (_, out) in &mut self.lanes.lanes {
+            if out.as_ref().is_some_and(|(og, _)| *og == g)
+                && let Some((_, w)) = out.take()
+            {
+                let _ = w.reply.send(Answer::Elsewhere(None));
+            }
+        }
+    }
+
+    fn events(&mut self) {
+        let _ = self.node.take_counts();
+        for e in self.node.take_events() {
+            match e {
+                Event::Answer { client, seq, out } => {
+                    self.answer(client, seq, Answer::Done(out));
+                }
+                Event::Moved { client, seq } => {
+                    self.answer(client, seq, Answer::Elsewhere(None));
+                }
+                Event::Gone(g) => self.gone(g),
+                Event::Applied(..) => {}
+            }
+        }
+    }
+
+    fn answer(&mut self, client: u64, seq: u64, a: Answer) {
+        let Some(lane) = self.lanes.lane_of(client) else {
+            return;
+        };
+        let (last, out) = &mut self.lanes.lanes[lane];
+        if *last == seq
+            && let Some((_, w)) = out.take()
+        {
+            let _ = w.reply.send(a);
+        }
+    }
+
+    fn publish(&mut self) {
+        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        s.cluster = self.node.cluster();
+        s.directory = self.node.directory().cloned();
+        s.groups = self.node.rafts().map(|(g, r)| (g, r.role())).collect();
+        s.driver = self.node.driver().is_some();
+    }
+}

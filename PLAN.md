@@ -18698,6 +18698,25 @@ with a node killed.
     - 2,000 seeds through the bytes: 689,000 commands, 36,500 crashes,
       linearizable.
 
+    **C4b 🚧: a node run for real.**
+    - `nucleus_raft::host::Host`: a thread drives a `Node` as the
+      simulator does — ticks of a real clock, frames in, a round after
+      each (persisted, sent, applied), heartbeats to the driver, the
+      driver's turn — and serves clients' commands: routed to the range
+      here if it leads it, otherwise answered with where to ask (the
+      leader, or a voter from the directory).  How frames go out is the
+      caller's (`Outbox`).  Calls run on 16 client ids of the host's
+      own, one command out on each, so a range keeps hosts × 16 client
+      sessions however many clients there are.
+    - `first_node` / `joining_node`: a cluster started on one node (the
+      system range and one range of clients' keys, a rule of n
+      replicas); others join by its address — a `NotDriver` answer
+      names the driver.
+    - `tests/host.rs`: three hosts on threads over channels, frames in
+      bytes: the third joins and every range is up-replicated to three
+      in ~0.5 s; a write through one is read through another; the
+      range's leader stopped, the other two elect and serve.
+
 ### §M21 — Distributed transactions ⬜
 
 - HLC timestamps (swapping in the principle-3 type).

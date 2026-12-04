@@ -929,6 +929,11 @@ impl Node {
         self.locality = locality.to_vec();
     }
 
+    /// Its cluster's id (0: not yet told).
+    pub fn cluster(&self) -> u64 {
+        self.cluster
+    }
+
     /// Who is where, as the driver last told it.
     pub fn directory(&self) -> Option<&Directory> {
         self.directory.as_ref()
