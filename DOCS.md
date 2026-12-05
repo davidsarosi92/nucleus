@@ -2359,7 +2359,12 @@ stands only while its removal is not yet committed in its log — it may
 be the one needed to commit it (a leader that lost its lease before the
 new membership committed, the only member holding it).  Replacing a
 member: add the new node as a learner, wait until it is caught up
-(`Raft::caught_up`), then change the voters.
+(`Raft::caught_up`), then change the voters.  Caught up is measured in
+rounds (the thesis, §4.2.1): a round runs from the leader's last index
+when it began until the member holds that index; a member whose last
+round took less than an election timeout, and whose round under way is
+not yet older, keeps up — under steady writes a member is always a few
+entries short of the commit, so holding the commit alone is rarely seen.
 
 **Reads** without a write to the log (the thesis, §6.4).  *ReadIndex*
 (`Raft::read_index(ctx)`): the leader notes its commit — or, if it has
@@ -2625,7 +2630,8 @@ Each step is sent to the range's leader as a membership change *from*
 the members it was decided on: stale, it is ignored.  A step is not
 recorded — the range's own membership is the state, so a new driver
 picks up from the reports.  A node unheard is suspect, never a place for
-a replica, and dead only after `dead_after` (5 minutes in a server).
+a replica, and dead only after `dead_after` (5 minutes in a server,
+`--node-dead-after`).
 Silence is measured by every node too — ticks since it last had a packet
 from each node it hears from — and sent in its heartbeats: a driver just
 elected takes the least silence the nodes it hears measured (a node any
@@ -2687,11 +2693,18 @@ answered — a thread and a connection a peer, a second for frames of
 256 KiB or more (snapshots) so they do not hold back heartbeats; frames
 for a peer that is down are dropped (Raft sends again).  The node's
 files are under `<dir>/cluster-node`: its id, its Raft log, its ranges'
-store.  `nucleus cluster init <dir> --address host:port` makes a new
+store, and `peers` — the other nodes' addresses as its directory last
+named them, asked besides `--join`'s when it knows no driver (after a
+restart its directory is gone, and the nodes it joined by may be too;
+CockroachDB keeps its gossip's addresses so).  `nucleus cluster init <dir> --address host:port` makes a new
 cluster's first node (the system range and one range of every key from
 `01`, 3 voters wanted); `nucleus server <dir> --join host:port
 --locality region=…,zone=…` makes a node that joins — it asks the
 address it was given, which answers with where the driver is.
+`--advertise` is the address others reach it at (default `--listen`);
+`--node-dead-after <s>` how long a node is unheard before its replicas
+are replaced (default 300; give every node the same — any may run the
+driver).
 
 **The replicated key-value store.**  `M` (version 16): get, put,
 delete, compare-and-set on a key from `01` (below are the cluster's

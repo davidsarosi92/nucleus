@@ -95,6 +95,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut join = Vec::<String>::new();
     let mut locality = String::new();
     let mut advertise = None::<String>;
+    let mut node_dead_after = None::<u64>;
     let mut replica_user = DEFAULT_USER.to_string();
     let mut replica_password = std::env::var("NUCLEUS_REPLICA_PASSWORD")
         .ok()
@@ -277,6 +278,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--advertise" => {
                 advertise = Some(rest.next().ok_or("--advertise needs host:port")?.clone())
+            }
+            "--node-dead-after" => {
+                let s = rest.next().ok_or("--node-dead-after needs seconds")?;
+                node_dead_after = Some(
+                    s.parse()
+                        .ok()
+                        .filter(|&n: &u64| n >= 1)
+                        .ok_or_else(|| format!("--node-dead-after {s}: seconds, at least 1"))?,
+                );
             }
             "--rejoin" => rejoin = true,
             "--sync-replicas" => {
@@ -822,6 +832,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut c = nucleus_server::kvnode::KvConfig::new(node_dir, address.clone(), peer);
         c.locality = locality.clone();
         c.join = join.clone();
+        if let Some(s) = node_dead_after {
+            c.set_dead_after(std::time::Duration::from_secs(s));
+        }
         let n = nucleus_server::kvnode::KvNode::start(c).map_err(|e| format!("cluster: {e}"))?;
         nucleus_platform::log!(
             "nucleus: node {} of the cluster's ranges, at {address}{}",
@@ -834,9 +847,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         );
         nucleus_server::kvnode::publish(Some(n.clone()));
         Some(n)
-    } else if !locality.is_empty() || advertise.is_some() {
+    } else if !locality.is_empty() || advertise.is_some() || node_dead_after.is_some() {
         return Err(
-            "--locality and --advertise go with --join (or after `nucleus cluster init`)".into(),
+            "--locality, --advertise and --node-dead-after go with --join (or after `nucleus \
+             cluster init`)"
+                .into(),
         );
     } else {
         None

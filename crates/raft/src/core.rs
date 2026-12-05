@@ -193,6 +193,11 @@ struct Progress {
     stalls: u32,
     /// The latest round of heartbeats it answered.
     acked: u64,
+    /// Its catching up, in rounds (the thesis, §4.2.1): the last index
+    /// when the round began, and the tick.
+    round: (Index, u64),
+    /// Its last round took less than an election timeout.
+    caught: bool,
 }
 
 /// One member of a Raft group.
@@ -349,6 +354,7 @@ impl Raft {
         let id = self.cfg.id;
         self.progress.retain(|p, _| *p == id || members.contains(p));
         let next = self.log.last_index() + 1;
+        let ticks = self.ticks;
         for m in members {
             self.progress.entry(m).or_insert(Progress {
                 matched: 0,
@@ -358,6 +364,8 @@ impl Raft {
                 active: true,
                 stalls: 0,
                 acked: 0,
+                round: (next - 1, ticks),
+                caught: false,
             });
         }
     }
@@ -383,13 +391,17 @@ impl Raft {
         self.membership_at.0 <= self.log.commit
     }
 
-    /// A leader's: whether member `id` holds the log up to the commit.
+    /// A leader's: whether member `id` keeps up — it holds the log up to
+    /// the commit, or it caught up with the leader's log as it was a
+    /// round ago in less than an election timeout, and the round since is
+    /// not older (the thesis's rounds, §4.2.1: under steady writes a
+    /// member is always a few entries behind the commit).
     pub fn caught_up(&self, id: NodeId) -> bool {
+        let timeout = u64::from(self.cfg.election_ticks);
         self.role == Role::Leader
-            && self
-                .progress
-                .get(&id)
-                .is_some_and(|p| p.matched >= self.log.commit)
+            && self.progress.get(&id).is_some_and(|p| {
+                p.matched >= self.log.commit || (p.caught && self.ticks - p.round.1 <= timeout)
+            })
     }
 
     /// The snapshot of the state machine at `index` (applied here), its
@@ -1196,6 +1208,11 @@ impl Raft {
             if index > pr.matched {
                 pr.matched = index;
                 pr.stalls = 0;
+                // A round done: the next one begun at the log's end.
+                if index >= pr.round.0 {
+                    pr.caught = self.ticks - pr.round.1 <= u64::from(self.cfg.election_ticks);
+                    pr.round = (self.log.last_index(), self.ticks);
+                }
             }
             pr.next = pr.next.max(index + 1);
             if pr.probe {
@@ -1454,6 +1471,58 @@ mod tests {
             term,
             body,
         }
+    }
+
+    /// A member always an entry behind the commit under steady writes
+    /// keeps up — it reaches each round's end within an election timeout
+    /// (the thesis's rounds, §4.2.1); one that stops answering does not
+    /// once its round runs longer.  (Found by §M20 C5: a learner added
+    /// under writes waited 15 s to be found caught up.)
+    #[test]
+    fn a_member_keeps_up_by_rounds() {
+        let mut r = member(1, 1, &[]);
+        stand(&mut r);
+        let term = r.term();
+        r.step(msg(2, 1, term, Body::VoteResp { granted: true }));
+        assert_eq!(r.role(), Role::Leader);
+        let ack = |r: &mut Raft, from: NodeId, index: Index| {
+            r.step(msg(
+                from,
+                1,
+                term,
+                Body::AppendResp {
+                    index,
+                    refused: false,
+                    hint: 0,
+                },
+            ));
+        };
+        let write = |r: &mut Raft| {
+            let i = r.propose(vec![1]).unwrap();
+            let rd = r.ready();
+            r.advance(&rd);
+            i
+        };
+        let mut behind = 0;
+        for _ in 0..20 {
+            let i = write(&mut r);
+            ack(&mut r, 2, i);
+            ack(&mut r, 3, behind);
+            behind = i;
+            r.tick();
+        }
+        assert!(
+            r.progress[&3].matched < r.log().commit_index(),
+            "an entry behind"
+        );
+        assert!(r.caught_up(3), "keeps up");
+        for _ in 0..=r.cfg.election_ticks + 1 {
+            let i = write(&mut r);
+            ack(&mut r, 2, i);
+            r.tick();
+        }
+        assert!(!r.caught_up(3), "stopped answering");
+        assert!(r.caught_up(2));
     }
 
     /// A leader does not commit an older term's entry by counting the

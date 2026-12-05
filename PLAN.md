@@ -312,7 +312,7 @@ are marked ✅.
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
-| | M20 | Cluster membership + placement | 🚧 study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); steps C1–C5 |
+| | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
 | | M21 | Distributed transactions (HLC) | ⬜ |
 | | M22 | Distributed query execution | ⬜ |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
@@ -18370,7 +18370,7 @@ style) across a thousand seeds without failure.
     servers, the meta ranges replicated; to §M21: timestamps from the
     leader, transactions across ranges.
 
-### §M20 — Cluster membership + placement 🚧
+### §M20 — Cluster membership + placement ✅
 
 - Node join/leave, gossip or a central placement driver.
 - Replica placement rules.
@@ -18829,6 +18829,79 @@ with a node killed.
       before it stops: 6.85 M commands, 362,000 crashes, 8,647 nodes
       replaced, 28,586 members let go or collected, linearizable; the
       slowest to settle 8.6 s, as before.
+
+    **C5 ✅ (2026-12-05): a cluster of real servers through failures.**
+    - `editions/nucleus/tests/cluster_nodes.rs`: five `nucleus server`
+      processes on 127.0.0.1 (zones a–e, three voters a range,
+      `--node-dead-after 6`), five writers all along — each its own key,
+      a counter put and read back through any server, the next server
+      when one does not answer; every read checked to lie between what
+      the writer had acknowledged and what it had sent.  Then: a
+      follower killed (`SIGKILL`) and started again 2 s later; the
+      driver's node killed and started again; the cluster's first node
+      down past dead, replaced, started again; a node decommissioned; a
+      node lost for good.  At the end every writer's last acknowledged
+      value read through every server left.
+    - **Two bugs found, both invisible to the simulator** (its nodes
+      never restart without their directory, and its writes are not
+      steady enough):
+      - *A restarted node with no one to ask.*  The first node, down
+        past dead, was replaced; started again it had no directory
+        (kept in memory), no `--join`, and its members heard no leader —
+        it asked no one, for ever.  Every node now keeps the other
+        nodes' addresses in `<dir>/cluster-node/peers` (CockroachDB
+        keeps its gossip's so) and asks them too.  The test's step
+        fails without it.
+      - *A learner never caught up under writes.*  Decommissioning took
+        15–17 s with the writers on, 1.4 s without: the leader called a
+        learner caught up only when it held the commit, and under
+        steady writes it is always an entry or two short — the step to
+        swap it in waited for a lull.  Now by rounds (the thesis,
+        §4.2.1): caught up if its last round — to the leader's last
+        index when the round began — took less than an election timeout
+        and the round under way is not older.  Decommissioning: 1.1–1.7
+        s; replacing a dead node's replicas: 0.9–1.0 s beyond
+        `dead_after` (3.7–6.3 s before).  A unit test: a member an entry
+        behind keeps up; one that stops answering does not once its
+        round runs long.
+    - Measured (one run of the test, M2 Pro; the writers' longest pause
+      in successes per failure):
+
+      | | time | writers' longest pause |
+      |---|---:|---:|
+      | up: every range on three of five nodes | 2.6 s | |
+      | a follower killed, back 2 s later: caught up | 0.55 s after | 3 ms |
+      | the driver's node (leading both ranges) killed: a new driver | 0.15–2.0 s | 0.17 s |
+      | the first node down past dead: replaced; back | 6.9 s; 2.1 s | 15 ms |
+      | a node decommissioned: gone | 1.5 s | 18 ms |
+      | a node lost for good: replaced | 7.0 s (1.0 s beyond dead) | 27 ms |
+
+      About 40,000 calls answered over the run, 3 failed (a server
+      killed under them: tried again elsewhere), 1 unknown.  The
+      leader's kill costs a lease and an election (~0.17 s); no other
+      failure stops the writes for more than tens of milliseconds.
+    - **The driver's heartbeats:** a node's every 0.5 s (with the
+      ranges it leads, the silence it measured, its orphans), answered
+      with the directory only when it changed.  Idle, five nodes and
+      two ranges: each server 0.6–1.6 % of a processor, the driver's
+      1.0–2.6 % — the 10 ms tick dominates, not the heartbeats.
+    - 20,000 seeds after the rounds (they change timing) in 644 s: 6.79
+      M commands, 361,000 crashes, 9,341 nodes replaced (8,647 before:
+      replacements end sooner), 13,239 splits, 13,024 merges, 31,206
+      members let go or collected, 3.8 M client operations,
+      linearizable; the slowest to settle 8.6 s.
+    - Not yet (§M23 and later): rebalancing by load and over nodes that
+      join; ranges split by size; Jepsen-style tests across machines;
+      grants on the key-value store; SQL over the cluster's ranges
+      (§M21).
+
+**§M20 closed (2026-12-05).**  Done when, checked: nodes join (C2–C4),
+leave (decommissioning, C3/C4c) and fail (dead, replaced, C3; C5 for
+real); every range kept to its rules (C3, with spreading, C4b); the
+simulator checks it with linearizability across 20,000 seeds; five
+real servers on one machine keep serving their keys through a node
+killed, the driver killed, a node decommissioned and one lost for good
+(C5).
 
 ### §M21 — Distributed transactions ⬜
 

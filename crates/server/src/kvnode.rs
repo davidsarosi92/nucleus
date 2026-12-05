@@ -29,6 +29,12 @@ use nucleus_wire::kv::{Op as WireOp, Reply};
 /// The file holding the node's id.
 pub const NODE_FILE: &str = "node";
 
+/// Where a node keeps the other nodes' addresses, as its directory last
+/// named them: asked, besides `--join`'s, when it knows no driver — after
+/// a restart its directory is gone, and the nodes it joined by may be too
+/// (CockroachDB keeps its gossip's addresses so).
+pub const PEERS_FILE: &str = "peers";
+
 /// The most times a call is forwarded from server to server.
 pub const MAX_HOPS: u8 = 3;
 
@@ -67,6 +73,14 @@ pub struct KvConfig {
 }
 
 impl KvConfig {
+    /// A node unheard for `d` taken for dead (its replicas replaced);
+    /// suspect (never given a replica) after 5 s, or `d` if shorter.
+    pub fn set_dead_after(&mut self, d: Duration) {
+        let tick = self.tick.as_millis().max(1);
+        self.timing.dead_after = ((d.as_millis() / tick) as u64).max(1);
+        self.timing.suspect_after = ((5_000 / tick) as u64).min(self.timing.dead_after);
+    }
+
     /// Defaults: 10 ms ticks, a heartbeat a half second, a node suspect
     /// after 5 s unheard and dead after 5 minutes (CockroachDB's).
     pub fn new(dir: PathBuf, address: String, peer: nucleus_client::Config) -> Self {
@@ -100,14 +114,19 @@ fn read_id(dir: &Path) -> io::Result<Option<NodeId>> {
 }
 
 fn write_id(dir: &Path, id: NodeId) -> io::Result<()> {
+    write_file(dir, NODE_FILE, &format!("{id}\n"))
+}
+
+/// `name` in `dir` replaced by `text` whole, durably.
+fn write_file(dir: &Path, name: &str, text: &str) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{NODE_FILE}.new"));
+    let tmp = dir.join(format!("{name}.new"));
     {
         let mut f = std::fs::File::create(&tmp)?;
-        io::Write::write_all(&mut f, format!("{id}\n").as_bytes())?;
+        io::Write::write_all(&mut f, text.as_bytes())?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, dir.join(NODE_FILE))?;
+    std::fs::rename(&tmp, dir.join(name))?;
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
     }
@@ -161,6 +180,48 @@ pub fn init(dir: &Path, address: &str, locality: &str, replicas: u8) -> io::Resu
     Ok(id)
 }
 
+/// The addresses kept in `dir`'s [`PEERS_FILE`] (none if it is not
+/// there).
+fn read_peers(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(PEERS_FILE))
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The other nodes' addresses written to [`PEERS_FILE`] whenever the
+/// directory names others, while the node runs.
+fn keep_peers(node: &std::sync::Weak<KvNode>, dir: &Path) {
+    let mut kept = read_peers(dir);
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(node) = node.upgrade() else { return };
+        let s = node.status();
+        drop(node);
+        let Some(d) = s.directory else { continue };
+        let mut peers: Vec<String> = d
+            .nodes
+            .iter()
+            .filter(|(n, r)| *n != s.node && r.state != nucleus_raft::driver::NodeState::Gone)
+            .map(|(_, r)| String::from_utf8_lossy(&r.address).into_owned())
+            .filter(|a| !a.is_empty())
+            .collect();
+        peers.sort();
+        if !peers.is_empty() && peers != kept {
+            let mut text = peers.join("\n");
+            text.push('\n');
+            if write_file(dir, PEERS_FILE, &text).is_ok() {
+                kept = peers;
+            }
+        }
+    }
+}
+
 /// Whether clients may use `key`: the keys from `01` (those below are
 /// the cluster's own: its system range).
 pub fn client_key(key: &[u8]) -> bool {
@@ -208,24 +269,36 @@ impl KvNode {
         setup.timing = config.timing;
         let node = open(&config.dir, &setup)?;
         let call_timeout = Duration::from_secs(5);
+        let mut join = config.join.clone();
+        for a in read_peers(&config.dir) {
+            if a != config.address && !join.contains(&a) {
+                join.push(a);
+            }
+        }
         let host = Host::start(
             node,
             Peers::new(config.peer.clone()),
             HostConfig {
                 tick: config.tick,
                 heartbeat_ticks: config.heartbeat_ticks,
-                join: config.join.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                join: join.iter().map(|a| a.as_bytes().to_vec()).collect(),
                 call_timeout,
             },
         );
-        Ok(Arc::new(Self {
+        let node = Arc::new(Self {
             host,
             id,
             peer: config.peer,
             pool: Mutex::new(BTreeMap::new()),
             call_timeout,
             tick: config.tick,
-        }))
+        });
+        let weak = Arc::downgrade(&node);
+        let dir = config.dir.clone();
+        std::thread::Builder::new()
+            .name("nucleus-peers".into())
+            .spawn(move || keep_peers(&weak, &dir))?;
+        Ok(node)
     }
 
     /// Its id.

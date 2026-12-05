@@ -60,6 +60,14 @@ usage:
                                     every member of the server's cluster, each
                                     asked: role, epoch, lease, lag or replicas
                                     (nc_catalog.cluster, nc_catalog.replication)
+  nucleus cluster init <dir> --address <host:port> [--locality k=v,…] [--replicas <n>]
+  nucleus cluster nodes | kv … | decommission <node> [--wait]
+                  [connection options of nucleus sql]
+                                    the cluster's ranges (PLAN.md §M20): a new
+                                    cluster's first node; its nodes
+                                    (nc_catalog.nodes); the replicated
+                                    key-value store; a node moved off and let
+                                    go (nucleus cluster --help)
   nucleus status [<dir>] [connection options of nucleus sql]
                                     a server's health for people: ready or not,
                                     sessions, transactions, statements and their
@@ -104,6 +112,8 @@ usage:
                      [--replica-of <host:port> [--replica-slot <name>]
                       [--replica-user <name>] [--replica-password <pw> (or
                       NUCLEUS_REPLICA_PASSWORD)]]
+                     [--join <host:port>,…] [--locality k=v,…] [--advertise <host:port>]
+                     [--node-dead-after <s>]
                                     the server: the nucleus protocol (default
                                     127.0.0.1:20035), and with --pg-compat (the
                                     front end `pg`) also PostgreSQL's (default
@@ -243,7 +253,17 @@ usage:
                                     a new directory seeded from its
                                     snapshot, then following its commits
                                     as --replica-user (default nucleus)
-                                    in --replica-slot (default replica)
+                                    in --replica-slot (default replica);
+                                    --join makes it a node of the cluster's
+                                    ranges, joining by those (a directory
+                                    made a node by nucleus cluster init, or
+                                    one before, is one without), standing
+                                    at --locality, reached at --advertise
+                                    (default --listen); its replicas are
+                                    replaced once it is unheard for
+                                    --node-dead-after (default 300; give
+                                    every node the same: any may run the
+                                    driver)
   nucleus branch <dir> create <name> [--from <branch>] [--at <time> --history <duration>]
                  | list | drop <name> | reset <name>
                                     a local database's branches: a copy made in

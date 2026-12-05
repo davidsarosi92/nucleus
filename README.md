@@ -121,11 +121,13 @@ WebAssembly in the page, with a guided tour.
 transaction histories are checked by Jepsen's Elle, and it builds for
 Linux, macOS, Windows, WASI, iOS and Android, with devices kept in sync
 with a server, and runs as a primary with read replicas and automatic
-failover.  The distributed layer has begun: the keyspace is cut into
-ranges, and Raft replication for them — elections, membership changes,
-reads by lease, splits and merges, on the storage engine — is built and
-checked for linearizability across thousands of simulated runs with
-faults and crashes; it is not yet wired into the server.  It is not yet meant for production.
+failover.  The distributed layer has begun: servers form a cluster of
+Raft-replicated ranges — nodes join, are decommissioned or fail and are
+replaced, replicas placed by locality rules — serving a replicated
+key-value store, checked for linearizability across thousands of
+simulated runs with faults and crashes and by real servers killed under
+writes; SQL across ranges (distributed transactions) is next.  It is not
+yet meant for production.
 
 ## Building
 
