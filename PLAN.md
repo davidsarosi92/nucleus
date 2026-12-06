@@ -19831,3 +19831,17 @@ them.
   load.  §F2 ends without its whole benchmark run (the user's word: the
   run that §M14.31 sets at each phase's end is skipped this time);
   §F3 begins with §M18's study.  The Windows installer stays §M28's.
+- **2026-12-05** — the whole benchmark run at 9842ac2, §M20 closed (the
+  user's word; 13 h 16 min): every step but ann-sift and ann-sift-int8,
+  which the memory cap stopped — the ground truth's 200-query batches
+  (`pgvector_ref.exact`) held 6.4 GB beside the server; 32 a batch hold
+  1.9 GB, as fast, the same answers, and both steps ran again.
+  `bench/wamp` stopped its servers by SIGTERM, which checkpoints since
+  the server handles it (398d536): the restart replayed nothing, so the
+  step now kills them (SIGKILL) and was run again.  Bisected against
+  the F1-end run: the running sum 1.95 → 3.41 s by e017d04 (every read
+  of an exact sum copies and folds its bins; issue #32), and per-row
+  work with threads sized by the row count alone — `JSON_TABLE` over
+  four large documents 100 → 285 ms by 2bdd981, a LATERAL of HNSW
+  searches 149 → 187 → 330 ms by 2bdd981 and 4c6cdec (issue #31).
+  `docs/benchmarks.md` holds this run's numbers.

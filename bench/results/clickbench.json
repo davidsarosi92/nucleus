@@ -4,11 +4,11 @@
  "script": "bench/clickbench.py --nucleus ./target/release/nucleus --rows 1000000 --runs 5 --out bench/results/clickbench.json",
  "environment": {
   "method": 2,
-  "at": "2026-11-20T09:42:00+00:00",
+  "at": "2026-12-05T09:04:23+00:00",
   "machine": {
    "arch": "arm64",
-   "os": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
-   "kernel": "25.6.0",
+   "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+   "kernel": "27.2.0",
    "python": "3.13.0",
    "logical_cpus": 10,
    "cpu": "Apple M2 Pro",
@@ -22,8 +22,8 @@
    "thermal_warning": false
   },
   "disk": {
-   "path": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-bench-x06wx3bq",
-   "free_bytes": 25306767360,
+   "path": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-bench-ifgsmdli",
+   "free_bytes": 67024867328,
    "total_bytes": 494384795648,
    "device": "/dev/disk3s5",
    "solid_state": true,
@@ -31,9 +31,9 @@
    "file_system": "apfs"
   },
   "load_before": [
-   2.89208984375,
-   3.32861328125,
-   3.666015625
+   3.7255859375,
+   3.48388671875,
+   3.1796875
   ],
   "systems": {
    "nucleus (row)": {
@@ -104,11 +104,11 @@
      "max_wal_size": "4GB",
      "max_worker_processes": "10",
      "min_wal_size": "1GB",
-     "port": "54954",
+     "port": "52988",
      "random_page_cost": "1.1",
      "shared_buffers": "8GB",
      "synchronous_commit": "on",
-     "unix_socket_directories": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/pg-awu2u24z",
+     "unix_socket_directories": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/pg-ncrw6mk4",
      "wal_buffers": "16MB",
      "wal_sync_method": "open_datasync",
      "work_mem": "81MB"
@@ -120,19 +120,19 @@
    "hits-1000000.tsv": "42252392a38f43b6c14ec58df71127f40cd25b139cda0ac4070d3b0f09bac3e9"
   },
   "nucleus": {
-   "commit": "18041cf93c0065d9b49688b79a1f59a7073ae31a",
+   "commit": "9842ac24973f38208732a3d34d5572005d0f53a3",
    "dirty": true
   },
   "cold": "the server restarted before the query (its caches empty; the OS's page cache kept)",
   "clickbench": "18e5485b36227b160d11f119477bad16bad754c7",
   "load_after": [
-   3.4599609375,
-   3.39697265625,
-   3.423828125
+   2.83642578125,
+   3.18603515625,
+   3.1171875
   ],
   "quiet": {
-   "rounds": 1305,
-   "waited_s": 830.5,
+   "rounds": 750,
+   "waited_s": 286.9,
    "other_cores_max": 2.5,
    "over_bound": 0,
    "bound": 2.5
@@ -145,20 +145,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    80.37,
-    82.99,
-    92.895,
-    79.332,
-    92.847
+    60.291,
+    62.066,
+    60.987,
+    62.515,
+    59.358
    ],
-   "median": 82.99,
+   "median": 60.987,
    "ci": [
-    79.332,
-    92.895
+    59.358,
+    62.515
    ],
-   "cv": 0.07810267791368357,
+   "cv": 0.021076519507195263,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q0",
@@ -166,20 +166,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    25.408,
-    25.112,
-    25.949,
-    24.832,
-    25.107
+    21.735,
+    21.145,
+    20.57,
+    21.003,
+    21.261
    ],
-   "median": 25.112,
+   "median": 21.145,
    "ci": [
-    24.832,
-    25.949
+    20.57,
+    21.735
    ],
-   "cv": 0.01681400901499369,
+   "cv": 0.01995930045246197,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q0",
@@ -187,20 +187,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    5.148,
-    4.995,
-    4.998,
-    4.895,
-    5.025
+    4.986,
+    4.837,
+    4.821,
+    5.263,
+    4.769
    ],
-   "median": 4.998,
+   "median": 4.837,
    "ci": [
-    4.895,
-    5.148
+    4.769,
+    5.263
    ],
-   "cv": 0.018077370185088693,
+   "cv": 0.04056834306575911,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q0",
@@ -208,20 +208,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    3.138,
-    3.024,
-    3.145,
-    3.205,
-    3.345
+    2.957,
+    2.426,
+    3.058,
+    3.019,
+    2.951
    ],
-   "median": 3.145,
+   "median": 2.957,
    "ci": [
-    3.024,
-    3.345
+    2.426,
+    3.058
    ],
-   "cv": 0.03690879494867828,
+   "cv": 0.08981883247703949,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q0",
@@ -229,20 +229,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    119.167,
-    115.737,
-    119.596,
-    118.515,
-    125.717
+    114.587,
+    112.965,
+    113.816,
+    118.109,
+    114.796
    ],
-   "median": 119.167,
+   "median": 114.587,
    "ci": [
-    115.737,
-    125.717
+    112.965,
+    118.109
    ],
-   "cv": 0.0305690487592635,
+   "cv": 0.017036734947187916,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q0",
@@ -250,20 +250,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    25.417,
-    25.166,
-    25.599,
-    25.047,
-    25.571
+    25.946,
+    25.968,
+    25.698,
+    25.698,
+    26.364
    ],
-   "median": 25.417,
+   "median": 25.946,
    "ci": [
-    25.047,
-    25.599
+    25.698,
+    26.364
    ],
-   "cv": 0.00966884690764315,
+   "cv": 0.010517085199901272,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q1",
@@ -271,18 +271,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    92.152,
-    88.292,
-    98.613,
-    83.654,
-    91.842
+    71.683,
+    71.443,
+    67.608,
+    68.161,
+    69.566
    ],
-   "median": 91.842,
+   "median": 69.566,
    "ci": [
-    83.654,
-    98.613
+    67.608,
+    71.683
    ],
-   "cv": 0.06056167600552503,
+   "cv": 0.02658692690848459,
    "flagged": false,
    "attempts": 1
   },
@@ -292,18 +292,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    33.2,
-    37.145,
-    32.436,
-    32.848,
-    33.576
+    30.599,
+    30.361,
+    30.826,
+    30.897,
+    29.753
    ],
-   "median": 33.2,
+   "median": 30.599,
    "ci": [
-    32.436,
-    37.145
+    29.753,
+    30.897
    ],
-   "cv": 0.05598448413691364,
+   "cv": 0.015122103199662134,
    "flagged": false,
    "attempts": 1
   },
@@ -313,18 +313,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    5.917,
-    6.04,
-    5.518,
-    6.112,
-    5.748
+    5.635,
+    5.555,
+    5.605,
+    5.912,
+    5.388
    ],
-   "median": 5.917,
+   "median": 5.605,
    "ci": [
-    5.518,
-    6.112
+    5.388,
+    5.912
    ],
-   "cv": 0.04073025950228424,
+   "cv": 0.03373859424660724,
    "flagged": false,
    "attempts": 1
   },
@@ -334,18 +334,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    3.062,
-    3.22,
-    3.078,
-    3.311,
-    3.266
+    3.227,
+    3.127,
+    3.115,
+    3.356,
+    3.008
    ],
-   "median": 3.22,
+   "median": 3.127,
    "ci": [
-    3.062,
-    3.311
+    3.008,
+    3.356
    ],
-   "cv": 0.03515068043755686,
+   "cv": 0.04144792521827524,
    "flagged": false,
    "attempts": 1
   },
@@ -355,18 +355,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    134.914,
-    127.975,
-    130.009,
-    129.148,
-    133.938
+    116.974,
+    116.544,
+    117.841,
+    117.99,
+    115.644
    ],
-   "median": 130.009,
+   "median": 116.974,
    "ci": [
-    127.975,
-    134.914
+    115.644,
+    117.99
    ],
-   "cv": 0.023281916977961174,
+   "cv": 0.008258826002849934,
    "flagged": false,
    "attempts": 1
   },
@@ -376,18 +376,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    62.39,
-    57.01,
-    58.392,
-    58.941,
-    56.655
+    55.716,
+    55.926,
+    56.743,
+    56.793,
+    55.999
    ],
-   "median": 58.392,
+   "median": 55.999,
    "ci": [
-    56.655,
-    62.39
+    55.716,
+    56.793
    ],
-   "cv": 0.03886672844173437,
+   "cv": 0.008846473478404627,
    "flagged": false,
    "attempts": 1
   },
@@ -397,20 +397,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    113.975,
-    138.612,
-    85.612,
-    94.269,
-    124.282
+    70.353,
+    72.006,
+    69.216,
+    72.526,
+    70.71
    ],
-   "median": 113.975,
+   "median": 70.71,
    "ci": [
-    85.612,
-    138.612
+    69.216,
+    72.526
    ],
-   "cv": 0.19425866301605874,
-   "flagged": true,
-   "attempts": 3
+   "cv": 0.018667169689650525,
+   "flagged": false,
+   "attempts": 1
   },
   {
    "name": "Q2",
@@ -418,20 +418,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    34.974,
-    36.486,
-    33.479,
-    37.7,
-    34.05
+    31.304,
+    30.819,
+    30.066,
+    32.557,
+    31.446
    ],
-   "median": 34.974,
+   "median": 31.304,
    "ci": [
-    33.479,
-    37.7
+    30.066,
+    32.557
    ],
-   "cv": 0.04930786310057964,
+   "cv": 0.02923670511101656,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q2",
@@ -439,20 +439,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    6.311,
-    6.448,
-    6.284,
-    6.548,
-    6.237
+    6.162,
+    5.954,
+    5.985,
+    6.528,
+    6.403
    ],
-   "median": 6.311,
+   "median": 6.162,
    "ci": [
-    6.237,
-    6.548
+    5.954,
+    6.528
    ],
-   "cv": 0.020215367554155175,
+   "cv": 0.04082301615204365,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q2",
@@ -460,2328 +460,2328 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    3.47,
-    3.741,
-    3.392,
-    3.497,
-    3.287
-   ],
-   "median": 3.47,
-   "ci": [
-    3.287,
-    3.741
-   ],
-   "cv": 0.04843444761018032,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q2",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    134.28,
-    130.14,
-    136.653,
-    132.017,
-    132.356
-   ],
-   "median": 132.356,
-   "ci": [
-    130.14,
-    136.653
-   ],
-   "cv": 0.018596986987146215,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q2",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    58.92,
-    67.512,
-    58.492,
-    59.745,
-    58.237
-   ],
-   "median": 58.92,
-   "ci": [
-    58.237,
-    67.512
-   ],
-   "cv": 0.06464821353394905,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q3",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    97.075,
-    86.858,
-    80.837,
-    93.855,
-    84.412
-   ],
-   "median": 86.858,
-   "ci": [
-    80.837,
-    97.075
-   ],
-   "cv": 0.07576557484377731,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q3",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    32.752,
-    31.299,
-    38.548,
-    31.958,
-    31.126
-   ],
-   "median": 31.958,
-   "ci": [
-    31.126,
-    38.548
-   ],
-   "cv": 0.09330790795247998,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q3",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    5.784,
-    5.875,
-    5.84,
-    6.573,
-    5.762
-   ],
-   "median": 5.84,
-   "ci": [
-    5.762,
-    6.573
-   ],
-   "cv": 0.05728571016864039,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q3",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    3.447,
-    3.133,
-    3.165,
-    3.314,
-    3.088
-   ],
-   "median": 3.165,
-   "ci": [
-    3.088,
-    3.447
-   ],
-   "cv": 0.045913918304185584,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q3",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    122.104,
-    125.281,
-    124.934,
-    123.565,
-    123.586
-   ],
-   "median": 123.586,
-   "ci": [
-    122.104,
-    125.281
-   ],
-   "cv": 0.010219647697427994,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q3",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    53.356,
-    51.859,
-    51.155,
-    51.428,
-    51.457
-   ],
-   "median": 51.457,
-   "ci": [
-    51.155,
-    53.356
-   ],
-   "cv": 0.01693350325435367,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q4",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    93.157,
-    101.256,
-    112.318,
-    93.814,
-    114.347
-   ],
-   "median": 101.256,
-   "ci": [
-    93.157,
-    114.347
-   ],
-   "cv": 0.09709390186117459,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q4",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    44.743,
-    39.672,
-    40.616,
-    40.096,
-    39.676
-   ],
-   "median": 40.096,
-   "ci": [
-    39.672,
-    44.743
-   ],
-   "cv": 0.05248026582325392,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q4",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    14.812,
-    14.166,
-    14.196,
-    14.729,
-    14.653
-   ],
-   "median": 14.653,
-   "ci": [
-    14.166,
-    14.812
-   ],
-   "cv": 0.021143240198874945,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q4",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    11.768,
-    11.019,
-    11.034,
-    11.475,
-    11.145
-   ],
-   "median": 11.145,
-   "ci": [
-    11.019,
-    11.768
-   ],
-   "cv": 0.02879776354448094,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q4",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    242.956,
-    254.36,
-    243.786,
-    243.894,
-    240.559
-   ],
-   "median": 243.786,
-   "ci": [
-    240.559,
-    254.36
-   ],
-   "cv": 0.02179397725996018,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q4",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    240.032,
-    266.596,
-    243.598,
-    241.156,
-    239.757
-   ],
-   "median": 241.156,
-   "ci": [
-    239.757,
-    266.596
-   ],
-   "cv": 0.04665002504412857,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q5",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    120.284,
-    110.148,
-    109.431,
-    97.874,
-    96.469
-   ],
-   "median": 109.431,
-   "ci": [
-    96.469,
-    120.284
-   ],
-   "cv": 0.09198528809701956,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q5",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    40.931,
-    41.049,
-    40.101,
-    40.42,
-    39.886
-   ],
-   "median": 40.42,
-   "ci": [
-    39.886,
-    41.049
-   ],
-   "cv": 0.012519471632166568,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q5",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    14.799,
-    14.347,
-    14.306,
-    14.124,
-    14.437
-   ],
-   "median": 14.347,
-   "ci": [
-    14.124,
-    14.799
-   ],
-   "cv": 0.017300851662353435,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q5",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    10.632,
-    10.605,
-    10.952,
-    11.0,
-    10.716
-   ],
-   "median": 10.716,
-   "ci": [
-    10.605,
-    11.0
-   ],
-   "cv": 0.017015312953763604,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q5",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    307.609,
-    311.194,
-    307.07,
-    315.185,
-    305.95
-   ],
-   "median": 307.609,
-   "ci": [
-    305.95,
-    315.185
-   ],
-   "cv": 0.012224624489143259,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q5",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    244.355,
-    237.683,
-    239.635,
-    238.821,
-    241.489
-   ],
-   "median": 239.635,
-   "ci": [
-    237.683,
-    244.355
-   ],
-   "cv": 0.010865033339580946,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q6",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    96.395,
-    112.091,
-    96.736,
-    95.761,
-    85.659
-   ],
-   "median": 96.395,
-   "ci": [
-    85.659,
-    112.091
-   ],
-   "cv": 0.09717250746006657,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q6",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    34.038,
-    36.134,
-    35.738,
-    34.041,
-    33.861
-   ],
-   "median": 34.041,
-   "ci": [
-    33.861,
-    36.134
-   ],
-   "cv": 0.03115176475365931,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q6",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    8.962,
-    8.62,
-    8.912,
-    8.641,
-    8.386
-   ],
-   "median": 8.641,
-   "ci": [
-    8.386,
-    8.962
-   ],
-   "cv": 0.027064183917158546,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q6",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    6.086,
-    6.165,
-    6.386,
-    6.117,
-    6.018
-   ],
-   "median": 6.117,
-   "ci": [
-    6.018,
-    6.386
-   ],
-   "cv": 0.02275276870525097,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q6",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    131.431,
-    126.564,
-    140.337,
-    130.183,
-    130.729
-   ],
-   "median": 130.729,
-   "ci": [
-    126.564,
-    140.337
-   ],
-   "cv": 0.038707067494491876,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q6",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    53.573,
-    55.251,
-    60.357,
-    55.739,
-    53.907
-   ],
-   "median": 55.251,
-   "ci": [
-    53.573,
-    60.357
-   ],
-   "cv": 0.04878792891809336,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q7",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    96.348,
-    100.156,
-    93.112,
-    89.505,
-    92.702
-   ],
-   "median": 93.112,
-   "ci": [
-    89.505,
-    100.156
-   ],
-   "cv": 0.04285747861342922,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q7",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    36.146,
-    33.732,
-    34.867,
-    33.474,
-    34.45
-   ],
-   "median": 34.45,
-   "ci": [
-    33.474,
-    36.146
-   ],
-   "cv": 0.030656614054339948,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q7",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    6.259,
-    6.096,
-    5.987,
-    6.106,
-    5.833
-   ],
-   "median": 6.096,
-   "ci": [
-    5.833,
-    6.259
-   ],
-   "cv": 0.026081493403958225,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q7",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    3.401,
+    3.455,
+    3.192,
+    3.308,
     3.268,
-    3.334,
-    3.489,
-    3.397
+    3.511
    ],
-   "median": 3.397,
+   "median": 3.308,
    "ci": [
-    3.268,
-    3.489
+    3.192,
+    3.511
    ],
-   "cv": 0.024433958106918553,
+   "cv": 0.03962437429177846,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
-   "name": "Q7",
+   "name": "Q2",
    "system": "postgresql",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    129.318,
-    121.032,
-    126.599,
-    121.772,
-    125.464
+    115.565,
+    116.618,
+    117.087,
+    113.366,
+    116.932
    ],
-   "median": 125.464,
+   "median": 116.618,
    "ci": [
-    121.032,
-    129.318
+    113.366,
+    117.087
    ],
-   "cv": 0.027589381860732006,
+   "cv": 0.013310644594067606,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
-   "name": "Q7",
+   "name": "Q2",
    "system": "postgresql",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    55.622,
-    57.072,
-    55.777,
-    60.607,
-    57.39
+    58.422,
+    58.828,
+    58.358,
+    58.856,
+    57.873
    ],
-   "median": 57.072,
+   "median": 58.422,
    "ci": [
-    55.622,
-    60.607
+    57.873,
+    58.856
    ],
-   "cv": 0.0350508965676633,
+   "cv": 0.006886080565713685,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
-   "name": "Q8",
+   "name": "Q3",
    "system": "nucleus (row)",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    113.001,
-    117.528,
-    97.975,
-    98.286,
-    105.501
+    67.077,
+    67.839,
+    65.074,
+    68.042,
+    65.594
    ],
-   "median": 105.501,
+   "median": 67.077,
    "ci": [
-    97.975,
-    117.528
+    65.074,
+    68.042
    ],
-   "cv": 0.0820259195132822,
+   "cv": 0.019972954797685356,
    "flagged": false,
    "attempts": 2
   },
   {
-   "name": "Q8",
+   "name": "Q3",
    "system": "nucleus (row)",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    48.709,
-    49.426,
-    48.124,
-    47.686,
-    48.715
+    27.098,
+    27.015,
+    26.311,
+    28.523,
+    26.462
    ],
-   "median": 48.709,
+   "median": 27.015,
    "ci": [
-    47.686,
-    49.426
+    26.311,
+    28.523
    ],
-   "cv": 0.013614228495683202,
+   "cv": 0.03229668378502415,
    "flagged": false,
    "attempts": 2
   },
   {
-   "name": "Q8",
+   "name": "Q3",
    "system": "nucleus (column)",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    22.719,
-    22.469,
-    23.742,
-    22.681,
-    25.878
-   ],
-   "median": 22.719,
-   "ci": [
-    22.469,
-    25.878
-   ],
-   "cv": 0.060399363439638025,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q8",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    19.023,
-    19.579,
-    19.496,
-    19.573,
-    20.001
-   ],
-   "median": 19.573,
-   "ci": [
-    19.023,
-    20.001
-   ],
-   "cv": 0.017810739911221687,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q8",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    374.021,
-    378.028,
-    402.273,
-    376.499,
-    378.429
-   ],
-   "median": 378.028,
-   "ci": [
-    374.021,
-    402.273
-   ],
-   "cv": 0.030239720978277946,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q8",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    375.594,
-    384.075,
-    404.758,
-    381.886,
-    382.552
-   ],
-   "median": 382.552,
-   "ci": [
-    375.594,
-    404.758
-   ],
-   "cv": 0.028760815910081786,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q9",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    147.504,
-    185.175,
-    139.264,
-    149.849,
-    180.862
-   ],
-   "median": 149.849,
-   "ci": [
-    139.264,
-    185.175
-   ],
-   "cv": 0.13054763790376,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q9",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    88.868,
-    91.079,
-    88.03,
-    91.513,
-    91.403
-   ],
-   "median": 91.079,
-   "ci": [
-    88.03,
-    91.513
-   ],
-   "cv": 0.017901825672601335,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q9",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    60.051,
-    62.289,
-    60.117,
-    64.181,
-    59.905
-   ],
-   "median": 60.117,
-   "ci": [
-    59.905,
-    64.181
-   ],
-   "cv": 0.03071419924825447,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q9",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    52.717,
-    52.878,
-    53.294,
-    53.432,
-    51.771
-   ],
-   "median": 52.878,
-   "ci": [
-    51.771,
-    53.432
-   ],
-   "cv": 0.012391877384885725,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q9",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    463.746,
-    459.517,
-    466.438,
-    464.157,
-    461.736
-   ],
-   "median": 463.746,
-   "ci": [
-    459.517,
-    466.438
-   ],
-   "cv": 0.005648617634553701,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q9",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    399.045,
-    400.019,
-    414.463,
-    414.295,
-    407.105
-   ],
-   "median": 407.105,
-   "ci": [
-    399.045,
-    414.463
-   ],
-   "cv": 0.018261148703493497,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q10",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    116.614,
-    91.82,
-    147.325,
-    103.937,
-    134.295
-   ],
-   "median": 116.614,
-   "ci": [
-    91.82,
-    147.325
-   ],
-   "cv": 0.18857094052409176,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q10",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    39.282,
-    37.025,
-    52.462,
-    37.481,
-    37.797
-   ],
-   "median": 37.797,
-   "ci": [
-    37.025,
-    52.462
-   ],
-   "cv": 0.16096011173625865,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q10",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    8.904,
-    9.668,
-    11.333,
-    8.604,
-    8.492
-   ],
-   "median": 8.904,
-   "ci": [
-    8.492,
-    11.333
-   ],
-   "cv": 0.12488308517089385,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q10",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    5.577,
-    5.896,
-    6.464,
-    5.412,
-    5.583
-   ],
-   "median": 5.583,
-   "ci": [
-    5.412,
-    6.464
-   ],
-   "cv": 0.07211696661437843,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q10",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    129.974,
-    130.808,
-    131.838,
-    129.056,
-    128.795
-   ],
-   "median": 129.974,
-   "ci": [
-    128.795,
-    131.838
-   ],
-   "cv": 0.009670161126243922,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q10",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    58.489,
-    58.597,
-    57.998,
-    58.416,
-    57.901
-   ],
-   "median": 58.416,
-   "ci": [
-    57.901,
-    58.597
-   ],
-   "cv": 0.00532902082728808,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q11",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    119.112,
-    103.709,
-    98.221,
-    135.467,
-    89.354
-   ],
-   "median": 103.709,
-   "ci": [
-    89.354,
-    135.467
-   ],
-   "cv": 0.1671980109855874,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q11",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    38.061,
-    37.695,
-    38.284,
-    39.884,
-    38.492
-   ],
-   "median": 38.284,
-   "ci": [
-    37.695,
-    39.884
-   ],
-   "cv": 0.021746780803501002,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q11",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    9.239,
-    9.301,
-    10.557,
-    9.249,
-    10.704
-   ],
-   "median": 9.301,
-   "ci": [
-    9.239,
-    10.704
-   ],
-   "cv": 0.0765729260377425,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q11",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
+    5.356,
+    5.463,
     5.674,
-    5.748,
-    5.872,
-    5.614,
-    5.981
+    6.067,
+    5.572
    ],
-   "median": 5.748,
+   "median": 5.572,
    "ci": [
-    5.614,
-    5.981
+    5.356,
+    6.067
    ],
-   "cv": 0.025766980312740936,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q11",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    135.236,
-    131.781,
-    133.309,
-    133.57,
-    136.096
-   ],
-   "median": 133.57,
-   "ci": [
-    131.781,
-    136.096
-   ],
-   "cv": 0.0126577350186297,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q11",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    63.187,
-    61.456,
-    59.731,
-    61.236,
-    59.101
-   ],
-   "median": 61.236,
-   "ci": [
-    59.101,
-    63.187
-   ],
-   "cv": 0.026262663871798868,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q12",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    148.05,
-    133.367,
-    145.625,
-    129.814,
-    136.711
-   ],
-   "median": 136.711,
-   "ci": [
-    129.814,
-    148.05
-   ],
-   "cv": 0.05661964897749511,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q12",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    44.692,
-    40.801,
-    42.566,
-    40.719,
-    40.852
-   ],
-   "median": 40.852,
-   "ci": [
-    40.719,
-    44.692
-   ],
-   "cv": 0.04120230818984292,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q12",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    13.656,
-    15.082,
-    13.715,
-    13.681,
-    14.05
-   ],
-   "median": 13.715,
-   "ci": [
-    13.656,
-    15.082
-   ],
-   "cv": 0.04315504818575735,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q12",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    10.077,
-    11.128,
-    10.235,
-    9.91,
-    10.039
-   ],
-   "median": 10.077,
-   "ci": [
-    9.91,
-    11.128
-   ],
-   "cv": 0.04759843700105232,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q12",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    139.066,
-    135.997,
-    137.994,
-    138.974,
-    142.727
-   ],
-   "median": 138.974,
-   "ci": [
-    135.997,
-    142.727
-   ],
-   "cv": 0.017596714792581982,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q12",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    64.511,
-    65.446,
-    64.813,
-    66.038,
-    64.873
-   ],
-   "median": 64.873,
-   "ci": [
-    64.511,
-    66.038
-   ],
-   "cv": 0.00931903216085256,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q13",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    111.495,
-    155.107,
-    161.05,
-    154.343,
-    146.437
-   ],
-   "median": 154.343,
-   "ci": [
-    111.495,
-    161.05
-   ],
-   "cv": 0.13595948047326065,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q13",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    50.864,
-    53.673,
-    64.934,
-    52.594,
-    52.39
-   ],
-   "median": 52.594,
-   "ci": [
-    50.864,
-    64.934
-   ],
-   "cv": 0.10389540652252345,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q13",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    26.574,
-    26.847,
-    26.231,
-    23.314,
-    25.584
-   ],
-   "median": 26.231,
-   "ci": [
-    23.314,
-    26.847
-   ],
-   "cv": 0.05523758326830588,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q13",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    20.915,
-    19.929,
-    20.345,
-    19.66,
-    19.968
-   ],
-   "median": 19.968,
-   "ci": [
-    19.66,
-    20.915
-   ],
-   "cv": 0.024098398547750727,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q13",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    142.146,
-    144.891,
-    141.687,
-    140.715,
-    143.648
-   ],
-   "median": 142.146,
-   "ci": [
-    140.715,
-    144.891
-   ],
-   "cv": 0.011595087138963771,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q13",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    73.383,
-    73.52,
-    73.303,
-    74.776,
-    74.121
-   ],
-   "median": 73.52,
-   "ci": [
-    73.303,
-    74.776
-   ],
-   "cv": 0.008440132097207523,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q14",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    147.384,
-    92.884,
-    144.629,
-    91.104,
-    118.891
-   ],
-   "median": 118.891,
-   "ci": [
-    91.104,
-    147.384
-   ],
-   "cv": 0.22719401745514411,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q14",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    44.671,
-    42.296,
-    43.468,
-    39.828,
-    42.133
-   ],
-   "median": 42.296,
-   "ci": [
-    39.828,
-    44.671
-   ],
-   "cv": 0.042380202959499756,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q14",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    14.891,
-    15.308,
-    17.437,
-    15.888,
-    15.769
-   ],
-   "median": 15.769,
-   "ci": [
-    14.891,
-    17.437
-   ],
-   "cv": 0.060970617244702284,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q14",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    11.072,
-    10.943,
-    12.31,
-    11.252,
-    11.118
-   ],
-   "median": 11.118,
-   "ci": [
-    10.943,
-    12.31
-   ],
-   "cv": 0.048851794784007745,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q14",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    139.286,
-    129.644,
-    128.39,
-    127.683,
-    123.805
-   ],
-   "median": 128.39,
-   "ci": [
-    123.805,
-    139.286
-   ],
-   "cv": 0.044338990527059564,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q14",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    64.838,
-    60.329,
-    59.881,
-    59.414,
-    63.058
-   ],
-   "median": 60.329,
-   "ci": [
-    59.414,
-    64.838
-   ],
-   "cv": 0.038055794437361026,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q15",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    105.813,
-    102.944,
-    108.157,
-    106.706,
-    124.835
-   ],
-   "median": 106.706,
-   "ci": [
-    102.944,
-    124.835
-   ],
-   "cv": 0.07910451372704999,
+   "cv": 0.048606890599155454,
    "flagged": false,
    "attempts": 2
   },
   {
-   "name": "Q15",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    44.333,
-    44.956,
-    46.802,
-    47.409,
-    47.378
-   ],
-   "median": 46.802,
-   "ci": [
-    44.333,
-    47.409
-   ],
-   "cv": 0.031086670880717406,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q15",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    20.939,
-    21.298,
-    21.321,
-    21.242,
-    21.332
-   ],
-   "median": 21.298,
-   "ci": [
-    20.939,
-    21.332
-   ],
-   "cv": 0.00774363062249503,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q15",
+   "name": "Q3",
    "system": "nucleus (column)",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    17.137,
-    17.643,
-    16.94,
-    17.592,
-    17.016
+    2.777,
+    2.993,
+    3.062,
+    2.986,
+    3.022
    ],
-   "median": 17.137,
+   "median": 2.993,
    "ci": [
-    16.94,
-    17.643
+    2.777,
+    3.062
    ],
-   "cv": 0.01907408505058343,
+   "cv": 0.03736020068780472,
    "flagged": false,
    "attempts": 2
   },
   {
-   "name": "Q15",
+   "name": "Q3",
    "system": "postgresql",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    254.489,
-    248.509,
-    253.35,
-    253.963,
-    247.794
+    117.987,
+    117.263,
+    118.601,
+    116.439,
+    119.857
    ],
-   "median": 253.35,
+   "median": 117.987,
    "ci": [
-    247.794,
-    254.489
+    116.439,
+    119.857
    ],
-   "cv": 0.012728448716649379,
+   "cv": 0.011034867493596173,
    "flagged": false,
    "attempts": 2
   },
   {
-   "name": "Q15",
+   "name": "Q3",
    "system": "postgresql",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    247.58,
-    256.714,
-    253.873,
-    248.122,
-    248.724
+    52.619,
+    53.204,
+    52.094,
+    52.775,
+    52.099
    ],
-   "median": 248.724,
+   "median": 52.619,
    "ci": [
-    247.58,
-    256.714
+    52.094,
+    53.204
    ],
-   "cv": 0.016190940783655454,
+   "cv": 0.008995457346233809,
    "flagged": false,
    "attempts": 2
   },
   {
-   "name": "Q16",
+   "name": "Q4",
    "system": "nucleus (row)",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    132.282,
-    160.377,
-    156.964,
-    145.714,
-    124.402
+    76.674,
+    73.002,
+    73.66,
+    76.808,
+    74.887
    ],
-   "median": 145.714,
+   "median": 74.887,
    "ci": [
-    124.402,
-    160.377
+    73.002,
+    76.808
    ],
-   "cv": 0.10765487843216623,
-   "flagged": true,
-   "attempts": 3
+   "cv": 0.02296795673039794,
+   "flagged": false,
+   "attempts": 1
   },
   {
-   "name": "Q16",
+   "name": "Q4",
    "system": "nucleus (row)",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    64.04,
-    61.619,
-    63.541,
-    62.039,
-    66.128
+    35.597,
+    35.236,
+    34.597,
+    35.491,
+    36.113
    ],
-   "median": 63.541,
+   "median": 35.491,
    "ci": [
-    61.619,
-    66.128
+    34.597,
+    36.113
    ],
-   "cv": 0.02825839054570083,
+   "cv": 0.01564205162503527,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
-   "name": "Q16",
+   "name": "Q4",
    "system": "nucleus (column)",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    32.175,
-    31.378,
-    31.504,
-    30.577,
-    33.219
+    13.565,
+    14.271,
+    13.377,
+    14.674,
+    13.556
    ],
-   "median": 31.504,
+   "median": 13.565,
    "ci": [
-    30.577,
-    33.219
+    13.377,
+    14.674
    ],
-   "cv": 0.031124671330889257,
+   "cv": 0.04009127828624762,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
-   "name": "Q16",
+   "name": "Q4",
    "system": "nucleus (column)",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    25.829,
-    26.797,
-    26.49,
-    26.505,
-    26.497
+    10.345,
+    10.752,
+    10.39,
+    12.152,
+    10.461
    ],
-   "median": 26.497,
+   "median": 10.461,
    "ci": [
-    25.829,
-    26.797
+    10.345,
+    12.152
    ],
-   "cv": 0.013505390536493822,
+   "cv": 0.07035958228817324,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
-   "name": "Q16",
+   "name": "Q4",
    "system": "postgresql",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    324.848,
-    324.368,
-    346.528,
-    342.361,
-    328.647
+    256.066,
+    241.925,
+    265.101,
+    265.348,
+    253.136
    ],
-   "median": 328.647,
+   "median": 256.066,
    "ci": [
-    324.368,
-    346.528
+    241.925,
+    265.348
    ],
-   "cv": 0.03110076716053918,
+   "cv": 0.03782738574746317,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
-   "name": "Q16",
+   "name": "Q4",
    "system": "postgresql",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    235.862,
-    228.744,
-    271.273,
-    250.614,
-    277.377
+    241.868,
+    243.712,
+    235.782,
+    238.665,
+    238.697
    ],
-   "median": 250.614,
+   "median": 238.697,
    "ci": [
-    228.744,
-    277.377
+    235.782,
+    243.712
    ],
-   "cv": 0.08428548995585002,
+   "cv": 0.01289239818050319,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
-   "name": "Q17",
+   "name": "Q5",
    "system": "nucleus (row)",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    158.955,
-    155.027,
-    161.294,
-    156.402,
-    151.571
+    78.694,
+    75.77,
+    73.858,
+    75.645,
+    77.601
    ],
-   "median": 156.402,
+   "median": 75.77,
    "ci": [
-    151.571,
-    161.294
+    73.858,
+    78.694
    ],
-   "cv": 0.023751105706560572,
+   "cv": 0.024599093768062515,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
-   "name": "Q17",
+   "name": "Q5",
    "system": "nucleus (row)",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    57.474,
-    65.866,
-    60.256,
-    57.61,
-    56.767
+    37.467,
+    38.228,
+    37.39,
+    37.083,
+    38.847
    ],
-   "median": 57.61,
+   "median": 37.467,
    "ci": [
-    56.767,
-    65.866
+    37.083,
+    38.847
    ],
-   "cv": 0.06289652616677253,
+   "cv": 0.01904071506754813,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
-   "name": "Q17",
+   "name": "Q5",
    "system": "nucleus (column)",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    26.906,
-    27.221,
-    26.533,
-    26.666,
-    26.509
+    13.947,
+    14.092,
+    14.765,
+    14.29,
+    14.982
    ],
-   "median": 26.666,
+   "median": 14.29,
    "ci": [
-    26.509,
-    27.221
+    13.947,
+    14.982
    ],
-   "cv": 0.011160376995304455,
+   "cv": 0.030691704321457968,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
-   "name": "Q17",
+   "name": "Q5",
    "system": "nucleus (column)",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    21.057,
-    21.587,
-    20.704,
-    21.259,
-    21.018
+    10.392,
+    10.761,
+    10.385,
+    10.605,
+    11.291
    ],
-   "median": 21.057,
+   "median": 10.605,
    "ci": [
-    20.704,
-    21.587
+    10.385,
+    11.291
    ],
-   "cv": 0.01542487222765174,
+   "cv": 0.03486298527981169,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
-   "name": "Q17",
+   "name": "Q5",
    "system": "postgresql",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    142.121,
-    141.357,
-    143.782,
-    147.28,
-    154.648
+    309.797,
+    305.101,
+    308.208,
+    308.829,
+    310.729
    ],
-   "median": 143.782,
+   "median": 308.829,
    "ci": [
-    141.357,
-    154.648
+    305.101,
+    310.729
    ],
-   "cv": 0.03721400481029209,
+   "cv": 0.006949969025761719,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
-   "name": "Q17",
+   "name": "Q5",
    "system": "postgresql",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    75.261,
-    75.681,
-    74.595,
-    74.108,
-    72.973
+    227.28,
+    231.779,
+    226.832,
+    226.031,
+    225.668
    ],
-   "median": 74.595,
+   "median": 226.832,
    "ci": [
-    72.973,
-    75.681
+    225.668,
+    231.779
    ],
-   "cv": 0.01417790180704465,
+   "cv": 0.01083701085115949,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
-   "name": "Q18",
+   "name": "Q6",
    "system": "nucleus (row)",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    244.064,
-    234.583,
-    236.794,
-    235.878,
-    238.345
-   ],
-   "median": 236.794,
-   "ci": [
-    234.583,
-    244.064
-   ],
-   "cv": 0.015513897428818087,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q18",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    180.501,
-    159.603,
-    190.146,
-    155.134,
-    155.77
-   ],
-   "median": 159.603,
-   "ci": [
-    155.134,
-    190.146
-   ],
-   "cv": 0.0954814847273687,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q18",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    135.58,
-    137.038,
-    132.972,
-    133.625,
-    130.85
-   ],
-   "median": 133.625,
-   "ci": [
-    130.85,
-    137.038
-   ],
-   "cv": 0.01783272784758186,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q18",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    127.437,
-    125.571,
-    124.188,
-    122.014,
-    120.466
-   ],
-   "median": 124.188,
-   "ci": [
-    120.466,
-    127.437
-   ],
-   "cv": 0.02236389798186493,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q18",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    506.38,
-    519.977,
-    496.028,
-    511.044,
-    509.059
-   ],
-   "median": 509.059,
-   "ci": [
-    496.028,
-    519.977
-   ],
-   "cv": 0.01698988485517057,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q18",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    434.415,
-    432.088,
-    422.607,
-    435.906,
-    411.02
-   ],
-   "median": 432.088,
-   "ci": [
-    411.02,
-    435.906
-   ],
-   "cv": 0.02440011019852841,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q19",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    103.18,
-    100.339,
-    101.412,
-    105.634,
-    92.584
-   ],
-   "median": 101.412,
-   "ci": [
-    92.584,
-    105.634
-   ],
-   "cv": 0.04893024630015713,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q19",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    37.637,
-    37.573,
-    38.146,
-    39.014,
-    40.396
-   ],
-   "median": 38.146,
-   "ci": [
-    37.573,
-    40.396
-   ],
-   "cv": 0.030619899463467274,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q19",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    3.906,
-    3.913,
-    3.851,
-    3.899,
-    4.038
-   ],
-   "median": 3.906,
-   "ci": [
-    3.851,
-    4.038
-   ],
-   "cv": 0.017741690362803982,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q19",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    2.95,
-    2.907,
-    3.0,
-    3.005,
-    3.01
-   ],
-   "median": 3.0,
-   "ci": [
-    2.907,
-    3.01
-   ],
-   "cv": 0.015032790689604211,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q19",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    151.03,
-    135.735,
-    132.819,
-    130.24,
-    130.452
-   ],
-   "median": 132.819,
-   "ci": [
-    130.24,
-    151.03
-   ],
-   "cv": 0.06365595664966182,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q19",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    61.874,
-    52.229,
-    54.132,
-    52.501,
-    52.007
-   ],
-   "median": 52.501,
-   "ci": [
-    52.007,
-    61.874
-   ],
-   "cv": 0.07661706175377943,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q20",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    108.657,
-    119.34,
-    100.574,
-    109.731,
-    97.104
-   ],
-   "median": 108.657,
-   "ci": [
-    97.104,
-    119.34
-   ],
-   "cv": 0.08110049583531435,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q20",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    40.076,
-    42.339,
-    40.347,
-    41.674,
-    39.262
-   ],
-   "median": 40.347,
-   "ci": [
-    39.262,
-    42.339
-   ],
-   "cv": 0.030581836075345304,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q20",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    25.853,
-    26.008,
-    28.851,
-    26.746,
-    26.994
-   ],
-   "median": 26.746,
-   "ci": [
-    25.853,
-    28.851
-   ],
-   "cv": 0.04451064546726887,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q20",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    6.725,
-    6.979,
-    8.016,
-    6.9,
-    6.826
-   ],
-   "median": 6.9,
-   "ci": [
-    6.725,
-    8.016
-   ],
-   "cv": 0.07426809470973354,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q20",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    134.596,
-    133.703,
-    134.683,
-    135.503,
-    144.525
-   ],
-   "median": 134.683,
-   "ci": [
-    133.703,
-    144.525
-   ],
-   "cv": 0.03275736404916693,
-   "flagged": false,
-   "attempts": 2
-  },
-  {
-   "name": "Q20",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
+    71.004,
+    70.487,
     65.393,
-    65.481,
-    65.115,
-    68.064,
-    67.125
+    68.528,
+    67.687
    ],
-   "median": 65.481,
+   "median": 68.528,
    "ci": [
-    65.115,
-    68.064
+    65.393,
+    71.004
    ],
-   "cv": 0.019494676172037307,
+   "cv": 0.03296026054518439,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q6",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    29.529,
+    29.832,
+    29.184,
+    29.019,
+    30.461
+   ],
+   "median": 29.529,
+   "ci": [
+    29.019,
+    30.461
+   ],
+   "cv": 0.019335390332508366,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q6",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    8.724,
+    8.728,
+    8.561,
+    8.838,
+    8.854
+   ],
+   "median": 8.728,
+   "ci": [
+    8.561,
+    8.854
+   ],
+   "cv": 0.013419375797603657,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q6",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    6.323,
+    6.206,
+    6.068,
+    6.078,
+    6.149
+   ],
+   "median": 6.149,
+   "ci": [
+    6.068,
+    6.323
+   ],
+   "cv": 0.01698941338312216,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q6",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    114.219,
+    115.089,
+    114.124,
+    112.109,
+    116.149
+   ],
+   "median": 114.219,
+   "ci": [
+    112.109,
+    116.149
+   ],
+   "cv": 0.013025461413836129,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q6",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    56.28,
+    54.154,
+    52.805,
+    53.398,
+    52.834
+   ],
+   "median": 53.398,
+   "ci": [
+    52.805,
+    56.28
+   ],
+   "cv": 0.026753997529134696,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q7",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    69.614,
+    70.31,
+    67.253,
+    70.181,
+    68.259
+   ],
+   "median": 69.614,
+   "ci": [
+    67.253,
+    70.31
+   ],
+   "cv": 0.019155386713719535,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q7",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    32.746,
+    30.912,
+    30.432,
+    30.797,
+    31.4
+   ],
+   "median": 30.912,
+   "ci": [
+    30.432,
+    32.746
+   ],
+   "cv": 0.028832342309087097,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q7",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    5.82,
+    6.032,
+    5.854,
+    5.546,
+    5.752
+   ],
+   "median": 5.82,
+   "ci": [
+    5.546,
+    6.032
+   ],
+   "cv": 0.030347106606989124,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q7",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    3.093,
+    3.048,
+    3.163,
+    2.955,
+    3.046
+   ],
+   "median": 3.048,
+   "ci": [
+    2.955,
+    3.163
+   ],
+   "cv": 0.02480375838257514,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q7",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    114.857,
+    115.226,
+    116.852,
+    115.208,
+    114.207
+   ],
+   "median": 115.208,
+   "ci": [
+    114.207,
+    116.852
+   ],
+   "cv": 0.008465675002309768,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q7",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    56.013,
+    56.617,
+    55.675,
+    56.249,
+    55.474
+   ],
+   "median": 56.013,
+   "ci": [
+    55.474,
+    56.617
+   ],
+   "cv": 0.008108982563971865,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q8",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    82.458,
+    80.976,
+    82.857,
+    81.15,
+    84.735
+   ],
+   "median": 82.458,
+   "ci": [
+    80.976,
+    84.735
+   ],
+   "cv": 0.01844562606520104,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q8",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    44.618,
+    43.349,
+    42.932,
+    44.223,
+    44.309
+   ],
+   "median": 44.223,
+   "ci": [
+    42.932,
+    44.618
+   ],
+   "cv": 0.01621990113450035,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q8",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    21.924,
+    21.507,
+    22.158,
+    23.078,
+    22.203
+   ],
+   "median": 22.158,
+   "ci": [
+    21.507,
+    23.078
+   ],
+   "cv": 0.02596264391310763,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q8",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    18.769,
+    19.259,
+    18.99,
+    19.162,
+    18.557
+   ],
+   "median": 18.99,
+   "ci": [
+    18.557,
+    19.259
+   ],
+   "cv": 0.015140878886933084,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q8",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    403.238,
+    399.081,
+    385.199,
+    384.332,
+    395.847
+   ],
+   "median": 395.847,
+   "ci": [
+    384.332,
+    403.238
+   ],
+   "cv": 0.021427614281320135,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q8",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    369.553,
+    365.53,
+    370.791,
+    369.293,
+    370.542
+   ],
+   "median": 369.553,
+   "ci": [
+    365.53,
+    370.791
+   ],
+   "cv": 0.0057334375042363125,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q9",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    122.9,
+    136.652,
+    122.296,
+    117.953,
+    122.683
+   ],
+   "median": 122.683,
+   "ci": [
+    117.953,
+    136.652
+   ],
+   "cv": 0.056974876553946036,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q9",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    81.541,
+    83.581,
+    81.484,
+    85.292,
+    85.408
+   ],
+   "median": 83.581,
+   "ci": [
+    81.484,
+    85.408
+   ],
+   "cv": 0.023010238360441602,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q9",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    58.544,
+    58.087,
+    57.49,
+    60.309,
+    59.094
+   ],
+   "median": 58.544,
+   "ci": [
+    57.49,
+    60.309
+   ],
+   "cv": 0.018283627799518854,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q9",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    55.686,
+    51.896,
+    53.392,
+    52.909,
+    54.364
+   ],
+   "median": 53.392,
+   "ci": [
+    51.896,
+    55.686
+   ],
+   "cv": 0.02692631218127862,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q9",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    467.83,
+    455.621,
+    458.689,
+    459.379,
+    456.283
+   ],
+   "median": 458.689,
+   "ci": [
+    455.621,
+    467.83
+   ],
+   "cv": 0.010628935694850353,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q9",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    381.325,
+    384.479,
+    391.485,
+    390.468,
+    383.926
+   ],
+   "median": 384.479,
+   "ci": [
+    381.325,
+    391.485
+   ],
+   "cv": 0.01142664141518203,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q10",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    70.139,
+    73.663,
+    78.853,
+    70.669,
+    71.62
+   ],
+   "median": 71.62,
+   "ci": [
+    70.139,
+    78.853
+   ],
+   "cv": 0.04854577202050261,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q10",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    31.313,
+    32.981,
+    31.289,
+    32.047,
+    30.941
+   ],
+   "median": 31.313,
+   "ci": [
+    30.941,
+    32.981
+   ],
+   "cv": 0.025689719809111094,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q10",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    8.878,
+    8.662,
+    8.519,
+    8.556,
+    8.823
+   ],
+   "median": 8.662,
+   "ci": [
+    8.519,
+    8.878
+   ],
+   "cv": 0.01828938291747162,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q10",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    5.408,
+    5.235,
+    4.937,
+    5.309,
+    5.364
+   ],
+   "median": 5.309,
+   "ci": [
+    4.937,
+    5.408
+   ],
+   "cv": 0.03558405325920326,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q10",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    117.754,
+    116.63,
+    119.814,
+    119.753,
+    120.209
+   ],
+   "median": 119.753,
+   "ci": [
+    116.63,
+    120.209
+   ],
+   "cv": 0.01311778147351721,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q10",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    58.173,
+    58.778,
+    58.379,
+    59.078,
+    58.644
+   ],
+   "median": 58.644,
+   "ci": [
+    58.173,
+    59.078
+   ],
+   "cv": 0.005988268044905416,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q11",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    72.486,
+    74.037,
+    71.493,
+    71.395,
+    70.514
+   ],
+   "median": 71.493,
+   "ci": [
+    70.514,
+    74.037
+   ],
+   "cv": 0.018658104907632325,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q11",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    36.555,
+    33.68,
+    33.498,
+    33.735,
+    34.38
+   ],
+   "median": 33.735,
+   "ci": [
+    33.498,
+    36.555
+   ],
+   "cv": 0.036843521078124435,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q11",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    9.116,
+    9.244,
+    9.096,
+    8.817,
+    9.445
+   ],
+   "median": 9.116,
+   "ci": [
+    8.817,
+    9.445
+   ],
+   "cv": 0.025095722463087975,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q11",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    5.473,
+    5.451,
+    5.512,
+    5.257,
+    5.796
+   ],
+   "median": 5.473,
+   "ci": [
+    5.257,
+    5.796
+   ],
+   "cv": 0.03521302396143051,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q11",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    118.789,
+    119.054,
+    121.1,
+    119.767,
+    119.158
+   ],
+   "median": 119.158,
+   "ci": [
+    118.789,
+    121.1
+   ],
+   "cv": 0.007739329805953381,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q11",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    58.658,
+    59.724,
+    59.139,
+    60.226,
+    58.406
+   ],
+   "median": 59.139,
+   "ci": [
+    58.406,
+    60.226
+   ],
+   "cv": 0.012663755933572388,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q12",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    77.955,
+    74.249,
+    73.184,
+    75.906,
+    74.096
+   ],
+   "median": 74.249,
+   "ci": [
+    73.184,
+    77.955
+   ],
+   "cv": 0.025097163069546336,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q12",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    38.07,
+    36.445,
+    37.185,
+    36.663,
+    36.804
+   ],
+   "median": 36.804,
+   "ci": [
+    36.445,
+    38.07
+   ],
+   "cv": 0.017256137450108122,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q12",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    14.477,
+    13.459,
+    13.952,
+    13.839,
+    13.597
+   ],
+   "median": 13.839,
+   "ci": [
+    13.459,
+    14.477
+   ],
+   "cv": 0.028383052666591017,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q12",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    10.031,
+    10.04,
+    9.853,
+    9.797,
+    9.942
+   ],
+   "median": 9.942,
+   "ci": [
+    9.797,
+    10.04
+   ],
+   "cv": 0.010800000400038015,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q12",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    127.608,
+    128.551,
+    128.787,
+    126.586,
+    128.135
+   ],
+   "median": 128.135,
+   "ci": [
+    126.586,
+    128.787
+   ],
+   "cv": 0.0068501822311035935,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q12",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    67.091,
+    67.012,
+    65.125,
+    65.725,
+    65.276
+   ],
+   "median": 65.725,
+   "ci": [
+    65.125,
+    67.091
+   ],
+   "cv": 0.014302769701049508,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q13",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    88.543,
+    88.17,
+    86.461,
+    87.401,
+    92.011
+   ],
+   "median": 88.17,
+   "ci": [
+    86.461,
+    92.011
+   ],
+   "cv": 0.02383269920043942,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q13",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    47.502,
+    47.202,
+    47.318,
+    47.827,
+    49.299
+   ],
+   "median": 47.502,
+   "ci": [
+    47.202,
+    49.299
+   ],
+   "cv": 0.017869787805904893,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q13",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    23.792,
+    24.645,
+    23.404,
+    23.367,
+    24.248
+   ],
+   "median": 23.792,
+   "ci": [
+    23.367,
+    24.645
+   ],
+   "cv": 0.023092367032045057,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q13",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    18.011,
+    18.855,
+    17.864,
+    18.022,
+    17.611
+   ],
+   "median": 18.011,
+   "ci": [
+    17.611,
+    18.855
+   ],
+   "cv": 0.02588073002397219,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q13",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    131.07,
+    132.421,
+    132.288,
+    133.904,
+    138.836
+   ],
+   "median": 132.421,
+   "ci": [
+    131.07,
+    138.836
+   ],
+   "cv": 0.022736864109880368,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q13",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    73.905,
+    73.971,
+    74.022,
+    73.83,
+    80.842
+   ],
+   "median": 73.971,
+   "ci": [
+    73.83,
+    80.842
+   ],
+   "cv": 0.04104263917989966,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q14",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    77.484,
+    74.373,
+    74.87,
+    76.053,
+    74.7
+   ],
+   "median": 74.87,
+   "ci": [
+    74.373,
+    77.484
+   ],
+   "cv": 0.0169486074767142,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q14",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    37.311,
+    38.405,
+    38.614,
+    37.706,
+    39.032
+   ],
+   "median": 38.405,
+   "ci": [
+    37.311,
+    39.032
+   ],
+   "cv": 0.01822005153167105,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q14",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    15.066,
+    14.859,
+    15.151,
+    15.459,
+    14.994
+   ],
+   "median": 15.066,
+   "ci": [
+    14.859,
+    15.459
+   ],
+   "cv": 0.014868688072849051,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q14",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    10.889,
+    10.944,
+    10.571,
+    11.296,
+    10.776
+   ],
+   "median": 10.889,
+   "ci": [
+    10.571,
+    11.296
+   ],
+   "cv": 0.024386404073890557,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q14",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    139.519,
+    121.001,
+    119.917,
+    121.106,
+    121.861
+   ],
+   "median": 121.106,
+   "ci": [
+    119.917,
+    139.519
+   ],
+   "cv": 0.06676025174314297,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q14",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    60.162,
+    59.582,
+    60.459,
+    60.948,
+    60.778
+   ],
+   "median": 60.459,
+   "ci": [
+    59.582,
+    60.948
+   ],
+   "cv": 0.008961756275126452,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q15",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    82.058,
+    81.162,
+    82.102,
+    80.861,
+    79.915
+   ],
+   "median": 81.162,
+   "ci": [
+    79.915,
+    82.102
+   ],
+   "cv": 0.01120932757871188,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q15",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    41.521,
+    41.348,
+    42.29,
+    42.796,
+    41.984
+   ],
+   "median": 41.984,
+   "ci": [
+    41.348,
+    42.796
+   ],
+   "cv": 0.013947230491571129,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q15",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    20.608,
+    21.183,
+    20.35,
+    20.192,
+    20.689
+   ],
+   "median": 20.608,
+   "ci": [
+    20.192,
+    21.183
+   ],
+   "cv": 0.01842894696829988,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q15",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    16.846,
+    17.024,
+    16.568,
+    17.197,
+    16.733
+   ],
+   "median": 16.846,
+   "ci": [
+    16.568,
+    17.197
+   ],
+   "cv": 0.014550809579756198,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q15",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    250.023,
+    248.085,
+    260.883,
+    249.035,
+    260.909
+   ],
+   "median": 250.023,
+   "ci": [
+    248.085,
+    260.909
+   ],
+   "cv": 0.02571322421290429,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q15",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    238.171,
+    236.061,
+    237.448,
+    250.665,
+    240.052
+   ],
+   "median": 238.171,
+   "ci": [
+    236.061,
+    250.665
+   ],
+   "cv": 0.024422135005566212,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q16",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    95.885,
+    95.178,
+    95.036,
+    95.434,
+    93.422
+   ],
+   "median": 95.178,
+   "ci": [
+    93.422,
+    95.885
+   ],
+   "cv": 0.009839293379101851,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q16",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    58.604,
+    58.388,
+    58.676,
+    58.855,
+    58.652
+   ],
+   "median": 58.652,
+   "ci": [
+    58.388,
+    58.855
+   ],
+   "cv": 0.002858118852580031,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q16",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    33.625,
+    30.221,
+    32.537,
+    30.053,
+    31.838
+   ],
+   "median": 31.838,
+   "ci": [
+    30.053,
+    33.625
+   ],
+   "cv": 0.04820849316373941,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q16",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    26.0,
+    26.696,
+    26.451,
+    27.031,
+    25.918
+   ],
+   "median": 26.451,
+   "ci": [
+    25.918,
+    27.031
+   ],
+   "cv": 0.017742299028580783,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q16",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    324.926,
+    325.15,
+    323.753,
+    325.083,
+    323.731
+   ],
+   "median": 324.926,
+   "ci": [
+    323.731,
+    325.15
+   ],
+   "cv": 0.0022269032074266402,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q16",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    226.221,
+    222.857,
+    224.55,
+    227.08,
+    234.986
+   ],
+   "median": 226.221,
+   "ci": [
+    222.857,
+    234.986
+   ],
+   "cv": 0.020586549449721627,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q17",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    97.962,
+    89.711,
+    90.75,
+    89.785,
+    89.747
+   ],
+   "median": 89.785,
+   "ci": [
+    89.711,
+    97.962
+   ],
+   "cv": 0.039173514880465304,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q17",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    53.431,
+    52.892,
+    53.54,
+    53.553,
+    53.321
+   ],
+   "median": 53.431,
+   "ci": [
+    52.892,
+    53.553
+   ],
+   "cv": 0.0050857620392513545,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q17",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    26.394,
+    26.854,
+    25.581,
+    26.053,
+    26.576
+   ],
+   "median": 26.394,
+   "ci": [
+    25.581,
+    26.854
+   ],
+   "cv": 0.018725655026533738,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q17",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    20.77,
+    21.119,
+    20.564,
+    21.53,
+    20.991
+   ],
+   "median": 20.991,
+   "ci": [
+    20.564,
+    21.53
+   ],
+   "cv": 0.017468295519123746,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q17",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    132.928,
+    130.776,
+    131.003,
+    128.754,
+    130.37
+   ],
+   "median": 130.776,
+   "ci": [
+    128.754,
+    132.928
+   ],
+   "cv": 0.011429658889633059,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q17",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    74.515,
+    81.425,
+    73.982,
+    72.84,
+    72.844
+   ],
+   "median": 73.982,
+   "ci": [
+    72.84,
+    81.425
+   ],
+   "cv": 0.04790067213821606,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q18",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    183.094,
+    183.085,
+    184.572,
+    179.716,
+    179.219
+   ],
+   "median": 183.085,
+   "ci": [
+    179.219,
+    184.572
+   ],
+   "cv": 0.01286678923976846,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q18",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    143.586,
+    145.186,
+    146.074,
+    142.867,
+    141.98
+   ],
+   "median": 143.586,
+   "ci": [
+    141.98,
+    146.074
+   ],
+   "cv": 0.011638050587679477,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q18",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    127.489,
+    129.795,
+    148.316,
+    125.105,
+    127.189
+   ],
+   "median": 127.489,
+   "ci": [
+    125.105,
+    148.316
+   ],
+   "cv": 0.0722223475354867,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q18",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    115.321,
+    130.475,
+    117.019,
+    115.927,
+    115.962
+   ],
+   "median": 115.962,
+   "ci": [
+    115.321,
+    130.475
+   ],
+   "cv": 0.05445309188389187,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q18",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    492.363,
+    491.033,
+    493.807,
+    494.359,
+    496.31
+   ],
+   "median": 493.807,
+   "ci": [
+    491.033,
+    496.31
+   ],
+   "cv": 0.0040621171942805895,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q18",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    391.48,
+    392.47,
+    400.508,
+    393.702,
+    395.614
+   ],
+   "median": 393.702,
+   "ci": [
+    391.48,
+    400.508
+   ],
+   "cv": 0.009035686451299582,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q19",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    74.513,
+    77.673,
+    71.876,
+    73.008,
+    73.77
+   ],
+   "median": 73.77,
+   "ci": [
+    71.876,
+    77.673
+   ],
+   "cv": 0.029509790445014093,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q19",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    33.273,
+    33.936,
+    33.506,
+    34.522,
+    33.507
+   ],
+   "median": 33.507,
+   "ci": [
+    33.273,
+    34.522
+   ],
+   "cv": 0.014641626638274471,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q19",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    3.936,
+    3.958,
+    4.057,
+    3.953,
+    3.933
+   ],
+   "median": 3.953,
+   "ci": [
+    3.933,
+    4.057
+   ],
+   "cv": 0.012909754711306946,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q19",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    2.963,
+    2.953,
+    2.94,
+    2.993,
+    2.891
+   ],
+   "median": 2.953,
+   "ci": [
+    2.891,
+    2.993
+   ],
+   "cv": 0.012678583168948944,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q19",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    115.594,
+    112.911,
+    115.43,
+    115.399,
+    113.3
+   ],
+   "median": 115.399,
+   "ci": [
+    112.911,
+    115.594
+   ],
+   "cv": 0.011410731905596076,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q19",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    51.428,
+    52.417,
+    51.799,
+    52.274,
+    52.082
+   ],
+   "median": 52.082,
+   "ci": [
+    51.428,
+    52.417
+   ],
+   "cv": 0.007591125404789668,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q20",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    82.907,
+    81.399,
+    80.644,
+    79.197,
+    81.179
+   ],
+   "median": 81.179,
+   "ci": [
+    79.197,
+    82.907
+   ],
+   "cv": 0.01653195340426437,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q20",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    38.039,
+    37.601,
+    37.308,
+    38.455,
+    37.445
+   ],
+   "median": 37.601,
+   "ci": [
+    37.308,
+    38.455
+   ],
+   "cv": 0.012483347431567413,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q20",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    24.951,
+    25.678,
+    25.38,
+    25.659,
+    24.754
+   ],
+   "median": 25.38,
+   "ci": [
+    24.754,
+    25.678
+   ],
+   "cv": 0.016507896629851405,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q20",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    6.959,
+    7.061,
+    6.783,
+    7.107,
+    6.493
+   ],
+   "median": 6.959,
+   "ci": [
+    6.493,
+    7.107
+   ],
+   "cv": 0.03631275718817533,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q20",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    121.215,
+    121.037,
+    120.612,
+    119.692,
+    121.297
+   ],
+   "median": 121.037,
+   "ci": [
+    119.692,
+    121.297
+   ],
+   "cv": 0.0054518575170365525,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q20",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    65.786,
+    66.112,
+    65.886,
+    65.786,
+    66.452
+   ],
+   "median": 65.886,
+   "ci": [
+    65.786,
+    66.452
+   ],
+   "cv": 0.004294167402801163,
    "flagged": false,
    "attempts": 2
   },
@@ -2791,20 +2791,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    121.137,
-    99.9,
-    153.94,
-    118.343,
-    113.448
+    87.36,
+    101.225,
+    83.048,
+    89.712,
+    85.583
    ],
-   "median": 118.343,
+   "median": 87.36,
    "ci": [
-    99.9,
-    153.94
+    83.048,
+    101.225
    ],
-   "cv": 0.16448489276693684,
-   "flagged": true,
-   "attempts": 3
+   "cv": 0.07891061866367972,
+   "flagged": false,
+   "attempts": 1
   },
   {
    "name": "Q21",
@@ -2812,20 +2812,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    45.635,
-    46.464,
-    47.086,
-    50.73,
-    47.806
+    43.732,
+    43.999,
+    43.346,
+    42.434,
+    43.125
    ],
-   "median": 47.086,
+   "median": 43.346,
    "ci": [
-    45.635,
-    50.73
+    42.434,
+    43.999
    ],
-   "cv": 0.041054470245760165,
+   "cv": 0.013916334374066166,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q21",
@@ -2833,20 +2833,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    26.198,
-    26.829,
-    26.761,
-    27.295,
-    26.214
+    26.635,
+    25.624,
+    25.101,
+    26.209,
+    25.176
    ],
-   "median": 26.761,
+   "median": 25.624,
    "ci": [
-    26.198,
-    27.295
+    25.101,
+    26.635
    ],
-   "cv": 0.01733549812334292,
+   "cv": 0.025764515375298683,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q21",
@@ -2854,20 +2854,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    6.503,
-    6.952,
-    6.403,
-    6.686,
-    6.883
+    7.048,
+    5.911,
+    6.547,
+    6.288,
+    5.988
    ],
-   "median": 6.686,
+   "median": 6.288,
    "ci": [
-    6.403,
-    6.952
+    5.911,
+    7.048
    ],
-   "cv": 0.0353290931192938,
+   "cv": 0.07266737648299527,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q21",
@@ -2875,20 +2875,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    138.18,
-    137.818,
-    137.287,
-    140.557,
-    138.81
+    123.387,
+    126.062,
+    125.335,
+    125.101,
+    120.708
    ],
-   "median": 138.18,
+   "median": 125.101,
    "ci": [
-    137.287,
-    140.557
+    120.708,
+    126.062
    ],
-   "cv": 0.009103508854052238,
+   "cv": 0.017274754175756492,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q21",
@@ -2896,20 +2896,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    66.882,
-    66.508,
-    66.108,
-    65.411,
-    65.947
+    67.271,
+    65.589,
+    65.835,
+    68.748,
+    66.443
    ],
-   "median": 66.108,
+   "median": 66.443,
    "ci": [
-    65.411,
-    66.882
+    65.589,
+    68.748
    ],
-   "cv": 0.008450861253448584,
+   "cv": 0.01914706200692626,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q22",
@@ -2917,20 +2917,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    112.665,
-    123.013,
-    151.884,
-    149.093,
-    108.369
+    91.458,
+    92.992,
+    92.915,
+    91.76,
+    90.957
    ],
-   "median": 123.013,
+   "median": 91.76,
    "ci": [
-    108.369,
-    151.884
+    90.957,
+    92.992
    ],
-   "cv": 0.15770942684084402,
-   "flagged": true,
-   "attempts": 3
+   "cv": 0.009809738272559184,
+   "flagged": false,
+   "attempts": 2
   },
   {
    "name": "Q22",
@@ -2938,20 +2938,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    49.737,
-    49.37,
-    50.926,
-    51.186,
-    49.331
+    46.295,
+    46.42,
+    46.569,
+    44.745,
+    45.7
    ],
-   "median": 49.737,
+   "median": 46.295,
    "ci": [
-    49.331,
-    51.186
+    44.745,
+    46.569
    ],
-   "cv": 0.017616842624515107,
+   "cv": 0.01627825776616395,
    "flagged": false,
-   "attempts": 3
+   "attempts": 2
   },
   {
    "name": "Q22",
@@ -2959,20 +2959,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    36.279,
-    37.955,
-    35.762,
-    36.948,
-    36.369
+    35.844,
+    36.99,
+    35.774,
+    35.395,
+    34.566
    ],
-   "median": 36.369,
+   "median": 35.774,
    "ci": [
-    35.762,
-    37.955
+    34.566,
+    36.99
    ],
-   "cv": 0.0228049644457857,
+   "cv": 0.024523685593160347,
    "flagged": false,
-   "attempts": 3
+   "attempts": 2
   },
   {
    "name": "Q22",
@@ -2980,20 +2980,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    7.209,
-    7.155,
-    7.27,
-    7.275,
-    7.317
+    6.757,
+    6.565,
+    6.582,
+    6.776,
+    6.723
    ],
-   "median": 7.27,
+   "median": 6.723,
    "ci": [
-    7.155,
-    7.317
+    6.565,
+    6.776
    ],
-   "cv": 0.00875784579063846,
+   "cv": 0.014935222836117862,
    "flagged": false,
-   "attempts": 3
+   "attempts": 2
   },
   {
    "name": "Q22",
@@ -3001,20 +3001,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    135.333,
-    137.628,
-    138.491,
-    140.695,
-    139.342
+    125.63,
+    125.616,
+    122.817,
+    123.568,
+    121.675
    ],
-   "median": 138.491,
+   "median": 123.568,
    "ci": [
-    135.333,
-    140.695
+    121.675,
+    125.63
    ],
-   "cv": 0.014512486944362827,
+   "cv": 0.014078901282256546,
    "flagged": false,
-   "attempts": 3
+   "attempts": 2
   },
   {
    "name": "Q22",
@@ -3022,20 +3022,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    69.886,
-    70.223,
-    72.334,
-    70.338,
-    70.547
+    75.469,
+    70.534,
+    71.261,
+    69.852,
+    70.4
    ],
-   "median": 70.338,
+   "median": 70.534,
    "ci": [
-    69.886,
-    72.334
+    69.852,
+    75.469
    ],
-   "cv": 0.013625986604353067,
+   "cv": 0.03179107492366657,
    "flagged": false,
-   "attempts": 3
+   "attempts": 2
   },
   {
    "name": "Q23",
@@ -3043,18 +3043,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    134.921,
-    112.034,
-    136.329,
-    126.935,
-    128.184
+    94.344,
+    90.238,
+    90.275,
+    110.859,
+    90.471
    ],
-   "median": 128.184,
+   "median": 90.471,
    "ci": [
-    112.034,
-    136.329
+    90.238,
+    110.859
    ],
-   "cv": 0.07561508722566723,
+   "cv": 0.09349941420196056,
    "flagged": false,
    "attempts": 1
   },
@@ -3064,18 +3064,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    50.595,
-    49.509,
-    51.065,
-    50.466,
-    52.558
+    46.721,
+    47.657,
+    47.196,
+    52.162,
+    45.656
    ],
-   "median": 50.595,
+   "median": 47.196,
    "ci": [
-    49.509,
-    52.558
+    45.656,
+    52.162
    ],
-   "cv": 0.02193370012342167,
+   "cv": 0.052364271323991254,
    "flagged": false,
    "attempts": 1
   },
@@ -3085,18 +3085,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    34.323,
-    34.673,
-    33.708,
-    35.288,
-    33.809
+    34.473,
+    33.952,
+    32.625,
+    33.541,
+    32.951
    ],
-   "median": 34.323,
+   "median": 33.541,
    "ci": [
-    33.708,
-    35.288
+    32.625,
+    34.473
    ],
-   "cv": 0.0189129076862528,
+   "cv": 0.022229661609726073,
    "flagged": false,
    "attempts": 1
   },
@@ -3106,18 +3106,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    7.802,
-    8.048,
-    7.768,
-    7.851,
-    8.032
+    7.691,
+    7.683,
+    7.467,
+    7.895,
+    7.569
    ],
-   "median": 7.851,
+   "median": 7.683,
    "ci": [
-    7.768,
-    8.048
+    7.467,
+    7.895
    ],
-   "cv": 0.016595477254571212,
+   "cv": 0.020868679171608236,
    "flagged": false,
    "attempts": 1
   },
@@ -3127,18 +3127,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    133.543,
-    134.32,
-    133.3,
-    137.664,
-    132.267
+    122.9,
+    120.458,
+    121.591,
+    121.766,
+    121.173
    ],
-   "median": 133.543,
+   "median": 121.591,
    "ci": [
-    132.267,
-    137.664
+    120.458,
+    122.9
    ],
-   "cv": 0.015355154688354,
+   "cv": 0.007358705319882538,
    "flagged": false,
    "attempts": 1
   },
@@ -3148,18 +3148,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    68.644,
-    64.991,
-    65.764,
-    65.515,
-    65.168
+    65.71,
+    65.242,
+    66.179,
+    65.843,
+    65.531
    ],
-   "median": 65.515,
+   "median": 65.71,
    "ci": [
-    64.991,
-    68.644
+    65.242,
+    66.179
    ],
-   "cv": 0.022709779632099,
+   "cv": 0.005317969395376529,
    "flagged": false,
    "attempts": 1
   },
@@ -3169,20 +3169,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    103.604,
-    104.755,
-    96.086,
-    95.586,
-    92.614
+    73.636,
+    78.011,
+    71.809,
+    70.51,
+    70.002
    ],
-   "median": 96.086,
+   "median": 71.809,
    "ci": [
-    92.614,
-    104.755
+    70.002,
+    78.011
    ],
-   "cv": 0.054214587479778906,
+   "cv": 0.04446581900094819,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q24",
@@ -3190,20 +3190,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    37.459,
-    40.185,
-    38.133,
-    37.798,
-    37.915
+    35.162,
+    41.783,
+    33.339,
+    34.214,
+    34.019
    ],
-   "median": 37.915,
+   "median": 34.214,
    "ci": [
-    37.459,
-    40.185
+    33.339,
+    41.783
    ],
-   "cv": 0.028269341118724457,
+   "cv": 0.09692385815506914,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q24",
@@ -3211,20 +3211,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    12.183,
-    11.391,
-    12.024,
-    11.783,
-    11.872
+    11.798,
+    12.061,
+    12.489,
+    11.943,
+    11.744
    ],
-   "median": 11.872,
+   "median": 11.943,
    "ci": [
-    11.391,
-    12.183
+    11.744,
+    12.489
    ],
-   "cv": 0.025203018337219794,
+   "cv": 0.024712776286079804,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q24",
@@ -3232,20 +3232,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    5.786,
-    5.316,
-    5.421,
-    5.85,
-    5.543
+    5.028,
+    4.971,
+    5.418,
+    5.224,
+    5.04
    ],
-   "median": 5.543,
+   "median": 5.04,
    "ci": [
-    5.316,
-    5.85
+    4.971,
+    5.418
    ],
-   "cv": 0.04119801162798248,
+   "cv": 0.03581737745864679,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q24",
@@ -3253,20 +3253,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    130.119,
-    131.699,
-    135.828,
-    131.114,
-    131.036
+    117.617,
+    115.028,
+    115.833,
+    116.181,
+    116.738
    ],
-   "median": 131.114,
+   "median": 116.181,
    "ci": [
-    130.119,
-    135.828
+    115.028,
+    117.617
    ],
-   "cv": 0.016940195602282295,
+   "cv": 0.008353986793464274,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q24",
@@ -3274,20 +3274,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    57.73,
-    57.81,
-    57.648,
-    58.424,
-    57.684
+    57.453,
+    58.336,
+    58.911,
+    62.784,
+    57.877
    ],
-   "median": 57.73,
+   "median": 58.336,
    "ci": [
-    57.648,
-    58.424
+    57.453,
+    62.784
    ],
-   "cv": 0.005556349293488815,
+   "cv": 0.03630325536438012,
    "flagged": false,
-   "attempts": 2
+   "attempts": 1
   },
   {
    "name": "Q25",
@@ -3295,20 +3295,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    142.114,
-    104.539,
-    128.036,
-    162.949,
-    95.967
+    73.151,
+    69.959,
+    70.445,
+    70.387,
+    71.253
    ],
-   "median": 128.036,
+   "median": 70.445,
    "ci": [
-    95.967,
-    162.949
+    69.959,
+    73.151
    ],
-   "cv": 0.21571668526614488,
-   "flagged": true,
-   "attempts": 3
+   "cv": 0.017876229192281844,
+   "flagged": false,
+   "attempts": 1
   },
   {
    "name": "Q25",
@@ -3316,20 +3316,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    38.312,
-    36.992,
-    38.269,
-    54.069,
-    35.934
+    32.293,
+    33.425,
+    32.669,
+    32.346,
+    33.492
    ],
-   "median": 38.269,
+   "median": 32.669,
    "ci": [
-    35.934,
-    54.069
+    32.293,
+    33.492
    ],
-   "cv": 0.18494392098491216,
-   "flagged": true,
-   "attempts": 3
+   "cv": 0.017619877955974538,
+   "flagged": false,
+   "attempts": 1
   },
   {
    "name": "Q25",
@@ -3337,20 +3337,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    12.505,
-    12.905,
-    12.169,
-    12.993,
-    12.675
+    12.008,
+    12.402,
+    12.821,
+    12.948,
+    12.769
    ],
-   "median": 12.675,
+   "median": 12.769,
    "ci": [
-    12.169,
-    12.993
+    12.008,
+    12.948
    ],
-   "cv": 0.026090685221971225,
+   "cv": 0.030444667464124345,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q25",
@@ -3358,20 +3358,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    6.775,
-    6.749,
-    6.63,
-    7.264,
-    6.709
+    6.286,
+    6.762,
+    6.515,
+    6.668,
+    6.286
    ],
-   "median": 6.749,
+   "median": 6.515,
    "ci": [
-    6.63,
-    7.264
+    6.286,
+    6.762
    ],
-   "cv": 0.03680891183637195,
+   "cv": 0.03339117461723709,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q25",
@@ -3379,20 +3379,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    136.529,
-    136.66,
-    141.256,
-    134.117,
-    140.787
+    121.996,
+    121.233,
+    120.829,
+    120.96,
+    117.359
    ],
-   "median": 136.66,
+   "median": 120.96,
    "ci": [
-    134.117,
-    141.256
+    117.359,
+    121.996
    ],
-   "cv": 0.022155374405871862,
+   "cv": 0.014939657300096894,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q25",
@@ -3400,20 +3400,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    57.551,
-    58.669,
-    58.075,
-    60.304,
-    57.986
+    58.554,
+    59.101,
+    58.405,
+    58.349,
+    60.22
    ],
-   "median": 58.075,
+   "median": 58.554,
    "ci": [
-    57.551,
-    60.304
+    58.349,
+    60.22
    ],
-   "cv": 0.018379578281179365,
+   "cv": 0.013275588893129835,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q26",
@@ -3421,20 +3421,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    106.658,
-    136.148,
-    112.237,
-    89.875,
-    89.658
+    73.257,
+    73.058,
+    71.149,
+    71.753,
+    71.249
    ],
-   "median": 106.658,
+   "median": 71.753,
    "ci": [
-    89.658,
-    136.148
+    71.149,
+    73.257
    ],
-   "cv": 0.17937220354028457,
-   "flagged": true,
-   "attempts": 3
+   "cv": 0.013879934438632648,
+   "flagged": false,
+   "attempts": 1
   },
   {
    "name": "Q26",
@@ -3442,20 +3442,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    38.682,
-    42.528,
-    38.894,
-    38.546,
-    38.436
+    34.478,
+    34.754,
+    34.816,
+    34.526,
+    34.724
    ],
-   "median": 38.682,
+   "median": 34.724,
    "ci": [
-    38.436,
-    42.528
+    34.478,
+    34.816
    ],
-   "cv": 0.04432990263691551,
+   "cv": 0.004287882273236625,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q26",
@@ -3463,20 +3463,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    14.069,
-    14.788,
-    14.073,
-    14.24,
-    14.191
+    13.079,
+    13.326,
+    12.864,
+    14.761,
+    14.441
    ],
-   "median": 14.191,
+   "median": 13.326,
    "ci": [
-    14.069,
-    14.788
+    12.864,
+    14.761
    ],
-   "cv": 0.020863134280673858,
+   "cv": 0.062167149027862675,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q26",
@@ -3484,20 +3484,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    6.764,
-    7.458,
-    6.882,
-    7.399,
-    6.769
+    6.719,
+    6.913,
+    6.493,
+    6.976,
+    6.449
    ],
-   "median": 6.882,
+   "median": 6.719,
    "ci": [
-    6.764,
-    7.458
+    6.449,
+    6.976
    ],
-   "cv": 0.048959505517544494,
+   "cv": 0.0355226341720073,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q26",
@@ -3505,20 +3505,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    151.06,
-    132.491,
-    131.847,
-    131.441,
-    132.354
+    120.375,
+    116.808,
+    117.145,
+    115.5,
+    118.524
    ],
-   "median": 132.354,
+   "median": 117.145,
    "ci": [
-    131.441,
-    151.06
+    115.5,
+    120.375
    ],
-   "cv": 0.06271609797335848,
+   "cv": 0.01576998871066151,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q26",
@@ -3526,20 +3526,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    58.142,
-    57.529,
-    57.162,
-    58.361,
-    57.622
+    57.999,
+    59.291,
+    58.082,
+    58.621,
+    58.263
    ],
-   "median": 57.622,
+   "median": 58.263,
    "ci": [
-    57.162,
-    58.361
+    57.999,
+    59.291
    ],
-   "cv": 0.00837930006842044,
+   "cv": 0.009013603784770428,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q27",
@@ -3547,18 +3547,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    156.428,
-    157.16,
-    154.042,
-    156.942,
-    156.983
+    105.41,
+    102.051,
+    100.526,
+    101.887,
+    103.309
    ],
-   "median": 156.942,
+   "median": 102.051,
    "ci": [
-    154.042,
-    157.16
+    100.526,
+    105.41
    ],
-   "cv": 0.008299878601648337,
+   "cv": 0.017901448571870284,
    "flagged": false,
    "attempts": 1
   },
@@ -3568,18 +3568,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    74.325,
-    73.148,
-    78.645,
-    72.683,
-    71.494
+    64.374,
+    63.975,
+    63.997,
+    61.692,
+    63.475
    ],
-   "median": 73.148,
+   "median": 63.975,
    "ci": [
-    71.494,
-    78.645
+    61.692,
+    64.374
    ],
-   "cv": 0.037227368341757,
+   "cv": 0.01671369273887875,
    "flagged": false,
    "attempts": 1
   },
@@ -3589,18 +3589,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    59.267,
-    53.721,
-    54.399,
-    54.41,
-    54.712
+    51.319,
+    52.469,
+    51.046,
+    52.339,
+    53.529
    ],
-   "median": 54.41,
+   "median": 52.339,
    "ci": [
-    53.721,
-    59.267
+    51.046,
+    53.529
    ],
-   "cv": 0.04061541309080667,
+   "cv": 0.019054009342338796,
    "flagged": false,
    "attempts": 1
   },
@@ -3610,18 +3610,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    41.189,
-    39.295,
-    38.864,
-    40.037,
-    38.193
+    36.01,
+    38.607,
+    36.188,
+    36.334,
+    34.313
    ],
-   "median": 39.295,
+   "median": 36.188,
    "ci": [
-    38.193,
-    41.189
+    34.313,
+    38.607
    ],
-   "cv": 0.02911519969211968,
+   "cv": 0.04216926798363492,
    "flagged": false,
    "attempts": 1
   },
@@ -3631,18 +3631,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    143.848,
-    157.705,
-    142.066,
-    144.557,
-    138.256
+    127.843,
+    127.223,
+    128.553,
+    128.331,
+    126.843
    ],
-   "median": 143.848,
+   "median": 127.843,
    "ci": [
-    138.256,
-    157.705
+    126.843,
+    128.553
    ],
-   "cv": 0.050651750967040506,
+   "cv": 0.0056592607088204235,
    "flagged": false,
    "attempts": 1
   },
@@ -3652,18 +3652,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    78.706,
-    83.016,
-    77.708,
-    77.214,
-    77.989
+    78.175,
+    78.068,
+    77.812,
+    77.623,
+    78.001
    ],
-   "median": 77.989,
+   "median": 78.001,
    "ci": [
-    77.214,
-    83.016
+    77.623,
+    78.175
    ],
-   "cv": 0.029760299628651288,
+   "cv": 0.0028119877091593213,
    "flagged": false,
    "attempts": 1
   },
@@ -3673,18 +3673,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    309.57,
-    296.752,
-    319.025,
-    289.61,
-    313.368
+    280.714,
+    263.492,
+    267.657,
+    278.819,
+    268.973
    ],
-   "median": 309.57,
+   "median": 268.973,
    "ci": [
-    289.61,
-    319.025
+    263.492,
+    280.714
    ],
-   "cv": 0.039742310791975106,
+   "cv": 0.027446538759514492,
    "flagged": false,
    "attempts": 1
   },
@@ -3694,18 +3694,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    253.515,
-    248.975,
-    256.032,
-    294.184,
-    261.543
+    239.756,
+    233.523,
+    237.064,
+    236.598,
+    224.04
    ],
-   "median": 256.032,
+   "median": 236.598,
    "ci": [
-    248.975,
-    294.184
+    224.04,
+    239.756
    ],
-   "cv": 0.0688404058861492,
+   "cv": 0.026017286764405324,
    "flagged": false,
    "attempts": 1
   },
@@ -3715,18 +3715,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    271.411,
-    244.552,
-    227.887,
-    231.06,
-    252.83
+    219.021,
+    220.728,
+    222.947,
+    223.819,
+    220.997
    ],
-   "median": 244.552,
+   "median": 220.997,
    "ci": [
-    227.887,
-    271.411
+    219.021,
+    223.819
    ],
-   "cv": 0.07184072781927862,
+   "cv": 0.008585496712097426,
    "flagged": false,
    "attempts": 1
   },
@@ -3736,18 +3736,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    228.076,
-    220.433,
-    227.693,
-    217.745,
-    218.024
+    208.454,
+    232.09,
+    206.907,
+    211.862,
+    210.222
    ],
-   "median": 220.433,
+   "median": 210.222,
    "ci": [
-    217.745,
-    228.076
+    206.907,
+    232.09
    ],
-   "cv": 0.02302904839172041,
+   "cv": 0.0483079844853298,
    "flagged": false,
    "attempts": 1
   },
@@ -3757,18 +3757,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    622.514,
-    626.378,
-    627.22,
-    626.216,
-    635.965
+    681.926,
+    625.885,
+    619.582,
+    623.019,
+    619.344
    ],
-   "median": 626.378,
+   "median": 623.019,
    "ci": [
-    622.514,
-    635.965
+    619.344,
+    681.926
    ],
-   "cv": 0.0079412445142674,
+   "cv": 0.04251695432584718,
    "flagged": false,
    "attempts": 1
   },
@@ -3778,18 +3778,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    600.123,
-    626.052,
-    596.852,
-    598.632,
-    624.428
+    608.206,
+    595.388,
+    595.665,
+    597.399,
+    597.581
    ],
-   "median": 600.123,
+   "median": 597.399,
    "ci": [
-    596.852,
-    626.052
+    595.388,
+    608.206
    ],
-   "cv": 0.024102336052282507,
+   "cv": 0.008890415238535995,
    "flagged": false,
    "attempts": 1
   },
@@ -3799,18 +3799,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    162.284,
-    157.447,
-    154.98,
-    157.024,
-    158.656
+    108.942,
+    100.85,
+    98.337,
+    98.322,
+    102.606
    ],
-   "median": 157.447,
+   "median": 100.85,
    "ci": [
-    154.98,
-    162.284
+    98.322,
+    108.942
    ],
-   "cv": 0.01707171750653299,
+   "cv": 0.04299574060091336,
    "flagged": false,
    "attempts": 1
   },
@@ -3820,18 +3820,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    74.328,
-    72.914,
-    72.652,
-    76.959,
-    73.158
+    68.242,
+    64.599,
+    64.468,
+    62.471,
+    64.627
    ],
-   "median": 73.158,
+   "median": 64.599,
    "ci": [
-    72.652,
-    76.959
+    62.471,
+    68.242
    ],
-   "cv": 0.023953591361676203,
+   "cv": 0.032163386196949285,
    "flagged": false,
    "attempts": 1
   },
@@ -3841,18 +3841,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    42.052,
-    43.742,
-    43.181,
-    44.467,
-    45.424
+    40.991,
+    42.45,
+    43.727,
+    43.062,
+    43.285
    ],
-   "median": 43.742,
+   "median": 43.062,
    "ci": [
-    42.052,
-    45.424
+    40.991,
+    43.727
    ],
-   "cv": 0.029168151769958232,
+   "cv": 0.02486878007693922,
    "flagged": false,
    "attempts": 1
   },
@@ -3862,18 +3862,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    42.433,
-    40.681,
-    41.06,
-    39.338,
-    40.226
+    37.226,
+    38.121,
+    38.802,
+    38.838,
+    38.433
    ],
-   "median": 40.681,
+   "median": 38.433,
    "ci": [
-    39.338,
-    42.433
+    37.226,
+    38.838
    ],
-   "cv": 0.02798582835202544,
+   "cv": 0.01724439567246304,
    "flagged": false,
    "attempts": 1
   },
@@ -3883,18 +3883,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    180.162,
-    175.011,
-    176.517,
-    177.903,
-    176.634
+    162.342,
+    163.214,
+    164.278,
+    165.816,
+    165.907
    ],
-   "median": 176.634,
+   "median": 164.278,
    "ci": [
-    175.011,
-    180.162
+    162.342,
+    165.907
    ],
-   "cv": 0.010865561476113691,
+   "cv": 0.009571536491992156,
    "flagged": false,
    "attempts": 1
   },
@@ -3904,18 +3904,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    129.819,
-    125.189,
-    124.344,
-    124.755,
-    129.029
+    123.752,
+    124.791,
+    124.906,
+    124.068,
+    123.651
    ],
-   "median": 125.189,
+   "median": 124.068,
    "ci": [
-    124.344,
-    129.819
+    123.651,
+    124.906
    ],
-   "cv": 0.020419556973704643,
+   "cv": 0.004696300702299765,
    "flagged": false,
    "attempts": 1
   },
@@ -3925,18 +3925,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    166.912,
-    158.491,
-    155.031,
-    154.627,
-    154.062
+    88.459,
+    85.977,
+    85.148,
+    86.423,
+    85.38
    ],
-   "median": 155.031,
+   "median": 85.977,
    "ci": [
-    154.062,
-    166.912
+    85.148,
+    88.459
    ],
-   "cv": 0.0340049510668765,
+   "cv": 0.01527981615619724,
    "flagged": false,
    "attempts": 1
   },
@@ -3946,18 +3946,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    67.019,
-    54.116,
-    57.834,
-    53.503,
-    56.844
+    47.583,
+    47.423,
+    46.65,
+    47.669,
+    47.598
    ],
-   "median": 56.844,
+   "median": 47.583,
    "ci": [
-    53.503,
-    67.019
+    46.65,
+    47.669
    ],
-   "cv": 0.09383468570629841,
+   "cv": 0.00887178311412672,
    "flagged": false,
    "attempts": 1
   },
@@ -3967,18 +3967,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    20.599,
-    21.44,
-    20.735,
-    21.496,
-    20.314
+    19.718,
+    19.054,
+    19.915,
+    19.557,
+    20.218
    ],
-   "median": 20.735,
+   "median": 19.718,
    "ci": [
-    20.314,
-    21.496
+    19.054,
+    20.218
    ],
-   "cv": 0.025146372947699697,
+   "cv": 0.022023233699670984,
    "flagged": false,
    "attempts": 1
   },
@@ -3988,923 +3988,923 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    15.222,
+    15.015,
+    14.78,
+    14.681,
+    15.52,
+    16.557
+   ],
+   "median": 15.015,
+   "ci": [
+    14.681,
+    16.557
+   ],
+   "cv": 0.050197214865046136,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q30",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    121.255,
+    120.383,
+    120.527,
+    121.142,
+    121.03
+   ],
+   "median": 121.03,
+   "ci": [
+    120.383,
+    121.255
+   ],
+   "cv": 0.0032112412771725845,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q30",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    64.146,
+    63.606,
+    62.873,
+    63.892,
+    64.07
+   ],
+   "median": 63.892,
+   "ci": [
+    62.873,
+    64.146
+   ],
+   "cv": 0.008094103076628289,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q31",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    98.686,
+    96.812,
+    97.587,
+    98.804,
+    98.224
+   ],
+   "median": 98.224,
+   "ci": [
+    96.812,
+    98.804
+   ],
+   "cv": 0.0084535148517948,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q31",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    56.312,
+    57.08,
+    56.31,
+    57.733,
+    56.7
+   ],
+   "median": 56.7,
+   "ci": [
+    56.31,
+    57.733
+   ],
+   "cv": 0.010534460662508996,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q31",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    31.365,
+    31.786,
+    31.165,
+    32.309,
+    31.926
+   ],
+   "median": 31.786,
+   "ci": [
+    31.165,
+    32.309
+   ],
+   "cv": 0.014341613710747545,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q31",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    26.209,
+    27.473,
+    25.683,
+    26.748,
+    26.253
+   ],
+   "median": 26.253,
+   "ci": [
+    25.683,
+    27.473
+   ],
+   "cv": 0.025464731297233995,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q31",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    133.612,
+    135.32,
+    139.932,
+    135.429,
+    136.808
+   ],
+   "median": 135.429,
+   "ci": [
+    133.612,
+    139.932
+   ],
+   "cv": 0.01735737837643517,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q31",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    76.29,
+    78.492,
+    75.591,
+    78.594,
+    77.924
+   ],
+   "median": 77.924,
+   "ci": [
+    75.591,
+    78.594
+   ],
+   "cv": 0.01757182908938045,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q32",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    337.764,
+    332.215,
+    332.707,
+    329.585,
+    338.893
+   ],
+   "median": 332.707,
+   "ci": [
+    329.585,
+    338.893
+   ],
+   "cv": 0.011797116141786433,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q32",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    295.39,
+    291.608,
+    307.423,
+    293.831,
+    302.777
+   ],
+   "median": 295.39,
+   "ci": [
+    291.608,
+    307.423
+   ],
+   "cv": 0.022272360352268934,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q32",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    297.997,
+    277.542,
+    273.029,
+    277.595,
+    275.705
+   ],
+   "median": 277.542,
+   "ci": [
+    273.029,
+    297.997
+   ],
+   "cv": 0.03575849907016289,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q32",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    262.219,
+    268.756,
+    263.508,
+    265.893,
+    259.04
+   ],
+   "median": 263.508,
+   "ci": [
+    259.04,
+    268.756
+   ],
+   "cv": 0.01394309197220242,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q32",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    821.094,
+    823.144,
+    817.881,
+    834.712,
+    810.125
+   ],
+   "median": 821.094,
+   "ci": [
+    810.125,
+    834.712
+   ],
+   "cv": 0.010886674816219515,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q32",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    762.252,
+    746.798,
+    752.414,
+    741.568,
+    743.034
+   ],
+   "median": 746.798,
+   "ci": [
+    741.568,
+    762.252
+   ],
+   "cv": 0.011221295869814124,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q33",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    180.06,
+    179.627,
+    174.536,
+    178.092,
+    182.808
+   ],
+   "median": 179.627,
+   "ci": [
+    174.536,
+    182.808
+   ],
+   "cv": 0.016934891410768614,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q33",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    135.71,
+    135.497,
+    136.125,
+    137.706,
+    136.672
+   ],
+   "median": 136.125,
+   "ci": [
+    135.497,
+    137.706
+   ],
+   "cv": 0.0064879565669208284,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q33",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    121.085,
+    120.982,
+    122.627,
+    121.001,
+    121.44
+   ],
+   "median": 121.085,
+   "ci": [
+    120.982,
+    122.627
+   ],
+   "cv": 0.0057303152493117,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q33",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    105.208,
+    103.961,
+    105.186,
+    106.225,
+    104.893
+   ],
+   "median": 105.186,
+   "ci": [
+    103.961,
+    106.225
+   ],
+   "cv": 0.007707795782504704,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q33",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    358.511,
+    358.012,
+    366.385,
+    358.217,
+    356.42
+   ],
+   "median": 358.217,
+   "ci": [
+    356.42,
+    366.385
+   ],
+   "cv": 0.010926972288540284,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q33",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    324.757,
+    336.11,
+    324.693,
+    322.856,
+    325.453
+   ],
+   "median": 324.757,
+   "ci": [
+    322.856,
+    336.11
+   ],
+   "cv": 0.01624048506271188,
+   "flagged": false,
+   "attempts": 2
+  },
+  {
+   "name": "Q34",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    187.887,
+    185.891,
+    191.01,
+    187.482,
+    190.346
+   ],
+   "median": 187.887,
+   "ci": [
+    185.891,
+    191.01
+   ],
+   "cv": 0.011228554881488505,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q34",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    147.958,
+    147.391,
+    149.179,
+    145.946,
+    148.095
+   ],
+   "median": 147.958,
+   "ci": [
+    145.946,
+    149.179
+   ],
+   "cv": 0.00799664571221644,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q34",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    131.106,
+    133.386,
+    129.818,
+    135.375,
+    132.748
+   ],
+   "median": 132.748,
+   "ci": [
+    129.818,
+    135.375
+   ],
+   "cv": 0.016121326482996728,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q34",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    113.713,
+    114.378,
+    113.919,
+    117.087,
+    116.294
+   ],
+   "median": 114.378,
+   "ci": [
+    113.713,
+    117.087
+   ],
+   "cv": 0.013186697969090947,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q34",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    359.252,
+    367.089,
+    357.75,
+    363.276,
+    360.408
+   ],
+   "median": 360.408,
+   "ci": [
+    357.75,
+    367.089
+   ],
+   "cv": 0.01022651164030193,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q34",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    328.308,
+    346.718,
+    346.8,
+    330.253,
+    329.818
+   ],
+   "median": 330.253,
+   "ci": [
+    328.308,
+    346.8
+   ],
+   "cv": 0.028250046841891766,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q35",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    91.453,
+    91.954,
+    91.163,
+    90.749,
+    89.94
+   ],
+   "median": 91.163,
+   "ci": [
+    89.94,
+    91.954
+   ],
+   "cv": 0.008355344433260317,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q35",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    55.428,
+    54.887,
+    53.661,
+    56.509,
+    63.34
+   ],
+   "median": 55.428,
+   "ci": [
+    53.661,
+    63.34
+   ],
+   "cv": 0.0672233714851587,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q35",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    31.445,
+    31.603,
+    31.544,
+    29.411,
+    31.114
+   ],
+   "median": 31.445,
+   "ci": [
+    29.411,
+    31.603
+   ],
+   "cv": 0.02968632859209888,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q35",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    28.259,
+    28.204,
+    28.47,
+    29.044,
+    28.876
+   ],
+   "median": 28.47,
+   "ci": [
+    28.204,
+    29.044
+   ],
+   "cv": 0.013084332594445497,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q35",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    136.302,
+    135.885,
+    137.583,
+    154.435,
+    144.458
+   ],
+   "median": 137.583,
+   "ci": [
+    135.885,
+    154.435
+   ],
+   "cv": 0.055743653189125275,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q35",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    86.358,
+    86.467,
+    88.044,
+    85.892,
+    85.105
+   ],
+   "median": 86.358,
+   "ci": [
+    85.105,
+    88.044
+   ],
+   "cv": 0.01247018123389856,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q36",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    137.692,
+    139.76,
+    136.035,
+    136.449,
+    135.135
+   ],
+   "median": 136.449,
+   "ci": [
+    135.135,
+    139.76
+   ],
+   "cv": 0.01306031574822076,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q36",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    93.25,
+    94.668,
+    99.678,
+    94.589,
+    94.142
+   ],
+   "median": 94.589,
+   "ci": [
+    93.25,
+    99.678
+   ],
+   "cv": 0.02656034573489192,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q36",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    69.036,
+    66.227,
+    66.399,
+    65.789,
+    65.199
+   ],
+   "median": 66.227,
+   "ci": [
+    65.199,
+    69.036
+   ],
+   "cv": 0.02217955265855425,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q36",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    53.991,
+    54.176,
+    53.768,
+    55.524,
+    57.416
+   ],
+   "median": 54.176,
+   "ci": [
+    53.768,
+    57.416
+   ],
+   "cv": 0.02777100811482667,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q36",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    211.673,
+    187.976,
+    189.795,
+    190.585,
+    189.65
+   ],
+   "median": 189.795,
+   "ci": [
+    187.976,
+    211.673
+   ],
+   "cv": 0.05136129445111947,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q36",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    135.947,
+    138.326,
+    134.303,
+    138.982,
+    137.727
+   ],
+   "median": 137.727,
+   "ci": [
+    134.303,
+    138.982
+   ],
+   "cv": 0.013930602938135042,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q37",
+   "system": "nucleus (row)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    95.809,
+    93.674,
+    92.395,
+    92.823,
+    91.81
+   ],
+   "median": 92.823,
+   "ci": [
+    91.81,
+    95.809
+   ],
+   "cv": 0.016691659121914493,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q37",
+   "system": "nucleus (row)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    54.212,
+    54.354,
+    54.783,
+    55.264,
+    55.241
+   ],
+   "median": 54.783,
+   "ci": [
+    54.212,
+    55.264
+   ],
+   "cv": 0.008899968751272587,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q37",
+   "system": "nucleus (column)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    19.238,
+    19.049,
+    18.746,
+    20.383,
+    19.197
+   ],
+   "median": 19.197,
+   "ci": [
+    18.746,
+    20.383
+   ],
+   "cv": 0.03226476203254741,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "Q37",
+   "system": "nucleus (column)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    15.334,
+    16.221,
+    15.503,
     16.689,
-    16.177,
-    15.559,
-    15.448
+    16.063
    ],
-   "median": 15.559,
+   "median": 16.063,
    "ci": [
-    15.222,
+    15.334,
     16.689
    ],
-   "cv": 0.03801739195726046,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q30",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    138.541,
-    142.513,
-    136.918,
-    136.281,
-    138.938
-   ],
-   "median": 138.541,
-   "ci": [
-    136.281,
-    142.513
-   ],
-   "cv": 0.01753108063564295,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q30",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    64.77,
-    65.163,
-    64.996,
-    63.805,
-    64.735
-   ],
-   "median": 64.77,
-   "ci": [
-    63.805,
-    65.163
-   ],
-   "cv": 0.008138828843312811,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q31",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    149.749,
-    164.294,
-    162.253,
-    164.272,
-    161.107
-   ],
-   "median": 162.253,
-   "ci": [
-    149.749,
-    164.294
-   ],
-   "cv": 0.0378752040925973,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q31",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    67.76,
-    65.704,
-    70.491,
-    66.576,
-    65.95
-   ],
-   "median": 66.576,
-   "ci": [
-    65.704,
-    70.491
-   ],
-   "cv": 0.029050485218862623,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q31",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    33.962,
-    33.603,
-    32.872,
-    32.714,
-    34.364
-   ],
-   "median": 33.603,
-   "ci": [
-    32.714,
-    34.364
-   ],
-   "cv": 0.02101420951605347,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q31",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    27.789,
-    27.264,
-    27.118,
-    27.16,
-    27.727
-   ],
-   "median": 27.264,
-   "ci": [
-    27.118,
-    27.789
-   ],
-   "cv": 0.011725039203219996,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q31",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    147.379,
-    149.592,
-    148.995,
-    152.458,
-    144.911
-   ],
-   "median": 148.995,
-   "ci": [
-    144.911,
-    152.458
-   ],
-   "cv": 0.0187562143171066,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q31",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    75.521,
-    78.412,
-    77.74,
-    75.799,
-    81.873
-   ],
-   "median": 77.74,
-   "ci": [
-    75.521,
-    81.873
-   ],
-   "cv": 0.03282998934732792,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q32",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    441.361,
-    366.046,
-    394.172,
-    407.981,
-    398.621
-   ],
-   "median": 398.621,
-   "ci": [
-    366.046,
-    441.361
-   ],
-   "cv": 0.06761332329037294,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q32",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    310.973,
-    316.958,
-    311.397,
-    317.295,
-    307.766
-   ],
-   "median": 311.397,
-   "ci": [
-    307.766,
-    317.295
-   ],
-   "cv": 0.013188778696284317,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q32",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    295.072,
-    300.724,
-    285.483,
-    299.411,
-    293.962
-   ],
-   "median": 295.072,
-   "ci": [
-    285.483,
-    300.724
-   ],
-   "cv": 0.020333381731722736,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q32",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    283.874,
-    286.631,
-    272.265,
-    281.06,
-    293.022
-   ],
-   "median": 283.874,
-   "ci": [
-    272.265,
-    293.022
-   ],
-   "cv": 0.026916566025511443,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q32",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    848.257,
-    838.454,
-    855.666,
-    863.976,
-    850.183
-   ],
-   "median": 850.183,
-   "ci": [
-    838.454,
-    863.976
-   ],
-   "cv": 0.011070390003646508,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q32",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    796.174,
-    787.507,
-    816.023,
-    795.524,
-    772.125
-   ],
-   "median": 795.524,
-   "ci": [
-    772.125,
-    816.023
-   ],
-   "cv": 0.02003948821849252,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q33",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    239.553,
-    236.94,
-    200.877,
-    232.894,
-    205.769
-   ],
-   "median": 232.894,
-   "ci": [
-    200.877,
-    239.553
-   ],
-   "cv": 0.0823769204930753,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q33",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    150.164,
-    151.832,
-    146.45,
-    144.091,
-    144.26
-   ],
-   "median": 146.45,
-   "ci": [
-    144.091,
-    151.832
-   ],
-   "cv": 0.02374797801220496,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q33",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    131.847,
-    128.126,
-    128.477,
-    141.875,
-    120.775
-   ],
-   "median": 128.477,
-   "ci": [
-    120.775,
-    141.875
-   ],
-   "cv": 0.058875470158372925,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q33",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    107.937,
-    105.749,
-    110.609,
-    127.202,
-    105.269
-   ],
-   "median": 107.937,
-   "ci": [
-    105.269,
-    127.202
-   ],
-   "cv": 0.08179509521157366,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q33",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    373.468,
-    372.281,
-    365.087,
-    365.47,
-    375.347
-   ],
-   "median": 372.281,
-   "ci": [
-    365.087,
-    375.347
-   ],
-   "cv": 0.012803787328380486,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q33",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    392.519,
-    350.692,
-    342.336,
-    348.392,
-    341.381
-   ],
-   "median": 348.392,
-   "ci": [
-    341.381,
-    392.519
-   ],
-   "cv": 0.06000527246561459,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q34",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    245.423,
-    243.933,
-    245.825,
-    248.157,
-    241.347
-   ],
-   "median": 245.423,
-   "ci": [
-    241.347,
-    248.157
-   ],
-   "cv": 0.010265583418449879,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q34",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    154.992,
-    157.455,
-    156.869,
-    160.868,
-    154.944
-   ],
-   "median": 156.869,
-   "ci": [
-    154.944,
-    160.868
-   ],
-   "cv": 0.015416740047309105,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q34",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    133.544,
-    145.183,
-    133.474,
-    140.074,
-    134.985
-   ],
-   "median": 134.985,
-   "ci": [
-    133.474,
-    145.183
-   ],
-   "cv": 0.03706573291695,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q34",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    116.105,
-    118.749,
-    138.349,
-    120.833,
-    120.91
-   ],
-   "median": 120.833,
-   "ci": [
-    116.105,
-    138.349
-   ],
-   "cv": 0.07160955648317037,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q34",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    369.125,
-    363.565,
-    371.513,
-    370.869,
-    360.705
-   ],
-   "median": 369.125,
-   "ci": [
-    360.705,
-    371.513
-   ],
-   "cv": 0.013002180482315103,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q34",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    373.117,
-    343.55,
-    342.151,
-    340.935,
-    333.665
-   ],
-   "median": 342.151,
-   "ci": [
-    333.665,
-    373.117
-   ],
-   "cv": 0.04402058917027492,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q35",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    110.279,
-    161.638,
-    162.937,
-    158.418,
-    127.448
-   ],
-   "median": 158.418,
-   "ci": [
-    110.279,
-    162.937
-   ],
-   "cv": 0.16594128682704642,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q35",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    56.44,
-    67.969,
-    59.351,
-    59.418,
-    62.95
-   ],
-   "median": 59.418,
-   "ci": [
-    56.44,
-    67.969
-   ],
-   "cv": 0.07218505336617509,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q35",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    30.916,
-    33.102,
-    30.293,
-    30.868,
-    30.731
-   ],
-   "median": 30.868,
-   "ci": [
-    30.293,
-    33.102
-   ],
-   "cv": 0.03531127139324272,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q35",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    26.999,
-    29.921,
-    27.846,
-    27.733,
-    27.961
-   ],
-   "median": 27.846,
-   "ci": [
-    26.999,
-    29.921
-   ],
-   "cv": 0.038776776923787816,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q35",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    153.695,
-    150.258,
-    150.013,
-    152.249,
-    163.64
-   ],
-   "median": 152.249,
-   "ci": [
-    150.013,
-    163.64
-   ],
-   "cv": 0.03644914222405112,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q35",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    87.046,
-    87.161,
-    87.103,
-    88.38,
-    86.669
-   ],
-   "median": 87.103,
-   "ci": [
-    86.669,
-    88.38
-   ],
-   "cv": 0.007433064570814126,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q36",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    181.688,
-    156.085,
-    167.611,
-    195.301,
-    159.929
-   ],
-   "median": 167.611,
-   "ci": [
-    156.085,
-    195.301
-   ],
-   "cv": 0.09435248240900257,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q36",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    97.059,
-    96.035,
-    98.394,
-    99.508,
-    96.236
-   ],
-   "median": 97.059,
-   "ci": [
-    96.035,
-    99.508
-   ],
-   "cv": 0.015182407484930438,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q36",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    63.565,
-    64.743,
-    66.918,
-    66.486,
-    63.097
-   ],
-   "median": 64.743,
-   "ci": [
-    63.097,
-    66.918
-   ],
-   "cv": 0.02624417009158477,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q36",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    52.579,
-    53.145,
-    53.886,
-    54.003,
-    51.082
-   ],
-   "median": 53.145,
-   "ci": [
-    51.082,
-    54.003
-   ],
-   "cv": 0.022448899175211263,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q36",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    205.318,
-    206.257,
-    206.437,
-    204.827,
-    206.448
-   ],
-   "median": 206.257,
-   "ci": [
-    204.827,
-    206.448
-   ],
-   "cv": 0.0036002159505379087,
-   "flagged": false,
-   "attempts": 1
-  },
-  {
-   "name": "Q36",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    137.975,
-    146.864,
-    138.047,
-    135.78,
-    141.289
-   ],
-   "median": 138.047,
-   "ci": [
-    135.78,
-    146.864
-   ],
-   "cv": 0.0308279510866129,
+   "cv": 0.03446930553115647,
    "flagged": false,
    "attempts": 1
   },
   {
    "name": "Q37",
-   "system": "nucleus (row)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    157.117,
-    108.318,
-    114.09,
-    130.093,
-    153.884
-   ],
-   "median": 130.093,
-   "ci": [
-    108.318,
-    157.117
-   ],
-   "cv": 0.16819137377611987,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "Q37",
-   "system": "nucleus (row)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    58.553,
-    56.861,
-    57.438,
-    55.736,
-    57.266
-   ],
-   "median": 57.266,
-   "ci": [
-    55.736,
-    58.553
-   ],
-   "cv": 0.01780686573893016,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q37",
-   "system": "nucleus (column)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    18.442,
-    19.832,
-    18.956,
-    19.385,
-    18.601
-   ],
-   "median": 18.956,
-   "ci": [
-    18.442,
-    19.832
-   ],
-   "cv": 0.029978188303947682,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q37",
-   "system": "nucleus (column)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    15.914,
-    16.431,
-    15.331,
-    15.529,
-    15.746
-   ],
-   "median": 15.746,
-   "ci": [
-    15.331,
-    16.431
-   ],
-   "cv": 0.02662505314072802,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "Q37",
    "system": "postgresql",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    147.221,
-    147.346,
-    145.387,
-    147.31,
-    142.411
+    130.627,
+    128.266,
+    127.476,
+    130.128,
+    128.645
    ],
-   "median": 147.221,
+   "median": 128.645,
    "ci": [
-    142.411,
-    147.346
+    127.476,
+    130.627
    ],
-   "cv": 0.01463835266319319,
+   "cv": 0.01018118919400193,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q37",
@@ -4912,20 +4912,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    76.719,
-    74.686,
-    75.187,
-    75.223,
-    76.393
+    74.36,
+    73.722,
+    75.148,
+    75.448,
+    74.892
    ],
-   "median": 75.223,
+   "median": 74.892,
    "ci": [
-    74.686,
-    76.719
+    73.722,
+    75.448
    ],
-   "cv": 0.011488020699337182,
+   "cv": 0.009146962751016119,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q38",
@@ -4933,20 +4933,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    154.756,
-    112.785,
-    153.898,
-    108.803,
-    151.533
+    90.157,
+    87.836,
+    85.736,
+    85.266,
+    89.875
    ],
-   "median": 151.533,
+   "median": 87.836,
    "ci": [
-    108.803,
-    154.756
+    85.266,
+    90.157
    ],
-   "cv": 0.17165563889654384,
-   "flagged": true,
-   "attempts": 3
+   "cv": 0.025817066419247203,
+   "flagged": false,
+   "attempts": 1
   },
   {
    "name": "Q38",
@@ -4954,20 +4954,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    52.698,
-    50.413,
-    54.132,
-    50.19,
-    52.354
+    49.243,
+    49.294,
+    48.776,
+    48.15,
+    49.299
    ],
-   "median": 52.354,
+   "median": 49.243,
    "ci": [
-    50.19,
-    54.132
+    48.15,
+    49.299
    ],
-   "cv": 0.03183475360630551,
+   "cv": 0.010194748603275232,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q38",
@@ -4975,20 +4975,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    18.006,
-    18.483,
-    18.558,
-    17.786,
-    17.873
+    17.409,
+    18.264,
+    17.914,
+    18.427,
+    17.805
    ],
-   "median": 18.006,
+   "median": 17.914,
    "ci": [
-    17.786,
-    18.558
+    17.409,
+    18.427
    ],
-   "cv": 0.019623506748336888,
+   "cv": 0.022270044270735933,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q38",
@@ -4996,20 +4996,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    9.311,
-    9.295,
-    9.51,
-    9.581,
-    9.312
+    9.396,
+    9.561,
+    9.413,
+    8.828,
+    8.942
    ],
-   "median": 9.312,
+   "median": 9.396,
    "ci": [
-    9.295,
-    9.581
+    8.828,
+    9.561
    ],
-   "cv": 0.014223866894475521,
+   "cv": 0.03491054031819133,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q38",
@@ -5017,20 +5017,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    142.877,
-    142.789,
-    142.342,
-    144.439,
-    141.469
+    128.772,
+    125.633,
+    126.433,
+    137.435,
+    127.647
    ],
-   "median": 142.789,
+   "median": 127.647,
    "ci": [
-    141.469,
-    144.439
+    125.633,
+    137.435
    ],
-   "cv": 0.007569331873528317,
+   "cv": 0.036878836728797854,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q38",
@@ -5038,20 +5038,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    66.288,
-    66.059,
-    65.34,
-    64.421,
-    65.918
+    65.046,
+    67.263,
+    67.038,
+    64.413,
+    65.914
    ],
-   "median": 65.918,
+   "median": 65.914,
    "ci": [
-    64.421,
-    66.288
+    64.413,
+    67.263
    ],
-   "cv": 0.011413345272256169,
+   "cv": 0.018709949495351933,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q39",
@@ -5059,18 +5059,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    278.249,
-    271.308,
-    267.934,
-    274.544,
-    275.392
+    249.23,
+    249.218,
+    246.837,
+    248.998,
+    245.266
    ],
-   "median": 274.544,
+   "median": 248.998,
    "ci": [
-    267.934,
-    278.249
+    245.266,
+    249.23
    ],
-   "cv": 0.014512071685341544,
+   "cv": 0.007209845884469098,
    "flagged": false,
    "attempts": 1
   },
@@ -5080,18 +5080,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    214.349,
-    206.808,
-    212.38,
-    211.157,
-    212.933
+    198.662,
+    205.266,
+    205.664,
+    199.75,
+    200.925
    ],
-   "median": 212.38,
+   "median": 200.925,
    "ci": [
-    206.808,
-    214.349
+    198.662,
+    205.664
    ],
-   "cv": 0.013594107210751688,
+   "cv": 0.015929494476315077,
    "flagged": false,
    "attempts": 1
   },
@@ -5101,18 +5101,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    190.626,
-    193.205,
-    188.66,
-    192.482,
-    194.096
+    184.085,
+    199.79,
+    183.617,
+    183.919,
+    183.383
    ],
-   "median": 192.482,
+   "median": 183.919,
    "ci": [
-    188.66,
-    194.096
+    183.383,
+    199.79
    ],
-   "cv": 0.011346666145752877,
+   "cv": 0.038393303132990546,
    "flagged": false,
    "attempts": 1
   },
@@ -5122,18 +5122,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    164.592,
-    164.501,
-    165.307,
-    185.08,
-    180.774
+    160.368,
+    159.613,
+    167.027,
+    169.619,
+    163.754
    ],
-   "median": 165.307,
+   "median": 163.754,
    "ci": [
-    164.501,
-    185.08
+    159.613,
+    169.619
    ],
-   "cv": 0.0584098201738965,
+   "cv": 0.026073149965467977,
    "flagged": false,
    "attempts": 1
   },
@@ -5143,18 +5143,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    392.081,
-    411.019,
-    398.188,
-    402.68,
-    401.325
+    393.721,
+    396.2,
+    395.593,
+    396.446,
+    400.503
    ],
-   "median": 401.325,
+   "median": 396.2,
    "ci": [
-    392.081,
-    411.019
+    393.721,
+    400.503
    ],
-   "cv": 0.017218335546204933,
+   "cv": 0.006262537048020651,
    "flagged": false,
    "attempts": 1
   },
@@ -5164,18 +5164,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    357.905,
-    351.774,
-    348.705,
-    354.48,
-    353.113
+    346.898,
+    355.476,
+    369.421,
+    345.322,
+    340.484
    ],
-   "median": 353.113,
+   "median": 346.898,
    "ci": [
-    348.705,
-    357.905
+    340.484,
+    369.421
    ],
-   "cv": 0.009603616910939682,
+   "cv": 0.03236271947110668,
    "flagged": false,
    "attempts": 1
   },
@@ -5185,20 +5185,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    112.369,
-    155.493,
-    174.386,
-    104.95,
-    103.19
+    89.286,
+    88.054,
+    87.607,
+    88.815,
+    87.071
    ],
-   "median": 112.369,
+   "median": 88.054,
    "ci": [
-    103.19,
-    174.386
+    87.071,
+    89.286
    ],
-   "cv": 0.2513869531194919,
-   "flagged": true,
-   "attempts": 3
+   "cv": 0.010144183442095117,
+   "flagged": false,
+   "attempts": 1
   },
   {
    "name": "Q40",
@@ -5206,20 +5206,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    53.135,
-    55.706,
-    57.016,
-    51.773,
-    51.224
+    52.122,
+    52.323,
+    51.94,
+    52.188,
+    57.895
    ],
-   "median": 53.135,
+   "median": 52.188,
    "ci": [
-    51.224,
-    57.016
+    51.94,
+    57.895
    ],
-   "cv": 0.046640286247667355,
+   "cv": 0.04833516645115606,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q40",
@@ -5227,20 +5227,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    14.535,
-    14.306,
-    14.34,
-    13.701,
-    15.466
+    13.528,
+    13.939,
+    14.35,
+    13.589,
+    13.979
    ],
-   "median": 14.34,
+   "median": 13.939,
    "ci": [
-    13.701,
-    15.466
+    13.528,
+    14.35
    ],
-   "cv": 0.04413603700247676,
+   "cv": 0.023973970572785355,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q40",
@@ -5248,20 +5248,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    9.983,
-    9.989,
-    9.889,
-    9.864,
-    10.036
+    9.824,
+    9.675,
+    10.275,
+    9.616,
+    9.776
    ],
-   "median": 9.983,
+   "median": 9.776,
    "ci": [
-    9.864,
-    10.036
+    9.616,
+    10.275
    ],
-   "cv": 0.007297595498194584,
+   "cv": 0.0264579869567977,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q40",
@@ -5269,20 +5269,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    151.241,
-    153.509,
-    152.205,
-    152.345,
-    151.494
+    132.794,
+    130.137,
+    132.234,
+    130.744,
+    133.854
    ],
-   "median": 152.205,
+   "median": 132.234,
    "ci": [
-    151.241,
-    153.509
+    130.137,
+    133.854
    ],
-   "cv": 0.00582673550145388,
+   "cv": 0.011468056223102617,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q40",
@@ -5290,20 +5290,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    87.229,
-    87.039,
-    86.598,
-    86.566,
-    87.127
+    85.289,
+    85.219,
+    85.841,
+    92.462,
+    85.975
    ],
-   "median": 87.039,
+   "median": 85.841,
    "ci": [
-    86.566,
-    87.229
+    85.219,
+    92.462
    ],
-   "cv": 0.0035517464615950007,
+   "cv": 0.03559295286827917,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q41",
@@ -5311,20 +5311,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    159.02,
-    150.366,
-    151.338,
-    156.291,
-    153.95
+    91.096,
+    92.434,
+    88.561,
+    91.563,
+    89.989
    ],
-   "median": 153.95,
+   "median": 91.096,
    "ci": [
-    150.366,
-    159.02
+    88.561,
+    92.434
    ],
-   "cv": 0.02305676090420679,
+   "cv": 0.016519126844887013,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q41",
@@ -5332,20 +5332,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    58.176,
-    57.081,
-    59.857,
-    58.347,
-    58.315
+    53.247,
+    53.387,
+    52.517,
+    53.296,
+    52.255
    ],
-   "median": 58.315,
+   "median": 53.247,
    "ci": [
-    57.081,
-    59.857
+    52.255,
+    53.387
    ],
-   "cv": 0.016948584144506385,
+   "cv": 0.009764745146919492,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q41",
@@ -5353,20 +5353,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    11.691,
-    12.101,
-    12.446,
-    11.884,
-    12.204
+    13.823,
+    11.548,
+    11.59,
+    12.145,
+    11.194
    ],
-   "median": 12.101,
+   "median": 11.59,
    "ci": [
-    11.691,
-    12.446
+    11.194,
+    13.823
    ],
-   "cv": 0.024107942827840054,
+   "cv": 0.08645440783117231,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q41",
@@ -5374,20 +5374,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    8.333,
-    8.692,
-    8.158,
-    8.212,
-    8.594
+    9.456,
+    8.554,
+    7.935,
+    8.493,
+    8.187
    ],
-   "median": 8.333,
+   "median": 8.493,
    "ci": [
-    8.158,
-    8.692
+    7.935,
+    9.456
    ],
-   "cv": 0.028007122612938563,
+   "cv": 0.06766432440770218,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q41",
@@ -5395,20 +5395,20 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    151.5,
-    151.774,
-    166.22,
-    151.024,
-    149.518
+    130.493,
+    133.125,
+    131.883,
+    132.472,
+    133.059
    ],
-   "median": 151.5,
+   "median": 132.472,
    "ci": [
-    149.518,
-    166.22
+    130.493,
+    133.125
    ],
-   "cv": 0.04468981009125489,
+   "cv": 0.008183060332127103,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q41",
@@ -5416,20 +5416,20 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    84.655,
-    86.112,
-    86.099,
-    88.076,
-    84.855
+    83.695,
+    84.057,
+    84.047,
+    84.362,
+    83.702
    ],
-   "median": 86.099,
+   "median": 84.047,
    "ci": [
-    84.655,
-    88.076
+    83.695,
+    84.362
    ],
-   "cv": 0.015870029930597652,
+   "cv": 0.003339612095873228,
    "flagged": false,
-   "attempts": 3
+   "attempts": 1
   },
   {
    "name": "Q42",
@@ -5437,18 +5437,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    119.749,
-    118.604,
-    134.329,
-    115.299,
-    109.472
+    95.156,
+    90.664,
+    91.645,
+    96.112,
+    90.373
    ],
-   "median": 118.604,
+   "median": 91.645,
    "ci": [
-    109.472,
-    134.329
+    90.373,
+    96.112
    ],
-   "cv": 0.07704042831271354,
+   "cv": 0.028668923083934126,
    "flagged": false,
    "attempts": 1
   },
@@ -5458,18 +5458,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    60.253,
-    58.434,
-    60.091,
-    58.061,
-    58.264
+    54.384,
+    54.113,
+    54.019,
+    54.497,
+    54.365
    ],
-   "median": 58.434,
+   "median": 54.365,
    "ci": [
-    58.061,
-    60.253
+    54.019,
+    54.497
    ],
-   "cv": 0.017974892151676292,
+   "cv": 0.0036968903280764167,
    "flagged": false,
    "attempts": 1
   },
@@ -5479,18 +5479,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    22.184,
-    21.844,
-    23.473,
-    21.213,
-    20.587
+    22.315,
+    20.635,
+    21.221,
+    22.085,
+    22.412
    ],
-   "median": 21.844,
+   "median": 22.085,
    "ci": [
-    20.587,
-    23.473
+    20.635,
+    22.412
    ],
-   "cv": 0.04982944967676947,
+   "cv": 0.03557671356858493,
    "flagged": false,
    "attempts": 1
   },
@@ -5500,18 +5500,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    18.663,
-    19.008,
-    18.815,
-    18.509,
-    18.591
+    18.268,
+    17.82,
+    16.26,
+    16.976,
+    17.489
    ],
-   "median": 18.663,
+   "median": 17.489,
    "ci": [
-    18.509,
-    19.008
+    16.26,
+    18.268
    ],
-   "cv": 0.010562465132726375,
+   "cv": 0.044706968928814726,
    "flagged": false,
    "attempts": 1
   },
@@ -5521,18 +5521,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    147.906,
-    150.581,
-    158.97,
-    152.706,
-    146.498
+    145.996,
+    145.048,
+    144.587,
+    144.067,
+    142.809
    ],
-   "median": 150.581,
+   "median": 144.587,
    "ci": [
-    146.498,
-    158.97
+    142.809,
+    145.996
    ],
-   "cv": 0.0323548058352169,
+   "cv": 0.008183036802232715,
    "flagged": false,
    "attempts": 1
   },
@@ -5542,18 +5542,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    84.024,
-    85.591,
-    90.082,
-    85.778,
-    86.332
+    87.12,
+    86.207,
+    85.715,
+    96.82,
+    85.9
    ],
-   "median": 85.778,
+   "median": 86.207,
    "ci": [
-    84.024,
-    90.082
+    85.715,
+    96.82
    ],
-   "cv": 0.026047541178037037,
+   "cv": 0.053923157375132945,
    "flagged": false,
    "attempts": 1
   },
@@ -5563,18 +5563,18 @@
    "phase": "write",
    "unit": "s",
    "times": [
-    7.9055562019348145,
-    7.974448919296265,
-    8.257214069366455,
-    8.287045001983643,
-    8.228315114974976
+    5.782384157180786,
+    6.150958061218262,
+    6.1931328773498535,
+    6.161474704742432,
+    6.127027988433838
    ],
-   "median": 8.228315114974976,
+   "median": 6.150958061218262,
    "ci": [
-    7.9055562019348145,
-    8.287045001983643
+    5.782384157180786,
+    6.1931328773498535
    ],
-   "cv": 0.02174952261369054,
+   "cv": 0.027900081078454365,
    "flagged": false,
    "attempts": 1
   },
@@ -5584,18 +5584,18 @@
    "phase": "write",
    "unit": "s",
    "times": [
-    7.25924825668335,
-    7.126674175262451,
-    7.136476755142212,
-    7.1332008838653564,
-    7.243167161941528
+    5.935666799545288,
+    5.934029817581177,
+    5.920644760131836,
+    5.979238033294678,
+    6.0151448249816895
    ],
-   "median": 7.136476755142212,
+   "median": 5.935666799545288,
    "ci": [
-    7.126674175262451,
-    7.25924825668335
+    5.920644760131836,
+    6.0151448249816895
    ],
-   "cv": 0.009132744186019084,
+   "cv": 0.006598309971287504,
    "flagged": false,
    "attempts": 1
   },
@@ -5605,18 +5605,18 @@
    "phase": "write",
    "unit": "s",
    "times": [
-    6.9981749057769775,
-    7.114289999008179,
-    7.104913949966431,
-    7.180551052093506,
-    7.091876029968262
+    7.10087513923645,
+    7.157099008560181,
+    6.964631080627441,
+    7.060322046279907,
+    7.030358076095581
    ],
-   "median": 7.104913949966431,
+   "median": 7.060322046279907,
    "ci": [
-    6.9981749057769775,
-    7.180551052093506
+    6.964631080627441,
+    7.157099008560181
    ],
-   "cv": 0.009219767780312645,
+   "cv": 0.010268351577110226,
    "flagged": false,
    "attempts": 1
   }
@@ -5642,7 +5642,7 @@
   "Q15": "same",
   "Q16": "same",
   "Q17": "differs (ties at the LIMIT)",
-  "Q18": "differs (ties at the LIMIT), same rows (ties ordered differently)",
+  "Q18": "differs (ties at the LIMIT)",
   "Q19": "same",
   "Q20": "same",
   "Q21": "same",

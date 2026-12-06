@@ -4,11 +4,11 @@
  "script": "bench/run.py --nucleus ./target/release/nucleus --rows 1000000 --runs 5 --engines btree,lsm --out bench/results/suite.json",
  "environment": {
   "method": 2,
-  "at": "2026-11-20T09:23:31+00:00",
+  "at": "2026-12-05T08:51:53+00:00",
   "machine": {
    "arch": "arm64",
-   "os": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
-   "kernel": "25.6.0",
+   "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+   "kernel": "27.2.0",
    "python": "3.13.0",
    "logical_cpus": 10,
    "cpu": "Apple M2 Pro",
@@ -22,8 +22,8 @@
    "thermal_warning": false
   },
   "disk": {
-   "path": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-bench-gxz6j67d",
-   "free_bytes": 25702854656,
+   "path": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-bench-1h584n86",
+   "free_bytes": 66961510400,
    "total_bytes": 494384795648,
    "device": "/dev/disk3s5",
    "solid_state": true,
@@ -31,9 +31,9 @@
    "file_system": "apfs"
   },
   "load_before": [
-   4.26123046875,
-   3.9189453125,
-   4.439453125
+   3.57470703125,
+   4.3203125,
+   3.060546875
   ],
   "systems": {
    "nucleus": {
@@ -104,11 +104,11 @@
      "max_wal_size": "4GB",
      "max_worker_processes": "10",
      "min_wal_size": "1GB",
-     "port": "53712",
+     "port": "52061",
      "random_page_cost": "1.1",
      "shared_buffers": "8GB",
      "synchronous_commit": "on",
-     "unix_socket_directories": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/pg-9rxwafr5",
+     "unix_socket_directories": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/pg-q6lii969",
      "wal_buffers": "16MB",
      "wal_sync_method": "open_datasync",
      "work_mem": "81MB"
@@ -118,19 +118,19 @@
   },
   "data": {},
   "nucleus": {
-   "commit": "18041cf93c0065d9b49688b79a1f59a7073ae31a",
+   "commit": "9842ac24973f38208732a3d34d5572005d0f53a3",
    "dirty": false
   },
   "cold": "the server restarted before the query (its caches empty; the OS's page cache kept)",
   "load_after": [
-   2.71728515625,
-   3.49658203125,
-   4.13623046875
+   2.7197265625,
+   3.53271484375,
+   2.9541015625
   ],
   "quiet": {
    "rounds": 45,
-   "waited_s": 15.1,
-   "other_cores_max": 2.28,
+   "waited_s": 0.0,
+   "other_cores_max": 1.32,
    "over_bound": 0,
    "bound": 2.5
   }
@@ -142,18 +142,18 @@
    "phase": "write",
    "unit": "ms",
    "times": [
-    966.124,
-    959.845,
-    955.418,
-    963.325,
-    961.136
+    839.036,
+    838.013,
+    840.396,
+    842.921,
+    847.381
    ],
-   "median": 961.136,
+   "median": 840.396,
    "ci": [
-    955.418,
-    966.124
+    838.013,
+    847.381
    ],
-   "cv": 0.004162520525919745,
+   "cv": 0.004447839087059521,
    "flagged": false,
    "attempts": 3
   },
@@ -163,18 +163,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    6.682,
-    6.336,
-    6.515,
-    6.63,
-    6.862
+    9.397,
+    9.389,
+    9.328,
+    9.991,
+    9.659
    ],
-   "median": 6.63,
+   "median": 9.397,
    "ci": [
-    6.336,
-    6.862
+    9.328,
+    9.991
    ],
-   "cv": 0.029616498513058746,
+   "cv": 0.02890308753995931,
    "flagged": false,
    "attempts": 3
   },
@@ -184,18 +184,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    6.723,
-    6.38,
-    6.114,
-    5.931,
-    6.399
+    6.713,
+    6.843,
+    6.433,
+    6.523,
+    6.318
    ],
-   "median": 6.38,
+   "median": 6.523,
    "ci": [
-    5.931,
-    6.723
+    6.318,
+    6.843
    ],
-   "cv": 0.04790634898229186,
+   "cv": 0.03225196172895695,
    "flagged": false,
    "attempts": 3
   },
@@ -205,18 +205,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    20.275,
-    20.661,
-    20.08,
-    19.896,
-    20.618
+    17.563,
+    17.663,
+    17.46,
+    18.092,
+    17.79
    ],
-   "median": 20.275,
+   "median": 17.663,
    "ci": [
-    19.896,
-    20.661
+    17.46,
+    18.092
    ],
-   "cv": 0.016398169541134273,
+   "cv": 0.013787249649788998,
    "flagged": false,
    "attempts": 3
   },
@@ -226,18 +226,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    8.768,
-    9.32,
-    8.4,
-    8.645,
-    8.662
+    8.66,
+    8.723,
+    9.21,
+    9.411,
+    9.069
    ],
-   "median": 8.662,
+   "median": 9.069,
    "ci": [
-    8.4,
-    9.32
+    8.66,
+    9.411
    ],
-   "cv": 0.03897170790348499,
+   "cv": 0.03547392095204379,
    "flagged": false,
    "attempts": 3
   },
@@ -247,816 +247,816 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    13.213,
-    12.682,
-    17.811,
-    13.049,
-    13.4
+    10.728,
+    10.952,
+    10.857,
+    11.201,
+    10.841
    ],
-   "median": 13.213,
+   "median": 10.857,
    "ci": [
-    12.682,
-    17.811
+    10.728,
+    11.201
    ],
-   "cv": 0.15177412809530422,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "sum",
-   "system": "nucleus",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    7.585,
-    7.889,
-    9.266,
-    7.791,
-    7.594
-   ],
-   "median": 7.791,
-   "ci": [
-    7.585,
-    9.266
-   ],
-   "cv": 0.08795190890980413,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "group by (1000 groups)",
-   "system": "nucleus",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    17.911,
-    17.748,
-    21.294,
-    17.294,
-    17.725
-   ],
-   "median": 17.748,
-   "ci": [
-    17.294,
-    21.294
-   ],
-   "cv": 0.08899069556870519,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "group by (1000 groups)",
-   "system": "nucleus",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    13.099,
-    12.66,
-    15.682,
-    13.424,
-    12.586
-   ],
-   "median": 13.099,
-   "ci": [
-    12.586,
-    15.682
-   ],
-   "cv": 0.09426357356119608,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "sort",
-   "system": "nucleus",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    73.501,
-    71.428,
-    71.913,
-    69.939,
-    72.383
-   ],
-   "median": 71.913,
-   "ci": [
-    69.939,
-    73.501
-   ],
-   "cv": 0.018207526728223556,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "sort",
-   "system": "nucleus",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    65.729,
-    65.234,
-    68.298,
-    63.944,
-    65.939
-   ],
-   "median": 65.729,
-   "ci": [
-    63.944,
-    68.298
-   ],
-   "cv": 0.024049330383507272,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "self-join",
-   "system": "nucleus",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    134.445,
-    73.253,
-    72.799,
-    72.325,
-    71.536
-   ],
-   "median": 72.799,
-   "ci": [
-    71.536,
-    134.445
-   ],
-   "cv": 0.32660694782533567,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "self-join",
-   "system": "nucleus",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    62.956,
-    61.562,
-    61.124,
-    61.084,
-    62.558
-   ],
-   "median": 61.562,
-   "ci": [
-    61.084,
-    62.956
-   ],
-   "cv": 0.013815024647236471,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "point reads (1000 by key)",
-   "system": "nucleus",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    32.046,
-    25.508,
-    26.238,
-    24.896,
-    26.389
-   ],
-   "median": 26.238,
-   "ci": [
-    24.896,
-    32.046
-   ],
-   "cv": 0.1064292717255297,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "point reads (1000 by key)",
-   "system": "nucleus",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    23.55,
-    23.438,
-    28.85,
-    23.822,
-    29.702
-   ],
-   "median": 23.822,
-   "ci": [
-    23.438,
-    29.702
-   ],
-   "cv": 0.12077491523499824,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "update 25%",
-   "system": "nucleus",
-   "phase": "write",
-   "unit": "ms",
-   "times": [
-    546.737,
-    524.91,
-    536.334,
-    525.579,
-    521.061
-   ],
-   "median": 525.579,
-   "ci": [
-    521.061,
-    546.737
-   ],
-   "cv": 0.019784345934661666,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "delete 10%",
-   "system": "nucleus",
-   "phase": "write",
-   "unit": "ms",
-   "times": [
-    95.16,
-    95.611,
-    97.008,
-    94.049,
-    92.885
-   ],
-   "median": 95.16,
-   "ci": [
-    92.885,
-    97.008
-   ],
-   "cv": 0.016479636521626775,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "count after writes",
-   "system": "nucleus",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    10.569,
-    9.964,
-    11.41,
-    10.295,
-    10.217
-   ],
-   "median": 10.295,
-   "ci": [
-    9.964,
-    11.41
-   ],
-   "cv": 0.053111734645236046,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "load (INSERT \u2026 SELECT)",
-   "system": "nucleus (lsm)",
-   "phase": "write",
-   "unit": "ms",
-   "times": [
-    998.229,
-    1009.197,
-    985.114,
-    989.337,
-    999.04
-   ],
-   "median": 998.229,
-   "ci": [
-    985.114,
-    1009.197
-   ],
-   "cv": 0.009404768735191336,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "count(*)",
-   "system": "nucleus (lsm)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    7.777,
-    11.305,
-    8.432,
-    8.718,
-    8.717
-   ],
-   "median": 8.717,
-   "ci": [
-    7.777,
-    11.305
-   ],
-   "cv": 0.1501750419240467,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "count(*)",
-   "system": "nucleus (lsm)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    7.45,
-    22.101,
-    7.036,
-    7.931,
-    7.623
-   ],
-   "median": 7.623,
-   "ci": [
-    7.036,
-    22.101
-   ],
-   "cv": 0.626503273771888,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "filtered count",
-   "system": "nucleus (lsm)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    33.107,
-    34.502,
-    34.454,
-    35.681,
-    33.855
-   ],
-   "median": 34.454,
-   "ci": [
-    33.107,
-    35.681
-   ],
-   "cv": 0.027607853653656426,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "filtered count",
-   "system": "nucleus (lsm)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    8.881,
-    9.239,
-    10.251,
-    9.817,
-    9.455
-   ],
-   "median": 9.455,
-   "ci": [
-    8.881,
-    10.251
-   ],
-   "cv": 0.05537661713202531,
+   "cv": 0.016321736504929713,
    "flagged": false,
    "attempts": 3
   },
   {
    "name": "sum",
-   "system": "nucleus (lsm)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    25.493,
-    25.748,
-    25.708,
-    28.079,
-    26.074
-   ],
-   "median": 25.748,
-   "ci": [
-    25.493,
-    28.079
-   ],
-   "cv": 0.04040968361478035,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "sum",
-   "system": "nucleus (lsm)",
+   "system": "nucleus",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    8.14,
-    8.974,
-    8.37,
-    8.452,
-    9.158
+    7.188,
+    8.291,
+    8.492,
+    8.357,
+    7.749
    ],
-   "median": 8.452,
+   "median": 8.291,
    "ci": [
-    8.14,
-    9.158
+    7.188,
+    8.492
    ],
-   "cv": 0.049765200358855545,
+   "cv": 0.06762838262619009,
    "flagged": false,
    "attempts": 3
   },
   {
    "name": "group by (1000 groups)",
-   "system": "nucleus (lsm)",
+   "system": "nucleus",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    30.554,
-    30.332,
-    30.247,
-    29.465,
-    45.623
-   ],
-   "median": 30.332,
-   "ci": [
-    29.465,
-    45.623
-   ],
-   "cv": 0.20852182787557275,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "group by (1000 groups)",
-   "system": "nucleus (lsm)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    12.672,
-    13.562,
-    13.934,
-    12.995,
-    12.853
-   ],
-   "median": 12.995,
-   "ci": [
-    12.672,
-    13.934
-   ],
-   "cv": 0.039915478762581655,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "sort",
-   "system": "nucleus (lsm)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    84.533,
-    86.289,
-    90.445,
-    82.612,
-    86.385
-   ],
-   "median": 86.289,
-   "ci": [
-    82.612,
-    90.445
-   ],
-   "cv": 0.033683438038237076,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "sort",
-   "system": "nucleus (lsm)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    64.569,
-    65.949,
-    68.349,
-    68.329,
-    66.465
-   ],
-   "median": 66.465,
-   "ci": [
-    64.569,
-    68.349
-   ],
-   "cv": 0.02431131350451349,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "self-join",
-   "system": "nucleus (lsm)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    85.986,
-    87.369,
-    92.173,
-    92.617,
-    92.341
-   ],
-   "median": 92.173,
-   "ci": [
-    85.986,
-    92.617
-   ],
-   "cv": 0.03511518725604002,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "self-join",
-   "system": "nucleus (lsm)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    63.036,
-    62.277,
-    62.721,
-    62.024,
-    62.246
-   ],
-   "median": 62.277,
-   "ci": [
-    62.024,
-    63.036
-   ],
-   "cv": 0.006548844802230291,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "point reads (1000 by key)",
-   "system": "nucleus (lsm)",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    28.212,
-    26.602,
-    27.434,
-    26.907,
-    26.148
-   ],
-   "median": 26.907,
-   "ci": [
-    26.148,
-    28.212
-   ],
-   "cv": 0.02940054935123858,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "point reads (1000 by key)",
-   "system": "nucleus (lsm)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    24.883,
-    24.352,
-    24.261,
-    24.28,
-    24.145
-   ],
-   "median": 24.28,
-   "ci": [
-    24.145,
-    24.883
-   ],
-   "cv": 0.011834306455440553,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "update 25%",
-   "system": "nucleus (lsm)",
-   "phase": "write",
-   "unit": "ms",
-   "times": [
-    627.892,
-    618.158,
-    619.182,
-    621.406,
-    635.998
-   ],
-   "median": 621.406,
-   "ci": [
-    618.158,
-    635.998
-   ],
-   "cv": 0.011922867294185265,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "delete 10%",
-   "system": "nucleus (lsm)",
-   "phase": "write",
-   "unit": "ms",
-   "times": [
-    151.452,
-    157.506,
-    151.634,
-    153.839,
-    155.118
-   ],
-   "median": 153.839,
-   "ci": [
-    151.452,
-    157.506
-   ],
-   "cv": 0.016442648417939645,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "count after writes",
-   "system": "nucleus (lsm)",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    27.818,
-    28.544,
-    32.358,
-    46.887,
-    27.884
-   ],
-   "median": 28.544,
-   "ci": [
-    27.818,
-    46.887
-   ],
-   "cv": 0.24924827140836525,
-   "flagged": true,
-   "attempts": 3
-  },
-  {
-   "name": "load (INSERT \u2026 SELECT)",
-   "system": "postgresql",
-   "phase": "write",
-   "unit": "ms",
-   "times": [
-    1725.109,
-    1768.137,
-    1740.904,
-    1771.154,
-    1692.377
-   ],
-   "median": 1740.904,
-   "ci": [
-    1692.377,
-    1771.154
-   ],
-   "cv": 0.01874207380636336,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "count(*)",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    28.074,
-    27.011,
-    28.161,
-    26.449,
-    25.872
-   ],
-   "median": 27.011,
-   "ci": [
-    25.872,
-    28.161
-   ],
-   "cv": 0.03694296141101368,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "count(*)",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    15.551,
-    15.338,
     15.935,
-    15.534,
-    15.818
+    16.376,
+    16.044,
+    15.9,
+    15.949
    ],
-   "median": 15.551,
+   "median": 15.949,
    "ci": [
-    15.338,
-    15.935
+    15.9,
+    16.376
    ],
-   "cv": 0.015301761896000132,
+   "cv": 0.012145098355809309,
    "flagged": false,
    "attempts": 3
   },
   {
-   "name": "filtered count",
-   "system": "postgresql",
-   "phase": "cold",
-   "unit": "ms",
-   "times": [
-    22.775,
-    20.26,
-    23.308,
-    24.013,
-    21.687
-   ],
-   "median": 22.775,
-   "ci": [
-    20.26,
-    24.013
-   ],
-   "cv": 0.06564100129224683,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "filtered count",
-   "system": "postgresql",
+   "name": "group by (1000 groups)",
+   "system": "nucleus",
    "phase": "warm",
    "unit": "ms",
    "times": [
-    16.279,
-    16.508,
+    12.575,
+    12.606,
+    12.456,
+    13.429,
+    12.513
+   ],
+   "median": 12.575,
+   "ci": [
+    12.456,
+    13.429
+   ],
+   "cv": 0.03168121218641597,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "sort",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    71.691,
+    69.001,
+    75.178,
+    70.99,
+    73.269
+   ],
+   "median": 71.691,
+   "ci": [
+    69.001,
+    75.178
+   ],
+   "cv": 0.03242443746244958,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "sort",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    66.342,
+    63.277,
+    63.824,
+    64.459,
+    77.449
+   ],
+   "median": 64.459,
+   "ci": [
+    63.277,
+    77.449
+   ],
+   "cv": 0.08820548582811337,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "self-join",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    67.803,
+    72.977,
+    69.297,
+    70.24,
+    71.064
+   ],
+   "median": 70.24,
+   "ci": [
+    67.803,
+    72.977
+   ],
+   "cv": 0.027547917934503188,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "self-join",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    59.943,
+    61.911,
+    60.284,
+    61.392,
+    60.574
+   ],
+   "median": 60.574,
+   "ci": [
+    59.943,
+    61.911
+   ],
+   "cv": 0.013343168355048006,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "point reads (1000 by key)",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    26.606,
+    26.187,
+    26.406,
+    26.636,
+    27.017
+   ],
+   "median": 26.606,
+   "ci": [
+    26.187,
+    27.017
+   ],
+   "cv": 0.011585570186118974,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "point reads (1000 by key)",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    23.722,
+    23.957,
+    24.248,
+    24.215,
+    24.178
+   ],
+   "median": 24.178,
+   "ci": [
+    23.722,
+    24.248
+   ],
+   "cv": 0.009247133997495731,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "update 25%",
+   "system": "nucleus",
+   "phase": "write",
+   "unit": "ms",
+   "times": [
+    460.638,
+    459.773,
+    463.263,
+    467.638,
+    473.69
+   ],
+   "median": 463.263,
+   "ci": [
+    459.773,
+    473.69
+   ],
+   "cv": 0.01234643951082103,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "delete 10%",
+   "system": "nucleus",
+   "phase": "write",
+   "unit": "ms",
+   "times": [
+    62.857,
+    62.577,
+    62.203,
+    62.323,
+    63.292
+   ],
+   "median": 62.577,
+   "ci": [
+    62.203,
+    63.292
+   ],
+   "cv": 0.006989824304583049,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "count after writes",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    9.271,
+    9.316,
+    9.076,
+    9.143,
+    9.374
+   ],
+   "median": 9.271,
+   "ci": [
+    9.076,
+    9.374
+   ],
+   "cv": 0.013361613292067726,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "load (INSERT \u2026 SELECT)",
+   "system": "nucleus (lsm)",
+   "phase": "write",
+   "unit": "ms",
+   "times": [
+    808.16,
+    809.32,
+    803.635,
+    822.351,
+    801.333
+   ],
+   "median": 808.16,
+   "ci": [
+    801.333,
+    822.351
+   ],
+   "cv": 0.010092192943173846,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "count(*)",
+   "system": "nucleus (lsm)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    16.467,
+    16.308,
+    17.292,
+    16.94,
+    16.056
+   ],
+   "median": 16.467,
+   "ci": [
+    16.056,
+    17.292
+   ],
+   "cv": 0.029985452410935864,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "count(*)",
+   "system": "nucleus (lsm)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    6.634,
+    6.534,
+    6.24,
+    6.425,
+    6.318
+   ],
+   "median": 6.425,
+   "ci": [
+    6.24,
+    6.634
+   ],
+   "cv": 0.024724232521549247,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "filtered count",
+   "system": "nucleus (lsm)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    24.255,
+    24.373,
+    24.882,
+    26.607,
+    24.342
+   ],
+   "median": 24.373,
+   "ci": [
+    24.255,
+    26.607
+   ],
+   "cv": 0.03976480240210596,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "filtered count",
+   "system": "nucleus (lsm)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    8.402,
+    8.888,
+    8.846,
+    10.171,
+    8.179
+   ],
+   "median": 8.846,
+   "ci": [
+    8.179,
+    10.171
+   ],
+   "cv": 0.086812005761921,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "sum",
+   "system": "nucleus (lsm)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    18.063,
+    17.925,
+    18.405,
+    17.761,
+    17.999
+   ],
+   "median": 17.999,
+   "ci": [
+    17.761,
+    18.405
+   ],
+   "cv": 0.013184720224263658,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "sum",
+   "system": "nucleus (lsm)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    7.902,
+    8.122,
+    8.031,
+    7.623,
+    7.764
+   ],
+   "median": 7.902,
+   "ci": [
+    7.623,
+    8.122
+   ],
+   "cv": 0.02543288552091362,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "group by (1000 groups)",
+   "system": "nucleus (lsm)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    22.946,
+    22.667,
+    24.117,
+    23.036,
+    22.625
+   ],
+   "median": 22.946,
+   "ci": [
+    22.625,
+    24.117
+   ],
+   "cv": 0.02629333531276511,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "group by (1000 groups)",
+   "system": "nucleus (lsm)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    12.64,
+    13.59,
+    12.775,
+    12.866,
+    12.476
+   ],
+   "median": 12.775,
+   "ci": [
+    12.476,
+    13.59
+   ],
+   "cv": 0.03332155375619701,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "sort",
+   "system": "nucleus (lsm)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    74.121,
+    79.669,
+    75.511,
+    81.327,
+    72.385
+   ],
+   "median": 75.511,
+   "ci": [
+    72.385,
+    81.327
+   ],
+   "cv": 0.049219040341876547,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "sort",
+   "system": "nucleus (lsm)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    62.905,
+    77.678,
+    62.786,
+    63.671,
+    65.169
+   ],
+   "median": 63.671,
+   "ci": [
+    62.786,
+    77.678
+   ],
+   "cv": 0.09561187184776641,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "self-join",
+   "system": "nucleus (lsm)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    76.578,
+    77.732,
+    75.714,
+    78.451,
+    84.664
+   ],
+   "median": 77.732,
+   "ci": [
+    75.714,
+    84.664
+   ],
+   "cv": 0.044948055153927614,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "self-join",
+   "system": "nucleus (lsm)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    60.522,
+    59.664,
+    59.34,
+    62.062,
+    66.468
+   ],
+   "median": 60.522,
+   "ci": [
+    59.34,
+    66.468
+   ],
+   "cv": 0.04727043507698279,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "point reads (1000 by key)",
+   "system": "nucleus (lsm)",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    27.578,
+    27.673000000000002,
+    27.266000000000002,
+    27.493,
+    27.599
+   ],
+   "median": 27.578,
+   "ci": [
+    27.266000000000002,
+    27.673000000000002
+   ],
+   "cv": 0.005694341849454551,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "point reads (1000 by key)",
+   "system": "nucleus (lsm)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    24.815,
+    24.85,
+    24.363,
+    24.817,
+    24.664
+   ],
+   "median": 24.815,
+   "ci": [
+    24.363,
+    24.85
+   ],
+   "cv": 0.008203723492161684,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "update 25%",
+   "system": "nucleus (lsm)",
+   "phase": "write",
+   "unit": "ms",
+   "times": [
+    576.883,
+    575.675,
+    579.716,
+    573.201,
+    576.97
+   ],
+   "median": 576.883,
+   "ci": [
+    573.201,
+    579.716
+   ],
+   "cv": 0.004093311832754779,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "delete 10%",
+   "system": "nucleus (lsm)",
+   "phase": "write",
+   "unit": "ms",
+   "times": [
+    97.932,
+    96.159,
+    97.77,
+    96.79,
+    99.474
+   ],
+   "median": 97.77,
+   "ci": [
+    96.159,
+    99.474
+   ],
+   "cv": 0.012937036888678971,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "count after writes",
+   "system": "nucleus (lsm)",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    16.601,
     16.589,
-    16.079,
-    15.426
+    16.415,
+    16.236,
+    16.183
    ],
-   "median": 16.279,
+   "median": 16.415,
    "ci": [
-    15.426,
-    16.589
+    16.183,
+    16.601
    ],
-   "cv": 0.02871951380905828,
+   "cv": 0.011812948684455992,
    "flagged": false,
    "attempts": 3
   },
   {
-   "name": "sum",
+   "name": "load (INSERT \u2026 SELECT)",
    "system": "postgresql",
-   "phase": "cold",
+   "phase": "write",
    "unit": "ms",
    "times": [
-    21.797,
-    21.247,
-    23.442,
-    22.374,
-    21.578
+    1752.305,
+    991.817,
+    1643.19,
+    987.964,
+    1710.593
    ],
-   "median": 21.797,
+   "median": 1643.19,
    "ci": [
-    21.247,
-    23.442
+    987.964,
+    1752.305
    ],
-   "cv": 0.03899356337621023,
-   "flagged": false,
-   "attempts": 3
-  },
-  {
-   "name": "sum",
-   "system": "postgresql",
-   "phase": "warm",
-   "unit": "ms",
-   "times": [
-    15.178,
-    15.683,
-    21.215,
-    15.569,
-    15.917
-   ],
-   "median": 15.683,
-   "ci": [
-    15.178,
-    21.215
-   ],
-   "cv": 0.15145517863466929,
+   "cv": 0.2766033828040236,
    "flagged": true,
    "attempts": 3
   },
   {
+   "name": "count(*)",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    26.966,
+    29.138,
+    29.123,
+    28.469,
+    27.253
+   ],
+   "median": 28.469,
+   "ci": [
+    26.966,
+    29.138
+   ],
+   "cv": 0.03645001774726797,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "count(*)",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    16.006,
+    16.012,
+    15.762,
+    16.0,
+    15.711
+   ],
+   "median": 16.0,
+   "ci": [
+    15.711,
+    16.012
+   ],
+   "cv": 0.009357596984122222,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "filtered count",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    23.089,
+    22.173,
+    22.711,
+    22.903,
+    22.113
+   ],
+   "median": 22.711,
+   "ci": [
+    22.113,
+    23.089
+   ],
+   "cv": 0.019323588368077776,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "filtered count",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    16.598,
+    16.91,
+    16.593,
+    16.613,
+    16.279
+   ],
+   "median": 16.598,
+   "ci": [
+    16.279,
+    16.91
+   ],
+   "cv": 0.013449624230552163,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "sum",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    21.228,
+    21.159,
+    22.386,
+    21.38,
+    20.527
+   ],
+   "median": 21.228,
+   "ci": [
+    20.527,
+    22.386
+   ],
+   "cv": 0.03145745249212911,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
+   "name": "sum",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    15.741,
+    15.735,
+    16.453,
+    16.194,
+    15.772
+   ],
+   "median": 15.772,
+   "ci": [
+    15.735,
+    16.453
+   ],
+   "cv": 0.020517256266292895,
+   "flagged": false,
+   "attempts": 3
+  },
+  {
    "name": "group by (1000 groups)",
    "system": "postgresql",
    "phase": "cold",
    "unit": "ms",
    "times": [
-    42.189,
-    39.095,
-    40.015,
-    37.141,
-    39.671
+    37.274,
+    38.319,
+    38.16,
+    39.094,
+    40.075
    ],
-   "median": 39.671,
+   "median": 38.319,
    "ci": [
-    37.141,
-    42.189
+    37.274,
+    40.075
    ],
-   "cv": 0.04581204858449546,
+   "cv": 0.027333999390335588,
    "flagged": false,
    "attempts": 3
   },
@@ -1066,18 +1066,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    33.169,
-    31.385,
-    33.099,
-    30.879,
-    33.023
+    31.721,
+    32.622,
+    32.028,
+    31.94,
+    31.76
    ],
-   "median": 33.023,
+   "median": 31.94,
    "ci": [
-    30.879,
-    33.169
+    31.721,
+    32.622
    ],
-   "cv": 0.03380467298730633,
+   "cv": 0.011323916792822216,
    "flagged": false,
    "attempts": 3
   },
@@ -1087,18 +1087,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    142.809,
-    142.217,
-    142.186,
-    141.639,
-    141.587
+    142.082,
+    139.682,
+    143.133,
+    144.017,
+    141.312
    ],
-   "median": 142.186,
+   "median": 142.082,
    "ci": [
-    141.587,
-    142.809
+    139.682,
+    144.017
    ],
-   "cv": 0.003516645310456355,
+   "cv": 0.011777540706437061,
    "flagged": false,
    "attempts": 3
   },
@@ -1108,18 +1108,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    125.975,
-    127.355,
-    128.674,
-    127.586,
-    126.295
+    129.024,
+    128.024,
+    130.388,
+    127.013,
+    127.683
    ],
-   "median": 127.355,
+   "median": 128.024,
    "ci": [
-    125.975,
-    128.674
+    127.013,
+    130.388
    ],
-   "cv": 0.008489463749198452,
+   "cv": 0.010239601005624493,
    "flagged": false,
    "attempts": 3
   },
@@ -1129,18 +1129,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    118.92,
-    129.091,
-    129.065,
-    124.361,
-    117.871
+    123.083,
+    118.275,
+    121.784,
+    127.631,
+    125.312
    ],
-   "median": 124.361,
+   "median": 123.083,
    "ci": [
-    117.871,
-    129.091
+    118.275,
+    127.631
    ],
-   "cv": 0.043285344003139783,
+   "cv": 0.028798734707980275,
    "flagged": false,
    "attempts": 3
   },
@@ -1150,18 +1150,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    115.841,
-    112.318,
-    120.607,
-    110.694,
-    112.693
+    108.702,
+    114.345,
+    107.937,
+    112.21,
+    113.858
    ],
-   "median": 112.693,
+   "median": 112.21,
    "ci": [
-    110.694,
-    120.607
+    107.937,
+    114.345
    ],
-   "cv": 0.034288897010823216,
+   "cv": 0.026414674025700954,
    "flagged": false,
    "attempts": 3
   },
@@ -1171,18 +1171,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    28.651,
-    30.105,
-    30.449,
-    30.243,
-    30.014
+    30.013,
+    30.5,
+    31.343,
+    30.443,
+    31.255
    ],
-   "median": 30.105,
+   "median": 30.5,
    "ci": [
-    28.651,
-    30.449
+    30.013,
+    31.343
    ],
-   "cv": 0.02385401824238234,
+   "cv": 0.018555309561871645,
    "flagged": false,
    "attempts": 3
   },
@@ -1192,18 +1192,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    23.231,
-    23.113,
-    22.952,
-    22.665,
-    22.492
+    23.047,
+    23.976,
+    23.08,
+    23.079,
+    23.124
    ],
-   "median": 22.952,
+   "median": 23.08,
    "ci": [
-    22.492,
-    23.231
+    23.047,
+    23.976
    ],
-   "cv": 0.013445109886564706,
+   "cv": 0.01721850261575247,
    "flagged": false,
    "attempts": 3
   },
@@ -1213,18 +1213,18 @@
    "phase": "write",
    "unit": "ms",
    "times": [
-    1590.524,
-    1598.14,
-    1464.719,
-    1554.799,
-    1457.527
+    988.687,
+    893.473,
+    856.397,
+    875.353,
+    1040.828
    ],
-   "median": 1554.799,
+   "median": 893.473,
    "ci": [
-    1457.527,
-    1598.14
+    856.397,
+    1040.828
    ],
-   "cv": 0.04422103299106792,
+   "cv": 0.08569938415413635,
    "flagged": false,
    "attempts": 3
   },
@@ -1234,18 +1234,18 @@
    "phase": "write",
    "unit": "ms",
    "times": [
-    66.775,
-    64.928,
-    66.113,
-    66.554,
+    64.983,
+    66.05,
+    66.159,
+    65.748,
+    64.544
+   ],
+   "median": 65.748,
+   "ci": [
+    64.544,
     66.159
    ],
-   "median": 66.159,
-   "ci": [
-    64.928,
-    66.775
-   ],
-   "cv": 0.010799868703371981,
+   "cv": 0.010740466769049033,
    "flagged": false,
    "attempts": 3
   },
@@ -1255,18 +1255,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    15.116,
-    15.163,
-    15.169,
-    15.66,
-    15.19
+    15.297,
+    15.816,
+    15.317,
+    14.731,
+    15.248
    ],
-   "median": 15.169,
+   "median": 15.297,
    "ci": [
-    15.116,
-    15.66
+    14.731,
+    15.816
    ],
-   "cv": 0.0147748288517588,
+   "cv": 0.025160686906981356,
    "flagged": false,
    "attempts": 3
   }

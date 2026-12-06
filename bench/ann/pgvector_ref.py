@@ -129,11 +129,15 @@ def copy_binary(path, ids, vecs):
 
 def exact(train, queries, k):
     """Each query's `k` nearest rows (squared L2, ties by row): candidates
-    by a float32 product, then exact in float64."""
+    by a float32 product, then exact in float64.  Queries go 32 at a time:
+    a batch's distances and argpartition's int64 indices are 12 bytes per
+    query and row, so 200 at a time held 6.4 GB beside the server for a
+    million rows (memcap killed ann-sift); 32 hold 1.9 GB, as fast, with
+    the same answers."""
     out = []
     norms = (train * train).sum(axis=1)
-    for b in range(0, len(queries), 200):
-        qs = queries[b:b + 200]
+    for b in range(0, len(queries), 32):
+        qs = queries[b:b + 32]
         d = norms[None, :] - 2.0 * (qs @ train.T)
         cand = np.argpartition(d, k + 32, axis=1)[:, : k + 32]
         for q, c in zip(qs, cand):

@@ -183,7 +183,9 @@ if sys.argv[1] in ("nucleus", "nucleus-docker"):
                 raise SystemExit(f"the server exited ({s.returncode}); is port {port} taken?")
             return s
         def stop(s):
-            s.terminate(); s.wait()
+            # SIGKILL: a stop request (SIGTERM) checkpoints since the server
+            # handles it, and the restart would replay nothing.
+            s.kill(); s.wait()
             running.remove(s)
         # A fresh database each run: made here, removed at the end.
         if os.path.exists(db):
@@ -216,10 +218,10 @@ if sys.argv[1] in ("nucleus", "nucleus-docker"):
             wait_port(port)
             return None
         def stop(s):
-            # SIGTERM, as the process above gets: no shutdown checkpoint.
+            # SIGKILL, as the process above gets: no shutdown checkpoint.
             sh("docker", "exec", NAME, "sh", "-c",
                "pids=$(for p in /proc/[0-9]*; do [ \"$(cat $p/comm 2>/dev/null)\" = nucleus ] && echo ${p#/proc/}; done); "
-               "kill $pids; for p in $pids; do while [ -e /proc/$p ]; do sleep 0.1; done; done")
+               "kill -9 $pids; for p in $pids; do while [ -e /proc/$p ]; do sleep 0.1; done; done")
         cleanup = lambda: subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
     s = start()
     c = connect()

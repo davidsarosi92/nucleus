@@ -4,11 +4,11 @@
  "script": "bench/method.py run browser bench/results/browser.json --runs 5 -- node drivers/js/test/browser.mjs",
  "environment": {
   "method": 2,
-  "at": "2026-11-20T22:05:54+00:00",
+  "at": "2026-12-05T22:04:36+00:00",
   "machine": {
    "arch": "arm64",
-   "os": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
-   "kernel": "25.6.0",
+   "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+   "kernel": "27.2.0",
    "python": "3.13.0",
    "logical_cpus": 10,
    "cpu": "Apple M2 Pro",
@@ -23,7 +23,7 @@
   },
   "disk": {
    "path": ".",
-   "free_bytes": 15455383552,
+   "free_bytes": 52393369600,
    "total_bytes": 494384795648,
    "device": "/dev/disk3s5",
    "solid_state": true,
@@ -31,25 +31,25 @@
    "file_system": "apfs"
   },
   "load_before": [
-   2.74462890625,
-   3.05322265625,
-   2.857421875
+   4.35546875,
+   4.02490234375,
+   3.53662109375
   ],
   "systems": {},
   "data": {},
   "nucleus": {
-   "commit": "18041cf93c0065d9b49688b79a1f59a7073ae31a",
+   "commit": "9842ac24973f38208732a3d34d5572005d0f53a3",
    "dirty": true
   },
   "load_after": [
-   2.9248046875,
-   3.08544921875,
-   2.86962890625
+   3.82763671875,
+   3.92529296875,
+   3.51123046875
   ],
   "quiet": {
    "rounds": 5,
-   "waited_s": 0.0,
-   "other_cores_max": 1.37,
+   "waited_s": 15.1,
+   "other_cores_max": 2.4,
    "over_bound": 0,
    "bound": 2.5
   }
@@ -61,18 +61,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    180,
-    165,
-    165,
-    166,
-    160
+    179,
+    173,
+    176,
+    173,
+    174
    ],
-   "median": 165,
+   "median": 174,
    "ci": [
-    160,
-    180
+    173,
+    179
    ],
-   "cv": 0.04503552774405909,
+   "cv": 0.01456862718169367,
    "flagged": false,
    "attempts": 1
   },
@@ -82,18 +82,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    112,
-    115,
-    113,
-    111,
-    117
+    116,
+    121,
+    120,
+    121,
+    118
    ],
-   "median": 113,
+   "median": 120,
    "ci": [
-    111,
-    117
+    116,
+    121
    ],
-   "cv": 0.02119999045562024,
+   "cv": 0.01818748606432785,
    "flagged": false,
    "attempts": 1
   },
@@ -103,18 +103,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    62,
-    63,
-    62,
-    62,
-    65
+    68,
+    70,
+    69,
+    66,
+    68
    ],
-   "median": 62,
+   "median": 68,
    "ci": [
-    62,
-    65
+    66,
+    70
    ],
-   "cv": 0.020761791099371495,
+   "cv": 0.02174838266010458,
    "flagged": false,
    "attempts": 1
   },
@@ -124,18 +124,18 @@
    "phase": "warm",
    "unit": "ms",
    "times": [
-    62,
     69,
-    65,
-    66,
+    69,
+    69,
+    71,
     69
    ],
-   "median": 66,
+   "median": 69,
    "ci": [
-    62,
-    69
+    69,
+    71
    ],
-   "cv": 0.044555532337621225,
+   "cv": 0.012887999870315789,
    "flagged": false,
    "attempts": 1
   },
@@ -145,18 +145,18 @@
    "phase": "cold",
    "unit": "ms",
    "times": [
-    123,
-    127,
-    124,
-    128,
-    127
+    133,
+    143,
+    138,
+    135,
+    133
    ],
-   "median": 127,
+   "median": 135,
    "ci": [
-    123,
-    128
+    133,
+    143
    ],
-   "cv": 0.017233293631700158,
+   "cv": 0.030931118929221384,
    "flagged": false,
    "attempts": 1
   }
