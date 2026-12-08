@@ -35,7 +35,9 @@ MIT = ("crates/client/", "crates/wire/", "crates/crypto/", "drivers/", "examples
 AGPL_UNDER_MIT = ("drivers/js/wasm/",)
 
 LINE = {  # comment syntax for a header line, by extension
-    **dict.fromkeys(["rs", "ts", "js", "mjs", "java", "kt", "kts", "swift", "proto"], "// {}"),
+    # (Not .proto: the gRPC module's is its model's output, byte for byte —
+    # a test says so — and REUSE.toml covers it.)
+    **dict.fromkeys(["rs", "ts", "js", "mjs", "java", "kt", "kts", "swift"], "// {}"),
     **dict.fromkeys(["c", "h", "cpp"], "/* {} */"),
     **dict.fromkeys(["py", "sh", "ps1", "pro"], "# {}"),
 }
