@@ -17,10 +17,13 @@ sign — this version: each new one (CLA.md §9) is asked for again.  The
 repository's owner and bots sign nothing; nor does an AI
 assistant named as a co-author (its user is the author, PROVENANCE.md).
 
-Run by `.github/workflows/cla.yml` on `pull_request_target` and
+Run by `.github/workflows/cla.yml` on `workflow_run` (once `CLA
+trigger`, which a pull request runs with no rights, has run) and on
 `issue_comment`: on the default branch's code, never the pull request's —
-it reads the pull request through GitHub's API only.  Standard library
-only.
+it reads the pull request through GitHub's API only, so a pull request
+cannot set its own `cla` status.  (Not `pull_request_target`: GitHub
+blocks it by default in public repositories since 2026-12-02.)  Standard
+library only.
 """
 
 import base64
@@ -31,6 +34,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 VERSION = "1.0"
@@ -285,13 +289,30 @@ def check(number):
     print(f"cla: #{number}: {'signed' if done else f'missing {missing}, unknown {unknown}'}")
 
 
+def pull_requests(run):
+    """The open pull requests a `CLA trigger` run was for: the event
+    names them for a branch of this repository; for a fork's, they are
+    found by its owner and branch, then its head commit."""
+    named = [p["number"] for p in run.get("pull_requests") or []]
+    if named:
+        return named
+    head = run.get("head_repository") or {}
+    owner = (head.get("owner") or {}).get("login")
+    if not owner or not run.get("head_branch"):
+        return []
+    q = urllib.parse.quote(f"{owner}:{run['head_branch']}", safe=":")
+    got = call("GET", f"/repos/{repo()}/pulls?state=open&head={q}")
+    return [p["number"] for p in got if p["head"]["sha"] == run["head_sha"]]
+
+
 def event():
     name = os.environ["GITHUB_EVENT_NAME"]
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
         e = json.load(f)
-    if name == "pull_request_target":
-        if e["action"] != "closed":
-            check(e["pull_request"]["number"])
+    if name == "workflow_run":
+        run = e["workflow_run"]
+        for number in pull_requests(run):
+            check(number)
         return
     if name == "issue_comment":
         if "pull_request" not in e["issue"] or e["action"] != "created":

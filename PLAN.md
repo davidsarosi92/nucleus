@@ -19894,7 +19894,10 @@ them.
   terms that `CONTRIBUTING.md` held (agreed to by submitting, with
   `Signed-off-by`).  Signed by a pull-request comment;
   `scripts/cla.py` (standard library only; `.github/workflows/cla.yml`,
-  on the default branch's code, never the pull request's) keeps the
+  on `workflow_run` after a rightless `CLA trigger` run and on comments,
+  on the default branch's code, never the pull request's — not
+  `pull_request_target`, which GitHub blocks by default in public
+  repositories since 2026-12-02, as the first trial showed) keeps the
   signatures by account number on the `cla-signatures` branch, sets the
   head commit's `cla` status and one comment saying who is still to
   sign — commit authors, `Co-authored-by:` co-authors and the pull

@@ -1,0 +1,18 @@
+name: CLA trigger
+
+# A pull request's part of the CLA check (CLA.md): this run, with no
+# rights and nothing of the pull request's executed, is what starts the
+# check itself — `CLA` (cla.yml), on `workflow_run`, on the default
+# branch's code with the rights to set the `cla` status.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "the CLA check runs next, as the CLA workflow"

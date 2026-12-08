@@ -1,12 +1,16 @@
 name: CLA
 
 # The contributor licence agreement's check (CLA.md, scripts/cla.py):
-# each pull request's authors sign once, by a comment.  Runs the default
-# branch's code only — the pull request's is never checked out — and
-# reads the pull request through GitHub's API.
+# each pull request's authors sign once, by a comment.  Started by a
+# pull request through `CLA trigger` (cla-trigger.yml, run with no
+# rights), and by comments; runs the default branch's code only — the
+# pull request's is never checked out — and reads the pull request
+# through GitHub's API.  (Not `pull_request_target`: GitHub blocks it by
+# default in public repositories since 2026-12-02.)
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: ["CLA trigger"]
+    types: [completed]
   issue_comment:
     types: [created]
 
@@ -15,14 +19,16 @@ permissions:
   pull-requests: write
   issues: write         # the pull request's comment
   statuses: write       # the head commit's `cla` status
+  actions: read
 
 concurrency:
   group: cla
   cancel-in-progress: false
 
 jobs:
-  cla:
-    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+  # (Not named `cla`: that is the status it sets on the pull request.)
+  check:
+    if: github.event_name == 'workflow_run' || github.event.issue.pull_request
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
