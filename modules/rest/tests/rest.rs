@@ -667,6 +667,21 @@ impl Events {
         }
     }
 
+    /// Reads on until `n` comments in all have come, no event among them.
+    fn comments_until(&mut self, n: usize) {
+        while self.comments < n {
+            while let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") {
+                let block = String::from_utf8(self.buf[..end].to_vec()).unwrap();
+                self.buf.drain(..end + 2);
+                assert!(block.starts_with(':'), "an event: {block}");
+                self.comments += 1;
+            }
+            if self.comments < n {
+                assert!(self.fill(), "the stream ended");
+            }
+        }
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.head.lines().find_map(|l| {
             let (k, v) = l.split_once(':')?;
@@ -722,7 +737,10 @@ fn a_resources_changes_stream_as_server_sent_events() {
     ts = e.id.unwrap();
     c.execute("INSERT INTO posts (id, title) VALUES (20, 'out')", &[])
         .unwrap();
-    std::thread::sleep(Duration::from_millis(350));
+    // (Read until two heartbeats came, not for a while: a slow machine's
+    // timers gave one in 350 ms.)
+    let seen = s.comments;
+    s.comments_until(seen + 2);
     c.execute("UPDATE posts SET title = 'A' WHERE id = 10", &[])
         .unwrap();
     let e = s.next().unwrap();

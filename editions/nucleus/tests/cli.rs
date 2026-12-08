@@ -2745,9 +2745,13 @@ fn a_cluster_seen_whole_and_by_its_checks() {
     assert!(dir.join("a.forked-1").join("data").exists());
     let log = std::fs::read_to_string(dir.join("a3.log")).unwrap_or_default();
     assert!(log.contains("set aside in"), "{log}");
-    // Seeded from the new primary: what it made after the old one left.
-    let (_, out) = nucleus(&["sql", "-h", &a, "-c", "SELECT count(*) FROM after"], "");
-    assert!(out.lines().any(|l| l.trim() == "0"), "{out}");
+    // Seeded from the new primary: what it made after the old one left —
+    // once the seed is in (following, it may still be taking it: a
+    // replica lags, and a slow machine showed it before the table).
+    until("the new primary's table on the rejoined", &|| {
+        let (_, out) = nucleus(&["sql", "-h", &a, "-c", "SELECT count(*) FROM after"], "");
+        out.lines().any(|l| l.trim() == "0")
+    });
     let (_, out) = nucleus(&["cluster", "status", "-h", &a], "");
     assert!(out.ends_with("taking writes: b\n"), "{out}");
     drop(_replica);
