@@ -11091,7 +11091,12 @@ with `--peer-tls-ca`, see "Members over TLS"):
     few members (four members or more) kept those few from voting, and
     nobody was elected until the partition healed (Raft's CheckQuorum
     steps such a leader down). So a lease lost to a short break comes
-    back after the wait, or a replica is elected meanwhile. Waiting, it
+    back after the wait, or a replica is elected meanwhile. A primary
+    that has not held its lease yet — just promoted by hand, elected, or
+    started — asks for a lease's time before it waits: one round
+    answered late, on a loaded machine, is not a primary cut off, and a
+    new primary that went quiet after it lost to a replica elected
+    meanwhile (gh #33). Waiting, it
     may vote — and, as every member, only for a candidate whose last
     commit is at least its own: a chaos seed elected a replica lacking
     commits the other replica had answered for, by the vote of a

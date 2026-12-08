@@ -695,6 +695,14 @@ impl Member {
         // would keep those few from electing another (Raft's CheckQuorum
         // steps such a leader down).
         let mut quiet_until: Option<Instant> = None;
+        // A primary that has not held its lease yet (just promoted or
+        // elected, or started) asks for a lease's time before it goes
+        // quiet: one round answered late, on a loaded machine, is not a
+        // primary cut off (gh #33: it went quiet after one slow round, and
+        // a replica that heard it no more was elected instead).  One that
+        // held it and lost it goes quiet at once, as R7 has it.  Since
+        // when it has asked so (`None`: not asking now).
+        let mut asking_since: Option<Instant> = None;
         while !self.stopping.load(Ordering::Acquire) {
             let stalled = lock(&self.stalled_until).take();
             if let Some(until) = stalled {
@@ -730,6 +738,7 @@ impl Member {
                 if stepped_down || quiet_until.is_some_and(|t| round < t) {
                     self.leased.store(false, Ordering::Release);
                     db.engine().set_replica(true);
+                    asking_since = None;
                 } else {
                     let epoch = replication::epochs(&db)
                         .ok()
@@ -748,8 +757,18 @@ impl Member {
                         held_since = Some(round);
                     }
                     let holds = held_since.is_some_and(|t| t.elapsed() < lease);
-                    quiet_until = (!granted && !holds)
-                        .then(|| Instant::now() + 2 * lease + lease.mul_f64(jitter.unit()));
+                    let asking = if granted || holds {
+                        asking_since = None;
+                        Duration::ZERO
+                    } else if held_since.is_some() {
+                        lease
+                    } else {
+                        asking_since.get_or_insert(round).elapsed()
+                    };
+                    quiet_until = (!granted && !holds && asking >= lease).then(|| {
+                        asking_since = None;
+                        Instant::now() + 2 * lease + lease.mul_f64(jitter.unit())
+                    });
                     if holds != self.leased.load(Ordering::Acquire) {
                         crate::log!(
                             "nucleus: cluster: {} {} its lease (epoch {epoch})",

@@ -19903,3 +19903,12 @@ them.
   sign — commit authors, `Co-authored-by:` co-authors and the pull
   request's opener.  `contributor-assistant/github-action` was not
   taken: archived, and on Node 20.
+- **2026-12-08** — gh #33, part 1: a primary that has not held its
+  lease yet (promoted by hand, elected, started) went quiet for two
+  leases after one round answered late (§M17.5 R7), and on a loaded
+  machine a replica that heard it no more was elected instead
+  (`a_primary_without_its_lease_lets_its_replicas_go`, eight at a time:
+  12 of 160 runs).  It now asks for a lease's time before it goes quiet;
+  one that held its lease and lost it goes quiet at once, as before.
+  0 of 160 runs; the chaos tests over 20 seeds each pass.  Part 2 (a
+  replica past the fork on CI) has not come back since 6f8bd12.
