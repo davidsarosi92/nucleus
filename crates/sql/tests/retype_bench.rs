@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The online type change's measurement (PLAN.md §M14.18 O5;
 //! docs/benchmarks.md "Changing a column's type"), on real files — not run
 //! by default:

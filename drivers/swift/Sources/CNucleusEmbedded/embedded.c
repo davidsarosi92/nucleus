@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Dávid Sárosi */
+/* SPDX-License-Identifier: MIT */
+
 /* nc_connect_io over the embedded edition's session (nucleus_embedded.h). */
 #include <stdio.h>
 

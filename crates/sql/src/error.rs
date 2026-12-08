@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! SQL errors, with PostgreSQL's SQLSTATE codes so clients understand them.
 
 use std::fmt;

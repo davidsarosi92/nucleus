@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What nucleus's AWS modules share (PLAN.md §M14.30 K3; taken out of
 //! `nucleus-s3`, §M14.18 O3b): requests signed with AWS Signature
 //! Version 4 for any service, and the credentials, region and endpoints

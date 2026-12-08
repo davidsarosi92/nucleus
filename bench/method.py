@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """The method every published number goes through (PLAN.md §M14.31 P1).
 
 A benchmark measures through this module, and its numbers carry:

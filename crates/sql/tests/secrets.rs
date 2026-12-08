@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Secrets (PLAN.md §M14.22 E2a): sealed under a key kept apart from the
 //! data, never shown, used by those granted `USAGE`.
 

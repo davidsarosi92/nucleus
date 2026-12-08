@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // A live query (nucleus PLAN.md §M16.6, DOCS.md §8.47): its result kept on
 // this side as the commits change it.
 

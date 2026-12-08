@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The GraphQL schema of a database, made from its catalog (PLAN.md
 //! §M16.6b G1): an object type per table, its columns as fields, its
 //! foreign keys as relations both ways; a root field per table, and one

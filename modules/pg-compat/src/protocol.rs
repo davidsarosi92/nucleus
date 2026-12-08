@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The front end: PostgreSQL's protocol (version 3), one connection at a
 //! time (`nucleus server --pg-compat`).
 

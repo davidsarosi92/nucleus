@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Large values stored out of line (PLAN.md §M14.26): read back whole,
 //! kept when an update leaves them, removed with their row, moved with a
 //! changed primary key, and checked by the consistency check.

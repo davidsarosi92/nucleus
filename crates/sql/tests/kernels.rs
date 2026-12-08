@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Every batch kernel (PLAN.md §M14.20 V3), at every CPU level this
 //! machine has, against its scalar reference — on random columns with the
 //! edge values mixed in (the extremes of the integers; `NaN`, `-0`, the

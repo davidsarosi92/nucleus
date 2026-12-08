@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The `ALTER` a migration needs (PLAN.md §M14.16 M3): `ALTER TABLE …
 //! RENAME TO`, `RENAME COLUMN`, `RENAME CONSTRAINT`, `DROP COLUMN`,
 //! `ALTER COLUMN … SET / DROP DEFAULT`, `SET / DROP NOT NULL`, and

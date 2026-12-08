@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A cluster's members (PLAN.md §M17.5 R4c): automatic failover.
 //!
 //! The members — a primary, its replicas and a witness (a member without

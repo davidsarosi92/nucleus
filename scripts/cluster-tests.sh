@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # The drivers against a cluster (PLAN.md §M17.5 R5): for each language a
 # primary and two replicas of their own (`--cluster`, lease 1 s), the
 # primary named first in NUCLEUS_CLUSTER, its process in

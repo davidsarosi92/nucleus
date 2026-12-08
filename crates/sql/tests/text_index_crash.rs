@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Text indexes under crashes and concurrent sessions (PLAN.md principle
 //! 5, §M14.21 T4).  Crashes: writes to a table with a text index —
 //! inserts, texts changed or set `NULL`, deletes, rollbacks — and the

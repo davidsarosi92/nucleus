@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The log decoded into commits (PLAN.md §M17.5 R1): under random work —
 //! small and spilling transactions, savepoints rolled back, aborts,
 //! deletes, the vacuum, checkpoints, a restart — the commits read from

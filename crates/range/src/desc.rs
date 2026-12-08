@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A range's descriptor and where it is kept (PLAN.md §M18, D26).
 //!
 //! Descriptors are keys of the database itself (principle 8), each keyed

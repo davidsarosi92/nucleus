@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus branch <dir> create|list|drop|reset` (PLAN.md §M14.13 B3,
 //! B4): a local database's branches — a copy of it in constant time and
 //! space, writable on its own.  A server's are made by SQL (`CREATE

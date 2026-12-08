@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Tokenizes texts as `bench/embed/tokens.py` compares them with
 //! Hugging Face's `tokenizers`: `tokenize TOKENIZER.json < texts.jsonl`,
 //! one JSON string a line in, its ids as a JSON array a line out.

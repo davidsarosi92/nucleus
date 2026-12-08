@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Task queues (PLAN.md §M16.5 S5): tasks taken under a lease, finished
 //! in the transaction of their work, retried with backoff, and past
 //! their attempts moved to a dead-letter stream.

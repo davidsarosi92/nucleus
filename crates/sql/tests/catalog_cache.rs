@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A session's catalog cache (§M14.20 W8): kept while no commit writes the
 //! catalog, never shown to a snapshot that reads the catalog otherwise.
 

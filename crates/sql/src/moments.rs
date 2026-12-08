@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Moments (PLAN.md §M14.27 S2): `var_samp` / `variance`, `var_pop`,
 //! `stddev_samp` / `stddev`, `stddev_pop` (PostgreSQL's), `skewness` and
 //! `kurtosis` (DuckDB's, sample-corrected).

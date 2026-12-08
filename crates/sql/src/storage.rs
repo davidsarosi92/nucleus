@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Table storage as a module (PLAN.md §M14.20 V6, principle 12): how a
 //! table's rows are kept is one implementation of [`TableStorage`] among
 //! those registered — `row` built in (a row's values encoded together

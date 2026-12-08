@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `json`'s operators, functions, table functions and aggregates (PLAN.md
 //! §M14.15 J2): PostgreSQL's, under `json_*` names with the `jsonb_*`
 //! ones accepted beside them.  What they do is in [`super::ops`].

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! Sync between a device and a server (PLAN.md §M16.7, DOCS §8.48).
 //!
 //! The device is a nucleus of its own — embedded in the application, or

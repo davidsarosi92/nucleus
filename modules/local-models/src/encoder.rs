@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A BERT-family encoder's forward pass (PLAN.md §M14.22 E3b): BERT and
 //! XLM-RoBERTa — bge, e5, MiniLM, GTE — from their `config.json` and
 //! safetensors, on nucleus's kernels (`ext::kernels`).

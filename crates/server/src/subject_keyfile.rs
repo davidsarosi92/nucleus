@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Subjects' keys in a file of their own (PLAN.md §M14.24 R6): `nucleus
 //! server --subject-keys FILE`, by default `<dir>.subject-keys` beside the
 //! data directory.  Made when the first backup of subjects (or the first

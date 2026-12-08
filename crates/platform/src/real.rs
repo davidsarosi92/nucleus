@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The operating system as a [`Platform`].
 //!
 //! Built on `std` only, which already does the right thing per OS:

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """TPC-H and ClickBench step by step, for comparing two builds of nucleus
 (PLAN.md §M14.20 V14), by §M14.31 P1's method: how each step of a change
 is measured.

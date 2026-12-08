@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! BM25 (PLAN.md §M14.21 T5): how well a text matches a query, given the
 //! statistics of the rows searched — Lucene's `BM25Similarity` (since 8.0:
 //! no `k1 + 1` factor; its IDF, never negative) over exact lengths, where

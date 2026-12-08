@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `CREATE MODEL … USING local` end to end, on a tiny BERT made here
 //! (eight wide, one layer, random weights — no download): from a
 //! directory and from a hub on loopback that answers as Hugging Face's

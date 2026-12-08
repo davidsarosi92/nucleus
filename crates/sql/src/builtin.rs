@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The built-in module: every built-in scalar function, aggregate and table
 //! function, the `public` and `nc_catalog` schemas and the `nc_catalog`
 //! views — registered through the extension API ([`crate::ext`]) like any

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A node of ranges (PLAN.md §M20 C1): what a server runs, and what the
 //! simulator drives.
 //!

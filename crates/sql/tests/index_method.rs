@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Index access methods as modules (PLAN.md §M14.12 V4b): a module adds a
 //! method through the extension API, `CREATE INDEX … USING method (col
 //! opclass) WITH (…)` names it, and the index is kept on every write —

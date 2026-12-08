@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Store tests: WAL replay, checkpoints, torn logs, poisoning, and a crash
 //! at every I/O point of a workload of batches and checkpoints — the odd
 //! seeds' with the data file encrypted (PLAN.md §M14.30 K2b).

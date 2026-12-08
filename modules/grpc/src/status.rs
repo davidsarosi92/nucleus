@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A call's status: gRPC's codes, chosen by the SQLSTATE of what failed.
 
 use nucleus_web::Reply;

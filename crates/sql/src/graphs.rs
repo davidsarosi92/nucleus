@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Property graphs (SQL/PGQ, PLAN.md §M14.34 G4): `CREATE PROPERTY GRAPH`
 //! over tables, and `GRAPH_TABLE (g MATCH … COLUMNS (…))` rewritten into
 //! the query over those tables that means the same.

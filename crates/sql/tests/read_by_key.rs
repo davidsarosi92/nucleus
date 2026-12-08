@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A read by key run as its shape, the key a parameter, one plan for every
 //! key (PLAN.md §M14.33 R2, `src/shape.rs`): every answer as the literal
 //! read's, and where the rule does not apply, the statement as before.

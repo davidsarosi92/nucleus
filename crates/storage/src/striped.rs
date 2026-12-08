@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A reader/writer lock whose readers write no line other threads' readers
 //! write: a lock a stripe, a reader taking its thread's stripe's, a writer
 //! every stripe's.

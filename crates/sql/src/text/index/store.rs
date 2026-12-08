@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A text index's storage on the KV (PLAN.md §M14.21 T4): model (C), as
 //! the HNSW index's (§M14.12 V4) — but exact in every snapshot.
 //!

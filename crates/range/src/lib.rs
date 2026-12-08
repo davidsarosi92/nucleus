@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The keyspace cut into ranges (PLAN.md §M18, D26).
 //!
 //! A range is a span of keys and its [`Descriptor`]; on one node ranges

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Pager tests: format, validation, the copy-on-write rule, the free list,
 //! and crashes at every I/O point.
 

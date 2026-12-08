@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """How well BM25 ranks (PLAN.md §M14.21 T5): BEIR's SciFact, NFCorpus,
 ArguAna and FiQA (bench/text/data.py beir) searched through SQL, scored
 by nDCG@10 against their relevance judgements, beside Anserini's

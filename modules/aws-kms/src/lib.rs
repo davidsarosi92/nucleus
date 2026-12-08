@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! nucleus's root key kept in AWS KMS (PLAN.md §M14.30 K3): the data
 //! keys of the keyring (`<dir>.keyring`) wrapped by KMS's `Encrypt` and
 //! unwrapped by its `Decrypt` under a symmetric KMS key — the root never

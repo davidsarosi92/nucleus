@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """A standard MongoDB driver (pymongo) against `nucleus server --mongo-compat`
 for scripts/mongo-smoke.sh (PLAN.md §M16 Q5): CRUD and queries, the types
 BSON has beyond JSON, the errors drivers act on.  Its one argument: the

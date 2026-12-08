@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Window functions (PLAN.md §M14.27 S4): `func(…) OVER (PARTITION BY …
 //! ORDER BY … frame)` — every aggregate over its frame, and the ranking
 //! and value functions.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // An Android app with a database inside it (PLAN.md §M14.23): built in
 // drivers/android's Gradle build (`./gradlew :notes:installDebug`);
 // examples/android/run.sh runs it on an emulator.

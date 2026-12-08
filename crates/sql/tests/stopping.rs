@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A server asked to stop (issue #17) ends its statements first, so the
 //! checkpoint it takes next holds every commit and none comes after it:
 //! once `budget::stop_all` is called, a statement running stops where it

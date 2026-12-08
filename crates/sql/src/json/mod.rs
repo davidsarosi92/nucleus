@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `json` (PLAN.md §M14.15): JSON values, validated and kept in a binary
 //! form ([`form`]) read in place — one type, `jsonb` another name for it.
 //!

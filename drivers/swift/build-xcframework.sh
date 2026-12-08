@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 # Builds NucleusEmbedded.xcframework (PLAN.md §M14.23 step 3): the embedded
 # edition — the engine as a static library, without the model modules —
 # for iOS devices, the iOS simulator and macOS, with its C header, for

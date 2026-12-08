@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! The Rust driver for nucleus (PLAN.md §M14.7–§M14.8): the nucleus
 //! protocol (`ncp`, DOCS §10), client side.  No dependencies.
 //!

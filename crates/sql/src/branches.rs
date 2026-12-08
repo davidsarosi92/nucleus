@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Branches of the database as SQL sees them (PLAN.md §M14.13 B3):
 //! `CREATE BRANCH`, `DROP BRANCH`, `ALTER BRANCH … RESET` and
 //! `nc_catalog.branches`.  A branch is a database of its own (a session

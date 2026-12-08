@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The text index (PLAN.md §M14.21 T4, T5): built over a table's rows,
 //! kept on inserts, updates and deletes (a delta, sealed into segments,
 //! merged), its answers to `body @@ q` held at every step to the same query

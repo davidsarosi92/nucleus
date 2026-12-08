@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Multi-valued indexes (PLAN.md §M15 D5) beyond
 //! `slt/89_multi_valued_indexes.slt`: on random documents in every
 //! storage, each condition an index serves answers as a table without

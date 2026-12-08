@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The Android library (nucleus-android): the embedded edition and the Java
 // driver as an AAR, and the example app (examples/android/notes) built
 // against it.  drivers/android/build-native.sh first.

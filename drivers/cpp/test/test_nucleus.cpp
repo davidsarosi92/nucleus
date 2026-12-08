@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Dávid Sárosi */
+/* SPDX-License-Identifier: MIT */
+
 // The C++ driver against a running nucleus server (NUCLEUS_HOST,
 // NUCLEUS_PORT; scripts/driver-tests.sh starts one).
 #include <cstdlib>

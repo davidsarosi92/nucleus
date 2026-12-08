@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The linter (PLAN.md §M14.9): `ANALYZE QUERY <statement>` plans a
 //! statement without running it and lists what in it is likely slow or
 //! wrong — each finding with its rule, where it is and the fix.

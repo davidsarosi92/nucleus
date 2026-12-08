@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The executor: plans run as iterators over rows (Volcano style).
 //! Joins materialise their right input once; sorts and aggregates their
 //! whole input.

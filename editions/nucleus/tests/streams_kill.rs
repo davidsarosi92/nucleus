@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Streams, a task queue and a changefeed against a server killed
 //! mid-run (PLAN.md §M16.5 S7): consumers committing what they consume
 //! with their position and workers finishing tasks with their work, over

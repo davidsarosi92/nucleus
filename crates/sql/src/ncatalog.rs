@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nc_catalog`: nucleus's own system catalog, as read-only tables
 //! (PLAN.md §M14.5, D13).
 //!

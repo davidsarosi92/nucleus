@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! HTTP/2 (RFC 9113) for a server, synchronous: a connection's frames
 //! read by one thread, each request handed at its headers — its body read
 //! as it comes — to a thread of the connection's, its answer written as it

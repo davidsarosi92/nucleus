@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Many groups on one node (PLAN.md §M19 R5): multi-raft.
 //!
 //! A node holds a member of each of its ranges' groups.  What is costly

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A collector receives what the exporter pushes (PLAN.md §M14.18): a
 //! listener here stands in for an OpenTelemetry collector's OTLP/HTTP
 //! receiver and reads the requests as one would.

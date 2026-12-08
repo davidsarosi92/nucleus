@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A range's load (PLAN.md §M18 S4): requests counted by its server, and
 //! while it runs hot a sample of them, from which a load split chooses
 //! where to cut — `k` parts at once, by exact chains-on-chains

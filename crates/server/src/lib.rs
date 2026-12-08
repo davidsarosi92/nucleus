@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The nucleus server (PLAN.md §M12, §M14.7): front ends over
 //! [`nucleus_sql::Session`], one thread per connection.
 //!

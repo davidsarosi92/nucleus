@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // The tutorial's steps from its SQL file (PLAN.md §M14.17 E5): a step
 // begins with a line `-- ## Title`; the comment lines after it are its
 // text (an empty `--` between paragraphs); the rest, to the next step, is

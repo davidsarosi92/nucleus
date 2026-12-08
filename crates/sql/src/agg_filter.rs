@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An aggregate call's `FILTER (WHERE cond)` (SQL:2003, issue #16): the
 //! call is bound as an aggregate of its own — the inner one wrapped — fed
 //! `cond` before the inner's arguments, which passes on only the rows

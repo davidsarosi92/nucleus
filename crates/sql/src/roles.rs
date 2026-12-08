@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Users and roles (PLAN.md §M14.25), in the catalog: `CREATE ROLE`,
 //! `CREATE USER` (a role that may log in), `ALTER`, `DROP`, membership
 //! with inheritance (`GRANT role TO role`), an administrator attribute

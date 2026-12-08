@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Key filters (PLAN.md §M14.20): what a hash join's table lets through,
 //! handed down to the scans its probe side reads.
 //!

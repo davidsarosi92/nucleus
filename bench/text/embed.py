@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Embeddings of BEIR's corpora and test queries for hybrid search (PLAN.md
 §M14.21 T7): a dense model's vectors and a learned sparse model's term
 weights, computed once by fastembed (ONNX, on the CPU) and kept beside the

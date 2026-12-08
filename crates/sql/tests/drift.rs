@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Drift and tests (PLAN.md §M14.27 S8): `ks_test`, `auc`, `psi`,
 //! `js_divergence` and `chisq_test` give scipy's and scikit-learn's
 //! answers (the expectations below are theirs, computed on the same

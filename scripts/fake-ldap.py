@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """A directory for the driver tests (scripts/driver-tests.sh): it speaks
 just enough LDAP (RFC 4511) — simple binds, unbind — and knows one entry,
 uid=drivers_ldap,ou=people,dc=test with the password ldap-secret.

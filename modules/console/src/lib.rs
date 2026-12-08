@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The web console (PLAN.md §M14.17 E3): a front end that speaks HTTP to
 //! a browser — a page to browse the tables, run SQL, see plans drawn and
 //! the linter's findings — served by the server itself

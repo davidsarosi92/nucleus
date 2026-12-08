@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The migrations applied to a database (PLAN.md §M14.16 M2): their
 //! records in the catalog, `00 1B <version>`, written by `RECORD
 //! MIGRATION` in the transaction that applies one and removed by `FORGET

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The extension API (PLAN.md principle 12, §M14.19): what a module adds to
 //! the SQL layer, and the [`Registry`] it adds it to.
 //!

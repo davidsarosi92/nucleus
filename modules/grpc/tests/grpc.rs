@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! gRPC (PLAN.md §M16.6b P1) checked against an independent client —
 //! `tonic`, over `hyper` and `h2`: statements and their rows, a large
 //! result under flow control, many calls on one connection, the statuses,

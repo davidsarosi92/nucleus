@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A service per table (PLAN.md §M16.6b P2), checked with `tonic` and
 //! messages written for the test as `nucleus codegen proto` would have
 //! them: fields numbered as the columns (a dropped column's number left

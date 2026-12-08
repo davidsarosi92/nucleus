@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! SQL/JSON's query functions, predicate and constructors (PLAN.md
 //! §M14.15 J3b): `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY`, `IS JSON`,
 //! `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`, `JSON_ARRAYAGG`, `JSON`.

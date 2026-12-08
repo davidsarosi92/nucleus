@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A node run for real (PLAN.md §M20 C4b): a thread of its own drives a
 //! [`Node`] as the simulator does — ticks of a real clock, frames from
 //! other nodes, a round after each, its committed entries applied, its

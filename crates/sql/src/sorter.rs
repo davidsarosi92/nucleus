@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sorting rows (`ORDER BY`, the windows' sorts): rows taken as records
 //! of bytes, sorted a chunk at a time, merged in parallel by key ranges.
 //!

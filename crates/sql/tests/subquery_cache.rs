@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An execution keeps an uncorrelated subquery's rows (and a correlated
 //! one's, by the outer values it reads) by which subquery it is — not by
 //! the address of its plan.  A scan copies its filter while it runs, once

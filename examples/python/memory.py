@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 """Memory for an AI application (PLAN.md section M14.24): a knowledge base
 the assistant cites — and a citation read back as it was —, a memory of
 its own for each user, a record of what each reply read, and a user

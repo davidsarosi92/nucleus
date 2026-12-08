@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The sample adapter over a socket (PLAN.md §M16.5 S6): a login, appends
 //! converted to the stream's types, a subscription that replays from a
 //! `seq` and goes on live, a gap the retention made named with where the

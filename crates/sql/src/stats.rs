@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Table statistics and cardinality estimates (PLAN.md §M13).
 //!
 //! `ANALYZE` reads every row of a table and stores, under the table's

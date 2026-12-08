@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A path, parsed: an expression tree, accessors in chains.
 
 use crate::decimal::Decimal;

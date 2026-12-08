@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Dávid Sárosi */
+/* SPDX-License-Identifier: MIT */
+
 /*
  * The embedded edition for Node, Bun and Deno (PLAN.md section M14.23): a
  * Node-API addon over the engine's C API (nucleus_embedded.h), linked

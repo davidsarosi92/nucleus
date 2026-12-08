@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A stand-in for AWS KMS, for tests (the `mock` feature): `DescribeKey`,
 //! `Encrypt` and `Decrypt` of its JSON API on a loopback port, every
 //! request's Signature Version 4 checked as KMS checks it, the encryption

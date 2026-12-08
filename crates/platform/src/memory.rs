@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A database in memory (PLAN.md §M14.23): the platform the embedded
 //! editions open `:memory:` on.
 //!

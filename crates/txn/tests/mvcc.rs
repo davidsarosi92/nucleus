@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MVCC tests: snapshot isolation's guarantees (and its documented write
 //! skew), garbage collection, recovery, concurrency, crashes.
 

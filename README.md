@@ -158,4 +158,5 @@ holder.  Original author: Dávid Sárosi ([AUTHORS](AUTHORS)); contributing:
 [CONTRIBUTING.md](CONTRIBUTING.md).  The few files that came from
 elsewhere, with their licences: [THIRD_PARTY.md](THIRD_PARTY.md); the
 systems, papers and libraries whose ideas nucleus builds on:
-[ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md).
+[ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md); how nucleus keeps — and
+checks — that its code is its own: [PROVENANCE.md](PROVENANCE.md).

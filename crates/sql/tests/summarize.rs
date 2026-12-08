@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `SUMMARIZE` (PLAN.md §M14.27 S8b): each column's figures are the
 //! aggregates' own, the same in every executor, with workers and past
 //! `work_mem`, in row and column storage.

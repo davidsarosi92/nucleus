@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Branch tests (PLAN.md §M14.13 B1): a branch is a writable copy that
 //! shares every page it has not changed; writes on either side stay
 //! invisible to the other; dropping a branch gives back what it changed

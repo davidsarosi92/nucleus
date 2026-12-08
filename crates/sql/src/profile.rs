@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `EXPLAIN ANALYZE` (PLAN.md §M14.9): a plan run with every node
 //! measured — the rows it produced, how often it was started (a nested
 //! loop's inner side, a correlated subquery), and the time spent in it,

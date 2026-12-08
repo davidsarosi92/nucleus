@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A hash that is the same everywhere (PLAN.md §M14.27 S6): xxHash64
 //! (Yann Collet's, seed 0) of a value's key encoding.  Sketches keep what
 //! it gives — a `hll` value written today is merged with one written by

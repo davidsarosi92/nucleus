@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Which columns each table scan of a plan needs (PLAN.md §M14.11 L7): the
 //! plan is walked from the top with the output columns wanted, each node
 //! adding what its expressions read; a scan decodes only its needed

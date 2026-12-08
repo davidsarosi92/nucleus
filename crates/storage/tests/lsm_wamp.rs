@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What the LSM tree writes (PLAN.md §M14.28 L2): the study's
 //! steady-state workload — rows of 108 bytes (an 8-byte key, 100 bytes of
 //! value) under random keys into a table much larger than the cache,

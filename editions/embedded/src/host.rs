@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The browser's pool of storage (PLAN.md §M14.23): files the host —
 //! the edition's worker, `drivers/js/src/browser` — opened ahead in the
 //! Origin Private File System, reached through its imports

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // Sync between a device and a server (nucleus PLAN.md §M16.7, DOCS.md
 // §8.48): the state and the rules are in the two databases; this only
 // carries one's answer to the other.

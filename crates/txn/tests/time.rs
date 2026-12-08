@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Time travel's engine (PLAN.md §M14.14 TT1): each commit's time
 //! recorded while a retention by time is set, a time read as the snapshot
 //! of the last commit at or before it, the retention kept and no more.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A cluster's ranges served by real servers (PLAN.md §M20 C4b): three
 //! servers in one process on 127.0.0.1, Raft's frames between them over
 //! `ncp`; one made the cluster's first node, two joining by its address;

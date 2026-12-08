@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // The playground (PLAN.md §M14.17 E4): the console's page on the browser
 // edition — `connect` opens the engine in WebAssembly in a worker, and a
 // backend answers the page as the server's console API would.  The tour

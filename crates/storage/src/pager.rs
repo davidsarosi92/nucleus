@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The pager: page I/O, page allocation, and atomic commits of a
 //! copy-on-write file.
 //!

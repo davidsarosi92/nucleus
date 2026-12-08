@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The same cases on a database inside the process (the embedded edition),
 // and what is its own: a directory kept across opens.
 

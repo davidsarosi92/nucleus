@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Erasure (PLAN.md §M14.24 R2): subject columns, `FORGET SUBJECT` over
 //! every table that has them — foreign keys followed, all of a subject or
 //! nothing under row-level security — and its record, which keeps no value

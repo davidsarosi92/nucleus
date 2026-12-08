@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Text analyzers on any text (PLAN.md §M14.21 T1): every registered
 //! analyzer takes every string without a panic, and its tokens point into
 //! the text at character boundaries, in order.

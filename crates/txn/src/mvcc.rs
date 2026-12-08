@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! How versions are laid out in the store.
 //!
 //! Every version of a user key is its own store entry:

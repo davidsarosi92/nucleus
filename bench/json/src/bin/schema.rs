@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! JSON Schema checks measured (PLAN.md §M14.15 J5): nucleus's
 //! `json::schema` against the `jsonschema` crate, on the same documents —
 //! made-up tool calls, one in ten not fitting — each already parsed

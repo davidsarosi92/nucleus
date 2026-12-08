@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // nucleus from Swift: connect, create, insert with parameters, query, a
 // transaction, a cursor.  Run a server first (`nucleus server ./mydb`), then:
 //

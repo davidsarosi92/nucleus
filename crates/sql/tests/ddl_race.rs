@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! DDL that depends on a table's rows, and a write to them committed while
 //! it runs.  The write was made under the old definition — the table's
 //! definition it validated was still the old one, the new one committing

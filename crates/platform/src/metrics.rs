@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Metrics (PLAN.md §M14.18): one registry of named instruments that every
 //! layer records into, and an interface that hands their values to
 //! exporters — Prometheus, OpenTelemetry, `nc_catalog.metrics` — which

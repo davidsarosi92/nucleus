@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The ranged KV (PLAN.md §M18 S1): reads and writes through it are the
 //! store's, whatever the ranges and however they change under running
 //! transactions; the ranges' records and memory agree; a reopened

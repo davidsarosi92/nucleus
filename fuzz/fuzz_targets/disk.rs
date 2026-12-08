@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What the engine reads back from disk: a database's files — its pages
 //! (the B-tree's nodes and overflow, the free list, the headers) and its
 //! WAL — damaged by the fuzzer, then opened, checked and read.  A damaged

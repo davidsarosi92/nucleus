@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! SCRAM-SHA-256 (RFC 5802 / 7677), both sides: the server reading a
 //! client's two messages (raw, or a client's own with a password the
 //! fuzzer chose — accepted exactly when it is the right one), and the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A node's Raft storage: every group's hard state, snapshot and log in
 //! one append-only file of records, written once a round for all groups
 //! (TiKV's batch system: one write and one sync, however many groups had

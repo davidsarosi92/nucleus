@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! nucleus where TCP cannot go (PLAN.md §M16.6b, D19): the nucleus
 //! protocol (`ncp`, DOCS §10) carried over WebSocket and over HTTP, for
 //! browsers and the serverless and edge runtimes that cannot open a TCP

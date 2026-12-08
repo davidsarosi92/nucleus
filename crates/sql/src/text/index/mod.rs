@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The text index (PLAN.md §M14.21 T4): `CREATE INDEX … USING text
 //! (col) WITH (analyzer = 'english')` on a text column — an inverted index
 //! of the column's terms by the analyzer named ([`crate::text`]; `simple`

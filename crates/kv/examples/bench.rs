@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A first benchmark baseline (PLAN.md §M6): real files, release build.
 //!
 //!     cargo run --release -p nucleus-kv --example bench [<dir>]

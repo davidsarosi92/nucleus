@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Time travel (PLAN.md §M14.14): what a past snapshot is named by —
 //! `AS OF TIMESTAMP expr` (the last commit at or before a time), `AS OF
 //! COMMIT expr` — for a transaction, a session (`read_as_of`) or a table

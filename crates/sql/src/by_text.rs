@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What a session keeps by a statement's text (§M14.20 W8): its parse, its
 //! plan, its description, its normalized form — kept the second time the
 //! text comes (TinyLFU's *doorkeeper*: a text with its literals inline,

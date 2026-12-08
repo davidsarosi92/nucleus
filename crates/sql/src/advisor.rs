@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The index advisor (PLAN.md §M14.9), for `nc_catalog.index_advice`:
 //! from the statement statistics ([`crate::statements`]) and the tables'
 //! `ANALYZE` data, the indexes that would have paid off.

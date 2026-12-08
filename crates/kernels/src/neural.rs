@@ -194,6 +194,9 @@ kernel! {
     }
 }
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: Eigen's authors (the coefficients; THIRD_PARTY.md)
+// SPDX-License-Identifier: AGPL-3.0-only AND MPL-2.0
 /// `erf(x)` in single precision: Eigen's rational approximation (also
 /// XLA's), odd numerator of degree 13 over even denominator of degree 8
 /// on `x` clamped to ±4, beyond which `erf` is ±1 in `f32` — within
@@ -214,7 +217,11 @@ pub fn erf(x: f32) -> f32 {
     q = q.mul_add(x2, -1.426_474e-2);
     x * p / q
 }
+// SPDX-SnippetEnd
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: Stephen L. Moshier, Cephes (the constants; THIRD_PARTY.md)
+// SPDX-License-Identifier: AGPL-3.0-only AND LicenseRef-Cephes
 /// `eˣ` in single precision: Cephes' `expf` — `x = n·ln 2 + r`, a degree-
 /// six polynomial for `eʳ`, `2ⁿ` put in the exponent bits; within 10⁻⁷
 /// relative, branch free, on `x` clamped to −87.3 … 88.3 (below, about
@@ -233,6 +240,7 @@ pub fn exp(x: f32) -> f32 {
     let y = (p * r).mul_add(r, r) + 1.0;
     y * f32::from_bits(((n as i32 + 127) as u32) << 23)
 }
+// SPDX-SnippetEnd
 
 kernel! {
     /// GELU in place, `x·Φ(x)` by `erf` — BERT's activation (exact, not

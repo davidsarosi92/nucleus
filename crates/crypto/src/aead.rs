@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! ChaCha20-Poly1305 (RFC 8439): authenticated encryption, for values the
 //! database keeps that must not be readable from its files (PLAN.md
 //! §M14.22: secrets).  Written from the RFC and checked by its test

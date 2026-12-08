@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The containment index (PLAN.md §M14.15 J4b): `CREATE INDEX … USING
 //! json (doc)` on a `json` column, for a filter's `doc @> q`, `doc ? k`,
 //! `doc ?| ks` and `doc ?& ks` with the right side fixed for the scan.

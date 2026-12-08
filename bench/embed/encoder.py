@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """nucleus's encoder against the models' publishers' own f32 ONNX
 exports run by ONNX Runtime (PLAN.md §M14.22 E3b): the cosine of each
 text's two vectors.

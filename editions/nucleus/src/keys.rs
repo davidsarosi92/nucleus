@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The key hierarchy's options and `nucleus keys` (PLAN.md §M14.30 K1):
 //! where the root key is, what becomes of the key files of before, and
 //! whether backups and new databases are encrypted without being asked —

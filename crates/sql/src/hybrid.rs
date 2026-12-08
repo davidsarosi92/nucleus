@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Hybrid search (PLAN.md §M14.21 T7): rankings fused in one query —
 //!
 //! ```sql

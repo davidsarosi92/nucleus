@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! JSON Schema (PLAN.md §M14.15 J5): `json_matches_schema(doc, schema)`,
 //! whether a document fits a schema — so a `CHECK` refuses a model's
 //! output that does not — and `json_schema_errors(doc, schema)`, where

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // nucleus-android: a database inside an Android app (PLAN.md §M14.23) —
 // the engine (libnucleus_android.so, from build-native.sh) and the Java
 // driver (drivers/java, its sources built in) with a Kotlin entry.

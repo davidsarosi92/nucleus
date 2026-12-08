@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! TLS end to end: a server with a certificate of its own CA, and the Rust
 //! client checking it, not checking it, or not asking for TLS at all.
 

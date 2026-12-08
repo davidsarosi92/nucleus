@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Read replicas over the nucleus protocol (PLAN.md §M17.5 R2): a primary
 //! server and a replica seeded from it, under SQL work — a large
 //! transaction whose commit crosses in parts, one rolled back, DDL — then

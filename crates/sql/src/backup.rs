@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Backups (PLAN.md §M14.24 R6, §M14.18 O3): `BACKUP TO 'repo'` writes
 //! the database as one snapshot saw it, while others go on writing, into
 //! a repository — the first backup all of it, each next one what changed

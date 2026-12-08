@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """A new data key measured (PLAN.md §M14.30 K3f): `nucleus keys <dir>
 rotate data` on an encrypted database, with its process's start, on real
 files.

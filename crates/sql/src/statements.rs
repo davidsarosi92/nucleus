@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Statement statistics (PLAN.md §M14.9), for `nc_catalog.statements`:
 //! per role and normalized statement — its constants replaced by `$n`,
 //! so `WHERE id = 1` and `WHERE id = 2` count as one — how often it ran,

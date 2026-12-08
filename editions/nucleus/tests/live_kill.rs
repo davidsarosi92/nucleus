@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Live queries against a server killed mid-run (PLAN.md §M16.6 S5):
 //! three writers commit random inserts, updates (a primary key's
 //! included), deletes and upserts over the network, while subscribers

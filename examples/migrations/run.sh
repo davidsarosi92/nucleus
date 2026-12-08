@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 # The sample project (PLAN.md §M14.16 M6): migrations, named queries, the
 # code `nucleus codegen` makes of them in four languages, and a program in
 # each that runs it.

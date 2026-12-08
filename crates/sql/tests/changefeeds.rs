@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Changefeeds (PLAN.md §M16.5 S3) beyond `slt/98_changefeeds.slt`: a
 //! feed made while writers run, with a copy of its table in the same
 //! transaction, replayed onto the copy in `seq` order, gives the table —

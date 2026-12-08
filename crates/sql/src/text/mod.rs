@@ -203,6 +203,9 @@ fn without_possessive(w: &str) -> &str {
     w
 }
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: The Apache Software Foundation (Apache Lucene; THIRD_PARTY.md)
+// SPDX-License-Identifier: Apache-2.0
 /// Lucene's English stop words (`EnglishAnalyzer.ENGLISH_STOP_WORDS_SET`),
 /// sorted.
 const LUCENE_ENGLISH: &[&str] = &[
@@ -210,6 +213,7 @@ const LUCENE_ENGLISH: &[&str] = &[
     "no", "not", "of", "on", "or", "such", "that", "the", "their", "then", "there", "these",
     "they", "this", "to", "was", "will", "with",
 ];
+// SPDX-SnippetEnd
 
 /// Snowball's stop words for `language` (none for a language without a
 /// list).

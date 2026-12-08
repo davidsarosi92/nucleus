@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Replication (PLAN.md §M17.5 R2, D25): read replicas over the nucleus
 //! protocol.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sentence boundaries as Unicode defines them (UAX #29, "Unicode Text
 //! Segmentation", the default rules), from the property tables in
 //! [`super::sentence_breaks`] (PLAN.md §M14.22 E6).  The rules' numbers

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! BERT's tokenizer: its normalizer, its pre-tokenizer and WordPiece, as
 //! Hugging Face's `tokenizers` runs them (bge, MiniLM, GTE, BERT itself).
 //! The character classes are Unicode 8's ([`super::bert_tables`]: the

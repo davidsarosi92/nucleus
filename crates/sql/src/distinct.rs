@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `DISTINCT` inside aggregate calls planned as a grouping (PLAN.md
 //! §M14.20 W6): `SELECT g, count(DISTINCT x), sum(y) FROM t GROUP BY g`
 //! is aggregated twice —

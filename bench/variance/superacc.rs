@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Neal's small superaccumulator (2015), as a measurement: an exact sum of
 //! doubles in 67 signed 64-bit chunks of 32 bits each.
 #[derive(Clone)]

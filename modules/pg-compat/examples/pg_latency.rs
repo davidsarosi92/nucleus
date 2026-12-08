@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What a prepared statement costs end to end through the PostgreSQL
 //! front end, one at a time on one connection (PLAN.md §M14.20 W8):
 //! `cargo run --release -p nucleus-pg-compat --example pg_latency -- PORT [N]`

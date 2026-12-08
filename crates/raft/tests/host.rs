@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Nodes run for real (PLAN.md §M20 C4b): hosts on threads, real time,
 //! frames through their bytes over channels — a cluster started on one
 //! node, two joining by its address, the replicated KV served through

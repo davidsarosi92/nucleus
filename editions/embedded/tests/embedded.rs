@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A database in the process: in memory and in a directory, its sessions
 //! over the in-process pipe, the C API's calls (PLAN.md §M14.23).
 

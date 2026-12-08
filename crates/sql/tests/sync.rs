@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sync on the server (PLAN.md §M16.7 Y1): `SYNC <request>` answers a
 //! shape whole, then its changes since the device's position, at one
 //! snapshot; the whole shape again when the history no longer reaches

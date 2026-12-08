@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! nucleus's cryptographic primitives, without dependencies: SHA-256
 //! (FIPS 180-4), HMAC-SHA-256 (RFC 2104), PBKDF2-HMAC-SHA-256 (RFC 8018),
 //! MD5 (RFC 1321, for `md5()` only — not for security), base64 (RFC

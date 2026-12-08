@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! OpenID Connect's identity tokens (`nucleus-oidc`): a token as a client
 //! sends it, before anything about it is trusted (its three parts, their
 //! base64 and JSON, the key and algorithm it names, its signature); the

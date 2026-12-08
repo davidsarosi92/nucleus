@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Streams (PLAN.md §M16.5 S2, D23): append-only tables whose key the
 //! commit gives.
 //!

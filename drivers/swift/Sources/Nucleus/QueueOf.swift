@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // A task queue's tasks (nucleus PLAN.md §M16.5 S5, S7, DOCS.md §8.45):
 // added, taken under a lease, finished with their work, failed.
 

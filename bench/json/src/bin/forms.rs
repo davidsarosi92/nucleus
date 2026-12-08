@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The document form measured (PLAN.md §M15 D1): nucleus's `json` form —
 //! canonical, keys sorted, offset tables — against BSON's (the `bson`
 //! crate's raw documents: fields in the order written, each found by

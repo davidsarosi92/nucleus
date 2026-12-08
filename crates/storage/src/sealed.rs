@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The engines' files sealed under the page key (PLAN.md §M14.28 L4e).
 //!
 //! On an encrypted database the engines' files — an LSM tree's runs and

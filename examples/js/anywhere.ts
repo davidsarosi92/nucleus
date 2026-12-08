@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // One program, two places: a database inside this process, or a server —
 // only the connection string differs (PLAN.md section M14.23).
 //

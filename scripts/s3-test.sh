@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Backups in object storage against a real S3 server (PLAN.md §M14.18
 # O3b): rclone's `serve s3` (it checks Signature Version 4 as S3 does),
 # a full backup and an incremental one written there by `BACKUP TO

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 """A model's tool calls and structured outputs (PLAN.md section M14.15):
 stored as JSON, checked against the tool's JSON Schema as they are
 written — a call that does not fit is refused, and the model is told

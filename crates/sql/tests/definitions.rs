@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The schema as SQL (PLAN.md §M14.16 M1): `nc_catalog.definitions`.
 //!
 //! The law: a schema's definitions, run on an empty database, give the

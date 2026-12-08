@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Permissioned retrieval, checked (PLAN.md §M14.24 R3): every way a
 //! model's context is retrieved — nearest vectors through HNSW, BM25
 //! through the text index, their fusions, `recall()`, `REMEMBER`'s merge —

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sequences (issue #23): values handed out by many sessions at once are
 //! each handed out once, with no gap; after a crash anywhere the sequence
 //! goes on past every value a committed row holds.

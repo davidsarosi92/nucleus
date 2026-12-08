@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The binder: syntax tree → plan, with names resolved, types inferred and
 //! aggregates lifted out.
 

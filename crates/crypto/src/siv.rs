@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! A deterministic, nonce-misuse-resistant AEAD (PLAN.md §M14.30 K2):
 //! the structure of AES-GCM-SIV (RFC 8452) with ChaCha20 in place of AES,
 //! for what is sealed where a nonce cannot be kept unique — a page of the

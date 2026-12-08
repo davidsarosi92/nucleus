@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Write amplification on write-heavy loads (PLAN.md §M14.28): bytes
 written to disk per byte of rows inserted (a bigint key and 100 bytes of
 text: 108 bytes a row), each phase's pages made durable before it is

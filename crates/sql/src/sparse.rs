@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `sparsevec` (PLAN.md §M14.12 V6b): vectors of many dimensions of which
 //! few are not zero — a learned sparse model's (SPLADE's) term weights, a
 //! bag of words — stored as their non-zero components only.  A registered

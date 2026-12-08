@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Enums (PLAN.md §M14.26): labels added anywhere and renamed without
 //! rewriting a row; transactional like the rest of the catalog; labels as
 //! parameters.

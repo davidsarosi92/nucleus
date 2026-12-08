@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Text-search queries and documents: nucleus's query syntax (`body @@
 //! '…'`, Lucene's), PostgreSQL's `tsquery` and `tsvector` and the
 //! functions that make them, highlighting, and the chunkers that cut a

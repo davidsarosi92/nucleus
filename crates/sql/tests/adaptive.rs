@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Adaptive joins (PLAN.md §M14.12, after V3): a hash join whose right
 //! side turns out smaller than where looking the left side up costs the
 //! same gives its rows by lookups — the same rows as the hash join, in

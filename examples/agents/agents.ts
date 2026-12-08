@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // What an AI agent keeps in nucleus (PLAN.md section M16.5 S7): the
 // patterns of examples/agents/schema.sql, run end to end with a stand-in
 // for the model and its tools, so it needs no network.  agents.py is the

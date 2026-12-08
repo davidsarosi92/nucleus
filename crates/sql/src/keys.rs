@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The key hierarchy as the SQL layer sees it (PLAN.md §M14.30 K1): one
 //! root key, held by whoever has its custody, wrapping the data keys —
 //! the secrets', the backups', the subject keys' — which are stored only

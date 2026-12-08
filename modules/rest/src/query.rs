@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! PostgREST's query string read (its documentation's forms): `select`,
 //! filters, `or` / `and`, `order`, `limit`, `offset`, `on_conflict` —
 //! each also under an embedding's name (`posts.order=id.desc`).  What is

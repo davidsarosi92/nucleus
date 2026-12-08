@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Storage layer: pager, buffer pool, B+tree and write-ahead log.
 //!
 //! So far: the on-disk page format ([`page`]), the [`pager`] (PLAN.md §M1)

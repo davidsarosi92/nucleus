@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A session logged in at once for one request carried over HTTP
 //! (PLAN.md §M16.6b W2, `Exchange::logged_in`): a password only over TLS
 //! or from this machine, a bearer token through the server's `Bearer`,

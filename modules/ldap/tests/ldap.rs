@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! LDAP checks against a small directory in the test (it speaks enough of
 //! RFC 4511: bind, search, unbind), and logins through the server — the
 //! password only over TLS.  The module was also checked against OpenLDAP

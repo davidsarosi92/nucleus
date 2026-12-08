@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Writes: INSERT, UPDATE, DELETE — constraints and index maintenance.
 
 use std::collections::HashSet;

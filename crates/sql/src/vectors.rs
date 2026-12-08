@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `vector` (PLAN.md §M14.12): embeddings beside the data they describe —
 //! a registered type ([`Value::Ext`]) whose canonical bytes are its
 //! components as little-endian `f32`s, built on the capability model like

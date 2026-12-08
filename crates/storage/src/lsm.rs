@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The LSM tree (PLAN.md §M14.28 L2): an engine behind the store for
 //! tables written far more than they are read per key.
 //!

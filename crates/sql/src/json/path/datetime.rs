@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Datetime items: `.datetime()` and its kin read a string — with a
 //! template, or by trying the ISO 8601 forms PostgreSQL tries — into a
 //! date, a time (with or without a zone), or a timestamp (with or

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The change from one schema to another (PLAN.md §M14.16 M4).
 //!
 //! The law: `diff(x, y)` run on a database of schema `x` gives schema `y`

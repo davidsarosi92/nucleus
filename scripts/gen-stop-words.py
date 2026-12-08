@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Generate crates/sql/src/text/stop_words.rs from Snowball's stop-word
 lists (https://snowballstem.org, BSD licence):
 

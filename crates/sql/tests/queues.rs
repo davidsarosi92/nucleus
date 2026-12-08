@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Task queues (PLAN.md §M16.5 S5) beyond `slt/99_queues.slt`: workers
 //! competing for one queue do every task exactly once with their work,
 //! a worker that lost its lease while working cannot commit the work, a

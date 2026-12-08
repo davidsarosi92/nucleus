@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 # Builds the Notes example and runs it on an Android emulator or device
 # (PLAN.md §M14.23): the app opens its database, and its line in the log
 # says what it holds.  Launched twice: the second launch finds the first

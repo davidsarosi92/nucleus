@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Ordered-set aggregates (PLAN.md §M14.27 S5): `percentile_cont`,
 //! `percentile_disc` and `mode` — PostgreSQL's, called `name(…) WITHIN
 //! GROUP (ORDER BY x)` — and `median(x)` (DuckDB's).  Exact, and found by

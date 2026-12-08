@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Changefeeds (PLAN.md §M16.5 S3, D23): `CREATE CHANGEFEED f ON t
 //! [WITH (before, retention = …, max_entries = …)]` — a stream (§M16.5
 //! S2, [`crate::stream`]) that every write of `t` appends to in the

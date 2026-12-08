@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus mcp`: the Model Context Protocol server (the `mcp` module)
 //! over standard input and output, for a local database directory or a
 //! server — the connection options are `nucleus sql`'s.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 plugins {
     id("com.android.library") version "8.13.2" apply false
     id("com.android.application") version "8.13.2" apply false

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // Live queries (PLAN.md section M16.6): a query's result kept current by
 // the commits that change it, in two patterns.  live.py is the same
 // program in Python.

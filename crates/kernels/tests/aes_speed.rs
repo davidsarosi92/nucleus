@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What AES-256-GCM-SIV costs (PLAN.md §M14.30, the speed after K2):
 //! sealing and opening messages of a log record's, a scratch block's, a
 //! page's and a larger length, by the CPU's instructions — and a page by

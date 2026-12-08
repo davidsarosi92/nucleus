@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What a front end talks to a client over: TCP, or TLS over it.
 //!
 //! TLS is a module's (`nucleus-tls`, PLAN.md §M14.25): the core names only

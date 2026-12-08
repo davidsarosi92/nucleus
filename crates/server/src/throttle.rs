@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Failed logins, slowed and then locked (PLAN.md §M14.25 protection).
 //!
 //! Each failed login counts against its user name and its client address.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Requests on a collection's documents (PLAN.md §M16 Q4, D22): what a
 //! driver's `find`, `count`, `insert`, `update`, `replace` and `delete`
 //! send as one `ncp` message (`O`), compiled here to one SQL statement

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row-level security (PLAN.md §M14.25): `ALTER TABLE t ENABLE ROW
 //! LEVEL SECURITY`, then `CREATE POLICY` — the rows a role may see and
 //! write, by predicates over the row and the session (`current_user`,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Drift and tests (PLAN.md §M14.27 S8): two samples of one column told
 //! apart by a `side` — `false` the reference, `true` the one compared —
 //! and how far apart they are.

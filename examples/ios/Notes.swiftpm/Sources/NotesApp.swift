@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The app: a list of notes in a database inside it, kept across launches.
 // What it runs is in Notes.swift — the same SQL a server would take.
 

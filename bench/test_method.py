@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """bench/method.py's statistics and bookkeeping (PLAN.md §M14.31 P1):
 python3 bench/test_method.py."""
 

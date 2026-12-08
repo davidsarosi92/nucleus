@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The sparse vector index (PLAN.md §M14.21 T7b): `CREATE INDEX … USING
 //! sparse (col)` on a `sparsevec` column — a learned sparse model's term
 //! weights (SPLADE's), a bag of words weighted — ranking `ORDER BY col <#>

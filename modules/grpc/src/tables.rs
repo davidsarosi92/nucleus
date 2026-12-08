@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A service per table (PLAN.md §M16.6b P2): `nucleus.tables.v1`, read
 //! from `nc_catalog` with the caller's eyes — a message of its row, each
 //! column a field numbered as the column ([`nucleus_sql`]'s

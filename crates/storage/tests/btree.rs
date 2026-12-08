@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! B+tree tests: against a model, invariants after every epoch, no page
 //! leaks, and the copy-on-write tree surviving crashes.
 

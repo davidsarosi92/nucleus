@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Work too large for memory (PLAN.md §M14.11 L6): what an operator holds
 //! past its share of memory (`work_mem`) goes to scratch space — the KV
 //! contract's ([`nucleus_kv::Kv::scratch`]) — and is read back from there.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Watches of writes ([`Engine::watch_writes`]; PLAN.md §M16.6 S1): a
 //! commit that writes into a watched range raises the watch's mark past
 //! every snapshot that did not see it, and wakes its waiters — what a

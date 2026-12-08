@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What sealing a page costs (PLAN.md §M14.30 K2a): an 8 KiB page through
 //! CRC-32C (today's checksum), ChaCha20-Poly1305 (RFC 8439), the
 //! misuse-resistant `nucleus_crypto::siv` and AES-256-GCM-SIV by the CPU's

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! PostgreSQL compatibility for nucleus (PLAN.md principle 11, D14): a
 //! module, built on nucleus's public API alone (PLAN.md §M14.19).
 //!

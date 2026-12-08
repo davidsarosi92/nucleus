@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Running a statement's work on several threads (PLAN.md §M14.20 V4):
 //! what a worker thread needs of the statement — the transaction's reads,
 //! shared ([`nucleus_kv::KvTxn::shared`]), and the statement's ambient

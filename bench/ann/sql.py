@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """nucleus's HNSW index through SQL (PLAN.md §M14.12 V4b) on a dataset in
 bench/ann/data.py's format, run as bench/ann/pgvector_ref.py runs
 pgvector: the first rows loaded and indexed, a recall curve, rows

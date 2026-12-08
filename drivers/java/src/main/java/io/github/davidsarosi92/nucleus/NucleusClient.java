@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 package io.github.davidsarosi92.nucleus;
 
 import java.io.BufferedInputStream;

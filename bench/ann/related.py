@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Searches whose query vector is a row's (PLAN.md §M14.12 V7): "more like
 this row" — `ORDER BY v <=> (SELECT v FROM t WHERE id = $1) LIMIT 10`, the
 client sending an id — and each of many rows' nearest at once through

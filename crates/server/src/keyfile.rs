@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The key secrets are sealed with (PLAN.md §M14.22), in a file of its own
 //! outside the data directory: `nucleus server --secrets-key FILE`, by
 //! default `<dir>.secrets-key` beside the directory.  Made when the first

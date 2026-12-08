@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 use cryptoki::session::Session;
 use nucleus_server::keyring::{Keyring, ProviderHandle, Root, Settings};

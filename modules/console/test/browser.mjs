@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // The web console in a real browser (PLAN.md §M14.17 E3): starts
 // `nucleus server --console` on a fresh database, opens the page in
 // headless Chrome and goes through it as a person would — the login, the

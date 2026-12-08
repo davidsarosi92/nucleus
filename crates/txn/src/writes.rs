@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A transaction's write set: the newest write of each key, in key order.
 //!
 //! Most large write sets arrive in key order (a statement writes the rows

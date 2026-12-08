@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // Node's Buffer where there is one; elsewhere (a browser, a worker) a
 // Uint8Array with the part of Buffer's interface the driver uses (PLAN.md
 // section M14.23).

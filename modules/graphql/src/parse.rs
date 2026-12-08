@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! GraphQL's executable documents (the specification, October 2021, §2),
 //! read into a tree: operations, fragments, selections, arguments,
 //! variables and directives.  Written here: a lexer over the source's

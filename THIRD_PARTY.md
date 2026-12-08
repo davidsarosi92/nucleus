@@ -7,7 +7,11 @@ compatible with those; each keeps its original notice in its header, and
 this file carries the licences in full.  How third-party code may come
 in at all is set in `CLAUDE.md` ("Credit what is taken").  Ideas taken
 from other systems and papers — not their code — are credited in
-`ACKNOWLEDGEMENTS.md`.
+`ACKNOWLEDGEMENTS.md`.  The same is machine-readable: `REUSE.toml` sets
+these files' holders and licences, the few lines inside nucleus's own
+files are marked `SPDX-SnippetBegin` … `SPDX-SnippetEnd`, the licences'
+texts are in `LICENSES/`, and CI checks it all (`reuse lint`,
+`scripts/provenance.py check`; `PROVENANCE.md`).
 
 Runtime and build dependencies (Rust crates, driver packages) are not
 listed here: each is fetched with its own licence by its package manager

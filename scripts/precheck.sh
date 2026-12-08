@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # What CI would find on the platforms this machine does not run, found
 # before a push: most of CI's failures were code that builds here and not
 # there — `std::os::unix` outside `cfg(unix)` (Windows, WASI), a C
@@ -83,6 +86,7 @@ step() {
 step "format" cargo fmt --all --check
 step "lints (this machine)" cargo clippy --locked --workspace --all-targets -- -D warnings
 step "module boundaries" python3 scripts/check-boundaries.py
+step "provenance" python3 scripts/provenance.py check
 export RUSTFLAGS="-D warnings"
 step "x86_64-pc-windows-msvc" cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
 step "i686-unknown-linux-musl" cargo check --locked --workspace --all-targets --target i686-unknown-linux-musl

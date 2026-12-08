@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 """Builds the nucleus-db wheel for this platform: the driver with the
 embedded edition's library inside (PLAN.md section M14.23).
 

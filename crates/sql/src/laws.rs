@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The laws every type's abilities must keep (PLAN.md §M14.19, "Laws,
 //! checked for every type"), checked on given values: equality is an
 //! equivalence; hashing agrees with equality; the order is total and

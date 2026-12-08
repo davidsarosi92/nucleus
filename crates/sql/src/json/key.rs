@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An order-preserving key encoding of JSON values, and with it their
 //! order — PostgreSQL's for `jsonb`: null < string < number < boolean
 //! (false < true) < array < object; arrays by length, then element by

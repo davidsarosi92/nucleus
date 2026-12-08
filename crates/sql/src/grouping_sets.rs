@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `GROUP BY GROUPING SETS (…) | ROLLUP (…) | CUBE (…)` (SQL:1999, issue
 //! #16): one grouping per set, over the same input, their rows together.
 //!

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Every benchmark of docs/benchmarks.md by §M14.31's method (PLAN.md
 # §M14.31 P1d): each step writes bench/results/<step>.json — every run's
 # numbers, their medians and intervals, the environment, the command —

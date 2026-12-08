@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! PLAN.md §M7 "done when": the key encoding round-trips and preserves
 //! order, property-tested.
 

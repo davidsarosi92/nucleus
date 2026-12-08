@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A linearizability checker: whether a history of operations, each
 //! between its call and its return, could have taken effect one at a time
 //! in some order consistent with real time and a sequential model.

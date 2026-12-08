@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The HNSW prototypes (PLAN.md §M14.12 V4): one core ([`hnsw`]), the
 //! storage models it is measured on, and the measurements.
 //!

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """hnswlib (the HNSW authors' library) on a dataset in bench/ann/data.py's
 format, with the prototypes' parameters and output — the reference the
 core in bench/ann/src/hnsw.rs is held to (PLAN.md §M14.12 V4).

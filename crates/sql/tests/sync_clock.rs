@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The server's hybrid logical clock (PLAN.md §M16.7 Y1, Y3): it only
 //! goes forward, past any device's clock seen, but no further than 5
 //! minutes past its wall clock.  A test binary of its own, since the

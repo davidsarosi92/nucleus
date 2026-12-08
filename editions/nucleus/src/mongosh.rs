@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `db.<collection>.<method>(…)` lines in ncsql (PLAN.md §M16 Q4): the
 //! requests MongoDB's shell writes — `find`, `findOne`, `countDocuments`,
 //! `insertOne`, `insertMany`, `updateOne`, `updateMany`, `replaceOne`,

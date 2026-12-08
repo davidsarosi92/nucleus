@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Declarative partitioning (PLAN.md §M14.20 V9): a table `PARTITION BY
 //! RANGE | LIST | HASH (columns)` holds no rows of its own; its partitions
 //! — tables of its columns, `PARTITION OF` it `FOR VALUES …` — do, each

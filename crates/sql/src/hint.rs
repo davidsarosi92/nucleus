@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Hints beside errors (PLAN.md §M14.10): what to do about an error, for
 //! people and for models — the name that was probably meant, the names
 //! there are, the cast that would work, the statement that ends a failed

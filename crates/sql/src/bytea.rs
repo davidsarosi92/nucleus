@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `bytea`, binary strings (PLAN.md §M14.26): the text forms, `encode` /
 //! `decode`, digests, and the byte functions.
 //!

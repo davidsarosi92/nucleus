@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What the router costs on one node (PLAN.md §M18 S5): point reads (one
 //! thread and eight, a hundred to a transaction and one — a statement's
 //! read), single-key commits and full scans through the

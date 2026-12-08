@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sync on a device (PLAN.md §M16.7 Y4): `SYNC SHAPE`, `SYNC REQUEST`
 //! and `SYNC APPLY` against a server's `SYNC` — a device's table made
 //! from its shape, its writes sent and answered, the server's changes

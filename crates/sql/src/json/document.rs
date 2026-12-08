@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Documents by MongoDB's rules (PLAN.md §M16 Q3, D22): what a document
 //! API's `find` and `update` need beyond the filter ([`super::path::filter`]),
 //! as SQL functions over `json`, so each request is one SQL statement:

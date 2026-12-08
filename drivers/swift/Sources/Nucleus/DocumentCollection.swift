@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // A collection's documents (nucleus PLAN.md §M16 Q4): MongoDB's requests on
 // a connection, compiled by the server (DOCS.md §10, Documents).
 

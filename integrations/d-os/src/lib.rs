@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The d-os settings store on nucleus (PLAN.md §M6.5).
 //!
 //! d-os keeps its settings in a key-value cache inside the kernel, with one

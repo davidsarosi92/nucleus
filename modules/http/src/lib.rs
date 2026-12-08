@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Just enough HTTP/1.1 for nucleus's modules that call out (PLAN.md
 //! §M14.22): a request over TLS (rustls, Mozilla's roots) — plain HTTP
 //! only to a loopback or link-local address (a cloud's metadata server)

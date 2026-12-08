@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """PostgreSQL's text search through pg-compat (PLAN.md §M14.21 T8): what
 PostgreSQL clients write for a GIN index, on BEIR's corpora, against
 PostgreSQL with that GIN index.

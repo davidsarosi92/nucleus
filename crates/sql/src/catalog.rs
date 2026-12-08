@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The catalog — table definitions — and the keyspace layout.  Both live in
 //! the KV store (PLAN.md principle 8), so DDL is transactional like any
 //! other write.

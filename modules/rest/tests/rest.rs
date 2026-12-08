@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! REST over the `web` front end (PLAN.md §M16.6b R1): PostgREST's forms
 //! answered as the same SQL answers them — `select` and embeddings, the
 //! filters, `order`, pages, one object — writes and their preferences,

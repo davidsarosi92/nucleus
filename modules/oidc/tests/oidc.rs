@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! OpenID Connect logins end to end: a test issuer's keys (RSA, P-256,
 //! Ed25519), tokens it signs, a server that takes them, and the Rust client
 //! logging in with them — and with tokens it must not take.

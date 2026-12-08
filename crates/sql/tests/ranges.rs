@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! SQL on a store cut into ranges (PLAN.md §M18 S2): `ALTER TABLE …
 //! SPLIT AT` / `UNSPLIT AT` / `UNSPLIT ALL`, `nc_catalog.ranges`, the SQL
 //! layer's units (a row's long values' chunks, a column segment's

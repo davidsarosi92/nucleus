@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A copy of `crates/sql/src/fsum.rs`'s `ExactSum` (Shewchuk), for `var.rs`.
 #![allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]

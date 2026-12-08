@@ -1,4 +1,7 @@
 // swift-tools-version:5.9
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The Swift driver for nucleus (drivers/swift): `Nucleus` connects to a
 // server; `NucleusEmbedded` opens a database inside the app — the engine
 // as a static library in NucleusEmbedded.xcframework, which

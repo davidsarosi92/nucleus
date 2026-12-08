@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A column added with a default whose value is one for every row
 //! (issue #18, step 4): the rows stored before read it as theirs, none
 //! rewritten — compared with the same column on a twin table whose rows

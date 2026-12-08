@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A cluster of real servers on 127.0.0.1 through failures (PLAN.md §M20
 //! C5): five `nucleus server` processes, nodes of the cluster's ranges,
 //! three voters a range; writers calling the replicated key-value store

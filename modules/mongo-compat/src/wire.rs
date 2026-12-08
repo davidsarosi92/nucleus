@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MongoDB's wire protocol, the part clients speak today: `OP_MSG`
 //! (opcode 2013) for every command, and `OP_QUERY` (2004) on a
 //! database's `$cmd` for the first `hello` / `isMaster` a driver sends

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The SQL layer (PLAN.md §F1): types, encoding, catalog, parser, binder,
 //! optimizer and executor over the KV contract.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Engines behind the store (PLAN.md §M14.28 L1, L2): a key range routed
 //! to the trivial map engine or the LSM tree — reads see one ordered map,
 //! a commit across engines is atomic through a crash at any I/O point

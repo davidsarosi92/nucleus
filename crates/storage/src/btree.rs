@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A copy-on-write B+tree over the buffer pool.
 //!
 //! Keys and values are byte strings; keys compare bytewise (PLAN.md,

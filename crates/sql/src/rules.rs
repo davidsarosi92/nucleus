@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Access rules (PLAN.md §M14.25): who may connect, from where, and how.
 //!
 //! `CREATE ACCESS RULE name [FOR role, … | FOR ALL] [FROM 'cidr', …] [VIA

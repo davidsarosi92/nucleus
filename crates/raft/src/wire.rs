@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What nodes send each other, as bytes (PLAN.md §M20 C4): a round's
 //! [`Packet`] of Raft messages, or a [`Control`] message to or from the
 //! driver.  A server carries these frames over its connections to the

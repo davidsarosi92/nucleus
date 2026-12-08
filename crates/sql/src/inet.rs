@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `inet` and `cidr` (PLAN.md §M14.26): IPv4 and IPv6 host addresses with
 //! an optional network mask, and networks.
 //!

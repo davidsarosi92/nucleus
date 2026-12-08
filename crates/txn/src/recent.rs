@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What recent commits wrote: the keys (and key spans) of every commit
 //! after a running transaction's snapshot, with the commit's timestamp —
 //! what writes check their conflicts against and serializable reads

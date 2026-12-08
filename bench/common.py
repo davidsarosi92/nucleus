@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """What the analytical benchmarks share (bench/tpch.py, bench/clickbench.py):
 the two systems driven through their own clients, each query's best time
 from the client's `\\timing`, results compared between the systems, and

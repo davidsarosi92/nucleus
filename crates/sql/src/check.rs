@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A consistency check of the SQL layer's data (PLAN.md principle 5): the
 //! catalog, the rows and the index entries agree.  The crash tests run it
 //! after every recovery.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The providers against servers on loopback that answer as OpenAI,
 //! Cohere and Voyage do: the requests they get, the vectors in order, the
 //! key sent and never shown, a throttled call tried again, a refusal.

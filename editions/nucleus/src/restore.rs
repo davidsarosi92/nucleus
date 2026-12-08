@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus restore <repository> <dir> [--at <when>]` (PLAN.md §M14.24
 //! R6, §M14.18 O3): a new database from the backups `BACKUP TO` wrote —
 //! the last, or the last by then.

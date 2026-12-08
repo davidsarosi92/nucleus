@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row constructors — `(a, b, …)`, `ROW(…)` — compared (SQL's row value
 //! expressions, issue #16): rewritten, before binding, to comparisons of
 //! their fields with PostgreSQL's meaning, `NULL`s included.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A column's type changed online (PLAN.md §M14.18 O5): `ALTER TABLE …
 //! ALTER COLUMN … TYPE … CONCURRENTLY` — compared with the transactional
 //! form on a twin table, with writes during the change, values that do not

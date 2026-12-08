@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Dávid Sárosi */
+/* SPDX-License-Identifier: MIT */
+
 /* libnucleus: see nucleus.h. */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 /* SO_NOSIGPIPE, which strict POSIX hides there. */

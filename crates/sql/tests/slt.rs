@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Runs the test kit's scripts (`nucleus_testkit::core_scripts`) against a
 //! fresh database each (PLAN.md §M9 "done when").
 

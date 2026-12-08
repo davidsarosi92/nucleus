@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sync between devices and a server (PLAN.md §M16.7, D24).
 //!
 //! A device's database keeps *shapes* — one table's rows a query

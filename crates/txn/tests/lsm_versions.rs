@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An LSM tree's compactions drop the versions no snapshot sees (PLAN.md
 //! §M14.28 L4d), as commits drop them from the B+tree leaves they
 //! rewrite: a key written over and over keeps a few versions, not all —

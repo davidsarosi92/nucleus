@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An HNSW index's storage on the KV (PLAN.md §M14.12 V4, model (C), as
 //! measured in `bench/ann/src/paged.rs`; V4b): one graph stored as
 //! immutable objects, each keyed by a hash of its contents — vector pages

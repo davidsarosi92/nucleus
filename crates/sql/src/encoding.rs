@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Byte encodings: order-preserving keys, rows, and a small writer/reader
 //! for catalog records.
 //!

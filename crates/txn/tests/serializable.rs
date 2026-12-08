@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Serializable isolation (PLAN.md §M14): read-set validation.
 
 use std::ops::Bound;

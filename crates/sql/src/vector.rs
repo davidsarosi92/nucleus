@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Vectorized execution (PLAN.md §M14.20 V2): operators that pass batches
 //! of rows — a typed vector per column and a selection of the rows still
 //! in play — instead of one row of values at a time.

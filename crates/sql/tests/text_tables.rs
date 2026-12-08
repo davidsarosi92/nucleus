@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The text and sparse indexes on every kind of table (PLAN.md §M14.21
 //! T8): a `column` table, a `row,column` one and a table partitioned into
 //! partitions of each storage give what a `row` table of the same rows

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A server as a node of a cluster's ranges (PLAN.md §M20 C4b): its
 //! ranges' Raft log and store under a directory of its own, a
 //! [`Host`] driving them, Raft's frames to the other nodes over `ncp`

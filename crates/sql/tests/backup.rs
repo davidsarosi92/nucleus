@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Backups and per-subject keys (PLAN.md §M14.24 R6): `BACKUP TO` writes
 //! a snapshot without the derived index pages, a restore rebuilds them;
 //! each entry about a subject is sealed under its subject's key, which

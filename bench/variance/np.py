@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """numpy's var(ddof=1) on the data of var.rs (PLAN.md §M14.27): python3 np.py"""
 import numpy as np, time
 rng = np.random.default_rng(1)

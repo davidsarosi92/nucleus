@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! JSON text to the binary form ([`super::form`]): strict RFC 8259 — no
 //! comments, trailing commas, `NaN` or single quotes — with the depth
 //! bounded ([`super::MAX_DEPTH`]), surrogate pairs joined, lone ones and

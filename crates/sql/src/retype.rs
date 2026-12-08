@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Changing a column's type online (PLAN.md §M14.18 O5): `ALTER TABLE t
 //! ALTER COLUMN c TYPE ty [USING expr] CONCURRENTLY`.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The SQL side of PostgreSQL compatibility, the `pg-compat` module
 //! ([`PgCompat`]): the
 //! `pg_catalog` and `information_schema` tables PostgreSQL clients query,

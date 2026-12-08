@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // The Java nucleus codegen makes (scripts/driver-tests.sh codegen): it
 // compiles (-Xlint:all -Werror) and its records take the rows.
 import io.github.davidsarosi92.nucleus.Config;

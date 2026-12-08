@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 # Builds libnucleus_android.so for each Android ABI (PLAN.md §M14.23): the
 # embedded edition — the engine as a static library, without the model
 # modules — linked with its JNI glue (nucleus/src/main/cpp) by the NDK's

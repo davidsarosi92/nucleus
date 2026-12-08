@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! nucleus from Rust: connect, create, insert with parameters, query, a
 //! transaction.  Run a server first (`nucleus server ./mydb`), then
 //! `cargo run -p nucleus-example`.

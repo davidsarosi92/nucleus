@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus cluster status` (PLAN.md §M17.5 R6): the members of a cluster,
 //! each as it sees itself — its role, epoch and lease, and its
 //! replication (a replica's lag, a primary's replicas) — in a table, as

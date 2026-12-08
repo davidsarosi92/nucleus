@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! PostgreSQL's `ts_headline([cfg,] document, query [, options])`
 //! (PLAN.md §M14.21 T8b), as its default parser's `prsd_headline`
 //! chooses and its `generateHeadline` writes: the text as a list of

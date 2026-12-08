@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Descriptors as `protoc` writes them (PLAN.md §M16.6b P2): the model's
 //! `FileDescriptorProto` is byte for byte `protoc`'s for the same
 //! `.proto` — checked where `protoc` is installed (CI's machines go

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sampling and splits (PLAN.md §M14.27 S7): a `TABLESAMPLE …
 //! REPEATABLE` sample is the same rows in every executor and in row and
 //! column storage, a smaller one within a larger; `hash_unit` splits the

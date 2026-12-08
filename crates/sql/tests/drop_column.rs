@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A column dropped where it is stored (issue #18, steps 2b and 2c): the
 //! rows keep its place, a column table's segments its column, readers
 //! pass over it, none rewritten — compared with the same changes on a

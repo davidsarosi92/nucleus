@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The sessions a front end admitted (PLAN.md §M14.25), for
 //! `nc_catalog.sessions`: who each is, where it connected from and how,
 //! the access rule that admitted it, its ceiling and its active roles —

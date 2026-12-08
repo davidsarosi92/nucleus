@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The SQL/JSON path language (PLAN.md §M14.15 J3a): PostgreSQL's
 //! `jsonpath` — its grammar, its normalized text, its lax and strict
 //! modes, item methods, filters, `like_regex`, datetimes — and the

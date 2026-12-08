@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Text queries (PLAN.md §M14.21 T2): `body @@ 'nucleus AND (database OR
 //! engine)'`, parsed once into leaves (the terms looked for) and a tree
 //! over them, then matched against a text's terms.  The syntax is

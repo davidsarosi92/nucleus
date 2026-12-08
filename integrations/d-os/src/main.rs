@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus-settings <dir>`: the d-os settings service.  Reads one command
 //! per line on stdin, answers on stdout (protocol in `README.md`).
 

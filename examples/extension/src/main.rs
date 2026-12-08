@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! `geo-demo`: the `geo` module in use.
 //!
 //! - `geo-demo <dir>` — embedded: opens (or creates) a database in `<dir>`

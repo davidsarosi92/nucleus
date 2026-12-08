@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Backups in S3-compatible object storage (PLAN.md §M14.18 O3b): a
 //! repository of backups at `s3://bucket/prefix`, its files objects under
 //! the prefix — AWS S3, MinIO, Cloudflare R2, Backblaze B2, … — over

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The key hierarchy's custody (PLAN.md §M14.30 K1): a root key wraps
 //! the data keys, which are kept only wrapped, in the keyring file
 //! `<dir>.keyring` beside the data directory.

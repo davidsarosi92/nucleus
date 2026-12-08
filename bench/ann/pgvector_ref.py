@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """pgvector's HNSW index (PostgreSQL native on this machine, bench/pg.py's
 cluster with pgvector installed in it) on a dataset in bench/ann/data.py's format, run as `ann model` runs the
 prototypes (PLAN.md §M14.12 V4): the first rows loaded and indexed, a

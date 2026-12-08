@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Citations and read records (PLAN.md §M14.24 R5): `recall`'s answers
 //! carry the commit they read, which `AS OF COMMIT` reads again; the
 //! queries serving a request are recorded with what they returned; and

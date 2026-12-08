@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Runs a test-kit script (crates/testkit/slt/*.slt) against PostgreSQL.
 
     python3 scripts/slt-pg.py check crates/testkit/slt/65_json.slt

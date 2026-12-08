@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // A database inside the app (PLAN.md §M14.23): the embedded edition — the
 // engine, linked in from NucleusEmbedded.xcframework — with the driver's
 // API.  Each connect() is a session with the API a server's connection has.

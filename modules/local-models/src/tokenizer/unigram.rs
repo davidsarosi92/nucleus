@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! SentencePiece's tokenizer as Hugging Face's `tokenizers` runs it
 //! (XLM-RoBERTa: multilingual-e5): the precompiled normalizer, the
 //! Metaspace pre-tokenizer and the Unigram model's best segmentation.

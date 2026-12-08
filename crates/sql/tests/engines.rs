@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Tables of the LSM engine (PLAN.md §M14.28 L3): `WITH (engine = lsm)`
 //! routes a table's key range — its rows and its indexes — to an LSM
 //! tree behind the store, and everything SQL does with the table answers

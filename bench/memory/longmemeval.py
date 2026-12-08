@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """§M14.24 R1's measurement: memory stores' retrieval on LongMemEval
 (Wu et al., ICLR 2025), scored as its own code scores retrieval.
 

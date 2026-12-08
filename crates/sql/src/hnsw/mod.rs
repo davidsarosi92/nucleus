@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! HNSW as an index access method (PLAN.md §M14.12 V4b): `CREATE INDEX …
 //! USING hnsw (col opclass) WITH (m = 16, ef_construction = 64)` on a
 //! `vector(n)` column — the operator classes pgvector's

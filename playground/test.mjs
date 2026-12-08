@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // The playground in a real browser (PLAN.md §M14.17 E4, E5): serves the
 // repository, opens playground/index.html in headless Chrome and goes
 // through it — the engine started in the page, a query typed, then every

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! GraphQL for nucleus (PLAN.md §M16.6b G1–G3, D19): a service of the
 //! `web` front end at `/graphql` whose schema is the database's catalog —
 //! a type per table, its columns, its foreign keys as relations both ways

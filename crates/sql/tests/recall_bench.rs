@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Recall's latency in the process (PLAN.md §M14.24 R4; docs/benchmarks.md
 //! "Memory stores") — not run by default:
 //!

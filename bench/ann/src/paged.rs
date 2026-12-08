@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! (C), PLAN.md §M14.12 V4 — the model chosen: a graph stored as immutable objects in
 //! the KV — vector pages (written once: new nodes go to new pages),
 //! adjacency pages, and a patch of the edge lists changed since the pages

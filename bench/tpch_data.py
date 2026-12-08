@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """TPC-H data, generated (bench/tpch.py): the specification's schema, key
 relationships and value distributions (TPC-H 3.0, §4.2.3), from a fixed
 seed — not `dbgen`'s exact text, so results are compared between the

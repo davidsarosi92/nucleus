@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Known answers for nucleus_kernels::aes (AES-256-GCM-SIV, RFC 8452) from
 an implementation written apart: OpenSSL's, through the Python
 `cryptography` package (42 or later).

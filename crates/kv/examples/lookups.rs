@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Reads by key on a cached tree, on one thread and on several sharing a
 //! transaction's reads (a parallel lookup join's workers): the cost of
 //! one, and how it scales (PLAN.md, the perf phase's point reads).

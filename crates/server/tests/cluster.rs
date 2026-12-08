@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Automatic failover (PLAN.md §M17.5 R4c, R4d): a primary and its
 //! replicas (and a witness), each pair of them through a proxy that a
 //! test cuts and heals.  The primary cut off loses its lease and stops

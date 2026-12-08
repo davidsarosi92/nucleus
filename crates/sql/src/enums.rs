@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Enums (PLAN.md §M14.26): `CREATE TYPE mood AS ENUM ('sad', 'ok',
 //! 'happy')`, ordered by declaration.
 //!

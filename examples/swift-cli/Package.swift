@@ -1,4 +1,7 @@
 // swift-tools-version:5.9
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The Swift examples: `swift run quickstart` against a server; `swift run
 // anywhere <where>` against a server or a database in the process (that
 // one needs drivers/swift/build-xcframework.sh first).  Not in a directory

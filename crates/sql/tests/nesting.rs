@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Statements nested deep — parentheses, chained operators, subqueries,
 //! set operations — run on a session's stack or fail with 54001; never
 //! overflow it (which aborts the process: every session with it).  Found

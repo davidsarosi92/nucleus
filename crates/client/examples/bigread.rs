@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! Reading a large result over one connection (PLAN.md §M14.20 W8):
 //! `cargo run --release -p nucleus-client --example bigread -- PORT [ROWS]`
 //! against a running server (`--no-auth`).  A table of ROWS rows (default

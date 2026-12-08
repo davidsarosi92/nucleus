@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Column type changes that keep every stored value, and constraints,
 //! checked online (issue #18, steps 2 and 3).
 //!

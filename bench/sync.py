@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Sync measured (PLAN.md §M16.7 Y5).
 
     python3 bench/sync.py --nucleus target/release/nucleus [--rows 10000]

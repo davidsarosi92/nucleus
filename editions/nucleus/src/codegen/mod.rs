@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus codegen ts|rust|python|java` (PLAN.md §M14.16 M5) and `proto`
 //! (gRPC's services of the tables, `nucleus-grpc`'s; §M16.6b P2): a type per
 //! table, generated from the schema (`nc_catalog`), for each language's

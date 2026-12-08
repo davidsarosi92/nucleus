@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `NUMERIC`: exact decimal numbers.
 //!
 //! A value is a 128-bit integer `m` and a scale `s` (digits after the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The d-os settings store: layers, import/export, history, crashes, and
 //! the service protocol.
 

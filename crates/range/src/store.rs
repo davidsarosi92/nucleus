@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The ranges of one branch on this node, as they are (PLAN.md §M18):
 //! their descriptors in memory, loaded from their records, changed by
 //! splits and merges — each a transaction over the records, made in

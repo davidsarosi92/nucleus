@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The issuer's metadata and keys: `GET` as JSON, through `nucleus-http`
 //! (TLS; plain HTTP only to a loopback address).
 

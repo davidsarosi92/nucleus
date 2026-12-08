@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A SQL session: runs statements, with PostgreSQL's transaction rules.
 //!
 //! - Outside `BEGIN`, each statement runs in its own transaction

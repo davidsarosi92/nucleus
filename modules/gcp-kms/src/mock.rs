@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A stand-in for Google Cloud KMS, for tests (the `mock` feature): a
 //! key's `get`, `encrypt` and `decrypt` on a loopback port, the bearer
 //! token checked; a token endpoint that checks a service account's

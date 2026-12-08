@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `INSERT … ON CONFLICT` (PLAN.md §M15 D2) beyond `slt/87_upsert.slt`:
 //! writers racing on the same keys never see a unique violation and lose
 //! no update; every storage; parameters in `DO UPDATE`; privileges and

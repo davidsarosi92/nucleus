@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `Transaction::first` answers from memory inside a range it found the
 //! store empty in (PLAN.md §M14.20 W3): whatever the transaction writes,
 //! deletes and spills meanwhile, and whatever others commit, it gives what

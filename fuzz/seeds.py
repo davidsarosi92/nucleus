@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Makes the fuzz targets' seed inputs (fuzz/README.md): fuzz/seeds/<target>/.
 
     fuzz/seeds.py [--server target/release/nucleus] [--models target/models]

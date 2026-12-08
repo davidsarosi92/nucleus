@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Where a range may end, as the SQL layer lays out its keys (PLAN.md
 //! §M18 S2): its [`KeyLayout`], given to a store cut into ranges.
 //!

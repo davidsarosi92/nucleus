@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Evaluating a path over a json value: PostgreSQL's executor
 //! (`jsonpath_exec.c`), step for step — lax mode's unwrapping and
 //! wrapping and its silence about structural errors, strict mode's

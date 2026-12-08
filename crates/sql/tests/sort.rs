@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `ORDER BY` (PLAN.md §M14.27, sorts): the parallel sort of records —
 //! in memory and in scratch space, merged on one thread or in key ranges
 //! on several — is a stable sort; and a sort its input's primary-key order

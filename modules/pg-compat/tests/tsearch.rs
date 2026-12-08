@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! PostgreSQL's text search (PLAN.md §M14.21 T8): `to_tsvector(cfg, col)
 //! @@ maker(cfg, 'q')` rewritten to the text index's `col @@ q` finds the
 //! rows the values do — a stored `tsvector` against the same query,

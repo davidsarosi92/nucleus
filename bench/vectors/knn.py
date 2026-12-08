@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Exact nearest neighbours (PLAN.md §M14.12): `ORDER BY v <-> $1 LIMIT k`
 over a table of random float32 vectors, against numpy's brute force on the
 same data — the answers compared, the time and the bandwidth (the bytes of

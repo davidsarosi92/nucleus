@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The nucleus protocol over HTTP, a request at a time (PLAN.md §M16.6b
 //! W2): `POST /ncp` runs its messages in a session of its own, on a
 //! connection kept open between requests; logins are refused, throttled

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Installs nucleus on Windows (PLAN.md §M14.17 E1):
 #
 #   irm https://raw.githubusercontent.com/davidsarosi92/nucleus/main/scripts/install.ps1 | iex

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! HPACK, HTTP/2's header compression (RFC 7541), for a server: header
 //! blocks decoded — integers, strings, the Huffman code, the static and
 //! the dynamic table and its size updates — and encoded as literals

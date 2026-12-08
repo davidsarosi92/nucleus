@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What a storage model offers the measurements (one interface for the
 //! three measured — PLAN.md §M14.12 V4 — of which (C) is left).
 

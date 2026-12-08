@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Starts `nucleus server --mongo-compat` and drives it with a standard
 # MongoDB driver (pymongo, scripts/mongo-smoke.py) and with mongosh
 # (PLAN.md §M16 Q5).

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Subqueries unnested into joins (PLAN.md §M14.20 V10): a `WHERE` (or
 //! scan filter) conjunct `EXISTS (…)`, `NOT EXISTS (…)` or `x IN (…)`
 //! becomes a semi or anti join of the rows it filters with the subquery's

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Two variables (PLAN.md §M14.27 S3): `corr`, `covar_pop`, `covar_samp`
 //! and the `regr_*` family — PostgreSQL's (the SQL standard's), its
 //! argument order `(y, x)`, its types (doubles), its `NULL` and `NaN`

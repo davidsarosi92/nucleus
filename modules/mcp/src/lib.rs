@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A [Model Context Protocol](https://modelcontextprotocol.io) server for
 //! nucleus (nucleus PLAN.md §M14.10): an AI model — through any MCP client
 //! — lists and describes the tables (their comments too), samples rows,

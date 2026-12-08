@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The transaction layer's metrics (PLAN.md §M14.18).
 
 use nucleus_platform::metrics::{Counter, global};

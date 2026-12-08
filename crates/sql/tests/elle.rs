@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The transaction guarantees checked by Jepsen's history checker, Elle
 //! (PLAN.md §M14.29 S5; DOCS §5.2): sessions run transactions of appends
 //! to and reads of lists — Elle's list-append workload — at an isolation

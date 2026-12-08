@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Branches in SQL (PLAN.md §M14.13 B3): `CREATE BRANCH`, `DROP
 //! BRANCH`, `ALTER BRANCH … RESET`, `nc_catalog.branches` — a branch a
 //! database of its own, tables, rows and indexes included, sharing every

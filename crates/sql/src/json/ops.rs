@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What the operators and functions do to values (PLAN.md §M14.15 J2),
 //! on the binary form: reading in place, building new values from the
 //! bytes of the old ones' nodes (a node's bytes are a value's: nothing is

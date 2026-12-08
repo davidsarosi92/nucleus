@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MCP over HTTP (Streamable HTTP; PLAN.md §M14.10, D19): a remote
 //! client's JSON-RPC answered as `nucleus mcp` answers it, each request
 //! logged in with the database's roles and privileges; what the transport

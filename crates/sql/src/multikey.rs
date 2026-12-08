@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Multi-valued index parts (PLAN.md §M15 D5): an entry per element.
 //!
 //! A B-tree index's key part may be the elements of an array — `CREATE

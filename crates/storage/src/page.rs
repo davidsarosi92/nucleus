@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The on-disk page format.
 //!
 //! A database file is an array of [`PAGE_SIZE`]-byte pages; page `n` lives

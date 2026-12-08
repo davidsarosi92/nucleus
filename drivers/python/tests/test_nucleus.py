@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 """The Python driver against a running nucleus server (NUCLEUS_HOST,
 NUCLEUS_PORT; scripts/driver-tests.sh starts one) — or, given
 NUCLEUS_URL, whatever that connection string names: "file:<dir>" runs

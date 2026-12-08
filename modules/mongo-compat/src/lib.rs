@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MongoDB compatibility for nucleus (PLAN.md §M16 Q5, principle 11): a
 //! module, built on nucleus's public API alone (PLAN.md §M14.19).
 //!

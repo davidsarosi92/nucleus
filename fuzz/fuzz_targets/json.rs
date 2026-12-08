@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `json` (PLAN.md §M14.15): text parsed into the binary form and back,
 //! and bytes read as the binary form — the laws that make the form
 //! canonical hold, and nothing panics; and the operators (J2) on the

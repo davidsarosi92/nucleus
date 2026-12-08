@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Work past `work_mem` (PLAN.md §M14.11 L6): the same statements give the
 //! same results with 64 kB as with the default, while the small limit
 //! sends their sorts and materialised rows to scratch space — sealed,

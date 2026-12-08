@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Erasure (PLAN.md §M14.24 R2).  `ALTER TABLE t SET SUBJECT (column, …)`
 //! marks the columns that say whose a row is (a memory store's `subject`
 //! is marked when it is made); `FORGET SUBJECT value` deletes, in one

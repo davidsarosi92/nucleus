@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Chunk tables kept current with their documents (PLAN.md §M14.22 E7):
 //! `CREATE TABLE c CHUNKS OF docs (body) BY … SIZE …`, chunked again in
 //! the writer's transaction, unchanged chunks keeping their rows and

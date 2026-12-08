@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # The container image's build context (packaging/Dockerfile, PLAN.md
 # §M14.17 E1) from scripts/package.sh's archives: the static binaries of
 # each Linux musl archive in <ctx>/linux/<amd64|arm64>/, an empty data/.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Registered types (PLAN.md §M14.19): a module's type — `geopoint`, with
 //! equality and a distance but no order and no key encoding — is stored,
 //! read back, compared and grouped, and refused exactly where it lacks an

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """`INSERT … ON CONFLICT` measured against PostgreSQL (PLAN.md §M15 D2).
 
     python3 bench/upsert.py --nucleus target/release/nucleus [--rows 200000]

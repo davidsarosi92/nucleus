@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Time travel in SQL (PLAN.md §M14.14 TT2–TT4): a read-only
 //! transaction, every statement of a session, or one table, at a past
 //! time or commit — the catalog as it was then too; how far back it

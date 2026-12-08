@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Constraints checked online (issue #18, step 3): `SET NOT NULL` and
 //! `ADD CHECK` recorded first — writers obey them — then the rows of a
 //! snapshot checked, then made to hold; `ADD UNIQUE` built as an index

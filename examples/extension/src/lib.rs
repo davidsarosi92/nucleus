@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! `geo`: a sample nucleus module — a type, a function and a catalog
 //! view, added through nucleus's extension API alone (`nucleus_sql::ext`),
 //! without touching the core.  See README.md for how it is built.

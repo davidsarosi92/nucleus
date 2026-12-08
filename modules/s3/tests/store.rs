@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The S3 repository against a stand-in object store (PLAN.md §M14.18
 //! O3b): every request's signature checked as S3 checks it, listings in
 //! pages, then backups — a full one, an incremental one — written there

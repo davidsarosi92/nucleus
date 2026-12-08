@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Generate crates/sql/src/text/word_breaks.rs: the Unicode word-break
 property (UAX #29) and Extended_Pictographic as sorted code-point ranges.
 

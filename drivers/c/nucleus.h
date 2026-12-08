@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Dávid Sárosi */
+/* SPDX-License-Identifier: MIT */
+
 /*
  * libnucleus — the C driver for nucleus: the nucleus protocol (ncp,
  * DOCS.md section 10).  C99, no dependencies; POSIX sockets, and Winsock

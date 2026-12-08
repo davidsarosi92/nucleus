@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """PostgreSQL's answers for pg-compat's text search (PLAN.md §M14.21 T8).
 
 Random `tsvector`s and `tsquery`s — phrases at distances 0 to 3 over

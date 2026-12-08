@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A hand-written recursive-descent parser (Pratt-style for expressions),
 //! for a PostgreSQL-like dialect (PLAN.md D4).
 

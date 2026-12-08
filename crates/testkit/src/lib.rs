@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The nucleus test kit: what the SQL layer, the front ends and modules
 //! test with (PLAN.md §M14.19 — shared test material is a package, so a
 //! module's tests need no files outside its folder).

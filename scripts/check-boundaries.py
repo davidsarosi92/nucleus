@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """The boundary check (PLAN.md §M14.19), in both directions:
 
 - the core (crates/) depends on no module (modules/) and no edition

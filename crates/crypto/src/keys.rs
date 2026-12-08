@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! Keys and their wrapping (PLAN.md §M14.30 K1): a root key (a KEK)
 //! wraps data keys (DEKs) — envelope encryption — so one key kept outside
 //! the database guards all the others, which are stored only wrapped.

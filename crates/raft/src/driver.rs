@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The placement driver (PLAN.md §M20 C2, D28): the cluster's one
 //! decider, the leader of the *system range*.
 //!

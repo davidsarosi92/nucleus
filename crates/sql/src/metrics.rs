@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The SQL layer's metrics (PLAN.md §M14.18): statements, their
 //! latencies and rows, embedding models' calls, sessions; and the lower
 //! layers' instruments registered with them.  `nc_catalog.metrics` reads

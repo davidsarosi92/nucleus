@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Stop requests for nucleus (issue #17): the process asked to stop —
 //! `SIGTERM` (what `docker stop`, systemd, launchd and Kubernetes send),
 //! `SIGINT` (Ctrl-C) or `SIGHUP` on Unix; Ctrl-C, Ctrl-Break or the

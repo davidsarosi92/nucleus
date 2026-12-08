@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! The Rust driver against an in-process nucleus server: types both ways,
 //! parameters, errors, transactions, and the slt suite over the nucleus
 //! protocol (PLAN.md §M14.7 "done when").

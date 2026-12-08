@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The PostgreSQL front end: the SQL layer's scripts and this module's run
 //! over the wire (PLAN.md §M12 "done when"), authentication, and the
 //! extended protocol through a real PostgreSQL driver.

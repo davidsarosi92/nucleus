@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // JavaScript/TypeScript driver for nucleus: the nucleus protocol (ncp,
 // DOCS.md section 10).  Node.js (Bun, Deno), no dependencies; in a
 // browser, browser.ts is the package's entry.

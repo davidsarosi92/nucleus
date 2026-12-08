@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Finding bytes in a store's files (PLAN.md §M14.24 R2c): the proof an
 //! erasure asks for — that none of the values it removed is still in any
 //! file of the directory.

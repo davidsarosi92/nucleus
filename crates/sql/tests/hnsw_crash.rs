@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! HNSW indexes under crashes (PLAN.md principle 5, §M14.12 V4b): writes
 //! to a table with an HNSW index — inserts, vectors changed, deletes,
 //! rollbacks — and the index's upkeep (seals and folds) on the

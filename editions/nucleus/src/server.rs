@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus server`: the front ends a command line names — the nucleus
 //! protocol by default, PostgreSQL compatibility (the `pg-compat` module,
 //! which this edition includes) and MongoDB's (`mongo-compat`) on request,

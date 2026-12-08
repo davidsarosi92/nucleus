@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! JSON Web Tokens (RFC 7519) in compact form, their signatures (RFC 7515,
 //! 7518, 8037) and key sets (RFC 7517).
 

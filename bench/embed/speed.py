@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """nucleus's local models against fastembed (ONNX Runtime) on the same
 texts (PLAN.md §M14.22 E3c): texts and tokens a second, on one core and
 on all of them.

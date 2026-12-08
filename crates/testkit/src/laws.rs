@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The type law kit (PLAN.md §M14.19, "Laws, checked for every type"):
 //! the laws of `nucleus_sql::laws`, checked property-based on any type —
 //! built-in or a module's — with values from a generator.

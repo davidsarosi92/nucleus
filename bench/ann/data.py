@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """The public ANN datasets for the HNSW prototypes (PLAN.md §M14.12 V4),
 as ann-benchmarks publishes them, converted once to raw files the Rust
 side reads without an HDF5 library.

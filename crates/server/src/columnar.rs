@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The columnar result format (`ncp` version 7, DOCS §10): a batch of
 //! rows sent as one buffer per column, laid out so a driver can hand the
 //! buffers over without building a value per cell — numpy arrays, Arrow

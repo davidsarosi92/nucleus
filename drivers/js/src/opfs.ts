@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The browser's slot pool: files in the Origin Private File System, each
 // held open for synchronous access (PLAN.md section M14.23).  Only a
 // worker may hold such a handle, and opening one is asynchronous — which

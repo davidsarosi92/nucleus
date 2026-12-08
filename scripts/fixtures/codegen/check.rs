@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The Rust nucleus codegen makes (scripts/driver-tests.sh codegen): it
 //! compiles (warnings denied) and its structs take the rows.
 #![deny(warnings)]

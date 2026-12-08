@@ -35,6 +35,19 @@ a patch, an issue's code):
 Each commit ends with a `Signed-off-by: Name <address>` line (`git commit
 -s`), stating that you agree to these terms for it.
 
+## Where code comes from
+
+nucleus takes ideas from other systems and papers, credited, and writes
+them in its own code; it does not copy or translate other projects'
+code ([PROVENANCE.md](PROVENANCE.md)).  A contribution follows the same
+rule: an idea you took is credited in
+[ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md); code from elsewhere comes
+only as `CLAUDE.md` ("Credit what is taken") says, agreed first.  A new
+code file starts with its SPDX header — `scripts/provenance.py headers`
+adds it, with your name added to the copyright line if you want it
+there — and `scripts/provenance.py check` and `reuse lint`
+(<https://reuse.software>) pass.
+
 ## Security
 
 Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).

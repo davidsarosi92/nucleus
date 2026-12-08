@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A GraphQL query compiled to **one** SQL statement (PLAN.md §M16.6b G1;
 //! the way of pg_graphql and PostGraphile, so no N+1): each root field a
 //! column of one row, its JSON built in the statement — a relation a

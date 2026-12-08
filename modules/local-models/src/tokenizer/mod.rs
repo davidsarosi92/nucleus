@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Tokenizers read from Hugging Face's `tokenizer.json` (PLAN.md §M14.22
 //! E3a): the two families the BERT-style embedding models use, each
 //! exactly as `tokenizers` runs it, so a model sees the ids it was

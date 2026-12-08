@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Signed integers of any size (PLAN.md §M14.27 S2): what exact statistics
 //! compute their results from once the rows are summed — a variance's
 //! numerator `n·Σx² − (Σx)²` from exact power sums, its quotient rounded

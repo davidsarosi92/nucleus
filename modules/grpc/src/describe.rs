@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protobuf files described — messages, their fields and oneofs,
 //! services and their methods — and written two ways: as `.proto` text
 //! (`nucleus codegen proto`) and as `FileDescriptorProto`

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The nucleus protocol (`ncp`, DOCS §10) from a client's first byte: its
 //! messages, the parameters and rows they carry, `COPY`'s data and the
 //! login — with no password asked (so the fuzzer reaches the statements)

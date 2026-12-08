@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A path's text as PostgreSQL normalizes it: keys and variables quoted,
 //! `lax` left out, operators parenthesized by priority (`($."a" + 1)`),
 //! numbers as `numeric` prints them.  One difference: an operator or a

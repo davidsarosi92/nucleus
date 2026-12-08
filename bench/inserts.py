@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """One-row `INSERT`s from several sessions at once (PLAN.md §M14.14):
 commits a second through `nucleus server`, each its own transaction, the
 sessions' commits grouped by the server.

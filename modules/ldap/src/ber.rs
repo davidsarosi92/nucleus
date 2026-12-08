@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Just enough BER (X.690) for LDAP's messages (RFC 4511): definite
 //! lengths, the universal types LDAP uses, and its tags.
 

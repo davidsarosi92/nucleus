@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Live queries over one table's rows (PLAN.md §M16.6 S4): after a
 //! commit, the rows it wrote are read and run through the query's
 //! filters, policies and projection — not the whole query — where the

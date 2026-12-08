@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """The 22 TPC-H queries (TPC-H 3.0, §2.4) with the specification's
 validation parameters; Q15's view as a `WITH` (the specification's
 approved variant).  Plain SQL both systems run as written."""

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """The embedding models §M14.22 E3 is checked with, fetched once from
 their publishers' Hugging Face repositories into target/models.
 

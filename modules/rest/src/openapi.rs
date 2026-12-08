@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The OpenAPI 3.0 document of the tables a caller sees (`GET /rest/`):
 //! a path per table with its methods and the query string's parameters,
 //! a schema per table from its columns — for clients generated from it

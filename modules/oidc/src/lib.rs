@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! OpenID Connect for nucleus (PLAN.md §M14.25): logins by identity tokens.
 //!
 //! An [`Oidc`] is a `nucleus_server::Bearer`: a client sends a JWT its

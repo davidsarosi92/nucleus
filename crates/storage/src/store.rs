@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The store: a copy-on-write B+tree made durable by a write-ahead log.
 //!
 //! # Writes

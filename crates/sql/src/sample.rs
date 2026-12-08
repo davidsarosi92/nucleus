@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sampling and splits (PLAN.md §M14.27 S7).
 //!
 //! **`TABLESAMPLE BERNOULLI (p) | SYSTEM (p) [REPEATABLE (seed)]`**

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! CRC-32C (Castagnoli), the checksum on every page and every WAL record.
 //! Chosen over CRC-32 for its better error detection on storage data and
 //! because CPUs accelerate it: `nucleus-kernels` computes it by the CPU's

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Path text to [`Path`]: PostgreSQL's `jsonpath` grammar, one token of
 //! look-ahead, recursive descent.  What PostgreSQL refuses while it reads
 //! a path — `@` outside a filter, `last` outside a subscript, an unknown

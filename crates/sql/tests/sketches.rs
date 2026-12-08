@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sketches (PLAN.md §M14.27 S6): `approx_count_distinct` / `hll`,
 //! `approx_percentile` / `ddsketch`, `approx_top_k` — the same bytes in
 //! every executor (a row at a time, by batches, on workers, past

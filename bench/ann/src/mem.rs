@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The graph in memory, as hnswlib keeps it: the reference the storage
 //! models are measured against (what a hop costs with no storage under
 //! it), and the store the core is checked on.

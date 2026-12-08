@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sealed rows (PLAN.md §M14.30 K4a): a table stored `sealed` keeps each
 //! row under its subjects' key — nothing of it in the clear in any file,
 //! log or data; `FORGET SUBJECT` destroys the key, and with it every copy

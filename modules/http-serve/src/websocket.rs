@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! WebSocket (RFC 6455): the opening handshake, then frames.
 //!
 //! - A server checks a request with [`is_upgrade`] and answers it with

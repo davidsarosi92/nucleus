@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Bound expressions — names resolved to positions — and their evaluation.
 
 use std::cell::RefCell;

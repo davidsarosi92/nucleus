@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Engines behind the store (PLAN.md §M14.28 L1): a key range — a table,
 //! an index, a partition — routed to an engine other than the B+tree.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The engine's worker in a page (PLAN.md section M14.23): browser.ts's
 // Database sends it calls; it runs them on the engine, its storage in
 // OPFS (reachable for synchronous access only from a worker).

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Embeds every `slt/*.slt` script (see `core_scripts`).
 
 use std::fmt::Write;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Streams (PLAN.md §M16.5 S2) beyond `slt/97_streams.slt`: a table
 //! write and its event commit together (the outbox), appenders never
 //! conflict and leave no gap, consumers of one group take every entry

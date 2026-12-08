@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # The root key in a key management service, against the real thing or its
 # emulator (PLAN.md §M14.30 K3).  For each service: a database encrypted
 # under its key by `nucleus sql --root-kms <scheme>:<key>`, its keyring

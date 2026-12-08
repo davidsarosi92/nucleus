@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The f32 matrix product's speed on one core: `matmul [M K N ...]`,
 //! GFLOP/s for each shape (BERT-small's by default).
 

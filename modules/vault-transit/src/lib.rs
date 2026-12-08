@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! nucleus's root key kept in HashiCorp Vault's Transit secrets engine (or
 //! OpenBao's, its open fork with the same API) (PLAN.md §M14.30 K3): the
 //! data keys of the keyring (`<dir>.keyring`) wrapped by Transit's

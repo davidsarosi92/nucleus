@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The Porter stemmer (M. F. Porter, "An algorithm for suffix
 //! stripping", Program 14(3), 1980) as its author's reference
 //! implementation has it — with that implementation's three departures

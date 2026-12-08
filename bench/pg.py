@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """PostgreSQL as the benchmarks' baseline (PLAN.md §M14.31 P1): native on
 the machine nucleus runs on — not in a VM — in a cluster of its own,
 tuned for the machine as its documentation and PGTune (Le Kov, the

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Indexes on JSON, nucleus against PostgreSQL's (PLAN.md §M14.15 J4c).
 
     python3 bench/json/index.py --nucleus target/release/nucleus [--rows 200000] [--no-pg]

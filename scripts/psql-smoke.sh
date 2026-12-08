@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Starts `nucleus server` and drives it with the real psql (PLAN.md §M12).
 #
 #   scripts/psql-smoke.sh <path-to-nucleus-binary>

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The browser edition in a real browser (PLAN.md §M14.23): serves the
 // repository, opens examples/browser/index.html in headless Chrome, and
 // checks that its database persists — across a reload, a reload with the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A statement's budget over work the executor does not scan itself: an
 //! index build reads every row of its table, and stops at the statement's
 //! deadline (`57014`) as a scan does — on its workers too — leaving no

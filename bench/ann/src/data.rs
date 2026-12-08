@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Datasets as `bench/ann/data.py` writes them — `train.f32`, `test.f32`,
 //! `neighbors.i32` and `meta.txt` in a directory — read and written.
 

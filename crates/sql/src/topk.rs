@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The most frequent values (PLAN.md §M14.27 S6): `approx_top_k(x, k)`
 //! and `approx_top_k_counts(x, k)`, by Misra and Gries's frequent-items
 //! summary ("Finding repeated elements", 1982) in the batched, mergeable

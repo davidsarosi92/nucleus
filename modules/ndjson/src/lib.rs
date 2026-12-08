@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A sample protocol adapter for nucleus (PLAN.md §M16.5 S6, D21):
 //! newline-delimited JSON over TCP onto streams — the pattern a module
 //! mapping an external protocol onto nucleus follows, built on the public

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Approximate quantiles within a relative error (PLAN.md §M14.27 S6):
 //! DDSketch (Masson, Rim, Lee, VLDB 2019).
 //!

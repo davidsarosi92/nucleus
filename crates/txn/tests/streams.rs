@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Streams in the engine (PLAN.md §M16.5 S1, D23): appends numbered by
 //! the commit — dense, in commit order, never reused —, their time, the
 //! head, savepoints, waiting, crashes.

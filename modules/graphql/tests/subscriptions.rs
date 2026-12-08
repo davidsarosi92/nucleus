@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! GraphQL subscriptions over a WebSocket (PLAN.md §M16.6b G3):
 //! `graphql-transport-ws`'s messages and closes, a subscription's result
 //! sent again after each change and only then, what row-level security

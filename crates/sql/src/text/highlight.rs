@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Highlights and snippets (PLAN.md §M14.21 T6): `highlight(body @@ q)`
 //! — the text with the words the query found marked — and
 //! `snippet(body @@ q)` — its best stretch of words, marked.  Functions of

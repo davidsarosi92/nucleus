@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Rows kept a column at a time: what an operator holds when it gathers
 //! many rows from batches (a hash join's table) — one array a column, no
 //! allocation per row, and for numbers a fraction of a row's memory.

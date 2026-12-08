@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sync from a database in the process to a server (PLAN.md §M16.7 Y6):
 //! `nucleus_client::sync` over the in-process pipe, the device's outbox
 //! kept across a close.

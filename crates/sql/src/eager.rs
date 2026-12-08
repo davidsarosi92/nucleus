@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Eager aggregation (PLAN.md §M14.20 V13; Yan & Larson, VLDB 1995): a
 //! grouping by the left side of a join, whose left rows are each a group
 //! of their own, computed on the right side by its join key first — then

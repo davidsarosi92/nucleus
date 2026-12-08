@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! B+tree node format.
 //!
 //! A node is one page.  Payload layout (little-endian), as written since

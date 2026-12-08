@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Mutations (PLAN.md §M16.6b G2), in Hasura's forms: `insert_<t>`,
 //! `insert_<t>_one`, `update_<t>`, `update_<t>_by_pk`, `delete_<t>`,
 //! `delete_<t>_by_pk`.  Each root field is **one** statement — `WITH m AS

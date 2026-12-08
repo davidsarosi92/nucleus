@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Live queries' shared runs (PLAN.md §M16.6 S4): subscriptions to the
 //! same query, with the same parameters, by the same identity, take one
 //! run a commit; any other identity, setting or parameter runs its own.

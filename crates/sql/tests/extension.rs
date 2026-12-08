@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A module from outside the SQL crate adds a function, an aggregate, a
 //! table function and a catalog view through the extension API alone
 //! (PLAN.md principle 12), and a session with it uses them like the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Models and `embed()` (PLAN.md §M14.22 E2b), with the built-in
 //! `hashing` provider and a counting one registered here.
 

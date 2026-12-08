@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Table storage as a module (PLAN.md §M14.20 V6): a module adds a storage
 //! through the extension API, tables name it, and everything the SQL
 //! layer does with rows — writes, keys and unique checks, secondary

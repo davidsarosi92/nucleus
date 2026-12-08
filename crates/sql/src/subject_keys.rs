@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Subjects' keys (PLAN.md §M14.24 R6): what a backup seals each entry
 //! about a subject with, kept apart from the data and its backups, and
 //! destroyed by `FORGET SUBJECT` — the backups taken before then hold the

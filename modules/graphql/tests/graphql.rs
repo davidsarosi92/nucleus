@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! GraphQL over the `web` front end (PLAN.md §M16.6b G1): answers as the
 //! same SQL gives them, the schema read from the catalog with the caller's
 //! eyes, the database's privileges, row-level security and statement

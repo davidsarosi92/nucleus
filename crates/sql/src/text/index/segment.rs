@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A text index's segment (PLAN.md §M14.21 T4): an immutable inverted
 //! index of some documents — each document's primary key, the hash of its
 //! text and its length in terms; the terms, sorted, each with its

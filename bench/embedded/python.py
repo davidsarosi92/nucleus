@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """The embedded edition from Python (PLAN.md §M14.23): `SELECT 1` on a
 database in this process against the same over loopback TCP to `nucleus
 server` (the median of 20,000 after 1,000 untimed), and a million rows of

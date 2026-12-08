@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The nucleus protocol (`ncp`, DOCS §10): one connection.
 
 use std::collections::VecDeque;

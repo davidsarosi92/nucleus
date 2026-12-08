@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Column type changes that keep every stored value (issue #18, step 2):
 //! the same type changes nothing, a wider one only the catalog, and a
 //! narrower one checks the rows — online, writers obeying the new type

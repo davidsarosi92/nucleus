@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! HNSW as an index method (PLAN.md §M14.12 V4b): built over a table's
 //! rows, kept on inserts, updates and deletes (a delta, sealed and folded
 //! by the upkeep), searched — its answers held to the exact search's —

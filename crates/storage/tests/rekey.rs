@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A new key for an encrypted store, online (PLAN.md §M14.30 K3f): the
 //! pages the old key sealed sealed again in place while writes go on, a
 //! store reopened midway, a store given its new key as it opens, and a

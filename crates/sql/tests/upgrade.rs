@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A registered type's encoding upgraded on a populated database (PLAN.md
 //! §M14.19 "done when"): old and new values read side by side, `ALTER
 //! TYPE … UPGRADE` rewrites them all — atomically, crash-tested — an

@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Builds the engine for the browser (PLAN.md §M14.23): the embedded edition
 # for wasm32-wasip1, without the model modules (a browser calls no
 # provider's API with a key in the page, and runs no local model), into

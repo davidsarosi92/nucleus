@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Live queries (PLAN.md §M16.6 S2): `SUBSCRIBE name AS query`,
 //! `CHANGES name [WAIT ms]`, `UNSUBSCRIBE name | ALL`.
 //!

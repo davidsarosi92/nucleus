@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The drivers' conformance cases (drivers/README.md), on a connection to a
 // server (NucleusTests) or to a database in the process
 // (NucleusEmbeddedTests: this file, linked there).

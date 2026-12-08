@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Hints beside errors (PLAN.md §M14.10): the common error codes come
 //! with what to do about them.
 

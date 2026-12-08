@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `json` (PLAN.md §M14.15 J1) through SQL: stored, read back after a
 //! reopen, compared, ordered, grouped, a key and an index, cast — and its
 //! numbers exact at any size.

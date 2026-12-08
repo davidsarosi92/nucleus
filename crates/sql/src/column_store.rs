@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Columnar storage (PLAN.md §M14.20 V7): a table's rows as column
 //! segments, for scans that read few columns of many rows.
 //!

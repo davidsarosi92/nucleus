@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // Runs a wasm32-wasip1 program (a test binary) under Node's WASI, the
 // way cargo runs a target's binaries: `.cargo/config` or
 // CARGO_TARGET_WASM32_WASIP1_RUNNER="node scripts/wasi-run.mjs" (PLAN.md

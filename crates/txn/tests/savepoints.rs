@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Savepoints (SQL's `SAVEPOINT`, issue #24): a rollback to one takes back
 //! every write after it — held in memory or spilled into the store as an
 //! intent — and the transaction goes on; a release keeps them.  Checked

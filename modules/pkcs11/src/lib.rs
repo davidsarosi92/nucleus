@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! nucleus's root key kept in a hardware security module — or any
 //! PKCS#11 token: a smart card, a cloud HSM's client library, SoftHSM —
 //! (PLAN.md §M14.30 K3): the data keys of the keyring (`<dir>.keyring`)

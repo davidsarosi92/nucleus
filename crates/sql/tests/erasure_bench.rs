@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The erasure's measurement (PLAN.md §M14.24 R2c; docs/benchmarks.md
 //! "Erasure"), on real files — not run by default:
 //!

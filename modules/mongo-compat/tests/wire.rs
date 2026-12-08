@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The MongoDB front end over a socket, spoken by a client of the test's
 //! own (this crate's BSON): the handshake a driver makes, a login by
 //! SCRAM-SHA-256, CRUD and queries, the errors drivers act on.  `mongosh`

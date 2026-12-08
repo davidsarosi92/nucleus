@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A group's log: entries from its snapshot's point on, and which of them
 //! are persisted, committed and applied.
 

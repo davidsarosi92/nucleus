@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Traces (PLAN.md §M14.18 O2b): spans the layers make — a statement's —
 //! handed to a sink a module installs (the OTLP exporter), as the
 //! metrics are handed to exporters.  Nothing is made while no sink is

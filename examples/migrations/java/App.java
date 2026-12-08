@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The sample project's Java program (PLAN.md §M14.16 M6): the functions
 // nucleus codegen made of queries.sql (Queries.java), on a server whose
 // schema migrations/ made.  Run by ../run.sh.

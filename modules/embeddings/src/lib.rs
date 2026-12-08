@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Embedding model providers for nucleus (PLAN.md §M14.22 E2b): what
 //! `CREATE MODEL m USING openai | cohere | voyage WITH (…)` calls.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Ordered-set aggregates (PLAN.md §M14.27 S5): `percentile_cont`,
 //! `percentile_disc`, `mode` and `median` against their definitions —
 //! the group's values sorted, the ranks read off — by groups and over a

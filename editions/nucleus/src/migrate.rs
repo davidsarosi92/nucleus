@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus migrate` (PLAN.md §M14.16 M2): versioned migration files,
 //! applied in order, each in one transaction with its record
 //! (`RECORD MIGRATION`, read back as `nc_catalog.migrations`).

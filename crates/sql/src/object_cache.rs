@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Decoded objects of index methods, kept in memory across transactions
 //! (PLAN.md §M14.12 V4: an HNSW hop is a memory access; §M14.21: a text
 //! index's segments).  Objects are keyed by a hash of their contents, so

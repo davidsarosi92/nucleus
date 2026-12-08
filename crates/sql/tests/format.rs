@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The SQL layer's format record (PLAN.md principle 6): written on first
 //! use, and a database in a newer format is refused, not misread.
 

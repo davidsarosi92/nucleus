@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Embeds texts as `bench/embed/encoder.py` compares them with ONNX
 //! Runtime: `embed MODEL_DIR [THREADS] < texts.jsonl > vectors.f32`, one
 //! JSON string a line in, the vectors out as little-endian `f32`s, one

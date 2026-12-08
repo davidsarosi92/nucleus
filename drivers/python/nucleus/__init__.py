@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 """Python driver for nucleus: the nucleus protocol (ncp, DOCS.md section 10).
 
 Pure Python, no dependencies.  The API follows DB-API 2.0 where it fits::

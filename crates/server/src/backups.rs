@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Scheduled backups (PLAN.md §M14.18 O3c): `nucleus server --backup-to
 //! <repository> --backup-every <interval>` — a backup each interval after
 //! the repository's last (at once if that is overdue), every

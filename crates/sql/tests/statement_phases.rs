@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Where a read by key spends its time (PLAN.md §M14.33 R1): the suite's
 //! `SELECT s FROM b WHERE id = <n>` on a table of `PHASES_ROWS` rows
 //! (`bench/run.py`'s), in the process, phase by phase — and the

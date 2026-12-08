@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! GraphQL over a WebSocket (PLAN.md §M16.6b G3): `graphql-transport-ws`,
 //! the protocol of the graphql-ws library, which Apollo's and Hasura's
 //! clients speak.

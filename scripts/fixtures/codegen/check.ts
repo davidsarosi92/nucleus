@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // The TypeScript nucleus codegen makes (scripts/driver-tests.sh codegen):
 // it type-checks (tsc --strict) and its values are what the types say.
 import assert from "node:assert/strict";

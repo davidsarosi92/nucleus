@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Fixed-width little-endian encoding of what a member persists.
 
 use std::sync::Arc;

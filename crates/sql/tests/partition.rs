@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Partitioning (PLAN.md §M14.20 V9) against a plain table: the same writes
 //! — routed inserts, updates that move rows between partitions, deletes —
 //! leave the same rows, every query agrees, partitions are left out when a

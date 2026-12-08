@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The write-ahead log: an append-only sequence of checksummed records in
 //! segment files.
 //!

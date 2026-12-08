@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Secrets (PLAN.md §M14.22): credentials the database uses on its own
 //! behalf — an embedding provider's API key — kept so that nothing shows
 //! them.

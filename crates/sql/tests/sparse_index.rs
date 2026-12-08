@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The sparse vector index (PLAN.md §M14.21 T7b): `ORDER BY sv <#> q, id
 //! LIMIT k` ranked by the index held to the same order computed on every
 //! row — with filters, after inserts, updates and deletes (the delta),

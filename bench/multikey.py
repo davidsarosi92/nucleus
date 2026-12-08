@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Multi-valued indexes measured against PostgreSQL's GIN and MongoDB's
 multikey indexes (PLAN.md §M15 D5).
 

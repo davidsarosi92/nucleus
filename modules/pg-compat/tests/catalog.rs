@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The module's SQL side in a local session: its scripts, and that a
 //! registry with it has PostgreSQL's catalog and functions.
 

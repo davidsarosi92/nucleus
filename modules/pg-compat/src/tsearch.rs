@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! PostgreSQL's text search in pg-compat (PLAN.md §M14.21 T8): the types
 //! `tsvector` and `tsquery` with PostgreSQL's text forms, `to_tsvector`,
 //! `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery`,

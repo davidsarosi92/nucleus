@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The tokenizers on the models' own `tokenizer.json`, against ids
 //! Hugging Face's `tokenizers` gives (`bench/embed/tokens.py` compares
 //! whole corpora).  The files are not in the repository: they are looked

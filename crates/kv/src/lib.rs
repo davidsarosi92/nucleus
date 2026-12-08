@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The KV contract — the interface every layer above the core is written
 //! against (PLAN.md principle 1), and that the distributed implementation
 //! (§F3) will also implement.

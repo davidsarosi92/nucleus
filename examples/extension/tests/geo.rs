@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! The sample module: through SQL, its laws, and over the nucleus protocol
 //! of a custom build.
 

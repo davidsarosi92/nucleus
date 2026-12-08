@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The SQL analyzer (PLAN.md §M14.9) where slt cannot reach: `EXPLAIN
 //! ANALYZE`'s times, which differ from run to run.
 

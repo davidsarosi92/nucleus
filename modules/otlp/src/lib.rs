@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! OpenTelemetry for nucleus (PLAN.md §M14.18): a *push* exporter — the
 //! process's metrics ([`nucleus_platform::metrics`]) and statements'
 //! spans ([`nucleus_platform::trace`]) sent to a collector over

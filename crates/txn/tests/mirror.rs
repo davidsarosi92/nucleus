@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Mirrored prefixes ([`Engine::mirror`], PLAN.md §M14.28 L3b): a write
 //! under a source prefix is written under its destination too, unchecked
 //! there; a copy's direct write there is checked, and loses to a mirrored

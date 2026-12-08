@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The extension point for protocol adapters (PLAN.md §M16.5 S6, D21): a
 //! module that maps an external protocol onto a stream's appends
 //! (ingest) or onto its entries read in order from a `seq` (egress) —

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus promote` (PLAN.md §M17.5 R4): makes a running replica the
 //! primary of a new epoch — `SELECT nc_promote()` over the connection.
 

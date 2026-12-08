@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // The nucleus console (PLAN.md §M14.17 E3, E4): one page for a server
 // (its HTTP API, below) and for the playground (the engine in the page,
 // which hands `start` a backend of its own).  No dependencies; every value

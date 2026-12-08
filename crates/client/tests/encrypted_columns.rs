@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! Client-side encrypted columns (PLAN.md §M14.30 K5): the format's test
 //! vectors, which every driver checks (`drivers/encrypted-columns.txt`;
 //! `NUCLEUS_WRITE_VECTORS=1` writes them again), and a column through a

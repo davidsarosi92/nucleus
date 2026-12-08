@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """TPC-H on nucleus and on PostgreSQL (PLAN.md §M14.20 V10, by §M14.31
 P1's method): the same generated data (bench/tpch_data.py), schema and
 indexes (primary keys, and the foreign keys' columns, as the

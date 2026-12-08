@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """ClickBench on nucleus and on PostgreSQL (PLAN.md §M14.20 V10, by
 §M14.31 P1's method): the
 benchmark's `hits` table (its PostgreSQL schema) and 43 queries, taken

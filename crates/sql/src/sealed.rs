@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sealed rows (PLAN.md §M14.30 K4a): a table storage that keeps each
 //! row as [`crate::storage::RowStorage`] does, its stored value sealed
 //! under the key of its subjects — so destroying a subject's key

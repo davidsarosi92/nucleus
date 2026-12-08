@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The storage layer's metrics (PLAN.md §M14.18): what it does that is
 //! not counted elsewhere.  The page cache's counters and the pages in use
 //! are read from the store when a snapshot is taken (`nucleus-kv`'s

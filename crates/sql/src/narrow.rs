@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Narrow rows through joins (PLAN.md §M14.20 V10): a join copies each
 //! row it gives — its left row and its right row, every column — so the
 //! columns nothing above reads are dropped below it.  The plan is walked

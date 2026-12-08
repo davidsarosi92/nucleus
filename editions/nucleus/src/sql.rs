@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus sql` / `ncsql`: the nucleus SQL shell (PLAN.md §M14.6) — over a
 //! local database directory, or connected to a nucleus server.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Privileges on objects (PLAN.md §M14.25): `GRANT` / `REVOKE` on tables
 //! (and their columns), schemas, functions, types and the database, with
 //! `WITH GRANT OPTION`, default privileges for tables not yet made, and

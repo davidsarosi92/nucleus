@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Hybrid search (PLAN.md §M14.21 T7): `ORDER BY rrf(…)` and `convex(…)`
 //! against the same fusion computed here from every row's score and
 //! distance — with indexes (the text index and HNSW ranking the

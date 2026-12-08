@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Query plans: the tree the binder builds, the optimizer rewrites and the
 //! executor runs.  Each node's output is a row of `width()` values.
 

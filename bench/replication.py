@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Replication measured (PLAN.md §M17.5 R7).
 
     python3 bench/replication.py --nucleus target/release/nucleus [--seconds 5]

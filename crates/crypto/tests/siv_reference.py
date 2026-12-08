@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 """A reference for nucleus_crypto::siv, written apart from the Rust code:
 ChaCha20's block function and Poly1305 from RFC 8439's definitions
 (Python integers, no limbs), checked against the RFC's own test vectors,

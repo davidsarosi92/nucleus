@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An encrypted database end to end (PLAN.md §M14.30 K2b–K2d): values
 //! written through SQL into every kind of structure — a row table with a
 //! text index, a column table, JSON documents, a vector table with an

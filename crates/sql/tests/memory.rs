@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Memory stores (PLAN.md §M14.24 R1): what `REMEMBER` did, its merge
 //! never reaching a row the caller may not see, `recall` under row-level
 //! security, `REMEMBER` with parameters, and expired rows deleted.

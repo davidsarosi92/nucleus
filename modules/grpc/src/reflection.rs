@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! gRPC server reflection (`grpc.reflection.v1`, and `v1alpha` with the
 //! same messages; PLAN.md §M16.6b P2): what `grpcurl` and Postman ask —
 //! the services, and the file that defines a symbol or has a name, as

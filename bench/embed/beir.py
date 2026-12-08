@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """§M14.22's *Done when*, checked whole on BEIR (PLAN.md §M14.22 E8b):
 documents to ranked chunks, by a local model, in the database.
 

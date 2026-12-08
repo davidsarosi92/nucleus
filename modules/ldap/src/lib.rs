@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! LDAP for nucleus (PLAN.md §M14.25): passwords checked by a directory.
 //!
 //! An [`Ldap`] is a `nucleus_server::Directory`: for a role without a

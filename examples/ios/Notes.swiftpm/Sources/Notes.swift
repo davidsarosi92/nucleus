@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The notes, in a nucleus database in the app's Application Support
 // directory: opened once, one session for the app.
 

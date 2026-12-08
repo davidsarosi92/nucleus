@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """nucleus's tokenizers against Hugging Face's `tokenizers` (PLAN.md
 §M14.22 E3a): the ids of every text, compared exactly.
 

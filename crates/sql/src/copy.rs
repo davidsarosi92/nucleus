@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `COPY t FROM STDIN` (PLAN.md §M14.11): rows loaded from the client in
 //! one statement, without a statement per row — parsed as the data
 //! arrives (PostgreSQL's text format or CSV), or typed rows the protocol

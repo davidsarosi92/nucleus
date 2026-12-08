@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! gRPC for nucleus (PLAN.md §M16.6b P1, D20): a front end, `grpc`
 //! (`--grpc`, `127.0.0.1:20040`), serving `nucleus.v1.Nucleus` over
 //! HTTP/2 (`nucleus-http-serve`'s, synchronous) — cleartext with prior

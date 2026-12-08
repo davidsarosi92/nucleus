@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The buffer pool: a fixed number of page frames caching the pager.
 //!
 //! [`BufferPool::fetch`] returns a [`PageRef`] that **pins** the page: a

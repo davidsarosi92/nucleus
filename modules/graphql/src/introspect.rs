@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The schema as GraphQL describes itself (the specification, §4):
 //! `__schema` and `__type(name:)`, answered from the type system the
 //! catalog's schema makes — the types the compiler takes, so tools

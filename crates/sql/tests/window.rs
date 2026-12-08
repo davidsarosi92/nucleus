@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Window functions (PLAN.md §M14.27 S4) against their definitions: each
 //! frame's aggregate is what a brute-force pass over the rows the frame
 //! names gives, whichever way it was evaluated — the running state, the

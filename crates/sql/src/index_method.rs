@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Index access methods as modules (PLAN.md §M14.12 V4b, principle 12):
 //! an index is the built-in B-tree ([`crate::dml::IndexKeys`]: an entry a
 //! row, its key the indexed values, its value the row's primary key) or

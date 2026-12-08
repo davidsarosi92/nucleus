@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus init <dir> [--user <name>]`: claims a database — creates its
 //! first administrator, with a password from `NUCLEUS_PASSWORD` or read
 //! from standard input (PLAN.md §M14.25), or, given none, one made and

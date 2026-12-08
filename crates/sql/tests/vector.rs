@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The vectorized executor (PLAN.md §M14.20 V2) against the row-at-a-time
 //! one: every statement gives the same rows — or the same error — with
 //! `batch_size` 0 (rows), 3 (batch boundaries everywhere) and the default.

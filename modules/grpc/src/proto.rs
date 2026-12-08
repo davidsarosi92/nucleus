@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol Buffers' wire format, the little `nucleus.v1` needs: varints,
 //! 64-bit fixed values, length-delimited fields — written and read by
 //! hand, unknown fields skipped.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `COPY … FROM STDIN` in the engine (PLAN.md §M14.11 L5): rows checked
 //! as an INSERT's — defaults, types, enums, constraints, foreign keys,
 //! privileges, row-level security — and none stored when one fails.

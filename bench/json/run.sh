@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # The JSON measurements (PLAN.md §M14.15): fetches the JSON benchmarks'
 # corpora (serde-rs/json-benchmark's copies of nativejson-benchmark's
 # canada, citm_catalog and twitter), then runs bench/json against

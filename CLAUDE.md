@@ -50,7 +50,18 @@ the drivers, client and the other MIT parts), and:
 - `THIRD_PARTY.md` lists it — file, source, licence — and carries the
   licence text; Apache-2.0 sources' `NOTICE` text is kept there too;
   `COPYRIGHT`'s "Third-party material" names it as well;
+- `REUSE.toml` sets its notice (`precedence = "override"`), or, for a
+  few lines inside a file of ours, `SPDX-SnippetBegin` … `SPDX-SnippetEnd`
+  mark them; its licence's text is in `LICENSES/`;
 - the commit message names it.
+
+Every code file of nucleus's own starts with its SPDX header (holder and
+licence: MIT under the parts `COPYRIGHT` names, AGPL-3.0-only elsewhere):
+`scripts/provenance.py headers` adds it to new files, and
+`scripts/provenance.py check` (in `scripts/precheck.sh` and CI, with
+`reuse lint`) fails without it — and on another holder's notice in a
+file `THIRD_PARTY.md` does not list.  How all this is shown to others:
+`PROVENANCE.md`.
 
 Reading another project's documentation and tests to learn what a
 feature means is fine; checking answers against another system (as

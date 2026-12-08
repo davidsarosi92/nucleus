@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Prometheus for nucleus (PLAN.md §M14.18): a *pull* exporter — the
 //! process's metrics ([`nucleus_platform::metrics`]) served as `GET
 //! /metrics` in Prometheus's text exposition format, or OpenMetrics when

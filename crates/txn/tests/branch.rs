@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Branches of a database of versioned keys (PLAN.md §M14.13 B2): an
 //! engine per branch, its clock starting where its parent's was; commits
 //! on each side invisible to the other; what transactions running at the

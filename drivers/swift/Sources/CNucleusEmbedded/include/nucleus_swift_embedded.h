@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Dávid Sárosi */
+/* SPDX-License-Identifier: MIT */
+
 /* A C driver connection to a database in the process (PLAN.md §M14.23):
  * nc_connect_io over the embedded edition's nce_send and nce_recv. */
 #ifndef NUCLEUS_SWIFT_EMBEDDED_H

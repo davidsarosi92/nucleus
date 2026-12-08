@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Building an index online (issue #18): `CREATE [UNIQUE] INDEX
 //! CONCURRENTLY`, and a `CREATE INDEX` run alone whose build in one
 //! transaction met a write committed under it.

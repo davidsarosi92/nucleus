@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Sparse vectors searched exactly (PLAN.md §M14.12 V6b): SPLADE-like
 term weights — a vocabulary of 30,522 (BERT's), a document ~120 terms
 and a query ~20 drawn by a Zipf law, positive log-normal weights — as

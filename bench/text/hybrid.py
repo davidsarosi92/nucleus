@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Hybrid search on BEIR (PLAN.md §M14.21 T7): BM25 alone, a dense model's
 vectors alone, and the two fused — `rrf(...)` and `convex(..., α)` — in
 one query each, scored by nDCG@10 as `beir.py` scores them, and timed.

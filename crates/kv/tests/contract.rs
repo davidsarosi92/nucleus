@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The KV contract's behaviour, as a suite any implementation must pass.
 //! Today it runs against the local `Database`; the distributed one (§F3)
 //! will run the same suite.

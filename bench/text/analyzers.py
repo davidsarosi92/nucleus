@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """How fast the text analyzers and text queries without an index are
 (PLAN.md §M14.21 T1, T2): a BEIR corpus (title and text) loaded into a
 table, then each analyzer's terms counted over every document through

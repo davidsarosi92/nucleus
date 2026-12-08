@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // The edition in WebAssembly under Node (nucleus PLAN.md §M14.23), in
 // memory: an `INSERT … SELECT` of 200,000 rows, a `GROUP BY` over them,
 // a point query (one round trip into the engine, the median of 1,000).

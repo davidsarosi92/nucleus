@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! nucleus inside an application (PLAN.md §M14.23): a database in memory
 //! or in a directory, opened by the process that uses it — no server.
 //!

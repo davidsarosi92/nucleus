@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Buckets (PLAN.md §M14.27 S5): `width_bucket` — PostgreSQL's, by equal
 //! widths over doubles or (exactly) decimals, or by an array of lower
 //! bounds over any ordered type — and the `histogram` aggregate, the

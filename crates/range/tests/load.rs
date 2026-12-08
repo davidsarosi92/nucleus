@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Load splits (PLAN.md §M18 S4): a hot range split where its sampled
 //! requests are, in `k` parts at once — measured against halving — and
 //! not where a split would not spread the load (one direction, requests

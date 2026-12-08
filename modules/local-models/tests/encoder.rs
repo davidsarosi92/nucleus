@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The encoder on the models' own files (`bench/embed/models.py` fetches
 //! them; without them a test says so and passes): vectors near ONNX
 //! Runtime's on the publishers' f32 exports (`bench/embed/encoder.py`

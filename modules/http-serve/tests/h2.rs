@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! HTTP/2 served (PLAN.md §M16.6b P1): a raw client's frames against the
 //! server — requests and answers, flow control, a reset seen, the limits,
 //! and the protocol errors that end a connection.

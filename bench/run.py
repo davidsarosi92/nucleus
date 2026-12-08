@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """The benchmark suite (PLAN.md §M14.11 L8, by §M14.31 P1's method): one
 workload on nucleus and on PostgreSQL, on the same machine and data, timed
 statement by statement.

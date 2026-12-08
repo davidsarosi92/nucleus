@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Platform conformance: the same assertions against the real OS, the
 //! simulation, the file system in memory and the slot pool (the
 //! browser's).  Every build target runs these (PLAN.md, "Build targets").

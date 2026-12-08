@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A recursive CTE's `SEARCH` and `CYCLE` clauses (SQL:1999, PostgreSQL
 //! 14; PLAN.md §M14.34 G2): columns added to its rows, as PostgreSQL's
 //! rewrite adds them.

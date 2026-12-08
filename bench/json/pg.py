@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """JSON in SQL, nucleus against PostgreSQL's jsonb (PLAN.md §M14.15).
 
     python3 bench/json/pg.py --nucleus target/release/nucleus [--rows 50000]

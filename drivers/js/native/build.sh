@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 # Builds the embedded edition's addon for this machine (PLAN.md §M14.23):
 # the engine (a static library) and native/addon.c linked into one file,
 #   drivers/js/native/<platform>-<arch>/nucleus.node

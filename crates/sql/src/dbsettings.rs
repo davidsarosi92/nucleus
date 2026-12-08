@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The database's settings (PLAN.md §M14.25): `ALTER DATABASE nucleus SET
 //! name = value | RESET name`, kept in the catalog (`00 11 <name>`), shown
 //! in `nc_catalog.database_settings`.  Each is checked when set, and has a

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! HTTP/1.1 requests read, and WebSocket spoken, for nucleus's front-end
 //! modules (PLAN.md §M16.6b): the web console, `ncp` over WebSocket and
 //! HTTP, GraphQL, REST.  The standard library only (SHA-1 and base64 from

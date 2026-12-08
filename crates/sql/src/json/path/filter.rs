@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Filter documents (PLAN.md §M16 Q1, D22): a MongoDB-style filter —
 //! `{"age": {"$gt": 30}, "tags": "vip"}` — compiled to a lax SQL/JSON
 //! path predicate, `$ ? (@.age > 30 && @.tags == "vip")`, which `@?`

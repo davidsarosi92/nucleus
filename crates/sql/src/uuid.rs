@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `uuid` (PLAN.md §M14.19): the first type built as a registered type —
 //! values are [`Value::Ext`] with 16 canonical bytes — with its functions:
 //! `gen_random_uuid()` / `uuidv4()` (version 4, random), `uuidv7()`

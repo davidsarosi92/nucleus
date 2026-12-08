@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A connection: its login (SCRAM-SHA-256 by `saslStart` /
 //! `saslContinue`, the server's verifiers), its session, and the
 //! commands — each a document whose first key names it — run through

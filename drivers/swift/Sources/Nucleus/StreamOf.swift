@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // A stream's entries (nucleus PLAN.md §M16.5 S4, DOCS.md §8.43): appended,
 // consumed by a group in a connection's transaction, waited for.
 

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Generate crates/sql/src/text/sentence_breaks.rs: the Unicode
 sentence-break property (UAX #29) as sorted code-point ranges, and
 crates/sql/tests/data/sentence_break_test.txt: Unicode's own test cases

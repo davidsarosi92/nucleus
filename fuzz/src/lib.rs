@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What the fuzz targets share (PLAN.md §M14.29 S2): a database in
 //! memory that keeps real time, a client made of the fuzzer's bytes, and
 //! a session to run statements in.

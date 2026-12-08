@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The binary form back to text: PostgreSQL's `jsonb` layout (`{"a": 1,
 //! "b": [1, 2]}`), and indented (`json_pretty`, as `jsonb_pretty`).
 //!

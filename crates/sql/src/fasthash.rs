@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The hash of the executor's own tables — hash joins' and aggregates'
 //! (PLAN.md §M14.20 V10): a multiply-rotate hash over 64-bit words, much
 //! cheaper than the standard library's SipHash for the short keys these

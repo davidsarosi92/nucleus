@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Collections (PLAN.md §M15 D3) beyond `slt/88_collections.slt`: every
 //! storage kept whole through inserts, replacements, upserts, deletes
 //! and an index on a field; ids made in the order the documents came;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The `ALTER` a migration needs (PLAN.md §M14.16 M3): renames, dropped
 //! columns, defaults and `NOT NULL` — and everything that names a table
 //! or a column keeping up, or the change refused.

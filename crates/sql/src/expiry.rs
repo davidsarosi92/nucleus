@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row expiry (PLAN.md §M14.24 R1): `ALTER TABLE t SET EXPIRY (column)`
 //! — rows whose value in `column` (a `timestamptz`, `timestamp` or
 //! `date`) has passed are deleted in the background by the maintenance

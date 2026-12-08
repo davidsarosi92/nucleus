@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! What a statement costs end to end, one at a time on one connection
 //! (PLAN.md §M14.20 W8): `cargo run --release -p nucleus-client --example
 //! latency -- PORT [N] [ONLY]` against a running server (`--no-auth`).

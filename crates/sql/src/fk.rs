@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Foreign keys: checks and referential actions, run at the end of each
 //! statement (so a statement may insert a parent after its child, or
 //! delete both).

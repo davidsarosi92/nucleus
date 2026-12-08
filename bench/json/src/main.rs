@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! JSON measured (PLAN.md §M14.15): parse, output and one field's access
 //! by nucleus's binary form and by serde_json's `Value`, on files given as
 //! arguments.  Each figure is the median of `ROUNDS` timed runs.

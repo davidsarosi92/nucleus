@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Groups' keys found by their hash (PLAN.md §M14.20 V13; DuckDB's
 //! aggregate hash table): an array of slots, each a group's number and a
 //! salt — the upper half of its key's hash — beside the groups' keys kept

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The integers' bitwise operators (issue #16): `&` (and), `|` (or), `#`
 //! (exclusive or), `<<` and `>>` (shifts) — `~` (not) is the grammar's,
 //! a prefix.  As PostgreSQL's: `&`, `|` and `#` on two integers of

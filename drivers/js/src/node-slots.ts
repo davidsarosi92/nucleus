@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // A slot pool in a directory of files (Node, Bun, Deno): what the
 // browser keeps in OPFS, here on disk — so the edition in WebAssembly is
 // tested, and persists, outside a browser too (PLAN.md section M14.23).

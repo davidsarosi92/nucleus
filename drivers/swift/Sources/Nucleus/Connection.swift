@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The Swift driver for nucleus: a layer over the C driver (drivers/c).
 //
 //   let db = try Connection.connect()           // 127.0.0.1:20035, nucleus / nucleus

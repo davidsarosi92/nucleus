@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! REST for nucleus (PLAN.md §M16.6b R1, D19): a service of the `web`
 //! front end at `/rest` whose resources are the database's tables, asked
 //! in PostgREST's forms, which front-end developers know:

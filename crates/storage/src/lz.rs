@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Value compression (PLAN.md §M14.20 V5): LZ77 in LZ4's block format,
 //! written here so the storage layer keeps no dependencies.
 //!

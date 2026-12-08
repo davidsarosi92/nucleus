@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Migrations' records (PLAN.md §M14.16 M2): `RECORD MIGRATION`,
 //! `FORGET MIGRATION`, `nc_catalog.migrations` — committed with the
 //! change or not at all, per branch, one migrator winning a race.

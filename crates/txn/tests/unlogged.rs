@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Writes into fresh ranges without the WAL (PLAN.md D16, §M14.20 W4):
 //! values a transaction puts into a range it declared fresh go into the
 //! store as final versions, unlogged; its commit checkpoints before the

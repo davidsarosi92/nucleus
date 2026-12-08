@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The SQL layer under crashes (PLAN.md principle 5): random DDL and DML
 //! through [`Session`] on the simulation, a crash at an I/O operation, then
 //! reopen.  The database must be in the state after some statement — every

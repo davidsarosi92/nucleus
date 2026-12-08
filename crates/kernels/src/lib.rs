@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Batch kernels (PLAN.md §M14.20 V3): the vectorized executor's inner
 //! loops over typed columns, compiled once per CPU feature level and chosen
 //! at run time — AVX2 or AVX-512 on x86-64 (detected), NEON on AArch64

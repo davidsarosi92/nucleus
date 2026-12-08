@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The simulation's own guarantees: durability, crashes, faults, determinism.
 
 use std::path::Path;

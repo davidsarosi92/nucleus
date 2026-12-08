@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! PostgreSQL's protocol (`nucleus-pg-compat`) from a client's first
 //! byte: the startup packet, the simple and extended query protocols
 //! (Parse, Bind with text and binary parameters, Describe, Execute),

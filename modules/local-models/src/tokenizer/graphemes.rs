@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Extended grapheme clusters (UAX #29, "Unicode Text Segmentation",
 //! section 3), from the tables in [`super::grapheme_breaks`]: the units the
 //! SentencePiece normalizer maps.  The rules' numbers are the standard's;

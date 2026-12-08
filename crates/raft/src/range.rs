@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Ranges as groups (PLAN.md §M19 R5b, R6): each range of keys is one
 //! Raft group's state machine, and it splits and merges by commands of
 //! its own log.

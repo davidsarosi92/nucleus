@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Raft (PLAN.md §M19, D27): the protocol as a pure state machine, and a
 //! deterministic simulator of nodes to test it.
 //!

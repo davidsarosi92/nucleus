@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Who a statement runs as (PLAN.md §M14.25): the session's user, the
 //! role it has set (`SET ROLE`), and whether that is an administrator.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The platform layer: every way nucleus touches the outside world.
 //!
 //! File I/O, time and randomness are reachable **only** through the traits in

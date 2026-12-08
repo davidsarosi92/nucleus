@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Large values stored out of line (PLAN.md §M14.26), so a column can hold
 //! files and model artefacts without every write of its row rewriting
 //! them.

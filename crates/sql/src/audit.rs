@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The audit log (PLAN.md §M14.25): logins, DDL and every change of
 //! access, always; statements as the database's settings ask; a hash
 //! chain, so a gap or an edit shows.

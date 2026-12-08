@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Backups measured (PLAN.md §M14.24 R6, §M14.18 O3, O3c): `BACKUP TO`
 and `nucleus restore`, each timed with its process's start (`nucleus sql
 DIR -c …`, `nucleus restore …`), on real files.

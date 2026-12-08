@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # The tools CI downloads, for running its scripts locally (macOS or Linux,
 # arm64 or x86-64): Prometheus and promtool, the OpenTelemetry Collector,
 # rclone, elle-cli, Vault (and moto, in a virtual environment) — the versions .github/workflows/ci.yml pins, checked

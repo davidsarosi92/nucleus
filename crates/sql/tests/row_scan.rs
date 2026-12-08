@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A row table's scan when no column is read (PLAN.md §M14.33 R3): a
 //! `count(*)` counts the live rows without their keys decoded or their
 //! values read — the same answer as a count that reads a column, through

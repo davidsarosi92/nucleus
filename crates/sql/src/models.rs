@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Models (PLAN.md §M14.22 E2b): text to vectors, by the database.
 //!
 //! `CREATE MODEL [IF NOT EXISTS] m USING provider WITH (option = value,

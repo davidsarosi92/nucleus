@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A stand-in for Vault's Transit engine, for tests (the `mock` feature):
 //! reading a key, `encrypt` and `decrypt` on a loopback port, the token
 //! checked (and revocable), the associated data bound into the ciphertext

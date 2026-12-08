@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Columnar storage (PLAN.md §M14.20 V7) against the row storage: the
 //! same table in each, the same writes — loads that make several segments
 //! and merge, updates, key changes, deletes, small writes left in the

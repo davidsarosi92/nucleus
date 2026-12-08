@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Watched key ranges ([`Engine::watch`]): a commit writing into one
 //! moves the mark a snapshot's reader checks what it kept against.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus status` (PLAN.md §M14.18): a server's health for people —
 //! its metrics (`nc_catalog.metrics`, what Prometheus scrapes) read over
 //! the connection and summed up in a few lines.

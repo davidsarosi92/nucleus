@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 """Sync (PLAN.md section M16.7): two devices — a phone and a laptop, each
 a database in this process — hold a server's to-do list, write it
 offline, and reach the same rows when they sync.

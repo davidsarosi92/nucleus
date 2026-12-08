@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! PostgreSQL's `ts_rank` and `ts_rank_cd` (PLAN.md §M14.21 T8b), as its
 //! `tsrank.c` computes them — in `real` where it does, in `double`
 //! where C's promotions put it, so the values are PostgreSQL's to the

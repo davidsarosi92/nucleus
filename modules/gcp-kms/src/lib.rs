@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! nucleus's root key kept in Google Cloud KMS (PLAN.md §M14.30 K3): the
 //! data keys of the keyring (`<dir>.keyring`) wrapped by Cloud KMS's
 //! `encrypt` and unwrapped by its `decrypt` under a symmetric key — the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The nucleus driver in a browser (PLAN.md section M14.23): the same API
 // as Node's — `connect`, `Client`, its results — on a database in the
 // page, the engine in WebAssembly.  In a page the engine runs in a worker

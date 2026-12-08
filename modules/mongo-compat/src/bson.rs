@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! BSON (bsonspec.org 1.1), written for this module: documents read from
 //! and written to bytes, and mapped to and from nucleus's `json` by
 //! Extended JSON (PLAN.md §M15 item 4) — an ObjectId is `{"$oid": hex}`,

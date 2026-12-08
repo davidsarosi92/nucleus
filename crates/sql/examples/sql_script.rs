@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Runs a SQL script against a fresh in-memory database and prints every
 //! result — handy for looking at plans and outputs.
 //!

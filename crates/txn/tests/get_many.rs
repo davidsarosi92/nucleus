@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `Transaction::get_many` gives what a `get` each gives (issue #1: a
 //! group of keys sought together, their descents' misses overlapped):
 //! keys with versions newer and older than the reader's snapshot,

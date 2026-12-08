@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # The detachability test (PLAN.md §M14.19): every module under modules/ is
 # packaged as it would be published, unpacked into an empty directory and
 # built and tested there from versioned dependencies alone — the core

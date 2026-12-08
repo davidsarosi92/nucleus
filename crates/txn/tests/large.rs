@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Large transactions (PLAN.md §M14.11 L5b, §M14.20 V11): writes past the
 //! memory budget spill into the store as intents; the transaction reads
 //! them, commits them atomically (one status record: no write written

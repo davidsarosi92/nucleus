@@ -26,6 +26,23 @@ jobs:
       - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
       - run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 
+  # Where the code comes from (PROVENANCE.md): every file's licence and
+  # copyright holder (REUSE), no other holder's notice in a file
+  # THIRD_PARTY.md does not list, and the records agreeing with the tree.
+  provenance:
+    name: provenance and licences
+    runs-on: ubuntu-latest
+    env:
+      REUSE_VERSION: 6.3.0
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 scripts/provenance.py check
+      - name: reuse lint
+        run: |
+          python3 -m venv /tmp/reuse
+          /tmp/reuse/bin/pip install -q "reuse[charset-normalizer]==$REUSE_VERSION"
+          /tmp/reuse/bin/reuse lint
+
   # Modules built to leave the repository (PLAN.md §M14.19): the boundary
   # check in both directions, and each module built and tested from its
   # packaged form alone.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Column segments' encodings (PLAN.md §M14.20 V7): one column of a
 //! segment's rows as one value, encoded by what its values are —
 //!

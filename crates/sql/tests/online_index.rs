@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Indexes built online (issue #18): `CREATE INDEX CONCURRENTLY`, and a
 //! `CREATE INDEX` whose build in one transaction meets a write — compared
 //! with the build in one transaction on a twin table, with writes between

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Collections (PLAN.md §M15 D3): tables of documents.
 //!
 //! `CREATE COLLECTION c` makes a table `(_id json PRIMARY KEY, doc json)`

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! nucleus's root key kept in Azure Key Vault (PLAN.md §M14.30 K3): the
 //! data keys of the keyring (`<dir>.keyring`) encrypted by an RSA key of
 //! a vault (`encrypt`, RSA-OAEP-256) and decrypted by it (`decrypt`) —

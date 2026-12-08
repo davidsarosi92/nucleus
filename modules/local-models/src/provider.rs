@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The `local` model provider (PLAN.md §M14.22 E3c): `CREATE MODEL m
 //! USING local WITH (huggingface = 'BAAI/bge-small-en-v1.5')` — or
 //! `path = '/models/bge'` — fetches the model's files once, the core

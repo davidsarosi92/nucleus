@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Tokens (PLAN.md §M14.25): API keys for programs and AI agents.
 //!
 //! `CREATE TOKEN name [FOR role] [READ ONLY] [ON TABLE t, …] [VALID UNTIL

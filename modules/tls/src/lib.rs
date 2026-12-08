@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! TLS for nucleus (PLAN.md §M14.25), over [rustls]: a module, so the core
 //! carries no TLS library.
 //!

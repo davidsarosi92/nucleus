@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Commit tokens (PLAN.md §M17.5 R3): what a client reads its own writes
 //! on a replica with.
 //!

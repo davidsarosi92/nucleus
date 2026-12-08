@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Live queries (PLAN.md §M16.6 S2): `SUBSCRIBE`, `CHANGES`,
 //! `UNSUBSCRIBE` — the first result, then each batch of differences a
 //! commit brought, at one snapshot, under concurrent writers.

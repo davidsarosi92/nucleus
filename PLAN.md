@@ -19061,6 +19061,16 @@ module and driver versions work with which server.
   BSD-3 and Unicode's notices) with only the drivers' MIT `LICENSE` —
   each to carry `COPYRIGHT` and `THIRD_PARTY.md` too, checked by a test
   that opens every built package and looks for them.
+- **A bill of materials with every release** (the owner's word,
+  2026-12-08, beside the provenance work in `PROVENANCE.md`).  Each
+  release's archives, packages and image carry an SBOM — CycloneDX or
+  SPDX, generated in `release.yml` from `Cargo.lock` and the drivers'
+  lock files (`cargo-cyclonedx` or `cargo-sbom`, each driver's
+  registry's tool), with every dependency's version, licence and
+  checksum, and nucleus's own files' licences from the REUSE
+  annotations — published beside `SHA256SUMS` and signed with it; a CI
+  step fails a release whose dependencies carry a licence not on the
+  allowed list (`cargo-deny`'s licence check, the drivers' equivalents).
 - **D2 — drivers in their own repositories.**  Each language's driver
   in a repository of its own (what each registry's tooling and each
   language's users expect), mirrored from this one so its tests keep
@@ -19845,3 +19855,15 @@ them.
   four large documents 100 → 285 ms by 2bdd981, a LATERAL of HNSW
   searches 149 → 187 → 330 ms by 2bdd981 and 4c6cdec (issue #31).
   `docs/benchmarks.md` holds this run's numbers.
+- **2026-12-08** — Provenance, at the owner's word: `PROVENANCE.md` says
+  how nucleus keeps its code its own (ideas credited and written fresh,
+  no code copied or translated, AI-assisted under the same rules) and
+  where the record of it is; every file's holder and licence made
+  machine-readable by REUSE 3.3 (an SPDX header in each of the 725 code
+  files, `REUSE.toml` for the rest and for the third-party files,
+  snippet marks on Lucene's stop words and Eigen's and Cephes'
+  constants, `LICENSES/`); `scripts/provenance.py check` (precheck, CI
+  with `reuse lint`) fails on a code file without its header, on
+  another holder's notice in a file `THIRD_PARTY.md` does not list, on
+  a listed path not in the tree, and on an `ACKNOWLEDGEMENTS.md` § id
+  that `PLAN.md` does not have.  A release's SBOM noted in §M28.

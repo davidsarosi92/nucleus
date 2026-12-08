@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Storage per table and per column, converted online (PLAN.md §M14.20
 //! V8): `ALTER TABLE … SET STORAGE` between `row`, `column` and `row,
 //! column` (of every column or some), with writes between, beside and

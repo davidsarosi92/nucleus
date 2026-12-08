@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! YCSB's core workloads on either engine (PLAN.md §M14.28 L5): a table
 //! of `R` rows — a `bigint` key and 100 bytes of text, as
 //! `bench/wamp/wamp.py`'s — loaded and checkpointed, then workloads A

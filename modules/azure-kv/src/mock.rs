@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A stand-in for Azure Key Vault, for tests (the `mock` feature): a key's
 //! `get`, `encrypt` and `decrypt` (RSA-OAEP-256) on a loopback port, the
 //! bearer token checked; Entra ID's token endpoint (a client secret or a

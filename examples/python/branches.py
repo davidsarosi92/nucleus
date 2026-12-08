@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 """An experiment on a branch (PLAN.md section M14.13): a copy of the
 database made in constant time and space, changed freely — a migration
 tried, its effect measured — while the database it came from goes on

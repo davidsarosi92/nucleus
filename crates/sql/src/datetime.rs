@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` and `INTERVAL`: representation,
 //! text input and output (PostgreSQL's ISO style), arithmetic and fields.
 //!

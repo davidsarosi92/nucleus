@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Chunks of a text (PLAN.md §M14.22 E6): `chunks(text, by, size [,
 //! overlap [, model]])`, the table function that cuts a document into
 //! the pieces an embedding model takes.

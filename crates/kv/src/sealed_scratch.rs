@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Scratch space of an encrypted database (PLAN.md §M14.30 K2d): a sort's
 //! runs, a hash join's partitions — rows of the database, so sealed like
 //! its pages, under a key of the scratch file's own, made at random when

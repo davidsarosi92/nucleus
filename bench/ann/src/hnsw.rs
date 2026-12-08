@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The HNSW core (Malkov and Yashunin 2018), over any storage of nodes and
 //! edges ([`Graph`], [`GraphMut`]): the layered greedy search with `ef`,
 //! inserts with the neighbour-selection heuristic (the paper's algorithm

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The binary form of a JSON value (PLAN.md §M14.15): canonical — one
 //! value, one sequence of bytes — and read in place, without a parse.
 //!

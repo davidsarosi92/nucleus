@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # The playground as a site (PLAN.md §M14.17 E4): copies what its page
 # loads into <out>, in the repository's layout, so the page's relative
 # paths hold — the console's page and style, the JavaScript driver's

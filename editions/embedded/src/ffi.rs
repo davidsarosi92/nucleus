@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The C API (`include/nucleus_embedded.h`): a database opened, sessions
 //! connected to it, and the nucleus protocol's bytes sent and received —
 //! what the Python, JavaScript, Swift and Kotlin packages build their

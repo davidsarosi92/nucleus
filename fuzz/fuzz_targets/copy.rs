@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `COPY … FROM STDIN`'s data, in PostgreSQL's text format and in CSV
 //! with its options, into a table of many types (with a key, a check, a
 //! foreign key and an index to keep).

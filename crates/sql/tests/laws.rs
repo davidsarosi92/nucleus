@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The type law kit (`nucleus_testkit::laws`, PLAN.md §M14.19) on every
 //! type the built-in module registers, and on arrays of the built-in
 //! ones.

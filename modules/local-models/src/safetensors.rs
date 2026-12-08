@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Hugging Face's safetensors format: an 8-byte little-endian header
 //! length, a JSON header naming each tensor's type, shape and byte range,
 //! then the bytes.  Read here without copying the file: a tensor is

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Files in a pool of slots (PLAN.md §M14.23): the browser edition's
 //! file system over the Origin Private File System.
 //!

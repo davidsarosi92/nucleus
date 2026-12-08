@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The transaction layer: multi-version concurrency control over the store.
 //!
 //! - [`Engine`] owns a [`nucleus_storage::Store`] and hands out

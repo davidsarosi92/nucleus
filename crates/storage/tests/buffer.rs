@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Buffer pool tests: caching, eviction, pinning, the copy-on-write check,
 //! and concurrent use.
 

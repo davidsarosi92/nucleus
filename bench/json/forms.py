@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """The document form in SQL (PLAN.md §M15 D1): nucleus's `json` against
 PostgreSQL's `jsonb` on the same documents.
 

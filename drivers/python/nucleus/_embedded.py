@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
 """The embedded edition (PLAN.md section M14.23): nucleus in this process.
 
 The engine is a shared library (``nucleus_embedded``, its C API in

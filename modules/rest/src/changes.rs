@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A resource's changes as server-sent events (PLAN.md §M16.6b R2):
 //! `GET /rest/<table>?…` with `Accept: text/event-stream` answers the
 //! rows now, then each commit's changes to them, as they come.

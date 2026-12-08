@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Memory stores (PLAN.md §M14.24 R1): memories for AI models as rows.
 //!
 //! `CREATE MEMORY STORE notes USING m` makes a table of known columns —

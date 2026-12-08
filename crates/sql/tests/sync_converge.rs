@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Sync under failures (PLAN.md §M16.7 Y5): devices that write offline
 //! and reach the server in any order, through requests and answers lost
 //! or doubled, devices and the server crashing (the simulation's file

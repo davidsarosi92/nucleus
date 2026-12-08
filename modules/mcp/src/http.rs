@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MCP over HTTP: the Streamable HTTP transport (MCP 2025-03-26 and
 //! 2025-06-18), a service of the `web` front end at `/mcp` (nucleus
 //! PLAN.md §M14.10, D19).

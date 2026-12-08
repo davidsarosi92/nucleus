@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A local model's files (`nucleus-local-models`), which may come from
 //! anywhere a `CREATE MODEL … WITH (url = …)` reaches: `tokenizer.json`
 //! (and the texts it then cuts), `config.json` with `model.safetensors`

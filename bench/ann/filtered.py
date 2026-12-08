@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Filtered nearest-neighbour searches (PLAN.md §M14.12 V5): "the ten
 nearest among the rows a `WHERE` lets through", on a dataset in
 bench/ann/data.py's format with a column `a` (0–999, a hash of the row's

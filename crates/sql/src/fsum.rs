@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Exact sums of doubles (PLAN.md §M14.20 V4, §M14.27 S1): the sum of
 //! every value added, rounded once at the end — whatever order the values
 //! came in, so a sum split across threads and combined is the sum a single

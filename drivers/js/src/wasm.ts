@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // The engine in WebAssembly (PLAN.md section M14.23): the embedded
 // edition built for wasm32-wasip1 (`wasm/build.sh`), its C API called
 // directly — no threads, so each session is stepped by the bytes given

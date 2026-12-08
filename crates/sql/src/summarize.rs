@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `SUMMARIZE t` and `SUMMARIZE <query>` (DuckDB's statement, PLAN.md
 //! §M14.27 S8b): one row a column — its name and type, minimum, maximum,
 //! approximate distinct count, mean, standard deviation, quartiles, the

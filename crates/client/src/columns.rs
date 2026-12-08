@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 //! Client-side encrypted columns (PLAN.md §M14.30 K5, DOCS.md §8.40): a
 //! value the driver encrypts before it is sent and decrypts after it
 //! arrives, so the server stores ciphertext and never holds the key.

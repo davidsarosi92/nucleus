@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Changing how a table is stored, online (PLAN.md §M14.20 V8): `ALTER
 //! TABLE t SET STORAGE row | column | row, column [(columns)]`.
 //!

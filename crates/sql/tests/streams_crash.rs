@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Streams, task queues and changefeeds under crashes (PLAN.md §M16.5
 //! S7, principle 5): a workload of appends, consumers that write what
 //! they consume and commit it with their position, workers that take

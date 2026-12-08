@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Typed functions from named queries in `.sql` files (PLAN.md §M14.16
 //! M6, as sqlc):
 //!

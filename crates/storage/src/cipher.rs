@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Pages sealed on disk (PLAN.md §M14.30 K2b).
 //!
 //! An encrypted database file seals every data page — free-list pages

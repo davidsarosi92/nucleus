@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Chunk tables (PLAN.md §M14.22 E7): `CREATE TABLE c CHUNKS OF docs
 //! (body) BY markdown SIZE 200 [OVERLAP 20] [USING m]` — a table of the
 //! chunks of a column's texts, kept current with its table.

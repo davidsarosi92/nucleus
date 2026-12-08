@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A sqllogictest-style test runner, over any [`Connection`] — a local
 //! [`Session`] ([`Local`]), the nucleus protocol in the client's tests, the
 //! PostgreSQL protocol in pg-compat's (PLAN.md §M12: the same files run

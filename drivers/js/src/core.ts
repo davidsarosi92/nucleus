@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 // JavaScript/TypeScript driver for nucleus: the nucleus protocol (ncp,
 // DOCS.md section 10) — the part that runs anywhere (Node, Bun, Deno, a
 // browser): values, the client, results.  index.ts adds Node's sockets

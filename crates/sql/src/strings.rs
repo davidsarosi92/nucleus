@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! String functions PostgreSQL has and the built-in list did not (issue
 //! #16, met by a random-query fuzzer): `lpad`, `rpad`, `ltrim`, `rtrim`,
 //! `btrim` (with the characters to trim), `split_part`, `concat_ws`,

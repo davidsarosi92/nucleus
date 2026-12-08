@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A session's catalog cache (§M14.20 W8): what a statement derives from
 //! the catalog — a table's definition, a database setting, an object's
 //! ACL and owner, a role's effective roles — kept for the session's next

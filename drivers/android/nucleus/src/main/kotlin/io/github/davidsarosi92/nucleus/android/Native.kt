@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: MIT
+
 package io.github.davidsarosi92.nucleus.android
 
 /** The engine's C API (libnucleus_android.so: the embedded edition and its JNI glue). */

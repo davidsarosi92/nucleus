@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Parameters' types: a parameter takes the type its place gives it, one
 //! for the statement — `date ± $1` a number of days, `timestamp + $1` an
 //! interval, `interval * $1` a float — and a later coercion of it to the

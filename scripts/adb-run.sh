@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Runs an Android program (a test binary) on the device or emulator adb
 # reaches, the way cargo runs a target's binaries (PLAN.md §M14.23):
 #

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The nucleus protocol over WebSocket (PLAN.md §M16.6b W1): the Rust
 //! client logs in with SCRAM, queries, writes in a transaction, subscribes
 //! to a live query and reads a large result through `modules/web`; wrong

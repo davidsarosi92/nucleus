@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A key-value state machine over Raft, with client sessions (PLAN.md
 //! §M19 R4; the thesis, §6.3).
 //!

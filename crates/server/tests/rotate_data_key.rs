@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `ROTATE KEY data` with the database in use, finished by the server's
 //! maintenance step (PLAN.md §M14.30 K3f): writes go on between the
 //! batches sealed again, the keyring holds both keys until the last

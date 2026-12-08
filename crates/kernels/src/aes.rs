@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! AES-256-GCM-SIV (RFC 8452): the misuse-resistant AEAD of encrypted
 //! pages, logs and scratch where the CPU has AES instructions (PLAN.md
 //! §M14.30, the speed after K2) — ARMv8's AES and PMULL, x86-64's AES-NI

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Raft under the deterministic simulator (PLAN.md §M19 R1–R5): a calm
 //! group, CheckQuorum and pre-vote at work, quiescence, voters replaced,
 //! and runs of faults from many seeds, with one group or many on every

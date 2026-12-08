@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A simulated [`Platform`]: in memory, deterministic from a seed, and
 //! hostile on request.
 //!

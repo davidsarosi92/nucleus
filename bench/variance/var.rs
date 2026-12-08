@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Variance methods compared (PLAN.md §M14.27, the study): error, reproducibility
 //! across splits among workers, cost a value.  Standalone:
 //! `rustc -O -C target-cpu=native --edition 2024 var.rs && ./var`; `np.py` times numpy.

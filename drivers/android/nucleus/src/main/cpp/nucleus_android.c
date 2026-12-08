@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Dávid Sárosi */
+/* SPDX-License-Identifier: MIT */
+
 /* The embedded edition's C API (nucleus_embedded.h) for the JVM: what
  * io.github.davidsarosi92.nucleus.android.Native declares.  A session's
  * bytes go through send and recv; the Java driver speaks the protocol

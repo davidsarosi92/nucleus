@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! `nucleus dump --schema [<dir>] [connection options of nucleus sql]`
 //! (PLAN.md §M14.16 M1): the database's schema as the SQL that makes it
 //! — `nc_catalog.definitions`, a statement a line, in an order that

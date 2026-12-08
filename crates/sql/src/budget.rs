@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A statement's budget (PLAN.md §M14.25): how long it may run, how many
 //! rows it may read and return — a session's `statement_timeout`, the
 //! database's, and a token's ceiling.  The session puts the budget in

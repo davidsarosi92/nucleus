@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A read by key's plan kept by its shape (PLAN.md §M14.33 R2).
 //!
 //! A session keeps a query's plan by its text from the text's second

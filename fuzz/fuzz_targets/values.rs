@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Values written as text: every type's input (`'…'::type`), the forms a
 //! query's literals and a client's text parameters arrive in.
 #![no_main]
