@@ -153,9 +153,14 @@ fn keys_in(t: &dyn KvTxn, start: &[u8], end: Option<&[u8]>) -> Result<Vec<Vec<u8
         .collect()
 }
 
-/// Every key of range `d`'s span deleted.
+/// Every key of range `d`'s span deleted: its plain keys, and its keys'
+/// versions, intents and records (§M21 T2, [`crate::mvcc`]).
 fn clear(t: &mut dyn KvTxn, d: &Descriptor) -> Result<()> {
     for k in keys_in(t, &d.start, d.end.as_deref())? {
+        t.delete(&k)?;
+    }
+    let (s, e) = crate::mvcc::span(&d.start, d.end.as_deref());
+    for k in keys_in(t, &s, Some(&e))? {
         t.delete(&k)?;
     }
     Ok(())
@@ -590,6 +595,7 @@ fn execute(t: &mut dyn KvTxn, op: &Op) -> Result<Out> {
             was
         }
         Op::Get { key } => t.get(key)?,
+        Op::Txn(op) => Some(crate::mvcc::apply(t, op)?.encode()),
         Op::Batch { writes } => {
             for (k, v) in writes {
                 match v {
@@ -700,7 +706,8 @@ pub struct Image {
     pub range: Range,
     /// The members it started with.
     pub voters: Vec<NodeId>,
-    /// Its keys and values, in order.
+    /// Its keys and values, in order: its plain keys, then its keys'
+    /// versions, intents and records ([`crate::mvcc`]), as stored.
     pub pairs: Vec<(Vec<u8>, Vec<u8>)>,
     /// Its sessions: (client, last command, its result).
     pub sessions: Vec<(u64, u64, Out)>,
@@ -715,9 +722,10 @@ impl Image {
         };
         let d = &s.range.desc;
         let end = d.end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-        let pairs = t
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = t
             .scan(Bound::Included(&d.start), end)?
             .collect::<Result<_>>()?;
+        pairs.extend(crate::mvcc::entries(t, &d.start, d.end.as_deref())?);
         Ok(Some(Self {
             sessions: sessions(t, id)?,
             range: s.range,
@@ -969,6 +977,80 @@ mod tests {
         };
         assert_eq!(Command::decode(&c.encode()), Some(c.clone()));
         assert_eq!(Command::decode(&5u64.to_be_bytes()), None);
+    }
+
+    /// A transaction's intents, versions and record on a range: each
+    /// side of a split carries its own in a snapshot, and a key the range
+    /// does not serve is refused (PLAN.md §M21 T2).
+    #[test]
+    fn transactional_keys_split_with_their_ranges() {
+        use crate::mvcc::{Intent, Outcome, RecordOp, TxnOp, TxnOut, Written};
+        use crate::time::Hybrid;
+        let db = engine();
+        let mut l = Range::new(desc(1, 0, None, 0));
+        let mut t = db.begin(TxnOptions::default()).unwrap();
+        create(t.as_mut(), &l, &[1], INIT_INDEX).unwrap();
+        t.commit().unwrap();
+        let mut seq = 0;
+        let mut txn = |db: &Database, r: &mut Range, op: TxnOp| {
+            seq += 1;
+            match run(db, r, &cmd(1, seq, Op::Txn(op))) {
+                Effect::Answer { out, .. } => Some(TxnOut::decode(&out.unwrap()).unwrap()),
+                _ => None,
+            }
+        };
+        let intent = |k: u64| Intent {
+            txn: 7,
+            ts: Hybrid::at(10),
+            anchor: key(3),
+            value: Some(v(k)),
+        };
+        let begin = TxnOp::Record {
+            anchor: key(3),
+            txn: 7,
+            op: RecordOp::Begin { ts: Hybrid::at(10) },
+        };
+        assert!(txn(&db, &mut l, begin).is_some());
+        for k in [3, 8] {
+            let w = TxnOp::Write {
+                key: key(k),
+                intent: intent(k),
+            };
+            assert_eq!(txn(&db, &mut l, w), Some(TxnOut::Written(Written::Done)));
+        }
+        let resolve = |k: u64| TxnOp::Resolve {
+            key: key(k),
+            txn: 7,
+            outcome: Outcome::Commit(Hybrid::at(11)),
+        };
+        assert_eq!(txn(&db, &mut l, resolve(8)), Some(TxnOut::Resolved(true)));
+        let split = Admin::Split {
+            at: key(5),
+            right: 2,
+            voters: vec![1],
+            generation: 0,
+        };
+        let Effect::Split { state, .. } = run(&db, &mut l, &split.encode()) else {
+            panic!("split");
+        };
+        let mut r = *state;
+        let t = db.begin(TxnOptions::read_only()).unwrap();
+        let left = Image::read(t.as_ref(), 1).unwrap().unwrap();
+        let right = Image::read(t.as_ref(), 2).unwrap().unwrap();
+        let keys = |i: &Image| -> Vec<Vec<u8>> {
+            i.pairs
+                .iter()
+                .filter_map(|(k, _)| crate::mvcc::key_of(k))
+                .collect()
+        };
+        // Left: key 3's intent and the record beside it; right: key 8's
+        // version.
+        assert_eq!(keys(&left), vec![key(3), key(3)]);
+        assert_eq!(keys(&right), vec![key(8)]);
+        drop(t);
+        // Key 3 is the left's now: refused on the right.
+        assert_eq!(txn(&db, &mut r, resolve(3)), None);
+        assert_eq!(txn(&db, &mut l, resolve(3)), Some(TxnOut::Resolved(true)));
     }
 
     #[test]

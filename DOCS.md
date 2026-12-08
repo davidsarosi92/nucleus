@@ -2777,8 +2777,27 @@ higher ones — real time's order through driver failovers, partitions
 and crashes — and with hybrid clocks that it gets none more than the
 bound below it.
 
+**Versions, intents and records** (`nucleus_raft::mvcc`, §M21 T2a).
+A range's plain keys hold one value each; a transaction's keys are kept
+apart, under `00 25`: for key `k`, `00 25 · esc(k) · 00 01` then `00`
+for its **intent** (a provisional value naming its transaction, its
+timestamp and its record's key), `01 · !ts` for each **version** (the
+value as of a commit, newest first, a deletion as none), and `02 · txn`
+for a transaction's **record** beside its first key (pending, committed
+or aborted; its timestamp; its last heartbeat).  `esc` writes `00` as
+`00 ff`, so the layout keeps the keys' order and a range's entries are
+one span — splits, merges and snapshots carry them as they carry plain
+keys.  `Op::Txn` commands go through a range's log: write an intent
+(refused while another transaction's is there, or when a version at or
+above its timestamp exists), read at a timestamp (a transaction sees
+its own intent; another's at or below the timestamp is in the way),
+resolve an intent (a version at the commit's timestamp, or nothing),
+and begin, heartbeat, end or read a record — an ended record never
+changes.  Their results travel as bytes in the command's answer.
+
 **Not yet:** rebalancing ranges over nodes that joined (§M23);
-transactions over the timestamps (§M21 T2–T7).
+transactions over these (§M21 T2b–T7: the coordinator, conflicts,
+serializability, SQL).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it

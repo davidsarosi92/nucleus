@@ -2282,7 +2282,9 @@ impl Cluster {
         let held = match &p.cmd.op {
             Op::Put { value, .. } => Some(value.clone()),
             Op::Cas { from, to, .. } if out == *from => to.clone(),
-            Op::Cas { .. } | Op::Get { .. } | Op::Delete { .. } | Op::Batch { .. } => out,
+            Op::Cas { .. } | Op::Get { .. } | Op::Delete { .. } | Op::Batch { .. } | Op::Txn(_) => {
+                out
+            }
         };
         match number(held) {
             Some(v) => c.seen.insert(key, v),

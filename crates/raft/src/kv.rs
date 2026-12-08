@@ -59,6 +59,9 @@ pub enum Op {
         #[allow(missing_docs)]
         writes: Vec<(Key, Option<Value>)>,
     },
+    /// A transactional command ([`crate::mvcc`], PLAN.md §M21 T2): its
+    /// result a [`crate::mvcc::TxnOut`]'s bytes.
+    Txn(crate::mvcc::TxnOp),
 }
 
 impl Op {
@@ -69,6 +72,7 @@ impl Op {
                 vec![key]
             }
             Op::Batch { writes } => writes.iter().map(|(k, _)| k.as_slice()).collect(),
+            Op::Txn(op) => vec![op.key()],
         }
     }
 }
@@ -141,6 +145,10 @@ impl Command {
                     put_value(&mut w, v.as_ref());
                 }
             }
+            Op::Txn(op) => {
+                w.u8(6);
+                op.encode(&mut w);
+            }
         }
         w.0
     }
@@ -177,6 +185,7 @@ impl Command {
                 }
                 Op::Batch { writes }
             }
+            6 => Op::Txn(crate::mvcc::TxnOp::decode(&mut r)?),
             _ => return None,
         };
         r.done().then_some(Self { client, seq, op })
