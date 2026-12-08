@@ -173,7 +173,12 @@ fn records(data: &[u8]) -> (Vec<(u64, u8, &[u8])>, usize) {
     while at + 8 <= data.len() {
         let len = u32::from_le_bytes(data[at..at + 4].try_into().expect("4")) as usize;
         let crc = u32::from_le_bytes(data[at + 4..at + 8].try_into().expect("4"));
-        let Some(payload) = data.get(at + 8..at + 8 + len) else {
+        // A torn or foreign length can be near 4 GiB: on 32 bits the end
+        // would overflow.
+        let Some(payload) = (at + 8)
+            .checked_add(len)
+            .and_then(|end| data.get(at + 8..end))
+        else {
             break;
         };
         if len < 9 || nucleus_kernels::crc32c(payload) != crc {

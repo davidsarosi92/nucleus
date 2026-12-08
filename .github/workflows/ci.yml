@@ -479,9 +479,10 @@ jobs:
         if: matrix.test
         # On failure the panics are also emitted as annotations, which the
         # GitHub API serves without authentication (job logs need admin).
+        # --no-fail-fast: one test binary failing does not hide the others'.
         run: |
           set -o pipefail
-          if ! cargo test --workspace --target ${{ matrix.target }} 2>&1 | tee test.log; then
+          if ! cargo test --workspace --no-fail-fast --target ${{ matrix.target }} 2>&1 | tee test.log; then
             grep -E -A6 "panicked at|^failures:|FAILED|error(\[|:)" test.log | head -c 20000 > failures.txt || true
             echo "::error title=tests failed on ${{ matrix.target }}::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' failures.txt)"
             exit 1

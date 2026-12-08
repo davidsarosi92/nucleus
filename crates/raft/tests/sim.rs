@@ -13,11 +13,13 @@ use nucleus_raft::{Config, Role};
 
 /// Group 1's leader of the highest term.
 fn leader(c: &Cluster) -> Option<u64> {
+    // Among the nodes that still have the group: a replaced one lets it go.
     c.nodes
         .values()
-        .filter(|n| n.raft(1).role() == Role::Leader)
-        .max_by_key(|n| n.raft(1).term())
-        .map(|n| n.raft(1).id())
+        .filter_map(|n| n.node.raft(1))
+        .filter(|r| r.role() == Role::Leader)
+        .max_by_key(|r| r.term())
+        .map(|r| r.id())
 }
 
 #[test]

@@ -1217,6 +1217,9 @@ fn a_slot_past_the_cap_is_dropped_and_its_replica_seeded_again() {
         Vec::<String>::new(),
         "dropped under the cap"
     );
+    // (Uncapped while the slot is looked at: the primary enforces the cap
+    // on a thread of its own each second, and might drop it first.)
+    p.set_max_retained(None);
     sql(
         &mut c,
         "INSERT INTO big SELECT g, repeat('x', 3000) FROM generate_series(1, 1000) g",
@@ -1239,7 +1242,8 @@ fn a_slot_past_the_cap_is_dropped_and_its_replica_seeded_again() {
         Some(0.0)
     );
     let restart = p.slots()[0].restart;
-    assert_eq!(p.enforce_cap(), ["r1"]);
+    // (Setting the cap enforces it.)
+    p.set_max_retained(Some(1 << 20));
     assert!(p.slots().is_empty());
     assert_eq!(p.lost_total(), 1);
     assert_eq!(
@@ -1281,12 +1285,18 @@ fn a_slot_past_the_cap_is_dropped_and_its_replica_seeded_again() {
     sql(&mut c, "INSERT INTO big VALUES (-1, 'after')");
     caught_up(&pdb, &r2);
     assert_eq!(p.slots().len(), 1);
-    // Connected and past the cap (one byte): cut off.
+    // Connected and past the cap (one byte): cut off — by whichever
+    // enforces it first: setting the cap, the primary's own thread or
+    // the call here (on a slow machine one of the first two did, and
+    // the call here found nothing left to drop).
     relay.silence(true);
     p.set_max_retained(Some(1));
     let started = Instant::now();
     let mut id = 10_000;
-    while p.enforce_cap().is_empty() {
+    while {
+        p.enforce_cap();
+        p.lost_total() == 1
+    } {
         assert!(started.elapsed() < Duration::from_secs(10));
         id += 1;
         sql(&mut c, &format!("INSERT INTO big VALUES ({id}, 'more')"));
