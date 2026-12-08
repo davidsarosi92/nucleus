@@ -329,12 +329,15 @@ impl Cluster {
         )
         .unwrap();
         sql(&pdb, "INSERT INTO t VALUES (101, 'p')").unwrap();
-        let last = u64::from(pdb.engine().last_commit());
-        for node in &nodes {
-            if let Some(r) = &node.r {
-                wait("the replicas", || r.state().applied >= last);
-            }
-        }
+        // Every replica connected — its login, a commit here, made — and
+        // at the primary's last commit: a login committed later, after a
+        // cut, would be on one replica and not on another.
+        wait("the replicas", || {
+            nodes.iter().filter_map(|n| n.r.as_ref()).all(|r| {
+                let s = r.state();
+                s.connected && s.applied >= u64::from(pdb.engine().last_commit())
+            })
+        });
         if sync > 0 {
             nodes[0].p.as_ref().unwrap().set_sync_replicas(sync);
         }
@@ -1290,6 +1293,10 @@ fn a_primary_without_its_lease_lets_its_replicas_go() {
     c.cut(&[(0, 1)], true);
     c.r(1).promote().unwrap();
     wait("the old primary's lease lost", || !writes(c.db(0)));
+    // The new one takes writes once it holds its own lease.
+    wait("the new primary's lease", || {
+        c.m(1).status().leased && writes(c.db(1))
+    });
     sql(c.db(1), "INSERT INTO t VALUES (600, 'r1')").unwrap();
     let last = u64::from(c.db(1).engine().last_commit());
     let started = Instant::now();
