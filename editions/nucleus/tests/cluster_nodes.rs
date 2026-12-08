@@ -67,15 +67,69 @@ impl Drop for Server {
     }
 }
 
+/// A `nucleus` command's success and output — given up (killed, a
+/// failure) past 30 s: a server that takes the connection and never
+/// answers must fail the waits below, not hang the test (it did, on
+/// Windows, for an hour and a half).
 fn nucleus(args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+    use std::io::Read;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nucleus"))
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
+    let drain = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = r.read_to_end(&mut b);
+            b
+        })
+    };
+    let out = drain(Box::new(child.stdout.take().unwrap()));
+    let err = drain(Box::new(child.stderr.take().unwrap()));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break Some(st);
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = String::from_utf8_lossy(&out.join().unwrap()).into_owned()
+        + &String::from_utf8_lossy(&err.join().unwrap());
+    match status {
+        Some(st) => (st.success(), text),
+        None => (
+            false,
+            format!("nucleus {}: no answer in 30 s\n{text}", args.join(" ")),
+        ),
+    }
+}
+
+/// On a failure, the servers' logs' ends, for what CI cannot show
+/// otherwise.
+struct LogsOnFailure(PathBuf);
+
+impl Drop for LogsOnFailure {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        for i in 0..5 {
+            let log = std::fs::read_to_string(self.0.join(format!("n{i}.log"))).unwrap_or_default();
+            let tail: Vec<&str> = log.lines().rev().take(40).collect();
+            eprintln!("---- n{i}.log, its last {} lines", tail.len());
+            for line in tail.iter().rev() {
+                eprintln!("{line}");
+            }
+        }
+    }
 }
 
 /// The rows of a query's answer, each its cells trimmed (the header and
@@ -238,6 +292,8 @@ fn a_cluster_of_servers_through_failures() {
     ]);
     assert!(ok, "{out}");
     let started = Instant::now();
+    // (Dropped after the servers: they are killed first, their logs whole.)
+    let _logs = LogsOnFailure(root.clone());
     let mut servers: Vec<Server> = (0..5)
         .map(|i| {
             let mut args = vec![
