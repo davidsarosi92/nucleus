@@ -314,7 +314,7 @@ are marked ✅.
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
-| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 next |
+| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 timestamp sources ✅; T2 next |
 | | M22 | Distributed query execution | ⬜ |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
@@ -19048,11 +19048,38 @@ killed, the driver killed, a node decommissioned and one lost for good
     load and slow nodes (§M23); several regions, follower reads and an
     HLC (§M25).
   - Steps (proposed, to be agreed):
-    - **T1** — the timestamp sources: the oracle in the driver,
-      batched (a driver failing over never hands out a timestamp twice
-      or below one given), and the HLC (carried on messages, the offset
-      bound, a node past it stopping); one chosen per cluster; checked
-      in the simulator with clocks skewed and drifting.
+    - **T1** ✅ (2026-12-08) — the timestamp sources: the oracle in the
+      driver, batched (a driver failing over never hands out a timestamp
+      twice or below one given), and the HLC (carried on messages, the
+      offset bound); one chosen per cluster; checked in the simulator
+      with clocks skewed and drifting.
+      *As built* (`nucleus_raft::time`, DOCS §6.7): one 64-bit hybrid
+      form for both (µs in 52 bits, a 12-bit counter — YugabyteDB's
+      layout); the oracle under a ceiling persisted in the system range
+      (`00 28 07`), 3 s ahead, raised half a window early and only once
+      asked; it answers only while its node holds the system range's
+      lease, or — found by the first host test, where the idle system
+      range quiesced and lost its lease — to requests a ReadIndex round
+      asked after them confirmed (Raft thesis §6.4's argument: no later
+      driver can have answered anyone first).  Every frame carries its
+      sender's HLC stamp; one ahead of the receiver by more than the
+      bound is refused, so a node whose clock runs ahead is cut off
+      (its frames, and so its timestamps, reach no one).  `cluster init
+      --timestamps oracle|hlc[:ms]`; `Host::timestamps(n)`.
+      *Checked*: unit tests (the oracle across drivers with lost raises
+      and jumping clocks, HLC causality on random clocks, the driver's
+      lease and confirmation paths); the simulator's 3 000 seeds asking
+      timestamps through every node under crashes, partitions, driver
+      failovers and range changes — 501 224 requests answered, the
+      oracle's (1 473 seeds, wall clocks anywhere within 10 s) unique
+      and in real time's order, the HLC's never more than the bound
+      below an earlier answer, every node answered after settling; a
+      clock 500 ms ahead refused and the cluster electing without it;
+      real hosts on threads, both sources, rising through every node.
+      *Moved to T5*: a node measuring its own offset from the others
+      and stopping past the bound (CockroachDB's), where reads at
+      uncertain timestamps make it matter — in T1 the refusal is the
+      receivers'.
     - **T2** — intents and records on ranges: a transaction's writes as
       intents naming it, its record on its first range; reads that
       meet an intent resolve it (committed, aborted, or wait).
@@ -19062,7 +19089,9 @@ killed, the driver killed, a node decommissioned and one lost for good
     - **T4** — conflicts: the lock table, wait queues, pushes, deadlock
       detection, abandoned transactions aborted.
     - **T5** — serializable: the timestamp cache, pushes, read refresh;
-      under HLC the read uncertainty interval and observed timestamps.
+      under HLC the read uncertainty interval and observed timestamps,
+      and a node measuring its clock's offset from the others, stopping
+      past the bound.
     - **T6** — parallel commits and their recovery.
     - **T7** — SQL on the cluster: a session's transactions through the
       coordinator, the catalog in ranges; checked with Elle and

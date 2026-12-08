@@ -16,7 +16,7 @@
 //! with one command out — a call waits for a free lane — so the
 //! sessions a range keeps stay as many as hosts × lanes.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,7 @@ use crate::kv::{Command, Op, Out};
 use crate::multi::{GroupId, MultiNode};
 use crate::node::{Engine, Event, Fallible, Node, Setup};
 use crate::store::LogStore;
+use crate::time::{Hybrid, Source};
 use crate::wire::Frame;
 use crate::{NodeId, Role};
 
@@ -102,6 +103,11 @@ pub struct Status {
     pub silent: Vec<(NodeId, u64)>,
     /// Gone (decommissioned), every member let go.
     pub left: bool,
+    /// Where its cluster's timestamps come from, once told.
+    pub source: Option<Source>,
+    /// Frames refused for a clock ahead beyond the bound, and by how much
+    /// the last was (PLAN.md §M21 T1).
+    pub clock_refused: (u64, u64),
     /// Why it stopped, if it did.
     pub failed: Option<String>,
 }
@@ -126,8 +132,14 @@ impl std::fmt::Debug for Inlet {
 /// The setup of a new cluster's first node `id`: the system range and
 /// one range of the clients' keys (from `01`), it their one voter, a rule
 /// of `replicas` voters for every key — nodes joining are given replicas
-/// until there are as many.
-pub fn first_node(id: NodeId, address: &[u8], locality: &[u8], replicas: u8) -> Setup {
+/// until there are as many; its transactions' timestamps from `source`.
+pub fn first_node(
+    id: NodeId,
+    address: &[u8],
+    locality: &[u8],
+    replicas: u8,
+    source: Source,
+) -> Setup {
     use std::hash::BuildHasher;
     let ranges = vec![
         crate::driver::system_desc(),
@@ -143,7 +155,7 @@ pub fn first_node(id: NodeId, address: &[u8], locality: &[u8], replicas: u8) -> 
     let cluster = std::collections::hash_map::RandomState::new().hash_one(id) | 1;
     Setup {
         config: crate::Config::new(id, &[id]),
-        system_records: crate::driver::initial_records(cluster, &ranges, replicas),
+        system_records: crate::driver::initial_records(cluster, &ranges, replicas, source),
         initial: ranges,
         ..joining_node(id, address, locality)
     }
@@ -169,6 +181,7 @@ enum Input {
     Frame(Vec<u8>),
     Call(Op, Sender<Answer>),
     Ask(Request, Sender<bool>),
+    Time(u32, Sender<Option<Hybrid>>),
     Stop,
 }
 
@@ -221,6 +234,8 @@ impl Host {
                     lanes: Lanes::new(),
                     ticks: 0,
                     join_at: 0,
+                    times: BTreeMap::new(),
+                    next_time: 0,
                 };
                 run.run(&rx);
             })
@@ -258,6 +273,15 @@ impl Host {
             return false;
         }
         rx.recv().unwrap_or(false)
+    }
+
+    /// `count` timestamps for transactions (PLAN.md §M21 T1): the first,
+    /// the rest following it; `None` if none came in the call's longest
+    /// wait (no driver reached, or it holds no lease).
+    pub fn timestamps(&self, count: u32) -> Option<Hybrid> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Input::Time(count, tx)).ok()?;
+        rx.recv().ok().flatten()
     }
 
     /// What it is now.
@@ -332,6 +356,28 @@ struct Run {
     ticks: u64,
     /// Which join address the next heartbeat with no driver known goes to.
     join_at: usize,
+    /// Requests for timestamps out, by id.
+    times: BTreeMap<u64, TimeAsk>,
+    next_time: u64,
+}
+
+/// A request for timestamps out.
+struct TimeAsk {
+    count: u32,
+    reply: Sender<Option<Hybrid>>,
+    deadline: Instant,
+    /// The tick it was last sent at.
+    sent: u64,
+}
+
+/// A request for timestamps unanswered goes again after this many ticks.
+const TIME_RETRY_TICKS: u64 = 20;
+
+/// The wall clock, microseconds since the Unix epoch.
+fn wall() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
 impl Run {
@@ -384,16 +430,19 @@ impl Run {
     }
 
     fn take(&mut self, input: Input) -> bool {
+        self.node.set_wall(wall());
         match input {
-            Input::Frame(bytes) => match Frame::decode(&bytes) {
-                Some(Frame::Raft(p)) if p.to == self.node.id() => {
+            Input::Frame(bytes) => match Frame::decode_at(&bytes) {
+                // Stamped by a clock too far ahead: refused.
+                Some((f, stamp)) if !self.node.observe(f.ends().0, stamp) => {}
+                Some((Frame::Raft(p), _)) if p.to == self.node.id() => {
                     let admitted = self.node.admit(p);
                     let Some(p) = self.fail(admitted) else {
                         return false;
                     };
                     self.node.step(p);
                 }
-                Some(Frame::Control { from, to, msg }) if to == self.node.id() || to == 0 => {
+                Some((Frame::Control { from, to, msg }, _)) if to == self.node.id() || to == 0 => {
                     let replies = self.node.control(from, msg);
                     for (r, m) in replies {
                         self.send_control(r, m);
@@ -421,9 +470,31 @@ impl Run {
                 };
                 let _ = reply.send(taken);
             }
+            Input::Time(count, reply) => {
+                self.next_time += 1;
+                let id = self.next_time;
+                self.times.insert(
+                    id,
+                    TimeAsk {
+                        count,
+                        reply,
+                        deadline: Instant::now() + self.config.call_timeout,
+                        sent: self.ticks,
+                    },
+                );
+                self.ask_time(id, count);
+            }
             Input::Stop => return false,
         }
         self.drain()
+    }
+
+    /// Request `id` for timestamps sent (or answered here).
+    fn ask_time(&mut self, id: u64, count: u32) {
+        // (No driver known: the heartbeat finds one; asked again then.)
+        if let Some((Some(to), msg)) = self.node.ask_time(id, count) {
+            self.send_control(to, msg);
+        }
     }
 
     fn send_control(&mut self, to: NodeId, msg: Control) {
@@ -433,11 +504,13 @@ impl Run {
             to,
             msg,
         };
-        self.outbox.send(to, &address, frame.encode());
+        let stamp = self.node.stamp();
+        self.outbox.send(to, &address, frame.encode_at(stamp));
     }
 
     fn tick(&mut self) -> bool {
         self.ticks += 1;
+        self.node.set_wall(wall());
         self.node.tick();
         if !self.drain() {
             return false;
@@ -471,7 +544,8 @@ impl Run {
                             to: 0,
                             msg,
                         };
-                        self.outbox.send(0, &address, frame.encode());
+                        let stamp = self.node.stamp();
+                        self.outbox.send(0, &address, frame.encode_at(stamp));
                     }
                 }
             }
@@ -491,6 +565,27 @@ impl Run {
             {
                 let _ = w.reply.send(Answer::Unknown);
             }
+        }
+        // Requests for timestamps: out of time answered so, the others
+        // unanswered a while sent again.
+        self.times.retain(|_, t| {
+            let live = t.deadline > now;
+            if !live {
+                let _ = t.reply.send(None);
+            }
+            live
+        });
+        let again: Vec<(u64, u32)> = self
+            .times
+            .iter_mut()
+            .filter(|(_, t)| self.ticks >= t.sent + TIME_RETRY_TICKS)
+            .map(|(&id, t)| {
+                t.sent = self.ticks;
+                (id, t.count)
+            })
+            .collect();
+        for (id, count) in again {
+            self.ask_time(id, count);
         }
         self.dispatch();
         if !self.drain() {
@@ -584,7 +679,9 @@ impl Run {
             for p in round.packets {
                 let address = self.node.address_of(p.to).unwrap_or_default();
                 let to = p.to;
-                self.outbox.send(to, &address, Frame::Raft(p).encode());
+                let stamp = self.node.stamp();
+                self.outbox
+                    .send(to, &address, Frame::Raft(p).encode_at(stamp));
             }
             for g in groups {
                 let r = self.node.apply(g, usize::MAX);
@@ -626,6 +723,15 @@ impl Run {
                 }
                 Event::Gone(g) => self.gone(g),
                 Event::Applied(..) => {}
+                Event::Timestamps { id, first, .. } => {
+                    if let Some(t) = self.times.remove(&id) {
+                        let _ = t.reply.send(Some(first));
+                    }
+                }
+                Event::ClockAhead { by, .. } => {
+                    let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    s.clock_refused = (s.clock_refused.0 + 1, by);
+                }
             }
         }
     }
@@ -651,5 +757,6 @@ impl Run {
         s.driver_hint = self.node.driver_hint();
         s.silent = self.node.silent();
         s.left = self.node.left();
+        s.source = self.node.source();
     }
 }

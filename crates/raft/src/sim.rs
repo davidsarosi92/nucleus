@@ -64,6 +64,7 @@ use crate::linearizable::{Operation, Register, RegisterOp};
 use crate::multi::{GroupId, MultiNode};
 use crate::node::{Engine, Event, Fallible, Fault, Node, Routing, Setup};
 use crate::range::{Descriptor, INIT_INDEX, Image, key, key_number};
+use crate::time::{Hybrid, Source};
 use crate::wire::Frame;
 use crate::{Config, Entry, Index, Kind, LogStore, NodeId, Raft, Role, Term};
 
@@ -166,7 +167,8 @@ impl Faults {
 /// The simulated network between nodes.
 #[derive(Debug)]
 pub struct Net {
-    queue: BTreeMap<(Micros, u64), Frame>,
+    /// Frames on their way, with their stamps.
+    queue: BTreeMap<(Micros, u64), (Frame, u64)>,
     seq: u64,
     /// Links cut, from → to.
     cut: BTreeSet<(NodeId, NodeId)>,
@@ -201,10 +203,10 @@ impl Net {
         lo + self.rng.below(hi - lo + 1)
     }
 
-    /// `p` sent at `now`.
-    pub fn send(&mut self, now: Micros, p: Frame) {
+    /// `p` sent at `now`, stamped `stamp` by its sender's clock.
+    pub fn send(&mut self, now: Micros, p: Frame, stamp: u64) {
         // As a server sends it: in bytes (every seed checks the encoding).
-        let p = Frame::decode(&p.encode()).expect("a frame decodes as encoded");
+        let (p, stamp) = Frame::decode_at(&p.encode_at(stamp)).expect("a frame decodes as encoded");
         self.sent += 1;
         if self.cut.contains(&p.ends()) || self.rng.chance_ppm(self.faults.loss_ppm) {
             self.lost += 1;
@@ -213,11 +215,11 @@ impl Net {
         if self.rng.chance_ppm(self.faults.duplicate_ppm) {
             let at = now + self.delay();
             self.seq += 1;
-            self.queue.insert((at, self.seq), p.clone());
+            self.queue.insert((at, self.seq), (p.clone(), stamp));
         }
         let at = now + self.delay();
         self.seq += 1;
-        self.queue.insert((at, self.seq), p);
+        self.queue.insert((at, self.seq), (p, stamp));
     }
 
     /// When the next packet arrives.
@@ -225,15 +227,16 @@ impl Net {
         self.queue.keys().next().map(|k| k.0)
     }
 
-    /// The next packet due by `now` (lost if its link was cut since).
-    pub fn pop(&mut self, now: Micros) -> Option<Frame> {
+    /// The next packet due by `now`, with its stamp (lost if its link was
+    /// cut since).
+    pub fn pop(&mut self, now: Micros) -> Option<(Frame, u64)> {
         loop {
             let (&k, _) = self.queue.iter().next()?;
             if k.0 > now {
                 return None;
             }
             let p = self.queue.remove(&k).expect("just seen");
-            if self.cut.contains(&p.ends()) {
+            if self.cut.contains(&p.0.ends()) {
                 self.lost += 1;
                 continue;
             }
@@ -266,6 +269,13 @@ pub struct SimNode {
     ticks: u64,
     /// Its clock's tick, a little off the others'.
     period: Micros,
+    /// Its wall clock's offset from true time, microseconds.
+    wall_offset: i64,
+    /// Its wall clock's drift, millionths.
+    wall_drift: i64,
+    /// The last timestamp it was given, since it last started (each
+    /// node's rise).
+    last_stamp: Hybrid,
     /// Its disk: what was synced survives a crash.
     pub fs: SimFs,
     setup: Setup,
@@ -541,6 +551,25 @@ pub struct Stats {
     /// Simulated time from a merge begun (the freeze) to its routing
     /// changed, summed.
     pub merge_micros: u64,
+    /// Requests for timestamps answered (PLAN.md §M21 T1).
+    pub timestamps: u64,
+    /// Frames refused for a clock ahead beyond the bound.
+    pub clock_refused: u64,
+}
+
+/// The simulated wall clocks' epoch: true time 0 is 2025-12-06.
+const EPOCH: u64 = 1_765_000_000_000_000;
+
+/// Requests for timestamps, and what they were given (PLAN.md §M21 T1).
+#[derive(Debug, Default)]
+struct Times {
+    next: u64,
+    /// Out: who asked, when first, how many.
+    out: BTreeMap<u64, (NodeId, Micros, u32)>,
+    /// Answered: when asked, when answered, the first, how many, by whom.
+    done: Vec<(Micros, Micros, Hybrid, u32, NodeId)>,
+    /// Nodes whose clocks are set beyond the bound.
+    off: BTreeSet<NodeId>,
 }
 
 /// How a client's reads are served.
@@ -669,6 +698,11 @@ pub struct Cluster {
     /// The checks across nodes after every event (the lease's, log
     /// matching) — off only to measure what the nodes cost.
     pub checking: bool,
+    /// Where the cluster's timestamps come from, as the seed says.
+    pub source: Source,
+    /// Requests for timestamps a second, in [`chaos`](Self::chaos).
+    pub time_asks_per_second: u64,
+    times: Times,
 }
 
 /// How the nodes' disks behave, by the seed.
@@ -684,6 +718,9 @@ struct DiskSetup {
 /// A tick: 10 ms (elections after 100 to 200 ms).
 pub const TICK: Micros = 10_000;
 
+/// The bound on clock offset of a cluster with hybrid clocks: 250 ms.
+pub const SIM_MAX_OFFSET: u64 = 250_000;
+
 impl Cluster {
     /// `n` nodes (ids 1..=n) of one group configured by `config`, from
     /// `seed`.
@@ -698,6 +735,19 @@ impl Cluster {
         n: u64,
         groups: u64,
         faults: Faults,
+        config: impl Fn(Config) -> Config,
+    ) -> Self {
+        Self::with_source(seed, n, groups, faults, None, config)
+    }
+
+    /// As [`with_groups`](Self::with_groups), its timestamps from `source`
+    /// (`None`: as the seed says).
+    pub fn with_source(
+        seed: u64,
+        n: u64,
+        groups: u64,
+        faults: Faults,
+        source: Option<Source>,
         config: impl Fn(Config) -> Config,
     ) -> Self {
         let rng = SplitMix64::new(seed ^ 0x5157_0000);
@@ -745,7 +795,18 @@ impl Cluster {
         let quiescence = rng.below(2) == 0;
         let initial = initial_descs(groups);
         let replicas = u8::try_from(n).expect("few nodes");
-        let system_records = crate::driver::initial_records(seed | 1 << 40, &initial, replicas);
+        // Timestamps from the driver's oracle or from hybrid clocks, as
+        // the seed says.
+        let drawn = if rng.below(2) == 0 {
+            Source::Oracle
+        } else {
+            Source::Hlc {
+                max_offset: SIM_MAX_OFFSET,
+            }
+        };
+        let source = source.unwrap_or(drawn);
+        let system_records =
+            crate::driver::initial_records(seed | 1 << 40, &initial, replicas, source);
         let groups: Vec<GroupId> = initial.iter().map(|d| d.id).collect();
         let meta = initial
             .iter()
@@ -784,6 +845,9 @@ impl Cluster {
             range_changes_per_second: 0,
             quiescence,
             checking: true,
+            source,
+            time_asks_per_second: 0,
+            times: Times::default(),
         };
         for &id in &voters {
             c.add_node(id, &voters);
@@ -860,6 +924,16 @@ impl Cluster {
         cfg.seed = self.seed.wrapping_mul(31).wrapping_add(id);
         // Each clock within 5 % of true.
         let period = TICK - TICK / 20 + self.rng.below(TICK / 10 + 1);
+        // Wall clocks: hybrid clocks' within a quarter of the bound and
+        // 50 millionths of drift (every two within half the bound for
+        // minutes); with the oracle, anywhere within 10 s — it assumes
+        // nothing of them.
+        let spread = match self.source {
+            Source::Hlc { max_offset } => max_offset / 4,
+            Source::Oracle => 10_000_000,
+        };
+        let wall_offset = self.rng.below(2 * spread + 1) as i64 - spread as i64;
+        let wall_drift = self.rng.below(101) as i64 - 50;
         let fs = SimFs::new(self.seed.wrapping_mul(131).wrapping_add(id));
         let mut f = fs.faults();
         f.crash_mode = if self.disk.torn {
@@ -892,6 +966,9 @@ impl Cluster {
                 next_tick: self.now + self.rng.below(period),
                 ticks: 0,
                 period,
+                wall_offset,
+                wall_drift,
+                last_stamp: Hybrid::ZERO,
                 fs,
                 setup,
                 segment_limit: self.disk.segment_limit,
@@ -931,6 +1008,13 @@ impl Cluster {
                         check.applied(id, e);
                     }
                 }
+                Event::Timestamps {
+                    id: ask,
+                    first,
+                    count,
+                } => self.timestamps(id, ask, first, count),
+                // (Counted where the frame was refused.)
+                Event::ClockAhead { .. } => {}
             }
         }
     }
@@ -1030,7 +1114,8 @@ impl Cluster {
             for p in round.packets {
                 self.stats.packets += 1;
                 self.stats.messages += p.msgs.len() as u64;
-                self.net.send(now, Frame::Raft(p));
+                let stamp = self.nodes.get_mut(&id).expect("a node").node.stamp();
+                self.net.send(now, Frame::Raft(p), stamp);
             }
             for &(g, installed) in &groups {
                 let n = &self.nodes[&id];
@@ -1196,11 +1281,26 @@ impl Cluster {
         self.now = self.now.max(next);
         if msg == Some(next) {
             // (None: it was lost, its link cut since it was sent.)
-            let Some(p) = self.net.pop(next) else {
+            let Some((p, stamp)) = self.net.pop(next) else {
                 return true;
             };
-            let to = p.ends().1;
+            let (from, to) = p.ends();
             if self.nodes.get(&to).is_some_and(|n| !n.paused) {
+                self.set_wall(to);
+                let n = self.nodes.get_mut(&to).expect("a node");
+                if !n.node.observe(from, stamp) {
+                    self.stats.clock_refused += 1;
+                    self.events(to);
+                    return true;
+                }
+                // Its clock past every stamp it took (hybrid clocks: with
+                // the oracle, one far ahead is not followed).
+                assert!(
+                    stamp == 0
+                        || self.source == Source::Oracle
+                        || n.node.hlc().last().raw() > stamp,
+                    "n{to}'s clock not past n{from}'s stamp"
+                );
                 match p {
                     Frame::Raft(p) => {
                         let n = self.nodes.get_mut(&to).expect("a node");
@@ -1224,6 +1324,7 @@ impl Cluster {
                 self.check_ranges();
             }
         } else if let Some((_, id)) = tick {
+            self.set_wall(id);
             let n = self.nodes.get_mut(&id).expect("a node");
             n.next_tick += n.period;
             n.node.tick();
@@ -1319,6 +1420,7 @@ impl Cluster {
         let n = self.nodes.get_mut(&id).expect("a node");
         n.fs.crash();
         n.node = boot(&n.fs, &n.setup, n.segment_limit, self.trace);
+        n.last_stamp = Hybrid::ZERO;
         if self.checking
             && let Err(e) = self.check_store(id)
         {
@@ -1414,10 +1516,12 @@ impl Cluster {
         let mut next_replace = self.now + self.exp(self.replacements_per_second);
         let mut next_op = self.now + self.exp(self.kv_ops_per_second);
         let mut next_change = self.now + self.exp(self.range_changes_per_second);
+        let mut next_time = self.now + self.exp(self.time_asks_per_second);
         let mut next_drive = self.now;
         let mut next_retry = self.now;
         while self.now < end {
-            let until = next_fault
+            let until = next_time
+                .min(next_fault)
                 .min(next_propose)
                 .min(next_replace)
                 .min(next_op)
@@ -1436,8 +1540,13 @@ impl Cluster {
             }
             if self.now >= next_retry {
                 self.retry_ops();
+                self.retry_times();
                 self.observe();
                 next_retry = self.now + TICK;
+            }
+            if self.now >= next_time {
+                self.ask_time();
+                next_time = self.now + self.exp(self.time_asks_per_second);
             }
             if self.now >= next_op {
                 self.kv_op();
@@ -1581,7 +1690,7 @@ impl Cluster {
 
     /// The leader of group `g` of the highest term among the nodes in
     /// service.
-    fn leader(&self, g: GroupId) -> Option<NodeId> {
+    pub fn leader(&self, g: GroupId) -> Option<NodeId> {
         self.nodes
             .values()
             .filter(|n| !n.stopped)
@@ -1721,7 +1830,37 @@ impl Cluster {
 
     /// A control message sent.
     fn send_control(&mut self, from: NodeId, to: NodeId, msg: Control) {
-        self.net.send(self.now, Frame::Control { from, to, msg });
+        let stamp = self.nodes.get_mut(&from).map_or(0, |n| n.node.stamp());
+        self.net
+            .send(self.now, Frame::Control { from, to, msg }, stamp);
+    }
+
+    /// Node `id`'s wall clock set `offset` microseconds off true time.
+    /// Beyond the bound, the node's own timestamps are left out of
+    /// [`check_timestamps`](Self::check_timestamps): every other node
+    /// refuses its frames, so they reach no one.
+    pub fn set_wall_offset(&mut self, id: NodeId, offset: i64) {
+        let n = self.nodes.get_mut(&id).expect("a node");
+        n.wall_offset = offset;
+        n.wall_drift = 0;
+        if let Source::Hlc { max_offset } = self.source
+            && offset.unsigned_abs() > max_offset / 2
+        {
+            self.times.off.insert(id);
+        }
+    }
+
+    /// Node `id`'s wall clock now, microseconds since the Unix epoch.
+    fn wall(&self, id: NodeId) -> u64 {
+        let n = &self.nodes[&id];
+        let t = self.now as i64;
+        (EPOCH as i64 + t + n.wall_offset + t / 1_000_000 * n.wall_drift) as u64
+    }
+
+    /// Node `id` told its wall clock.
+    fn set_wall(&mut self, id: NodeId) {
+        let w = self.wall(id);
+        self.nodes.get_mut(&id).expect("a node").node.set_wall(w);
     }
 
     /// Node `id`'s tick, for the driver: its heartbeat now and then, the
@@ -1747,6 +1886,178 @@ impl Cluster {
             }
             self.drain(id);
         }
+    }
+
+    /// A request for timestamps, from a live node at random (PLAN.md
+    /// §M21 T1).
+    pub fn ask_time(&mut self) {
+        let live: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| !n.stopped && !n.paused)
+            .map(|(&id, _)| id)
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let id = live[self.rng.below(live.len() as u64) as usize];
+        let count = [1, 1, 4, 100][self.rng.below(4) as usize];
+        self.times.next += 1;
+        let ask = self.times.next;
+        self.times.out.insert(ask, (id, self.now, count));
+        self.send_time(id, ask, count);
+    }
+
+    fn send_time(&mut self, id: NodeId, ask: u64, count: u32) {
+        self.set_wall(id);
+        let n = self.nodes.get_mut(&id).expect("a node");
+        let r = n.node.ask_time(ask, count);
+        self.events(id);
+        if let Some((Some(to), msg)) = r {
+            self.send_control(id, to, msg);
+        }
+        self.drain(id);
+    }
+
+    /// Requests for timestamps unanswered a while asked again, by the
+    /// node that asked (if it is up).
+    fn retry_times(&mut self) {
+        let again: Vec<(u64, NodeId, u32)> = self
+            .times
+            .out
+            .iter()
+            .filter(|(_, (id, at, _))| {
+                self.now >= at + RETRY
+                    && self.nodes.get(id).is_some_and(|n| !n.stopped && !n.paused)
+            })
+            .map(|(&ask, &(id, _, count))| (ask, id, count))
+            .collect();
+        for (ask, id, count) in again {
+            if self.now.is_multiple_of(3 * TICK) || self.rng.below(10) == 0 {
+                self.send_time(id, ask, count);
+            }
+        }
+    }
+
+    /// Timestamps for request `ask` came to node `id`: kept for the
+    /// checks; each node's rise checked at once.
+    fn timestamps(&mut self, id: NodeId, ask: u64, first: Hybrid, count: u32) {
+        let Some((asker, at, want)) = self.times.out.remove(&ask) else {
+            // (Answered before: a request sent again, answered twice.)
+            return;
+        };
+        assert_eq!(asker, id, "timestamps for n{asker}'s request came to n{id}");
+        assert_eq!(count, want.max(1), "timestamps: as many as asked");
+        let n = self.nodes.get_mut(&id).expect("a node");
+        if let Source::Hlc { .. } = self.source {
+            assert!(
+                first > n.last_stamp,
+                "n{id}'s clock went back: {first} after {}",
+                n.last_stamp
+            );
+            n.last_stamp = first.plus(u64::from(count) - 1);
+        }
+        self.stats.timestamps += 1;
+        self.times.done.push((at, self.now, first, count, id));
+    }
+
+    /// Every timestamp handed out checked (PLAN.md §M21 T1).
+    ///
+    /// - From the oracle: no two requests given the same timestamp, and
+    ///   a request asked after another was answered given only higher
+    ///   ones — the oracle's order is real time's, through driver
+    ///   failovers, partitions and crashes.
+    /// - From hybrid clocks: a request asked after another was answered
+    ///   given timestamps no more than the bound on clock offset below
+    ///   it — what the read uncertainty interval rests on.
+    pub fn check_timestamps(&self) -> Result<(), String> {
+        let mut done = self.times.done.clone();
+        done.retain(|d| !self.times.off.contains(&d.4));
+        // By when they were answered; then each request against the
+        // highest answered before it was asked.
+        done.sort_by_key(|d| d.1);
+        let mut by_ask = done.clone();
+        by_ask.sort_by_key(|d| d.0);
+        let mut i = 0;
+        let mut highest: Option<(Hybrid, Micros, NodeId)> = None;
+        for &(asked, answered, first, _, id) in &by_ask {
+            while i < done.len() && done[i].1 < asked {
+                let (_, ans, f, c, n) = done[i];
+                let last = f.plus(u64::from(c) - 1);
+                if highest.is_none_or(|h| last > h.0) {
+                    highest = Some((last, ans, n));
+                }
+                i += 1;
+            }
+            let Some((h, at, by)) = highest else { continue };
+            let ok = match self.source {
+                Source::Oracle => first > h,
+                Source::Hlc { max_offset } => first.micros() + max_offset >= h.micros(),
+            };
+            if !ok {
+                return Err(format!(
+                    "timestamps out of real time's order ({:?}): n{id} asked at {asked} and was given {first} \
+                     (answered at {answered}), but n{by} had been given {h} at {at}",
+                    self.source
+                ));
+            }
+        }
+        if self.source == Source::Oracle {
+            let mut spans: Vec<(Hybrid, u32)> = done.iter().map(|d| (d.2, d.3)).collect();
+            spans.sort();
+            for w in spans.windows(2) {
+                if w[0].0.plus(u64::from(w[0].1)) > w[1].0 {
+                    return Err(format!(
+                        "the oracle handed out a timestamp twice: {} ×{} and {} ×{}",
+                        w[0].0, w[0].1, w[1].0, w[1].1
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Requests for timestamps answered, and still out.
+    pub fn time_asks(&self) -> (usize, usize) {
+        (self.times.done.len(), self.times.out.len())
+    }
+
+    /// Every live node asks for timestamps, and must be answered within
+    /// `millis` (after [`settle`](Self::settle): every node told where
+    /// timestamps come from, a driver holding its lease).
+    pub fn check_time_live(&mut self, millis: u64) -> Result<(), String> {
+        let deadline = self.now + millis * 1_000;
+        let live: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| !n.stopped && !n.paused)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut asks = Vec::new();
+        for id in live {
+            self.times.next += 1;
+            let ask = self.times.next;
+            self.times.out.insert(ask, (id, self.now, 1));
+            asks.push(ask);
+            self.send_time(id, ask, 1);
+        }
+        while self.now < deadline {
+            if asks.iter().all(|a| !self.times.out.contains_key(a)) {
+                return Ok(());
+            }
+            self.run_until(self.now + TICK);
+            self.reconfigure();
+            self.observe();
+            self.retry_times();
+        }
+        let left: Vec<_> = asks
+            .iter()
+            .filter_map(|a| self.times.out.get(a))
+            .map(|o| o.0)
+            .collect();
+        Err(format!(
+            "no timestamps within {millis} ms for nodes {left:?}"
+        ))
     }
 
     /// A split or a merge asked of the driver, if it runs, nothing is

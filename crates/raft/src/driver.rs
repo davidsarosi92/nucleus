@@ -34,8 +34,16 @@
 //!   history and the ranges written, the intent removed — each write
 //!   proposed to the system range and waited for until applied.
 //!
-//! Nothing here does I/O or keeps a clock: fed heartbeats and ticks, it
-//! hands out [`Action`]s.  [`crate::node::Node`] runs it.
+//! - **It hands out timestamps** ([`Control::Time`]), when the cluster's
+//!   come from its [`Oracle`] (PLAN.md §M21 T1, D29): below a ceiling the
+//!   system range holds (`00 28 07`), raised ahead, and only when no later
+//!   driver can have handed out any — while its node holds the system
+//!   range's lease, or, without one, to requests that came before a round
+//!   of heartbeats a majority answered (ReadIndex's argument, Raft thesis
+//!   §6.4: no leader of a later term was elected before it).
+//!
+//! Nothing here does I/O or keeps a clock: fed heartbeats, ticks and its
+//! node's wall clock, it hands out [`Action`]s.  [`crate::node::Node`] runs it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -45,6 +53,7 @@ use crate::codec::{Reader, Writer};
 use crate::kv::{Command, Op};
 use crate::multi::GroupId;
 use crate::range::{Admin, Change, Descriptor};
+use crate::time::{Hybrid, Oracle, Source};
 use crate::{Index, NodeId, Term};
 
 /// The system range's group.
@@ -70,6 +79,7 @@ const HISTORY: u8 = 0x03;
 const RANGE: u8 = 0x04;
 const RULE: u8 = 0x05;
 const INTENT: u8 = 0x06;
+const TIME: u8 = 0x07;
 
 fn record(kind: u8, id: Option<u64>) -> Vec<u8> {
     let mut k = PREFIX.to_vec();
@@ -91,23 +101,33 @@ pub struct ClusterRecord {
     pub id: u64,
     /// The next range's id.
     pub next_range: GroupId,
+    /// Where its transactions' timestamps come from (PLAN.md D29).
+    pub source: Source,
 }
 
 impl ClusterRecord {
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u8(1);
+        w.u8(2);
         w.u64(self.id);
         w.u64(self.next_range);
+        self.source.encode(&mut w);
         w.0
     }
 
     fn decode(v: &[u8]) -> Option<Self> {
         let mut r = Reader::new(v);
-        (r.u8()? == 1).then_some(())?;
+        let version = r.u8()?;
+        (1..=2).contains(&version).then_some(())?;
         let c = Self {
             id: r.u64()?,
             next_range: r.u64()?,
+            // (Before §M21: the oracle, the default.)
+            source: if version == 2 {
+                Source::decode(&mut r)?
+            } else {
+                Source::Oracle
+            },
         };
         r.done().then_some(c)
     }
@@ -458,12 +478,14 @@ pub enum Placement {
     Move(Vec<NodeId>, Vec<NodeId>),
 }
 
-/// The records a new cluster's system range starts with: the cluster,
-/// its ranges, and one rule — `replicas` voters for every key.
+/// The records a new cluster's system range starts with: the cluster
+/// (its timestamps from `source`), its ranges, and one rule — `replicas`
+/// voters for every key.
 pub fn initial_records(
     cluster: u64,
     ranges: &[Descriptor],
     replicas: u8,
+    source: Source,
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
     let next_range = ranges.iter().map(|d| d.id).max().unwrap_or(SYSTEM) + 1;
     let mut v = vec![(
@@ -471,6 +493,7 @@ pub fn initial_records(
         ClusterRecord {
             id: cluster,
             next_range,
+            source,
         }
         .encode(),
     )];
@@ -577,6 +600,8 @@ impl Directory {
 pub struct Ack {
     /// The cluster's id.
     pub cluster: u64,
+    /// Where its timestamps come from.
+    pub source: Source,
     /// Where the history sent starts.
     pub history_from: u64,
     /// The history from there.
@@ -618,6 +643,24 @@ pub enum Control {
         voters: Vec<NodeId>,
         #[allow(missing_docs)]
         learners: Vec<NodeId>,
+    },
+    /// Node → driver: `count` timestamps, for its request `id` (PLAN.md
+    /// §M21 T1).
+    Time {
+        #[allow(missing_docs)]
+        id: u64,
+        #[allow(missing_docs)]
+        count: u32,
+    },
+    /// Driver → node: request `id`'s timestamps, `count` from `first` on
+    /// (each unique, above every one handed out before it was asked).
+    Timestamps {
+        #[allow(missing_docs)]
+        id: u64,
+        #[allow(missing_docs)]
+        first: Hybrid,
+        #[allow(missing_docs)]
+        count: u32,
     },
     /// A node not running the driver → the sender: try there.
     NotDriver {
@@ -733,7 +776,29 @@ pub struct Driver {
     changes: u64,
     /// Each node's measures of the others' silence, and when it sent them.
     silence: BTreeMap<NodeId, (u64, Vec<(NodeId, u64)>)>,
+    /// The timestamp oracle, if the cluster's timestamps come from it.
+    oracle: Option<Oracle>,
+    /// The ceiling the write waiting persists, if it is one.
+    ceiling_write: Option<Hybrid>,
+    /// Requests for timestamps not answered yet: from, id, count, and the
+    /// confirmation of its leadership that covers it (one asked after it
+    /// came).
+    time_asked: VecDeque<(NodeId, u64, u32, u64)>,
+    /// Confirmations of its leadership asked so far (rounds of
+    /// heartbeats), and the highest confirmed.
+    confirms: u64,
+    confirmed: u64,
+    /// The confirmation out, and when (its tick) it was asked.
+    confirming: Option<(u64, u64)>,
+    /// Its node's wall clock, microseconds since the Unix epoch.
+    wall: u64,
+    /// Its node holds the system range's lease.
+    leased: bool,
 }
+
+/// Requests for timestamps kept waiting at most (the oldest dropped: its
+/// node asks again).
+const TIME_ASKED_MAX: usize = 4096;
 
 impl Driver {
     /// The driver of node `node`, leading the system range in `term`,
@@ -790,6 +855,13 @@ impl Driver {
             .get(&record(INTENT, None))?
             .map(|v| Intent::decode(&v).ok_or_else(|| corrupt("intent")))
             .transpose()?;
+        let ceiling = t
+            .get(&record(TIME, None))?
+            .map(|v| Oracle::decode_ceiling(&v).ok_or_else(|| corrupt("time")))
+            .transpose()?
+            .unwrap_or(Hybrid::ZERO);
+        let oracle =
+            (cluster.source == Source::Oracle).then(|| Oracle::start(ceiling, Oracle::WINDOW));
         Ok(Self {
             node,
             term,
@@ -814,7 +886,112 @@ impl Driver {
             seq: 0,
             changes: 0,
             silence: BTreeMap::new(),
+            oracle,
+            ceiling_write: None,
+            time_asked: VecDeque::new(),
+            confirms: 0,
+            confirmed: 0,
+            confirming: None,
+            wall: 0,
+            leased: false,
         })
+    }
+
+    /// Its node's wall clock (microseconds since the Unix epoch), and
+    /// whether its node holds the system range's lease: set before each
+    /// turn and each request for timestamps.
+    pub fn clock(&mut self, wall: u64, leased: bool) {
+        self.wall = wall;
+        self.leased = leased;
+    }
+
+    /// Where the cluster's timestamps come from.
+    pub fn source(&self) -> Source {
+        self.cluster.source
+    }
+
+    /// The oracle, if the cluster's timestamps come from it.
+    pub fn oracle(&self) -> Option<&Oracle> {
+        self.oracle.as_ref()
+    }
+
+    /// `count` timestamps asked by node `from` for its request `id`: the
+    /// answer now, or later from [`Driver::tick`] (while its node holds no
+    /// lease, or the ceiling is being raised).  Nothing if the cluster's
+    /// timestamps do not come from the oracle.
+    pub fn time(&mut self, from: NodeId, id: u64, count: u32) -> Option<Control> {
+        self.oracle.as_ref()?;
+        if self.time_asked.is_empty()
+            && self.leased
+            && let Some(c) = self.grant(id, count)
+        {
+            return Some(c);
+        }
+        if self.time_asked.len() >= TIME_ASKED_MAX {
+            self.time_asked.pop_front();
+        }
+        self.time_asked
+            .push_back((from, id, count, self.confirms + 1));
+        None
+    }
+
+    /// Requests for timestamps wait.
+    pub fn time_waiting(&self) -> bool {
+        !self.time_asked.is_empty()
+    }
+
+    /// A confirmation of its leadership to ask its node for (a round of
+    /// heartbeats, [`crate::Raft::read_index`]): requests wait for one,
+    /// none is out (or the last was asked long ago — lost).
+    pub fn wants_confirmation(&mut self) -> Option<u64> {
+        let needed = self
+            .time_asked
+            .iter()
+            .any(|&(.., covered_by)| covered_by > self.confirmed);
+        if self.leased || !needed {
+            return None;
+        }
+        if self
+            .confirming
+            .is_some_and(|(_, at)| self.now < at + self.timing.retry)
+        {
+            return None;
+        }
+        self.confirms += 1;
+        self.confirming = Some((self.confirms, self.now));
+        Some(self.confirms)
+    }
+
+    /// Confirmation `k` came: a majority answered a round of heartbeats
+    /// sent after it was asked.
+    pub fn confirmed(&mut self, k: u64) {
+        self.confirmed = self.confirmed.max(k);
+        if self.confirming.is_some_and(|(c, _)| c <= k) {
+            self.confirming = None;
+        }
+    }
+
+    fn grant(&mut self, id: u64, count: u32) -> Option<Control> {
+        let first = self.oracle.as_mut()?.grant(u64::from(count), self.wall)?;
+        Some(Control::Timestamps {
+            id,
+            first,
+            count: count.max(1),
+        })
+    }
+
+    /// The requests waiting answered, in order, as far as they can be.
+    fn serve_time(&mut self, out: &mut Vec<Action>) {
+        while let Some(&(from, id, count, covered_by)) = self.time_asked.front() {
+            if !self.leased && covered_by > self.confirmed {
+                break;
+            }
+            let Some(c) = self.grant(id, count) else {
+                break;
+            };
+            self.time_asked.pop_front();
+            out.push(Action::Send(from, c));
+        }
     }
 
     /// The term of the system range it leads in.
@@ -977,6 +1154,7 @@ impl Driver {
         if refused {
             return Ack {
                 cluster: self.cluster.id,
+                source: self.cluster.source,
                 history_from: 0,
                 history: Vec::new(),
                 refused,
@@ -1039,6 +1217,7 @@ impl Driver {
         let from = hb.history_len.min(self.history.len() as u64);
         Ack {
             cluster: self.cluster.id,
+            source: self.cluster.source,
             history_from: from,
             history: self.history[from as usize..].to_vec(),
             refused: false,
@@ -1088,8 +1267,18 @@ impl Driver {
         self.place(&mut out);
         if self.waiting.is_some_and(|i| applied >= i) {
             self.waiting = None;
+            if let (Some(c), Some(o)) = (self.ceiling_write.take(), self.oracle.as_mut()) {
+                o.raised(c);
+            }
         }
+        self.serve_time(&mut out);
         if self.waiting.is_some() {
+            return out;
+        }
+        // A ceiling first: requests may be waiting on it.
+        if let Some(c) = self.oracle.as_mut().and_then(|o| o.due(self.wall)) {
+            self.ceiling_write = Some(c);
+            out.push(self.write(vec![(record(TIME, None), Some(Oracle::encode_ceiling(c)))]));
             return out;
         }
         self.retire();
@@ -1770,7 +1959,7 @@ mod tests {
             desc(2, &[1], Some(&[5])),
             desc(3, &[5], None),
         ];
-        for (k, v) in initial_records(77, &ranges, 3) {
+        for (k, v) in initial_records(77, &ranges, 3, Source::Oracle) {
             t.put(&k, &v).unwrap();
         }
         t.commit().unwrap();
@@ -1852,13 +2041,101 @@ mod tests {
         assert!(d.tick(index - 1).is_empty(), "nothing before it applies");
     }
 
+    /// Timestamps from the oracle: a ceiling persisted before the first,
+    /// then handed out at once while its node holds the lease; without
+    /// one, only to requests a confirmation asked after them covers; a
+    /// driver after it starting above all it gave.
+    #[test]
+    fn the_driver_hands_out_timestamps_under_its_ceiling() {
+        let db = store();
+        let mut d = load(&db);
+        let wall = 1_765_000_000_000_000;
+        d.clock(wall, true);
+        assert_eq!(d.time(2, 1, 3), None, "no ceiling yet: queued");
+        let out = d.tick(0);
+        assert_eq!(out.len(), 1, "the ceiling written: {out:?}");
+        apply(&db, &out[0]);
+        d.proposed(1);
+        let out = d.tick(1);
+        let Action::Send(
+            2,
+            Control::Timestamps {
+                id: 1,
+                first,
+                count: 3,
+            },
+        ) = out[0]
+        else {
+            panic!("answered once the ceiling holds: {out:?}")
+        };
+        assert!(first >= Hybrid::at(wall));
+        // Leased: at once.
+        let Some(Control::Timestamps { first: f2, .. }) = d.time(3, 2, 1) else {
+            panic!("at once")
+        };
+        assert_eq!(f2, first.plus(3));
+        // No lease: a confirmation asked, the request answered once it
+        // comes.
+        d.clock(wall, false);
+        assert_eq!(d.time(3, 3, 1), None);
+        let k = d.wants_confirmation().expect("a confirmation");
+        assert_eq!(d.wants_confirmation(), None, "one out");
+        assert!(d.tick(1).is_empty(), "not before it is confirmed");
+        d.confirmed(k);
+        let out = d.tick(1);
+        let Action::Send(
+            3,
+            Control::Timestamps {
+                id: 3, first: f3, ..
+            },
+        ) = out[0]
+        else {
+            panic!("answered once confirmed: {out:?}")
+        };
+        assert!(f3 > f2);
+        // A request after the confirmation waits for the next one.
+        assert_eq!(d.time(3, 4, 1), None);
+        assert!(d.tick(1).is_empty());
+        assert!(d.wants_confirmation().is_some());
+        // The next driver starts at the ceiling — everything under it may
+        // have been given — so it raises it before its first, and gives
+        // above all this one gave, its wall clock behind or not.
+        let mut next = load(&db);
+        assert_eq!(
+            next.oracle().map(Oracle::ceiling),
+            d.oracle().map(Oracle::ceiling)
+        );
+        next.clock(wall - 5_000_000, true);
+        assert_eq!(next.time(2, 1, 1), None);
+        let out = next.tick(1);
+        apply(&db, &out[0]);
+        next.proposed(2);
+        let out = next.tick(2);
+        let Action::Send(2, Control::Timestamps { first: f4, .. }) = out[0] else {
+            panic!("answered once raised: {out:?}")
+        };
+        assert!(f4 > f3, "{f4} after {f3}");
+    }
+
     #[test]
     fn records_round_trip() {
-        let c = ClusterRecord {
-            id: 5,
-            next_range: 9,
-        };
-        assert_eq!(ClusterRecord::decode(&c.encode()), Some(c));
+        for source in [Source::Oracle, Source::Hlc { max_offset: 7 }] {
+            let c = ClusterRecord {
+                id: 5,
+                next_range: 9,
+                source,
+            };
+            assert_eq!(ClusterRecord::decode(&c.encode()), Some(c));
+        }
+        // A record from before §M21: the oracle.
+        let mut w = Writer::default();
+        w.u8(1);
+        w.u64(5);
+        w.u64(9);
+        assert_eq!(
+            ClusterRecord::decode(&w.0).map(|c| c.source),
+            Some(Source::Oracle)
+        );
         let n = NodeRecord {
             address: b"10.0.0.1:20035".to_vec(),
             locality: b"region=eu".to_vec(),

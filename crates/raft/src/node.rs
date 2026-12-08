@@ -41,9 +41,14 @@ use crate::driver::{Ack, Control, Directory, Driver, Heartbeat, Report, SYSTEM, 
 use crate::kv::{Key, Out};
 use crate::multi::{GroupId, MultiNode, Packet, Round};
 use crate::range::{Change, Descriptor, Effect, INIT_INDEX, INIT_TERM, Image, Range};
+use crate::time::{Hlc, Hybrid, Source};
 use crate::{
     Body, Config, Entry, HardState, Index, Kind, Log, Membership, NodeId, Raft, Role, Snapshot,
 };
+
+/// A read context the driver's confirmations of its leadership carry
+/// (for timestamps), apart from clients' reads.
+const CONFIRM_CTX: u64 = 1 << 63;
 
 /// A node's store: the storage engine its ranges share (PLAN.md §M19 R6).
 pub struct Engine(Database);
@@ -156,6 +161,25 @@ pub enum Event {
     /// Entries of a group applied, in order (only with
     /// [`Node::keep_history`], for the simulator's checks).
     Applied(GroupId, Vec<Entry>),
+    /// Timestamps for request `id` ([`Node::ask_time`]): `count` of them,
+    /// from `first` on.
+    Timestamps {
+        #[allow(missing_docs)]
+        id: u64,
+        #[allow(missing_docs)]
+        first: Hybrid,
+        #[allow(missing_docs)]
+        count: u32,
+    },
+    /// A frame from node `from` refused: stamped by a clock ahead of this
+    /// node's by more than the cluster's bound (PLAN.md §M21 T1) — one of
+    /// the two clocks is wrong.
+    ClockAhead {
+        #[allow(missing_docs)]
+        from: NodeId,
+        /// By how many microseconds.
+        by: u64,
+    },
 }
 
 /// What a node counted, since its caller last took it.
@@ -356,6 +380,14 @@ pub struct Node {
     /// Told by the driver it is gone (decommissioned): it lets every
     /// member go, takes no more messages, sends no more heartbeats.
     left: bool,
+    /// Where its cluster's timestamps come from (`None`: not yet told).
+    source: Option<Source>,
+    /// Its hybrid logical clock: stamps every frame it sends, moves past
+    /// every stamp it takes.
+    hlc: Hlc,
+    /// Its wall clock, microseconds since the Unix epoch
+    /// ([`Node::set_wall`]).
+    wall: u64,
 }
 
 impl Node {
@@ -399,6 +431,9 @@ impl Node {
             cluster: 0,
             refused: false,
             left: false,
+            source: None,
+            hlc: Hlc::new(Source::DEFAULT_MAX_OFFSET),
+            wall: 0,
         };
         n.recover(&setup.initial, &setup.system_records)?;
         Ok(n)
@@ -744,7 +779,16 @@ impl Node {
                 continue;
             };
             app.unapplied.extend(rd.committed.iter().cloned());
-            app.reads.extend(rd.reads.iter().map(|r| (r.index, r.ctx)));
+            for r in &rd.reads {
+                if *g == SYSTEM && r.ctx & CONFIRM_CTX != 0 {
+                    // The driver's leadership confirmed, for timestamps.
+                    if let Some(d) = self.driver.as_mut() {
+                        d.confirmed(r.ctx & !CONFIRM_CTX);
+                    }
+                } else {
+                    app.reads.push((r.index, r.ctx));
+                }
+            }
         }
         Ok(removed)
     }
@@ -1198,6 +1242,10 @@ impl Node {
             return;
         }
         self.cluster = ack.cluster;
+        self.source = Some(ack.source);
+        if let Source::Hlc { max_offset } = ack.source {
+            self.hlc.set_max_offset(max_offset);
+        }
         self.to_collect.extend(ack.collect);
         if let Some(d) = ack.directory {
             self.directory = Some(d);
@@ -1211,6 +1259,98 @@ impl Node {
                 }
                 self.routing.history.push(c);
             }
+        }
+    }
+
+    /// Its wall clock now, microseconds since the Unix epoch: set by the
+    /// caller before each turn (the node keeps no clock).
+    pub fn set_wall(&mut self, micros: u64) {
+        self.wall = micros;
+    }
+
+    /// Where its cluster's timestamps come from, once the driver told it.
+    pub fn source(&self) -> Option<Source> {
+        self.source
+    }
+
+    /// Its hybrid logical clock.
+    pub fn hlc(&self) -> &Hlc {
+        &self.hlc
+    }
+
+    /// A stamp for a frame it sends now ([`crate::wire::Frame::encode_at`]).
+    pub fn stamp(&mut self) -> u64 {
+        self.hlc.now(self.wall).raw()
+    }
+
+    /// A frame from node `from` stamped `stamp` arrived: its clock moved
+    /// past it.  `false`: refused — the clock that stamped it is ahead of
+    /// this node's by more than the cluster's bound ([`Event::ClockAhead`]);
+    /// the frame is to be dropped.  (Only when the cluster's timestamps are
+    /// hybrid: else a clock far ahead is not followed, and nothing refused.)
+    pub fn observe(&mut self, from: NodeId, stamp: u64) -> bool {
+        if stamp == 0 {
+            return true;
+        }
+        match self.hlc.update(Hybrid::from_raw(stamp), self.wall) {
+            Ok(_) => true,
+            Err(e) if matches!(self.source, Some(Source::Hlc { .. })) => {
+                self.events.push(Event::ClockAhead { from, by: e.by });
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// `count` timestamps (at least one) asked, for request `id`; they
+    /// come as [`Event::Timestamps`].  Hybrid: from its own clock, at
+    /// once.  From the oracle: the request to send (to the driver, or —
+    /// `None` — to a node the caller knows), unless this node runs it;
+    /// asked again if no answer comes.  Nothing while it does not know
+    /// where they come from.
+    pub fn ask_time(&mut self, id: u64, count: u32) -> Option<(Option<NodeId>, Control)> {
+        match self.source? {
+            Source::Hlc { .. } => {
+                let first = self.hlc.take(u64::from(count), self.wall);
+                self.events.push(Event::Timestamps {
+                    id,
+                    first,
+                    count: count.max(1),
+                });
+                None
+            }
+            Source::Oracle => {
+                if self.driver.is_some() {
+                    let me = self.id();
+                    for (_, c) in self.control(me, Control::Time { id, count }) {
+                        self.control(me, c);
+                    }
+                    return None;
+                }
+                Some((self.driver_at(), Control::Time { id, count }))
+            }
+        }
+    }
+
+    /// The driver told its node's wall clock and whether its node holds
+    /// the system range's lease — looked at only when it has timestamps to
+    /// hand out (`asked`: a request just came), so an idle system range
+    /// stays quiet.
+    fn clock_driver(&mut self, asked: bool) {
+        let Some(d) = self.driver.as_ref() else {
+            return;
+        };
+        let leased = (asked || d.time_waiting())
+            // (Through `raft_mut`: a quiesced group's lease clock caught
+            // up.)
+            && self
+                .groups
+                .raft_mut(SYSTEM)
+                .and_then(|r| r.lease_read())
+                .is_some();
+        let wall = self.wall;
+        if let Some(d) = self.driver.as_mut() {
+            d.clock(wall, leased);
         }
     }
 
@@ -1263,6 +1403,25 @@ impl Node {
                 }
                 Vec::new()
             }
+            Control::Time { id, count } => {
+                self.clock_driver(true);
+                match self.driver.as_mut() {
+                    Some(d) => d
+                        .time(from, id, count)
+                        .map(|c| (from, c))
+                        .into_iter()
+                        .collect(),
+                    None => {
+                        let hint = self.groups.raft(SYSTEM).and_then(Raft::leader);
+                        let hint = hint.map(|h| (h, self.address_of(h).unwrap_or_default()));
+                        vec![(from, Control::NotDriver { hint })]
+                    }
+                }
+            }
+            Control::Timestamps { id, first, count } => {
+                self.events.push(Event::Timestamps { id, first, count });
+                Vec::new()
+            }
             Control::NotDriver { hint } => {
                 if let Some((h, address)) = &hint
                     && !address.is_empty()
@@ -1306,7 +1465,14 @@ impl Node {
             self.driver = Some(d);
         }
         let applied = applied.unwrap_or(0);
+        self.clock_driver(false);
         let actions = self.driver.as_mut().expect("just made").tick(applied);
+        if let Some(k) = self.driver.as_mut().and_then(Driver::wants_confirmation)
+            && let Some(r) = self.groups.raft_mut(SYSTEM)
+        {
+            // (Not the leader: no longer the driver, at its next turn.)
+            let _ = r.read_index(CONFIRM_CTX | k);
+        }
         let mut out = Vec::new();
         for a in actions {
             match a {

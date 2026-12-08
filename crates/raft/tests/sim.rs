@@ -11,7 +11,8 @@
 
 use nucleus_platform::{Rng, SplitMix64};
 use nucleus_raft::driver::{NodeState, Request, Rule};
-use nucleus_raft::sim::{Cluster, Faults, TICK};
+use nucleus_raft::sim::{Cluster, Faults, SIM_MAX_OFFSET, TICK};
+use nucleus_raft::time::Source;
 use nucleus_raft::{Config, Role};
 
 /// Group 1's leader of the highest term.
@@ -268,10 +269,40 @@ fn replicas_follow_the_rules() {
     assert_eq!(c.node_state(out), Some(NodeState::Gone));
 }
 
+/// A node whose clock runs ahead of the others' by more than the bound,
+/// in a cluster of hybrid clocks: the others refuse its frames (its
+/// stamps would drag their clocks along), elect among themselves and
+/// serve, their timestamps in order (PLAN.md §M21 T1).
+#[test]
+fn a_clock_beyond_the_bound_is_refused() {
+    let source = Source::Hlc {
+        max_offset: SIM_MAX_OFFSET,
+    };
+    let mut c = Cluster::with_source(7, 3, 1, Faults::CALM, Some(source), |c| c);
+    c.settle(30_000);
+    let ahead = 3;
+    c.set_wall_offset(ahead, 2 * SIM_MAX_OFFSET as i64);
+    c.kv_ops_per_second = 100;
+    c.time_asks_per_second = 50;
+    c.chaos(3_000, 0, 50);
+    assert!(c.stats.clock_refused > 0, "nothing refused");
+    for &g in c.groups() {
+        let l = c.leader(g).expect("a leader");
+        assert_ne!(l, ahead, "g{g} led by the node ahead");
+    }
+    let (_, done) = c.kv_ops();
+    assert!(done > 100, "{done} operations answered");
+    let (answered, _) = c.time_asks();
+    assert!(answered > 50, "{answered} requests for timestamps answered");
+    c.check_timestamps().unwrap();
+}
+
 /// Runs of faults from many seeds: each a group of 1, 3 or 5, a network
 /// losing, duplicating and delaying messages as the seed says, links
-/// cut, partitions, nodes paused and crashed, commands proposed all the
-/// while; then healed, and it must converge.
+/// cut, partitions, nodes paused and crashed, commands proposed and
+/// timestamps asked all the while; then healed, and it must converge —
+/// and every timestamp handed out be in real time's order (PLAN.md §M21
+/// T1).
 #[test]
 fn raft_under_faults() {
     let cases: u64 = std::env::var("NUCLEUS_SIM_CASES")
@@ -290,6 +321,7 @@ fn raft_under_faults() {
     let (mut ops, mut answered, mut lease_reads, mut index_reads) = (0, 0, 0, 0);
     let (mut splits, mut merges, mut moved, mut refused, mut subsumed) = (0, 0, 0, 0, 0);
     let mut collected = 0;
+    let (mut stamps, mut oracle_seeds, mut clock_refused) = (0, 0, 0);
     let (mut worst, mut worst_seed) = (0, 0);
     for seed in seeds {
         let r = SplitMix64::new(seed);
@@ -325,6 +357,9 @@ fn raft_under_faults() {
         // Ranges split and merged (one at a time) under it all.
         c.range_changes_per_second = [0, 0, 2, 10][r.below(4) as usize];
         let changes = c.range_changes_per_second;
+        // Timestamps asked through every node.
+        c.time_asks_per_second = 50;
+        let source = c.source;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.chaos(4_000, faults_per_second, 100);
             let took = c.settle(60_000);
@@ -332,6 +367,12 @@ fn raft_under_faults() {
                 panic!("{e}");
             }
             if let Err(e) = c.check_stores() {
+                panic!("{e}");
+            }
+            if let Err(e) = c.check_time_live(10_000) {
+                panic!("{e}");
+            }
+            if let Err(e) = c.check_timestamps() {
                 panic!("{e}");
             }
             (took, c.commands().len(), c.stats, c.kv_ops())
@@ -359,10 +400,13 @@ fn raft_under_faults() {
                 refused += stats.snapshots_refused;
                 subsumed += stats.subsumed;
                 collected += stats.collected;
+                stamps += stats.timestamps;
+                clock_refused += stats.clock_refused;
+                oracle_seeds += u64::from(source == Source::Oracle);
             }
             Err(e) => {
                 eprintln!(
-                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}, {replacements} replacements, {changes} range changes a second"
+                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}, {replacements} replacements, {changes} range changes a second, timestamps from {source:?}"
                 );
                 std::panic::resume_unwind(e);
             }
@@ -373,6 +417,7 @@ fn raft_under_faults() {
          {snapshots} snapshots, {installs} installed, {rewrites} log rewrites, {replaced} voters replaced; \
          {splits} splits, {merges} merges ({moved} commands moved, {refused} snapshots refused, {subsumed} members subsumed, {collected} collected); \
          {ops} client operations ({answered} answered, {index_reads} ReadIndex, {lease_reads} by lease), linearizable; \
+         {stamps} requests for timestamps answered ({oracle_seeds} seeds from the oracle, {clock_refused} frames refused), in order; \
          the slowest to settle {} ms (seed {worst_seed})",
         worst / 1_000
     );

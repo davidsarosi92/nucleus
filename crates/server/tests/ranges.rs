@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use nucleus_kv::{Database, Kv, Options};
 use nucleus_server::Config;
-use nucleus_server::kvnode::{KvConfig, KvNode, init};
+use nucleus_server::kvnode::{KvConfig, KvNode, init, timestamps_source};
 use nucleus_wire::kv::{Op, Reply};
 
 fn temp(name: &str) -> PathBuf {
@@ -126,6 +126,7 @@ fn servers(root: &std::path::Path, zones: &[&str]) -> (Vec<Arc<KvNode>>, Vec<u16
         &address(0),
         &format!("zone={}", zones[0]),
         3,
+        timestamps_source("oracle").unwrap(),
     )
     .unwrap();
     let mut nodes = Vec::new();

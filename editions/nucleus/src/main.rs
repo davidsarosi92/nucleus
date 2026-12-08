@@ -64,6 +64,7 @@ usage:
                                     asked: role, epoch, lease, lag or replicas
                                     (nc_catalog.cluster, nc_catalog.replication)
   nucleus cluster init <dir> --address <host:port> [--locality k=v,…] [--replicas <n>]
+                  [--timestamps oracle|hlc[:ms]]
   nucleus cluster nodes | kv … | decommission <node> [--wait]
                   [connection options of nucleus sql]
                                     the cluster's ranges (PLAN.md §M20): a new

@@ -157,10 +157,40 @@ fn open(dir: &Path, setup: &nucleus_raft::node::Setup) -> io::Result<nucleus_raf
         .map_err(|e| io::Error::other(format!("the ranges' log: {e:?}")))
 }
 
+/// Where a cluster's transactions' timestamps come from, as `cluster init
+/// --timestamps` gives it (PLAN.md §M21 T1, D29): `oracle` (the driver's,
+/// the default) or `hlc` (hybrid clocks), `hlc:<ms>` with a bound on
+/// clock offset other than 500 ms.
+pub fn timestamps_source(s: &str) -> Result<nucleus_raft::time::Source, String> {
+    use nucleus_raft::time::Source;
+    match s.split_once(':') {
+        None if s == "oracle" => Ok(Source::Oracle),
+        None if s == "hlc" => Ok(Source::Hlc {
+            max_offset: Source::DEFAULT_MAX_OFFSET,
+        }),
+        Some(("hlc", ms)) => ms
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| (1..=60_000).contains(ms))
+            .map(|ms| Source::Hlc {
+                max_offset: ms * 1_000,
+            })
+            .ok_or(format!("--timestamps {s}: hlc:<ms>, 1 to 60000 ms")),
+        _ => Err(format!("--timestamps {s}: oracle, hlc or hlc:<ms>")),
+    }
+}
+
 /// Directory `dir` made a new cluster's first node, at `address`: the
 /// system range and one range of every key, it their voter, `replicas`
-/// voters wanted for each (it takes more as nodes join).  Its id.
-pub fn init(dir: &Path, address: &str, locality: &str, replicas: u8) -> io::Result<NodeId> {
+/// voters wanted for each (it takes more as nodes join), its
+/// transactions' timestamps from `source`.  Its id.
+pub fn init(
+    dir: &Path,
+    address: &str,
+    locality: &str,
+    replicas: u8,
+    source: nucleus_raft::time::Source,
+) -> io::Result<NodeId> {
     if read_id(dir)?.is_some() {
         return Err(io::Error::other(format!(
             "{} is a node already",
@@ -168,7 +198,13 @@ pub fn init(dir: &Path, address: &str, locality: &str, replicas: u8) -> io::Resu
         )));
     }
     let id = new_id()?;
-    let setup = host::first_node(id, address.as_bytes(), locality.as_bytes(), replicas);
+    let setup = host::first_node(
+        id,
+        address.as_bytes(),
+        locality.as_bytes(),
+        replicas,
+        source,
+    );
     let mut node = open(dir, &setup)?;
     // Its first ranges written through.
     while let Some(round) = node

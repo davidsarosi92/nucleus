@@ -21,10 +21,13 @@ usage: nucleus cluster status [connection options of nucleus sql]
   itself and its replicas.
 
 usage: nucleus cluster init <dir> --address host:port [--locality k=v,...]
-                            [--replicas n]
+                            [--replicas n] [--timestamps oracle|hlc[:ms]]
   makes <dir> a new cluster's first node of ranges (PLAN.md §M20): the
   cluster's system range and one range of every key, n voters wanted
-  for each (3 by default; given as nodes join). Then start it with
+  for each (3 by default; given as nodes join). Its transactions'
+  timestamps (§M21): from the cluster's driver (oracle, the default) or
+  from each node's hybrid clock (hlc; clocks kept within 500 ms, or ms;
+  for clusters across regions). Then start it with
   `nucleus server --dir <dir> --listen host:port`; other servers join
   with --join host:port.
 
@@ -69,6 +72,7 @@ fn init(args: &[String]) -> Result<()> {
     let mut address = None;
     let mut locality = String::new();
     let mut replicas = 3u8;
+    let mut source = nucleus_server::kvnode::timestamps_source("oracle")?;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or(format!("{a} needs {what}"));
@@ -83,6 +87,9 @@ fn init(args: &[String]) -> Result<()> {
                     .filter(|&n: &u8| (1..=7).contains(&n))
                     .ok_or(format!("--replicas {n}: 1 to 7"))?;
             }
+            "--timestamps" => {
+                source = nucleus_server::kvnode::timestamps_source(&value("oracle or hlc")?)?;
+            }
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n{USAGE}")),
             s => dir = Some(s.to_string()),
         }
@@ -90,7 +97,7 @@ fn init(args: &[String]) -> Result<()> {
     let dir = dir.ok_or(format!("cluster init: a directory\n{USAGE}"))?;
     let address = address.ok_or("cluster init: --address host:port (where others reach it)")?;
     let at = std::path::Path::new(&dir).join(crate::server::NODE_DIR);
-    let id = nucleus_server::kvnode::init(&at, &address, &locality, replicas)
+    let id = nucleus_server::kvnode::init(&at, &address, &locality, replicas, source)
         .map_err(|e| format!("cluster init: {e}"))?;
     println!("node {id}: a new cluster's first, at {address}");
     Ok(())

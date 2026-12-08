@@ -4,7 +4,8 @@
 //! Nodes run for real (PLAN.md §M20 C4b): hosts on threads, real time,
 //! frames through their bytes over channels — a cluster started on one
 //! node, two joining by its address, the replicated KV served through
-//! any of them, a node stopped.
+//! any of them, a node stopped; timestamps for transactions from the
+//! driver's oracle and from hybrid clocks (PLAN.md §M21 T1).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,6 +19,7 @@ use nucleus_raft::host::{
     Answer, Host, HostConfig, Inlet, Outbox, first_node, joining_node, open_node,
 };
 use nucleus_raft::kv::Op;
+use nucleus_raft::time::Source;
 
 /// Hosts by address.
 type Net = Arc<Mutex<BTreeMap<Vec<u8>, Inlet>>>;
@@ -94,7 +96,11 @@ fn a_cluster_starts_grows_and_serves() {
     let mut hosts = BTreeMap::new();
     hosts.insert(
         1,
-        start(&net, fast(first_node(1, b"n1", b"zone=a", 3)), &[]),
+        start(
+            &net,
+            fast(first_node(1, b"n1", b"zone=a", 3, Source::Oracle)),
+            &[],
+        ),
     );
     for (id, zone) in [(2, "b"), (3, "c")] {
         let address = format!("n{id}");
@@ -150,4 +156,53 @@ fn a_cluster_starts_grows_and_serves() {
         call(&hosts, last, Op::Get { key: vec![0x01, 1] }),
         Some(b"one".to_vec())
     );
+}
+
+/// Three nodes, their timestamps from `source`: asked through each in
+/// turn, each answer above the one before (the oracle's real-time order;
+/// one clock's own on one machine).
+fn timestamps_rise(source: Source) {
+    let net: Net = Arc::default();
+    let mut hosts = BTreeMap::new();
+    hosts.insert(
+        1,
+        start(&net, fast(first_node(1, b"n1", b"zone=a", 3, source)), &[]),
+    );
+    for id in [2, 3] {
+        let address = format!("n{id}");
+        let setup = fast(joining_node(id, address.as_bytes(), b""));
+        hosts.insert(id, start(&net, setup, &[b"n1"]));
+    }
+    wait("every node told the source", 30, || {
+        hosts.values().all(|h| h.status().source == Some(source))
+    });
+    let mut last = None;
+    for i in 0..300u32 {
+        let h = &hosts[&(1 + u64::from(i % 3))];
+        let count = 1 + i % 5;
+        let first = h
+            .timestamps(count)
+            .unwrap_or_else(|| panic!("timestamps {i}: {:?}", h.status()));
+        assert!(Some(first) > last, "{first} after {last:?}");
+        last = Some(first.plus(u64::from(count) - 1));
+    }
+    // Near the wall clock: microseconds since the epoch.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64;
+    let got = last.unwrap().micros();
+    assert!(got.abs_diff(now) < 60_000_000, "{got} vs {now}");
+}
+
+#[test]
+fn timestamps_from_the_oracle_rise_through_every_node() {
+    timestamps_rise(Source::Oracle);
+}
+
+#[test]
+fn timestamps_from_hybrid_clocks_rise_through_every_node() {
+    timestamps_rise(Source::Hlc {
+        max_offset: Source::DEFAULT_MAX_OFFSET,
+    });
 }

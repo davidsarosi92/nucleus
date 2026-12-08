@@ -6,9 +6,11 @@
 //! driver.  A server carries these frames over its connections to the
 //! other servers; the simulator passes them as values.
 //!
-//! A frame is `[tag u8][from u64][to u64][body]`, the body as the log
-//! store encodes entries, memberships and snapshots — fixed-width,
-//! little-endian, lengths before bytes.  Nothing here trusts its input: a
+//! A frame is `[tag u8][from u64][to u64][stamp u64][body]`, the body as
+//! the log store encodes entries, memberships and snapshots — fixed-width,
+//! little-endian, lengths before bytes.  The stamp is the sender's hybrid
+//! logical clock when it sent it ([`crate::time::Hlc`], PLAN.md §M21 T1;
+//! 0: none), which the receiver's clock moves past.  Nothing here trusts its input: a
 //! frame that does not decode whole is `None`.
 
 use crate::codec::{Reader, Writer};
@@ -17,6 +19,7 @@ use crate::driver::{
 };
 use crate::multi::{Packet, Quiesce};
 use crate::range::Descriptor;
+use crate::time::{Hybrid, Source};
 use crate::{Body, Message, NodeId};
 
 /// What travels between two nodes.
@@ -47,14 +50,21 @@ impl Frame {
         }
     }
 
-    /// As bytes.
+    /// As bytes, unstamped.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_at(0)
+    }
+
+    /// As bytes, stamped by its sender's clock (`stamp`, a
+    /// [`Hybrid::raw`]).
+    pub fn encode_at(&self, stamp: u64) -> Vec<u8> {
         let mut w = Writer::default();
         match self {
             Frame::Raft(p) => {
                 w.u8(RAFT);
                 w.u64(p.from);
                 w.u64(p.to);
+                w.u64(stamp);
                 w.u32(len(p.msgs.len()));
                 for (g, m) in &p.msgs {
                     w.u64(*g);
@@ -71,6 +81,7 @@ impl Frame {
                 w.u8(CONTROL);
                 w.u64(*from);
                 w.u64(*to);
+                w.u64(stamp);
                 control(&mut w, msg);
             }
         }
@@ -79,11 +90,17 @@ impl Frame {
 
     /// From bytes; `None` unless they are one frame, whole.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::decode_at(bytes).map(|f| f.0)
+    }
+
+    /// From bytes, with its stamp; `None` unless they are one frame,
+    /// whole.
+    pub fn decode_at(bytes: &[u8]) -> Option<(Self, u64)> {
         let mut r = Reader::new(bytes);
-        let f = match r.u8()? {
+        let tag = r.u8()?;
+        let (from, to, stamp) = (r.u64()?, r.u64()?, r.u64()?);
+        let f = match tag {
             RAFT => {
-                let from = r.u64()?;
-                let to = r.u64()?;
                 let mut msgs = Vec::new();
                 for _ in 0..r.u32()? {
                     let g = r.u64()?;
@@ -105,13 +122,13 @@ impl Frame {
                 })
             }
             CONTROL => Frame::Control {
-                from: r.u64()?,
-                to: r.u64()?,
+                from,
+                to,
                 msg: read_control(&mut r)?,
             },
             _ => return None,
         };
-        r.done().then_some(f)
+        r.done().then_some((f, stamp))
     }
 }
 
@@ -312,6 +329,7 @@ fn control(w: &mut Writer, m: &Control) {
         Control::Ack(a) => {
             w.u8(2);
             w.u64(a.cluster);
+            a.source.encode(w);
             w.u64(a.history_from);
             w.u32(len(a.history.len()));
             for c in &a.history {
@@ -361,6 +379,17 @@ fn control(w: &mut Writer, m: &Control) {
             w.ids(&from.1);
             w.ids(voters);
             w.ids(learners);
+        }
+        Control::Time { id, count } => {
+            w.u8(6);
+            w.u64(*id);
+            w.u32(*count);
+        }
+        Control::Timestamps { id, first, count } => {
+            w.u8(7);
+            w.u64(*id);
+            w.u64(first.raw());
+            w.u32(*count);
         }
         Control::NotDriver { hint } => {
             w.u8(5);
@@ -414,6 +443,7 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
         }
         2 => {
             let cluster = r.u64()?;
+            let source = Source::decode(r)?;
             let history_from = r.u64()?;
             let mut history = Vec::new();
             for _ in 0..r.u32()? {
@@ -450,6 +480,7 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
             };
             Control::Ack(Ack {
                 cluster,
+                source,
                 history_from,
                 history,
                 refused,
@@ -473,6 +504,15 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
             from: (r.ids()?, r.ids()?),
             voters: r.ids()?,
             learners: r.ids()?,
+        },
+        6 => Control::Time {
+            id: r.u64()?,
+            count: r.u32()?,
+        },
+        7 => Control::Timestamps {
+            id: r.u64()?,
+            first: Hybrid::from_raw(r.u64()?),
+            count: r.u32()?,
         },
         5 => {
             let hint = r.u64()?;
@@ -505,6 +545,8 @@ mod tests {
     }
 
     fn round_trip(f: Frame) {
+        let at = f.encode_at(0xfeed);
+        assert_eq!(Frame::decode_at(&at), Some((f.clone(), 0xfeed)), "{f:?}");
         let b = f.encode();
         assert_eq!(Frame::decode(&b), Some(f.clone()), "{f:?}");
         // Cut anywhere, or one byte too many: refused.
@@ -631,6 +673,7 @@ mod tests {
             }),
             Control::Ack(Ack {
                 cluster: 77,
+                source: Source::Oracle,
                 history_from: 1,
                 history: vec![
                     Change::Split {
@@ -652,6 +695,9 @@ mod tests {
             }),
             Control::Ack(Ack {
                 cluster: 77,
+                source: Source::Hlc {
+                    max_offset: 250_000,
+                },
                 history_from: 0,
                 history: Vec::new(),
                 refused: true,
@@ -698,6 +744,12 @@ mod tests {
                 hint: Some((2, Vec::new())),
             },
             Control::NotDriver { hint: None },
+            Control::Time { id: 9, count: 3 },
+            Control::Timestamps {
+                id: 9,
+                first: Hybrid::new(1_765_000_000_000_000, 7),
+                count: 3,
+            },
         ] {
             round_trip(Frame::Control {
                 from: 3,

@@ -2674,8 +2674,9 @@ range again from its initial ones.
 
 **On the wire** (`nucleus_raft::wire`, §M20 C4).  What nodes send each
 other is a `Frame`: a round's packet of Raft messages, or a control
-message — `[tag u8][from u64][to u64][body]`, fixed-width and
-little-endian as the log store writes, refused unless it decodes whole.
+message — `[tag u8][from u64][to u64][stamp u64][body]`, fixed-width
+and little-endian as the log store writes, refused unless it decodes
+whole; the stamp is the sender's hybrid clock (below).
 The simulator sends every frame through its bytes.  The driver's answers
 carry a **directory** when the node's is out of date: every node's
 address, locality and state, every range's descriptor, voters and leader, with a
@@ -2740,8 +2741,44 @@ them — its node's directory, not asked of the driver:
   voters down to gone.  The leaving node may be the driver's own: the
   system range moves off it, and the driver with it.
 
-**Not yet:** rebalancing ranges
-over nodes that joined (§M23); timestamps from the leader (§M21).
+**Timestamps for transactions** (`nucleus_raft::time`, §M21 T1, D29).
+A cluster takes them from one of two sources, chosen at `nucleus cluster
+init … --timestamps oracle|hlc[:ms]` and kept in its record:
+- **The oracle** (the default; TiDB's PD keeps one so): the driver hands
+  them out — `Control::Time` asks for a count, `Control::Timestamps`
+  answers with the first.  It never hands one out at or above a
+  **ceiling** the system range holds (`00 28 07`), raised 3 s of
+  timestamps ahead, half a window early, and only once it is asked (an
+  idle cluster writes none); a new driver starts at the ceiling it
+  loads, so each timestamp is unique and above every one handed out
+  before, by any driver.  And it answers only when no later driver can
+  have answered anyone: while its node holds the system range's lease,
+  or else to requests that came before a round of heartbeats a majority
+  answered (ReadIndex's argument).  A request a host's caller makes is
+  sent again every 200 ms until answered.  Nothing is assumed of clocks.
+- **Hybrid logical clocks** (Kulkarni et al., 2014; as CockroachDB and
+  YugabyteDB): every node keeps one, stamps every frame it sends and
+  moves past every stamp it takes, so a timestamp is above every one it
+  could have seen, and gives its own timestamps at once.  A frame
+  stamped further ahead of the receiver's wall clock than the cluster's
+  bound (500 ms by default) is refused (`clock_refused` in the host's
+  status): a node whose clock runs ahead is cut off — its frames, and
+  so its timestamps, reach no one, and the others elect without it.
+  For clusters across regions: no round trip to the driver.
+
+Both are a **hybrid timestamp**: microseconds since the Unix epoch in
+the high 52 bits, a counter in the low 12 — the two kinds compare, and
+say roughly when they were taken (until 2112).  `Host::timestamps(n)`
+asks either.  The simulator asks through every node under its faults,
+from either source as the seed says (the oracle's seeds with wall clocks
+anywhere within 10 s), and checks that with the oracle no timestamp is
+handed out twice and a request asked after another was answered gets
+higher ones — real time's order through driver failovers, partitions
+and crashes — and with hybrid clocks that it gets none more than the
+bound below it.
+
+**Not yet:** rebalancing ranges over nodes that joined (§M23);
+transactions over the timestamps (§M21 T2–T7).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it
