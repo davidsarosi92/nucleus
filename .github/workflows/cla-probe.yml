@@ -7,6 +7,10 @@ name: CLA probe
 on:
   push:
     branches: [cla-trial]
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: write       # the signatures, on the cla-signatures branch
@@ -20,6 +24,7 @@ concurrency:
 
 jobs:
   cla:
+    if: github.event_name == 'push' || github.event_name == 'pull_request_target' || github.event.issue.pull_request
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
