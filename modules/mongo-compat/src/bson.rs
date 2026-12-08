@@ -405,21 +405,36 @@ pub fn doc_json(d: &[(String, B)], regex_as_filter: bool) -> String {
     s
 }
 
+/// `s` as a JSON string (RFC 8259 §7).  What needs no escape is copied a
+/// run at a time; between the runs `"`, `\` and the control characters
+/// are escaped, by JSON's short forms where it has them and as `\u00XX`
+/// else.  (Every byte escaped is ASCII, so each run ends on a character's
+/// boundary.)
 fn string(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let mut from = 0;
+    for (at, byte) in s.bytes().enumerate() {
+        let short = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0..=0x1f => "",
+            _ => continue,
+        };
+        out.push_str(&s[from..at]);
+        from = at + 1;
+        if short.is_empty() {
+            out.push_str("\\u00");
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0xf)]));
+        } else {
+            out.push_str(short);
         }
     }
+    out.push_str(&s[from..]);
     out.push('"');
 }
 
@@ -934,6 +949,22 @@ fn extended(d: Doc) -> B {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_escaped_as_json() {
+        let mut out = String::new();
+        string(
+            &mut out,
+            "plain é 😀 \"q\" back\\slash\n\r\t\u{1}\u{1f}\u{7f} end",
+        );
+        assert_eq!(
+            out,
+            "\"plain é 😀 \\\"q\\\" back\\\\slash\\n\\r\\t\\u0001\\u001f\u{7f} end\""
+        );
+        out.clear();
+        string(&mut out, "");
+        assert_eq!(out, "\"\"");
+    }
 
     #[test]
     fn documents_round_trip() {
