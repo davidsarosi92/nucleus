@@ -5,6 +5,9 @@ vectors, full-text search, streams and live queries in one transactional
 engine, written in Rust from scratch, with a core that has no
 dependencies.
 
+Website: [nucleusdb.org](https://nucleusdb.org/) (in Hungarian:
+[nucleusdb.hu](https://nucleusdb.hu/)).
+
 nucleus is one system with many services rather than a stack of
 databases glued together.  A row, its embedding, its text index and the
 change feed that follows it all commit in the same transaction and obey
