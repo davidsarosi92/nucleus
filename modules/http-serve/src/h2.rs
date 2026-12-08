@@ -810,11 +810,14 @@ impl Reader {
                             Fatal(code::PROTOCOL_ERROR, "RST_STREAM on an idle stream").into()
                         );
                     }
-                    if let Some(inbox) = self.incoming.remove(&id) {
-                        inbox.close();
-                    }
+                    // Marked reset before its handler is woken: one that
+                    // ends then must not answer a reset with a reset
+                    // (RFC 9113 §5.4.2), as it did when it ran first.
                     if let Some(o) = self.conn.state().streams.get_mut(&id) {
                         o.reset = true;
+                    }
+                    if let Some(inbox) = self.incoming.remove(&id) {
+                        inbox.close();
                     }
                     self.conn.changed.notify_all();
                 }

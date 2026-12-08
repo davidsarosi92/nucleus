@@ -795,7 +795,12 @@ fn a_body_read_as_it_comes() {
     c.tcp
         .set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
-    assert!(c.next().is_none(), "nothing after the reset");
+    if let Some(f) = c.next() {
+        panic!(
+            "nothing after the reset: kind {}, stream {}, {:?}",
+            f.kind, f.id, f.payload
+        );
+    }
     // So does the connection's end.
     reset.store(false, Ordering::SeqCst);
     let mut c = Client::connect(addr, &[]);
