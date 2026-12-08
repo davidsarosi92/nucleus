@@ -64,21 +64,9 @@ impl Out {
     }
 }
 
-/// A JSON string.
+/// A JSON string (the engine's own writer, as `jsonb`'s text is made).
 pub fn string(s: &mut String, t: &str) {
-    s.push('"');
-    for c in t.chars() {
-        match c {
-            '"' => s.push_str("\\\""),
-            '\\' => s.push_str("\\\\"),
-            '\n' => s.push_str("\\n"),
-            '\r' => s.push_str("\\r"),
-            '\t' => s.push_str("\\t"),
-            c if (c as u32) < 0x20 => s.push_str(&format!("\\u{:04x}", c as u32)),
-            c => s.push(c),
-        }
-    }
-    s.push('"');
+    nucleus_sql::ext::json_string(t, s);
 }
 
 fn text(t: &str) -> Out {

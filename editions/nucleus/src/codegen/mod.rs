@@ -258,18 +258,27 @@ fn select(t: &Table) -> String {
     )
 }
 
-/// A string literal most languages read (JSON's).
+/// A string literal most languages read (JSON's): `"`, `\` and a line
+/// break by their short forms, the other control characters as
+/// `\u00XX`, the rest as it is — a run at a time.
 fn quoted(s: &str) -> String {
-    let mut out = String::from('"');
-    for c in s.chars() {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut rest = s;
+    while let Some(at) = rest.find(|c: char| c == '"' || c == '\\' || c < ' ') {
+        out.push_str(&rest[..at]);
+        let c = rest.as_bytes()[at];
         match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+            b'"' | b'\\' => {
+                out.push('\\');
+                out.push(char::from(c));
+            }
+            b'\n' => out.push_str("\\n"),
+            _ => out.push_str(&format!("\\u{c:04x}")),
         }
+        rest = &rest[at + 1..];
     }
+    out.push_str(rest);
     out.push('"');
     out
 }
@@ -868,6 +877,15 @@ fn proto(b: &mut Backend, only: Option<&[String]>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_as_most_languages_read() {
+        assert_eq!(quoted(""), "\"\"");
+        assert_eq!(
+            quoted("a \"b\" c\\d\ne\r\tf\u{1} é😀"),
+            "\"a \\\"b\\\" c\\\\d\\ne\\u000d\\u0009f\\u0001 é😀\""
+        );
+    }
 
     #[test]
     fn names_become_identifiers() {

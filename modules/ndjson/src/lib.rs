@@ -108,22 +108,10 @@ pub fn handle_stream(stream: Box<dyn Stream>, kv: Arc<dyn Kv>, config: &Config) 
     serve(stream, kv, config, None, false)
 }
 
-/// A JSON string.
+/// A JSON string (the engine's own writer, as `jsonb`'s text is made).
 fn string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    nucleus_sql::ext::json_string(s, &mut out);
     out
 }
 

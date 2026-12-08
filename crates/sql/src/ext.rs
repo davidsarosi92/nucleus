@@ -67,6 +67,9 @@ pub use crate::enums::Labels;
 pub use crate::error::{Error, Result};
 pub use crate::index_method::{IndexMethod, RowRef};
 pub use crate::inet::Net;
+/// A string appended to `out` as JSON text, quoted and escaped — the
+/// writer `jsonb`'s text is made by — for a module that writes JSON.
+pub use crate::json::text::write_str as json_string;
 pub use crate::parser::{parse, parse_with_text};
 pub use crate::secrets::Revealed;
 pub use crate::session::{OutColumn, Output, Session, Sink, TxnStatus, command_tag, read_only};

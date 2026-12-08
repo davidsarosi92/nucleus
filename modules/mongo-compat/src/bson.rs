@@ -405,37 +405,10 @@ pub fn doc_json(d: &[(String, B)], regex_as_filter: bool) -> String {
     s
 }
 
-/// `s` as a JSON string (RFC 8259 §7).  What needs no escape is copied a
-/// run at a time; between the runs `"`, `\` and the control characters
-/// are escaped, by JSON's short forms where it has them and as `\u00XX`
-/// else.  (Every byte escaped is ASCII, so each run ends on a character's
-/// boundary.)
+/// `s` as a JSON string (the engine's own writer, as `jsonb`'s text is
+/// made).
 fn string(out: &mut String, s: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push('"');
-    let mut from = 0;
-    for (at, byte) in s.bytes().enumerate() {
-        let short = match byte {
-            b'"' => "\\\"",
-            b'\\' => "\\\\",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0..=0x1f => "",
-            _ => continue,
-        };
-        out.push_str(&s[from..at]);
-        from = at + 1;
-        if short.is_empty() {
-            out.push_str("\\u00");
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0xf)]));
-        } else {
-            out.push_str(short);
-        }
-    }
-    out.push_str(&s[from..]);
-    out.push('"');
+    nucleus_sql::ext::json_string(s, out);
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
