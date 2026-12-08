@@ -860,6 +860,20 @@ fn ncsql_local_and_over_the_network() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// One HTTP GET to `addr`, `None` if it fails anywhere: the status line
+/// and the body.
+fn try_http_get(addr: &str, path: &str) -> Option<(String, String)> {
+    use std::io::Read;
+    let mut s = std::net::TcpStream::connect(addr).ok()?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .ok()?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    let (head, body) = out.split_once("\r\n\r\n")?;
+    Some((head.lines().next()?.to_string(), body.to_string()))
+}
+
 /// One HTTP GET to `addr`: the status line and the body.
 fn http_get(addr: &str, path: &str, accept: Option<&str>) -> (String, String) {
     use std::io::Read;
@@ -2595,11 +2609,9 @@ fn a_cluster_seen_whole_and_by_its_checks() {
         ]),
         "w.log",
     );
-    let get = |addr: &str, path: &str| {
-        std::net::TcpStream::connect(addr)
-            .ok()
-            .map(|_| http_get(addr, path, None))
-    };
+    // `None` when the server does not answer (not up yet, or gone: a
+    // wait then fails with the servers' logs, which say why).
+    let get = |addr: &str, path: &str| try_http_get(addr, path);
     let until = |what: &str, f: &dyn Fn() -> bool| {
         let started = std::time::Instant::now();
         while !f() {
