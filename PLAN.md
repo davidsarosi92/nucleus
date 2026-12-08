@@ -250,6 +250,7 @@ are marked ✅.
 | D26 | How the keyspace is cut into ranges (§M18) | **Logical ranges over one store a node; descriptors as keys (`00 26`, keyed by end key) with a generation; a ranged KV implementation (router, location cache, range servers over a transport) beside the local one; sizes approximate and checked periodically; splits at forced boundaries and units the layer above names; load splits by sampled keys** (2026-12-04, proposed with §M18's study; taken on the user's word to do §M18) | physical ranges, each a store of its own (HBase's regions' files): a split would copy or link data and a commit across ranges would need two-phase commit on one node — before §M21 has it; exact per-write range statistics (CockroachDB's): a cost on every commit for what a periodic estimate decides as well; hash sharding by default (YugabyteDB): loses ordered scans across a table, kept for §M22 as an option |
 | D27 | How ranges are replicated (§M19) | **Raft per range (multi-raft): the protocol a pure state machine (etcd's design), a node's groups persisted in one write a round (TiKV's batch system), pre-vote, CheckQuorum, ReadIndex, leader leases, joint consensus; tested in a deterministic simulator of nodes (FoundationDB's, TigerBeetle's) with a linearizability checker (WGL, P-compositionality)** (2026-12-04, proposed with §M19's study; taken on the user's word to go on to §M19) | FoundationDB's unbundled logs: one log write for many shards, but a recovery that rebuilds the log set and a transaction pipeline nucleus does not have — the write-batching it buys is kept by persisting all groups at once; Paxos per range (Spanner's): no gain over Raft for a leader-based group, less prior art to check against; one member at a time for membership: cannot replace a member atomically |
 | D28 | How nodes join and replicas are placed (§M20) | **A central placement driver inside the cluster: the leader of the system range, whose keys hold the nodes, the rules and the descriptors; nodes heartbeat it; it sends operators (add a learner, swap by joint consensus, remove, move a leadership) that each range's leader carries out; rules per span (replicas, locality constraints, spread over the most diverse localities); a node dead only after minutes; `ncp` between servers** (2026-12-04, proposed with §M20's study; taken on the user's word to go on to §M20) | Gossip and an allocator per range (CockroachDB's): views only eventually the same and two deciders for one range, for a scale nucleus does not have; an external coordinator (etcd, ZooKeeper): a second system to run; CRUSH's computed placement: every map change moves data |
+| D29 | How transactions span ranges (§M21) | **Timestamps from both sources, one chosen per cluster: a timestamp oracle in the driver (TiDB's PD: batched, its high-water mark persisted ahead in the system range) — the default — and hybrid logical clocks (CockroachDB's, Kulkarni et al.) with a bound on clock offset and a read uncertainty interval, for clusters across regions; both behind principle 3's type.  Intents naming their transaction and a transaction record on the range of its first write; one-phase commit within a range, parallel commits across ranges with recovery by any reader; serializable by a timestamp cache and read refresh, snapshot isolation by not refreshing; a lock table with wait queues, pushes, deadlock detection, heartbeats** (2026-12-08, proposed with §M21's study; the user chose both timestamp sources now and the steps T1–T8) | TrueTime and commit wait (Spanner's): hardware clocks nucleus's users do not have; FoundationDB's sequencer and resolvers: a central commit pipeline nucleus does not have; Calvin's deterministic ordering: read and write sets known in advance, not interactive SQL; Accord: leaderless, young, built for a leaderless store; one source only: HLC alone rests every cluster's correctness on clocks, the oracle alone leaves regions (§M25) a round trip away |
 
 ---
 
@@ -313,7 +314,7 @@ are marked ✅.
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
-| | M21 | Distributed transactions (HLC) | ⬜ |
+| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 next |
 | | M22 | Distributed query execution | ⬜ |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
@@ -18903,11 +18904,179 @@ real servers on one machine keep serving their keys through a node
 killed, the driver killed, a node decommissioned and one lost for good
 (C5).
 
-### §M21 — Distributed transactions ⬜
+### §M21 — Distributed transactions ◐
 
-- HLC timestamps (swapping in the principle-3 type).
+- Timestamps from an oracle in the driver and from HLC (swapping in the
+  principle-3 type) — D29.
 - Write intents + 2PC / parallel commits; transaction record.
 - Handling the read uncertainty interval.
+
+- *Study (2026-12-08).*  As agreed for §F3, the systems first, then the
+  design (sources: their documentation and papers; no code read).
+  Where nucleus starts: one node's engine gives snapshot isolation and
+  serializable (read spans validated at commit, §M14), with write
+  intents for large transactions already (§M14.11 L5b, the single-node
+  form of this milestone's); the keyspace is cut into ranges (§M18),
+  each a Raft group with a leader lease (§M19), placed on nodes by a
+  driver that is the system range's leader (§M20); the timestamp is a
+  `u64` in a type of its own (principle 3).  What a cluster serves now
+  is the replicated key-value store, each operation within one range;
+  SQL stays on one node's store.
+  - *What others do.*
+    - **Spanner** (Corbett et al., OSDI 2012; Bacon et al., SIGMOD
+      2017): Paxos groups per split; two-phase commit across groups,
+      the coordinator a participant group's leader, its locks held in
+      the leaders (wound-wait); timestamps from *TrueTime* — an
+      interval of the true time, its width a few milliseconds from GPS
+      and atomic clocks — and *commit wait*: a commit is not visible
+      until its timestamp is surely past everywhere.  External
+      consistency (strict serializability) without a central clock, at
+      the price of hardware clocks nucleus's users do not have.
+    - **CockroachDB** (SIGMOD 2020 paper; the transaction-layer docs;
+      "Living without atomic clocks" and "parallel commits" posts):
+      *hybrid logical clocks* (Kulkarni et al., 2014) on every node,
+      carried on every message; writes are *intents* — a provisional
+      value naming its transaction — and the transaction's *record*
+      lives on the range of its first write; reads leave their
+      timestamp in the leaseholder's *timestamp cache*, so a later
+      write below it is pushed above it; at commit a pushed
+      transaction *refreshes* its reads (checks nothing changed in its
+      read spans up to the new timestamp) instead of restarting —
+      serializable without read locks.  A *read uncertainty interval*
+      (`max_offset`, 500 ms by default) makes a read that sees a value
+      just above its timestamp, from a node whose clock may be ahead,
+      restart above it (observed timestamps shrink it); nodes whose
+      clocks drift past the bound stop themselves.  *Parallel commits*
+      (2019): the record goes to `STAGING` with the list of in-flight
+      writes at the same time as the last writes, so a commit is one
+      round of consensus; a reader that finds a staging record checks
+      the writes and finishes it either way (*recovery*).  Single-range
+      transactions commit in one phase.  Conflicts: a lock table with
+      wait queues per range, *pushes* by priority, deadlocks found by
+      the push chains.  Read committed since 23.2; *buffered writes*
+      (2025, preview): writes held by the client until commit, one
+      round fewer for read-modify-write.
+    - **TiDB / TiKV** (Percolator, Peng and Dabek, OSDI 2010; TiKV's
+      design docs): a *timestamp oracle* (TSO) in PD — one Raft-backed
+      server, timestamps handed out in batches, its high-water mark
+      persisted ahead — gives every transaction its start and commit
+      timestamps: no clock assumptions, no uncertainty.  Percolator's
+      two phases: *prewrite* locks every key, one of them the *primary*
+      whose commit is the transaction's; secondaries are resolved
+      lazily by readers.  *Async commit* (5.0): success once all
+      prewrites succeed, the commit timestamp the largest of the keys'
+      `min_commit_ts`, the primary listing the secondaries for
+      recovery — the same one-round idea as parallel commits; *1PC*
+      when every key is in one region (both only for small
+      transactions: 256 keys, 4 KB).  Snapshot isolation (TiDB's
+      "repeatable read"); pessimistic locking by default.
+    - **YugabyteDB** (docs: DocDB transactions; Jepsen 1.1.9, 1.3.1):
+      HLC like CockroachDB; *provisional records* in a separate
+      intents store, applied to the regular store after commit; the
+      status in a *transaction status tablet*.  Jepsen found read-skew
+      bugs, one only with clock skew — the class of bug clocks bring.
+    - **FoundationDB** (Zhou et al., SIGMOD 2021): one *sequencer*
+      hands out versions; reads at a read version; at commit,
+      *resolvers* (by key range) check the read set against newer
+      writes — optimistic, strictly serializable; transactions are
+      short (5 s).  A central pipeline nucleus does not have (§M19 did
+      not take it).
+    - **Calvin** (Thomson et al., SIGMOD 2012; FaunaDB): transactions
+      ordered first, then run deterministically everywhere — no
+      two-phase commit, but read and write sets known in advance: not
+      interactive SQL.  **Accord** (Cassandra CEP-15; Apple and
+      Michigan's paper): leaderless, strict serializable in one wide-
+      area round trip; young, built for a leaderless store.
+    - **Clock-SI** (Du, Elnikety, Zwaenepoel, SRDS 2013): snapshot
+      isolation from loosely synchronised clocks, a read waiting out
+      the skew — the same trade as the uncertainty interval.
+  - *The questions, and what the choices cost.*
+    - **Where timestamps come from.**  *HLC* (CockroachDB, YugabyteDB):
+      no central step, any number of regions; but correctness rests on
+      a bound on clock skew, reads near a write restart, and Jepsen's
+      record shows the bugs this brings.  *A TSO in the driver* (TiDB's
+      PD): a timestamp is one round trip to one place (batched: PD
+      serves millions a second), nothing assumed of clocks, strict
+      serializability by construction, no uncertainty restarts — and
+      nucleus already has the place: the driver is the system range's
+      leader (§M20), so the oracle fails over with it, its high-water
+      mark a key of that range.  Its costs: a round trip to the driver
+      per transaction (two, for a read-write one) — cheap in one
+      region, wrong across regions (§M25, paused).  Principle 3's
+      type keeps the choice open: a TSO now, an HLC beside it when
+      regions come.
+    - **How a commit becomes atomic.**  Intents with a transaction
+      record and parallel commits (CockroachDB), or Percolator's
+      primary lock with async commit (TiKV): the same shape — one
+      round of consensus to commit, recovery by whoever finds a
+      transaction half done; both resolve the other ranges' intents
+      after the client has its answer.  Either fits nucleus's intents.
+    - **Isolation.**  Serializable as nucleus has it on one node needs
+      reads' spans checked at commit: the timestamp cache and refresh
+      (CockroachDB) does that across ranges without read locks; TiKV
+      gives snapshot isolation only.  Both levels stay, serializable
+      the default, as on one node.
+    - **Waiting.**  A lock table with wait queues on each range's
+      leaseholder, pushes by priority, deadlocks found along the
+      chains; a coordinator's heartbeat on its record, so another
+      transaction can abort an abandoned one.
+  - *What nucleus takes* (D29; the user chose both timestamp sources
+    now, 2026-12-08).
+    - Timestamps from **both sources, one chosen per cluster** behind
+      principle 3's type: **a TSO in the driver** (batched, its
+      high-water mark persisted ahead in the system range, a new driver
+      starting above it) — the default — and **an HLC** on every node
+      (carried on every message, a bound on clock offset that a node
+      past it stops on, the read uncertainty interval with observed
+      timestamps) for clusters across regions.  Every transaction
+      test runs under both.
+    - **Intents and a transaction record** on the range of the first
+      write — the store's large-transaction intents (§M14.11) made the
+      only kind, naming their transaction; **one-phase commit** within
+      a range; **parallel commits** (a staging record listing the
+      in-flight writes) across ranges, with recovery by any reader.
+    - **Serializable by the timestamp cache and read refresh**, snapshot
+      isolation by not refreshing — the two levels nucleus has.
+    - **A lock table** with wait queues, pushes, deadlock detection and
+      heartbeats.
+    - **Checked as §M19 and §M20 were**: the simulator (crashes,
+      partitions, a driver failing over mid-transaction) over a
+      thousand seeds, with a serializability checker (Elle's
+      cycles, as §M14.29 S5 uses) and bank-style invariants; then real
+      servers with nodes killed.
+  - *Not here*: distributed query execution (§M22); rebalancing by
+    load and slow nodes (§M23); several regions, follower reads and an
+    HLC (§M25).
+  - Steps (proposed, to be agreed):
+    - **T1** — the timestamp sources: the oracle in the driver,
+      batched (a driver failing over never hands out a timestamp twice
+      or below one given), and the HLC (carried on messages, the offset
+      bound, a node past it stopping); one chosen per cluster; checked
+      in the simulator with clocks skewed and drifting.
+    - **T2** — intents and records on ranges: a transaction's writes as
+      intents naming it, its record on its first range; reads that
+      meet an intent resolve it (committed, aborted, or wait).
+    - **T3** — the coordinator: begin, heartbeats, commit (one phase
+      within a range, two across), abort, intents resolved after the
+      answer.
+    - **T4** — conflicts: the lock table, wait queues, pushes, deadlock
+      detection, abandoned transactions aborted.
+    - **T5** — serializable: the timestamp cache, pushes, read refresh;
+      under HLC the read uncertainty interval and observed timestamps.
+    - **T6** — parallel commits and their recovery.
+    - **T7** — SQL on the cluster: a session's transactions through the
+      coordinator, the catalog in ranges; checked with Elle and
+      invariants in the simulator and on real servers.
+    - **T8** — measured: a commit within one range and across ranges,
+      against one node's and against CockroachDB's and TiDB's published
+      numbers for the same shape.
+  - **Done when** (proposed): SQL transactions spanning ranges on
+    different nodes are atomic and serializable (or snapshot-isolated,
+    as asked) through node crashes, partitions and a driver failover —
+    Elle finds no anomaly beyond the level's over a thousand simulated
+    seeds and on real servers with nodes killed; a transaction within
+    one range costs at most one round of consensus more than one
+    node's commit.
 
 ### §M22 — Distributed query execution ⬜
 
