@@ -29,7 +29,7 @@ listed here: each is fetched with its own licence by its package manager
 | Gradle wrapper | `drivers/android/gradlew`, `drivers/android/gradlew.bat`, `drivers/android/gradle/wrapper/gradle-wrapper.jar` | Gradle, <https://gradle.org> | Apache-2.0 (below) |
 | English stop words (33 words) | `crates/sql/src/text/mod.rs` (`LUCENE_ENGLISH`) | Apache Lucene, `EnglishAnalyzer.ENGLISH_STOP_WORDS_SET` | Apache-2.0 (below) |
 | `erf` approximation's coefficients | `crates/kernels/src/neural.rs` (`erf`) | Eigen, <https://eigen.tuxfamily.org> (also XLA's) | MPL-2.0, <https://mozilla.org/MPL/2.0/> (the coefficients only; the code is nucleus's) |
-| `expf` polynomial and constants | `crates/kernels/src/neural.rs` (`exp`) | Cephes Math Library, <https://www.netlib.org/cephes/> | Cephes' terms: free use (the constants only; the code is nucleus's) |
+| `expf` polynomial and constants | `crates/kernels/src/neural.rs` (`exp`) | Cephes Math Library, <https://netlib.org/cephes/>; Stephen L. Moshier | Cephes' terms, below (`LicenseRef-Cephes`; the constants only; the code is nucleus's) |
 
 Test expectations produced by running other systems (PostgreSQL 18's
 answers in the `.slt` scripts and `modules/pg-compat/tests/`, known-answer
@@ -293,3 +293,24 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 ```
+
+## Cephes Mathematical Library
+
+The terms, as the library's distribution on Netlib states them
+(<https://netlib.org/cephes/readme>; also `LICENSES/LicenseRef-Cephes.txt`):
+
+```
+   Some software in this archive may be from the book _Methods and
+Programs for Mathematical Functions_ (Prentice-Hall or Simon & Schuster
+International, 1989) or from the Cephes Mathematical Library, a
+commercial product. In either event, it is copyrighted by the author.
+What you see here may be used freely but it comes with no support or
+guarantee.
+
+   Stephen L. Moshier
+```
+
+## Mozilla Public License 2.0 (Eigen)
+
+Its text is in `LICENSES/MPL-2.0.txt` (and at
+<https://mozilla.org/MPL/2.0/>).
