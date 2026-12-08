@@ -19867,3 +19867,17 @@ them.
   another holder's notice in a file `THIRD_PARTY.md` does not list, on
   a listed path not in the tree, and on an `ACKNOWLEDGEMENTS.md` § id
   that `PLAN.md` does not have.  A release's SBOM noted in §M28.
+- **2026-12-08** — Provenance, the scans: `scripts/similarity.py`
+  (winnowing, Schleimer–Wilkerson–Aiken 2003, MOSS's method) compares
+  nucleus with 28 projects (`scripts/similarity-corpus.tsv`): code
+  against 19 Rust projects with names made one, then measured as
+  written; comments against all, C, C++, Java and Go included.  Its
+  self-test finds 95 of 100 renamed, reformatted 30-line pieces (a first
+  version, chaining matches greedily, found 78: code that repeats itself
+  broke its runs; chains along diagonals now).  The scan: no comment
+  match; 54 code matches, none taken code — the six closest a JSON
+  string's escaping (RFC 8259's plain form), a sorted merge, Hinnant's
+  date algorithm (credited; four of its five uses were not named in
+  `ACKNOWLEDGEMENTS.md`, now are), a parser's two helpers.  ScanCode
+  33.0.0 over 1,772 files: no notice or licence outside the listed
+  files.  Report: `docs/similarity.md`; run at each phase's end.

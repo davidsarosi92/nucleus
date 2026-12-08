@@ -668,7 +668,7 @@ pub fn uuid_text(b: &[u8; 16]) -> String {
 }
 
 /// `(year, month, day)` of a day number since 2000-01-01 (proleptic
-/// Gregorian; year 0 is 1 BC).
+/// Gregorian; year 0 is 1 BC) — Howard Hinnant's `civil_from_days`.
 pub fn date_parts(days: i32) -> (i64, u32, u32) {
     let z = i64::from(days) + 10_957 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

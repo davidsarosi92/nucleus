@@ -51,13 +51,17 @@ Rules are not proof, so these run on every change in CI:
 
 And, at each phase's end and before a release:
 
-- **A similarity scan** of nucleus's code against the projects it owes
-  the most ideas to, and against Rust projects in the same fields
-  (where code could most easily have come from verbatim): the matches
-  found, each looked at, are reported in
-  [`docs/similarity.md`](docs/similarity.md).  A scan finds copied
-  and lightly edited code; it cannot find a translation from C or C++,
-  which is why the rule and the record above come first.
+- **A similarity scan** (`scripts/similarity.py`) of nucleus's code
+  against the projects it owes the most ideas to, and against Rust
+  projects in the same fields (where code could most easily have come
+  from verbatim) — code against Rust, comments against every language —
+  and **ScanCode Toolkit's** scan of every file for licences and
+  copyright notices.  The matches found, each looked at, are reported in
+  [`docs/similarity.md`](docs/similarity.md) (the latest: 2026-12-08,
+  28 projects; comments: none; code: none taken).  A scan finds copied
+  and renamed code (95 of 100 disguised pieces in its self-test); it
+  cannot find a translation whose comments were rewritten too, which is
+  why the rule and the record above come first.
 
 ## Written with an AI assistant
 

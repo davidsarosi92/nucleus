@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The projects scripts/similarity.py compares nucleus with: the systems
+# nucleus owes the most ideas to (ACKNOWLEDGEMENTS.md), and Rust projects
+# in the same fields, from which code could most easily have come
+# verbatim.  Tab-separated: name, git URL, language (rust: code and
+# comments compared; any other: comments only), then the paths checked
+# out (none: all).
+datafusion	https://github.com/apache/datafusion	rust	datafusion
+sqlparser-rs	https://github.com/apache/datafusion-sqlparser-rs	rust	src
+arrow-rs	https://github.com/apache/arrow-rs	rust
+polars	https://github.com/pola-rs/polars	rust	crates
+turso	https://github.com/tursodatabase/turso	rust	core
+tantivy	https://github.com/quickwit-oss/tantivy	rust
+paradedb	https://github.com/paradedb/paradedb	rust
+qdrant	https://github.com/qdrant/qdrant	rust	lib
+hnswlib-rs	https://github.com/jean-pierreBoth/hnswlib-rs	rust
+instant-distance	https://github.com/instant-labs/instant-distance	rust
+raft-rs	https://github.com/tikv/raft-rs	rust
+openraft	https://github.com/databendlabs/openraft	rust	openraft
+sled	https://github.com/spacejam/sled	rust
+lsm-tree	https://github.com/fjall-rs/lsm-tree	rust
+agatedb	https://github.com/tikv/agatedb	rust
+surrealdb	https://github.com/surrealdb/surrealdb	rust	surrealdb	src
+rust-postgres	https://github.com/sfackler/rust-postgres	rust
+tokenizers	https://github.com/huggingface/tokenizers	rust	tokenizers
+candle	https://github.com/huggingface/candle	rust	candle-core	candle-nn	candle-transformers
+postgres	https://github.com/postgres/postgres	c	src/backend	src/include	src/common
+sqlite	https://github.com/sqlite/sqlite	c	src
+duckdb	https://github.com/duckdb/duckdb	c	src
+rocksdb	https://github.com/facebook/rocksdb	c	db	table	util	memtable	cache	options	utilities	include
+pgvector	https://github.com/pgvector/pgvector	c	src
+hnswlib	https://github.com/nmslib/hnswlib	c	hnswlib
+lucene	https://github.com/apache/lucene	java	lucene/core/src/java	lucene/analysis/common/src/java
+etcd-raft	https://github.com/etcd-io/raft	go
+cockroach	https://github.com/cockroachdb/cockroach	go	pkg/kv/kvserver	pkg/raft	pkg/sql/opt

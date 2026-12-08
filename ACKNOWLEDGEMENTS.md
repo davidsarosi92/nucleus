@@ -197,7 +197,7 @@ checked against.
 - **cr-sqlite (its documentation: last writer wins by clocks, with deletes kept as tombstones); CouchDB's and Automerge's custom conflict resolution (their documentation)** — a table's sync rule: the last writer by `(clock, device)`, each row's clock kept under a reserved index and set by every write, a delete kept as a tombstone; or a module's merge function deciding a conflict. Written fresh in `crate::sync`. §M16.7 Y3.
 - **Firestore's latency compensation (its documentation: local writes seen at once, as pending writes); Replicache's rebase of pending mutations (its documentation)** — a device reads its own writes at once; an answer applied on the device skips every row a write still unanswered changed, so no answer undoes a newer local write, and the write's own answer brings the server's row. Written fresh in `crate::sync::device`. §M16.7 Y4.
 - **Kerberos's allowed clock skew (5 minutes, RFC 4120); CockroachDB's maximum clock offset (its documentation)** — the server's hybrid logical clock takes a device's clock only up to 5 minutes past its wall clock, and refuses a last-writer-wins write past it, so one wrong clock cannot carry every later one. Written fresh in `crate::sync`. §M16.7 Y5.
-- **IEEE 754-2008 decimal128 (binary integer decimal)** — the `$numberDecimal` text both ways. **Howard Hinnant's `days_from_civil` / `civil_from_days`** — dates to and from ISO 8601 text. `modules/mongo-compat/src/bson.rs`. §M16 Q5.
+- **IEEE 754-2008 decimal128 (binary integer decimal)** — the `$numberDecimal` text both ways. **Howard Hinnant's `days_from_civil` / `civil_from_days`** ("chrono-Compatible Low-Level Date Algorithms") — dates to and from ISO 8601 text. `modules/mongo-compat/src/bson.rs` (§M16 Q5); the same algorithm in `crates/sql/src/datetime.rs`, `crates/client/src/lib.rs`, `editions/nucleus/src/migrate.rs` and `modules/aws/src/lib.rs`.
 
 ## Wire protocol, drivers and compatibility
 
@@ -271,6 +271,7 @@ checked against.
 - **PostgreSQL's `DROP COLUMN` (a dropped attribute left in the stored tuples, `attisdropped`, as its documentation describes it)** — a column dropped without rewriting the rows, which keep its place for readers to pass over. Issue #18 step 2b (`Table::gone`).
 - **`pg_dump`'s dependency sort; Flyway checksums; dbmate; golang-migrate / sqlx names; Rails `schema_migrations`; sqlc** — migrations and code generation. §M14.16.
 - **rustup's, Deno's and DuckDB's install scripts; shell.duckdb.org, the PGlite REPL, SQLite fiddle** — install and playground. §M14.17.
+- **Schleimer, Wilkerson and Aiken, "Winnowing: local algorithms for document fingerprinting" (SIGMOD 2003; MOSS's method)** — the similarity scan's fingerprints. **REUSE (FSFE), SPDX; ScanCode Toolkit (used as it is)** — every file's holder and licence, and the notice scan. `scripts/similarity.py`, `scripts/provenance.py`, `PROVENANCE.md`.
 
 ## Projects
 
