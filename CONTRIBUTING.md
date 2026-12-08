@@ -5,35 +5,40 @@ plan and design — is in [PLAN.md](PLAN.md) and [DOCS.md](DOCS.md); a
 change follows the principles first.  Repository content (code, comments,
 documents, commit messages) is in English.
 
-## Licence of contributions
+## Licence of contributions: the CLA
 
 nucleus is one copyright holder's work (see [COPYRIGHT](COPYRIGHT) and
 [AUTHORS](AUTHORS)): the database under the GNU AGPL version 3 only, the
-drivers and examples under MIT.  So that it stays one holder's work —
-which is what lets the holder offer other licences, a commercial one
-among them, or pass the whole of it on — a contribution is accepted only
-under these terms, which you agree to by submitting it (a pull request,
-a patch, an issue's code):
+drivers, the client and the examples under MIT.  So that it stays one
+holder's work — which is what lets the holder offer other licences, a
+commercial one among them, or pass the whole of it on — a contribution
+is accepted only once its authors have signed the
+[Contributor Licence Agreement](CLA.md).  In short:
 
-1. **It is yours to give.**  You wrote it, or you have the right to
-   submit it under these terms; if your employer has rights to what you
-   write, they have agreed.  Its parts under another licence are marked,
-   with their notices, and that licence is compatible with the part of
-   nucleus it goes to.
-2. **The licence you grant.**  You grant the copyright holder of nucleus
-   and its successors and assigns a perpetual, worldwide, non-exclusive,
-   royalty-free, irrevocable licence to use, copy, modify, publish,
-   distribute, sublicense and relicense your contribution, under any
-   terms — open-source, commercial or proprietary — with or without
-   nucleus, and to transfer this licence.  You grant the same for any
-   patent of yours that the contribution practises.
-3. **What you keep.**  You keep your copyright in your contribution, and
-   you are named in AUTHORS.  Everyone receives your contribution under
-   the licence of the part of nucleus it is in (AGPL-3.0-only or MIT).
-4. **No warranty.**  You give it as it is, without warranty or support.
+- **You grant a licence; you keep your copyright.**  The holder may use,
+  change and distribute your contribution and license it to others under
+  any terms — open-source, commercial or proprietary — and the same for
+  any patent of yours it practises.
+- **It is yours to give.**  You wrote it, or may submit it; if your
+  employer has rights in what you write, they agreed (an organisation
+  can sign for its people: the CLA's Part B).  What in it came from
+  elsewhere is marked, with its licence.
+- **Everyone receives it** under the licence of the part of nucleus it is
+  in (AGPL-3.0-only or MIT); you are named in AUTHORS.
+- **No warranty**, and no duty to support it.
+- **The holder may change the CLA and transfer it** — to a buyer of
+  nucleus, for example — and decides which version new contributions
+  are taken under; what you contributed before stays under the version
+  you signed.
 
-Each commit ends with a `Signed-off-by: Name <address>` line (`git commit
--s`), stating that you agree to these terms for it.
+You sign once, for all your contributions: on your first pull request a
+check (`cla`) asks you to comment
+
+    I sign the nucleus CLA, version 1.0
+
+and records it (`scripts/cla.py`; the signatures are public, on the
+`cla-signatures` branch); a new version is asked for the same way.  The CLA's text is what counts; this list only
+sums it up.
 
 ## Where code comes from
 

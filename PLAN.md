@@ -19881,3 +19881,22 @@ them.
   `ACKNOWLEDGEMENTS.md`, now are), a parser's two helpers.  ScanCode
   33.0.0 over 1,772 files: no notice or licence outside the listed
   files.  Report: `docs/similarity.md`; run at each phase's end.
+- **2026-12-08** — The contributor licence agreement, at the owner's
+  word: `CLA.md` (version 1.0; Part A a person, Part B an organisation)
+  grants the holder a licence — copyright and patent — to use, change
+  and license contributions under any terms, open-source, commercial or
+  proprietary, so that nucleus can be offered under other licences
+  later; the contributor keeps the copyright; moral rights not asserted
+  as far as the law allows; no governing law named; the holder may
+  change it (each new version asked for again on the next pull request;
+  what was contributed stays under the version signed) and transfer it,
+  with the rights it grants, to anyone — a buyer of nucleus among them.  It replaces the
+  terms that `CONTRIBUTING.md` held (agreed to by submitting, with
+  `Signed-off-by`).  Signed by a pull-request comment;
+  `scripts/cla.py` (standard library only; `.github/workflows/cla.yml`,
+  on the default branch's code, never the pull request's) keeps the
+  signatures by account number on the `cla-signatures` branch, sets the
+  head commit's `cla` status and one comment saying who is still to
+  sign — commit authors, `Co-authored-by:` co-authors and the pull
+  request's opener.  `contributor-assistant/github-action` was not
+  taken: archived, and on Node 20.

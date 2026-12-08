@@ -87,6 +87,7 @@ step "format" cargo fmt --all --check
 step "lints (this machine)" cargo clippy --locked --workspace --all-targets -- -D warnings
 step "module boundaries" python3 scripts/check-boundaries.py
 step "provenance" python3 scripts/provenance.py check
+step "cla" python3 scripts/cla.py selftest
 export RUSTFLAGS="-D warnings"
 step "x86_64-pc-windows-msvc" cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
 step "i686-unknown-linux-musl" cargo check --locked --workspace --all-targets --target i686-unknown-linux-musl

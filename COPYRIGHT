@@ -94,4 +94,5 @@ Each file keeps its notice; THIRD_PARTY.md lists them all, with the
 licences in full (and LICENSES/, by their SPDX identifiers).  Ideas
 taken from other systems and papers (not their code) are credited in
 ACKNOWLEDGEMENTS.md.  How nucleus keeps its code its own, and checks
-it: PROVENANCE.md.  The authors of nucleus: AUTHORS.
+it: PROVENANCE.md.  The authors of nucleus: AUTHORS; contributions are
+taken under the Contributor Licence Agreement, CLA.md.

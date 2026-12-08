@@ -272,6 +272,7 @@ checked against.
 - **`pg_dump`'s dependency sort; Flyway checksums; dbmate; golang-migrate / sqlx names; Rails `schema_migrations`; sqlc** — migrations and code generation. §M14.16.
 - **rustup's, Deno's and DuckDB's install scripts; shell.duckdb.org, the PGlite REPL, SQLite fiddle** — install and playground. §M14.17.
 - **Schleimer, Wilkerson and Aiken, "Winnowing: local algorithms for document fingerprinting" (SIGMOD 2003; MOSS's method)** — the similarity scan's fingerprints. **REUSE (FSFE), SPDX; ScanCode Toolkit (used as it is)** — every file's holder and licence, and the notice scan. `scripts/similarity.py`, `scripts/provenance.py`, `PROVENANCE.md`.
+- **The Apache Software Foundation's Individual and Corporate CLAs; Project Harmony's contributor agreements (their outbound "any licence" option); CLA Assistant's sign-by-comment flow (SAP, `contributor-assistant/github-action`)** — read as models; the agreement and its check written fresh. `CLA.md`, `scripts/cla.py`.
 
 ## Projects
 
