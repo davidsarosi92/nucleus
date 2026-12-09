@@ -23,6 +23,17 @@
 //! 7 `CASE`, 8 a built-in function by name, 9 `ARRAY[…]`, 10 a cast to a
 //! type cast the same whatever the session) and its parts.
 //!
+//! A fragment may end with what the rows' reader keeps of them (§M22
+//! Q2): `u8` 1 and `u32` expressions, a `DISTINCT` over the rows those
+//! make — a row repeating one before it in the page, both surely passing
+//! every condition, is passed over; or `u8` 2, `u64` n and `u32` sort
+//! keys, each an expression and `u8` flags (1 descending, 2 `NULL`s
+//! first), a top-n — a row with n rows of the page before it in that
+//! order, all surely passing, is passed over.  It comes only when the
+//! fragment carries every condition of the rows' way up, so a row passed
+//! over is one the reader would drop too.  A node that does not read it
+//! does not read the fragment, and keeps every row.
+//!
 //! An **aggregating** fragment (version 2, §M22 Q2) decides: a range
 //! sends, for the rows of a page that pass every condition, each group's
 //! key and its aggregates' partial states
@@ -79,6 +90,15 @@ const BINARY: [BinaryOp; 18] = [
     BinaryOp::NotIMatch,
 ];
 
+/// What the reader of a scan's rows keeps of them (§M22 Q2).
+#[derive(Clone, Debug)]
+pub enum Keep {
+    /// One of each row (`DISTINCT`).
+    Distinct,
+    /// The first n in this order (a sort under a `LIMIT`).
+    Top(Vec<crate::plan::SortKey>, usize),
+}
+
 /// The fragment of a scan of `table`'s rows that keeps those passing each
 /// of `filters` it can carry (the others left to the executor), its
 /// columns but `wanted`'s left out — `None` when it would narrow nothing,
@@ -87,6 +107,7 @@ pub(crate) fn of(
     table: &Table,
     wanted: Option<&[bool]>,
     filters: &[&Expr],
+    keep: Option<(&Plan, &Keep)>,
     ctx: &Ctx,
 ) -> Option<Vec<u8>> {
     // Rows a node decodes as they are stored: no column dropped, added
@@ -95,19 +116,26 @@ pub(crate) fn of(
         return None;
     }
     let columns = table.columns.len();
+    // What the reader keeps, with every condition on the rows' way up.
+    let kept = keep.and_then(|(plan, k)| keeping(plan, k, table, ctx));
     let mut conditions = Vec::new();
-    for f in filters {
-        let mut parts = Vec::new();
-        conjuncts(f, &mut parts);
-        for p in parts {
-            let mut w = Writer(Vec::new());
-            if expr(p, table, ctx, &mut w).is_some() {
-                conditions.push(w.0);
+    match &kept {
+        Some((all, _)) => conditions.clone_from(all),
+        None => {
+            for f in filters {
+                let mut parts = Vec::new();
+                conjuncts(f, &mut parts);
+                for p in parts {
+                    let mut w = Writer(Vec::new());
+                    if expr(p, table, ctx, &mut w).is_some() {
+                        conditions.push(w.0);
+                    }
+                }
             }
         }
     }
     let narrowed = wanted.is_some_and(|w| w.len() >= columns && w.iter().take(columns).any(|x| !x));
-    if conditions.is_empty() && !narrowed {
+    if conditions.is_empty() && !narrowed && kept.is_none() {
         return None;
     }
     let mut w = Writer(Vec::new());
@@ -117,7 +145,46 @@ pub(crate) fn of(
     for c in conditions {
         w.0.extend_from_slice(&c);
     }
+    if let Some((_, k)) = kept {
+        w.0.extend_from_slice(&k);
+    }
     Some(w.0)
+}
+
+/// `keep` of the rows `plan` makes of `table`'s, written: every condition
+/// on their way up (each encoded), and the keep section — `None` unless a
+/// node can run all of it.
+fn keeping(plan: &Plan, keep: &Keep, table: &Table, ctx: &Ctx) -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
+    let (_, conditions, out) = source(plan)?;
+    let mut all = Vec::new();
+    let mut parts = Vec::new();
+    for c in &conditions {
+        conjuncts(c, &mut parts);
+    }
+    for p in parts {
+        let mut w = Writer(Vec::new());
+        expr(p, table, ctx, &mut w)?;
+        all.push(w.0);
+    }
+    let over = |e: &Expr| e.map_columns(&|c| out[c].clone());
+    let mut w = Writer(Vec::new());
+    match keep {
+        Keep::Distinct => {
+            w.u8(1).u32(u32::try_from(out.len()).ok()?);
+            for e in &out {
+                expr(e, table, ctx, &mut w)?;
+            }
+        }
+        Keep::Top(keys, n) => {
+            w.u8(2).u64(u64::try_from(*n).ok()?);
+            w.u32(u32::try_from(keys.len()).ok()?);
+            for k in keys {
+                expr(&over(&k.expr), table, ctx, &mut w)?;
+                w.u8(u8::from(k.desc) | u8::from(k.nulls_first) << 1);
+            }
+        }
+    }
+    Some((all, w.0))
 }
 
 /// The wanted columns: `0`, all; `1` and a bit each.
@@ -281,6 +348,14 @@ struct Fragment {
     columns: usize,
     wanted: Option<Vec<bool>>,
     conditions: Vec<Expr>,
+    /// What the rows' reader keeps of them.
+    keep: Option<Kept>,
+}
+
+/// A keep section read back.
+enum Kept {
+    Distinct(Vec<Expr>),
+    Top(Vec<crate::plan::SortKey>, usize),
 }
 
 fn decode(b: &[u8]) -> Result<Fragment> {
@@ -288,7 +363,28 @@ fn decode(b: &[u8]) -> Result<Fragment> {
     if r.u8()? != VERSION {
         return Err(Error::internal("a malformed scan fragment"));
     }
-    let f = header(&mut r)?;
+    let mut f = header(&mut r)?;
+    if !r.is_empty() {
+        f.keep = Some(match r.u8()? {
+            1 => Kept::Distinct(read_exprs(&mut r, f.columns)?),
+            2 => {
+                let n = usize::try_from(r.u64()?).unwrap_or(usize::MAX);
+                let count = r.u32()? as usize;
+                let mut keys = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    let expr = read_expr(&mut r, f.columns, 0)?;
+                    let flags = r.u8()?;
+                    keys.push(crate::plan::SortKey {
+                        expr,
+                        desc: flags & 1 != 0,
+                        nulls_first: flags & 2 != 0,
+                    });
+                }
+                Kept::Top(keys, n)
+            }
+            _ => return Err(Error::internal("a malformed scan fragment")),
+        });
+    }
     if !r.is_empty() {
         return Err(Error::internal("a malformed scan fragment"));
     }
@@ -316,6 +412,7 @@ fn header(r: &mut Reader) -> Result<Fragment> {
         columns,
         wanted,
         conditions,
+        keep: None,
     })
 }
 
@@ -440,27 +537,114 @@ pub fn run(fragment: &[u8], rows: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<
     let registry = Registry::shared_builtin();
     let txn = Detached;
     let ctx = Ctx::new(&txn, &registry, &[]);
-    // What a row is decoded for: the wanted columns and the conditions'.
+    // What a row is decoded for: the wanted columns, the conditions' and
+    // what the keep section reads.
     let mut read = f.wanted.clone();
     if let Some(m) = &mut read {
         for c in &f.conditions {
             mark(c, m);
         }
+        match &f.keep {
+            Some(Kept::Distinct(out)) => out.iter().for_each(|e| mark(e, m)),
+            Some(Kept::Top(keys, _)) => keys.iter().for_each(|k| mark(&k.expr, m)),
+            None => {}
+        }
     }
-    let kept: Vec<_> = rows
+    // Each row: kept or not, and — when it surely passes — what the keep
+    // section orders or compares it by.
+    let judged: Vec<_> = rows
         .into_iter()
         .filter_map(|(k, v)| match narrow(&f, read.as_deref(), &ctx, &v) {
-            Narrowed::Drop => None,
-            Narrowed::Keep(None) => Some((k, v)),
-            Narrowed::Keep(Some(v)) => Some((k, v)),
+            (Narrowed::Drop, _) => None,
+            (Narrowed::Keep(None), sure) => Some((k, v, sure)),
+            (Narrowed::Keep(Some(n)), sure) => Some((k, n, sure)),
         })
         .collect();
+    let kept = match &f.keep {
+        None => judged.into_iter().map(|(k, v, _)| (k, v)).collect(),
+        Some(keep) => {
+            let before = judged.len();
+            let kept = passed_over(keep, judged, &ctx);
+            PASSED.fetch_add((before - kept.len()) as u64, Ordering::Relaxed);
+            kept
+        }
+    };
     KEPT.fetch_add(kept.len() as u64, Ordering::Relaxed);
     kept
 }
 
+/// `rows` without those `keep` passes over: a row surely passing (its
+/// decoded row given) that repeats one before it, or that has n before it
+/// in the top-n's order.  A row whose values fail to compute stays.
+fn passed_over(
+    keep: &Kept,
+    rows: Vec<(Vec<u8>, Vec<u8>, Option<Vec<Value>>)>,
+    ctx: &Ctx,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let values = |row: &Option<Vec<Value>>, exprs: &mut dyn Iterator<Item = &Expr>| {
+        let row = row.as_ref()?;
+        let env = Env {
+            row,
+            outer: None,
+            ctx,
+        };
+        exprs.map(|e| e.eval(&env)).collect::<Result<Vec<_>>>().ok()
+    };
+    match keep {
+        Kept::Distinct(out) => {
+            let mut seen = std::collections::HashSet::new();
+            rows.into_iter()
+                .filter(|(_, _, row)| {
+                    values(row, &mut out.iter()).is_none_or(|key| seen.insert(key))
+                })
+                .map(|(k, v, _)| (k, v))
+                .collect()
+        }
+        Kept::Top(keys, n) => {
+            let ranked: Vec<_> = rows
+                .into_iter()
+                .map(|(k, v, row)| {
+                    let key = values(&row, &mut keys.iter().map(|k| &k.expr));
+                    (k, v, key)
+                })
+                .collect();
+            let mut sure: Vec<&Vec<Value>> = ranked.iter().filter_map(|r| r.2.as_ref()).collect();
+            if sure.len() <= *n {
+                return ranked.into_iter().map(|(k, v, _)| (k, v)).collect();
+            }
+            if *n == 0 {
+                return ranked
+                    .into_iter()
+                    .filter(|r| r.2.is_none())
+                    .map(|(k, v, _)| (k, v))
+                    .collect();
+            }
+            // The n-th in order: a row after it has n before it.
+            let (_, nth, _) =
+                sure.select_nth_unstable_by(*n - 1, |a, b| crate::exec::compare_keys(keys, a, b));
+            let nth = (*nth).clone();
+            ranked
+                .into_iter()
+                .filter(|(_, _, key)| {
+                    key.as_ref().is_none_or(|key| {
+                        crate::exec::compare_keys(keys, key, &nth) != std::cmp::Ordering::Greater
+                    })
+                })
+                .map(|(k, v, _)| (k, v))
+                .collect()
+        }
+    }
+}
+
 static READ: AtomicU64 = AtomicU64::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
+static PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// Rows this process's fragments passed over for what their reader keeps
+/// (a `DISTINCT`'s repeats, rows past a top-N) so far.
+pub fn passed_over_rows() -> u64 {
+    PASSED.load(Ordering::Relaxed)
+}
 
 /// Rows this process's fragments have read, and kept, so far.
 pub fn counts() -> (u64, u64) {
@@ -473,11 +657,18 @@ enum Narrowed {
     Keep(Option<Vec<u8>>),
 }
 
-fn narrow(f: &Fragment, read: Option<&[bool]>, ctx: &Ctx, stored: &[u8]) -> Narrowed {
+/// A stored row narrowed by `f`, and — when it surely passes every
+/// condition — the row as decoded.
+fn narrow(
+    f: &Fragment,
+    read: Option<&[bool]>,
+    ctx: &Ctx,
+    stored: &[u8],
+) -> (Narrowed, Option<Vec<Value>>) {
     // (A value stored out of line: the row comes whole.)
     let mut resolve = |_, _| Err(Error::internal("stored out of line"));
     let Ok(row) = crate::encoding::decode_some(stored, f.columns, read, &mut resolve) else {
-        return Narrowed::Keep(None);
+        return (Narrowed::Keep(None), None);
     };
     let env = Env {
         row: &row,
@@ -487,26 +678,29 @@ fn narrow(f: &Fragment, read: Option<&[bool]>, ctx: &Ctx, stored: &[u8]) -> Narr
     for c in &f.conditions {
         match c.holds(&env) {
             Ok(true) => {}
-            Ok(false) => return Narrowed::Drop,
+            Ok(false) => return (Narrowed::Drop, None),
             // Its error is the executor's to raise.
-            Err(_) => return Narrowed::Keep(None),
+            Err(_) => return (Narrowed::Keep(None), None),
         }
     }
     let Some(wanted) = &f.wanted else {
-        return Narrowed::Keep(None);
+        return (Narrowed::Keep(None), Some(row));
     };
     let out: Vec<Value> = row
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(i, v)| {
             if wanted.get(i).copied().unwrap_or(false) {
-                v
+                v.clone()
             } else {
                 Value::Null
             }
         })
         .collect();
-    Narrowed::Keep(Some(crate::encoding::encode_row(&out)))
+    (
+        Narrowed::Keep(Some(crate::encoding::encode_row(&out))),
+        Some(row),
+    )
 }
 
 /// `m` marked with the columns `e` reads.

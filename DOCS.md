@@ -2941,6 +2941,19 @@ groups past `work_mem` on the gateway, and a combination that fails.
 A `DISTINCT` is not aggregated so: it streams its first rows at once
 (a `LIMIT` above stops it), where a grouping reads every row first.
 
+**What the reader keeps** (§M22 Q2).  A `DISTINCT`, and a sort under a
+`LIMIT` (a top-N, the rows `OFFSET` skips counted), tell the scan below
+them what they keep of its rows; its fragment then carries that, with
+every condition on the rows' way up (or nothing of it).  The node passes
+over a row that surely passes every condition and repeats one before it
+in the page (`DISTINCT`), or that has n rows of the page before it in
+the sort's order, all surely passing (a top-n; ties with the n-th
+kept).  Such a row is one the reader drops too, whatever its order
+among ties, so the answer is the same; a row whose values fail to
+compute stays.  A node that does not read this part of a fragment does
+not read the fragment, and sends every row.  A `LIMIT` without an order
+needs no fragment: the scan's pages start at 256 rows.
+
 **Not yet:** rebalancing ranges over nodes that joined (§M23).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of

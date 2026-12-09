@@ -19601,6 +19601,20 @@ killed, the driver killed, a node decommissioned and one lost for good
       (#37, F2's end).  `DISTINCT` is not aggregated so (it streams; a
       `LIMIT` above stops it): it and top-N come as narrowing
       fragments.
+      *DISTINCT and top-N done (2026-12-09).*  A `DISTINCT` and a sort
+      under a `LIMIT` leave what they keep for the scan below
+      (`Ctx::keeps`); its fragment ends with a keep section, carried
+      only with every condition on the rows' way up.  A node passes over
+      a page's surely-passing repeats, or its surely-passing rows with n
+      before them in the sort's order (ties with the n-th kept), so the
+      reader would drop each too.  An old node reads no such fragment,
+      and sends every row.  `LIMIT` alone needs nothing (pages start at
+      256 rows).  Tested as Q2's aggregates (12 queries, ties compared
+      by the sort's values, errors in a `DISTINCT`'s and a sort's
+      expressions; a mutant dropping ties at the n-th caught).
+      Measured: the ten largest values 91 → 77 ms, a column's distinct
+      values 89 → 78 ms (400,000 rows read on the ranges, 720 sent);
+      the floor, again, #37.
     - **Q3** — joins: lookups batched by range and sent at once; runtime
       filters (a key set or a Bloom filter) pushed into the big side's
       fragments.

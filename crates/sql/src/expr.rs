@@ -375,6 +375,10 @@ pub struct Ctx<'a> {
     /// The hash joins' tables a pipeline probes, made before it runs
     /// ([`crate::vector::prepare`]), by the join's address.
     pub(crate) join_tables: RefCell<crate::vector::Tables>,
+    /// What a `DISTINCT` or a sort under a `LIMIT` keeps of its input's
+    /// rows, by the input's address: a store narrowing a scan's rows may
+    /// pass over others (§M22 Q2).
+    pub(crate) keeps: RefCell<HashMap<usize, crate::fragment::Keep>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -396,6 +400,7 @@ impl<'a> Ctx<'a> {
             memo_reads: RefCell::new(HashMap::new()),
             bounds: RefCell::new(HashMap::new()),
             join_tables: RefCell::new(HashMap::new()),
+            keeps: RefCell::new(HashMap::new()),
         }
     }
 }

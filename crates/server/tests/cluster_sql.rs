@@ -515,6 +515,33 @@ fn aggregates_run_on_the_ranges_as_on_one_server() {
         after > before + 10,
         "the ranges aggregated: {before} → {after}"
     );
+    // A DISTINCT's repeats and the rows past a top-N passed over on the
+    // ranges (ties: only the sort's values compared).
+    let passed = nucleus_sql::fragment::passed_over_rows();
+    for sql in [
+        "SELECT DISTINCT t FROM {a} ORDER BY t",
+        "SELECT DISTINCT i % 7, b FROM {a} WHERE id > 100 ORDER BY 1, 2",
+        "SELECT DISTINCT t FROM {a}",
+        "SELECT DISTINCT d + 1 FROM {a} WHERE t IS NOT NULL ORDER BY 1",
+        "SELECT id, i FROM {a} ORDER BY i DESC NULLS LAST, id LIMIT 12",
+        "SELECT id FROM {a} ORDER BY r DESC LIMIT 5",
+        "SELECT i FROM {a} ORDER BY i LIMIT 7",
+        "SELECT i FROM {a} ORDER BY i NULLS FIRST LIMIT 30",
+        "SELECT t FROM {a} ORDER BY t DESC LIMIT 20 OFFSET 990",
+        "SELECT id FROM {a} WHERE b ORDER BY id % 1000, id LIMIT 9",
+        "SELECT id FROM {a} ORDER BY id LIMIT 0",
+        "SELECT id * 2 FROM {a} WHERE t LIKE 'x1%' ORDER BY 1 DESC LIMIT 3",
+    ] {
+        assert!(same(&mut c, sql, &[]), "{sql}");
+    }
+    assert!(!same(&mut c, "SELECT DISTINCT 1 / (i - 30) FROM {a}", &[]));
+    assert!(!same(
+        &mut c,
+        "SELECT id FROM {a} ORDER BY 1 / (id - 9000) LIMIT 3",
+        &[]
+    ));
+    let passed = nucleus_sql::fragment::passed_over_rows() - passed;
+    assert!(passed > 50_000, "rows passed over on the ranges: {passed}");
     // A transaction's own writes: aggregated here.
     c.execute("BEGIN", &[]).unwrap();
     c.execute("UPDATE a SET i = 1000 WHERE id = 3", &[])

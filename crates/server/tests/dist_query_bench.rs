@@ -208,7 +208,7 @@ fn cut(nodes: &[Arc<KvNode>]) -> usize {
         .unwrap_or(0)
 }
 
-const QUERIES: [(&str, &str); 6] = [
+const QUERIES: [(&str, &str); 8] = [
     ("count(*)", "SELECT count(*) FROM t"),
     (
         "count, 1 % of the rows",
@@ -217,6 +217,14 @@ const QUERIES: [(&str, &str); 6] = [
     (
         "sum by a ten-valued column",
         "SELECT g, sum(v) FROM t GROUP BY g ORDER BY g",
+    ),
+    (
+        "the ten largest values",
+        "SELECT id, v FROM t ORDER BY v DESC, id LIMIT 10",
+    ),
+    (
+        "a column's distinct values",
+        "SELECT DISTINCT g FROM t ORDER BY g",
     ),
     (
         "a point read by the key",

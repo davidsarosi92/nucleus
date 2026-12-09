@@ -3035,11 +3035,19 @@ impl<'a> Pipeline<'a> {
         };
         // The key filters first: what they drop no step above sees.
         let keys = crate::keyfilter::of_scan(ctx, scan);
-        if !keys.is_empty() {
+        let keyed = !keys.is_empty();
+        if keyed {
             steps.insert(0, (Step::Keys(keys), scan));
         }
+        // What a DISTINCT or a top-N above keeps (§M22 Q2): rows a store
+        // narrowing them may pass over — none when key filters drop rows
+        // it cannot see.
+        let keep = (!keyed && ctx.txn.takes_fragments())
+            .then(|| ctx.keeps.borrow().get(&address(plan)).cloned())
+            .flatten();
         if rows
             && range.is_none()
+            && keep.is_none()
             && !steps.iter().any(|(s, _)| {
                 matches!(
                     s,
@@ -3082,7 +3090,8 @@ impl<'a> Pipeline<'a> {
                     })
                     .flatten()
                     .collect();
-                crate::fragment::of(table, wanted.map(Vec::as_slice), &filters, ctx)
+                let keep = keep.as_ref().map(|k| (plan, k));
+                crate::fragment::of(table, wanted.map(Vec::as_slice), &filters, keep, ctx)
             }
             _ => None,
         };

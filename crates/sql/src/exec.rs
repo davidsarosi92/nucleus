@@ -332,6 +332,15 @@ fn build_node<'a>(
                 .bounds
                 .borrow_mut()
                 .remove(&(plan as *const Plan as usize));
+            // A store narrowing its rows may keep only a top-N's.
+            if let Some(n) = bound
+                && ctx.txn.takes_fragments()
+            {
+                ctx.keeps.borrow_mut().insert(
+                    &**input as *const Plan as usize,
+                    crate::fragment::Keep::Top(keys.clone(), n),
+                );
+            }
             // A pipeline's rows: sorted in parallel, morsels merged.
             if let Some(rows) = crate::vector::sorted(input, keys, bound, ctx, outer)? {
                 return Ok(rows);
@@ -394,7 +403,16 @@ fn build_node<'a>(
                 None => Box::new(rows),
             }
         }
-        Plan::Distinct { input } => Box::new(Distinct::new(build(input, ctx, outer)?, 0)),
+        Plan::Distinct { input } => {
+            // A store narrowing its rows may pass over a page's repeats.
+            if ctx.txn.takes_fragments() {
+                ctx.keeps.borrow_mut().insert(
+                    &**input as *const Plan as usize,
+                    crate::fragment::Keep::Distinct,
+                );
+            }
+            Box::new(Distinct::new(build(input, ctx, outer)?, 0))
+        }
         Plan::Window { input, funcs } => {
             // Rows with room for the functions' values and the computed
             // keys (a reallocation a row: a quarter of `row_number()` over
@@ -1691,7 +1709,13 @@ fn scan_where<'a>(
         return Ok(Box::new(std::iter::empty()));
     };
     let fragment = if index.is_none() && ctx.txn.takes_fragments() {
-        crate::fragment::of(table, wanted, &filter.into_iter().collect::<Vec<_>>(), ctx)
+        crate::fragment::of(
+            table,
+            wanted,
+            &filter.into_iter().collect::<Vec<_>>(),
+            None,
+            ctx,
+        )
     } else {
         None
     };
@@ -4176,7 +4200,7 @@ pub(crate) fn aggregate<'a>(
 }
 
 /// The order of two rows' sort key values.
-fn compare_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
+pub(crate) fn compare_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
     for (i, k) in keys.iter().enumerate() {
         let (x, y) = (&a[i], &b[i]);
         let o = match (x.is_null(), y.is_null()) {
