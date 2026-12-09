@@ -19307,6 +19307,25 @@ killed, the driver killed, a node decommissioned and one lost for good
     (`cluster_sql_kill`; an invariant there, not Elle — Elle on real
     servers, with Jepsen's nemeses, is §M26's); within one range one
     round of consensus (T8).
+  - *Fix after the close (2026-12-09)*: the first CI run on Windows
+    failed `cluster_sql` (a transfer not committed in 60 s: every
+    attempt past its 10 s deadline) and `cluster_sql_kill` (5
+    transfers in 11 s).  Measured here, a transfer read 49 keys —
+    mostly the catalog, read again by each of its four statements —
+    and a move refreshed them one after another: six clients on eight
+    rows spent 18 of their 50 s refreshing (8,324 refreshes for 90
+    transfers).  Each read and refresh is a round of consensus, a
+    round two syncs (#35, #37), and a CI runner's sync can take tens of
+    milliseconds: with every sync delayed 15 ms here, the old
+    coordinator failed as on Windows.  Now a key is read once a
+    transaction (the value it read kept: no write goes in below a read
+    mark, a move refreshes it first) and the keys read are refreshed in
+    one round (`call_all`): six clients 7–12 s → 4.5–4.8 s for the 90
+    transfers (debug build), and with the 15 ms syncs they pass
+    (166 s; the cost left is a round a read, #35/#37, for the end of
+    F2).  `cluster_sql_kill` now asks for ten transfers after the node
+    is started again, within 120 s, not for ten in a fixed 11 s; with
+    the 15 ms syncs it passes in 49 s.
 
 ### §M22 — Distributed query execution ⬜
 

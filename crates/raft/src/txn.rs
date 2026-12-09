@@ -206,9 +206,8 @@ fn min_end(a: Option<&[u8]>, b: Option<&[u8]>) -> Option<Vec<u8>> {
     }
 }
 
-/// What a transaction read: a key (`end` `None`), or keys `[start, end)`
-/// (`Some(None)`: to the last).
-type Span = (Vec<u8>, Option<Option<Vec<u8>>>);
+/// Keys `[start, end)` a transaction scanned (`end` `None`: to the last).
+type Span = (Vec<u8>, Option<Vec<u8>>);
 
 /// A transaction under way.
 #[derive(Debug)]
@@ -223,7 +222,13 @@ pub struct Txn<T: Transport> {
     limit: Hybrid,
     /// Its clock's micros at begin, and the deadline's.
     deadline: u64,
+    /// Spans it scanned.
     reads: Vec<Span>,
+    /// Keys it read, each once, with the value it read: read again, the
+    /// value is the same (no write goes in below a read mark, and a move
+    /// refreshes each first) — a statement's catalog keys are read once
+    /// a transaction, not once a statement.
+    seen: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// Its commands' count (for the tests' and benchmarks' counts).
     pub calls: u64,
@@ -250,6 +255,7 @@ impl<T: Transport> Txn<T> {
             limit,
             deadline: start + DEADLINE,
             reads: Vec::new(),
+            seen: BTreeMap::new(),
             writes: BTreeMap::new(),
             calls: 0,
         })
@@ -296,7 +302,7 @@ impl<T: Transport> Txn<T> {
 
     /// Key `k`'s value as of its timestamp (its own write, if it wrote it).
     pub async fn get(&mut self, k: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        if let Some(v) = self.writes.get(k) {
+        if let Some(v) = self.writes.get(k).or_else(|| self.seen.get(k)) {
             return Ok(v.clone());
         }
         let mut wait = WAIT;
@@ -309,7 +315,7 @@ impl<T: Transport> Txn<T> {
             };
             match self.must(op).await? {
                 TxnOut::Read(Read::Value(v, _)) => {
-                    self.reads.push((k.to_vec(), None));
+                    self.seen.insert(k.to_vec(), v.clone());
                     return Ok(v);
                 }
                 TxnOut::Read(Read::Uncertain(at)) => self.move_to(at).await?,
@@ -374,7 +380,7 @@ impl<T: Transport> Txn<T> {
                     Ok(_) => return Err(Error::Unavailable),
                 }
             };
-            self.reads.push((start.to_vec(), Some(stop.clone())));
+            self.reads.push((start.to_vec(), stop.clone()));
             let mut all: BTreeMap<Vec<u8>, Vec<u8>> = rows.into_iter().collect();
             for (k, v) in self
                 .writes
@@ -520,11 +526,30 @@ impl<T: Transport> Txn<T> {
         if to <= self.ts {
             return Ok(());
         }
+        // The keys read, all at once (one round, not one a key).
+        let (from, txn) = (self.ts, self.id);
+        let ops: Vec<TxnOp> = self
+            .seen
+            .keys()
+            .map(|k| TxnOp::Refresh {
+                start: k.clone(),
+                end: None,
+                from,
+                to,
+                txn,
+            })
+            .collect();
+        if !ops.is_empty() {
+            self.late()?;
+            self.calls += ops.len() as u64;
+            for out in self.t.call_all(ops).await {
+                if !matches!(out.map_err(fault)?, TxnOut::Refreshed(true)) {
+                    return Err(Error::Retry("a read changed after it"));
+                }
+            }
+        }
         for (start, end) in self.reads.clone() {
-            if !self
-                .refresh(&start, end.as_ref().map(|e| e.as_deref()), to)
-                .await?
-            {
+            if !self.refresh(&start, end.as_deref(), to).await? {
                 return Err(Error::Retry("a read changed after it"));
             }
         }
@@ -536,20 +561,10 @@ impl<T: Transport> Txn<T> {
     async fn refresh(
         &mut self,
         start: &[u8],
-        end: Option<Option<&[u8]>>,
+        end: Option<&[u8]>,
         to: Hybrid,
     ) -> Result<bool, Error> {
         let (from, txn) = (self.ts, self.id);
-        let Some(end) = end else {
-            let op = TxnOp::Refresh {
-                start: start.to_vec(),
-                end: None,
-                from,
-                to,
-                txn,
-            };
-            return Ok(matches!(self.must(op).await?, TxnOut::Refreshed(true)));
-        };
         let mut cur = start.to_vec();
         loop {
             let piece = min_end(end, self.t.bound(&cur).as_deref());

@@ -117,7 +117,13 @@ fn until_ok(port: u16, sql: &str, limit: Duration) -> Vec<Vec<Value>> {
 /// A client moving money through the SQL ports in turn (the next when
 /// one does not answer); its transfers that committed, and those whose
 /// answer was lost.
-fn mover(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, lost: Arc<AtomicU64>) -> u64 {
+fn mover(
+    w: u64,
+    ports: Vec<u16>,
+    stop: Arc<AtomicBool>,
+    lost: Arc<AtomicU64>,
+    moved: Arc<AtomicU64>,
+) -> u64 {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ w;
     let mut at = w as usize % ports.len();
     let mut client = None;
@@ -142,7 +148,10 @@ fn mover(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, lost: Arc<AtomicU64>) -
              COMMIT"
         );
         match c.execute(&sql, &[]) {
-            Ok(_) => done += 1,
+            Ok(_) => {
+                done += 1;
+                moved.fetch_add(1, Ordering::Relaxed);
+            }
             Err(e) => {
                 let s = e.to_string();
                 if s.contains("40001") || s.contains("serialize") {
@@ -236,10 +245,12 @@ fn sql_on_a_cluster_through_a_nodes_death() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let lost = Arc::new(AtomicU64::new(0));
+    let moved = Arc::new(AtomicU64::new(0));
     let movers: Vec<_> = (0..3)
         .map(|w| {
-            let (ports, stop, lost) = (sql_ports.clone(), stop.clone(), lost.clone());
-            std::thread::spawn(move || mover(w, ports, stop, lost))
+            let (ports, stop, lost, moved) =
+                (sql_ports.clone(), stop.clone(), lost.clone(), moved.clone());
+            std::thread::spawn(move || mover(w, ports, stop, lost, moved))
         })
         .collect();
     std::thread::sleep(Duration::from_secs(3));
@@ -247,14 +258,25 @@ fn sql_on_a_cluster_through_a_nodes_death() {
     servers[2].kill();
     std::thread::sleep(Duration::from_secs(3));
     servers[2].start();
+    // Transfers go on after it is back: ten more, however slow the
+    // machine's disk (a round of consensus syncs; a CI runner's sync can
+    // take tens of milliseconds) — within a bound.
+    let back = moved.load(Ordering::Relaxed);
+    let until = Instant::now() + Duration::from_secs(120);
     std::thread::sleep(Duration::from_secs(5));
+    while moved.load(Ordering::Relaxed) < back + 10 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     stop.store(true, Ordering::Relaxed);
     let moved: u64 = movers.into_iter().map(|m| m.join().unwrap()).sum();
     eprintln!(
         "{moved} transfers committed, {} answers lost, through a node killed and started again",
         lost.load(Ordering::Relaxed)
     );
-    assert!(moved > 10, "only {moved} transfers");
+    assert!(
+        moved >= back + 10,
+        "only {moved} transfers, {back} of them before the node was back"
+    );
     for &p in &sql_ports {
         assert_eq!(total(p), (N, N * EACH), "after, through {p}");
     }

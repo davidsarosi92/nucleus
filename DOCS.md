@@ -2833,7 +2833,12 @@ timestamp, and aborted.  A write pushed above the transaction's
 timestamp, or a version within its read's uncertainty interval (hybrid
 clocks: `ts + max_offset`), moves the transaction there: every read is
 refreshed — unchanged up to the new timestamp, and marked there — or
-it aborts to be retried.  Conflicts on an intent are settled by age,
+it aborts to be retried.  A key is read once a transaction: read again
+(a statement's catalog keys, read by every statement), its value comes
+from the transaction's own record of what it read — unchanged, as no
+write goes in below a read mark and a move refreshes the key first —
+and the keys read are refreshed all at once, one round, the spans
+scanned after them.  Conflicts on an intent are settled by age,
 wound-wait (a staging record is recovered rather than aborted): the
 older transaction (by the timestamp its first attempt
 began at, kept through retries) aborts the younger's pending record,
