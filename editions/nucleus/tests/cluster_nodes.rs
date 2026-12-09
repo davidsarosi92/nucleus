@@ -228,7 +228,8 @@ fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>)
                 continue;
             }
             // Not served there now (a node gone, say): the next server.
-            Ok(Reply::Unavailable) => {
+            // (Moved: a transaction's command's only.)
+            Ok(Reply::Unavailable | Reply::Moved) => {
                 lock.failed += 1;
                 drop(lock);
                 client = None;

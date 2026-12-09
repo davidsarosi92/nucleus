@@ -597,8 +597,9 @@ impl<T: Transport> Txn<T> {
         self.parallel(writes).await
     }
 
-    /// One command commits it, if its keys are on one range (`None`:
-    /// they are not, now).
+    /// One command commits it, if its keys are on one range and it need
+    /// not move (`None`: they are not, now; or it moved — committed in
+    /// parallel then).
     async fn one_phase(&mut self, writes: &[Put]) -> Result<Option<Hybrid>, Error> {
         let mut wait = WAIT;
         loop {
@@ -615,8 +616,19 @@ impl<T: Transport> Txn<T> {
                     self.t.wait_past(self.ts).await.map_err(fault)?;
                     return Ok(Some(self.ts));
                 }
-                Ok(TxnOut::OnePhase(OnePhase::Pushed(p))) => self.move_to(p).await?,
-                Ok(TxnOut::OnePhase(OnePhase::TooOld(n))) => self.move_to(n.next()).await?,
+                // Pushed: its reads refreshed, then committed in parallel —
+                // tried again as one command, two transactions reading and
+                // writing one key would push each other above their
+                // refreshed reads without end (neither leaves an intent
+                // in the other's way; found on real servers, §M21 T7).
+                Ok(TxnOut::OnePhase(OnePhase::Pushed(p))) => {
+                    self.move_to(p).await?;
+                    return Ok(None);
+                }
+                Ok(TxnOut::OnePhase(OnePhase::TooOld(n))) => {
+                    self.move_to(n.next()).await?;
+                    return Ok(None);
+                }
                 Ok(TxnOut::OnePhase(OnePhase::Locked(k, i))) => {
                     self.conflict(&k, &i, &mut wait).await?;
                 }

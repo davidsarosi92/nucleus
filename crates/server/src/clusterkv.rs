@@ -1,0 +1,352 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SQL on a cluster (PLAN.md §M21 T7): the key-value interface the SQL
+//! layer runs on ([`Kv`], [`KvTxn`]) over the cluster's ranges, each
+//! transaction through the coordinator ([`nucleus_raft::txn`]) — reads at
+//! its timestamp, writes kept until its commit, serializable — so a
+//! server's sessions, catalog included, live in ranges spread over the
+//! nodes.
+//!
+//! The SQL layer's keys go under `01` (the keys below are the cluster's
+//! own: its system range — and the catalog's start at `00 01`).  A
+//! command goes to the node leading its key's range: run here when this
+//! node leads it, else forwarded ([`KvNode::call`]); a parallel
+//! commit's commands go at once, each on a thread of its own.
+
+use std::collections::VecDeque;
+use std::ops::Bound;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use nucleus_kv::{Error, Kv, KvIter, KvTxn, Result, Timestamp, TxnOptions};
+use nucleus_platform::Platform;
+use nucleus_platform::real::RealPlatform;
+use nucleus_raft::mvcc::{TxnId, TxnOp, TxnOut};
+use nucleus_raft::time::{Hybrid, Source};
+use nucleus_raft::txn::{self, Fault, Transport, Txn, block_on};
+use nucleus_wire::kv::{Op as WireOp, Reply};
+
+use crate::kvnode::KvNode;
+
+/// The byte the SQL layer's keys go under.
+const PREFIX: u8 = 0x01;
+
+/// Rows a scan asks a range for at a time.
+const PAGE: usize = 256;
+
+/// The most an oracle is asked again for a timestamp past a commit's.
+const WAIT_PAST: u32 = 1_000;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn prefixed(key: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(key.len() + 1);
+    k.push(PREFIX);
+    k.extend_from_slice(key);
+    k
+}
+
+fn error(e: txn::Error, key: &[u8]) -> Error {
+    match e {
+        txn::Error::Retry(_) => Error::Conflict { key: key.to_vec() },
+        txn::Error::Ambiguous => Error::OutcomeUnknown,
+        txn::Error::Unavailable => Error::Storage(
+            "the cluster's ranges could not be reached in time (§M21): not committed".into(),
+        ),
+    }
+}
+
+/// How a server's transactions reach the cluster: through its node.
+pub struct NodeTransport {
+    node: Arc<KvNode>,
+    platform: RealPlatform,
+}
+
+impl std::fmt::Debug for NodeTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeTransport")
+            .field("node", &self.node.id())
+            .finish()
+    }
+}
+
+impl NodeTransport {
+    fn run(&self, op: &TxnOp) -> std::result::Result<TxnOut, Fault> {
+        match self.node.call(&WireOp::Txn { op: op.to_bytes() }, 0) {
+            Reply::Done(Some(b)) => TxnOut::decode(&b).ok_or(Fault::Unavailable),
+            Reply::Done(None) | Reply::Unavailable => Err(Fault::Unavailable),
+            Reply::Unknown => Err(Fault::Ambiguous),
+            Reply::Moved => Err(Fault::Moved),
+        }
+    }
+}
+
+impl Transport for NodeTransport {
+    async fn call(&self, op: TxnOp) -> std::result::Result<TxnOut, Fault> {
+        self.run(&op)
+    }
+
+    async fn call_all(&self, ops: Vec<TxnOp>) -> Vec<std::result::Result<TxnOut, Fault>> {
+        if ops.len() <= 1 {
+            return ops.iter().map(|op| self.run(op)).collect();
+        }
+        std::thread::scope(|s| {
+            let runs: Vec<_> = ops.iter().map(|op| s.spawn(|| self.run(op))).collect();
+            runs.into_iter()
+                .map(|h| h.join().unwrap_or(Err(Fault::Ambiguous)))
+                .collect()
+        })
+    }
+
+    async fn timestamp(&self) -> std::result::Result<Hybrid, Fault> {
+        self.node.timestamps(1).ok_or(Fault::Unavailable)
+    }
+
+    async fn wait_past(&self, ts: Hybrid) -> std::result::Result<(), Fault> {
+        if self.max_offset() > 0 {
+            return Ok(());
+        }
+        for _ in 0..WAIT_PAST {
+            if self.node.timestamps(1).ok_or(Fault::Unavailable)? > ts {
+                return Ok(());
+            }
+        }
+        Err(Fault::Unavailable)
+    }
+
+    async fn sleep(&self, micros: u64) {
+        std::thread::sleep(Duration::from_micros(micros));
+    }
+
+    fn now(&self) -> Hybrid {
+        let micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64);
+        Hybrid::new(micros, 0)
+    }
+
+    fn bound(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.node.range_end(key)
+    }
+
+    fn txn_id(&self) -> TxnId {
+        loop {
+            let mut b = [0u8; 16];
+            self.platform.rng().fill_unpredictable(&mut b);
+            let id = u128::from_be_bytes(b);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    fn max_offset(&self) -> u64 {
+        match self.node.source() {
+            Some(Source::Hlc { max_offset }) => max_offset,
+            _ => 0,
+        }
+    }
+}
+
+/// The SQL layer's store on a cluster's ranges.
+#[derive(Debug)]
+pub struct ClusterKv {
+    t: Arc<NodeTransport>,
+}
+
+impl ClusterKv {
+    /// Over `node`'s cluster.
+    pub fn new(node: Arc<KvNode>) -> std::io::Result<Self> {
+        Ok(Self {
+            t: Arc::new(NodeTransport {
+                node,
+                platform: RealPlatform::new()?,
+            }),
+        })
+    }
+}
+
+impl Kv for ClusterKv {
+    fn begin(&self, opts: TxnOptions) -> Result<Box<dyn KvTxn>> {
+        if opts.at.is_some() {
+            return Err(Error::Storage(
+                "a snapshot at a timestamp is not served on a cluster yet (§M21)".into(),
+            ));
+        }
+        let txn = block_on(Txn::begin(Arc::clone(&self.t), None)).map_err(|e| error(e, &[]))?;
+        Ok(Box::new(ClusterTxn {
+            ts: Timestamp::from(txn.ts().raw()),
+            txn: Mutex::new(Some(txn)),
+            t: Arc::clone(&self.t),
+            read_only: opts.read_only,
+        }))
+    }
+
+    fn wall_clock(&self) -> SystemTime {
+        self.t.platform.clock().wall()
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.t.platform.clock().now()
+    }
+
+    fn back_off(&self, attempt: u32) {
+        let base = 1u64 << attempt.clamp(1, 10);
+        let jitter = self.t.platform.rng().below(base);
+        std::thread::sleep(Duration::from_millis(base + jitter));
+    }
+
+    fn random_bytes(&self, buf: &mut [u8]) {
+        self.t.platform.rng().fill_unpredictable(buf);
+    }
+}
+
+/// A transaction of the SQL layer's on the cluster.
+struct ClusterTxn {
+    /// Its timestamp when it began (the SQL layer's `read_ts`).
+    ts: Timestamp,
+    /// `None` once committed.
+    txn: Mutex<Option<Txn<Arc<NodeTransport>>>>,
+    t: Arc<NodeTransport>,
+    read_only: bool,
+}
+
+impl ClusterTxn {
+    fn with<R>(
+        &self,
+        key: &[u8],
+        f: impl AsyncFnOnce(&mut Txn<Arc<NodeTransport>>) -> std::result::Result<R, txn::Error>,
+    ) -> Result<R> {
+        let mut g = lock(&self.txn);
+        let txn = g
+            .as_mut()
+            .ok_or_else(|| Error::Storage("the transaction has ended".into()))?;
+        block_on(f(txn)).map_err(|e| error(e, key))
+    }
+}
+
+/// A scan's rows, a page at a time.
+struct Pages<'a> {
+    txn: &'a ClusterTxn,
+    /// Where the next page starts (`None`: done).
+    next: Option<Vec<u8>>,
+    end: Vec<u8>,
+    rows: VecDeque<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Iterator for Pages<'_> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((k, v)) = self.rows.pop_front() {
+                return Some(Ok((k[1..].to_vec(), v)));
+            }
+            let start = self.next.take()?;
+            let end = self.end.clone();
+            let got = self
+                .txn
+                .with(&start, async |t| t.scan(&start, Some(&end), PAGE).await);
+            match got {
+                Ok((rows, next)) => {
+                    self.rows.extend(rows);
+                    self.next = next;
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
+impl KvTxn for ClusterTxn {
+    fn read_ts(&self) -> Timestamp {
+        self.ts
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let k = prefixed(key);
+        self.with(key, async |t| t.get(&k).await)
+    }
+
+    fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let from = match start {
+            Bound::Included(s) => prefixed(s),
+            Bound::Excluded(s) => {
+                let mut k = prefixed(s);
+                k.push(0);
+                k
+            }
+            Bound::Unbounded => vec![PREFIX],
+        };
+        let to = match end {
+            Bound::Excluded(e) => prefixed(e),
+            Bound::Included(e) => {
+                let mut k = prefixed(e);
+                k.push(0);
+                k
+            }
+            Bound::Unbounded => vec![PREFIX + 1],
+        };
+        Ok(Box::new(Pages {
+            txn: self,
+            next: (from < to).then_some(from),
+            end: to,
+            rows: VecDeque::new(),
+        }))
+    }
+
+    // (Every read is serializable here: validated already.)
+    fn get_validated(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get(key)
+    }
+
+    fn scan_validated<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        self.scan(start, end)
+    }
+
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let mut g = lock(&self.txn);
+        let txn = g
+            .as_mut()
+            .ok_or_else(|| Error::Storage("the transaction has ended".into()))?;
+        txn.put(&prefixed(key), Some(value.to_vec()));
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let mut g = lock(&self.txn);
+        let txn = g
+            .as_mut()
+            .ok_or_else(|| Error::Storage("the transaction has ended".into()))?;
+        txn.put(&prefixed(key), None);
+        Ok(())
+    }
+
+    fn commit(self: Box<Self>) -> Result<Timestamp> {
+        let txn = lock(&self.txn)
+            .take()
+            .ok_or_else(|| Error::Storage("the transaction has ended".into()))?;
+        let done = block_on(txn.commit()).map_err(|e| error(e, &[]))?;
+        let ts = Timestamp::from(done.ts.raw());
+        // The rest after the answer, on a thread of its own (lost, whoever
+        // meets one of its intents finishes it).
+        let t = Arc::clone(&self.t);
+        let _ = std::thread::Builder::new()
+            .name("commit finish".into())
+            .spawn(move || block_on(done.finish(&t)));
+        Ok(ts)
+    }
+
+    fn rollback(self: Box<Self>) {
+        // Its writes were kept here: nothing was written.
+    }
+}

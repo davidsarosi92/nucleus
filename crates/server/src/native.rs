@@ -401,10 +401,18 @@ fn no_ranges() -> Error {
     }
 }
 
-fn kv_key(op: &nucleus_wire::kv::Op) -> &[u8] {
+/// The key a call is on (a transaction's command: its key; unreadable,
+/// none — refused).
+fn kv_key(op: &nucleus_wire::kv::Op) -> std::borrow::Cow<'_, [u8]> {
     use nucleus_wire::kv::Op;
     match op {
-        Op::Get { key } | Op::Put { key, .. } | Op::Delete { key } | Op::Cas { key, .. } => key,
+        Op::Get { key } | Op::Put { key, .. } | Op::Delete { key } | Op::Cas { key, .. } => {
+            key.as_slice().into()
+        }
+        Op::Txn { op } => nucleus_raft::mvcc::TxnOp::from_bytes(op)
+            .map(|o| o.key().to_vec())
+            .unwrap_or_default()
+            .into(),
     }
 }
 
@@ -520,7 +528,7 @@ fn serve(
                             Err(nucleus_sql::access::denied(
                                 "the key-value store needs a superuser",
                             ))
-                        } else if !crate::kvnode::client_key(kv_key(&op)) {
+                        } else if !crate::kvnode::client_key(&kv_key(&op)) {
                             Err(Error {
                                 code: "22023",
                                 message: "a key-value store's key starts at byte 0x01 \

@@ -157,6 +157,8 @@ fn kv(args: &[String]) -> Result<()> {
         Reply::Unavailable => {
             return Err("cluster kv: unavailable (no leader reached): not taken effect".into());
         }
+        // (Only a transaction's command is answered so.)
+        Reply::Moved => return Err("cluster kv: the keys moved: not taken effect".into()),
     }
     Ok(())
 }

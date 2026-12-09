@@ -99,6 +99,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut locality = String::new();
     let mut advertise = None::<String>;
     let mut node_dead_after = None::<u64>;
+    let mut cluster_sql = None::<String>;
     let mut replica_user = DEFAULT_USER.to_string();
     let mut replica_password = std::env::var("NUCLEUS_REPLICA_PASSWORD")
         .ok()
@@ -290,6 +291,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         .filter(|&n: &u64| n >= 1)
                         .ok_or_else(|| format!("--node-dead-after {s}: seconds, at least 1"))?,
                 );
+            }
+            "--cluster-sql" => {
+                cluster_sql = Some(rest.next().ok_or("--cluster-sql needs host:port")?.clone())
             }
             "--rejoin" => rejoin = true,
             "--sync-replicas" => {
@@ -850,14 +854,31 @@ pub fn run(args: &[String]) -> Result<(), String> {
         );
         nucleus_server::kvnode::publish(Some(n.clone()));
         Some(n)
-    } else if !locality.is_empty() || advertise.is_some() || node_dead_after.is_some() {
+    } else if !locality.is_empty()
+        || advertise.is_some()
+        || node_dead_after.is_some()
+        || cluster_sql.is_some()
+    {
         return Err(
-            "--locality, --advertise and --node-dead-after go with --join (or after `nucleus \
-             cluster init`)"
+            "--locality, --advertise, --node-dead-after and --cluster-sql go with --join (or \
+             after `nucleus cluster init`)"
                 .into(),
         );
     } else {
         None
+    };
+    // SQL on the cluster's ranges (§M21 T7), on a port of its own: the
+    // node's port keeps its logins on this server's own store, so the
+    // nodes' traffic never waits for the cluster it carries.
+    let cluster_sql = match (&cluster_sql, &kvnode) {
+        (Some(addr), Some(n)) => {
+            let l = TcpListener::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+            let ckv = nucleus_server::clusterkv::ClusterKv::new(Arc::clone(n))
+                .map_err(|e| format!("cluster SQL: {e}"))?;
+            nucleus_platform::log!("nucleus: SQL on the cluster's ranges at {addr}");
+            Some((l, Arc::new(ckv) as Arc<dyn Kv>))
+        }
+        _ => None,
     };
     let config = Config {
         replication: primary,
@@ -1116,6 +1137,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         std::thread::spawn(move || {
             if let Err(e) = nucleus_server::serve_local(l, kv, config) {
                 nucleus_platform::log!("nucleus: socket listener stopped: {e}");
+            }
+        });
+    }
+    if let Some((l, ckv)) = cluster_sql {
+        let config = config.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = nucleus_server::serve(l, ckv, config) {
+                nucleus_platform::log!("nucleus: cluster SQL listener stopped: {e}");
             }
         });
     }

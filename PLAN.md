@@ -314,7 +314,7 @@ are marked ✅.
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
-| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅ (2026-12-09); T7 next |
+| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅ (2026-12-09); T8 next |
 | | M22 | Distributed query execution | ⬜ |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
@@ -19205,9 +19205,35 @@ killed, the driver killed, a node decommissioned and one lost for good
       ignores the intents' timestamps, fail on seed 3.  On the calm
       cluster 92 and 77 transactions committed where two phases
       committed 76 and 57.
-    - **T7** — SQL on the cluster: a session's transactions through the
-      coordinator, the catalog in ranges; checked with Elle and
-      invariants in the simulator and on real servers.
+    - **T7** ✅ (2026-12-09) — SQL on the cluster.  `ClusterKv`
+      (`nucleus_server::clusterkv`) is the key-value interface the SQL
+      layer runs on (`Kv`, `KvTxn`) over the cluster's ranges: each
+      transaction a coordinator's, its writes kept until commit, its
+      scans paged across ranges; the SQL layer's keys — catalog included
+      — under `01`, so they are clients' keys in ranges like any other.
+      A server runs it with `--cluster-sql <host:port>`, on a port of
+      its own: the node's port keeps its logins on the server's own
+      store — found on the first run, where nodes logging into each
+      other read users from the cluster they were carrying, and none
+      ever got in (CockroachDB too keeps its nodes' traffic apart from
+      SQL's users).  A transaction's command travels between servers as
+      the wire's `Op::Txn` (its bytes as the cluster encodes them),
+      answered `Moved` when its span is no longer one range's; a
+      parallel commit's commands go on threads of their own.  *Found on
+      real servers*: two transactions reading and writing one key on one
+      range pushed each other's one-phase commits above their refreshed
+      reads without end (each push refreshed, each refresh marked; no
+      intent in the other's way) — seconds per transfer; now a pushed
+      one-phase commit refreshes and commits in parallel, whose intents
+      settle it.  *Checked*: three servers in one process, both
+      timestamp sources — a table made through one read through the
+      others, 90 transfers by six clients of all three, the total kept
+      everywhere; three `nucleus server` processes, one killed by
+      `SIGKILL` and started again while three clients move money through
+      every server — 82 transfers, one answer lost, the total kept
+      through each.  *Not yet*: snapshots at a timestamp (`AS OF`) and
+      the SQL layer's own retries keeping a transaction's rank (a retry
+      begins younger).
     - **T8** — measured: a commit within one range and across ranges,
       against one node's and against CockroachDB's and TiDB's published
       numbers for the same shape.

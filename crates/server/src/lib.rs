@@ -16,6 +16,7 @@
 
 pub mod backups;
 pub mod cluster;
+pub mod clusterkv;
 mod columnar;
 pub mod keyfile;
 pub mod keyring;

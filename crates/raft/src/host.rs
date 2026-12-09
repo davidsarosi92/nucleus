@@ -292,6 +292,11 @@ impl Host {
         s.directory.as_ref()?.range_of(key)?.desc.end.clone()
     }
 
+    /// Where its cluster's timestamps come from, once told.
+    pub fn source(&self) -> Option<Source> {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).source
+    }
+
     /// What it is now.
     pub fn status(&self) -> Status {
         self.status

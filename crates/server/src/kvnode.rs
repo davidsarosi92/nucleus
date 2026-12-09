@@ -27,6 +27,7 @@ use nucleus_raft::NodeId;
 use nucleus_raft::driver::{Request, Timing};
 use nucleus_raft::host::{self, Answer, Host, HostConfig, Outbox};
 use nucleus_raft::kv::Op;
+use nucleus_raft::mvcc::TxnOp;
 use nucleus_wire::kv::{Op as WireOp, Reply};
 
 /// The file holding the node's id.
@@ -360,6 +361,23 @@ impl KvNode {
         self.host.ask(r)
     }
 
+    /// Where the range holding `key` ends, as this node's directory says
+    /// (`None`: the last range, or not known yet).
+    pub fn range_end(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.host.range_end(key)
+    }
+
+    /// `count` timestamps from the cluster's source: the first (`None`:
+    /// none in time).
+    pub fn timestamps(&self, count: u32) -> Option<nucleus_raft::time::Hybrid> {
+        self.host.timestamps(count)
+    }
+
+    /// Where the cluster's timestamps come from, once known.
+    pub fn source(&self) -> Option<nucleus_raft::time::Source> {
+        self.host.source()
+    }
+
     /// A key-value call served: run here if this node leads the key's
     /// range, else forwarded (`hops` taken so far) where it is led —
     /// asked again while no leader is known, for a while.
@@ -369,6 +387,16 @@ impl KvNode {
             WireOp::Put { key, value } => Op::Put { key, value },
             WireOp::Delete { key } => Op::Delete { key },
             WireOp::Cas { key, from, to } => Op::Cas { key, from, to },
+            WireOp::Txn { op } => match TxnOp::from_bytes(&op) {
+                Some(op) => Op::Txn(op),
+                None => return Reply::Unavailable,
+            },
+        };
+        // A transaction's command over a span: told so when the span is
+        // no longer one range's here (the coordinator cuts it again).
+        let span_end = match &raft {
+            Op::Txn(t) => t.end(),
+            _ => None,
         };
         let until = Instant::now() + 2 * self.call_timeout;
         let mut wait = Duration::from_millis(10);
@@ -388,7 +416,13 @@ impl KvNode {
                         Err(Sent::Maybe) => return Reply::Unknown,
                     }
                 }
-                Answer::Elsewhere(_) => {}
+                Answer::Elsewhere(_) => {
+                    if let (Some(end), Op::Txn(t)) = (span_end, &raft)
+                        && !fits(self.host.range_end(t.key()).as_deref(), end)
+                    {
+                        return Reply::Moved;
+                    }
+                }
             }
             if Instant::now() + wait > until {
                 return Reply::Unavailable;
@@ -427,6 +461,16 @@ impl KvNode {
             Err(_) if matches!(op, WireOp::Get { .. }) => Err(Sent::No),
             Err(_) => Err(Sent::Maybe),
         }
+    }
+}
+
+/// Whether a span ending at `end` (`None`: the last key) fits a range
+/// ending at `range` (`None`: the last).
+fn fits(range: Option<&[u8]>, end: Option<&[u8]>) -> bool {
+    match (range, end) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(r), Some(e)) => e <= r,
     }
 }
 

@@ -929,11 +929,14 @@ pub mod cluster {
 /// The replicated key-value store's calls (version 16, nucleus PLAN.md
 /// §M20): an `M` holds the hops it has taken (`u8`: a server not serving
 /// the key forwards it to one that may, at most a few times), the op
-/// (`u8`: 1 get, 2 put, 3 delete, 4 compare-and-set) and its fields — a
-/// key, a value, an optional value as `u8` 0, or 1 and the bytes.  The
-/// `m` answer: `u8` 0 and what the key held (optional), 1 (the outcome is
-/// not known: it may have taken effect), or 2 (not served now: no range's
-/// leader reached; ask again).
+/// (`u8`: 1 get, 2 put, 3 delete, 4 compare-and-set, 5 a transaction's
+/// command — its bytes as the cluster encodes them, §M21) and its
+/// fields — a key, a value, an optional value as `u8` 0, or 1 and the
+/// bytes.  The `m` answer: `u8` 0 and what the key held (optional; a
+/// transaction's command: its result's bytes), 1 (the outcome is not
+/// known: it may have taken effect), 2 (not served now: no range's
+/// leader reached; ask again), or 3 (a transaction's command over keys no
+/// longer of one range: cut it again).
 pub mod kv {
     use super::{Malformed, Reader, put};
 
@@ -967,6 +970,12 @@ pub mod kv {
             #[allow(missing_docs)]
             to: Option<Vec<u8>>,
         },
+        /// A transaction's command on a range (nucleus PLAN.md §M21 T7),
+        /// as the cluster encodes it.
+        Txn {
+            #[allow(missing_docs)]
+            op: Vec<u8>,
+        },
     }
 
     /// An answer.
@@ -978,6 +987,9 @@ pub mod kv {
         Unknown,
         /// Not served now (no leader reached): it did not take effect.
         Unavailable,
+        /// A transaction's command over keys no longer of one range: it
+        /// did not take effect.
+        Moved,
     }
 
     fn opt(out: &mut Vec<u8>, v: Option<&[u8]>) {
@@ -1021,6 +1033,10 @@ pub mod kv {
                 opt(&mut out, from.as_deref());
                 opt(&mut out, to.as_deref());
             }
+            Op::Txn { op } => {
+                out.push(5);
+                put::bytes(&mut out, op);
+            }
         }
         out
     }
@@ -1045,6 +1061,9 @@ pub mod kv {
                 from: read_opt(&mut r)?,
                 to: read_opt(&mut r)?,
             },
+            5 => Op::Txn {
+                op: r.bytes()?.to_vec(),
+            },
             _ => return Err(Malformed("an unknown key-value op")),
         };
         if !r.is_empty() {
@@ -1063,6 +1082,7 @@ pub mod kv {
             }
             Reply::Unknown => out.push(1),
             Reply::Unavailable => out.push(2),
+            Reply::Moved => out.push(3),
         }
         out
     }
@@ -1074,6 +1094,7 @@ pub mod kv {
             0 => Reply::Done(read_opt(&mut r)?),
             1 => Reply::Unknown,
             2 => Reply::Unavailable,
+            3 => Reply::Moved,
             _ => return Err(Malformed("an unknown key-value answer")),
         };
         if !r.is_empty() {
@@ -1105,6 +1126,9 @@ pub mod kv {
                     from: Some(Vec::new()),
                     to: None,
                 },
+                Op::Txn {
+                    op: b"\x01op".to_vec(),
+                },
             ] {
                 let b = encode(&op, 2);
                 assert_eq!(decode(&b).unwrap(), (op, 2));
@@ -1120,6 +1144,7 @@ pub mod kv {
                 Reply::Done(Some(b"v".to_vec())),
                 Reply::Unknown,
                 Reply::Unavailable,
+                Reply::Moved,
             ] {
                 let b = reply_body(&r);
                 assert_eq!(read_reply(&b).unwrap(), r);

@@ -2709,7 +2709,9 @@ driver).
 
 **The replicated key-value store.**  `M` (version 16): get, put,
 delete, compare-and-set on a key from `01` (below are the cluster's
-own); a superuser for now.  Any server takes a call: it runs it if it
+own), and a transaction's command (§M21: its bytes as the cluster
+encodes them; answered *moved* when its span is no longer one range's);
+a superuser for now.  Any server takes a call: it runs it if it
 leads the key's range, else forwards it to the leader it knows or a
 voter from the directory (at most 3 hops), asking again while no leader
 is known; the answer is the value, *unknown* (no answer in time, or the
@@ -2849,8 +2851,16 @@ seeing what the replay holds — a scan's keys exactly the replay's —
 strictly in real time's order with the oracle, and with no stale read
 with hybrid clocks.
 
-**Not yet:** rebalancing ranges over nodes that joined (§M23); SQL on
-the cluster (§M21 T7).
+**SQL on the cluster** (`nucleus_server::clusterkv`, §M21 T7).  `nucleus
+server <dir> --join … --cluster-sql <host:port>` serves SQL there on the
+cluster's ranges: every transaction a coordinator's (above), the
+catalog and the tables under `01` in ranges spread over the nodes, so
+a table made through one server is there through every other.  The
+node's own port (`--listen`) keeps its logins on the server's own
+store: the nodes' traffic never waits for the cluster it carries.
+Not yet served there: snapshots at a timestamp (`AS OF`).
+
+**Not yet:** rebalancing ranges over nodes that joined (§M23).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it

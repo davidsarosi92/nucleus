@@ -117,7 +117,7 @@ usage:
                       [--replica-user <name>] [--replica-password <pw> (or
                       NUCLEUS_REPLICA_PASSWORD)]]
                      [--join <host:port>,…] [--locality k=v,…] [--advertise <host:port>]
-                     [--node-dead-after <s>]
+                     [--node-dead-after <s>] [--cluster-sql <host:port>]
                                     the server: the nucleus protocol (default
                                     127.0.0.1:20035), and with --pg-compat (the
                                     front end `pg`) also PostgreSQL's (default
@@ -267,7 +267,9 @@ usage:
                                     replaced once it is unheard for
                                     --node-dead-after (default 300; give
                                     every node the same: any may run the
-                                    driver)
+                                    driver); --cluster-sql serves SQL on
+                                    the cluster's ranges there, every
+                                    transaction across them (§M21)
   nucleus branch <dir> create <name> [--from <branch>] [--at <time> --history <duration>]
                  | list | drop <name> | reset <name>
                                     a local database's branches: a copy made in
