@@ -499,7 +499,7 @@ fn narrowed(fragment: &[u8], out: Vec<u8>) -> Vec<u8> {
             }) && cut + 1 < rows.len()
             {
                 rows.truncate(cut + 1);
-                resume = rows.last().map(|(k, _)| nucleus_raft::mvcc::after(k));
+                resume = rows.last().map(|(k, _)| nucleus_raft::mvcc::successor(k));
             }
             TxnOut::Scanned(Scan::Rows(rows, resume)).encode()
         }

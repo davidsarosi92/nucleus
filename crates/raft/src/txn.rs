@@ -439,7 +439,7 @@ impl<T: Transport> Txn<T> {
             // Where to go on: after the last row given, if some were left
             // out; where the read stopped, if before the span's end.
             let next = if more {
-                rows.last().map(|(k, _)| crate::mvcc::after(k))
+                rows.last().map(|(k, _)| crate::mvcc::successor(k))
             } else if stop.as_deref() != end {
                 stop
             } else {

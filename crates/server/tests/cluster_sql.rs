@@ -369,3 +369,35 @@ fn a_scans_conditions_run_on_the_ranges_as_on_one_server() {
     assert_eq!(int(&rows[0][0]), 9);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A transaction scanning more of its own writes than a page holds: the
+/// pages go on after the last row given, none read twice (found reading
+/// §M22 Q1: the coordinator went on from a stored key, not a client
+/// key).
+#[test]
+fn a_scan_over_more_own_writes_than_a_page() {
+    let root = temp("own-writes");
+    let (_nodes, ports) = servers(&root, "oracle");
+    let mut c = client(ports[0]);
+    run(&mut c, "CREATE TABLE w (id INT PRIMARY KEY, v INT)");
+    run(
+        &mut c,
+        "INSERT INTO w SELECT g, g FROM generate_series(1, 100) g",
+    );
+    c.execute("BEGIN", &[]).unwrap();
+    c.execute(
+        "INSERT INTO w SELECT g, g FROM generate_series(101, 1000) g",
+        &[],
+    )
+    .unwrap();
+    let rows = c.rows("SELECT count(*), sum(v) FROM w", &[]).unwrap();
+    assert_eq!((int(&rows[0][0]), int(&rows[0][1])), (1000, 500_500));
+    let rows = c
+        .rows("SELECT count(*) FROM w WHERE v % 2 = 0", &[])
+        .unwrap();
+    assert_eq!(int(&rows[0][0]), 500);
+    c.execute("COMMIT", &[]).unwrap();
+    let rows = c.rows("SELECT count(*), sum(v) FROM w", &[]).unwrap();
+    assert_eq!((int(&rows[0][0]), int(&rows[0][1])), (1000, 500_500));
+    let _ = std::fs::remove_dir_all(&root);
+}

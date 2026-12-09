@@ -93,9 +93,17 @@ fn record_key(anchor: &[u8], txn: TxnId) -> Vec<u8> {
     out
 }
 
-/// Past every entry of key `k`, before the next key's.
-pub fn after(k: &[u8]) -> Vec<u8> {
+/// Past every entry of key `k`, before the next key's (stored keys).
+pub(crate) fn after(k: &[u8]) -> Vec<u8> {
     kind_key(k, 0xff)
+}
+
+/// The first client key after `k`: where a scan goes on after a row.
+pub fn successor(k: &[u8]) -> Vec<u8> {
+    let mut next = Vec::with_capacity(k.len() + 1);
+    next.extend_from_slice(k);
+    next.push(0);
+    next
 }
 
 /// The client key an entry's stored key is of.
