@@ -409,7 +409,7 @@ fn kv_key(op: &nucleus_wire::kv::Op) -> std::borrow::Cow<'_, [u8]> {
         Op::Get { key } | Op::Put { key, .. } | Op::Delete { key } | Op::Cas { key, .. } => {
             key.as_slice().into()
         }
-        Op::Txn { op } => nucleus_raft::mvcc::TxnOp::from_bytes(op)
+        Op::Txn { op } | Op::TxnWhere { op, .. } => nucleus_raft::mvcc::TxnOp::from_bytes(op)
             .map(|o| o.key().to_vec())
             .unwrap_or_default()
             .into(),

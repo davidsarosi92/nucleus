@@ -306,7 +306,14 @@ fn what_a_query_costs_on_the_cluster() {
     drop(c);
     let mut c = client(ports[leader]);
     profile(&mut c, "before");
+    let before = nucleus_sql::fragment::counts();
     let spread = run(&mut c, 3);
+    let after = nucleus_sql::fragment::counts();
+    eprintln!(
+        "fragments: {} rows read on the ranges, {} kept",
+        after.0 - before.0,
+        after.1 - before.1
+    );
     profile(&mut c, "after");
     let mut other = client(ports[(leader + 1) % ports.len()]);
     let point = QUERIES

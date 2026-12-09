@@ -115,6 +115,19 @@ pub trait Transport {
             outs
         }
     }
+    /// A scan `op` with `fragment` (§M22 Q1): the layer above's, run by
+    /// the range on the rows it read before they are sent — some passed
+    /// over, others changed, as the fragment says; every row it would keep
+    /// comes.  By default the fragment is left out: every row comes, which
+    /// the layer above, checking each row it reads, takes as well.
+    fn call_where(
+        &self,
+        op: TxnOp,
+        fragment: &[u8],
+    ) -> impl Future<Output = Result<TxnOut, Fault>> {
+        let _ = fragment;
+        self.call(op)
+    }
     /// A test's fault (§M21 T6): whether this parallel commit's
     /// coordinator dies having sent its record and all its writes but
     /// one.  Never, but in the simulator.
@@ -151,6 +164,13 @@ macro_rules! delegate {
         }
         fn call_all(&self, ops: Vec<TxnOp>) -> impl Future<Output = Vec<Result<TxnOut, Fault>>> {
             (**self).call_all(ops)
+        }
+        fn call_where(
+            &self,
+            op: TxnOp,
+            fragment: &[u8],
+        ) -> impl Future<Output = Result<TxnOut, Fault>> {
+            (**self).call_where(op, fragment)
         }
         fn die(&self) -> bool {
             (**self).die()
@@ -333,6 +353,21 @@ impl<T: Transport> Txn<T> {
         end: Option<&[u8]>,
         max: usize,
     ) -> Result<(Vec<Row>, Option<Vec<u8>>), Error> {
+        self.scan_where(start, end, max, None).await
+    }
+
+    /// [`Txn::scan`], each range running `fragment` on the rows it read
+    /// ([`Transport::call_where`], §M22 Q1): the rows it keeps, perhaps
+    /// changed, and every row it would keep — `max` counting the rows the
+    /// ranges read, so fewer may come with a key to go on from.  Its own
+    /// writes come as written (the layer above checks them as every row).
+    pub async fn scan_where(
+        &mut self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        max: usize,
+        fragment: Option<&[u8]>,
+    ) -> Result<(Vec<Row>, Option<Vec<u8>>), Error> {
         let mine = self
             .writes
             .range(start.to_vec()..)
@@ -356,7 +391,14 @@ impl<T: Transport> Txn<T> {
                     max: left,
                 };
                 self.late()?;
-                match self.call(op).await {
+                let out = match fragment {
+                    Some(f) => {
+                        self.calls += 1;
+                        self.t.call_where(op, f).await
+                    }
+                    None => self.call(op).await,
+                };
+                match out {
                     Err(Fault::Moved) => continue,
                     Err(f) => return Err(fault(f)),
                     Ok(TxnOut::Scanned(Scan::Rows(got, resume))) => {

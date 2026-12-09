@@ -361,6 +361,7 @@ pub fn rows<'a>(
         validated: false,
         bounds: Vec::new(),
         dicts: Vec::new(),
+        fragment: None,
     })?;
     Ok(Box::new(rows.map(|r| {
         r.map(|(key, row)| (key[crate::catalog::INDEX_PREFIX_LEN..].to_vec(), row))

@@ -167,7 +167,14 @@ fn build_node<'a>(
                 }
                 _ => (filter, wanted),
             };
-            let rows = scan_some(table, access, ctx, outer, wanted.map(Vec::as_slice))?;
+            let rows = scan_where(
+                table,
+                access,
+                ctx,
+                outer,
+                wanted.map(Vec::as_slice),
+                filter.as_ref(),
+            )?;
             let rows: Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>>> = if keys.is_empty() {
                 Box::new(rows)
             } else {
@@ -1665,6 +1672,28 @@ pub fn scan<'a>(
     scan_some(table, access, ctx, outer, None)
 }
 
+/// [`scan_some`], the rows to be filtered by `filter` after: a store that
+/// runs a scan's fragment where its rows are kept ([`crate::fragment`])
+/// sends only those it may pass.
+fn scan_where<'a>(
+    table: &'a Table,
+    access: &'a Access,
+    ctx: &'a Ctx<'a>,
+    outer: Option<&'a Env<'a>>,
+    wanted: Option<&'a [bool]>,
+    filter: Option<&Expr>,
+) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
+    let Some((start, end, index)) = key_range(table, access, &env(&[], ctx, outer))? else {
+        return Ok(Box::new(std::iter::empty()));
+    };
+    let fragment = if index.is_none() && ctx.txn.takes_fragments() {
+        crate::fragment::of(table, wanted, &filter.into_iter().collect::<Vec<_>>(), ctx)
+    } else {
+        None
+    };
+    scan_range_where(table, start, end, index, ctx, wanted, fragment)
+}
+
 /// [`scan`], decoding only the columns `wanted` marks (the others NULL).
 pub fn scan_some<'a>(
     table: &'a Table,
@@ -1689,6 +1718,19 @@ fn scan_range<'a>(
     ctx: &'a Ctx<'a>,
     wanted: Option<&'a [bool]>,
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
+    scan_range_where(table, start, end, index, ctx, wanted, None)
+}
+
+/// [`scan_range`] with a scan's fragment for the primary index's rows.
+fn scan_range_where<'a>(
+    table: &'a Table,
+    start: Vec<u8>,
+    end: Option<Vec<u8>>,
+    index: Option<usize>,
+    ctx: &'a Ctx<'a>,
+    wanted: Option<&'a [bool]>,
+    fragment: Option<Vec<u8>>,
+) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
     let storage = crate::storage::of(table)?;
     if index.is_none() {
         let rows = storage.rows(crate::storage::Scan {
@@ -1700,6 +1742,7 @@ fn scan_range<'a>(
             validated: ctx.validated,
             bounds: Vec::new(),
             dicts: Vec::new(),
+            fragment,
         })?;
         return Ok(Box::new(rows.map(|r| {
             crate::budget::charge_scan()?;
@@ -1977,6 +2020,28 @@ impl<'a> Entries<'a> {
             pos: 0,
             done: false,
         })
+    }
+
+    /// [`Entries::over`], `fragment` run where the entries are kept if the
+    /// store does ([`nucleus_kv::KvTxn::scan_chunks_where`]).
+    pub fn over_where(
+        txn: &'a dyn nucleus_kv::KvTxn,
+        validated: bool,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        fragment: Option<&[u8]>,
+    ) -> Result<Self> {
+        if let Some(f) = fragment
+            && let Some(chunks) = txn.scan_chunks_where(start, end, validated, f)?
+        {
+            return Ok(Self {
+                chunks,
+                chunk: nucleus_kv::Chunk::new(),
+                pos: 0,
+                done: false,
+            });
+        }
+        Self::over(txn, validated, start, end)
     }
 
     /// Only how many entries there are wanted from here on: keys and

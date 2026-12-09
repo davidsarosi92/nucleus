@@ -364,6 +364,7 @@ fn subjects(txn: &dyn KvTxn, tables: &[Table], pepper: Option<&Key>) -> Result<S
             validated: false,
             bounds: Vec::new(),
             dicts: Vec::new(),
+            fragment: None,
         })? {
             let (key, row) = r?;
             let mut ids = Vec::new();

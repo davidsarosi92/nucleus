@@ -930,7 +930,9 @@ pub mod cluster {
 /// §M20): an `M` holds the hops it has taken (`u8`: a server not serving
 /// the key forwards it to one that may, at most a few times), the op
 /// (`u8`: 1 get, 2 put, 3 delete, 4 compare-and-set, 5 a transaction's
-/// command — its bytes as the cluster encodes them, §M21) and its
+/// command — its bytes as the cluster encodes them, §M21; 6 a
+/// transaction's scan with a fragment its range runs on the rows, §M22)
+/// and its
 /// fields — a key, a value, an optional value as `u8` 0, or 1 and the
 /// bytes.  The `m` answer: `u8` 0 and what the key held (optional; a
 /// transaction's command: its result's bytes), 1 (the outcome is not
@@ -975,6 +977,14 @@ pub mod kv {
         Txn {
             #[allow(missing_docs)]
             op: Vec<u8>,
+        },
+        /// A transaction's scan with a fragment the range's leader runs on
+        /// the rows it read before answering (nucleus PLAN.md §M22 Q1).
+        TxnWhere {
+            #[allow(missing_docs)]
+            op: Vec<u8>,
+            #[allow(missing_docs)]
+            fragment: Vec<u8>,
         },
     }
 
@@ -1037,6 +1047,11 @@ pub mod kv {
                 out.push(5);
                 put::bytes(&mut out, op);
             }
+            Op::TxnWhere { op, fragment } => {
+                out.push(6);
+                put::bytes(&mut out, op);
+                put::bytes(&mut out, fragment);
+            }
         }
         out
     }
@@ -1063,6 +1078,10 @@ pub mod kv {
             },
             5 => Op::Txn {
                 op: r.bytes()?.to_vec(),
+            },
+            6 => Op::TxnWhere {
+                op: r.bytes()?.to_vec(),
+                fragment: r.bytes()?.to_vec(),
             },
             _ => return Err(Malformed("an unknown key-value op")),
         };
@@ -1128,6 +1147,10 @@ pub mod kv {
                 },
                 Op::Txn {
                     op: b"\x01op".to_vec(),
+                },
+                Op::TxnWhere {
+                    op: b"\x01op".to_vec(),
+                    fragment: b"f".to_vec(),
                 },
             ] {
                 let b = encode(&op, 2);

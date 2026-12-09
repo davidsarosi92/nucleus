@@ -246,6 +246,7 @@ fn build_columns(kv: &Arc<dyn Kv>, name: &str) -> Result<()> {
                 validated: false,
                 bounds: Vec::new(),
                 dicts: Vec::new(),
+                fragment: None,
             })? {
                 rows.push(r?);
                 if rows.len() == SEGMENT_ROWS {

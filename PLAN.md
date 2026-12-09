@@ -19528,6 +19528,40 @@ killed, the driver killed, a node decommissioned and one lost for good
       ranges 472 → 265 ms; what is left is a round of consensus a page
       (#37) and every row carried to the gateway, which the fragments
       remove.
+      *Fragments* (2026-12-09): a scan of a row table's primary index
+      carries its conditions and its wanted columns
+      (`nucleus_sql::fragment`: a table's columns by position, constants
+      and resolved parameters, operators, `LIKE`, `IN`, `CASE`, arrays,
+      and built-in immutable functions by name — not an enum's column,
+      not a table whose stored rows are not its columns: one dropped or
+      added since, or changing its type).  `KvTxn::scan_chunks_where`
+      passes it to the store; the coordinator sends it with each range's
+      scan (`Transport::call_where`, the node protocol's op 6), and the
+      node answering runs it on the rows its range read, before they
+      are sent (`KvNode::call`), cutting its answer at about 1 MiB.
+      Running a fragment only narrows what is sent: it keeps every row
+      that could pass, and sends whole any row it cannot judge (a
+      condition that fails with an error, a value stored out of line).
+      The executor checks every row it reads, as before, so a store may
+      run a fragment in part or not at all and the answer is the same.
+      This also keeps the coordinator's own writes, merged after a
+      range answers, correct.  With a fragment a page asks the range
+      for four times the last page's rows, up to 262,144.
+      *Checked*: each condition kind against the same query over
+      `OFFSET 0`, an error raised the same, an enum's column and a
+      table with dropped and added columns (not sent), and a
+      transaction's own writes (`cluster_sql.rs`); a fragment cut
+      anywhere, or naming what a node lacks, keeps every row.
+      *Measured*: the fragments run — 1,008,004 rows read on the
+      ranges, 630,004 kept, for the bench's queries.  The time barely
+      moved (`count(*)` ~255 ms, 1 % ~270 ms): a range's scan costs
+      ~4 µs a row read, whatever it keeps, because the range's MVCC
+      scan seeks its store several times a row (#39), and every replica
+      applies it (#37).  Those two set the floor of every distributed
+      scan; fragments matter once they are fixed (F2's end).  Not yet:
+      every range of a span asked at once.  A node applies its ranges'
+      commands on one thread, so with one node leading them there is
+      nothing to gain until reads leave the log (#37).
     - **Q2** — partial aggregation (`count`, `sum`, `min`, `max`, `avg`
       and the other decomposable ones, `GROUP BY` per range), top-N,
       limit and `DISTINCT` pushed down; merged on the gateway.

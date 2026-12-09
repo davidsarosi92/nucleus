@@ -262,6 +262,7 @@ fn delta_items<'a>(
                     validated,
                     bounds: Vec::new(),
                     dicts: Vec::new(),
+                    fragment: None,
                 })?
                 .map(move |r| r.map(|(k, row)| (back(t, &k), Some(row)))),
         ),
@@ -1758,6 +1759,7 @@ impl<'a> Merged<'a> {
             validated,
             bounds,
             dicts,
+            fragment: _,
         } = scan;
         let segs = segments(txn, t, &start, end.as_deref())?
             .into_iter()
@@ -2324,6 +2326,7 @@ fn check_segments(
             validated: false,
             bounds: Vec::new(),
             dicts: Vec::new(),
+            fragment: None,
         },
         delta,
     )?

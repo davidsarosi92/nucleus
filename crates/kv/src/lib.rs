@@ -271,6 +271,11 @@ pub const CHUNK_BYTES: usize = 1 << 18;
 /// scan of its own gives.
 struct IterChunks<'a>(KvIter<'a>, Growing);
 
+/// A scan's iterator read as chunks ([`KvTxn::scan_chunks`]'s default).
+pub fn chunks_of<'a>(entries: KvIter<'a>) -> Box<dyn KvChunks + 'a> {
+    Box::new(IterChunks(entries, Growing::new()))
+}
+
 impl KvChunks for IterChunks<'_> {
     fn next_chunk(&mut self, out: &mut Chunk) -> Result<bool> {
         out.clear();
@@ -1133,6 +1138,30 @@ pub trait KvTxn: Send {
     /// default: no.
     fn reads_snapshot(&self) -> bool {
         false
+    }
+
+    /// Whether [`scan_chunks_where`](Self::scan_chunks_where) may narrow
+    /// here (worth a fragment's making).  The default: no.
+    fn takes_fragments(&self) -> bool {
+        false
+    }
+
+    /// [`scan_chunks`](Self::scan_chunks) (or `_validated`, as
+    /// `validated` says) with `fragment`, the layer above's, run where the
+    /// entries are kept (a cluster's ranges, PLAN.md §M22 Q1): some
+    /// entries passed over, others' values changed, as it says.  Every
+    /// entry the fragment would keep comes, and the layer above checks
+    /// every entry it reads, so it may be run in part or not at all.
+    /// `None`: not here (the caller scans).  The default: `None`.
+    fn scan_chunks_where<'a>(
+        &'a self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        validated: bool,
+        fragment: &[u8],
+    ) -> Result<Option<Box<dyn KvChunks + 'a>>> {
+        let _ = (start, end, validated, fragment);
+        Ok(None)
     }
 
     /// Whether this transaction reads the [watched](Kv::watch) keys as a

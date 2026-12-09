@@ -2891,6 +2891,26 @@ twice the last page's, up to 16,384 rows or about 1 MiB a page.  A
 point read through the cluster: 10.6 → 1.9 ms through a node not
 leading its range (`dist_query_bench`).
 
+**Scan fragments** (`nucleus_sql::fragment`, §M22 Q1).  A scan of a row
+table's primary index on a cluster carries a *fragment*: the scan's
+conditions and the columns it wants.  The node answering a range's scan
+runs it on the rows it read before they are sent: rows that fail a
+condition are passed over, and columns not wanted are left out.  A
+fragment carries what a node can run alone: columns by position,
+constants and the statement's parameters, operators, `LIKE`, `IN`,
+`CASE`, arrays, and built-in functions that always give the same result
+for the same arguments.  It never carries an enum's column, or the scan
+of a table whose stored rows differ from its columns (a column dropped
+or added since, or changing its type).
+
+A fragment only narrows.  It keeps every row that could pass, and sends
+whole a row it cannot judge (a condition that fails with an error, a
+value stored out of line).  The executor still checks every row it
+reads, so the answer is the same whether a store runs the fragment, runs
+part of it, or ignores it (`KvTxn::scan_chunks_where`; the node
+protocol's op 6).  A node cuts a narrowed answer at about 1 MiB, and the
+scan goes on after its last row.
+
 **Not yet:** rebalancing ranges over nodes that joined (§M23).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of

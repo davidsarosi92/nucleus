@@ -553,6 +553,7 @@ fn sample_table(txn: &dyn KvTxn, table: &Table, seed: u64) -> Result<Sample> {
             validated: false,
             bounds: Vec::new(),
             dicts: Vec::new(),
+            fragment: None,
         }
     }
     let workers = crate::budget::workers();

@@ -56,6 +56,10 @@ pub struct Scan<'a> {
     /// their dictionary ([`crate::vector::Vector::Dict`]: for a filter
     /// that tests the dictionary's entries); others always as text.
     pub dicts: Vec<usize>,
+    /// The scan's fragment ([`crate::fragment`]): run where the rows are
+    /// kept, if the store does (a cluster's ranges) — the rows are
+    /// filtered above it anyway.
+    pub fragment: Option<Vec<u8>>,
 }
 
 /// A range a column's values must lie in (`NULL` never does).
@@ -347,6 +351,7 @@ pub trait TableStorage: Send + Sync {
             validated: false,
             bounds: Vec::new(),
             dicts: Vec::new(),
+            fragment: None,
         };
         for r in self.rows(scan)? {
             match r {
@@ -658,11 +663,12 @@ impl TableStorage for RowStorage {
             .end
             .as_deref()
             .map_or(Bound::Unbounded, Bound::Excluded);
-        let mut entries = crate::exec::Entries::over(
+        let mut entries = crate::exec::Entries::over_where(
             scan.txn,
             scan.validated,
             Bound::Included(&scan.start),
             end,
+            scan.fragment.as_deref(),
         )?;
         let mut labels = Labels::default();
         let (txn, t, wanted) = (scan.txn, scan.table, scan.wanted);

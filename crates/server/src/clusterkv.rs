@@ -60,6 +60,12 @@ const PAGE_MAX: usize = 16_384;
 /// size a row.
 const PAGE_BYTES: usize = 1 << 20;
 
+/// The most rows a range reads for a page with a fragment (§M22 Q1),
+/// which grows four times a page: what crosses the network is what the
+/// fragment keeps — a node cuts its answer at about [`PAGE_BYTES`]
+/// ([`crate::kvnode`]) — so a page is bounded by its rounds, not its rows.
+const PAGE_MAX_WHERE: usize = 1 << 18;
+
 /// The most an oracle is asked again for a timestamp past a commit's.
 const WAIT_PAST: u32 = 1_000;
 
@@ -100,18 +106,21 @@ impl std::fmt::Debug for NodeTransport {
 
 impl NodeTransport {
     fn run(&self, op: &TxnOp) -> std::result::Result<TxnOut, Fault> {
-        match self.node.call(&WireOp::Txn { op: op.to_bytes() }, 0) {
-            Reply::Done(Some(b)) => TxnOut::decode(&b).ok_or(Fault::Unavailable),
-            Reply::Done(None) | Reply::Unavailable => Err(Fault::Unavailable),
-            Reply::Unknown => Err(Fault::Ambiguous),
-            Reply::Moved => Err(Fault::Moved),
-        }
+        reply(self.node.call(&WireOp::Txn { op: op.to_bytes() }, 0))
     }
 }
 
 impl Transport for NodeTransport {
     async fn call(&self, op: TxnOp) -> std::result::Result<TxnOut, Fault> {
         self.run(&op)
+    }
+
+    async fn call_where(&self, op: TxnOp, fragment: &[u8]) -> std::result::Result<TxnOut, Fault> {
+        let call = WireOp::TxnWhere {
+            op: op.to_bytes(),
+            fragment: fragment.to_vec(),
+        };
+        reply(self.node.call(&call, 0))
     }
 
     async fn call_all(&self, ops: Vec<TxnOp>) -> Vec<std::result::Result<TxnOut, Fault>> {
@@ -173,6 +182,39 @@ impl Transport for NodeTransport {
             Some(Source::Hlc { max_offset }) => max_offset,
             _ => 0,
         }
+    }
+}
+
+/// A span of the SQL layer's keys as the cluster's: under its prefix.
+fn span(start: Bound<&[u8]>, end: Bound<&[u8]>) -> (Vec<u8>, Vec<u8>) {
+    let from = match start {
+        Bound::Included(s) => prefixed(s),
+        Bound::Excluded(s) => {
+            let mut k = prefixed(s);
+            k.push(0);
+            k
+        }
+        Bound::Unbounded => vec![PREFIX],
+    };
+    let to = match end {
+        Bound::Excluded(e) => prefixed(e),
+        Bound::Included(e) => {
+            let mut k = prefixed(e);
+            k.push(0);
+            k
+        }
+        Bound::Unbounded => vec![PREFIX + 1],
+    };
+    (from, to)
+}
+
+/// A node's answer to a transaction's command.
+fn reply(r: Reply) -> std::result::Result<TxnOut, Fault> {
+    match r {
+        Reply::Done(Some(b)) => TxnOut::decode(&b).ok_or(Fault::Unavailable),
+        Reply::Done(None) | Reply::Unavailable => Err(Fault::Unavailable),
+        Reply::Unknown => Err(Fault::Ambiguous),
+        Reply::Moved => Err(Fault::Moved),
     }
 }
 
@@ -294,6 +336,8 @@ struct Pages<'a> {
     rows: VecDeque<(Vec<u8>, Vec<u8>)>,
     /// Rows the next page asks for.
     page: usize,
+    /// The scan's fragment, run by each range on its rows (§M22 Q1).
+    fragment: Option<Vec<u8>>,
 }
 
 impl Iterator for Pages<'_> {
@@ -307,14 +351,21 @@ impl Iterator for Pages<'_> {
             let start = self.next.take()?;
             let end = self.end.clone();
             let page = self.page;
-            let got = self
-                .txn
-                .with(&start, async |t| t.scan(&start, Some(&end), page).await);
+            let fragment = self.fragment.as_deref();
+            let got = self.txn.with(&start, async |t| {
+                t.scan_where(&start, Some(&end), page, fragment).await
+            });
             match got {
                 Ok((rows, next)) => {
                     let bytes: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
-                    let fit = PAGE_BYTES / (bytes / rows.len().max(1)).max(1);
-                    self.page = (page * 2).min(fit).clamp(PAGE, PAGE_MAX);
+                    self.page = if self.fragment.is_some() {
+                        // Bytes kept for the rows read: what fits.
+                        let fit = PAGE_BYTES.saturating_mul(page) / bytes.max(1);
+                        (page * 4).min(fit).clamp(PAGE, PAGE_MAX_WHERE)
+                    } else {
+                        let fit = PAGE_BYTES / (bytes / rows.len().max(1)).max(1);
+                        (page * 2).min(fit).clamp(PAGE, PAGE_MAX)
+                    };
                     self.rows.extend(rows);
                     self.next = next;
                 }
@@ -335,31 +386,38 @@ impl KvTxn for ClusterTxn {
     }
 
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
-        let from = match start {
-            Bound::Included(s) => prefixed(s),
-            Bound::Excluded(s) => {
-                let mut k = prefixed(s);
-                k.push(0);
-                k
-            }
-            Bound::Unbounded => vec![PREFIX],
-        };
-        let to = match end {
-            Bound::Excluded(e) => prefixed(e),
-            Bound::Included(e) => {
-                let mut k = prefixed(e);
-                k.push(0);
-                k
-            }
-            Bound::Unbounded => vec![PREFIX + 1],
-        };
+        let (from, to) = span(start, end);
         Ok(Box::new(Pages {
             txn: self,
             next: (from < to).then_some(from),
             end: to,
             rows: VecDeque::new(),
             page: PAGE,
+            fragment: None,
         }))
+    }
+
+    fn takes_fragments(&self) -> bool {
+        true
+    }
+
+    // (Every read is serializable here: `validated` already.)
+    fn scan_chunks_where<'a>(
+        &'a self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        _validated: bool,
+        fragment: &[u8],
+    ) -> Result<Option<Box<dyn nucleus_kv::KvChunks + 'a>>> {
+        let (from, to) = span(start, end);
+        Ok(Some(nucleus_kv::chunks_of(Box::new(Pages {
+            txn: self,
+            next: (from < to).then_some(from),
+            end: to,
+            rows: VecDeque::new(),
+            page: PAGE,
+            fragment: Some(fragment.to_vec()),
+        }))))
     }
 
     // (Every read is serializable here: validated already.)

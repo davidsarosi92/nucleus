@@ -317,6 +317,7 @@ fn backfill(
                 validated: true,
                 bounds: Vec::new(),
                 dicts: Vec::new(),
+                fragment: None,
             })?;
             for r in rows.take(size) {
                 let (key, row) = r?;

@@ -674,6 +674,7 @@ fn a_column_sample_takes_what_the_rows_give() {
             validated: false,
             bounds: Vec::new(),
             dicts: Vec::new(),
+            fragment: None,
         }
     };
     // Its own sample (segments decoded only when a row of theirs is taken)

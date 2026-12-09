@@ -178,6 +178,7 @@ fn a_module_s_storage_holds_tables() {
                     validated: false,
                     bounds: Vec::new(),
                     dicts: Vec::new(),
+                    fragment: None,
                 },
                 &mut sample,
             )

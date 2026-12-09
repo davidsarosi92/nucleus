@@ -2129,11 +2129,12 @@ impl<'a> RowBatches<'a> {
             .end
             .as_deref()
             .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-        let mut entries = Entries::over(
+        let mut entries = Entries::over_where(
             scan.txn,
             scan.validated,
             std::ops::Bound::Included(&scan.start),
             end,
+            scan.fragment.as_deref(),
         )?;
         let wanted = scan.wanted;
         if wanted.is_some_and(|w| !w.contains(&true)) {
@@ -3067,6 +3068,24 @@ impl<'a> Pipeline<'a> {
             Some(r) => Some(r),
             None => crate::exec::key_range(table, access, &cx.env(&[]))?,
         };
+        // The filters on the scan's own columns (those before the first
+        // step that changes its rows), for a store that runs them where
+        // the rows are kept (§M22 Q1).
+        let fragment = match &range {
+            Some((_, _, None)) if ctx.txn.takes_fragments() => {
+                let filters: Vec<&Expr> = steps
+                    .iter()
+                    .map_while(|(s, _)| match s {
+                        Step::Filter(p) => Some(Some(*p)),
+                        Step::Keys(_) => Some(None),
+                        Step::Project(_) | Step::Probe(_) | Step::Lookup(_) => None,
+                    })
+                    .flatten()
+                    .collect();
+                crate::fragment::of(table, wanted.map(Vec::as_slice), &filters, ctx)
+            }
+            _ => None,
+        };
         let source = match range {
             None => None,
             Some((start, end, _)) => {
@@ -3079,6 +3098,7 @@ impl<'a> Pipeline<'a> {
                     validated: ctx.validated,
                     bounds: scan_bounds(&steps, ctx),
                     dicts: dict.as_ref().map(DictFilter::columns).unwrap_or_default(),
+                    fragment,
                 })?)
             }
         };

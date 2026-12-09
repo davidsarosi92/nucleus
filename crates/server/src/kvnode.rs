@@ -382,6 +382,9 @@ impl KvNode {
     /// range, else forwarded (`hops` taken so far) where it is led —
     /// asked again while no leader is known, for a while.
     pub fn call(&self, op: &WireOp, hops: u8) -> Reply {
+        // A scan's fragment (§M22 Q1): run on its rows where the range
+        // answers, before they are sent.
+        let mut fragment = None;
         let raft = match op.clone() {
             WireOp::Get { key } => Op::Get { key },
             WireOp::Put { key, value } => Op::Put { key, value },
@@ -390,6 +393,13 @@ impl KvNode {
             WireOp::Txn { op } => match TxnOp::from_bytes(&op) {
                 Some(op) => Op::Txn(op),
                 None => return Reply::Unavailable,
+            },
+            WireOp::TxnWhere { op, fragment: f } => match TxnOp::from_bytes(&op) {
+                Some(op @ TxnOp::Scan { .. }) => {
+                    fragment = Some(f);
+                    Op::Txn(op)
+                }
+                _ => return Reply::Unavailable,
             },
         };
         // A transaction's command over a span: told so when the span is
@@ -402,7 +412,12 @@ impl KvNode {
         let mut wait = Duration::from_millis(10);
         loop {
             match self.host.call(raft.clone()) {
-                Answer::Done(out) => return Reply::Done(out),
+                Answer::Done(out) => {
+                    return Reply::Done(match (&fragment, out) {
+                        (Some(f), Some(out)) => Some(narrowed(f, out)),
+                        (_, out) => out,
+                    });
+                }
                 Answer::Unknown => return Reply::Unknown,
                 Answer::Stopped => return Reply::Unavailable,
                 Answer::Elsewhere(Some((n, address)))
@@ -461,6 +476,34 @@ impl KvNode {
             Err(_) if matches!(op, WireOp::Get { .. }) => Err(Sent::No),
             Err(_) => Err(Sent::Maybe),
         }
+    }
+}
+
+/// About the most bytes an answer narrowed by a fragment carries: cut
+/// there, the scan goes on after its last row.
+const NARROWED_BYTES: usize = 1 << 20;
+
+/// A scan's answer `out` with `fragment` run on its rows (§M22 Q1): the
+/// rows the fragment keeps, as it gives them — the layer above's keys
+/// under the cluster's prefix byte, which the fragment never sees — up to
+/// about [`NARROWED_BYTES`], the scan to go on after the last row given.
+fn narrowed(fragment: &[u8], out: Vec<u8>) -> Vec<u8> {
+    use nucleus_raft::mvcc::{Scan, TxnOut};
+    match TxnOut::decode(&out) {
+        Some(TxnOut::Scanned(Scan::Rows(rows, mut resume))) => {
+            let mut rows = nucleus_sql::fragment::run(fragment, rows);
+            let mut bytes = 0;
+            if let Some(cut) = rows.iter().position(|(k, v)| {
+                bytes += k.len() + v.len();
+                bytes > NARROWED_BYTES
+            }) && cut + 1 < rows.len()
+            {
+                rows.truncate(cut + 1);
+                resume = rows.last().map(|(k, _)| nucleus_raft::mvcc::after(k));
+            }
+            TxnOut::Scanned(Scan::Rows(rows, resume)).encode()
+        }
+        _ => out,
     }
 }
 

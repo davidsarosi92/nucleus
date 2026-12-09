@@ -254,3 +254,118 @@ fn a_catalog_change_is_seen_through_every_server() {
     assert_eq!((rows.len(), rows[0].len()), (1, 4), "the table made again");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A scan's conditions run on the ranges (§M22 Q1) answer as the executor
+/// alone does: each query against the same query over a subquery the
+/// conditions cannot reach (`OFFSET 0`) — constants and parameters,
+/// operators, `LIKE`, `IN`, `CASE`, built-in functions, `NULL`s, an error
+/// raised the same, an enum's column (not sent), a transaction's own
+/// writes, and a table whose columns were dropped and added (not sent).
+#[test]
+fn a_scans_conditions_run_on_the_ranges_as_on_one_server() {
+    let root = temp("fragments");
+    let (_nodes, ports) = servers(&root, "oracle");
+    let mut c = client(ports[0]);
+    run(&mut c, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    run(
+        &mut c,
+        "CREATE TABLE f (id INT PRIMARY KEY, i INT, t TEXT, r REAL, b BOOL, m mood, pad TEXT)",
+    );
+    run(
+        &mut c,
+        "INSERT INTO f SELECT g, CASE WHEN g % 17 = 0 THEN NULL ELSE g END, \
+         CASE WHEN g % 13 = 0 THEN NULL ELSE 'x' || g END, g * 0.75, g % 2 = 0, \
+         (ARRAY['sad', 'ok', 'happy'])[g % 3 + 1]::mood, repeat('p', 50) \
+         FROM generate_series(1, 500) g",
+    );
+    run(&mut c, "CREATE TABLE g (id INT PRIMARY KEY, x INT, v INT)");
+    run(
+        &mut c,
+        "INSERT INTO g SELECT g, g, g % 7 FROM generate_series(1, 200) g",
+    );
+    run(&mut c, "ALTER TABLE g DROP COLUMN x");
+    run(&mut c, "ALTER TABLE g ADD COLUMN y INT DEFAULT 5");
+    let same = |c: &mut nucleus_client::Client,
+                select: &str,
+                table: &str,
+                cond: &str,
+                params: &[Value]| {
+        let direct = format!("{select} FROM {table} WHERE {cond}");
+        let apart = format!("{select} FROM (SELECT * FROM {table} OFFSET 0) s WHERE {cond}");
+        let a = c.rows(&direct, params).map_err(|e| e.to_string());
+        let b = c.rows(&apart, params).map_err(|e| e.to_string());
+        match (&a, &b) {
+            (Ok(x), Ok(y)) => assert_eq!(format!("{x:?}"), format!("{y:?}"), "{direct}"),
+            (Err(_), Err(_)) => {}
+            _ => panic!("{direct}: {a:?} against {b:?}"),
+        }
+        a.is_ok()
+    };
+    let before = nucleus_sql::fragment::counts();
+    for (select, cond) in [
+        ("SELECT id", "i < 100 ORDER BY id"),
+        ("SELECT id, t", "t LIKE 'x1%' ORDER BY id"),
+        ("SELECT count(*)", "i IN (1, 2, 3, 500) OR t IS NULL"),
+        (
+            "SELECT id",
+            "CASE WHEN b THEN i ELSE -i END > 400 ORDER BY id",
+        ),
+        (
+            "SELECT id",
+            "lower(upper(t)) = 'x12' OR length(t) = 2 ORDER BY id",
+        ),
+        (
+            "SELECT id, r",
+            "abs(i - 250) < 3 AND r * 2 > 300.5 ORDER BY id",
+        ),
+        ("SELECT id", "i IS NULL AND NOT b ORDER BY id"),
+        ("SELECT sum(i)", "m = 'happy'"),
+        ("SELECT count(*)", "m = 'happy' AND i > 250"),
+        ("SELECT id", "t ~ '^x4[0-9]$' ORDER BY id"),
+    ] {
+        assert!(same(&mut c, select, "f", cond, &[]), "{select} … {cond}");
+    }
+    assert!(same(
+        &mut c,
+        "SELECT id",
+        "f",
+        "i = $1 OR t = $2 ORDER BY id",
+        &[Value::Int(7), Value::Text("x9".into())]
+    ));
+    // An error the same, wherever the condition runs.
+    assert!(!same(&mut c, "SELECT id", "f", "100 / (i - 250) > 1", &[]));
+    // A table whose stored rows are not its columns': read as before.
+    assert!(same(
+        &mut c,
+        "SELECT id, y",
+        "g",
+        "y = 5 AND v = 3 ORDER BY id",
+        &[]
+    ));
+    let after = nucleus_sql::fragment::counts();
+    assert!(
+        after.0 > before.0 && after.1 < after.0 - before.0 + before.1,
+        "the ranges ran the conditions: {before:?} → {after:?}"
+    );
+    // A transaction's own writes among the rows the ranges narrowed.
+    c.execute("BEGIN", &[]).unwrap();
+    c.execute("UPDATE f SET i = 1000 WHERE id = 3", &[])
+        .unwrap();
+    c.execute("DELETE FROM f WHERE id = 5", &[]).unwrap();
+    c.execute("INSERT INTO f (id, i, t) VALUES (900, 1000, 'new')", &[])
+        .unwrap();
+    let rows = c
+        .rows("SELECT id FROM f WHERE i = 1000 ORDER BY id", &[])
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|r| int(&r[0])).collect::<Vec<_>>(),
+        [3, 900]
+    );
+    let rows = c.rows("SELECT count(*) FROM f WHERE i < 10", &[]).unwrap();
+    // 1…9 but the 3 now 1,000 and the 5 deleted.
+    assert_eq!(int(&rows[0][0]), 7);
+    c.execute("ROLLBACK", &[]).unwrap();
+    let rows = c.rows("SELECT count(*) FROM f WHERE i < 10", &[]).unwrap();
+    assert_eq!(int(&rows[0][0]), 9);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -54,6 +54,7 @@ pub mod ext;
 pub mod fasthash;
 pub mod fk;
 pub mod forget;
+pub mod fragment;
 pub mod fsum;
 pub mod graphs;
 mod grouping_sets;

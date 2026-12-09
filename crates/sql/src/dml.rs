@@ -3149,6 +3149,7 @@ pub fn backfill_index(txn: &mut dyn KvTxn, reg: &Registry, table: &Table, i: usi
             validated: false,
             bounds: Vec::new(),
             dicts: Vec::new(),
+            fragment: None,
         })? {
             let (key, row) = r?;
             uncharged += 1;
@@ -3249,6 +3250,7 @@ pub fn rewrite_keys(txn: &mut dyn KvTxn, reg: &Registry, table: &Table) -> Resul
         validated: false,
         bounds: Vec::new(),
         dicts: Vec::new(),
+        fragment: None,
     })? {
         let (k, row) = r?;
         rows.push(exec::keyed(k, row))?;

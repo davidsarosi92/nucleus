@@ -94,7 +94,7 @@ fn record_key(anchor: &[u8], txn: TxnId) -> Vec<u8> {
 }
 
 /// Past every entry of key `k`, before the next key's.
-pub(crate) fn after(k: &[u8]) -> Vec<u8> {
+pub fn after(k: &[u8]) -> Vec<u8> {
     kind_key(k, 0xff)
 }
 
