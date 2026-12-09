@@ -2966,6 +2966,18 @@ sealed table's lookups read as before: a destroyed row's entries are
 passed over).  The row executor's lookup joins, an adaptive hash join's
 lookups among them, batch their left rows as the pipelines do.
 
+**A statement's ranges read together** (§M22).  A scan on a cluster cuts
+its span where its ranges end, as the routing has it, and reads several
+ranges' pieces at once (`Txn::scan_pieces`): one piece first, twice as
+many each round after (a scan stopped early reads little more than it
+gives), up to sixteen; an aggregate's all at once.  The rows come in key
+order.  A piece whose range moved or was cut is read as a scan of its
+own, after every other piece's reads are recorded, so a timestamp it
+moves refreshes them too.  While every read is applied by every replica
+on its node's one host thread (#37), the requests overlap their rounds
+of consensus, not the reading: a table on six ranges scans no faster
+than on one.
+
 **What the reader keeps** (§M22 Q2).  A `DISTINCT`, and a sort under a
 `LIMIT` (a top-N, the rows `OFFSET` skips counted), tell the scan below
 them what they keep of its rows; its fragment then carries that, with

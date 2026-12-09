@@ -348,7 +348,9 @@ enum Plan {
     Read(u64),
     Reads(Vec<u64>),
     Scan(u64, u64),
-    ScanWhere(u64, u64),
+    /// A scan of `[a, b)` with the fragment: by [`Txn::scan_where`], or
+    /// (`true`) a piece a slot read together ([`Txn::scan_pieces`], §M22).
+    ScanWhere(u64, u64, bool),
     /// Several spans `[a, b)` read at once ([`Txn::scan_many`], §M22).
     Scans(Vec<(u64, u64)>),
 }
@@ -395,7 +397,37 @@ async fn run(txn: &mut Txn<&SimTransport>, plan: &[Plan]) -> Result<Vec<Mop>, Er
                     mops.push(Mop::Scan(a, b, rows));
                 }
             }
-            Plan::ScanWhere(a, b) => {
+            Plan::ScanWhere(a, b, true) => {
+                // A piece a slot, read on together until each is through;
+                // a few rows a page, so pieces go on.
+                let ends: Vec<Vec<u8>> = (a..b).map(|s| crate::range::key(s + 1)).collect();
+                let mut at: Vec<Option<Vec<u8>>> =
+                    (a..b).map(|s| Some(crate::range::key(s))).collect();
+                let mut found: Vec<Vec<(u64, Vec<u64>)>> = vec![Vec::new(); ends.len()];
+                loop {
+                    let live: Vec<usize> = (0..ends.len()).filter(|&i| at[i].is_some()).collect();
+                    if live.is_empty() {
+                        break;
+                    }
+                    let refs: Vec<(&[u8], &[u8])> = live
+                        .iter()
+                        .map(|&i| (at[i].as_deref().unwrap_or_default(), ends[i].as_slice()))
+                        .collect();
+                    let got = txn.scan_pieces(&refs, 3, Some(ODD)).await?;
+                    for (&i, (rows, next)) in live.iter().zip(got) {
+                        found[i].extend(
+                            rows.iter()
+                                .map(|(k, v)| {
+                                    (key_of(k).expect("a key of the workload's"), list(Some(v)))
+                                })
+                                .filter(|(_, l)| odd(l)),
+                        );
+                        at[i] = next;
+                    }
+                }
+                mops.push(Mop::ScanWhere(a, b, found.concat()));
+            }
+            Plan::ScanWhere(a, b, false) => {
                 // Page by page, as the executor reads them, every row
                 // checked again (its own writes come unnarrowed).
                 let end = crate::range::key(b);
@@ -453,7 +485,11 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
                             .collect(),
                     ),
                     8 => match t.below(2) {
-                        0 => Plan::ScanWhere(slot, (slot + 1 + t.below(4)).min(keys + 1)),
+                        0 => Plan::ScanWhere(
+                            slot,
+                            (slot + 1 + t.below(4)).min(keys + 1),
+                            t.below(2) == 0,
+                        ),
                         _ => Plan::Scans(
                             (0..1 + t.below(3))
                                 .map(|_| {

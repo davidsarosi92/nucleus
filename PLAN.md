@@ -316,7 +316,7 @@ are marked ✅.
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
 | | M21 | Distributed transactions (a timestamp oracle and HLC) | ✅ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅; T8 measured ✅ (2026-12-09) — ✅ |
-| | M22 | Distributed query execution | ◐ study and D30 proposed (2026-12-09): range fragments (scan, filter, projection, partial aggregation, top-N) on each range's leader, gateway-centric first, batched lookups and runtime filters for joins, the catalog cached; baseline measured (226–906× one server); steps Q0–Q4 to be agreed |
+| | M22 | Distributed query execution | ✅ study and D30 (2026-12-09); Q0 the bench and the catalog cached ✅; Q1 range fragments (scan, filter, projection) ✅; #39 one-pass range scans ✅; Q2 aggregates, DISTINCT, top-N on the ranges ✅; Q3 lookups batched by range (key, prefix, secondary index), runtime filters ✅; Q4 TPC-H on the cluster measured, a statement's ranges read together ✅ — faster as ranges spread waits for #37 — ✅ (2026-12-09) |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
 | **F4 — Above** | M24 | Federation / connectors | ⬜ |
@@ -19344,7 +19344,7 @@ killed, the driver killed, a node decommissioned and one lost for good
     reached, asking another voter — the directory names the new leader
     within ~1.3 s, so it would shorten that, not the stall.
 
-### §M22 — Distributed query execution ⬜
+### §M22 — Distributed query execution ✅
 
 - Push filters/projections down to ranges; distributed joins and aggregation.
 
@@ -19518,7 +19518,7 @@ killed, the driver killed, a node decommissioned and one lost for good
       *Checked*: the database's `statement_timeout` holds where the
       session set none — autocommit, another session, a block — until
       the session sets its own or it is reset (`tests/budget.rs`).
-    - **Q1** — range fragments: scan, filter, projection; the
+    - **Q1** ✅ — range fragments: scan, filter, projection; the
       expressions' wire form; the evaluator hook; every range of a span
       at once, paged; intents, uncertainty and ranges moving mid-scan;
       the simulator's fragments.
@@ -19571,7 +19571,7 @@ killed, the driver killed, a node decommissioned and one lost for good
       every range of a span asked at once.  A node applies its ranges'
       commands on one thread, so with one node leading them there is
       nothing to gain until reads leave the log (#37).
-    - **Q2** — partial aggregation (`count`, `sum`, `min`, `max`, `avg`
+    - **Q2** ✅ — partial aggregation (`count`, `sum`, `min`, `max`, `avg`
       and the other decomposable ones, `GROUP BY` per range), top-N,
       limit and `DISTINCT` pushed down; merged on the gateway.
       *Aggregation done (2026-12-09).*  An aggregating fragment
@@ -19615,7 +19615,7 @@ killed, the driver killed, a node decommissioned and one lost for good
       Measured: the ten largest values 91 → 77 ms, a column's distinct
       values 89 → 78 ms (400,000 rows read on the ranges, 720 sent);
       the floor, again, #37.
-    - **Q3** — joins: lookups batched by range and sent at once; runtime
+    - **Q3** ✅ — joins: lookups batched by range and sent at once; runtime
       filters (a key set or a Bloom filter) pushed into the big side's
       fragments.
       *Done (2026-12-09).*  Runtime filters: the key filters a hash
@@ -19670,7 +19670,7 @@ killed, the driver killed, a node decommissioned and one lost for good
       row dropped, the rows fetched in reverse), both caught.  TPC-H's
       Q8 332 → 31 ms, Q20 287 → 24 ms, Q22 183 → 19 ms, Q12 333 →
       137 ms, the geometric mean 92 → 70 ms.
-    - **Q4** — measured: the bench and TPC-H on the cluster against one
+    - **Q4** ✅ — measured: the bench and TPC-H on the cluster against one
       server; flows between nodes taken or not on those numbers.
       *Measured (2026-12-09).*  `bench/tpch_cluster.py` writes TPC-H's
       data, schema and queries for `dist_query_bench`'s
@@ -19703,6 +19703,37 @@ killed, the driver killed, a node decommissioned and one lost for good
     round for its row (the catalog's epoch aside; a round a read is
     #37's); the simulator's fragments under faults keep every answer
     serializable.
+  - *Then (the user's choice, 2026-12-09): a statement's ranges read
+    together, then closed.*  A scan's span is cut where its ranges end
+    and several ranges' pieces are read at once (`Txn::scan_pieces`,
+    `Transport::call_all_where`; the cluster's scan pages): one piece's
+    first, twice as many each round after (a scan stopped early reads
+    little more than it gives), all at once for an aggregate; each
+    piece's rows given in key order, its reads recorded before any
+    piece read again as a whole scan (a range moved or cut) — a
+    timestamp that one moves refreshes the others' too (found by a
+    mutant that seemed harmless: the gap was real, if rare).  Tested:
+    the cluster tests (mutants handing a round's rows to the wrong
+    pieces and dropping own writes caught); the simulator reads a
+    piece a slot together, a few rows a page (a mutant reversing a
+    round's answers caught on 3 of 12 seeds); thirty seeds and Elle on
+    318 histories pass.  Measured: TPC-H's geometric mean 70 → 60 ms
+    (the requests' rounds of consensus overlapped); the bench's scans
+    on six ranges no faster than on one (count(\*) 33 ms on one range,
+    58 ms on six).  Why: a node runs Raft and applies every committed
+    command — every read among them, every range's — on its one host
+    thread, and every replica applies every read (#37).  The parallel
+    requests are what reads served off the log would spread; until
+    then "faster as ranges spread over nodes" cannot hold, and it goes
+    with #37 to F2's end.
+  - **Closed** (2026-12-09): every query of the bench and of TPC-H
+    answers as one server does on three nodes (SF 0.01, seven ranges);
+    a scan, filter or aggregate is a request a range (Q1–Q2), a lookup
+    join's batch a request a range (Q3); a point read a timestamp and
+    one round; the simulator's fragments, multi-key reads, multi-span
+    reads and pieces under faults keep every answer serializable (Elle
+    agreeing); faster as ranges spread: not before #37 (above).  TPC-H
+    on the cluster: 191 → 60 ms (geometric mean; one server 1.4 ms).
 
 ### §M23 — Fault tolerance + testing ⬜
 

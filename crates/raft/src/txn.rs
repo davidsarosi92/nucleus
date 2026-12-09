@@ -132,6 +132,22 @@ pub trait Transport {
         let _ = fragment;
         self.call(op)
     }
+    /// Scans `ops` with `fragment` sent at once (§M22: a statement's
+    /// ranges read together): their results, in order.  By default one
+    /// after another.
+    fn call_all_where(
+        &self,
+        ops: Vec<TxnOp>,
+        fragment: &[u8],
+    ) -> impl Future<Output = Vec<Result<TxnOut, Fault>>> {
+        async move {
+            let mut outs = Vec::with_capacity(ops.len());
+            for op in ops {
+                outs.push(self.call_where(op, fragment).await);
+            }
+            outs
+        }
+    }
     /// A test's fault (§M21 T6): whether this parallel commit's
     /// coordinator dies having sent its record and all its writes but
     /// one.  Never, but in the simulator.
@@ -667,6 +683,128 @@ impl<T: Transport> Txn<T> {
             };
             return Ok((rows, next));
         }
+    }
+
+    /// [`Txn::scan_where`] over several pieces at once, each `[start,
+    /// end)` within one range as the routing has it (§M22: a statement's
+    /// ranges read together): each piece's rows, at most `max`, and where
+    /// it goes on (`None`: read to its end) — every piece's command sent
+    /// at once.  A piece whose range moved or was cut is read as
+    /// [`Txn::scan_where`] reads it.  A lock waited on, or an uncertain
+    /// read moving the transaction, and the round sent again.
+    pub async fn scan_pieces(
+        &mut self,
+        pieces: &[(&[u8], &[u8])],
+        max: usize,
+        fragment: Option<&[u8]>,
+    ) -> Result<Vec<(Vec<Row>, Option<Vec<u8>>)>, Error> {
+        // Its own deletes may hide some: read that many more.
+        let want: Vec<usize> = pieces
+            .iter()
+            .map(|(a, b)| {
+                let mine = self
+                    .writes
+                    .range(a.to_vec()..)
+                    .take_while(|(k, _)| k.as_slice() < *b)
+                    .count();
+                max.saturating_add(mine)
+            })
+            .collect();
+        let mut wait = WAIT;
+        let got = loop {
+            let ops: Vec<TxnOp> = pieces
+                .iter()
+                .zip(&want)
+                .map(|((a, b), &w)| TxnOp::Scan {
+                    start: a.to_vec(),
+                    end: Some(b.to_vec()),
+                    ts: self.ts,
+                    limit: self.limit,
+                    txn: Some(self.id),
+                    max: u32::try_from(w).unwrap_or(u32::MAX),
+                })
+                .collect();
+            self.late()?;
+            self.calls += ops.len() as u64;
+            let outs = match fragment {
+                Some(f) => self.t.call_all_where(ops, f).await,
+                None => self.t.call_all(ops).await,
+            };
+            let mut got: Vec<Option<(Vec<Row>, Option<Vec<u8>>)>> = Vec::with_capacity(outs.len());
+            let mut uncertain: Option<Hybrid> = None;
+            let mut locked: Option<(Vec<u8>, Intent)> = None;
+            for out in outs {
+                match out {
+                    // Read as one piece's scan below.
+                    Err(Fault::Moved) => got.push(None),
+                    Err(f) => return Err(fault(f)),
+                    Ok(TxnOut::Scanned(Scan::Rows(rows, resume))) => got.push(Some((rows, resume))),
+                    Ok(TxnOut::Scanned(Scan::Locked(k, i))) => {
+                        if locked.is_none() {
+                            locked = Some((k, i));
+                        }
+                        got.push(None);
+                    }
+                    Ok(TxnOut::Scanned(Scan::Uncertain(at))) => {
+                        uncertain = uncertain.max(Some(at));
+                        got.push(None);
+                    }
+                    Ok(_) => return Err(Error::Unavailable),
+                }
+            }
+            if let Some(at) = uncertain {
+                self.move_to(at).await?;
+                continue;
+            }
+            if let Some((k, i)) = locked {
+                self.conflict(&k, &i, &mut wait).await?;
+                continue;
+            }
+            break got;
+        };
+        // The pieces read first, their reads recorded, then those to read
+        // as one piece's scan: a timestamp that one moves refreshes the
+        // others' reads too.
+        let mut out: Vec<Option<(Vec<Row>, Option<Vec<u8>>)>> = Vec::with_capacity(pieces.len());
+        for ((a, b), g) in pieces.iter().zip(got) {
+            let Some((rows, resume)) = g else {
+                out.push(None);
+                continue;
+            };
+            // Where its read stopped: where the range would go on, or
+            // the piece's end.
+            let stop = resume.unwrap_or_else(|| b.to_vec());
+            self.reads.push((a.to_vec(), Some(stop.clone())));
+            let mut all: BTreeMap<Vec<u8>, Vec<u8>> = rows.into_iter().collect();
+            for (k, v) in self
+                .writes
+                .range(a.to_vec()..)
+                .take_while(|(k, _)| k.as_slice() < stop.as_slice())
+            {
+                match v {
+                    Some(v) => all.insert(k.clone(), v.clone()),
+                    None => all.remove(k),
+                };
+            }
+            let more = all.len() > max;
+            let rows: Vec<Row> = all.into_iter().take(max).collect();
+            let next = if more {
+                rows.last().map(|(k, _)| crate::mvcc::successor(k))
+            } else if stop.as_slice() != *b {
+                Some(stop)
+            } else {
+                None
+            };
+            out.push(Some((rows, next)));
+        }
+        let mut done = Vec::with_capacity(pieces.len());
+        for ((a, b), o) in pieces.iter().zip(out) {
+            done.push(match o {
+                Some(o) => o,
+                None => self.scan_where(a, Some(b), max, fragment).await?,
+            });
+        }
+        Ok(done)
     }
 
     /// Key `k` set to `v` (`None`: deleted), as of its commit.

@@ -123,6 +123,29 @@ impl Transport for NodeTransport {
         reply(self.node.call(&call, 0))
     }
 
+    async fn call_all_where(
+        &self,
+        ops: Vec<TxnOp>,
+        fragment: &[u8],
+    ) -> Vec<std::result::Result<TxnOut, Fault>> {
+        let run = |op: &TxnOp| {
+            let call = WireOp::TxnWhere {
+                op: op.to_bytes(),
+                fragment: fragment.to_vec(),
+            };
+            reply(self.node.call(&call, 0))
+        };
+        if ops.len() <= 1 {
+            return ops.iter().map(run).collect();
+        }
+        std::thread::scope(|s| {
+            let runs: Vec<_> = ops.iter().map(|op| s.spawn(|| run(op))).collect();
+            runs.into_iter()
+                .map(|h| h.join().unwrap_or(Err(Fault::Ambiguous)))
+                .collect()
+        })
+    }
+
     async fn call_all(&self, ops: Vec<TxnOp>) -> Vec<std::result::Result<TxnOut, Fault>> {
         if ops.len() <= 1 {
             return ops.iter().map(|op| self.run(op)).collect();
@@ -327,15 +350,22 @@ impl ClusterTxn {
     }
 }
 
-/// A scan's rows, a page at a time.
+/// A scan's rows, a page at a time: the span cut where its ranges end, as
+/// the routing has it, and several ranges' pieces read at once — one
+/// piece's first, twice as many each round after (a scan stopped early
+/// reads little more than it gives), all of them at once for an
+/// aggregate — their rows given in key order (§M22).
 struct Pages<'a> {
     txn: &'a ClusterTxn,
-    /// Where the next page starts (`None`: done).
-    next: Option<Vec<u8>>,
+    /// The pieces not read through, in key order.
+    pieces: VecDeque<Piece>,
+    /// Where the span not yet cut into pieces starts (`None`: all cut).
+    uncut: Option<Vec<u8>>,
     end: Vec<u8>,
-    rows: VecDeque<(Vec<u8>, Vec<u8>)>,
-    /// Rows the next page asks for.
+    /// Rows each piece's next page asks for.
     page: usize,
+    /// Pieces read at once in the next round.
+    width: usize,
     /// The scan's fragment, run by each range on its rows (§M22 Q1).
     fragment: Option<Vec<u8>>,
     /// Whether the fragment aggregates (§M22 Q2): then this transaction
@@ -343,55 +373,137 @@ struct Pages<'a> {
     aggregated: bool,
 }
 
+/// A piece of a scan's span within one range: where it goes on (`None`:
+/// read through), where it ends, and its rows read and not yet given.
+struct Piece {
+    next: Option<Vec<u8>>,
+    end: Vec<u8>,
+    rows: VecDeque<(Vec<u8>, Vec<u8>)>,
+}
+
+/// The most pieces a scan reads at once (each its page's rows held).
+const WIDTH_MAX: usize = 16;
+
+impl<'a> Pages<'a> {
+    fn new(
+        txn: &'a ClusterTxn,
+        from: Vec<u8>,
+        to: Vec<u8>,
+        page: usize,
+        fragment: Option<Vec<u8>>,
+        aggregated: bool,
+    ) -> Self {
+        Self {
+            txn,
+            pieces: VecDeque::new(),
+            uncut: (from < to).then_some(from),
+            end: to,
+            page,
+            width: if aggregated { WIDTH_MAX } else { 1 },
+            fragment,
+            aggregated,
+        }
+    }
+
+    /// The next round: pieces cut up to its width, each of those with no
+    /// rows left read on, at once.
+    fn round(&mut self) -> Result<()> {
+        while self.pieces.len() < self.width
+            && let Some(at) = self.uncut.take()
+        {
+            let end = match self.txn.t.bound(&at) {
+                Some(b) if b > at && b < self.end => b,
+                _ => self.end.clone(),
+            };
+            if end < self.end {
+                self.uncut = Some(end.clone());
+            }
+            self.pieces.push_back(Piece {
+                next: Some(at),
+                end,
+                rows: VecDeque::new(),
+            });
+        }
+        let read: Vec<usize> = (0..self.pieces.len().min(self.width))
+            .filter(|&i| self.pieces[i].rows.is_empty() && self.pieces[i].next.is_some())
+            .collect();
+        let spans: Vec<(Vec<u8>, Vec<u8>)> = read
+            .iter()
+            .map(|&i| {
+                let p = &self.pieces[i];
+                (p.next.clone().unwrap_or_default(), p.end.clone())
+            })
+            .collect();
+        let Some(first) = spans.first().map(|s| s.0.clone()) else {
+            return Ok(());
+        };
+        let (page, aggregated) = (self.page, self.aggregated);
+        let fragment = self.fragment.as_deref();
+        let got = self.txn.with(&first, async |t| {
+            if aggregated && spans.iter().any(|(a, b)| t.writes_in(a, Some(b))) {
+                return Ok(None);
+            }
+            let refs: Vec<(&[u8], &[u8])> = spans
+                .iter()
+                .map(|(a, b)| (a.as_slice(), b.as_slice()))
+                .collect();
+            t.scan_pieces(&refs, page, fragment).await.map(Some)
+        })?;
+        let Some(got) = got else {
+            return Err(Error::Storage(
+                "an aggregated scan's span written during it".into(),
+            ));
+        };
+        // The page after: from the largest answer's bytes.
+        let (mut bytes, mut count) = (0, 0);
+        for (&i, (rows, next)) in read.iter().zip(got) {
+            let b: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
+            if b >= bytes {
+                (bytes, count) = (b, rows.len());
+            }
+            let p = &mut self.pieces[i];
+            p.rows.extend(rows);
+            p.next = next;
+        }
+        self.page = if self.aggregated {
+            // A page's answer is its groups: as large as the ranges read
+            // at once.
+            PAGE_MAX_WHERE
+        } else if self.fragment.is_some() {
+            // Bytes kept for the rows read: what fits.
+            let fit = PAGE_BYTES.saturating_mul(page) / bytes.max(1);
+            (page * 4).min(fit).clamp(PAGE, PAGE_MAX_WHERE)
+        } else {
+            let fit = PAGE_BYTES / (bytes / count.max(1)).max(1);
+            (page * 2).min(fit).clamp(PAGE, PAGE_MAX)
+        };
+        self.width = (self.width * 2).min(WIDTH_MAX);
+        Ok(())
+    }
+}
+
 impl Iterator for Pages<'_> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some((k, v)) = self.rows.pop_front() {
-                return Some(Ok((k[1..].to_vec(), v)));
+            match self.pieces.front_mut() {
+                Some(p) => {
+                    if let Some((k, v)) = p.rows.pop_front() {
+                        return Some(Ok((k[1..].to_vec(), v)));
+                    }
+                    if p.next.is_none() {
+                        self.pieces.pop_front();
+                        continue;
+                    }
+                }
+                None if self.uncut.is_none() => return None,
+                None => {}
             }
-            let start = self.next.take()?;
-            let end = self.end.clone();
-            let page = self.page;
-            let fragment = self.fragment.as_deref();
-            let aggregated = self.aggregated;
-            let got = self.txn.with(&start, async |t| {
-                if aggregated && t.writes_in(&start, Some(&end)) {
-                    return Ok(None);
-                }
-                t.scan_where(&start, Some(&end), page, fragment)
-                    .await
-                    .map(Some)
-            });
-            let got = match got {
-                Ok(Some(got)) => Ok(got),
-                Ok(None) => {
-                    return Some(Err(Error::Storage(
-                        "an aggregated scan's span written during it".into(),
-                    )));
-                }
-                Err(e) => Err(e),
-            };
-            match got {
-                Ok((rows, next)) => {
-                    let bytes: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
-                    self.page = if self.aggregated {
-                        // A page's answer is its groups: as large as the
-                        // ranges read at once.
-                        PAGE_MAX_WHERE
-                    } else if self.fragment.is_some() {
-                        // Bytes kept for the rows read: what fits.
-                        let fit = PAGE_BYTES.saturating_mul(page) / bytes.max(1);
-                        (page * 4).min(fit).clamp(PAGE, PAGE_MAX_WHERE)
-                    } else {
-                        let fit = PAGE_BYTES / (bytes / rows.len().max(1)).max(1);
-                        (page * 2).min(fit).clamp(PAGE, PAGE_MAX)
-                    };
-                    self.rows.extend(rows);
-                    self.next = next;
-                }
-                Err(e) => return Some(Err(e)),
+            if let Err(e) = self.round() {
+                self.pieces.clear();
+                self.uncut = None;
+                return Some(Err(e));
             }
         }
     }
@@ -445,15 +557,7 @@ impl KvTxn for ClusterTxn {
 
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let (from, to) = span(start, end);
-        Ok(Box::new(Pages {
-            txn: self,
-            next: (from < to).then_some(from),
-            end: to,
-            rows: VecDeque::new(),
-            page: PAGE,
-            fragment: None,
-            aggregated: false,
-        }))
+        Ok(Box::new(Pages::new(self, from, to, PAGE, None, false)))
     }
 
     fn scan_aggregated<'a>(
@@ -466,15 +570,14 @@ impl KvTxn for ClusterTxn {
         if from < to && self.with(&from, async |t| Ok(t.writes_in(&from, Some(&to))))? {
             return Ok(None);
         }
-        Ok(Some(Box::new(Pages {
-            txn: self,
-            next: (from < to).then_some(from),
-            end: to,
-            rows: VecDeque::new(),
-            page: PAGE_MAX_WHERE,
-            fragment: Some(fragment.to_vec()),
-            aggregated: true,
-        })))
+        Ok(Some(Box::new(Pages::new(
+            self,
+            from,
+            to,
+            PAGE_MAX_WHERE,
+            Some(fragment.to_vec()),
+            true,
+        ))))
     }
 
     fn takes_fragments(&self) -> bool {
@@ -490,15 +593,14 @@ impl KvTxn for ClusterTxn {
         fragment: &[u8],
     ) -> Result<Option<Box<dyn nucleus_kv::KvChunks + 'a>>> {
         let (from, to) = span(start, end);
-        Ok(Some(nucleus_kv::chunks_of(Box::new(Pages {
-            txn: self,
-            next: (from < to).then_some(from),
-            end: to,
-            rows: VecDeque::new(),
-            page: PAGE,
-            fragment: Some(fragment.to_vec()),
-            aggregated: false,
-        }))))
+        Ok(Some(nucleus_kv::chunks_of(Box::new(Pages::new(
+            self,
+            from,
+            to,
+            PAGE,
+            Some(fragment.to_vec()),
+            false,
+        )))))
     }
 
     // (Every read is serializable here: validated already.)

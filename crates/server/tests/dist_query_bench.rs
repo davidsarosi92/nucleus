@@ -344,6 +344,8 @@ fn what_a_query_costs_on_the_cluster() {
     let s = Instant::now();
     load(&mut c, rows);
     eprintln!("cluster: {rows} rows loaded in {:?}", s.elapsed());
+    // The table on one range first: what its ranges' spreading gains.
+    let one_range = run(&mut c, 3);
     // Through the node leading the ranges (no command forwarded), as one
     // server is measured; a point read through another node besides.
     let leader = cut(&nodes);
@@ -376,13 +378,16 @@ fn what_a_query_costs_on_the_cluster() {
     forwarded.sort();
 
     eprintln!(
-        "{:<40} {:>12} {:>12} {:>8}",
-        "query", "one server", "cluster", "ratio"
+        "{:<40} {:>12} {:>12} {:>12} {:>8}",
+        "query", "one server", "one range", "cluster", "ratio"
     );
-    for (((what, _), (a, x)), (b, y)) in QUERIES.iter().zip(&alone).zip(&spread) {
+    for ((((what, _), (a, x)), (b, y)), (o, z)) in
+        QUERIES.iter().zip(&alone).zip(&spread).zip(&one_range)
+    {
         assert_eq!(x, y, "{what}: the answers differ");
+        assert_eq!(x, z, "{what}: the answers differ on one range");
         eprintln!(
-            "{what:<40} {a:>12.2?} {b:>12.2?} {:>7.1}×",
+            "{what:<40} {a:>12.2?} {o:>12.2?} {b:>12.2?} {:>7.1}×",
             b.as_secs_f64() / a.as_secs_f64()
         );
     }
