@@ -152,6 +152,8 @@ fn load(c: &mut nucleus_client::Client, rows: i64) {
         .collect();
     c.execute(&format!("INSERT INTO u VALUES {}", values.join(", ")), &[])
         .unwrap();
+    // The planner's statistics, as a loaded database has them.
+    c.execute("ANALYZE", &[]).unwrap();
 }
 
 /// The big table's keys cut into [`PARTS`] ranges, at keys read through
@@ -208,7 +210,7 @@ fn cut(nodes: &[Arc<KvNode>]) -> usize {
         .unwrap_or(0)
 }
 
-const QUERIES: [(&str, &str); 8] = [
+const QUERIES: [(&str, &str); 9] = [
     ("count(*)", "SELECT count(*) FROM t"),
     (
         "count, 1 % of the rows",
@@ -238,7 +240,25 @@ const QUERIES: [(&str, &str); 8] = [
         "a lookup join by the big table's key",
         "SELECT sum(t.v) FROM u JOIN t ON t.id = u.id",
     ),
+    (
+        "a join with a tenth of the small table",
+        "SELECT sum(t.v) FROM u JOIN t ON t.id = u.id WHERE u.g = 3",
+    ),
 ];
+
+/// `NUCLEUS_DQ_EXPLAIN=1`: each query's plan, on one server and on the
+/// cluster.
+fn explain(c: &mut nucleus_client::Client) {
+    if std::env::var_os("NUCLEUS_DQ_EXPLAIN").is_none() {
+        return;
+    }
+    for (what, q) in QUERIES {
+        eprintln!("{what}:");
+        for row in c.rows(&format!("EXPLAIN {q}"), &[]).unwrap() {
+            eprintln!("  {row:?}");
+        }
+    }
+}
 
 /// Each query run a few times: its median, and its answer.
 fn run(c: &mut nucleus_client::Client, runs: usize) -> Vec<(Duration, String)> {
@@ -300,6 +320,7 @@ fn what_a_query_costs_on_the_cluster() {
     let s = Instant::now();
     load(&mut c, rows);
     eprintln!("one server: {rows} rows loaded in {:?}", s.elapsed());
+    explain(&mut c);
     let alone = run(&mut c, 5);
     drop(c);
 
@@ -313,6 +334,7 @@ fn what_a_query_costs_on_the_cluster() {
     let leader = cut(&nodes);
     drop(c);
     let mut c = client(ports[leader]);
+    explain(&mut c);
     profile(&mut c, "before");
     let before = nucleus_sql::fragment::counts();
     let spread = run(&mut c, 3);

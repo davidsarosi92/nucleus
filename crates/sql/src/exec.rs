@@ -178,6 +178,7 @@ fn build_node<'a>(
                 outer,
                 wanted.map(Vec::as_slice),
                 filter.as_ref(),
+                &keys,
             )?;
             let rows: Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>>> = if keys.is_empty() {
                 Box::new(rows)
@@ -1704,6 +1705,7 @@ fn scan_where<'a>(
     outer: Option<&'a Env<'a>>,
     wanted: Option<&'a [bool]>,
     filter: Option<&Expr>,
+    keys: &[(usize, std::sync::Arc<crate::keyfilter::KeyFilter>)],
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
     let Some((start, end, index)) = key_range(table, access, &env(&[], ctx, outer))? else {
         return Ok(Box::new(std::iter::empty()));
@@ -1713,6 +1715,7 @@ fn scan_where<'a>(
             table,
             wanted,
             &filter.into_iter().collect::<Vec<_>>(),
+            keys,
             None,
             ctx,
         )
@@ -3261,6 +3264,13 @@ impl<'a> KeyLookup<'a> {
                 }
             }
         }
+        Self::ended(l, matched, spec, out);
+        Ok(None)
+    }
+
+    /// What left row `l` gives once its right rows are read: a semi or
+    /// anti join's row itself, or an outer join's padded row.
+    fn ended(l: Row, matched: bool, spec: &JoinSpec, out: &mut Vec<Row>) {
         match (spec.kind, matched) {
             (JoinType::Semi, true) => out.push(l),
             (JoinType::Anti, false) => out.push(l),
@@ -3268,7 +3278,64 @@ impl<'a> KeyLookup<'a> {
             (_, true) => {}
             (_, false) => out.extend(spec.unmatched(l)),
         }
-        Ok(None)
+    }
+
+    /// Whether it reads a left row's one right row by its whole primary
+    /// key.
+    pub(crate) fn reads_one(&self) -> bool {
+        self.get
+    }
+
+    /// [`join`](Self::join) for many left rows, a right side read by its
+    /// whole primary key: every row's read at once
+    /// ([`get_many`](crate::storage::TableStorage::get_many) — a cluster's
+    /// ranges each asked once, §M22 Q3), what each gives pushed in the
+    /// left rows' order.  A row whose read is the plan's goes to
+    /// `planned`.
+    fn join_many(
+        &self,
+        left: Vec<Row>,
+        spec: &JoinSpec,
+        out: &mut Vec<Row>,
+        planned: &mut dyn FnMut(Row, &mut Vec<Row>) -> Result<()>,
+    ) -> Result<()> {
+        let (ctx, outer) = (spec.ctx, spec.outer);
+        let keys = left
+            .iter()
+            .map(|l| self.key(l, ctx, outer))
+            .collect::<Result<Vec<_>>>()?;
+        let fetch: Vec<Vec<u8>> = keys.iter().filter_map(|k| k.clone().flatten()).collect();
+        let wanted = ctx
+            .needed
+            .get(&(self.scan as *const Plan as usize))
+            .map(Vec::as_slice);
+        let mut rows = Vec::with_capacity(fetch.len());
+        if !fetch.is_empty() {
+            if !self.read.load(std::sync::atomic::Ordering::Relaxed) {
+                self.read.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let mut labels = crate::enums::Labels::default();
+            self.storage
+                .get_many(ctx.txn, self.table, &fetch, wanted, &mut labels, &mut rows)?;
+        }
+        let mut rows = rows.into_iter();
+        for (l, key) in left.into_iter().zip(keys) {
+            let Some(key) = key else {
+                planned(l, out)?;
+                continue;
+            };
+            let mut matched = false;
+            if key.is_some()
+                && let Some(row) = rows.next().flatten()
+            {
+                crate::budget::charge_scan()?;
+                if let Some(r) = self.through(&l, row, ctx, outer)? {
+                    matched = self.matched(&l, r, spec, out)?;
+                }
+            }
+            Self::ended(l, matched, spec, out);
+        }
+        Ok(())
     }
 
     /// Whether right row `r` matches left row `l` by the join's condition
@@ -3486,6 +3553,37 @@ pub(crate) fn look_up_into<'a>(
         out.push(r?);
     }
     Ok(())
+}
+
+/// [`look_up_into`] for many left rows whose right row is read by its
+/// whole primary key: every row's read at once ([`KeyLookup::join_many`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn look_up_many<'a>(
+    left: Vec<Row>,
+    right: &Plan,
+    kind: JoinType,
+    on: Option<&'a Expr>,
+    algo: &'a JoinAlgo,
+    widths: (usize, usize),
+    ctx: &'a Ctx<'a>,
+    point: &KeyLookup,
+    out: &mut Vec<Row>,
+) -> Result<()> {
+    let spec = JoinSpec {
+        kind,
+        on,
+        algo,
+        left_width: widths.0,
+        right_width: widths.1,
+        ctx,
+        outer: None,
+    };
+    point.join_many(left, &spec, out, &mut |l, out| {
+        for r in lookup_one(l, right, &spec, None) {
+            out.push(r?);
+        }
+        Ok(())
+    })
 }
 
 /// Rows made on worker threads, a row of the input at a time: the input

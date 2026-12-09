@@ -301,11 +301,13 @@ fn bytes(l: &[u64]) -> Vec<u8> {
     l.iter().flat_map(|x| x.to_be_bytes()).collect()
 }
 
-/// What a transaction is to do: appends, reads, and scans of `[a, b)`.
+/// What a transaction is to do: appends, reads, reads of several keys at
+/// once (§M22 Q3), and scans of `[a, b)`.
 #[derive(Debug, Clone)]
 enum Plan {
     Append(u64, u64),
     Read(u64),
+    Reads(Vec<u64>),
     Scan(u64, u64),
 }
 
@@ -314,6 +316,14 @@ async fn run(txn: &mut Txn<&SimTransport>, plan: &[Plan]) -> Result<Vec<Mop>, Er
     let mut mops = Vec::new();
     for p in plan {
         match *p {
+            Plan::Reads(ref ks) => {
+                let keys: Vec<Vec<u8>> = ks.iter().map(|&k| key_bytes(k)).collect();
+                let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+                let got = txn.get_many(&refs).await?;
+                for (&k, v) in ks.iter().zip(got) {
+                    mops.push(Mop::Read(k, list(v.as_deref())));
+                }
+            }
             Plan::Append(k, x) => {
                 let key = key_bytes(k);
                 let mut l = list(txn.get(&key).await?.as_deref());
@@ -354,7 +364,12 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
                         next += 1;
                         Plan::Append(shared.borrow_mut().append(slot), id * 1_000_000 + next)
                     }
-                    5..8 => Plan::Read(shared.borrow().key(slot)),
+                    5..7 => Plan::Read(shared.borrow().key(slot)),
+                    7 => Plan::Reads(
+                        (0..2 + t.below(3))
+                            .map(|_| shared.borrow().key(t.below(keys)))
+                            .collect(),
+                    ),
                     _ => Plan::Scan(slot, (slot + 1 + t.below(4)).min(keys + 1)),
                 }
             })

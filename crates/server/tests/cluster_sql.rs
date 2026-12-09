@@ -448,14 +448,21 @@ fn aggregates_run_on_the_ranges_as_on_one_server() {
         "CREATE TABLE a (id INT PRIMARY KEY, i INT, t TEXT, r REAL, n NUMERIC, \
          b BOOL, m mood, d DATE)",
     );
-    run(
-        &mut c,
-        "INSERT INTO a SELECT g, CASE WHEN g % 17 = 0 THEN NULL ELSE g % 50 END, \
-         CASE WHEN g % 13 = 0 THEN NULL ELSE 'x' || (g % 7) END, g * 0.25, g * 1.5, \
-         g % 3 = 0, (ARRAY['sad', 'ok', 'happy'])[g % 3 + 1]::mood, \
-         DATE '2026-01-01' + g % 40 \
-         FROM generate_series(1, 10000) g",
-    );
+    // (A thousand rows a statement: a transaction's deadline holds with
+    // the other tests' clusters running beside it.)
+    for from in (1..=10_000).step_by(1000) {
+        run(
+            &mut c,
+            &format!(
+                "INSERT INTO a SELECT g, CASE WHEN g % 17 = 0 THEN NULL ELSE g % 50 END, \
+                 CASE WHEN g % 13 = 0 THEN NULL ELSE 'x' || (g % 7) END, g * 0.25, g * 1.5, \
+                 g % 3 = 0, (ARRAY['sad', 'ok', 'happy'])[g % 3 + 1]::mood, \
+                 DATE '2026-01-01' + g % 40 \
+                 FROM generate_series({from}, {}) g",
+                from + 999
+            ),
+        );
+    }
     // Two ranges of 5,000 rows: more groups than a page holds in each.
     cut(&nodes, 2);
     let same = |c: &mut nucleus_client::Client, sql: &str, params: &[Value]| {
@@ -564,5 +571,141 @@ fn aggregates_run_on_the_ranges_as_on_one_server() {
         .rows("SELECT count(*), sum(i), max(i) FROM a", &[])
         .unwrap();
     assert_eq!((int(&rows[0][0]), int(&rows[0][2])), (10000, 1000));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A hash join's key filters run on the ranges (§M22 Q3): the probe
+/// side's rows no key of the hashed side matches passed over where they
+/// are kept — each query against the same over `OFFSET 0`, whose scan
+/// has no key filter.
+#[test]
+fn a_hash_joins_key_filters_run_on_the_ranges() {
+    let root = temp("key-filters");
+    let (nodes, ports) = servers(&root, "oracle");
+    let mut c = client(ports[0]);
+    run(
+        &mut c,
+        "CREATE TABLE big (id INT PRIMARY KEY, k INT, v INT, t TEXT)",
+    );
+    for from in (1..=8000).step_by(1000) {
+        run(
+            &mut c,
+            &format!(
+                "INSERT INTO big SELECT g, g % 400, g % 13, 'x' || (g % 5) \
+                 FROM generate_series({from}, {}) g",
+                from + 999
+            ),
+        );
+    }
+    run(
+        &mut c,
+        "CREATE TABLE small (id INT PRIMARY KEY, k INT, w INT)",
+    );
+    run(
+        &mut c,
+        "INSERT INTO small SELECT g, g * 7 % 400, g % 3 FROM generate_series(1, 300) g",
+    );
+    cut(&nodes, 3);
+    let same = |c: &mut nucleus_client::Client, sql: &str| {
+        let direct = sql.replace("{big}", "big");
+        let apart = sql.replace("{big}", "(SELECT * FROM big OFFSET 0)");
+        let x = c.rows(&direct, &[]).map_err(|e| e.to_string());
+        let y = c.rows(&apart, &[]).map_err(|e| e.to_string());
+        assert!(x.is_ok(), "{direct}: {x:?}");
+        assert_eq!(format!("{x:?}"), format!("{y:?}"), "{direct}");
+    };
+    let before = nucleus_sql::fragment::keyed_out_rows();
+    for sql in [
+        // A few keys (a list).
+        "SELECT count(*), sum(b.v) FROM {big} b JOIN small s ON b.k = s.k WHERE s.id < 5",
+        "SELECT b.id, s.id FROM {big} b JOIN small s ON b.id = s.id * 20 \
+         WHERE s.w = 1 ORDER BY 1, 2",
+        // Many keys (a Bloom filter).
+        "SELECT count(*), sum(b.v) FROM {big} b JOIN small s ON b.id = s.id * 3 WHERE s.w <> 2",
+        "SELECT count(*) FROM {big} b WHERE b.id IN (SELECT id * 11 FROM small WHERE w = 0)",
+        // With the probe side's own conditions.
+        "SELECT b.t, count(*) FROM {big} b JOIN small s ON b.k = s.k \
+         WHERE s.w = 2 AND b.v > 3 GROUP BY b.t ORDER BY b.t",
+    ] {
+        same(&mut c, sql);
+    }
+    let keyed = nucleus_sql::fragment::keyed_out_rows() - before;
+    assert!(keyed > 10_000, "rows passed over on the ranges: {keyed}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A lookup join's reads by key go to the ranges at once (§M22 Q3): a
+/// batch's keys a command a range — each query against the same over
+/// `OFFSET 0`, which is hashed instead; inner, left, semi and anti joins,
+/// keys found and not, the right side's own conditions, and a
+/// transaction's own writes among the rows read.
+#[test]
+fn a_lookup_joins_reads_go_to_the_ranges_at_once() {
+    let root = temp("lookups");
+    let (nodes, ports) = servers(&root, "oracle");
+    let mut c = client(ports[0]);
+    run(
+        &mut c,
+        "CREATE TABLE big (id INT PRIMARY KEY, v INT, t TEXT)",
+    );
+    for from in (1..=6000).step_by(1000) {
+        run(
+            &mut c,
+            &format!(
+                "INSERT INTO big SELECT g, g % 13, 'x' || (g % 5) \
+                 FROM generate_series({from}, {}) g",
+                from + 999
+            ),
+        );
+    }
+    run(
+        &mut c,
+        "CREATE TABLE small (id INT PRIMARY KEY, ref INT, w INT)",
+    );
+    run(
+        &mut c,
+        "INSERT INTO small SELECT g, CASE WHEN g % 10 = 0 THEN g + 100000 ELSE g * 17 % 6000 + 1 END, \
+         g % 4 FROM generate_series(1, 100) g",
+    );
+    cut(&nodes, 3);
+    run(&mut c, "ANALYZE");
+    let same = |c: &mut nucleus_client::Client, sql: &str| {
+        let direct = sql.replace("{big}", "big");
+        let plan = c.rows(&format!("EXPLAIN {direct}"), &[]).unwrap();
+        assert!(
+            format!("{plan:?}").contains("Index Nested Loop"),
+            "{direct}: {plan:?}"
+        );
+        let apart = sql.replace("{big}", "(SELECT * FROM big OFFSET 0)");
+        let x = c.rows(&direct, &[]).map_err(|e| e.to_string());
+        let y = c.rows(&apart, &[]).map_err(|e| e.to_string());
+        assert!(x.is_ok(), "{direct}: {x:?}");
+        assert_eq!(format!("{x:?}"), format!("{y:?}"), "{direct}");
+    };
+    let queries = [
+        "SELECT s.id, b.v, b.t FROM small s JOIN {big} b ON b.id = s.ref ORDER BY s.id",
+        "SELECT s.id, b.v FROM small s LEFT JOIN {big} b ON b.id = s.ref \
+         WHERE s.w = 1 ORDER BY s.id",
+        "SELECT count(*), sum(b.v) FROM small s JOIN {big} b ON b.id = s.ref \
+         WHERE b.t <> 'x3'",
+        "SELECT s.id FROM small s WHERE EXISTS (SELECT 1 FROM {big} b WHERE b.id = s.ref) \
+         AND s.w = 2 ORDER BY s.id",
+        "SELECT s.id FROM small s WHERE NOT EXISTS (SELECT 1 FROM {big} b WHERE b.id = s.ref) \
+         ORDER BY s.id",
+    ];
+    for sql in queries {
+        same(&mut c, sql);
+    }
+    // A transaction's own writes among the rows a batch reads.
+    c.execute("BEGIN", &[]).unwrap();
+    c.execute("UPDATE big SET v = 1000 WHERE id IN (18, 35)", &[])
+        .unwrap();
+    c.execute("DELETE FROM big WHERE id = 52", &[]).unwrap();
+    c.execute("INSERT INTO big VALUES (100010, 77, 'new')", &[])
+        .unwrap();
+    for sql in queries {
+        same(&mut c, sql);
+    }
+    c.execute("ROLLBACK", &[]).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -407,6 +407,15 @@ impl KvTxn for ClusterTxn {
         self.with(key, async |t| t.get(&k).await)
     }
 
+    // A range's keys in one command, every range's at once (§M22 Q3).
+    fn get_many(&self, keys: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<()> {
+        let ks: Vec<Vec<u8>> = keys.iter().map(|k| prefixed(k)).collect();
+        let refs: Vec<&[u8]> = ks.iter().map(Vec::as_slice).collect();
+        let first = keys.first().copied().unwrap_or_default();
+        *out = self.with(first, async |t| t.get_many(&refs).await)?;
+        Ok(())
+    }
+
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let (from, to) = span(start, end);
         Ok(Box::new(Pages {

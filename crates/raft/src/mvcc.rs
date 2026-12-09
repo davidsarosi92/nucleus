@@ -921,6 +921,19 @@ pub enum TxnOp {
         #[allow(missing_docs)]
         txn: Option<TxnId>,
     },
+    /// Keys of one range read at `ts`, uncertain up to `limit`, by `txn`
+    /// — each as [`TxnOp::Read`] reads it, in one command (§M22 Q3: a
+    /// lookup join's keys, a range's at once).
+    Reads {
+        #[allow(missing_docs)]
+        keys: Vec<Vec<u8>>,
+        #[allow(missing_docs)]
+        ts: Hybrid,
+        #[allow(missing_docs)]
+        limit: Hybrid,
+        #[allow(missing_docs)]
+        txn: Option<TxnId>,
+    },
     /// Keys `[start, end)` read ([`scan`]); `end` within the range.
     Scan {
         #[allow(missing_docs)]
@@ -1000,6 +1013,8 @@ pub enum TxnOut {
     Written(Written),
     #[allow(missing_docs)]
     Read(Read),
+    /// [`TxnOp::Reads`]'s: a read a key, in its order.
+    Reads(Vec<Read>),
     #[allow(missing_docs)]
     Scanned(Scan),
     /// Whether the reads were the same.
@@ -1073,6 +1088,7 @@ impl TxnOp {
             | TxnOp::Query { key, .. } => key,
             TxnOp::Scan { start, .. } | TxnOp::Refresh { start, .. } => start,
             TxnOp::OnePhase { writes, .. } => writes.first().map_or(&[][..], |w| &w.0),
+            TxnOp::Reads { keys, .. } => keys.first().map_or(&[][..], Vec::as_slice),
             TxnOp::Record { anchor, .. } => anchor,
         }
     }
@@ -1081,6 +1097,7 @@ impl TxnOp {
     pub fn keys(&self) -> Vec<&[u8]> {
         match self {
             TxnOp::OnePhase { writes, .. } => writes.iter().map(|w| w.0.as_slice()).collect(),
+            TxnOp::Reads { keys, .. } => keys.iter().map(Vec::as_slice).collect(),
             _ => vec![self.key()],
         }
     }
@@ -1122,6 +1139,21 @@ impl TxnOp {
             } => {
                 w.u8(2);
                 w.bytes(key);
+                w.u64(ts.raw());
+                w.u64(limit.raw());
+                txn_opt(w, *txn);
+            }
+            TxnOp::Reads {
+                keys,
+                ts,
+                limit,
+                txn,
+            } => {
+                w.u8(9);
+                w.u32(keys.len() as u32);
+                for k in keys {
+                    w.bytes(k);
+                }
                 w.u64(ts.raw());
                 w.u64(limit.raw());
                 txn_opt(w, *txn);
@@ -1256,6 +1288,18 @@ impl TxnOp {
                 limit: ts(r)?,
                 txn: read_txn_opt(r)?,
             },
+            9 => {
+                let n = r.u32()?;
+                let keys = (0..n)
+                    .map(|_| Some(r.bytes()?.to_vec()))
+                    .collect::<Option<Vec<_>>>()?;
+                TxnOp::Reads {
+                    keys,
+                    ts: ts(r)?,
+                    limit: ts(r)?,
+                    txn: read_txn_opt(r)?,
+                }
+            }
             3 => TxnOp::Resolve {
                 key: r.bytes()?.to_vec(),
                 txn: read_id(r)?,
@@ -1389,6 +1433,13 @@ impl TxnOut {
                 w.u8(2);
                 read_out(&mut w, x);
             }
+            TxnOut::Reads(xs) => {
+                w.u8(9);
+                w.u32(xs.len() as u32);
+                for x in xs {
+                    read_out(&mut w, x);
+                }
+            }
             TxnOut::Resolved(b) => {
                 w.u8(3);
                 w.u8(u8::from(*b));
@@ -1469,6 +1520,10 @@ impl TxnOut {
                 _ => return None,
             }),
             2 => TxnOut::Read(read_read_out(r)?),
+            9 => {
+                let n = r.u32()?;
+                TxnOut::Reads((0..n).map(|_| read_read_out(r)).collect::<Option<_>>()?)
+            }
             3 => TxnOut::Resolved(read_bool(r)?),
             4 => TxnOut::Record(match r.u8()? {
                 0 => None,
@@ -1518,6 +1573,16 @@ pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> 
             limit,
             txn,
         } => TxnOut::Read(read(t, key, *ts, *limit, *txn)?),
+        TxnOp::Reads {
+            keys,
+            ts,
+            limit,
+            txn,
+        } => TxnOut::Reads(
+            keys.iter()
+                .map(|k| read(t, k, *ts, *limit, *txn))
+                .collect::<Result<_>>()?,
+        ),
         TxnOp::Scan {
             start,
             end,
@@ -2203,6 +2268,18 @@ mod tests {
                 limit: at(4),
                 txn: Some(u128::MAX),
             },
+            TxnOp::Reads {
+                keys: vec![b"a".to_vec(), Vec::new(), b"k".to_vec()],
+                ts: at(4),
+                limit: at(6),
+                txn: Some(3),
+            },
+            TxnOp::Reads {
+                keys: Vec::new(),
+                ts: at(4),
+                limit: at(4),
+                txn: None,
+            },
             TxnOp::Scan {
                 start: Vec::new(),
                 end: Some(b"z".to_vec()),
@@ -2295,6 +2372,13 @@ mod tests {
             TxnOut::Read(Read::Value(Some(Vec::new()), Some(at(2)))),
             TxnOut::Read(Read::Locked(i.clone())),
             TxnOut::Read(Read::Uncertain(at(8))),
+            TxnOut::Reads(vec![
+                Read::Value(None, None),
+                Read::Locked(i.clone()),
+                Read::Value(Some(b"v".to_vec()), Some(at(2))),
+                Read::Uncertain(at(8)),
+            ]),
+            TxnOut::Reads(Vec::new()),
             TxnOut::Scanned(Scan::Rows(
                 vec![(b"a".to_vec(), b"1".to_vec())],
                 Some(b"b".to_vec()),

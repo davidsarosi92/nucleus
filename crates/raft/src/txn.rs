@@ -345,6 +345,93 @@ impl<T: Transport> Txn<T> {
         }
     }
 
+    /// Each of `keys`' values as of its timestamp (its own writes, if it
+    /// wrote them), in their order: those of one range read in one command
+    /// ([`TxnOp::Reads`]), every range's sent at once (§M22 Q3: a lookup
+    /// join's keys).
+    pub async fn get_many(&mut self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+        let mut out: Vec<Option<Option<Vec<u8>>>> = keys
+            .iter()
+            .map(|k| self.writes.get(*k).or_else(|| self.seen.get(*k)).cloned())
+            .collect();
+        let mut wait = WAIT;
+        loop {
+            // The keys left, in order, cut where their ranges end.
+            let mut left: Vec<usize> = (0..keys.len()).filter(|&i| out[i].is_none()).collect();
+            if left.is_empty() {
+                break;
+            }
+            left.sort_by(|&a, &b| keys[a].cmp(keys[b]));
+            left.dedup_by(|a, b| keys[*a] == keys[*b]);
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut bound: Option<Option<Vec<u8>>> = None;
+            for i in left {
+                let inside = match &bound {
+                    Some(b) => b.as_deref().is_none_or(|e| keys[i] < e),
+                    None => false,
+                };
+                if !inside {
+                    bound = Some(self.t.bound(keys[i]));
+                    groups.push(Vec::new());
+                }
+                if let Some(g) = groups.last_mut() {
+                    g.push(i);
+                }
+            }
+            let ops: Vec<TxnOp> = groups
+                .iter()
+                .map(|g| TxnOp::Reads {
+                    keys: g.iter().map(|&i| keys[i].to_vec()).collect(),
+                    ts: self.ts,
+                    limit: self.limit,
+                    txn: Some(self.id),
+                })
+                .collect();
+            self.late()?;
+            self.calls += ops.len() as u64;
+            let outs = self.t.call_all(ops).await;
+            let mut uncertain: Option<Hybrid> = None;
+            let mut locked: Option<(Vec<u8>, Intent)> = None;
+            for (g, got) in groups.iter().zip(outs) {
+                let reads = match got {
+                    // The range cut or moved: its keys again, cut anew.
+                    Err(Fault::Moved) => continue,
+                    Err(f) => return Err(fault(f)),
+                    Ok(TxnOut::Reads(reads)) if reads.len() == g.len() => reads,
+                    Ok(_) => return Err(Error::Unavailable),
+                };
+                for (&i, read) in g.iter().zip(reads) {
+                    match read {
+                        Read::Value(v, _) => {
+                            self.seen.insert(keys[i].to_vec(), v.clone());
+                            out[i] = Some(v);
+                        }
+                        Read::Uncertain(at) => uncertain = uncertain.max(Some(at)),
+                        Read::Locked(intent) => {
+                            if locked.is_none() {
+                                locked = Some((keys[i].to_vec(), intent));
+                            }
+                        }
+                    }
+                }
+            }
+            // The same key asked twice: read once.
+            for i in 0..keys.len() {
+                if out[i].is_none()
+                    && let Some(v) = self.seen.get(keys[i])
+                {
+                    out[i] = Some(v.clone());
+                }
+            }
+            if let Some(at) = uncertain {
+                self.move_to(at).await?;
+            } else if let Some((k, intent)) = locked {
+                self.conflict(&k, &intent, &mut wait).await?;
+            }
+        }
+        Ok(out.into_iter().map(Option::unwrap_or_default).collect())
+    }
+
     /// Keys `[start, end)` (`end` `None`: to the last) with their values,
     /// at most `max`, in order — its own writes among them.
     pub async fn scan(

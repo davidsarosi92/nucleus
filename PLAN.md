@@ -19618,6 +19618,31 @@ killed, the driver killed, a node decommissioned and one lost for good
     - **Q3** — joins: lookups batched by range and sent at once; runtime
       filters (a key set or a Bloom filter) pushed into the big side's
       fragments.
+      *Done (2026-12-09).*  Runtime filters: the key filters a hash
+      join already hands its probe side's scan (§M14.20: a range, a
+      short list or a Bloom filter of integer keys) ride in the scan's
+      fragment (a section of its own, which an older node does not
+      read, so it sends every row); the node passes over the rows the
+      executor would drop first.  Lookups: a new range command reads
+      several keys at once (`TxnOp::Reads`, each as a single read);
+      the coordinator's `get_many` cuts a batch's keys at their ranges'
+      ends and sends every range's command at once (`call_all`),
+      handling a lock or an uncertain read as a single read does; a
+      lookup join by the whole primary key reads a pipeline batch's
+      rows with one `get_many` on a cluster.  Found on the way: the
+      bench's tables were never analyzed, so its "lookup join" ran as
+      a hash join; the bench now runs `ANALYZE` after loading, as a
+      loaded database has its statistics — then the planner looks the
+      rows up.  Tested: lookups against the hashed join over `OFFSET 0`
+      (inner, left, semi, anti, keys missing, the right side's
+      conditions, own writes; a mutant pairing the rows wrongly
+      caught); key filters likewise (a list and a Bloom filter, more
+      than 10,000 rows passed over; a mutant swapping a filter's range
+      caught); the simulator's workload reads several keys at once
+      (twenty seeds pass; a mutant reading locked keys as empty caught
+      by its serializability check on 2 of 12 seeds).  Measured: a
+      thousand rows' lookup join 776 → 32 ms, a hundred rows' 98 →
+      10 ms.
     - **Q4** — measured: the bench and TPC-H on the cluster against one
       server; flows between nodes taken or not on those numbers.
   - **Done when** (proposed): on three nodes with a table over six

@@ -2817,7 +2817,8 @@ transaction at or below a mark is pushed just above it; a
 transaction's own read does not push its own write.  Marks go through
 the log with the reads, so a new leader has them; a split gives the
 right range the left's floor, a merge keeps the higher.  Further
-commands: scan a span (rows, and where to go on), refresh reads from
+commands: read several keys of one range at once (each as a read of it
+alone, §M22 Q3), scan a span (rows, and where to go on), refresh reads from
 one timestamp to another (no version and no other's intent between:
 then marked there), one-phase commit (every write a version at once,
 refused when it would have to move), and a record's push (below).
@@ -2940,6 +2941,21 @@ statement's rows itself, so an error is raised as on one server.  So do
 groups past `work_mem` on the gateway, and a combination that fails.
 A `DISTINCT` is not aggregated so: it streams its first rows at once
 (a `LIMIT` above stops it), where a grouping reads every row first.
+
+**A hash join's key filters on the ranges** (§M22 Q3).  The key
+filters a hash join hands its probe side's scan (the integer keys its
+narrowed table holds: a range, and a short list or a Bloom filter) go
+into the scan's fragment too, and the node passes over a row whose
+column the filter does not hold — as the executor passes it over first,
+before any condition.
+
+**A lookup join's reads at once** (§M22 Q3).  A lookup join reading its
+right rows by their whole primary key reads a batch of left rows' rows
+together on a cluster (`KvTxn::get_many`): the coordinator cuts the keys
+where their ranges end and sends each range one command reading its
+keys, every range's at once; a key locked by another transaction or
+read uncertainly is handled as a single read's is, and its keys asked
+again.  A thousand rows' lookups cost 31 ms on three nodes, not 776.
 
 **What the reader keeps** (§M22 Q2).  A `DISTINCT`, and a sort under a
 `LIMIT` (a top-N, the rows `OFFSET` skips counted), tell the scan below

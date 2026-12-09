@@ -2754,8 +2754,27 @@ impl Lookup<'_> {
             }
         } else if cx.outer.is_none() {
             out.reserve(left.len());
-            for l in left {
-                self.into(l, cx.ctx, &mut out)?;
+            match &self.point {
+                // On a store whose reads go far (a cluster's ranges): the
+                // batch's rows read at once (§M22 Q3).
+                Some(p) if p.reads_one() && cx.ctx.txn.takes_fragments() => {
+                    crate::exec::look_up_many(
+                        left,
+                        self.right,
+                        self.kind,
+                        self.on,
+                        self.algo,
+                        self.widths,
+                        cx.ctx,
+                        p,
+                        &mut out,
+                    )?;
+                }
+                _ => {
+                    for l in left {
+                        self.into(l, cx.ctx, &mut out)?;
+                    }
+                }
             }
         } else {
             for l in left {
@@ -3091,7 +3110,11 @@ impl<'a> Pipeline<'a> {
                     .flatten()
                     .collect();
                 let keep = keep.as_ref().map(|k| (plan, k));
-                crate::fragment::of(table, wanted.map(Vec::as_slice), &filters, keep, ctx)
+                let keys = match steps.first() {
+                    Some((Step::Keys(keys), _)) => keys.as_slice(),
+                    _ => &[],
+                };
+                crate::fragment::of(table, wanted.map(Vec::as_slice), &filters, keys, keep, ctx)
             }
             _ => None,
         };

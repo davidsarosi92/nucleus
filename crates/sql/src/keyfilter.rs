@@ -102,6 +102,64 @@ impl KeyFilter {
         matches!(v, Value::Int(k) if self.contains(*k))
     }
 
+    /// As bytes, for a fragment (§M22 Q3): its range, then `0` and its
+    /// keys, or `1` and its Bloom filter's words.
+    pub(crate) fn write(&self, w: &mut crate::encoding::Writer) -> Option<()> {
+        w.u64(self.min as u64).u64(self.max as u64);
+        match &self.list {
+            Some(list) => {
+                w.u8(0).u32(u32::try_from(list.len()).ok()?);
+                for &k in list {
+                    w.u64(k as u64);
+                }
+            }
+            None => {
+                w.u8(1).u32(u32::try_from(self.bloom.len()).ok()?);
+                for &x in &self.bloom {
+                    w.u64(x);
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// What [`write`](Self::write) wrote.
+    pub(crate) fn read(r: &mut crate::encoding::Reader) -> crate::error::Result<Self> {
+        let bad = || crate::error::Error::internal("a malformed key filter");
+        let min = r.u64()? as i64;
+        let max = r.u64()? as i64;
+        let kind = r.u8()?;
+        let n = r.u32()? as usize;
+        if n > r.remaining() / 8 {
+            return Err(bad());
+        }
+        let words = (0..n)
+            .map(|_| r.u64())
+            .collect::<crate::error::Result<Vec<u64>>>()?;
+        match kind {
+            0 => {
+                let list: Vec<i64> = words.into_iter().map(|k| k as i64).collect();
+                if !list.is_sorted() {
+                    return Err(bad());
+                }
+                Ok(KeyFilter {
+                    min,
+                    max,
+                    list: Some(list),
+                    bloom: Vec::new(),
+                })
+            }
+            // (A Bloom filter's words: a power of two of them.)
+            1 if words.len().is_power_of_two() => Ok(KeyFilter {
+                min,
+                max,
+                list: None,
+                bloom: words,
+            }),
+            _ => Err(bad()),
+        }
+    }
+
     /// The range the keys lie in, for a storage to skip by.
     pub(crate) fn bound(&self, column: usize) -> crate::storage::ColumnBound {
         use std::ops::Bound::Included;
@@ -266,4 +324,34 @@ pub(crate) fn key_values<'r>(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A filter read back from its bytes holds the same values: a short
+    /// list, a Bloom filter, none.
+    #[test]
+    fn a_filter_read_back_holds_the_same() {
+        for keys in [
+            vec![5, -3, 40, 5],
+            (0..5000).map(|i| i * 7 - 900).collect::<Vec<i64>>(),
+            Vec::new(),
+        ] {
+            let f = KeyFilter::of(keys);
+            let mut w = crate::encoding::Writer(Vec::new());
+            f.write(&mut w).unwrap();
+            let mut r = crate::encoding::Reader::new(&w.0);
+            let g = KeyFilter::read(&mut r).unwrap();
+            assert!(r.is_empty());
+            for k in -2000..40_000 {
+                assert_eq!(f.contains(k), g.contains(k), "{k}");
+            }
+        }
+        // A Bloom filter's words not a power of two: refused.
+        let mut w = crate::encoding::Writer(Vec::new());
+        w.u64(0).u64(9).u8(1).u32(3).u64(1).u64(2).u64(3);
+        assert!(KeyFilter::read(&mut crate::encoding::Reader::new(&w.0)).is_err());
+    }
 }

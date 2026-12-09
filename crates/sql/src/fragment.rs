@@ -23,6 +23,12 @@
 //! 7 `CASE`, 8 a built-in function by name, 9 `ARRAY[…]`, 10 a cast to a
 //! type cast the same whatever the session) and its parts.
 //!
+//! A fragment may end with a hash join's key filters on the scan's rows
+//! (§M22 Q3): `u8` 3, `u32` filters and each as a column and the filter
+//! ([`KeyFilter::write`](crate::keyfilter::KeyFilter)) — a row whose
+//! column the filter does not hold is passed over, as the executor passes
+//! it over first.
+//!
 //! A fragment may end with what the rows' reader keeps of them (§M22
 //! Q2): `u8` 1 and `u32` expressions, a `DISTINCT` over the rows those
 //! make — a row repeating one before it in the page, both surely passing
@@ -107,6 +113,7 @@ pub(crate) fn of(
     table: &Table,
     wanted: Option<&[bool]>,
     filters: &[&Expr],
+    keys: &[(usize, std::sync::Arc<crate::keyfilter::KeyFilter>)],
     keep: Option<(&Plan, &Keep)>,
     ctx: &Ctx,
 ) -> Option<Vec<u8>> {
@@ -135,7 +142,21 @@ pub(crate) fn of(
         }
     }
     let narrowed = wanted.is_some_and(|w| w.len() >= columns && w.iter().take(columns).any(|x| !x));
-    if conditions.is_empty() && !narrowed && kept.is_none() {
+    // A hash join's key filters, written.
+    let mut keyed = Writer(Vec::new());
+    let mut keys_written = 0u32;
+    for (c, f) in keys {
+        if *c >= columns {
+            continue;
+        }
+        let mut w = Writer(Vec::new());
+        w.u32(u32::try_from(*c).ok()?);
+        if f.write(&mut w).is_some() {
+            keyed.0.extend_from_slice(&w.0);
+            keys_written += 1;
+        }
+    }
+    if conditions.is_empty() && !narrowed && kept.is_none() && keys_written == 0 {
         return None;
     }
     let mut w = Writer(Vec::new());
@@ -144,6 +165,10 @@ pub(crate) fn of(
     w.u32(u32::try_from(conditions.len()).ok()?);
     for c in conditions {
         w.0.extend_from_slice(&c);
+    }
+    if keys_written > 0 {
+        w.u8(3).u32(keys_written);
+        w.0.extend_from_slice(&keyed.0);
     }
     if let Some((_, k)) = kept {
         w.0.extend_from_slice(&k);
@@ -350,6 +375,8 @@ struct Fragment {
     conditions: Vec<Expr>,
     /// What the rows' reader keeps of them.
     keep: Option<Kept>,
+    /// A hash join's key filters: a column each.
+    keys: Vec<(usize, crate::keyfilter::KeyFilter)>,
 }
 
 /// A keep section read back.
@@ -364,6 +391,20 @@ fn decode(b: &[u8]) -> Result<Fragment> {
         return Err(Error::internal("a malformed scan fragment"));
     }
     let mut f = header(&mut r)?;
+    if r.peek() == Some(3) {
+        r.u8()?;
+        let n = r.u32()? as usize;
+        for _ in 0..n.min(1024) {
+            let c = r.u32()? as usize;
+            if c >= f.columns {
+                return Err(Error::internal("a malformed scan fragment"));
+            }
+            f.keys.push((c, crate::keyfilter::KeyFilter::read(&mut r)?));
+        }
+        if f.keys.len() != n {
+            return Err(Error::internal("a malformed scan fragment"));
+        }
+    }
     if !r.is_empty() {
         f.keep = Some(match r.u8()? {
             1 => Kept::Distinct(read_exprs(&mut r, f.columns)?),
@@ -413,6 +454,7 @@ fn header(r: &mut Reader) -> Result<Fragment> {
         wanted,
         conditions,
         keep: None,
+        keys: Vec::new(),
     })
 }
 
@@ -544,6 +586,9 @@ pub fn run(fragment: &[u8], rows: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<
         for c in &f.conditions {
             mark(c, m);
         }
+        for (c, _) in &f.keys {
+            m[*c] = true;
+        }
         match &f.keep {
             Some(Kept::Distinct(out)) => out.iter().for_each(|e| mark(e, m)),
             Some(Kept::Top(keys, _)) => keys.iter().for_each(|k| mark(&k.expr, m)),
@@ -639,6 +684,13 @@ fn passed_over(
 static READ: AtomicU64 = AtomicU64::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static PASSED: AtomicU64 = AtomicU64::new(0);
+static KEYED: AtomicU64 = AtomicU64::new(0);
+
+/// Rows this process's fragments passed over for a hash join's key
+/// filters so far (§M22 Q3).
+pub fn keyed_out_rows() -> u64 {
+    KEYED.load(Ordering::Relaxed)
+}
 
 /// Rows this process's fragments passed over for what their reader keeps
 /// (a `DISTINCT`'s repeats, rows past a top-N) so far.
@@ -670,6 +722,16 @@ fn narrow(
     let Ok(row) = crate::encoding::decode_some(stored, f.columns, read, &mut resolve) else {
         return (Narrowed::Keep(None), None);
     };
+    // A hash join's key filters, first: what they drop the executor drops
+    // before any condition.
+    if !f
+        .keys
+        .iter()
+        .all(|(c, k)| row.get(*c).is_some_and(|v| k.holds(v)))
+    {
+        KEYED.fetch_add(1, Ordering::Relaxed);
+        return (Narrowed::Drop, None);
+    }
     let env = Env {
         row: &row,
         outer: None,
