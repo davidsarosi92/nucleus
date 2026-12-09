@@ -64,6 +64,22 @@ pub enum Mop {
     Read(u64, Vec<u64>),
     #[allow(missing_docs)]
     Scan(u64, u64, Vec<(u64, Vec<u64>)>),
+    /// A scan whose ranges ran a fragment ([`ODD`]): the keys of `[a, b)`
+    /// whose lists are of odd length, as the reader checked them again.
+    ScanWhere(u64, u64, Vec<(u64, Vec<u64>)>),
+}
+
+/// The simulator's fragment (§M22): a range keeps the rows whose lists
+/// are of odd length, and cuts its answer after [`NARROWED`] of them, the
+/// scan going on after the last — as a node narrows a page.
+pub const ODD: &[u8] = b"odd";
+
+/// The rows a range's narrowed answer holds at most.
+const NARROWED: usize = 2;
+
+/// Whether a list (as stored) is of odd length: [`ODD`]'s condition.
+fn odd(l: &[u64]) -> bool {
+    l.len() % 2 == 1
 }
 
 /// Appends a key takes before its slot moves to the next generation.
@@ -217,6 +233,29 @@ impl Transport for SimTransport {
         }
     }
 
+    // A range runs the simulator's fragment on its answer, as a node
+    // narrows one (§M22): rows of [`ODD`] lists, cut after [`NARROWED`].
+    async fn call_where(&self, op: TxnOp, fragment: &[u8]) -> Result<TxnOut, Fault> {
+        use crate::mvcc::Scan;
+        let out = self.call(op).await?;
+        Ok(match out {
+            TxnOut::Scanned(Scan::Rows(rows, resume)) if fragment == ODD => {
+                let mut kept: Vec<_> = rows
+                    .into_iter()
+                    .filter(|(_, v)| odd(&list(Some(v))))
+                    .collect();
+                let resume = if kept.len() > NARROWED {
+                    kept.truncate(NARROWED);
+                    kept.last().map(|(k, _)| crate::mvcc::successor(k))
+                } else {
+                    resume
+                };
+                TxnOut::Scanned(Scan::Rows(kept, resume))
+            }
+            out => out,
+        })
+    }
+
     async fn call_all(&self, ops: Vec<TxnOp>) -> Vec<Result<TxnOut, Fault>> {
         let n = ops.len();
         if n == 0 {
@@ -309,6 +348,9 @@ enum Plan {
     Read(u64),
     Reads(Vec<u64>),
     Scan(u64, u64),
+    ScanWhere(u64, u64),
+    /// Several spans `[a, b)` read at once ([`Txn::scan_many`], §M22).
+    Scans(Vec<(u64, u64)>),
 }
 
 /// `plan` run in `txn`: what it saw.
@@ -334,6 +376,46 @@ async fn run(txn: &mut Txn<&SimTransport>, plan: &[Plan]) -> Result<Vec<Mop>, Er
             Plan::Read(k) => {
                 let l = list(txn.get(&key_bytes(k)).await?.as_deref());
                 mops.push(Mop::Read(k, l));
+            }
+            Plan::Scans(ref spans) => {
+                let bounds: Vec<(Vec<u8>, Vec<u8>)> = spans
+                    .iter()
+                    .map(|&(a, b)| (crate::range::key(a), crate::range::key(b)))
+                    .collect();
+                let refs: Vec<(&[u8], &[u8])> = bounds
+                    .iter()
+                    .map(|(a, b)| (a.as_slice(), b.as_slice()))
+                    .collect();
+                let got = txn.scan_many(&refs).await?;
+                for (&(a, b), rows) in spans.iter().zip(got) {
+                    let rows = rows
+                        .iter()
+                        .map(|(k, v)| (key_of(k).expect("a key of the workload's"), list(Some(v))))
+                        .collect();
+                    mops.push(Mop::Scan(a, b, rows));
+                }
+            }
+            Plan::ScanWhere(a, b) => {
+                // Page by page, as the executor reads them, every row
+                // checked again (its own writes come unnarrowed).
+                let end = crate::range::key(b);
+                let mut from = crate::range::key(a);
+                let mut got = Vec::new();
+                loop {
+                    let (rows, next) = txn.scan_where(&from, Some(&end), 10_000, Some(ODD)).await?;
+                    got.extend(
+                        rows.iter()
+                            .map(|(k, v)| {
+                                (key_of(k).expect("a key of the workload's"), list(Some(v)))
+                            })
+                            .filter(|(_, l)| odd(l)),
+                    );
+                    match next {
+                        Some(n) => from = n,
+                        None => break,
+                    }
+                }
+                mops.push(Mop::ScanWhere(a, b, got));
             }
             Plan::Scan(a, b) => {
                 let (rows, _) = txn
@@ -370,6 +452,17 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
                             .map(|_| shared.borrow().key(t.below(keys)))
                             .collect(),
                     ),
+                    8 => match t.below(2) {
+                        0 => Plan::ScanWhere(slot, (slot + 1 + t.below(4)).min(keys + 1)),
+                        _ => Plan::Scans(
+                            (0..1 + t.below(3))
+                                .map(|_| {
+                                    let a = t.below(keys);
+                                    (a, (a + 1 + t.below(2)).min(keys + 1))
+                                })
+                                .collect(),
+                        ),
+                    },
                     _ => Plan::Scan(slot, (slot + 1 + t.below(4)).min(keys + 1)),
                 }
             })
@@ -918,7 +1011,9 @@ pub fn edn(history: &[Done]) -> String {
         .flat_map(|d| d.mops.iter())
         .flat_map(|m| match m {
             Mop::Append(k, _) | Mop::Read(k, _) => vec![*k],
-            Mop::Scan(_, _, got) => got.iter().map(|(k, _)| *k).collect(),
+            Mop::Scan(_, _, got) | Mop::ScanWhere(_, _, got) => {
+                got.iter().map(|(k, _)| *k).collect()
+            }
         })
         .collect();
     let list = |l: &[u64]| {
@@ -932,6 +1027,16 @@ pub fn edn(history: &[Done]) -> String {
                 Mop::Append(k, x) => v.push(format!("[:append {k} {x}]")),
                 Mop::Read(k, l) if reads => v.push(format!("[:r {k} {}]", list(l))),
                 Mop::Read(k, _) => v.push(format!("[:r {k} nil]")),
+                // What a narrowed scan passed over it says nothing of.
+                Mop::ScanWhere(_, _, got) => {
+                    for (k, l) in got {
+                        if reads {
+                            v.push(format!("[:r {k} {}]", list(l)));
+                        } else {
+                            v.push(format!("[:r {k} nil]"));
+                        }
+                    }
+                }
                 Mop::Scan(a, b, got) => {
                     let found: BTreeMap<u64, &Vec<u64>> =
                         got.iter().map(|(k, l)| (*k, l)).collect();
@@ -1075,7 +1180,7 @@ pub fn check(history: &[Done], source: Source) -> Result<String, String> {
                         ));
                     }
                 }
-                Mop::Scan(a, b, got) => {
+                Mop::Scan(a, b, got) | Mop::ScanWhere(a, b, got) => {
                     let mut want: BTreeMap<u64, Vec<u64>> = state
                         .range(a << 32..b << 32)
                         .map(|(k, l)| (*k, l.clone()))
@@ -1083,7 +1188,11 @@ pub fn check(history: &[Done], source: Source) -> Result<String, String> {
                     for (k, l) in mine.range(a << 32..b << 32) {
                         want.insert(*k, l.clone());
                     }
-                    let want: Vec<(u64, Vec<u64>)> = want.into_iter().collect();
+                    let narrowed = matches!(m, Mop::ScanWhere(..));
+                    let want: Vec<(u64, Vec<u64>)> = want
+                        .into_iter()
+                        .filter(|(_, l)| !narrowed || odd(l))
+                        .collect();
                     if *got != want {
                         let flat = |v: &[(u64, Vec<u64>)]| -> Vec<u64> {
                             v.iter().flat_map(|(_, l)| l.iter().copied()).collect()
@@ -1154,7 +1263,9 @@ pub fn check(history: &[Done], source: Source) -> Result<String, String> {
                     .iter()
                     .flat_map(|m| match m {
                         Mop::Append(k, _) | Mop::Read(k, _) => vec![*k],
-                        Mop::Scan(_, _, got) => got.iter().map(|(k, _)| *k).collect(),
+                        Mop::Scan(_, _, got) | Mop::ScanWhere(_, _, got) => {
+                            got.iter().map(|(k, _)| *k).collect()
+                        }
                     })
                     .collect();
                 for k in keys {
@@ -1239,7 +1350,9 @@ fn tie_order(
         for m in &committed[b].1.mops {
             let seen: Vec<&Vec<u64>> = match m {
                 Mop::Read(_, l) => vec![l],
-                Mop::Scan(_, _, got) => got.iter().map(|(_, l)| l).collect(),
+                Mop::Scan(_, _, got) | Mop::ScanWhere(_, _, got) => {
+                    got.iter().map(|(_, l)| l).collect()
+                }
                 Mop::Append(..) => Vec::new(),
             };
             for l in seen {

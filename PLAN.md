@@ -19643,8 +19643,44 @@ killed, the driver killed, a node decommissioned and one lost for good
       by its serializability check on 2 of 12 seeds).  Measured: a
       thousand rows' lookup join 776 → 32 ms, a hundred rows' 98 →
       10 ms.
+      *Then (2026-12-09), on Q4's numbers:* a lookup by a prefix of the
+      primary key (TPC-H's `lineitem` by `l_orderkey`) read a short span
+      a row, a round each.  A range command now reads several spans
+      (`TxnOp::Scans`, each as a `Scan`), the coordinator's `scan_many`
+      cuts a batch's spans where their ranges end and sends every
+      range's at once — a lock waited on and the span read again, an
+      uncertain read moving the transaction and every span read again;
+      `KvTxn::scan_many` and `TableStorage::scan_many` carry it to a
+      lookup join by a key prefix.  Tested against the hashed join
+      (inner, left, semi, anti, keys with no rows and several, own
+      writes; mutants reversing the spans' answers and dropping own
+      writes caught); the simulator's workload reads several spans at
+      once (a mutant passing a locked span by caught on 3 of 12
+      seeds).  TPC-H's Q3 1,240 → 50 ms, Q5 1,210 → 86 ms, the
+      geometric mean 191 → 92 ms.
     - **Q4** — measured: the bench and TPC-H on the cluster against one
       server; flows between nodes taken or not on those numbers.
+      *Measured (2026-12-09).*  `bench/tpch_cluster.py` writes TPC-H's
+      data, schema and queries for `dist_query_bench`'s
+      `tpch_on_the_cluster`: every answer the same on one server and on
+      three nodes (SF 0.01, seven ranges); the cluster 18–400× slower,
+      the geometric mean 1.46 against 92 ms (docs/benchmarks.md).  What
+      costs: every read a round through the range's log on every
+      replica, its whole result written there as the client's session's
+      (#37 — a full scan of 232,000 keys grew the process by 600 MB);
+      a statement's ranges asked one after another; lookups through a
+      secondary index and an adaptive join's lookups a row at a time.
+      Flows between nodes not taken: the gateway's requests, not the
+      data moved, are the cost.  Found on the way and fixed: a commit
+      given up asked for its own record once, so a leader elected
+      under load left its outcome unknown — now asked again until its
+      deadline (and a few times past it); the tests' and the bench's
+      splits asked once, and the driver passes a split over while the
+      range's members change — now asked again until done.  The
+      simulator's workload runs a fragment on the ranges (keeping rows
+      of odd-length lists, cutting pages short): its answers checked
+      as every read (a mutant keeping the wrong rows caught on 8 of 12
+      seeds).
   - **Done when** (proposed): on three nodes with a table over six
     ranges or more, every query of the bench and of TPC-H answers as
     one server does; a scan, filter or aggregate over the table costs

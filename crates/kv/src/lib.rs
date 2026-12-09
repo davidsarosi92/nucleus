@@ -828,6 +828,21 @@ pub trait KvRead: Sync {
         }
         Ok(())
     }
+    /// [`KvTxn::scan_many`].  By default a [`scan`](Self::scan) each.
+    fn scan_many(
+        &self,
+        spans: &[(&[u8], &[u8])],
+        out: &mut Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<()> {
+        out.clear();
+        for (a, b) in spans {
+            out.push(
+                self.scan(Bound::Included(a), Bound::Excluded(b))?
+                    .collect::<Result<_>>()?,
+            );
+        }
+        Ok(())
+    }
     /// [`KvTxn::scan`].
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>>;
     /// [`KvTxn::get_validated`].
@@ -885,6 +900,14 @@ impl KvRead for Locked<'_> {
 
     fn get_many(&self, keys: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<()> {
         self.lock().get_many(keys, out)
+    }
+
+    fn scan_many(
+        &self,
+        spans: &[(&[u8], &[u8])],
+        out: &mut Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<()> {
+        self.lock().scan_many(spans, out)
     }
 
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
@@ -947,6 +970,25 @@ pub trait KvTxn: Send {
 
     /// The pairs with keys in `(start, end)`, ascending.
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>>;
+
+    /// The pairs of each of `spans` (`[start, end)`), ascending, into
+    /// `out` in the spans' order: a store may read them together (a
+    /// cluster's ranges each asked once, PLAN.md §M22 — a lookup join's
+    /// key prefixes).  By default a [`scan`](Self::scan) each.
+    fn scan_many(
+        &self,
+        spans: &[(&[u8], &[u8])],
+        out: &mut Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<()> {
+        out.clear();
+        for (a, b) in spans {
+            out.push(
+                self.scan(Bound::Included(a), Bound::Excluded(b))?
+                    .collect::<Result<_>>()?,
+            );
+        }
+        Ok(())
+    }
 
     /// [`get`](Self::get), and the commit fails with a conflict if a commit
     /// after this transaction's snapshot wrote `key` — at any isolation

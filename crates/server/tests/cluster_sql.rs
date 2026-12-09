@@ -417,16 +417,20 @@ fn cut(nodes: &[Arc<KvNode>], parts: usize) {
     for p in 1..parts {
         let mut k = vec![0x01];
         k.extend_from_slice(&keys[keys.len() * p / parts]);
-        let range = directory().range_of(&k).unwrap().desc.id;
-        wait("a split asked", || {
-            nodes.iter().any(|n| {
-                n.ask(Request::Split {
-                    range,
-                    at: k.clone(),
-                })
-            })
-        });
+        // Asked again now and then: the driver passes a split over while
+        // the range's members change (the last split's new range filling).
+        let mut asked = Instant::now() - Duration::from_secs(10);
         wait("the split done", || {
+            if asked.elapsed() >= Duration::from_secs(2) {
+                asked = Instant::now();
+                let range = directory().range_of(&k).unwrap().desc.id;
+                nodes.iter().any(|n| {
+                    n.ask(Request::Split {
+                        range,
+                        at: k.clone(),
+                    })
+                });
+            }
             directory().range_of(&k).is_some_and(|r| r.desc.start == k)
         });
     }
@@ -702,6 +706,89 @@ fn a_lookup_joins_reads_go_to_the_ranges_at_once() {
         .unwrap();
     c.execute("DELETE FROM big WHERE id = 52", &[]).unwrap();
     c.execute("INSERT INTO big VALUES (100010, 77, 'new')", &[])
+        .unwrap();
+    for sql in queries {
+        same(&mut c, sql);
+    }
+    c.execute("ROLLBACK", &[]).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A lookup join by a prefix of the right side's primary key (TPC-H's
+/// `lineitem` by `l_orderkey`) reads a batch of left rows' spans at once,
+/// a range's in one command (§M22): the same rows as the hashed join,
+/// with keys with no rows, several rows a key, the right side's own
+/// conditions, and a transaction's own writes among the spans read.
+#[test]
+fn a_lookup_joins_prefix_spans_go_to_the_ranges_at_once() {
+    let root = temp("prefix-lookups");
+    let (nodes, ports) = servers(&root, "oracle");
+    let mut c = client(ports[0]);
+    run(
+        &mut c,
+        "CREATE TABLE item (o INT, n INT, v INT, PRIMARY KEY (o, n))",
+    );
+    // Order o has o % 4 items (none for a multiple of four).
+    for from in (1..=6000).step_by(1000) {
+        run(
+            &mut c,
+            &format!(
+                "INSERT INTO item SELECT o, n, (o * 7 + n) % 11 \
+                 FROM generate_series({from}, {}) o, generate_series(1, 3) n WHERE n <= o % 4",
+                from + 999
+            ),
+        );
+    }
+    run(
+        &mut c,
+        "CREATE TABLE ord (id INT PRIMARY KEY, ref INT, w INT)",
+    );
+    run(
+        &mut c,
+        "INSERT INTO ord SELECT g, CASE WHEN g % 10 = 0 THEN g + 100000 ELSE g * 17 % 6000 + 1 END, \
+         g % 4 FROM generate_series(1, 50) g",
+    );
+    cut(&nodes, 3);
+    run(&mut c, "ANALYZE");
+    let same = |c: &mut nucleus_client::Client, sql: &str| {
+        let direct = sql.replace("{item}", "item");
+        let plan = c.rows(&format!("EXPLAIN {direct}"), &[]).unwrap();
+        let plan = format!("{plan:?}");
+        assert!(
+            plan.contains("Index Nested Loop") || plan.contains("or lookups"),
+            "{direct}: {plan}"
+        );
+        let apart = sql.replace("{item}", "(SELECT * FROM item OFFSET 0)");
+        let x = c.rows(&direct, &[]).map_err(|e| e.to_string());
+        let y = c.rows(&apart, &[]).map_err(|e| e.to_string());
+        assert!(x.is_ok(), "{direct}: {x:?}");
+        assert_eq!(format!("{x:?}"), format!("{y:?}"), "{direct}");
+    };
+    let queries = [
+        "SELECT s.id, i.n, i.v FROM ord s JOIN {item} i ON i.o = s.ref ORDER BY s.id, i.n",
+        "SELECT s.id, i.n FROM ord s LEFT JOIN {item} i ON i.o = s.ref \
+         WHERE s.w = 1 ORDER BY s.id, i.n",
+        "SELECT count(*), sum(i.v) FROM ord s JOIN {item} i ON i.o = s.ref WHERE i.v > 3",
+        "SELECT s.id FROM ord s WHERE EXISTS (SELECT 1 FROM {item} i WHERE i.o = s.ref AND i.v < 5) \
+         ORDER BY s.id",
+        "SELECT s.id FROM ord s WHERE NOT EXISTS (SELECT 1 FROM {item} i WHERE i.o = s.ref) \
+         ORDER BY s.id",
+    ];
+    let before = nucleus_sql::exec::key_lookups();
+    for sql in queries {
+        same(&mut c, sql);
+    }
+    assert!(
+        nucleus_sql::exec::key_lookups() > before,
+        "no lookup read by key"
+    );
+    // A transaction's own writes among the spans a batch reads.
+    c.execute("BEGIN", &[]).unwrap();
+    c.execute("UPDATE item SET v = 1000 WHERE o = 18", &[])
+        .unwrap();
+    c.execute("DELETE FROM item WHERE o = 35 AND n = 2", &[])
+        .unwrap();
+    c.execute("INSERT INTO item VALUES (52, 9, 77), (100010, 1, 5)", &[])
         .unwrap();
     for sql in queries {
         same(&mut c, sql);

@@ -63,6 +63,10 @@ pub const EXPIRY: u64 = 2_000_000;
 pub const WAIT: u64 = 1_000;
 #[allow(missing_docs)]
 pub const WAIT_MAX: u64 = 100_000;
+
+/// Times a commit given up asks for its own record at least, its deadline
+/// past or not, before its outcome is left unknown ([`Error::Ambiguous`]).
+const GIVE_UP_TRIES: u32 = 5;
 /// How long a transaction may take, retries of its commands included
 /// (µs), by default.
 pub const DEADLINE: u64 = 10_000_000;
@@ -430,6 +434,125 @@ impl<T: Transport> Txn<T> {
             }
         }
         Ok(out.into_iter().map(Option::unwrap_or_default).collect())
+    }
+
+    /// Each of `spans`' rows (`[start, end)`), in order, as of its
+    /// timestamp, its own writes among them: the spans of one range read in
+    /// one command ([`TxnOp::Scans`]), every range's sent at once (§M22: a
+    /// lookup join's key prefixes); a span a range's end cuts read on in
+    /// the next round.
+    pub async fn scan_many(&mut self, spans: &[(&[u8], &[u8])]) -> Result<Vec<Vec<Row>>, Error> {
+        // Rows a span gives at most a round (a lookup's are a few).
+        const PAGE: u32 = 1024;
+        let fresh = || -> Vec<Option<Vec<u8>>> {
+            spans
+                .iter()
+                .map(|(a, b)| (a < b).then(|| a.to_vec()))
+                .collect()
+        };
+        // Per span: its rows so far, and where it goes on (`None`: read).
+        let mut rows: Vec<Vec<Row>> = vec![Vec::new(); spans.len()];
+        let mut at = fresh();
+        let mut wait = WAIT;
+        loop {
+            let mut left: Vec<usize> = (0..spans.len()).filter(|&i| at[i].is_some()).collect();
+            if left.is_empty() {
+                break;
+            }
+            left.sort_by(|&a, &b| at[a].cmp(&at[b]));
+            // Cut by range: each span's piece up to its range's end.
+            let mut groups: Vec<Vec<(usize, Vec<u8>, Vec<u8>)>> = Vec::new();
+            let mut bound: Option<Option<Vec<u8>>> = None;
+            for i in left {
+                let cur = at[i].clone().unwrap_or_default();
+                let inside = match &bound {
+                    Some(b) => b.as_deref().is_none_or(|e| cur.as_slice() < e),
+                    None => false,
+                };
+                if !inside {
+                    bound = Some(self.t.bound(&cur));
+                    groups.push(Vec::new());
+                }
+                let end = spans[i].1;
+                let piece = match bound.as_ref().and_then(Option::as_deref) {
+                    Some(b) if b < end => b.to_vec(),
+                    _ => end.to_vec(),
+                };
+                if let Some(g) = groups.last_mut() {
+                    g.push((i, cur, piece));
+                }
+            }
+            let ops: Vec<TxnOp> = groups
+                .iter()
+                .map(|g| TxnOp::Scans {
+                    spans: g.iter().map(|(_, a, b)| (a.clone(), b.clone())).collect(),
+                    ts: self.ts,
+                    limit: self.limit,
+                    txn: Some(self.id),
+                    max: PAGE,
+                })
+                .collect();
+            self.late()?;
+            self.calls += ops.len() as u64;
+            let outs = self.t.call_all(ops).await;
+            let mut uncertain: Option<Hybrid> = None;
+            let mut locked: Option<(Vec<u8>, Intent)> = None;
+            for (g, got) in groups.iter().zip(outs) {
+                let scans = match got {
+                    // The range cut or moved: its spans again, cut anew.
+                    Err(Fault::Moved) => continue,
+                    Err(f) => return Err(fault(f)),
+                    Ok(TxnOut::Scans(scans)) if scans.len() == g.len() => scans,
+                    Ok(_) => return Err(Error::Unavailable),
+                };
+                for ((i, _, piece), scan) in g.iter().zip(scans) {
+                    match scan {
+                        Scan::Rows(got, resume) => {
+                            rows[*i].extend(got);
+                            at[*i] = match resume {
+                                Some(k) => Some(k),
+                                None if piece.as_slice() < spans[*i].1 => Some(piece.clone()),
+                                None => None,
+                            };
+                        }
+                        // Read again from where it was, once resolved.
+                        Scan::Locked(k, intent) => {
+                            if locked.is_none() {
+                                locked = Some((k, intent));
+                            }
+                        }
+                        Scan::Uncertain(t) => uncertain = uncertain.max(Some(t)),
+                    }
+                }
+            }
+            if let Some(t) = uncertain {
+                // Its timestamp moved: every span read again at it.
+                self.move_to(t).await?;
+                rows.iter_mut().for_each(Vec::clear);
+                at = fresh();
+            } else if let Some((k, intent)) = locked {
+                self.conflict(&k, &intent, &mut wait).await?;
+            }
+        }
+        Ok(spans
+            .iter()
+            .zip(rows)
+            .map(|((a, b), got)| {
+                self.reads.push((a.to_vec(), Some(b.to_vec())));
+                let mut all: BTreeMap<Vec<u8>, Vec<u8>> = got.into_iter().collect();
+                for (k, v) in self
+                    .writes
+                    .range(a.to_vec()..)
+                    .take_while(|(k, _)| k.as_slice() < *b)
+                {
+                    match v {
+                        Some(v) => all.insert(k.clone(), v.clone()),
+                        None => all.remove(k),
+                    };
+                }
+                all.into_iter().collect()
+            })
+            .collect())
     }
 
     /// Keys `[start, end)` (`end` `None`: to the last) with their values,
@@ -934,9 +1057,23 @@ impl<T: Transport> Txn<T> {
                 since: Hybrid::ZERO,
             },
         };
-        let rec = match self.call(op).await {
-            Ok(TxnOut::Record(Some(r))) => r,
-            _ => return Err(Error::Ambiguous),
+        // Asked again while its range is unreachable (a leader being
+        // elected, its answer lost): the push changes nothing the second
+        // time.  Until its deadline, and a few times past it.
+        let mut wait = WAIT;
+        let mut tries = 0;
+        let rec = loop {
+            tries += 1;
+            match self.call(op.clone()).await {
+                Ok(TxnOut::Record(Some(r))) => break r,
+                Err(Fault::Unavailable | Fault::Ambiguous | Fault::Moved)
+                    if self.late().is_ok() || tries < GIVE_UP_TRIES =>
+                {
+                    self.t.sleep(wait).await;
+                    wait = (wait * 2).min(WAIT_MAX);
+                }
+                _ => return Err(Error::Ambiguous),
+            }
         };
         let keys = match &rec.status {
             Status::Staging(keys) => keys.clone(),

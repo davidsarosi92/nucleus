@@ -416,6 +416,33 @@ impl KvTxn for ClusterTxn {
         Ok(())
     }
 
+    // A range's spans in one command, every range's at once (§M22).
+    fn scan_many(
+        &self,
+        spans: &[(&[u8], &[u8])],
+        out: &mut Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<()> {
+        let ks: Vec<(Vec<u8>, Vec<u8>)> = spans
+            .iter()
+            .map(|(a, b)| (prefixed(a), prefixed(b)))
+            .collect();
+        let refs: Vec<(&[u8], &[u8])> = ks
+            .iter()
+            .map(|(a, b)| (a.as_slice(), b.as_slice()))
+            .collect();
+        let first = spans.first().map_or(&[][..], |s| s.0);
+        let got = self.with(first, async |t| t.scan_many(&refs).await)?;
+        *out = got
+            .into_iter()
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(k, v)| (k[1..].to_vec(), v))
+                    .collect()
+            })
+            .collect();
+        Ok(())
+    }
+
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let (from, to) = span(start, end);
         Ok(Box::new(Pages {

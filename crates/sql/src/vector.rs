@@ -2757,7 +2757,7 @@ impl Lookup<'_> {
             match &self.point {
                 // On a store whose reads go far (a cluster's ranges): the
                 // batch's rows read at once (§M22 Q3).
-                Some(p) if p.reads_one() && cx.ctx.txn.takes_fragments() => {
+                Some(p) if p.reads_many() && cx.ctx.txn.takes_fragments() => {
                     crate::exec::look_up_many(
                         left,
                         self.right,

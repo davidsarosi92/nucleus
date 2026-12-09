@@ -3280,17 +3280,19 @@ impl<'a> KeyLookup<'a> {
         }
     }
 
-    /// Whether it reads a left row's one right row by its whole primary
-    /// key.
-    pub(crate) fn reads_one(&self) -> bool {
-        self.get
+    /// Whether many left rows' right rows may be read at once
+    /// ([`join_many`](Self::join_many)): by the whole primary key, or by
+    /// a prefix of it.
+    pub(crate) fn reads_many(&self) -> bool {
+        self.index.is_none()
     }
 
     /// [`join`](Self::join) for many left rows, a right side read by its
-    /// whole primary key: every row's read at once
-    /// ([`get_many`](crate::storage::TableStorage::get_many) — a cluster's
-    /// ranges each asked once, §M22 Q3), what each gives pushed in the
-    /// left rows' order.  A row whose read is the plan's goes to
+    /// primary key or a prefix of it: every row's read at once
+    /// ([`get_many`](crate::storage::TableStorage::get_many) or
+    /// [`scan_many`](crate::storage::TableStorage::scan_many) — a
+    /// cluster's ranges each asked once, §M22), what each gives pushed in
+    /// the left rows' order.  A row whose read is the plan's goes to
     /// `planned`.
     fn join_many(
         &self,
@@ -3309,28 +3311,72 @@ impl<'a> KeyLookup<'a> {
             .needed
             .get(&(self.scan as *const Plan as usize))
             .map(Vec::as_slice);
-        let mut rows = Vec::with_capacity(fetch.len());
+        // Each key's right rows: one by the whole key, a span's by a
+        // prefix.
+        let mut found: Vec<Vec<Row>> = Vec::with_capacity(fetch.len());
         if !fetch.is_empty() {
             if !self.read.load(std::sync::atomic::Ordering::Relaxed) {
                 self.read.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             let mut labels = crate::enums::Labels::default();
-            self.storage
-                .get_many(ctx.txn, self.table, &fetch, wanted, &mut labels, &mut rows)?;
+            if self.get {
+                let mut rows = Vec::with_capacity(fetch.len());
+                self.storage.get_many(
+                    ctx.txn,
+                    self.table,
+                    &fetch,
+                    wanted,
+                    &mut labels,
+                    &mut rows,
+                )?;
+                found.extend(rows.into_iter().map(|r| r.into_iter().collect()));
+            } else {
+                let spans = fetch
+                    .iter()
+                    .map(|k| prefix_end(k).map(|e| (k.clone(), e)))
+                    .collect::<Option<Vec<_>>>();
+                let read = match &spans {
+                    Some(spans) => self.storage.scan_many(
+                        ctx.txn,
+                        self.table,
+                        spans,
+                        wanted,
+                        &mut labels,
+                        &mut found,
+                    )?,
+                    None => false,
+                };
+                // Not so here: each read as one row's.
+                if !read {
+                    found.clear();
+                    for k in &fetch {
+                        let rows =
+                            scan_range(self.table, k.clone(), prefix_end(k), None, ctx, wanted)?
+                                .map(|r| r.map(|(_, row)| row))
+                                .collect::<Result<Vec<_>>>()?;
+                        found.push(rows);
+                    }
+                }
+            }
         }
-        let mut rows = rows.into_iter();
+        let mut found = found.into_iter();
         for (l, key) in left.into_iter().zip(keys) {
             let Some(key) = key else {
                 planned(l, out)?;
                 continue;
             };
             let mut matched = false;
-            if key.is_some()
-                && let Some(row) = rows.next().flatten()
-            {
-                crate::budget::charge_scan()?;
-                if let Some(r) = self.through(&l, row, ctx, outer)? {
-                    matched = self.matched(&l, r, spec, out)?;
+            if key.is_some() {
+                for row in found.next().unwrap_or_default() {
+                    crate::budget::charge_scan()?;
+                    if let Some(r) = self.through(&l, row, ctx, outer)?
+                        && self.matched(&l, r, spec, out)?
+                    {
+                        matched = true;
+                        if spec.existence() {
+                            break;
+                        }
+                    }
                 }
             }
             Self::ended(l, matched, spec, out);

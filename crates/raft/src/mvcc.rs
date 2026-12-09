@@ -934,6 +934,22 @@ pub enum TxnOp {
         #[allow(missing_docs)]
         txn: Option<TxnId>,
     },
+    /// Spans `[start, end)` of one range read at `ts`, uncertain up to
+    /// `limit`, by `txn` — each as [`TxnOp::Scan`] reads it, at most `max`
+    /// rows a span, in one command (§M22: a lookup join's key prefixes, a
+    /// range's at once).  The spans are in key order.
+    Scans {
+        #[allow(missing_docs)]
+        spans: Vec<(Vec<u8>, Vec<u8>)>,
+        #[allow(missing_docs)]
+        ts: Hybrid,
+        #[allow(missing_docs)]
+        limit: Hybrid,
+        #[allow(missing_docs)]
+        txn: Option<TxnId>,
+        #[allow(missing_docs)]
+        max: u32,
+    },
     /// Keys `[start, end)` read ([`scan`]); `end` within the range.
     Scan {
         #[allow(missing_docs)]
@@ -1017,6 +1033,8 @@ pub enum TxnOut {
     Reads(Vec<Read>),
     #[allow(missing_docs)]
     Scanned(Scan),
+    /// [`TxnOp::Scans`]'s: a span's scan, in its order.
+    Scans(Vec<Scan>),
     /// Whether the reads were the same.
     Refreshed(bool),
     /// Whether the intent was there.
@@ -1089,6 +1107,7 @@ impl TxnOp {
             TxnOp::Scan { start, .. } | TxnOp::Refresh { start, .. } => start,
             TxnOp::OnePhase { writes, .. } => writes.first().map_or(&[][..], |w| &w.0),
             TxnOp::Reads { keys, .. } => keys.first().map_or(&[][..], Vec::as_slice),
+            TxnOp::Scans { spans, .. } => spans.first().map_or(&[][..], |s| &s.0),
             TxnOp::Record { anchor, .. } => anchor,
         }
     }
@@ -1098,6 +1117,7 @@ impl TxnOp {
         match self {
             TxnOp::OnePhase { writes, .. } => writes.iter().map(|w| w.0.as_slice()).collect(),
             TxnOp::Reads { keys, .. } => keys.iter().map(Vec::as_slice).collect(),
+            TxnOp::Scans { spans, .. } => spans.iter().map(|s| s.0.as_slice()).collect(),
             _ => vec![self.key()],
         }
     }
@@ -1106,6 +1126,8 @@ impl TxnOp {
     pub fn end(&self) -> Option<Option<&[u8]>> {
         match self {
             TxnOp::Scan { end, .. } | TxnOp::Refresh { end: Some(end), .. } => Some(end.as_deref()),
+            // The farthest of its spans' ends.
+            TxnOp::Scans { spans, .. } => spans.iter().map(|s| s.1.as_slice()).max().map(Some),
             _ => None,
         }
     }
@@ -1220,6 +1242,24 @@ impl TxnOp {
                     }
                 }
             }
+            TxnOp::Scans {
+                spans,
+                ts,
+                limit,
+                txn,
+                max,
+            } => {
+                w.u8(10);
+                w.u32(spans.len() as u32);
+                for (a, b) in spans {
+                    w.bytes(a);
+                    w.bytes(b);
+                }
+                w.u64(ts.raw());
+                w.u64(limit.raw());
+                txn_opt(w, *txn);
+                w.u32(*max);
+            }
             TxnOp::Scan {
                 start,
                 end,
@@ -1298,6 +1338,19 @@ impl TxnOp {
                     ts: ts(r)?,
                     limit: ts(r)?,
                     txn: read_txn_opt(r)?,
+                }
+            }
+            10 => {
+                let n = r.u32()?;
+                let spans = (0..n)
+                    .map(|_| Some((r.bytes()?.to_vec(), r.bytes()?.to_vec())))
+                    .collect::<Option<Vec<_>>>()?;
+                TxnOp::Scans {
+                    spans,
+                    ts: ts(r)?,
+                    limit: ts(r)?,
+                    txn: read_txn_opt(r)?,
+                    max: r.u32()?,
                 }
             }
             3 => TxnOp::Resolve {
@@ -1394,6 +1447,43 @@ fn read_out(w: &mut Writer, x: &Read) {
     }
 }
 
+fn scan_out(w: &mut Writer, s: &Scan) {
+    match s {
+        Scan::Rows(rows, resume) => {
+            w.u8(0);
+            w.u32(u32::try_from(rows.len()).expect("fewer"));
+            for (k, v) in rows {
+                w.bytes(k);
+                w.bytes(v);
+            }
+            value(w, resume.as_deref());
+        }
+        Scan::Locked(k, i) => {
+            w.u8(1);
+            w.bytes(k);
+            i.write(w);
+        }
+        Scan::Uncertain(at) => {
+            w.u8(2);
+            w.u64(at.raw());
+        }
+    }
+}
+
+fn read_scan_out(r: &mut Reader<'_>) -> Option<Scan> {
+    Some(match r.u8()? {
+        0 => {
+            let rows = (0..r.u32()?)
+                .map(|_| Some((r.bytes()?.to_vec(), r.bytes()?.to_vec())))
+                .collect::<Option<Vec<_>>>()?;
+            Scan::Rows(rows, read_value(r)?)
+        }
+        1 => Scan::Locked(r.bytes()?.to_vec(), Intent::read(r)?),
+        2 => Scan::Uncertain(ts(r)?),
+        _ => return None,
+    })
+}
+
 fn read_read_out(r: &mut Reader<'_>) -> Option<Read> {
     Some(match r.u8()? {
         0 => {
@@ -1454,27 +1544,15 @@ impl TxnOut {
                     }
                 }
             }
-            TxnOut::Scanned(s) => {
+            TxnOut::Scanned(x) => {
                 w.u8(5);
-                match s {
-                    Scan::Rows(rows, resume) => {
-                        w.u8(0);
-                        w.u32(u32::try_from(rows.len()).expect("fewer"));
-                        for (k, v) in rows {
-                            w.bytes(k);
-                            w.bytes(v);
-                        }
-                        value(&mut w, resume.as_deref());
-                    }
-                    Scan::Locked(k, i) => {
-                        w.u8(1);
-                        w.bytes(k);
-                        i.write(&mut w);
-                    }
-                    Scan::Uncertain(at) => {
-                        w.u8(2);
-                        w.u64(at.raw());
-                    }
+                scan_out(&mut w, x);
+            }
+            TxnOut::Scans(xs) => {
+                w.u8(10);
+                w.u32(xs.len() as u32);
+                for x in xs {
+                    scan_out(&mut w, x);
                 }
             }
             TxnOut::Refreshed(b) => {
@@ -1530,17 +1608,11 @@ impl TxnOut {
                 1 => Some(Record::read(r)?),
                 _ => return None,
             }),
-            5 => TxnOut::Scanned(match r.u8()? {
-                0 => {
-                    let rows = (0..r.u32()?)
-                        .map(|_| Some((r.bytes()?.to_vec(), r.bytes()?.to_vec())))
-                        .collect::<Option<Vec<_>>>()?;
-                    Scan::Rows(rows, read_value(r)?)
-                }
-                1 => Scan::Locked(r.bytes()?.to_vec(), Intent::read(r)?),
-                2 => Scan::Uncertain(ts(r)?),
-                _ => return None,
-            }),
+            5 => TxnOut::Scanned(read_scan_out(r)?),
+            10 => {
+                let n = r.u32()?;
+                TxnOut::Scans((0..n).map(|_| read_scan_out(r)).collect::<Option<_>>()?)
+            }
             6 => TxnOut::Refreshed(read_bool(r)?),
             8 => TxnOut::Found(read_bool(r)?),
             7 => TxnOut::OnePhase(match r.u8()? {
@@ -1581,6 +1653,18 @@ pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> 
         } => TxnOut::Reads(
             keys.iter()
                 .map(|k| read(t, k, *ts, *limit, *txn))
+                .collect::<Result<_>>()?,
+        ),
+        TxnOp::Scans {
+            spans,
+            ts,
+            limit,
+            txn,
+            max,
+        } => TxnOut::Scans(
+            spans
+                .iter()
+                .map(|(a, b)| scan(t, floor, a, Some(b), *ts, *limit, *txn, *max))
                 .collect::<Result<_>>()?,
         ),
         TxnOp::Scan {
@@ -2280,6 +2364,20 @@ mod tests {
                 limit: at(4),
                 txn: None,
             },
+            TxnOp::Scans {
+                spans: vec![(b"a".to_vec(), b"b".to_vec()), (Vec::new(), b"z".to_vec())],
+                ts: at(4),
+                limit: at(6),
+                txn: Some(9),
+                max: 64,
+            },
+            TxnOp::Scans {
+                spans: Vec::new(),
+                ts: at(4),
+                limit: at(4),
+                txn: None,
+                max: 0,
+            },
             TxnOp::Scan {
                 start: Vec::new(),
                 end: Some(b"z".to_vec()),
@@ -2379,6 +2477,12 @@ mod tests {
                 Read::Uncertain(at(8)),
             ]),
             TxnOut::Reads(Vec::new()),
+            TxnOut::Scans(vec![
+                Scan::Rows(vec![(b"k".to_vec(), b"v".to_vec())], Some(b"l".to_vec())),
+                Scan::Rows(Vec::new(), None),
+                Scan::Uncertain(at(5)),
+            ]),
+            TxnOut::Scans(Vec::new()),
             TxnOut::Scanned(Scan::Rows(
                 vec![(b"a".to_vec(), b"1".to_vec())],
                 Some(b"b".to_vec()),

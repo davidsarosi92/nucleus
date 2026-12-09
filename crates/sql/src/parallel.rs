@@ -38,6 +38,14 @@ impl KvTxn for SharedTxn<'_> {
         self.0.get_many(keys, out)
     }
 
+    fn scan_many(
+        &self,
+        spans: &[(&[u8], &[u8])],
+        out: &mut Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    ) -> nucleus_kv::Result<()> {
+        self.0.scan_many(spans, out)
+    }
+
     fn scan<'a>(
         &'a self,
         start: Bound<&[u8]>,

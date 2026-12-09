@@ -2818,7 +2818,8 @@ transaction's own read does not push its own write.  Marks go through
 the log with the reads, so a new leader has them; a split gives the
 right range the left's floor, a merge keeps the higher.  Further
 commands: read several keys of one range at once (each as a read of it
-alone, §M22 Q3), scan a span (rows, and where to go on), refresh reads from
+alone, §M22 Q3), scan several spans of one range at once (each as a scan
+of it alone), scan a span (rows, and where to go on), refresh reads from
 one timestamp to another (no version and no other's intent between:
 then marked there), one-phase commit (every write a version at once,
 refused when it would have to move), and a record's push (below).
@@ -2956,6 +2957,9 @@ where their ranges end and sends each range one command reading its
 keys, every range's at once; a key locked by another transaction or
 read uncertainly is handled as a single read's is, and its keys asked
 again.  A thousand rows' lookups cost 31 ms on three nodes, not 776.
+A lookup by a prefix of the primary key (an order's lines) reads its
+batch's spans so (`KvTxn::scan_many`): each range one command reading
+its spans, every range's at once.
 
 **What the reader keeps** (§M22 Q2).  A `DISTINCT`, and a sort under a
 `LIMIT` (a top-N, the rows `OFFSET` skips counted), tell the scan below

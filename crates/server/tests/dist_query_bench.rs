@@ -14,6 +14,11 @@
 //! - a join from a small table by the big one's key (a lookup each).
 //!
 //! `NUCLEUS_DQ_ROWS` sets the big table's rows (default 50,000).
+//!
+//! `tpch_on_the_cluster` (§M22 Q4): TPC-H's 22 queries on one server and
+//! on the cluster (its keys cut into [`PARTS`] ranges or more), their
+//! answers compared and their medians printed — the data, schema and
+//! queries from `bench/tpch_cluster.py`'s directory, `NUCLEUS_TPCH_DIR`.
 //! `cargo test --release -p nucleus-server --test dist_query_bench --
 //! --ignored --nocapture` (ignored by default: it measures, it checks
 //! only the answers agree).
@@ -167,6 +172,9 @@ fn cut(nodes: &[Arc<KvNode>]) -> usize {
         .map(|r| r.unwrap().0)
         .collect();
     drop(t);
+    if std::env::var_os("NUCLEUS_TPCH_TRACE").is_some() {
+        eprintln!("cut: {} keys scanned", keys.len());
+    }
     // The table's rows are the bulk of the keys: cut them evenly.
     let at: Vec<Vec<u8>> = (1..PARTS)
         .map(|p| {
@@ -177,18 +185,25 @@ fn cut(nodes: &[Arc<KvNode>]) -> usize {
         .collect();
     let directory = || nodes[0].status().directory.unwrap();
     for k in &at {
-        let range = directory().range_of(k).unwrap().desc.id;
-        wait("a split asked", || {
-            nodes.iter().any(|n| {
-                n.ask(Request::Split {
-                    range,
-                    at: k.clone(),
-                })
-            })
-        });
+        // Asked again now and then: the driver passes a split over while
+        // the range's members change (the last split's new range filling).
+        let mut asked = Instant::now() - Duration::from_secs(10);
         wait("the split done", || {
+            if asked.elapsed() >= Duration::from_secs(2) {
+                asked = Instant::now();
+                let range = directory().range_of(k).unwrap().desc.id;
+                nodes.iter().any(|n| {
+                    n.ask(Request::Split {
+                        range,
+                        at: k.clone(),
+                    })
+                });
+            }
             directory().range_of(k).is_some_and(|r| r.desc.start == *k)
         });
+        if std::env::var_os("NUCLEUS_TPCH_TRACE").is_some() {
+            eprintln!("cut: split at {k:?} done");
+        }
     }
     wait("every range on all three, again", || {
         nodes.iter().all(|n| {
@@ -377,5 +392,180 @@ fn what_a_query_costs_on_the_cluster() {
         "",
         forwarded[forwarded.len() / 2]
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// TPC-H's tables, indexes and statistics loaded from `dir`
+/// (`bench/tpch_cluster.py`'s): each table's rows a few thousand a
+/// `COPY`, so each is a transaction of its own (a cluster's has a
+/// deadline).
+fn load_tpch(c: &mut nucleus_client::Client, dir: &std::path::Path) {
+    let schema = std::fs::read_to_string(dir.join("schema.sql")).unwrap();
+    let tables = std::fs::read_to_string(dir.join("tables.txt")).unwrap();
+    let (ddl, indexes): (Vec<&str>, Vec<&str>) = schema
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .partition(|s| s.starts_with("CREATE TABLE"));
+    for stmt in ddl {
+        c.execute(stmt, &[]).unwrap();
+    }
+    for t in tables.lines().filter(|t| !t.is_empty()) {
+        let rows = std::fs::read_to_string(dir.join(format!("{t}.tbl"))).unwrap();
+        let lines: Vec<&str> = rows.lines().collect();
+        for chunk in lines.chunks(2000) {
+            let mut data = chunk.join("\n");
+            data.push('\n');
+            c.copy_in(
+                &format!("COPY {t} FROM STDIN WITH (FORMAT csv, DELIMITER '|')"),
+                &mut data.as_bytes(),
+            )
+            .unwrap();
+        }
+    }
+    for stmt in indexes {
+        c.execute(stmt, &[]).unwrap();
+    }
+    c.execute("ANALYZE", &[]).unwrap();
+}
+
+/// A query's answer, its rows as a sorted multiset (doubles to six
+/// digits): ties a sort leaves may come in either order.
+fn answer(rows: &[Vec<nucleus_client::Value>]) -> Vec<String> {
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|v| match v {
+                    nucleus_client::Value::Float(x) => format!("{x:.6}"),
+                    v => format!("{v:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// `EXPLAIN ANALYZE` of the queries `NUCLEUS_TPCH_EXPLAIN` names (`3,4`).
+fn explain_tpch(c: &mut nucleus_client::Client, queries: &[(String, String)], on: &str) {
+    let Ok(which) = std::env::var("NUCLEUS_TPCH_EXPLAIN") else {
+        return;
+    };
+    for n in which
+        .split(',')
+        .filter_map(|n| n.trim().parse::<usize>().ok())
+    {
+        let Some((name, q)) = queries.get(n.wrapping_sub(1)) else {
+            continue;
+        };
+        eprintln!("--- {name} on {on}");
+        for r in c.rows(&format!("EXPLAIN ANALYZE {q}"), &[]).unwrap() {
+            if let Some(nucleus_client::Value::Text(t)) = r.first() {
+                eprintln!("{t}");
+            }
+        }
+    }
+}
+
+/// The 22 queries, each a few times: its median and its answer.
+fn tpch_runs(
+    c: &mut nucleus_client::Client,
+    queries: &[(String, String)],
+    runs: usize,
+) -> Vec<(Duration, Vec<String>)> {
+    queries
+        .iter()
+        .map(|(name, q)| {
+            if std::env::var_os("NUCLEUS_TPCH_TRACE").is_some() {
+                eprintln!("running {name}");
+            }
+            let mut got = Vec::new();
+            let mut t: Vec<Duration> = (0..runs + 1)
+                .map(|_| {
+                    let s = Instant::now();
+                    let rows = c.rows(q, &[]).unwrap();
+                    let e = s.elapsed();
+                    got = answer(&rows);
+                    e
+                })
+                .skip(1)
+                .collect();
+            t.sort();
+            (t[runs / 2], got)
+        })
+        .collect()
+}
+
+#[test]
+#[ignore]
+fn tpch_on_the_cluster() {
+    let Some(dir) = std::env::var_os("NUCLEUS_TPCH_DIR") else {
+        eprintln!("NUCLEUS_TPCH_DIR is not set: run bench/tpch_cluster.py first");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let queries: Vec<(String, String)> = (1..=22)
+        .map(|n| {
+            let q = std::fs::read_to_string(dir.join(format!("q{n}.sql"))).unwrap();
+            (format!("Q{n}"), q)
+        })
+        .collect();
+    let root = temp("tpch");
+    let mut c = client(one(&root));
+    let s = Instant::now();
+    load_tpch(&mut c, &dir);
+    eprintln!("one server: loaded in {:?}", s.elapsed());
+    let alone = tpch_runs(&mut c, &queries, 3);
+    explain_tpch(&mut c, &queries, "one server");
+    drop(c);
+
+    let (nodes, ports) = cluster(&root);
+    let mut c = client(ports[0]);
+    c.execute("SET statement_timeout = '600s'", &[]).unwrap();
+    let s = Instant::now();
+    load_tpch(&mut c, &dir);
+    eprintln!("cluster: loaded in {:?}", s.elapsed());
+    if std::env::var_os("NUCLEUS_TPCH_TRACE").is_some() {
+        eprintln!("cut: starting");
+    }
+    let leader = cut(&nodes);
+    let ranges = nodes[0].status().directory.unwrap().ranges.len();
+    eprintln!("cluster: {ranges} ranges");
+    drop(c);
+    let mut c = client(ports[leader]);
+    c.execute("SET statement_timeout = '600s'", &[]).unwrap();
+    let spread = tpch_runs(&mut c, &queries, 3);
+    explain_tpch(&mut c, &queries, "the cluster");
+
+    eprintln!(
+        "{:<6} {:>12} {:>12} {:>8}  answer",
+        "query", "one server", "cluster", "ratio"
+    );
+    let mut differ = Vec::new();
+    for (((name, q), (a, x)), (b, y)) in queries.iter().zip(&alone).zip(&spread) {
+        let verdict = if x == y {
+            "same"
+        } else if q.to_uppercase().contains("LIMIT") {
+            "differs (ties at the LIMIT?)"
+        } else {
+            differ.push(name.clone());
+            "DIFFERS"
+        };
+        eprintln!(
+            "{name:<6} {a:>12.2?} {b:>12.2?} {:>7.1}×  {verdict}",
+            b.as_secs_f64() / a.as_secs_f64()
+        );
+    }
+    let geo = |v: &[(Duration, Vec<String>)]| {
+        (v.iter().map(|(d, _)| d.as_secs_f64().ln()).sum::<f64>() / v.len() as f64).exp()
+    };
+    eprintln!(
+        "geometric mean: one server {:.2} ms, cluster {:.2} ms",
+        geo(&alone) * 1e3,
+        geo(&spread) * 1e3
+    );
+    assert!(differ.is_empty(), "answers differ: {differ:?}");
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -245,6 +245,25 @@ pub trait TableStorage: Send + Sync {
         Ok(())
     }
 
+    /// The rows of each of `spans` (`[start, end)` of the primary index),
+    /// the columns `wanted` marks decoded, into `out` in the spans' order —
+    /// `false` where this storage does not read them so (the caller scans
+    /// each): a storage over the transaction's keys may read them together
+    /// ([`KvTxn::scan_many`], a cluster's ranges each asked once, §M22).
+    /// By default `false`.
+    fn scan_many(
+        &self,
+        txn: &dyn KvTxn,
+        t: &Table,
+        spans: &[(Vec<u8>, Vec<u8>)],
+        wanted: Option<&[bool]>,
+        labels: &mut Labels,
+        out: &mut Vec<Vec<Row>>,
+    ) -> Result<bool> {
+        let _ = (txn, t, spans, wanted, labels, out);
+        Ok(false)
+    }
+
     /// The rows under `keys` (sorted, each once), the columns `wanted`
     /// marks decoded, given to `f` in key order with their key's position
     /// — those there are: the rows an index found.  By default a lookup
@@ -634,6 +653,33 @@ impl TableStorage for RowStorage {
             });
         }
         Ok(())
+    }
+
+    fn scan_many(
+        &self,
+        txn: &dyn KvTxn,
+        t: &Table,
+        spans: &[(Vec<u8>, Vec<u8>)],
+        wanted: Option<&[bool]>,
+        labels: &mut Labels,
+        out: &mut Vec<Vec<Row>>,
+    ) -> Result<bool> {
+        let refs: Vec<(&[u8], &[u8])> = spans
+            .iter()
+            .map(|(a, b)| (a.as_slice(), b.as_slice()))
+            .collect();
+        let mut got = Vec::with_capacity(spans.len());
+        txn.scan_many(&refs, &mut got)?;
+        out.clear();
+        for entries in got {
+            out.push(
+                entries
+                    .iter()
+                    .map(|(k, v)| crate::large::read_some(txn, t, k, v, labels, wanted))
+                    .collect::<Result<_>>()?,
+            );
+        }
+        Ok(true)
     }
 
     /// By a merge with the table's scan: seeks where the keys lie far
