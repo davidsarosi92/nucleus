@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nucleus_client::Value;
-use nucleus_kv::{Database, Kv, Options};
+use nucleus_kv::{Database, Kv, Options, TxnOptions};
+use nucleus_raft::driver::Request;
 use nucleus_server::Config;
 use nucleus_server::clusterkv::ClusterKv;
 use nucleus_server::kvnode::{KvConfig, KvNode, init, timestamps_source};
@@ -399,5 +400,142 @@ fn a_scan_over_more_own_writes_than_a_page() {
     c.execute("COMMIT", &[]).unwrap();
     let rows = c.rows("SELECT count(*), sum(v) FROM w", &[]).unwrap();
     assert_eq!((int(&rows[0][0]), int(&rows[0][1])), (1000, 500_500));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The cluster's keys cut into `parts` ranges of about equal size.
+fn cut(nodes: &[Arc<KvNode>], parts: usize) {
+    let kv = ClusterKv::new(Arc::clone(&nodes[0])).unwrap();
+    let t = kv.begin(TxnOptions::read_only()).unwrap();
+    let keys: Vec<Vec<u8>> = t
+        .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+        .unwrap()
+        .map(|r| r.unwrap().0)
+        .collect();
+    drop(t);
+    let directory = || nodes[0].status().directory.unwrap();
+    for p in 1..parts {
+        let mut k = vec![0x01];
+        k.extend_from_slice(&keys[keys.len() * p / parts]);
+        let range = directory().range_of(&k).unwrap().desc.id;
+        wait("a split asked", || {
+            nodes.iter().any(|n| {
+                n.ask(Request::Split {
+                    range,
+                    at: k.clone(),
+                })
+            })
+        });
+        wait("the split done", || {
+            directory().range_of(&k).is_some_and(|r| r.desc.start == k)
+        });
+    }
+}
+
+/// Aggregates run on the ranges (§M22 Q2) answer as the executor's own:
+/// each query against the same over `OFFSET 0`, which the ranges do not
+/// aggregate — groups of every kind, NULLs, conditions, parameters, no
+/// rows, more groups than a page holds, errors, an aggregate a node does
+/// not run, and a transaction's own writes.
+#[test]
+fn aggregates_run_on_the_ranges_as_on_one_server() {
+    let root = temp("aggregates");
+    let (nodes, ports) = servers(&root, "oracle");
+    let mut c = client(ports[0]);
+    run(&mut c, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    run(
+        &mut c,
+        "CREATE TABLE a (id INT PRIMARY KEY, i INT, t TEXT, r REAL, n NUMERIC, \
+         b BOOL, m mood, d DATE)",
+    );
+    run(
+        &mut c,
+        "INSERT INTO a SELECT g, CASE WHEN g % 17 = 0 THEN NULL ELSE g % 50 END, \
+         CASE WHEN g % 13 = 0 THEN NULL ELSE 'x' || (g % 7) END, g * 0.25, g * 1.5, \
+         g % 3 = 0, (ARRAY['sad', 'ok', 'happy'])[g % 3 + 1]::mood, \
+         DATE '2026-01-01' + g % 40 \
+         FROM generate_series(1, 10000) g",
+    );
+    // Two ranges of 5,000 rows: more groups than a page holds in each.
+    cut(&nodes, 2);
+    let same = |c: &mut nucleus_client::Client, sql: &str, params: &[Value]| {
+        let direct = sql.replace("{a}", "a");
+        let apart = sql.replace("{a}", "(SELECT * FROM a OFFSET 0) s");
+        let x = c.rows(&direct, params).map_err(|e| e.to_string());
+        let y = c.rows(&apart, params).map_err(|e| e.to_string());
+        match (&x, &y) {
+            (Ok(p), Ok(q)) => assert_eq!(format!("{p:?}"), format!("{q:?}"), "{direct}"),
+            (Err(p), Err(q)) => assert_eq!(p, q, "{direct}"),
+            _ => panic!("{direct}: {x:?} against {y:?}"),
+        }
+        x.is_ok()
+    };
+    let before = nucleus_sql::fragment::combined();
+    for sql in [
+        "SELECT count(*) FROM {a}",
+        "SELECT count(*), count(i), sum(i), min(i), max(i), avg(i) FROM {a}",
+        "SELECT sum(r), avg(r), sum(n), avg(n), min(t), max(t), min(d), max(d) FROM {a}",
+        "SELECT bool_and(b), bool_or(b), count(t) FROM {a}",
+        "SELECT i, count(*), sum(r) FROM {a} GROUP BY i ORDER BY i",
+        "SELECT t, count(*), max(id) FROM {a} GROUP BY t ORDER BY t",
+        "SELECT i % 5, t, count(*) FROM {a} WHERE id > 1000 GROUP BY i % 5, t ORDER BY 1, 2",
+        "SELECT d, sum(n) FROM {a} WHERE i IS NULL OR t LIKE 'x3%' GROUP BY d ORDER BY d",
+        "SELECT count(*), sum(i) FROM {a} WHERE id < 0",
+        "SELECT i, count(*) FROM {a} WHERE id < 0 GROUP BY i",
+        "SELECT b, count(*) FROM {a} WHERE id BETWEEN 1500 AND 4500 GROUP BY b ORDER BY b",
+        // More groups than a page holds.
+        "SELECT id % 5000, count(*), sum(i) FROM {a} GROUP BY id % 5000 ORDER BY 1",
+        "SELECT count(*) FROM (SELECT id FROM {a} GROUP BY id) z",
+        // Grouped by an enum: the executor's (a node has no labels).
+        "SELECT m, count(*) FROM {a} GROUP BY m ORDER BY m",
+        // Groups in the order their first rows come, as one pass has them.
+        "SELECT t, count(*) FROM {a} GROUP BY t",
+        // Over a projection.
+        "SELECT k, sum(v) FROM (SELECT i + 1 AS k, id * 2 AS v FROM {a} WHERE b) z \
+         GROUP BY k ORDER BY k",
+        "SELECT string_agg(t, ',') FROM {a} WHERE id < 40",
+        "SELECT array_agg(id) FROM {a} WHERE id < 30 AND t IS NOT NULL",
+    ] {
+        assert!(same(&mut c, sql, &[]), "{sql}");
+    }
+    assert!(same(
+        &mut c,
+        "SELECT t, sum(i) FROM {a} WHERE i > $1 AND t <> $2 GROUP BY t ORDER BY t",
+        &[Value::Int(20), Value::Text("x3".into())]
+    ));
+    // An error the same, wherever the aggregate runs.
+    assert!(!same(&mut c, "SELECT sum(100 / (i - 25)) FROM {a}", &[]));
+    assert!(!same(
+        &mut c,
+        "SELECT t, max(1 / (id - 4000)) FROM {a} GROUP BY t",
+        &[]
+    ));
+    let after = nucleus_sql::fragment::combined();
+    assert!(
+        after > before + 10,
+        "the ranges aggregated: {before} → {after}"
+    );
+    // A transaction's own writes: aggregated here.
+    c.execute("BEGIN", &[]).unwrap();
+    c.execute("UPDATE a SET i = 1000 WHERE id = 3", &[])
+        .unwrap();
+    c.execute("DELETE FROM a WHERE id = 5", &[]).unwrap();
+    c.execute("INSERT INTO a (id, i, t) VALUES (20000, 7, 'new')", &[])
+        .unwrap();
+    assert!(same(
+        &mut c,
+        "SELECT count(*), sum(i), max(i) FROM {a}",
+        &[]
+    ));
+    assert!(same(
+        &mut c,
+        "SELECT t, count(*) FROM {a} GROUP BY t ORDER BY t",
+        &[]
+    ));
+    c.execute("COMMIT", &[]).unwrap();
+    let rows = c
+        .rows("SELECT count(*), sum(i), max(i) FROM a", &[])
+        .unwrap();
+    assert_eq!((int(&rows[0][0]), int(&rows[0][2])), (10000, 1000));
     let _ = std::fs::remove_dir_all(&root);
 }

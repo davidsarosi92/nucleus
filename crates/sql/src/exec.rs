@@ -94,6 +94,10 @@ fn build_node<'a>(
             }
         }
         Plan::Aggregate { input, group, aggs } => {
+            // Where the rows are kept, if the store aggregates (§M22 Q2).
+            if let Some(rows) = crate::fragment::aggregate(input, group, aggs, ctx, outer)? {
+                return Ok(rows);
+            }
             if let Some(rows) = crate::vector::aggregate(input, plan, group, aggs, ctx, outer)? {
                 return Ok(rows);
             }

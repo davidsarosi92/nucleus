@@ -20,7 +20,26 @@
 //! columns (`u8` 0: all; 1 and a bit each), `u32` conditions and each
 //! condition as an expression: a tag (0 a constant and its value, 1 a
 //! column, 2 unary, 3 binary, 4 `IS [NOT] NULL`, 5 `[NOT] IN`, 6 `LIKE`,
-//! 7 `CASE`, 8 a built-in function by name, 9 `ARRAY[…]`) and its parts.
+//! 7 `CASE`, 8 a built-in function by name, 9 `ARRAY[…]`, 10 a cast to a
+//! type cast the same whatever the session) and its parts.
+//!
+//! An **aggregating** fragment (version 2, §M22 Q2) decides: a range
+//! sends, for the rows of a page that pass every condition, each group's
+//! key and its aggregates' partial states
+//! ([`GroupAccumulator::partial`](crate::ext::GroupAccumulator::partial)),
+//! which the executor combines as a parallel aggregation combines its
+//! morsels'.  So it carries every condition of the statement's scan, its
+//! `GROUP BY` and its aggregates' arguments (or it is not made), and a
+//! node that cannot run it on a page — a value stored out of line, an
+//! error — says so, and the executor aggregates the statement's rows
+//! itself, as if no fragment had been: errors are raised where they are
+//! now.  Its encoding: version 1's, `2` for `1`, then `u32` group
+//! expressions and each, `u32` aggregates and each as its name and `u32`
+//! arguments and each.  A group a node sends is an entry: the key of its
+//! first row in the page (so groups come in the order their first rows
+//! do, as one pass sees them), and `u32` values, the key's and the
+//! states', each as [`Writer::value`] writes it.  An entry whose value is
+//! empty: not aggregated.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,9 +49,12 @@ use crate::encoding::{Reader, Writer};
 use crate::error::{Error, Result};
 use crate::expr::{Ctx, Env, Expr};
 use crate::ext::{Registry, Volatility};
+use crate::plan::Plan;
 use crate::types::{DataType, Value};
 
 const VERSION: u8 = 1;
+/// An aggregating fragment's version (§M22 Q2).
+const AGGREGATING: u8 = 2;
 
 const UNARY: [UnaryOp; 4] = [UnaryOp::Neg, UnaryOp::Plus, UnaryOp::Not, UnaryOp::BitNot];
 
@@ -90,7 +112,17 @@ pub(crate) fn of(
     }
     let mut w = Writer(Vec::new());
     w.u8(VERSION).u32(u32::try_from(columns).ok()?);
-    match wanted.filter(|_| narrowed) {
+    write_wanted(&mut w, columns, wanted.filter(|_| narrowed));
+    w.u32(u32::try_from(conditions.len()).ok()?);
+    for c in conditions {
+        w.0.extend_from_slice(&c);
+    }
+    Some(w.0)
+}
+
+/// The wanted columns: `0`, all; `1` and a bit each.
+fn write_wanted(w: &mut Writer, columns: usize, wanted: Option<&[bool]>) {
+    match wanted {
         None => {
             w.u8(0);
         }
@@ -105,11 +137,6 @@ pub(crate) fn of(
             w.0.extend_from_slice(&bits);
         }
     }
-    w.u32(u32::try_from(conditions.len()).ok()?);
-    for c in conditions {
-        w.0.extend_from_slice(&c);
-    }
-    Some(w.0)
 }
 
 fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
@@ -213,10 +240,28 @@ fn expr(e: &Expr, table: &Table, ctx: &Ctx, w: &mut Writer) -> Option<()> {
                 expr(i, table, ctx, w)?;
             }
         }
+        Expr::Cast(x, ty) => {
+            let to = u8::try_from(CASTS.iter().position(|t| t == ty)?).ok()?;
+            w.u8(10).u8(to);
+            expr(x, table, ctx, w)?;
+        }
         _ => return None,
     }
     Some(())
 }
+
+/// The types a fragment casts to: those a value casts to the same way
+/// whatever the session (not text, whose form of a float or a date is
+/// the session's; not an enum, whose labels a node has not).
+const CASTS: [DataType; 7] = [
+    DataType::Bool,
+    DataType::SmallInt,
+    DataType::Integer,
+    DataType::BigInt,
+    DataType::Real,
+    DataType::Float,
+    DataType::Numeric,
+];
 
 fn optional(e: Option<&Expr>, table: &Table, ctx: &Ctx, w: &mut Writer) -> Option<()> {
     match e {
@@ -239,11 +284,20 @@ struct Fragment {
 }
 
 fn decode(b: &[u8]) -> Result<Fragment> {
-    let bad = || Error::internal("a malformed scan fragment");
     let mut r = Reader::new(b);
     if r.u8()? != VERSION {
-        return Err(bad());
+        return Err(Error::internal("a malformed scan fragment"));
     }
+    let f = header(&mut r)?;
+    if !r.is_empty() {
+        return Err(Error::internal("a malformed scan fragment"));
+    }
+    Ok(f)
+}
+
+/// A fragment's columns, wanted columns and conditions, after its version.
+fn header(r: &mut Reader) -> Result<Fragment> {
+    let bad = || Error::internal("a malformed scan fragment");
     let columns = r.u32()? as usize;
     let wanted = match r.u8()? {
         0 => None,
@@ -257,14 +311,7 @@ fn decode(b: &[u8]) -> Result<Fragment> {
         }
         _ => return Err(bad()),
     };
-    let count = r.u32()? as usize;
-    let mut conditions = Vec::with_capacity(count.min(64));
-    for _ in 0..count {
-        conditions.push(read_expr(&mut r, columns, 0)?);
-    }
-    if !r.is_empty() {
-        return Err(bad());
-    }
+    let conditions = read_exprs(r, columns)?;
     Ok(Fragment {
         columns,
         wanted,
@@ -274,6 +321,16 @@ fn decode(b: &[u8]) -> Result<Fragment> {
 
 /// How deep an expression a node reads.
 const DEPTH: usize = 256;
+
+/// A count, then that many expressions.
+fn read_exprs(r: &mut Reader, columns: usize) -> Result<Vec<Expr>> {
+    let count = r.u32()? as usize;
+    let mut out = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        out.push(read_expr(r, columns, 0)?);
+    }
+    Ok(out)
+}
 
 fn read_expr(r: &mut Reader, columns: usize, depth: usize) -> Result<Expr> {
     let bad = || Error::internal("a malformed scan fragment");
@@ -363,6 +420,10 @@ fn read_expr(r: &mut Reader, columns: usize, depth: usize) -> Result<Expr> {
                 items.push(*sub(r)?);
             }
             Expr::Array(items)
+        }
+        10 => {
+            let ty = *CASTS.get(usize::from(r.u8()?)).ok_or_else(bad)?;
+            Expr::Cast(sub(r)?, ty)
         }
         _ => return Err(bad()),
     })
@@ -457,6 +518,446 @@ fn mark(e: &Expr, m: &mut [bool]) {
             *m = true;
         }
     });
+}
+
+/// Whether `fragment` aggregates (version 2, §M22 Q2).
+pub fn aggregates(fragment: &[u8]) -> bool {
+    fragment.first() == Some(&AGGREGATING)
+}
+
+/// An aggregating fragment read back.
+struct Aggregating {
+    scan: Fragment,
+    group: Vec<Expr>,
+    aggs: Vec<(crate::ext::AggRef, Vec<Expr>)>,
+}
+
+fn decode_aggregating(b: &[u8]) -> Result<Aggregating> {
+    let bad = || Error::internal("a malformed scan fragment");
+    let mut r = Reader::new(b);
+    if r.u8()? != AGGREGATING {
+        return Err(bad());
+    }
+    let scan = header(&mut r)?;
+    let group = read_exprs(&mut r, scan.columns)?;
+    let n = r.u32()? as usize;
+    let mut aggs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let name = r.str()?;
+        let a = Registry::shared_builtin()
+            .aggregate(&name)
+            .cloned()
+            .ok_or_else(bad)?;
+        aggs.push((a, read_exprs(&mut r, scan.columns)?));
+    }
+    if !r.is_empty() {
+        return Err(bad());
+    }
+    Ok(Aggregating { scan, group, aggs })
+}
+
+/// The most groups a page's answer holds: past them, the page ends at
+/// the row before (the scan goes on from there).
+const PAGE_GROUPS: usize = 4096;
+
+/// Rows a node feeds its accumulators at once.
+const FEED: usize = 1024;
+
+/// A page's `rows` (keys and stored rows, in key order) aggregated by
+/// `fragment`: an entry a group (see the module's notes), and how many of
+/// the rows they hold — fewer than all when the groups grew past
+/// [`PAGE_GROUPS`].  What a node cannot run comes as one entry with an
+/// empty value: not aggregated.
+pub fn aggregate_page(
+    fragment: &[u8],
+    rows: &[(Vec<u8>, Vec<u8>)],
+) -> (Vec<(Vec<u8>, Vec<u8>)>, usize) {
+    match try_aggregate_page(fragment, rows) {
+        Ok(done) => done,
+        Err(_) => (
+            rows.first()
+                .map(|(k, _)| vec![(k.clone(), Vec::new())])
+                .unwrap_or_default(),
+            rows.len(),
+        ),
+    }
+}
+
+/// A page's groups being fed.
+struct PageGroups {
+    index: crate::fasthash::FastMap<Vec<Value>, u32>,
+    /// Each group's key and its first row's.
+    groups: Vec<(Vec<Value>, Vec<u8>)>,
+    accs: Vec<Box<dyn crate::ext::GroupAccumulator>>,
+    /// Rows waiting to be fed: each one's group, and each aggregate's
+    /// argument values.
+    pending: Vec<u32>,
+    args: Vec<Vec<Vec<Value>>>,
+}
+
+impl PageGroups {
+    /// Feeds the pending rows.
+    fn feed(&mut self, aggs: &[(crate::ext::AggRef, Vec<Expr>)]) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        for acc in &mut self.accs {
+            acc.resize(self.groups.len());
+        }
+        for (((agg, _), acc), args) in aggs.iter().zip(&mut self.accs).zip(&mut self.args) {
+            let vectors: Vec<crate::vector::Vector> = args
+                .iter_mut()
+                .map(|a| crate::vector::Vector::typed(std::mem::take(a)))
+                .collect();
+            let refs: Vec<&crate::vector::Vector> = vectors.iter().collect();
+            let (mut rows, mut groups) = (Vec::new(), Vec::new());
+            for (i, &g) in self.pending.iter().enumerate() {
+                // Rows whose first argument is NULL left out, as the
+                // executor leaves them.
+                if agg.keeps_nulls() || refs.first().is_none_or(|a| !a.is_null(i)) {
+                    rows.push(i as u32);
+                    groups.push(g);
+                }
+            }
+            acc.update(&rows, &groups, &refs)?;
+        }
+        self.pending.clear();
+        Ok(())
+    }
+}
+
+fn try_aggregate_page(
+    fragment: &[u8],
+    rows: &[(Vec<u8>, Vec<u8>)],
+) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, usize)> {
+    let f = decode_aggregating(fragment)?;
+    READ.fetch_add(rows.len() as u64, Ordering::Relaxed);
+    let registry = Registry::shared_builtin();
+    let txn = Detached;
+    let ctx = Ctx::new(&txn, &registry, &[]);
+    let mut read = vec![false; f.scan.columns];
+    for e in f
+        .scan
+        .conditions
+        .iter()
+        .chain(&f.group)
+        .chain(f.aggs.iter().flat_map(|(_, args)| args))
+    {
+        mark(e, &mut read);
+    }
+    let mut g = PageGroups {
+        index: Default::default(),
+        groups: Vec::new(),
+        accs: f
+            .aggs
+            .iter()
+            .map(|(a, _)| a.grouped().filter(|g| g.combinable()))
+            .collect::<Option<_>>()
+            .ok_or_else(|| Error::internal("an aggregate that cannot be combined"))?,
+        pending: Vec::with_capacity(FEED),
+        args: f
+            .aggs
+            .iter()
+            .map(|(_, a)| vec![Vec::new(); a.len()])
+            .collect(),
+    };
+    let mut consumed = rows.len();
+    'rows: for (i, (k, v)) in rows.iter().enumerate() {
+        let mut resolve = |_, _| Err(Error::internal("stored out of line"));
+        let row = crate::encoding::decode_some(v, f.scan.columns, Some(&read), &mut resolve)?;
+        let env = Env {
+            row: &row,
+            outer: None,
+            ctx: &ctx,
+        };
+        for c in &f.scan.conditions {
+            if !c.holds(&env)? {
+                continue 'rows;
+            }
+        }
+        let key = f
+            .group
+            .iter()
+            .map(|e| e.eval(&env))
+            .collect::<Result<Vec<_>>>()?;
+        let group = match g.index.get(&key) {
+            Some(&n) => n,
+            None => {
+                if g.groups.len() >= PAGE_GROUPS {
+                    consumed = i;
+                    break;
+                }
+                let n = g.groups.len() as u32;
+                g.index.insert(key.clone(), n);
+                g.groups.push((key, k.clone()));
+                n
+            }
+        };
+        for ((_, exprs), args) in f.aggs.iter().zip(&mut g.args) {
+            for (e, a) in exprs.iter().zip(args) {
+                a.push(e.eval(&env)?);
+            }
+        }
+        g.pending.push(group);
+        if g.pending.len() >= FEED {
+            g.feed(&f.aggs)?;
+        }
+    }
+    g.feed(&f.aggs)?;
+    let mut out = Vec::with_capacity(g.groups.len());
+    for (n, (key, first)) in g.groups.iter().enumerate() {
+        let mut w = Writer(Vec::new());
+        w.u32(u32::try_from(key.len() + g.accs.len()).map_err(|_| Error::internal("width"))?);
+        for v in key {
+            w.value(v);
+        }
+        for acc in &mut g.accs {
+            w.value(&acc.partial(n)?);
+        }
+        out.push((first.clone(), w.0));
+    }
+    KEPT.fetch_add(out.len() as u64, Ordering::Relaxed);
+    Ok((out, consumed))
+}
+
+/// What a scan feeding an aggregate reads, as a node would: its table,
+/// key range, and its conditions and output as expressions over the
+/// table's columns — `None` when the chain holds more than scans,
+/// filters and projections.
+fn source(plan: &Plan) -> Option<(&Plan, Vec<Expr>, Vec<Expr>)> {
+    match plan {
+        Plan::Scan {
+            table,
+            access,
+            filter,
+            ..
+        } => {
+            if access.secondary().is_some() || table.storage != crate::storage::ROW {
+                return None;
+            }
+            let out = (0..table.columns.len()).map(Expr::Column).collect();
+            Some((plan, filter.iter().cloned().collect(), out))
+        }
+        Plan::Filter { input, predicate }
+        | Plan::Secure {
+            input,
+            policy: predicate,
+        } => {
+            let (scan, mut conditions, out) = source(input)?;
+            conditions.push(predicate.map_columns(&|c| out[c].clone()));
+            Some((scan, conditions, out))
+        }
+        Plan::Project { input, exprs } => {
+            let (scan, conditions, out) = source(input)?;
+            let out = exprs
+                .iter()
+                .map(|e| e.map_columns(&|c| out[c].clone()))
+                .collect();
+            Some((scan, conditions, out))
+        }
+        _ => None,
+    }
+}
+
+/// `GROUP BY group` with `aggs` over `input`, aggregated where the rows are
+/// kept — each range of a cluster sending its groups' partial states for
+/// a page of rows, combined here (§M22 Q2) — when the store does, and the
+/// whole aggregation can run so: a scan of a row table's primary key with
+/// filters and projections only, every condition, group and argument as
+/// a node runs it alone, every aggregate a built-in whose states
+/// combine, no `DISTINCT` or `ORDER BY` in a call, this transaction's
+/// own writes not in the span.  `None`: the executor aggregates.
+pub(crate) fn aggregate<'a>(
+    input: &'a Plan,
+    group: &'a [Expr],
+    aggs: &'a [crate::plan::Agg],
+    ctx: &'a Ctx<'a>,
+    outer: Option<&'a Env<'a>>,
+) -> Result<Option<crate::exec::Rows<'a>>> {
+    if outer.is_some() || ctx.profile.is_some() || !ctx.txn.takes_fragments() {
+        return Ok(None);
+    }
+    let builtin = Registry::shared_builtin();
+    if !aggs.iter().all(|a| {
+        !a.distinct
+            && a.order.is_empty()
+            && a.func.grouped().is_some_and(|g| g.combinable())
+            && builtin
+                .aggregate(a.func.name())
+                .is_some_and(|b| b.same(&a.func))
+    }) {
+        return Ok(None);
+    }
+    let Some((scan, conditions, out)) = source(input) else {
+        return Ok(None);
+    };
+    let Plan::Scan { table, access, .. } = scan else {
+        return Ok(None);
+    };
+    if !table.gone.is_empty() || !table.missing.is_empty() || table.converting.is_some() {
+        return Ok(None);
+    }
+    let env = Env {
+        row: &[],
+        outer: None,
+        ctx,
+    };
+    let Some((start, end, None)) = crate::exec::key_range(table, access, &env)? else {
+        return Ok(None);
+    };
+    let Some(fragment) = aggregating(table, &conditions, &out, group, aggs, ctx) else {
+        return Ok(None);
+    };
+    let end_bound = end
+        .as_deref()
+        .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+    let Some(entries) =
+        ctx.txn
+            .scan_aggregated(std::ops::Bound::Included(&start), end_bound, &fragment)?
+    else {
+        return Ok(None);
+    };
+    combine(entries, group.len(), aggs)
+}
+
+/// The aggregating fragment of a scan of `table` whose rows pass
+/// `conditions`, its output `out`, grouped by `group` with `aggs` — `None`
+/// when a node could not run all of it.
+fn aggregating(
+    table: &Table,
+    conditions: &[Expr],
+    out: &[Expr],
+    group: &[Expr],
+    aggs: &[crate::plan::Agg],
+    ctx: &Ctx,
+) -> Option<Vec<u8>> {
+    let columns = table.columns.len();
+    let over = |e: &Expr| e.map_columns(&|c| out[c].clone());
+    let mut read = vec![false; columns];
+    let mut body = Writer(Vec::new());
+    let mut list = |w: &mut Writer, exprs: &[Expr]| -> Option<()> {
+        w.u32(u32::try_from(exprs.len()).ok()?);
+        for e in exprs {
+            mark(e, &mut read);
+            expr(e, table, ctx, w)?;
+        }
+        Some(())
+    };
+    let mut parts = Vec::new();
+    for c in conditions {
+        conjuncts(c, &mut parts);
+    }
+    let parts: Vec<Expr> = parts.into_iter().cloned().collect();
+    list(&mut body, &parts)?;
+    let group: Vec<Expr> = group.iter().map(over).collect();
+    list(&mut body, &group)?;
+    body.u32(u32::try_from(aggs.len()).ok()?);
+    for a in aggs {
+        body.str(a.func.name());
+        let args: Vec<Expr> = a.args.iter().map(over).collect();
+        list(&mut body, &args)?;
+    }
+    let mut w = Writer(Vec::new());
+    w.u8(AGGREGATING).u32(u32::try_from(columns).ok()?);
+    write_wanted(&mut w, columns, Some(&read));
+    w.0.extend_from_slice(&body.0);
+    Some(w.0)
+}
+
+/// The groups' partial states `entries` hold, combined: the aggregate's
+/// rows, groups in the order their first rows come — `None` when a node
+/// did not aggregate, or combining them failed or grew past `work_mem`
+/// (the executor then aggregates, and raises what fails).
+fn combine<'a>(
+    entries: nucleus_kv::KvIter<'_>,
+    width: usize,
+    aggs: &[crate::plan::Agg],
+) -> Result<Option<crate::exec::Rows<'a>>> {
+    let mut accs: Vec<Box<dyn crate::ext::GroupAccumulator>> =
+        match aggs.iter().map(|a| a.func.grouped()).collect::<Option<_>>() {
+            Some(a) => a,
+            None => return Ok(None),
+        };
+    let limit = crate::budget::work_mem();
+    let mut bytes = 0;
+    let mut room = 0;
+    let mut index: crate::fasthash::FastMap<Vec<Value>, usize> = Default::default();
+    let mut keys: Vec<Vec<Value>> = Vec::new();
+    for entry in entries {
+        let (_, v) = entry?;
+        if v.is_empty() {
+            return Ok(None);
+        }
+        let Ok(values) = read_values(&v, width + aggs.len()) else {
+            return Ok(None);
+        };
+        let mut values = values.into_iter();
+        let key: Vec<Value> = values.by_ref().take(width).collect();
+        let n = match index.get(&key) {
+            Some(&n) => n,
+            None => {
+                bytes += crate::spill::row_bytes(&key)
+                    + accs.iter().map(|a| a.group_bytes()).sum::<usize>();
+                if bytes > limit {
+                    return Ok(None);
+                }
+                let n = keys.len();
+                index.insert(key.clone(), n);
+                keys.push(key);
+                if n + 1 > room {
+                    room = (n + 1).max(room + room / 2).max(16);
+                    for a in &mut accs {
+                        a.resize(room);
+                    }
+                }
+                n
+            }
+        };
+        for (acc, state) in accs.iter_mut().zip(values) {
+            if acc.combine(n, state).is_err() {
+                return Ok(None);
+            }
+        }
+    }
+    // Aggregates over no rows: one group, when there is no GROUP BY.
+    if keys.is_empty() && width == 0 {
+        keys.push(Vec::new());
+        for a in &mut accs {
+            a.resize(1);
+        }
+    }
+    let mut rows = Vec::with_capacity(keys.len());
+    for (n, mut key) in keys.into_iter().enumerate() {
+        for acc in &mut accs {
+            match acc.finish(n) {
+                Ok(v) => key.push(v),
+                Err(_) => return Ok(None),
+            }
+        }
+        rows.push(key);
+    }
+    COMBINED.fetch_add(1, Ordering::Relaxed);
+    Ok(Some(Box::new(rows.into_iter().map(Ok))))
+}
+
+/// An entry's `width` values.
+fn read_values(b: &[u8], width: usize) -> Result<Vec<Value>> {
+    let mut r = Reader::new(b);
+    if r.u32()? as usize != width {
+        return Err(Error::internal("a malformed group"));
+    }
+    let values = (0..width).map(|_| r.value()).collect::<Result<Vec<_>>>()?;
+    if !r.is_empty() {
+        return Err(Error::internal("a malformed group"));
+    }
+    Ok(values)
+}
+
+static COMBINED: AtomicU64 = AtomicU64::new(0);
+
+/// Aggregations this process combined from the ranges' groups so far.
+pub fn combined() -> u64 {
+    COMBINED.load(Ordering::Relaxed)
 }
 
 /// A node's fragment runs in no transaction: what would read the

@@ -19574,6 +19574,33 @@ killed, the driver killed, a node decommissioned and one lost for good
     - **Q2** — partial aggregation (`count`, `sum`, `min`, `max`, `avg`
       and the other decomposable ones, `GROUP BY` per range), top-N,
       limit and `DISTINCT` pushed down; merged on the gateway.
+      *Aggregation done (2026-12-09).*  An aggregating fragment
+      (version 2) carries every condition of the scan, its `GROUP BY`
+      and its aggregates' arguments, over the table's columns (filters
+      and projections under the aggregate seen through); a node
+      answering a page sends each group's key and partial states, the
+      gateway combines them as a parallel aggregation does
+      (`KvTxn::scan_aggregated`).  Unlike Q1's fragments it decides, so
+      it is made only when all of it runs: built-in aggregates whose
+      states combine, no `DISTINCT` or `ORDER BY` inside, none of the
+      transaction's own writes in the span; anything a node cannot run
+      (an error, a value out of line) sends the whole statement back to
+      the executor, which raises what fails as one server does.  A
+      group is keyed by its first row's key, so groups come in one
+      pass's order; a page holds at most 4,096 groups.  Found on the
+      way: the binder wraps an integer column's arithmetic in a cast,
+      which Q1's fragments did not carry — casts to the types cast the
+      same whatever the session now go (Q1's conditions gain too).
+      Tested against the executor's own answer over `OFFSET 0` (two
+      ranges of 5,000 rows, 20 queries, errors, own writes, more groups
+      than a page); two mutants caught (rows lost at a page's group
+      cut; an argument's error swallowed).  Measured (bench, six
+      ranges): the rows a scan sends 630,004 → 228,288; a 1 % filter's
+      count 72 → 54 ms, a sum by a ten-valued column 79 → 64 ms,
+      `count(*)` 73 → 70 ms — the floor is the reads through the log
+      (#37, F2's end).  `DISTINCT` is not aggregated so (it streams; a
+      `LIMIT` above stops it): it and top-N come as narrowing
+      fragments.
     - **Q3** — joins: lookups batched by range and sent at once; runtime
       filters (a key set or a Bloom filter) pushed into the big side's
       fragments.

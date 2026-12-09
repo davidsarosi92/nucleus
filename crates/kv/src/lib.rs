@@ -1164,6 +1164,23 @@ pub trait KvTxn: Send {
         Ok(None)
     }
 
+    /// The entries of `[start, end)` aggregated by `fragment` where they
+    /// are kept (a cluster's ranges, PLAN.md §M22 Q2): what the layer
+    /// above's fragment makes of each page of them, which it combines.
+    /// Unlike [`scan_chunks_where`](Self::scan_chunks_where) this decides:
+    /// `None` when the store cannot run it all — not here, or this
+    /// transaction's own writes in the span, which a range does not see.
+    /// The default: `None`.
+    fn scan_aggregated<'a>(
+        &'a self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        fragment: &[u8],
+    ) -> Result<Option<KvIter<'a>>> {
+        let _ = (start, end, fragment);
+        Ok(None)
+    }
+
     /// Whether this transaction reads the [watched](Kv::watch) keys as a
     /// snapshot at `at` read them — so what was derived from them there
     /// holds here: no commit between the two snapshots wrote one, nor did

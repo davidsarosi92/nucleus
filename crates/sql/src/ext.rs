@@ -650,6 +650,11 @@ impl AggRef {
     pub fn new(a: Arc<dyn Aggregate>) -> Self {
         Self(a)
     }
+
+    /// Whether both refer to the same aggregate (not only one so named).
+    pub fn same(&self, other: &AggRef) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl std::ops::Deref for AggRef {

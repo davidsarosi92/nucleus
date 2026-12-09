@@ -414,6 +414,9 @@ impl KvNode {
             match self.host.call(raft.clone()) {
                 Answer::Done(out) => {
                     return Reply::Done(match (&fragment, out) {
+                        (Some(f), Some(out)) if nucleus_sql::fragment::aggregates(f) => {
+                            Some(aggregated(f, out))
+                        }
                         (Some(f), Some(out)) => Some(narrowed(f, out)),
                         (_, out) => out,
                     });
@@ -502,6 +505,25 @@ fn narrowed(fragment: &[u8], out: Vec<u8>) -> Vec<u8> {
                 resume = rows.last().map(|(k, _)| nucleus_raft::mvcc::successor(k));
             }
             TxnOut::Scanned(Scan::Rows(rows, resume)).encode()
+        }
+        _ => out,
+    }
+}
+
+/// A scan's answer `out` aggregated by `fragment` (§M22 Q2): the page's
+/// groups, the scan going on after the last row they hold.
+fn aggregated(fragment: &[u8], out: Vec<u8>) -> Vec<u8> {
+    use nucleus_raft::mvcc::{Scan, TxnOut};
+    match TxnOut::decode(&out) {
+        Some(TxnOut::Scanned(Scan::Rows(rows, mut resume))) => {
+            let (groups, held) = nucleus_sql::fragment::aggregate_page(fragment, &rows);
+            if held < rows.len() {
+                resume = held
+                    .checked_sub(1)
+                    .map(|i| nucleus_raft::mvcc::successor(&rows[i].0))
+                    .or_else(|| rows.first().map(|(k, _)| k.clone()));
+            }
+            TxnOut::Scanned(Scan::Rows(groups, resume)).encode()
         }
         _ => out,
     }

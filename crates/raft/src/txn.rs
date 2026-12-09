@@ -356,6 +356,16 @@ impl<T: Transport> Txn<T> {
         self.scan_where(start, end, max, None).await
     }
 
+    /// Whether this transaction has written a key in `[start, end)`
+    /// (`end` `None`: to the last key) — which a range's own reads do not
+    /// see until it commits.
+    pub fn writes_in(&self, start: &[u8], end: Option<&[u8]>) -> bool {
+        self.writes
+            .range(start.to_vec()..)
+            .next()
+            .is_some_and(|(k, _)| end.is_none_or(|e| k.as_slice() < e))
+    }
+
     /// [`Txn::scan`], each range running `fragment` on the rows it read
     /// ([`Transport::call_where`], §M22 Q1): the rows it keeps, perhaps
     /// changed, and every row it would keep — `max` counting the rows the

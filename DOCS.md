@@ -2915,7 +2915,31 @@ value stored out of line).  The executor still checks every row it
 reads, so the answer is the same whether a store runs the fragment, runs
 part of it, or ignores it (`KvTxn::scan_chunks_where`; the node
 protocol's op 6).  A node cuts a narrowed answer at about 1 MiB, and the
-scan goes on after its last row.
+scan goes on after its last row.  A fragment casts too, to the types a
+value casts to the same way whatever the session (`boolean`, the
+integers, `real`, `double precision`, `numeric`): the binder wraps an
+integer column's arithmetic in one.
+
+**Aggregates on the ranges** (§M22 Q2).  `GROUP BY` and aggregates over
+such a scan run where its rows are kept when all of it can: only scans,
+filters and projections under the aggregate, every condition, group and
+argument a fragment carries, every aggregate a built-in one whose
+states combine (`count`, `sum`, `avg`, `min`, `max`, `bool_and`,
+`string_agg`, `array_agg` and the others a parallel aggregation
+combines), none with `DISTINCT` or `ORDER BY` inside, and none of the
+transaction's own writes in the span (a range does not see them).  The
+fragment then decides instead of narrowing: the node answering a page of
+a range's scan sends each group's key and its aggregates' partial
+states, and the gateway combines them as a parallel aggregation combines
+its morsels' (`KvTxn::scan_aggregated`).  A group comes keyed by its
+first row's key, so the groups come in the order one pass meets them.  A
+page holds at most 4,096 groups; past them it ends at the row before.
+What a node cannot run — a value stored out of line, an error in a
+condition or an argument — it says, and the executor aggregates the
+statement's rows itself, so an error is raised as on one server.  So do
+groups past `work_mem` on the gateway, and a combination that fails.
+A `DISTINCT` is not aggregated so: it streams its first rows at once
+(a `LIMIT` above stops it), where a grouping reads every row first.
 
 **Not yet:** rebalancing ranges over nodes that joined (§M23).
 

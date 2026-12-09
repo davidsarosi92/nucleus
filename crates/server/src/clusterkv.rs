@@ -338,6 +338,9 @@ struct Pages<'a> {
     page: usize,
     /// The scan's fragment, run by each range on its rows (§M22 Q1).
     fragment: Option<Vec<u8>>,
+    /// Whether the fragment aggregates (§M22 Q2): then this transaction
+    /// must not have written in the span, which a range does not see.
+    aggregated: bool,
 }
 
 impl Iterator for Pages<'_> {
@@ -352,13 +355,32 @@ impl Iterator for Pages<'_> {
             let end = self.end.clone();
             let page = self.page;
             let fragment = self.fragment.as_deref();
+            let aggregated = self.aggregated;
             let got = self.txn.with(&start, async |t| {
-                t.scan_where(&start, Some(&end), page, fragment).await
+                if aggregated && t.writes_in(&start, Some(&end)) {
+                    return Ok(None);
+                }
+                t.scan_where(&start, Some(&end), page, fragment)
+                    .await
+                    .map(Some)
             });
+            let got = match got {
+                Ok(Some(got)) => Ok(got),
+                Ok(None) => {
+                    return Some(Err(Error::Storage(
+                        "an aggregated scan's span written during it".into(),
+                    )));
+                }
+                Err(e) => Err(e),
+            };
             match got {
                 Ok((rows, next)) => {
                     let bytes: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
-                    self.page = if self.fragment.is_some() {
+                    self.page = if self.aggregated {
+                        // A page's answer is its groups: as large as the
+                        // ranges read at once.
+                        PAGE_MAX_WHERE
+                    } else if self.fragment.is_some() {
                         // Bytes kept for the rows read: what fits.
                         let fit = PAGE_BYTES.saturating_mul(page) / bytes.max(1);
                         (page * 4).min(fit).clamp(PAGE, PAGE_MAX_WHERE)
@@ -394,7 +416,29 @@ impl KvTxn for ClusterTxn {
             rows: VecDeque::new(),
             page: PAGE,
             fragment: None,
+            aggregated: false,
         }))
+    }
+
+    fn scan_aggregated<'a>(
+        &'a self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        fragment: &[u8],
+    ) -> Result<Option<KvIter<'a>>> {
+        let (from, to) = span(start, end);
+        if from < to && self.with(&from, async |t| Ok(t.writes_in(&from, Some(&to))))? {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(Pages {
+            txn: self,
+            next: (from < to).then_some(from),
+            end: to,
+            rows: VecDeque::new(),
+            page: PAGE_MAX_WHERE,
+            fragment: Some(fragment.to_vec()),
+            aggregated: true,
+        })))
     }
 
     fn takes_fragments(&self) -> bool {
@@ -417,6 +461,7 @@ impl KvTxn for ClusterTxn {
             rows: VecDeque::new(),
             page: PAGE,
             fragment: Some(fragment.to_vec()),
+            aggregated: false,
         }))))
     }
 
