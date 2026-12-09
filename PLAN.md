@@ -251,6 +251,7 @@ are marked ✅.
 | D27 | How ranges are replicated (§M19) | **Raft per range (multi-raft): the protocol a pure state machine (etcd's design), a node's groups persisted in one write a round (TiKV's batch system), pre-vote, CheckQuorum, ReadIndex, leader leases, joint consensus; tested in a deterministic simulator of nodes (FoundationDB's, TigerBeetle's) with a linearizability checker (WGL, P-compositionality)** (2026-12-04, proposed with §M19's study; taken on the user's word to go on to §M19) | FoundationDB's unbundled logs: one log write for many shards, but a recovery that rebuilds the log set and a transaction pipeline nucleus does not have — the write-batching it buys is kept by persisting all groups at once; Paxos per range (Spanner's): no gain over Raft for a leader-based group, less prior art to check against; one member at a time for membership: cannot replace a member atomically |
 | D28 | How nodes join and replicas are placed (§M20) | **A central placement driver inside the cluster: the leader of the system range, whose keys hold the nodes, the rules and the descriptors; nodes heartbeat it; it sends operators (add a learner, swap by joint consensus, remove, move a leadership) that each range's leader carries out; rules per span (replicas, locality constraints, spread over the most diverse localities); a node dead only after minutes; `ncp` between servers** (2026-12-04, proposed with §M20's study; taken on the user's word to go on to §M20) | Gossip and an allocator per range (CockroachDB's): views only eventually the same and two deciders for one range, for a scale nucleus does not have; an external coordinator (etcd, ZooKeeper): a second system to run; CRUSH's computed placement: every map change moves data |
 | D29 | How transactions span ranges (§M21) | **Timestamps from both sources, one chosen per cluster: a timestamp oracle in the driver (TiDB's PD: batched, its high-water mark persisted ahead in the system range) — the default — and hybrid logical clocks (CockroachDB's, Kulkarni et al.) with a bound on clock offset and a read uncertainty interval, for clusters across regions; both behind principle 3's type.  Intents naming their transaction and a transaction record on the range of its first write; one-phase commit within a range, parallel commits across ranges with recovery by any reader; serializable by a timestamp cache and read refresh, snapshot isolation by not refreshing; a lock table with wait queues, pushes, deadlock detection, heartbeats** (2026-12-08, proposed with §M21's study; the user chose both timestamp sources now and the steps T1–T8) | TrueTime and commit wait (Spanner's): hardware clocks nucleus's users do not have; FoundationDB's sequencer and resolvers: a central commit pipeline nucleus does not have; Calvin's deterministic ordering: read and write sets known in advance, not interactive SQL; Accord: leaderless, young, built for a leaderless store; one source only: HLC alone rests every cluster's correctness on clocks, the oracle alone leaves regions (§M25) a round trip away |
+| D30 | How queries run on the cluster (§M22) | **Range fragments — scan, filter, projection, partial aggregation, top-N, limit — run by each range's leader inside its scan command at the transaction's timestamp, the whole span marked read; a versioned wire form of the pushable expressions, carried by the range layer as bytes and evaluated by the server's registered evaluator; gateway-centric execution first (every range of a span at once, partial results merged); joins by lookups batched per range and runtime filters pushed into fragments; the catalog cached on the gateway behind one version read a statement; flows between nodes (hash repartitioning) only if measurement shows the gateway as the bottleneck** (2026-12-09, proposed with §M22's study) | rows carried to the gateway and evaluated there (now: 226–906× one server on the bench); a dataflow runtime across nodes from the start (CockroachDB's DistSQL, MPP exchanges): its cost before the measurement that would justify it; SQL inside the range layer: `nucleus_raft` stays free of it |
 
 ---
 
@@ -315,7 +316,7 @@ are marked ✅.
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
 | | M21 | Distributed transactions (a timestamp oracle and HLC) | ✅ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅; T8 measured ✅ (2026-12-09) — ✅ |
-| | M22 | Distributed query execution | ⬜ |
+| | M22 | Distributed query execution | ◐ study and D30 proposed (2026-12-09): range fragments (scan, filter, projection, partial aggregation, top-N) on each range's leader, gateway-centric first, batched lookups and runtime filters for joins, the catalog cached; baseline measured (226–906× one server); steps Q0–Q4 to be agreed |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
 | **F4 — Above** | M24 | Federation / connectors | ⬜ |
@@ -19346,6 +19347,164 @@ killed, the driver killed, a node decommissioned and one lost for good
 ### §M22 — Distributed query execution ⬜
 
 - Push filters/projections down to ranges; distributed joins and aggregation.
+
+- *Study (2026-12-09).*  As agreed for §F3, the systems first, then the
+  design (sources: their documentation and papers; no code read).
+  - *Where nucleus starts.*  SQL runs on the cluster through
+    `ClusterKv` (§M21 T7): the statement is planned and executed on the
+    server the client reached (the *gateway*), its storage calls going
+    to the ranges as transaction commands — a get a key, a scan 256
+    rows a page, each page a round of consensus for its read mark
+    (#37).  Nothing is pushed to the ranges, no scan runs on more than
+    one thread (`ClusterKv` gives no split points), a batch of lookups
+    goes one key after another, and each statement reads the catalog's
+    keys again (17 for a simple one, §M21's Windows fix).  Measured by
+    `crates/server/tests/dist_query_bench.rs` (one server on disk
+    against three in one process, 50,000 rows cut into six ranges,
+    release build, medians):
+
+    | query | one server | cluster | ratio |
+    |---|---|---|---|
+    | `count(*)` | 0.52 ms | 472 ms | 906× |
+    | a count, 1 % of the rows | 0.64 ms | 464 ms | 726× |
+    | a sum grouped ten ways | 0.86 ms | 435 ms | 506× |
+    | a point read by the key | 47 µs | 10.6 ms | 226× |
+    | a hash join with a small table | 1.5 ms | 434 ms | 292× |
+    | a lookup join by the key | 1.4 ms | 459 ms | 335× |
+
+    (Loading the 50,000 rows took 0.2 s on one server, 40 s on the
+    cluster — the write path, a thousand intents a statement; noted
+    here, not §M22's.)  The engine below is Volcano-style with
+    vectorized and morsel-driven pieces on one node (§M14.20): a
+    worker pool, split points, `KvRead::shared`.
+  - *What others do.*
+    - **CockroachDB** (DistSQL RFC, 2016; Taft et al., SIGMOD 2020;
+      its architecture docs): the gateway plans logically, then
+      *physically*: a *TableReader* for each span placed on the node
+      holding the range's lease, *processors* (filter, project,
+      aggregate in stages, join) connected by *routers* (hash, mirror,
+      by range) into a *flow* on every node involved, streams between
+      them, the result merged on the gateway.  Whether to distribute is
+      a heuristic (large scans, aggregations); small statements run on
+      the gateway alone.  Lookup joins batch their keys by range
+      (the *streamer*, 2022) instead of one request a row.  Leased
+      table descriptors spare a statement the catalog's reads.
+    - **TiDB / TiKV** (Huang et al., VLDB 2020; the coprocessor docs):
+      the *coprocessor*: the gateway sends each region a small DAG —
+      table or index scan, selection, projection, partial aggregation,
+      top-N, limit — run next to the data, at the transaction's
+      timestamp; the gateway merges.  Joins run in TiDB, with an
+      index lookup join batching keys by region; the *MPP* mode
+      (TiFlash, 5.0) adds exchanges (broadcast, hash) between nodes
+      for joins and aggregations over columnar replicas.  A schema
+      lease keeps every server's catalog without reads per statement.
+    - **YugabyteDB** (its docs): expression and aggregate pushdown to
+      the tablet servers, and the *batched nested loop join* (one
+      request per tablet for a batch of outer rows) — added because a
+      request per row dominated.
+    - **Spanner** (Bacon et al., SIGMOD 2017): *Distributed Union*
+      sends a subplan to every split a key range covers, pushing below
+      it whatever can run per split (filters, partial aggregates,
+      sorts); *Distributed Cross Apply* runs lookups in batches routed
+      by split.  F1 Query (Samwel et al., VLDB 2018) adds repartitioned
+      execution over many workers for large queries.
+    - **Citus** (Cubukcu et al., SIGMOD 2021): a statement on one shard
+      key is *routed*; one over many is *pushed down* to the shards
+      with partial aggregation and merged on the coordinator; joins of
+      tables distributed on the same key run on each shard
+      (*co-location*), others by *repartition*.
+    - **Greenplum** (Lyu et al., SIGMOD 2021) and the MPP line: *Motion*
+      operators — gather, broadcast, redistribute — between segments;
+      Volcano's *exchange* operator (Graefe, 1990) is their common
+      ancestor: parallelism as an operator, the others unchanged.
+    - **Semi-join reduction and runtime filters**: SDD-1's semijoins
+      (Bernstein and Chiu, 1981), R*'s Bloom joins (Mackert and Lohman,
+      1986), Impala's runtime filters (Kornacker et al., CIDR 2015): the
+      small side of a join sent to the big side as a key set or a Bloom
+      filter, so only matching rows travel.
+    - **ClickHouse**'s distributed tables: two-level aggregation, a
+      `GLOBAL` join broadcasting its right side.
+  - *The questions, and what the choices cost.*
+    - **What runs next to the data.**  A per-range *fragment* — scan,
+      filter, projection, partial aggregate, top-N or limit — is the
+      shape every system above shares (coprocessor, TableReader plus
+      processors, Distributed Union's subplan, Citus's pushdown).  It
+      removes the cost that dominates the table above: rows carried to
+      the gateway 256 at a time, a round each.  It needs plans' pieces
+      on the wire: a versioned form (principle 6) of a subset of
+      expressions — deterministic, no subqueries — with the rest left
+      on the gateway.
+    - **Who evaluates it.**  The range's leader, inside its scan command
+      at the transaction's timestamp: intents and uncertainty met as a
+      scan meets them now (`Locked`, `Uncertain`: the coordinator
+      resolves or moves, and the fragment goes on from where it was);
+      the whole span marked as read — a filter narrows what is sent,
+      not what serializability must protect.  The range layer
+      (`nucleus_raft`) stays free of SQL: the command carries the
+      fragment as bytes and the server registers its evaluator.
+    - **Where results meet.**  *Gateway-centric* (Spanner's Distributed
+      Union, TiDB's coprocessor, Citus's pushdown): fragments on every
+      range at once, partial results merged on the gateway — simple,
+      and enough while the gateway can absorb what remains.
+      *Flows between nodes* (CockroachDB's DistSQL, MPP exchanges):
+      large joins and aggregations repartitioned by hash — needed only
+      when what remains after pushdown is too much for one node, at the
+      price of a dataflow runtime across nodes.  Measured first, then
+      decided.
+    - **Joins.**  A lookup join's keys batched by range and sent at once
+      (the streamer, batched nested loops, Distributed Cross Apply); a
+      hash join's small side pushed into the big side's fragments as a
+      key set or Bloom filter (runtime filters); joins of large inputs by
+      repartition only with flows.
+    - **Planning costs.**  A catalog read per statement is a round each
+      on a cluster: a version key read once a statement, the catalog
+      cached on the gateway behind it (leased descriptors, schema
+      leases).
+  - *What nucleus takes* (D30, proposed).
+    - **Range fragments**: scan, filter, projection, partial
+      aggregation, top-N and limit, run by each range's leader in its
+      scan command at the transaction's timestamp, the whole span
+      marked read; a versioned wire form of the pushable expressions;
+      the range layer carrying it as bytes, the server's evaluator
+      registered with it.
+    - **Gateway-centric execution first**: fragments sent to every
+      range of a span at once, partial results merged (in order where
+      the plan needs it); the local engine's operators above them.
+    - **Joins** by batched lookups per range and by runtime filters
+      pushed into fragments; **flows between nodes** (hash
+      repartitioning) only if the measurements after the steps above
+      show the gateway as the bottleneck — recorded either way.
+    - **The catalog cached on the gateway**, checked by one version
+      read a statement.
+    - **Checked** by answers equal to one server's (the bench, TPC-H,
+      the SQL logic tests on a cluster), and by the simulator: fragments
+      under crashes, partitions, splits and merges mid-scan, intents and
+      uncertainty met inside a fragment.
+  - *Not here*: rebalancing by load (§M23); follower reads (§M25); the
+    write path's cost (loading above), the read mark's round (#37) and
+    the apply's sync (#35) — the performance issues kept for F2's end.
+  - Steps (proposed, to be agreed):
+    - **Q0** — the bench above (`dist_query_bench`, in the tree) and the
+      catalog cached on the gateway (one version read a statement): a
+      point read near one round.
+    - **Q1** — range fragments: scan, filter, projection; the
+      expressions' wire form; the evaluator hook; every range of a span
+      at once, paged; intents, uncertainty and ranges moving mid-scan;
+      the simulator's fragments.
+    - **Q2** — partial aggregation (`count`, `sum`, `min`, `max`, `avg`
+      and the other decomposable ones, `GROUP BY` per range), top-N,
+      limit and `DISTINCT` pushed down; merged on the gateway.
+    - **Q3** — joins: lookups batched by range and sent at once; runtime
+      filters (a key set or a Bloom filter) pushed into the big side's
+      fragments.
+    - **Q4** — measured: the bench and TPC-H on the cluster against one
+      server; flows between nodes taken or not on those numbers.
+  - **Done when** (proposed): on three nodes with a table over six
+    ranges or more, every query of the bench and of TPC-H answers as
+    one server does; a scan, filter or aggregate over the table costs
+    one request a range, not a request per 256 rows, and gets faster
+    as ranges spread over nodes; a point read costs one round; the
+    simulator's fragments under faults keep every answer serializable.
 
 ### §M23 — Fault tolerance + testing ⬜
 

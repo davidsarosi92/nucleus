@@ -1,0 +1,286 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a query costs on the cluster (PLAN.md §M22): the same SQL through
+//! one server on its own store, on disk, and through a cluster of three
+//! servers in one process on 127.0.0.1 (every range on all three, the
+//! table cut into several ranges), each query a few times, its median:
+//!
+//! - `count(*)` of the whole table;
+//! - a count with a selective filter (1 % of the rows);
+//! - a sum grouped by a column of ten values;
+//! - a point read by the primary key;
+//! - a join with a small table on a non-key column (a hash join);
+//! - a join from a small table by the big one's key (a lookup each).
+//!
+//! `NUCLEUS_DQ_ROWS` sets the big table's rows (default 50,000).
+//! `cargo test --release -p nucleus-server --test dist_query_bench --
+//! --ignored --nocapture` (ignored by default: it measures, it checks
+//! only the answers agree).
+
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nucleus_kv::{Database, Kv, Options, TxnOptions};
+use nucleus_raft::driver::Request;
+use nucleus_server::Config;
+use nucleus_server::clusterkv::ClusterKv;
+use nucleus_server::kvnode::{KvConfig, KvNode, init, timestamps_source};
+
+/// Ranges the big table is cut into on the cluster.
+const PARTS: usize = 6;
+
+fn temp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("nucleus-dq-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn wait(what: &str, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(120);
+    while !done() {
+        assert!(Instant::now() < until, "{what}: not in 120 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn client(port: u16) -> nucleus_client::Client {
+    nucleus_client::Client::connect(nucleus_client::Config {
+        host: "127.0.0.1".into(),
+        port,
+        password: Some("nucleus".into()),
+        read_timeout: Some(Duration::from_secs(600)),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+/// One server on its own store on disk: its SQL port.
+fn one(root: &std::path::Path) -> u16 {
+    let kv: Arc<dyn Kv> = Arc::new(Database::open(root.join("one"), Options::default()).unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || nucleus_server::serve(l, kv, Config::default()));
+    port
+}
+
+/// Three servers, nodes of one cluster: the nodes and their SQL ports.
+fn cluster(root: &std::path::Path) -> (Vec<Arc<KvNode>>, Vec<u16>) {
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<u16> = listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect();
+    let address = |i: usize| format!("127.0.0.1:{}", ports[i]);
+    init(
+        &root.join("n0"),
+        &address(0),
+        "zone=a",
+        3,
+        timestamps_source("oracle").unwrap(),
+    )
+    .unwrap();
+    let mut nodes = Vec::new();
+    let mut sql_ports = Vec::new();
+    for (i, listener) in listeners.into_iter().enumerate() {
+        let peer = nucleus_client::Config {
+            password: Some("nucleus".into()),
+            ..Default::default()
+        };
+        let mut c = KvConfig::new(root.join(format!("n{i}")), address(i), peer);
+        c.locality = format!("zone={}", ["a", "b", "c"][i]);
+        if i > 0 {
+            c.join = vec![address(0)];
+        }
+        let node = KvNode::start(c).unwrap();
+        nodes.push(Arc::clone(&node));
+        let local: Arc<dyn Kv> = Arc::new(Database::open_in_memory(Options::in_memory()).unwrap());
+        let config = Config {
+            kvnode: Some(Arc::clone(&node)),
+            ..Config::default()
+        };
+        std::thread::spawn(move || nucleus_server::serve(listener, local, config));
+        let sql = TcpListener::bind("127.0.0.1:0").unwrap();
+        sql_ports.push(sql.local_addr().unwrap().port());
+        let kv: Arc<dyn Kv> = Arc::new(ClusterKv::new(Arc::clone(&node)).unwrap());
+        let config = Config {
+            kvnode: Some(node),
+            ..Config::default()
+        };
+        std::thread::spawn(move || nucleus_server::serve(sql, kv, config));
+    }
+    wait("every range on all three", || {
+        nodes.iter().all(|n| {
+            n.status()
+                .directory
+                .is_some_and(|d| d.nodes.len() == 3 && d.ranges.iter().all(|r| r.voters.len() == 3))
+        })
+    });
+    (nodes, sql_ports)
+}
+
+/// The big table `t` (`rows` rows) and the small `u` (1,000), loaded.
+fn load(c: &mut nucleus_client::Client, rows: i64) {
+    c.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, pad TEXT)",
+        &[],
+    )
+    .unwrap();
+    c.execute("CREATE TABLE u (id INT PRIMARY KEY, g INT NOT NULL)", &[])
+        .unwrap();
+    let mut id = 0;
+    while id < rows {
+        let values: Vec<String> = (id..(id + 1000).min(rows))
+            .map(|i| {
+                format!(
+                    "({i}, {}, {}, 'row {i} padded to look like data')",
+                    i % 10,
+                    i % 10_000
+                )
+            })
+            .collect();
+        c.execute(&format!("INSERT INTO t VALUES {}", values.join(", ")), &[])
+            .unwrap();
+        id += 1000;
+    }
+    let values: Vec<String> = (0..1000)
+        .map(|i| format!("({}, {})", i * (rows / 1000).max(1), i % 10))
+        .collect();
+    c.execute(&format!("INSERT INTO u VALUES {}", values.join(", ")), &[])
+        .unwrap();
+}
+
+/// The big table's keys cut into [`PARTS`] ranges, at keys read through
+/// the cluster's store.
+fn cut(nodes: &[Arc<KvNode>]) {
+    let kv = ClusterKv::new(Arc::clone(&nodes[0])).unwrap();
+    let t = kv.begin(TxnOptions::read_only()).unwrap();
+    let keys: Vec<Vec<u8>> = t
+        .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+        .unwrap()
+        .map(|r| r.unwrap().0)
+        .collect();
+    drop(t);
+    // The table's rows are the bulk of the keys: cut them evenly.
+    let at: Vec<Vec<u8>> = (1..PARTS)
+        .map(|p| {
+            let mut k = vec![0x01];
+            k.extend_from_slice(&keys[keys.len() * p / PARTS]);
+            k
+        })
+        .collect();
+    let directory = || nodes[0].status().directory.unwrap();
+    for k in &at {
+        let range = directory().range_of(k).unwrap().desc.id;
+        wait("a split asked", || {
+            nodes.iter().any(|n| {
+                n.ask(Request::Split {
+                    range,
+                    at: k.clone(),
+                })
+            })
+        });
+        wait("the split done", || {
+            directory().range_of(k).is_some_and(|r| r.desc.start == *k)
+        });
+    }
+    wait("every range on all three, again", || {
+        nodes.iter().all(|n| {
+            n.status()
+                .directory
+                .is_some_and(|d| d.ranges.iter().all(|r| r.voters.len() == 3))
+        })
+    });
+    let d = directory();
+    let leaders: Vec<_> = d.ranges.iter().map(|r| r.leader).collect();
+    eprintln!("{} ranges, led by {leaders:?}", d.ranges.len());
+}
+
+const QUERIES: [(&str, &str); 6] = [
+    ("count(*)", "SELECT count(*) FROM t"),
+    (
+        "count, 1 % of the rows",
+        "SELECT count(*) FROM t WHERE v < 100",
+    ),
+    (
+        "sum by a ten-valued column",
+        "SELECT g, sum(v) FROM t GROUP BY g ORDER BY g",
+    ),
+    (
+        "a point read by the key",
+        "SELECT v FROM t WHERE id = 12345",
+    ),
+    (
+        "a hash join with a small table",
+        "SELECT count(*) FROM t JOIN u ON t.g = u.g WHERE t.v < 1000",
+    ),
+    (
+        "a lookup join by the big table's key",
+        "SELECT sum(t.v) FROM u JOIN t ON t.id = u.id",
+    ),
+];
+
+/// Each query run a few times: its median, and its answer.
+fn run(c: &mut nucleus_client::Client, runs: usize) -> Vec<(Duration, String)> {
+    QUERIES
+        .iter()
+        .map(|(_, q)| {
+            let mut answer = String::new();
+            let mut t: Vec<Duration> = (0..runs + 1)
+                .map(|_| {
+                    let s = Instant::now();
+                    let rows = c.rows(q, &[]).unwrap();
+                    let e = s.elapsed();
+                    answer = format!("{rows:?}");
+                    e
+                })
+                .skip(1)
+                .collect();
+            t.sort();
+            (t[runs / 2], answer)
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+fn what_a_query_costs_on_the_cluster() {
+    let rows: i64 = std::env::var("NUCLEUS_DQ_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50_000);
+    let root = temp("bench");
+
+    let port = one(&root);
+    let mut c = client(port);
+    let s = Instant::now();
+    load(&mut c, rows);
+    eprintln!("one server: {rows} rows loaded in {:?}", s.elapsed());
+    let alone = run(&mut c, 5);
+    drop(c);
+
+    let (nodes, ports) = cluster(&root);
+    let mut c = client(ports[0]);
+    let s = Instant::now();
+    load(&mut c, rows);
+    eprintln!("cluster: {rows} rows loaded in {:?}", s.elapsed());
+    cut(&nodes);
+    let spread = run(&mut c, 3);
+
+    eprintln!(
+        "{:<40} {:>12} {:>12} {:>8}",
+        "query", "one server", "cluster", "ratio"
+    );
+    for (((what, _), (a, x)), (b, y)) in QUERIES.iter().zip(&alone).zip(&spread) {
+        assert_eq!(x, y, "{what}: the answers differ");
+        eprintln!(
+            "{what:<40} {a:>12.2?} {b:>12.2?} {:>7.1}×",
+            b.as_secs_f64() / a.as_secs_f64()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
