@@ -19482,7 +19482,7 @@ killed, the driver killed, a node decommissioned and one lost for good
       uncertainty met inside a fragment.
   - *Not here*: rebalancing by load (§M23); follower reads (§M25); the
     write path's cost (loading above), the read mark's round (#37) and
-    the apply's sync (#35) — the performance issues kept for F2's end.
+    the apply's sync (#35) — the performance issues kept for F3's end.
   - Steps (proposed, to be agreed):
     - **Q0** ✅ (2026-12-09) — the bench above (`dist_query_bench`, in
       the tree) and the catalog cached on the gateway (one version read a
@@ -19514,7 +19514,7 @@ killed, the driver killed, a node decommissioned and one lost for good
       a point read 2.3 → 1.9 ms through another node, 5–6 → 3.5–4.5 ms
       through the leading one.  That a command from the leader's own
       node takes ~1.5 ms where one forwarded to it takes ~0.6 ms is the
-      leader's apply syncing before it answers (#35, at F2's end).
+      leader's apply syncing before it answers (#35, at F3's end).
       *Checked*: the database's `statement_timeout` holds where the
       session set none — autocommit, another session, a block — until
       the session sets its own or it is reset (`tests/budget.rs`).
@@ -19558,9 +19558,9 @@ killed, the driver killed, a node decommissioned and one lost for good
       ~4 µs a row read, whatever it keeps, because the range's MVCC
       scan seeks its store several times a row (#39), and every replica
       applies it (#37).  Those two set the floor of every distributed
-      scan; fragments matter once they are fixed (F2's end).
+      scan; fragments matter once they are fixed (F3's end).
       *Then #39* (the user's choice, 2026-12-09: inside §M22, #37 at
-      F2's end): a range's scan reads its entries in one pass —
+      F3's end): a range's scan reads its entries in one pass —
       `count(*)` 255 → 73 ms, the 1 % filter 270 → 72 ms, every scan of
       the bench 3–3.5 times faster.  An equivalence test checks the
       pass against the key-by-key reads on random intents, versions,
@@ -19598,7 +19598,7 @@ killed, the driver killed, a node decommissioned and one lost for good
       ranges): the rows a scan sends 630,004 → 228,288; a 1 % filter's
       count 72 → 54 ms, a sum by a ten-valued column 79 → 64 ms,
       `count(*)` 73 → 70 ms — the floor is the reads through the log
-      (#37, F2's end).  `DISTINCT` is not aggregated so (it streams; a
+      (#37, F3's end).  `DISTINCT` is not aggregated so (it streams; a
       `LIMIT` above stops it): it and top-N come as narrowing
       fragments.
       *DISTINCT and top-N done (2026-12-09).*  A `DISTINCT` and a sort
@@ -19725,7 +19725,7 @@ killed, the driver killed, a node decommissioned and one lost for good
     thread, and every replica applies every read (#37).  The parallel
     requests are what reads served off the log would spread; until
     then "faster as ranges spread over nodes" cannot hold, and it goes
-    with #37 to F2's end.
+    with #37 to F3's end.
   - **Closed** (2026-12-09): every query of the bench and of TPC-H
     answers as one server does on three nodes (SF 0.01, seven ranges);
     a scan, filter or aggregate is a request a range (Q1–Q2), a lookup
@@ -20780,3 +20780,9 @@ fails part-way left recoverable.
   one that held its lease and lost it goes quiet at once, as before.
   0 of 160 runs; the chaos tests over 20 seeds each pass.  Part 2 (a
   replica past the fork on CI) has not come back since 6f8bd12.
+- **2026-12-09** — §M22 ✅ (3b2ccf1): every query of the bench and of
+  TPC-H answers on three nodes as on one server, TPC-H's geometric mean
+  191 → 60 ms there; "faster as ranges spread over nodes" waits for
+  #37.  The performance issues deferred to "F2's end" (#35, #36, #37,
+  and the older #19–#21) are kept for **F3's end** instead: F2 had
+  ended with §M17.5 (2026-12-04) — the owner's correction.
