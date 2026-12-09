@@ -2802,7 +2802,13 @@ above its timestamp exists), read at a timestamp (a transaction sees
 its own intent; another's at or below the timestamp is in the way),
 resolve an intent (a version at the commit's timestamp, or nothing),
 and begin, heartbeat, end or read a record — an ended record never
-changes.  Their results travel as bytes in the command's answer.
+changes.  Their results travel as bytes in the command's answer.  A
+scan reads its span's entries in one pass, in order (issue #39): each
+key's intent first, then its versions newest first, decided as a read
+of the key alone would be, the rest of its entries passed over.  Read
+key by key — a scan of the store for the next key, a lookup for the
+intent, another for the version — a row cost ~4 µs on a range,
+3.5 times what it costs now.
 
 Each key also keeps a **read mark** (`03`): the highest timestamp it
 was read at and by which transaction; a range keeps a **scan floor** in

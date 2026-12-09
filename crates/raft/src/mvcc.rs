@@ -526,24 +526,130 @@ pub fn scan(
     max: u32,
 ) -> Result<Scan> {
     let limit = limit.max(ts);
-    let (mut from, to) = span(start, end);
+    let (from, to) = span(start, end);
     let mut rows = Vec::new();
     let mut resume = None;
-    while let Some(k) = next_key(t, &from, &to)? {
+    // One pass over the span's entries in order (#39): each key's intent,
+    // then its versions newest first, then its records and mark — read as
+    // they come, what [`look`] would decide decided there.
+    let mut entries = t.scan(Bound::Included(&from), Bound::Excluded(&to))?;
+    let mut key: Option<KeyRead> = None;
+    loop {
+        let entry = entries.next().transpose()?;
+        if let (Some(k), Some((stored, v))) = (&mut key, &entry)
+            && stored.starts_with(&k.prefix)
+        {
+            k.take(stored, v, ts, limit, txn)?;
+            continue;
+        }
+        if let Some(k) = key.take() {
+            match k.read {
+                Some(Read::Value(Some(v), _)) => rows.push((k.key, v)),
+                Some(Read::Value(None, _)) | None => {}
+                Some(Read::Locked(i)) => return Ok(Scan::Locked(k.key, i)),
+                Some(Read::Uncertain(at)) => return Ok(Scan::Uncertain(at)),
+            }
+        }
+        let Some((stored, v)) = entry else { break };
+        let (client, prefix) = split_prefix(&stored).ok_or_else(|| corrupt("entry"))?;
         if rows.len() >= max.max(1) as usize {
-            resume = Some(k);
+            resume = Some(client);
             break;
         }
-        match look(t, &k, ts, limit, txn)? {
-            Read::Value(Some(v), _) => rows.push((k.clone(), v)),
-            Read::Value(None, _) => {}
-            Read::Locked(i) => return Ok(Scan::Locked(k, i)),
-            Read::Uncertain(at) => return Ok(Scan::Uncertain(at)),
-        }
-        from = after(&k);
+        let mut k = KeyRead {
+            key: client,
+            prefix: stored[..prefix].to_vec(),
+            read: None,
+        };
+        k.take(&stored, &v, ts, limit, txn)?;
+        key = Some(k);
     }
     floor.raise(ts, txn.unwrap_or(0));
     Ok(Scan::Rows(rows, resume))
+}
+
+/// A key's entries read in one pass ([`scan`]): what it reads as, once
+/// decided.
+struct KeyRead {
+    key: Vec<u8>,
+    /// Its entries' stored keys' common start (`00 25 · esc(k) · 00 01`).
+    prefix: Vec<u8>,
+    read: Option<Read>,
+}
+
+impl KeyRead {
+    /// Entry `stored` (`v`) of the key taken, as [`look`] reads: its own
+    /// intent's value; another's at or below `limit`, locked; the newest
+    /// version at or below `limit`, uncertain if above `ts`, else the
+    /// value.
+    fn take(
+        &mut self,
+        stored: &[u8],
+        v: &[u8],
+        ts: Hybrid,
+        limit: Hybrid,
+        txn: Option<TxnId>,
+    ) -> Result<()> {
+        if self.read.is_some() {
+            return Ok(());
+        }
+        let rest = &stored[self.prefix.len()..];
+        match rest.first() {
+            Some(&INTENT) => {
+                let i = Intent::decode(v).ok_or_else(|| corrupt("intent"))?;
+                if Some(i.txn) == txn {
+                    self.read = Some(Read::Value(i.value, None));
+                } else if i.ts <= limit {
+                    self.read = Some(Read::Locked(i));
+                }
+            }
+            Some(&VERSION) => {
+                let raw = u64::from_be_bytes(
+                    rest.get(1..9)
+                        .and_then(|b| b.try_into().ok())
+                        .ok_or_else(|| corrupt("version"))?,
+                );
+                let at = Hybrid::from_raw(!raw);
+                if at > limit {
+                    return Ok(());
+                }
+                if at > ts {
+                    self.read = Some(Read::Uncertain(at));
+                    return Ok(());
+                }
+                let mut r = Reader::new(v);
+                let value = read_value(&mut r)
+                    .filter(|_| r.done())
+                    .ok_or_else(|| corrupt("version"))?;
+                self.read = Some(Read::Value(value, Some(at)));
+            }
+            // Records anchored here, the key's mark.
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// [`split_key`], and where the key's entries' common start ends.
+fn split_prefix(stored: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let rest = stored.strip_prefix(MVCC)?;
+    let mut k = Vec::with_capacity(rest.len());
+    let mut i = 0;
+    while i < rest.len() {
+        match (rest[i], rest.get(i + 1)) {
+            (0, Some(0xff)) => {
+                k.push(0);
+                i += 2;
+            }
+            (0, Some(0x01)) => return Some((k, MVCC.len() + i + 2)),
+            (0, _) => return None,
+            (b, _) => {
+                k.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Whether client keys `[start, end)` (`end` `None`: key `start` alone)
@@ -1588,6 +1694,105 @@ mod tests {
             ts: at(ts),
             anchor: b"a".to_vec(),
             value: v.map(<[u8]>::to_vec),
+        }
+    }
+
+    /// [`scan`] as it was before #39: key by key, each looked up apart.
+    fn scan_by_keys(
+        t: &dyn KvTxn,
+        start: &[u8],
+        end: Option<&[u8]>,
+        ts: Hybrid,
+        limit: Hybrid,
+        txn: Option<TxnId>,
+        max: u32,
+    ) -> Scan {
+        let limit = limit.max(ts);
+        let (mut from, to) = span(start, end);
+        let mut rows = Vec::new();
+        let mut resume = None;
+        while let Some(k) = next_key(t, &from, &to).unwrap() {
+            if rows.len() >= max.max(1) as usize {
+                resume = Some(k);
+                break;
+            }
+            match look(t, &k, ts, limit, txn).unwrap() {
+                Read::Value(Some(v), _) => rows.push((k.clone(), v)),
+                Read::Value(None, _) => {}
+                Read::Locked(i) => return Scan::Locked(k, i),
+                Read::Uncertain(at) => return Scan::Uncertain(at),
+            }
+            from = after(&k);
+        }
+        Scan::Rows(rows, resume)
+    }
+
+    /// The one-pass scan (#39) reads as the key-by-key one did: random
+    /// intents (own, others', above and below the uncertainty limit),
+    /// versions and deletions, records and marks, on keys with zero
+    /// bytes and prefixes of one another; random spans, timestamps,
+    /// limits, readers and page sizes.
+    #[test]
+    fn a_scan_in_one_pass_reads_as_key_by_key() {
+        let keys: Vec<&[u8]> = vec![
+            b"",
+            b"\x00",
+            b"\x00\x00",
+            b"\x00\xff",
+            b"a",
+            b"a\x00",
+            b"a\x00b",
+            b"ab",
+            b"abc",
+            b"b",
+            b"\xff",
+            b"\xff\xff",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..200 {
+            let db = db();
+            let mut t = db.begin(TxnOptions::default()).unwrap();
+            for k in &keys {
+                for _ in 0..rand(4) {
+                    let v = (rand(4) > 0).then(|| format!("v{round}{}", rand(100)).into_bytes());
+                    put_version(&mut *t, k, at(1 + rand(20)), v.as_deref()).unwrap();
+                }
+                if rand(3) == 0 {
+                    let v = (rand(3) > 0).then(|| b"i".as_slice());
+                    let i = intent_of(1 + u128::from(rand(3) as u8), 1 + rand(20), v);
+                    t.put(&kind_key(k, INTENT), &i.encode()).unwrap();
+                }
+                if rand(4) == 0 {
+                    t.put(&record_key(k, 7), b"record").unwrap();
+                }
+                if rand(4) == 0 {
+                    raise_mark(&mut *t, k, at(rand(20)), 5).unwrap();
+                }
+            }
+            for _ in 0..40 {
+                let a = keys[rand(keys.len() as u64) as usize];
+                let b = keys[rand(keys.len() as u64) as usize];
+                let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                let end = (rand(4) > 0).then_some(end);
+                let now = rand(22);
+                let ts = at(now);
+                let limit = at(now + rand(5));
+                let txn = (rand(2) == 0).then(|| 1 + u128::from(rand(3) as u8));
+                let max = [1, 2, 3, 100][rand(4) as usize];
+                let want = scan_by_keys(&*t, start, end, ts, limit, txn, max);
+                let mut floor = Mark::default();
+                let got = scan(&mut *t, &mut floor, start, end, ts, limit, txn, max).unwrap();
+                assert_eq!(
+                    got, want,
+                    "round {round}: [{start:?}, {end:?}) at {ts:?} up to {limit:?} by {txn:?}, {max} a page"
+                );
+            }
         }
     }
 

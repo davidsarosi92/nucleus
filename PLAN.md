@@ -19558,7 +19558,16 @@ killed, the driver killed, a node decommissioned and one lost for good
       ~4 µs a row read, whatever it keeps, because the range's MVCC
       scan seeks its store several times a row (#39), and every replica
       applies it (#37).  Those two set the floor of every distributed
-      scan; fragments matter once they are fixed (F2's end).  Not yet:
+      scan; fragments matter once they are fixed (F2's end).
+      *Then #39* (the user's choice, 2026-12-09: inside §M22, #37 at
+      F2's end): a range's scan reads its entries in one pass —
+      `count(*)` 255 → 73 ms, the 1 % filter 270 → 72 ms, every scan of
+      the bench 3–3.5 times faster.  An equivalence test checks the
+      pass against the key-by-key reads on random intents, versions,
+      records and marks (two mutants of its uncertainty and lock
+      checks caught).  What is left of a scan's time is the log's
+      syncs and compression: the reads going through the log (#37) and
+      the apply's sync (#35).  Not yet:
       every range of a span asked at once.  A node applies its ranges'
       commands on one thread, so with one node leading them there is
       nothing to gain until reads leave the log (#37).
