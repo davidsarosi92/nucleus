@@ -11,7 +11,8 @@
 //! writer reads is checked against what it wrote (never older than what
 //! was acknowledged, never newer than what was sent); the longest pause in
 //! the writers' successes is measured for each failure, and the time to
-//! replace a node — printed, for PLAN.md.
+//! replace a node — printed, for PLAN.md; a pause past [`PAUSE_BOUND`]
+//! fails it.
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -25,6 +26,11 @@ use nucleus_wire::kv::{Op, Reply};
 /// A node is dead after this long unheard (`--node-dead-after`).
 const DEAD_AFTER: u64 = 6;
 const WRITERS: usize = 5;
+/// The longest pause in the writers' successes a failure may cause: an
+/// election and a directory's update take well under it; a stall until
+/// the dead node is replaced (dead after 6 s, #38: inputs queued behind
+/// a round each, fixed in §M21 T8) goes past it.
+const PAUSE_BOUND: Duration = Duration::from_secs(5);
 
 struct Server {
     child: Option<Child>,
@@ -378,6 +384,7 @@ fn a_cluster_of_servers_through_failures() {
         .collect();
     std::thread::sleep(Duration::from_secs(2));
     let mut report = vec![format!("up, every range on three of five: {up:?}")];
+    let mut pauses: Vec<Duration> = Vec::new();
 
     // 1. A node holding voters, leading none, not the driver: killed,
     // started again before it is dead.
@@ -398,6 +405,7 @@ fn a_cluster_of_servers_through_failures() {
         );
         std::thread::sleep(Duration::from_secs(1));
         let pause = longest_pause(&seen.lock().unwrap(), t, Instant::now());
+        pauses.push(pause);
         report.push(format!(
             "a follower killed, started 2 s later: caught up {back:?} after; longest pause {pause:?}"
         ));
@@ -423,6 +431,7 @@ fn a_cluster_of_servers_through_failures() {
     );
     std::thread::sleep(Duration::from_secs(1));
     let pause = longest_pause(&seen.lock().unwrap(), t, Instant::now());
+    pauses.push(pause);
     report.push(format!(
         "the driver's node (leading {leads} ranges) killed: a new driver in {driver_again:?}; \
          longest pause {pause:?}"
@@ -449,6 +458,7 @@ fn a_cluster_of_servers_through_failures() {
         caught_up(0)
     });
     let pause = longest_pause(&seen.lock().unwrap(), t, Instant::now());
+    pauses.push(pause);
     report.push(format!(
         "the first node down past dead: replaced {replaced:?} after; started again, back in \
          {back:?}; longest pause {pause:?}"
@@ -468,6 +478,7 @@ fn a_cluster_of_servers_through_failures() {
     assert!(ok && out.contains("gone"), "{out}");
     let gone = t.elapsed();
     let pause = longest_pause(&seen.lock().unwrap(), t, Instant::now());
+    pauses.push(pause);
     report.push(format!(
         "a node decommissioned: gone in {gone:?}; longest pause {pause:?}"
     ));
@@ -492,6 +503,7 @@ fn a_cluster_of_servers_through_failures() {
     );
     std::thread::sleep(Duration::from_secs(1));
     let pause = longest_pause(&seen.lock().unwrap(), t, Instant::now());
+    pauses.push(pause);
     report.push(format!(
         "a node lost for good: replaced {replaced:?} after (dead after {DEAD_AFTER} s: \
          {:?} beyond); longest pause {pause:?}",
@@ -565,6 +577,10 @@ fn a_cluster_of_servers_through_failures() {
     for line in &report {
         eprintln!("c5: {line}");
     }
+    assert!(
+        pauses.iter().all(|&p| p <= PAUSE_BOUND),
+        "a pause past {PAUSE_BOUND:?}: {pauses:?} (the report above)"
+    );
     drop(servers);
     let _ = std::fs::remove_dir_all(&root);
 }

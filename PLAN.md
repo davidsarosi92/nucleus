@@ -19327,6 +19327,21 @@ killed, the driver killed, a node decommissioned and one lost for good
     F2).  `cluster_sql_kill` now asks for ten transfers after the node
     is started again, within 120 s, not for ten in a fixed 11 s; with
     the 15 ms syncs it passes in 49 s.
+  - *#38 closed (2026-12-09)*: the ~8 s stall of every writer after a
+    node's death (seen 2 runs in 20 during T8, on cad930d9 too) was the
+    T7 host's: it took one input a round, each round synced, and the
+    peers' packets alone come every tick — after a death the queue grew
+    behind the rounds until the dead node was replaced.  Shown with
+    `cluster_nodes` polling every server's `nc_catalog.cluster_ranges`
+    every 200 ms (load that makes it frequent): on cad930d9, 3 runs in
+    4 stalled 6–8 s, a new leader elected within 0.4 s and every
+    directory updated within 1.3 s while the writers' calls hung; with
+    only T8's batching (up to 256 inputs before one round) on cad930d9,
+    none in 20; on T8's code, none in 20 polled and 49 plain.  The test
+    now fails on a pause past 5 s in any step.  Tried and not kept: a
+    call forwarded by a node that is no voter, its named leader not
+    reached, asking another voter — the directory names the new leader
+    within ~1.3 s, so it would shorten that, not the stall.
 
 ### §M22 — Distributed query execution ⬜
 
