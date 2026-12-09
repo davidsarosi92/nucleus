@@ -72,7 +72,16 @@ impl Op {
                 vec![key]
             }
             Op::Batch { writes } => writes.iter().map(|(k, _)| k.as_slice()).collect(),
-            Op::Txn(op) => vec![op.key()],
+            Op::Txn(op) => op.keys(),
+        }
+    }
+
+    /// Where a span it reads ends (`Some(None)`: at the last key), if it
+    /// reads one: within the range of its keys.
+    pub fn end(&self) -> Option<Option<&[u8]>> {
+        match self {
+            Op::Txn(op) => op.end(),
+            _ => None,
         }
     }
 }

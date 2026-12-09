@@ -314,7 +314,7 @@ are marked ✅.
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
-| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b/T3 next |
+| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅ (2026-12-09); T6 next |
 | | M22 | Distributed query execution | ⬜ |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
@@ -19101,18 +19101,81 @@ killed, the driver killed, a node decommissioned and one lost for good
         changes, an abort before a begin leaves it aborted.  Results go
         back as `TxnOut` bytes in the command's `Out`, so sessions, hosts
         and the wire carry them unchanged.  `nucleus_raft::mvcc`.
-      - **T2b** — next, with T3's coordinator (the same client
-        machinery): a reader meeting an intent reads its record and
-        resolves it, or waits.
-    - **T3** — the coordinator: begin, heartbeats, commit (one phase
-      within a range, two across), abort, intents resolved after the
-      answer.
-    - **T4** — conflicts: the lock table, wait queues, pushes, deadlock
-      detection, abandoned transactions aborted.
-    - **T5** — serializable: the timestamp cache, pushes, read refresh;
-      under HLC the read uncertainty interval and observed timestamps,
-      and a node measuring its clock's offset from the others, stopping
-      past the bound.
+      - **T2b** ✅ (2026-12-09) — what serializability needs on a
+        range.  Each key keeps a **read mark** (kind `03`: the highest
+        timestamp it was read at, and by which transaction — CockroachDB's
+        timestamp cache, kept in the store and through the log rather
+        than in a leaseholder's memory, so a new leader has it without a
+        lease's rule); a range keeps a **scan floor** in its state for
+        its scans, gaps included (split: the right range gets it; merge:
+        the higher).  A write at or below a mark is pushed just above it
+        (a transaction's own read does not push its own write).  New
+        commands: scan a span (rows; where to go on), refresh reads
+        from one timestamp to another (no version, no other's intent in
+        between — then marked there), one-phase commit, a record's push,
+        and `Status::Staging` for T6.  Read uncertainty: a read with a
+        limit above its timestamp meeting a version in between answers
+        `Uncertain(at)`.  *Not taken*: CockroachDB's in-memory cache
+        with a low-water mark raised on a lease transfer — it needs
+        leases on every range (§M19 has leases only for reads); the
+        marks in the store cost a write per read, measured in T8.
+    - **T3** ✅ (2026-12-09) — the coordinator (`nucleus_raft::txn`).
+      `async` over a `Transport` trait — the simulator polls it step
+      by step, a host runs it to its end — so one code is checked under
+      the simulator's faults and runs on servers.  Reads at the begin
+      timestamp, writes kept until the commit (its reads see them);
+      commit: no writes, nothing; one range, one command (1PC); several,
+      the record begun beside the first write's key, the intents, the
+      record ended committed (the commit point), resolved after.  A
+      write pushed, or an uncertain read, moves the transaction up:
+      every read span refreshed, or abort and retry (`Error::Retry`
+      with its reason).  Commit wait: with the oracle, timestamps asked
+      until one passes the commit's; with HLC none is needed (no
+      timestamp runs ahead of the highest wall clock).  Heartbeats
+      while it writes intents; every wait bounded (10 s, then
+      unavailable — the user's rule of no hangs).  *Checked*: unit
+      tests on the range's commands; the simulator's list-append
+      transactions (Elle's workload: appends, reads, scans; 32 appends
+      a key, then a new key — Elle's `max-writes-per-key`) by 1–6
+      clients on 1–10 keys, through crashes, partitions, lost and late
+      messages, splits and merges, both timestamp sources — 300 seeds,
+      9 156 transactions committed, 62 given up after 30 tries; the
+      history replayed one at a time in timestamp order, every read and
+      scan what the replay holds (a scan's keys exactly: no phantoms),
+      in real time's order with the oracle, no stale read with HLC.
+      The checker was itself checked: refreshes skipped, or read marks
+      not written, fail it on the first or second seed.  *Found on the
+      way*: a seed whose list grew with every append and whose ranges
+      snapshotted every 5 entries wrote the square of the log — 5 GB in
+      two seconds of the in-memory disk, which froze the Mac twice;
+      now a snapshot waits until the log holds a quarter of the last
+      snapshot's bytes (so snapshots written stay within four times
+      the log's bytes, whatever the state's size),
+      and every sim seed runs under a guard on its process tree.
+    - **T4** ✅ (2026-12-09) — conflicts, by **wound-wait** instead of
+      the lock table, wait queues and deadlock detection first
+      planned: a transaction meeting another's intent pushes its
+      record — older (by its first attempt's begin, kept through
+      retries) aborts a pending younger one, younger waits with a
+      bounded backoff and asks again; waits are always on an older
+      transaction, so they form no cycle and need no detection
+      (Rosenkrantz, Stearns and Lewis 1978; Spanner's choice).  A record
+      whose heartbeat is older than 2 s is aborted by whoever meets it
+      (abandoned).  *Not taken now*: CockroachDB's lock table and
+      queues (fewer retries under contention, a distributed deadlock
+      detector) — T8's numbers decide whether the retries cost enough
+      to need them.  Measured on the way: most retries are "a read
+      changed after it" (optimistic reads of hot keys); locking reads
+      (`SELECT … FOR UPDATE`) are the known answer, T7.
+    - **T5** ✅ (2026-12-09) — serializable: the read marks and floor
+      (T2b), pushes, refreshes, the uncertainty interval (T3), and a
+      node measuring its clock: each other node's offset from the
+      highest stamp of its frames in a second (a frame's delay only
+      makes a clock look further behind), and most others off by more
+      than 80 % of the bound for 3 s: `Event::ClockOff`, the host
+      stops (CockroachDB's rule, measured from frames rather than
+      pings).  *Checked*: the simulator's clock 500 ms ahead stops by
+      itself; 300 seeds of faults, pauses and late frames stop no node.
     - **T6** — parallel commits and their recovery.
     - **T7** — SQL on the cluster: a session's transactions through the
       coordinator, the catalog in ranges; checked with Elle and

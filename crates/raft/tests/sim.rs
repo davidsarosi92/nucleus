@@ -284,7 +284,8 @@ fn a_clock_beyond_the_bound_is_refused() {
     c.set_wall_offset(ahead, 2 * SIM_MAX_OFFSET as i64);
     c.kv_ops_per_second = 100;
     c.time_asks_per_second = 50;
-    c.chaos(3_000, 0, 50);
+    // Longer than a node waits before it stops for its clock (T5).
+    c.chaos(5_000, 0, 50);
     assert!(c.stats.clock_refused > 0, "nothing refused");
     for &g in c.groups() {
         let l = c.leader(g).expect("a leader");
@@ -295,6 +296,10 @@ fn a_clock_beyond_the_bound_is_refused() {
     let (answered, _) = c.time_asks();
     assert!(answered > 50, "{answered} requests for timestamps answered");
     c.check_timestamps().unwrap();
+    // It found its clock off from both others and stopped (§M21 T5);
+    // they did not.
+    assert_eq!(c.stats.clock_stops, 1, "the node ahead stopped");
+    assert!(c.nodes[&ahead].stopped);
 }
 
 /// Runs of faults from many seeds: each a group of 1, 3 or 5, a network
@@ -375,6 +380,9 @@ fn raft_under_faults() {
             if let Err(e) = c.check_timestamps() {
                 panic!("{e}");
             }
+            // Every clock within the bound: none stops for it (§M21 T5),
+            // through pauses and late frames.
+            assert_eq!(c.stats.clock_stops, 0, "a node stopped for its clock");
             (took, c.commands().len(), c.stats, c.kv_ops())
         }));
         match result {
@@ -420,6 +428,111 @@ fn raft_under_faults() {
          {stamps} requests for timestamps answered ({oracle_seeds} seeds from the oracle, {clock_refused} frames refused), in order; \
          the slowest to settle {} ms (seed {worst_seed})",
         worst / 1_000
+    );
+}
+
+/// Transactions across ranges on a calm cluster (PLAN.md §M21 T3): a
+/// few clients' list appends, reads and scans, every one committed and
+/// the history serializable.
+#[test]
+fn transactions_on_a_calm_cluster() {
+    for seed in [1, 2] {
+        let mut c = Cluster::with_groups(seed, 3, 3, Faults::CALM, |c| c);
+        c.start_txns(4, 8, 10_000);
+        c.chaos(3_000, 0, 0);
+        c.settle(60_000);
+        c.drain_txns(60_000).unwrap();
+        c.check_stores().unwrap();
+        let summary = c
+            .check_txns()
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let committed = c
+            .txn_history()
+            .iter()
+            .filter(|d| matches!(d.ended, nucleus_raft::sim::Ended::Committed(_)))
+            .count();
+        eprintln!("seed {seed} ({:?}): {summary}", c.source);
+        assert!(committed > 40, "seed {seed}: only {committed} committed");
+    }
+}
+
+/// Transactions across ranges under faults, from many seeds (PLAN.md
+/// §M21 T3–T5): clients run list appends, reads and scans while the
+/// network drops, delays and partitions, nodes crash, and ranges split
+/// and merge; once healed, every transaction ends, the replicas agree,
+/// and the history is serializable — strictly with the oracle, without
+/// stale reads with hybrid clocks.  `NUCLEUS_SIM_CASES` sets how many
+/// seeds (default 100), `NUCLEUS_SEED` runs one.
+#[test]
+fn transactions_under_faults() {
+    let cases: u64 = std::env::var("NUCLEUS_SIM_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let seeds: Vec<u64> = match std::env::var("NUCLEUS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(s) => vec![s],
+        None => (0..cases).collect(),
+    };
+    let (mut committed, mut failed, mut oracle_seeds) = (0, 0, 0);
+    let mut summaries = Vec::new();
+    for seed in seeds {
+        let r = SplitMix64::new(seed ^ 0x7478_6e73);
+        let n = [1, 3, 3, 5][r.below(4) as usize];
+        let net = Faults {
+            loss_ppm: [0, 10_000, 100_000][r.below(3) as usize],
+            duplicate_ppm: [0, 10_000][r.below(2) as usize],
+            delay: (200, [2_000, 10_000, 30_000][r.below(3) as usize]),
+            long_delay_ppm: [0, 0, 1_000][r.below(3) as usize],
+            long_delay: 1_000_000,
+        };
+        let groups = [1, 3, 10][r.below(3) as usize];
+        let mut c = Cluster::with_groups(seed, n, groups, net, |c: Config| c);
+        let faults_per_second = [0, 2, 10][r.below(3) as usize];
+        c.range_changes_per_second = [0, 2, 10][r.below(3) as usize];
+        let changes = c.range_changes_per_second;
+        let clients = 1 + r.below(6);
+        let keys = 1 + r.below(10);
+        c.start_txns(clients, keys, [2_000, 20_000][r.below(2) as usize]);
+        let source = c.source;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.chaos(3_000, faults_per_second, 0);
+            c.settle(60_000);
+            if let Err(e) = c.drain_txns(60_000) {
+                panic!("{e}");
+            }
+            if let Err(e) = c.check_stores() {
+                panic!("{e}");
+            }
+            match c.check_txns() {
+                Ok(s) => s,
+                Err(e) => panic!("{e}"),
+            }
+        }));
+        match result {
+            Ok(summary) => {
+                for d in c.txn_history() {
+                    match d.ended {
+                        nucleus_raft::sim::Ended::Committed(_) => committed += 1,
+                        _ => failed += 1,
+                    }
+                }
+                oracle_seeds += u64::from(source == Source::Oracle);
+                summaries.push(summary);
+            }
+            Err(e) => {
+                eprintln!(
+                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, {faults_per_second} faults and {changes} range changes a second, {clients} clients on {keys} keys, timestamps from {source:?}"
+                );
+                std::panic::resume_unwind(e);
+            }
+        }
+    }
+    eprintln!(
+        "{committed} transactions committed, {failed} given up ({oracle_seeds} seeds from the oracle); serializable; e.g. {:?}",
+        summaries.last()
     );
 }
 

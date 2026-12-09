@@ -68,6 +68,7 @@ pub use nucleus_range::Descriptor;
 use crate::codec::{Reader, Writer};
 use crate::kv::{Command, Op, Out, Value};
 use crate::multi::GroupId;
+use crate::mvcc::Mark;
 use crate::{Index, NodeId, Term};
 
 /// A range's first index: its state starts as a snapshot here.
@@ -229,6 +230,9 @@ pub struct Range {
     pub desc: Descriptor,
     /// Frozen for a merge: it answers nothing more.
     pub frozen: bool,
+    /// Its scan floor (§M21 T2): the highest timestamp its keys were
+    /// scanned at — a write at or below it is pushed above it.
+    pub floor: Mark,
 }
 
 /// A range's command of its own (not a client's).
@@ -403,6 +407,7 @@ impl Range {
         Self {
             desc,
             frozen: false,
+            floor: Mark::default(),
         }
     }
 
@@ -416,23 +421,44 @@ impl Range {
         !self.frozen && self.desc.contains(k)
     }
 
-    /// Its descriptor and whether frozen written.
+    /// Its descriptor, whether frozen and its floor written.
     fn save(&self, t: &mut dyn KvTxn) -> Result<()> {
-        let mut v = vec![u8::from(self.frozen)];
-        v.extend_from_slice(&self.desc.encode());
-        t.put(&local(self.id(), DESC), &v)
+        let mut w = Writer::default();
+        self.write_head(&mut w);
+        w.0.extend_from_slice(&self.desc.encode());
+        t.put(&local(self.id(), DESC), &w.0)
+    }
+
+    /// Whether frozen (bit 0) and its floor, if it has one (bit 1; a
+    /// range stored before §M21 has none).
+    fn write_head(&self, w: &mut Writer) {
+        let floored = self.floor != Mark::default();
+        w.u8(u8::from(self.frozen) | (u8::from(floored) << 1));
+        if floored {
+            self.floor.write(w);
+        }
+    }
+
+    fn read_head(r: &mut Reader<'_>) -> Option<(bool, Mark)> {
+        let flags = r.u8()?;
+        if flags > 3 {
+            return None;
+        }
+        let floor = if flags & 2 != 0 {
+            Mark::read(r)?
+        } else {
+            Mark::default()
+        };
+        Some((flags & 1 != 0, floor))
     }
 
     fn decode_saved(v: &[u8]) -> Option<Self> {
-        let (&frozen, d) = v.split_first()?;
-        let frozen = match frozen {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
+        let mut r = Reader::new(v);
+        let (frozen, floor) = Self::read_head(&mut r)?;
         Some(Self {
-            desc: Descriptor::decode(d).ok()?,
+            desc: Descriptor::decode(r.rest()).ok()?,
             frozen,
+            floor,
         })
     }
 
@@ -453,13 +479,22 @@ impl Range {
                     });
                 }
             }
-            if c.op.keys().iter().any(|k| !self.serves(k)) {
+            let past = |end: Option<&[u8]>| match (end, self.desc.end.as_deref()) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(e), Some(mine)) => e > mine,
+            };
+            if c.op.keys().iter().any(|k| !self.serves(k)) || c.op.end().is_some_and(past) {
                 return Ok(Effect::Moved {
                     client: c.client,
                     seq: c.seq,
                 });
             }
-            let out = execute(t, &c.op)?;
+            let floor = self.floor;
+            let out = execute(t, &mut self.floor, &c.op)?;
+            if self.floor != floor {
+                self.save(t)?;
+            }
             set_session(t, id, c.client, c.seq, &out)?;
             return Ok(Effect::Answer {
                 client: c.client,
@@ -483,7 +518,7 @@ impl Range {
                 && d.end.as_ref().is_none_or(|e| at < *e) =>
             {
                 let generation = d.generation + 1;
-                let state = Range::new(Descriptor {
+                let mut state = Range::new(Descriptor {
                     id: right,
                     start: at.clone(),
                     end: d.end.clone(),
@@ -491,6 +526,8 @@ impl Range {
                     sticky: false,
                     forced: false,
                 });
+                // Its keys were scanned as this range's were.
+                state.floor = self.floor;
                 self.desc.end = Some(at);
                 self.desc.generation = generation;
                 self.save(t)?;
@@ -551,6 +588,11 @@ impl Range {
                 }
                 self.desc.end = span.end.clone();
                 self.desc.generation = d.generation.max(span.generation) + 1;
+                // Its keys' scans kept: the higher floor (its marks came
+                // with its keys).
+                if let Some(h) = &here {
+                    self.floor.raise(h.range.floor.ts, h.range.floor.txn);
+                }
                 // Its sessions joined: each client's later command kept
                 // (a client has one command out, so the later is the last
                 // it was answered).
@@ -571,7 +613,7 @@ impl Range {
 }
 
 /// A client's operation run on the store: its result.
-fn execute(t: &mut dyn KvTxn, op: &Op) -> Result<Out> {
+fn execute(t: &mut dyn KvTxn, floor: &mut Mark, op: &Op) -> Result<Out> {
     Ok(match op {
         Op::Put { key, value } => {
             t.put(key, value)?;
@@ -595,7 +637,7 @@ fn execute(t: &mut dyn KvTxn, op: &Op) -> Result<Out> {
             was
         }
         Op::Get { key } => t.get(key)?,
-        Op::Txn(op) => Some(crate::mvcc::apply(t, op)?.encode()),
+        Op::Txn(op) => Some(crate::mvcc::apply(t, floor, op)?.encode()),
         Op::Batch { writes } => {
             for (k, v) in writes {
                 match v {
@@ -754,7 +796,7 @@ impl Image {
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
-        w.u8(u8::from(self.range.frozen));
+        self.range.write_head(w);
         w.bytes(&self.range.desc.encode());
         w.u32(u32::try_from(self.voters.len()).expect("fewer"));
         for &v in &self.voters {
@@ -773,11 +815,7 @@ impl Image {
     }
 
     pub(crate) fn decode(r: &mut Reader<'_>) -> Option<Self> {
-        let frozen = match r.u8()? {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
+        let (frozen, floor) = Range::read_head(r)?;
         let desc = Descriptor::decode(r.bytes()?).ok()?;
         let voters = (0..r.u32()?).map(|_| r.u64()).collect::<Option<_>>()?;
         let pairs = (0..r.u32()?)
@@ -791,7 +829,11 @@ impl Image {
             })
             .collect::<Option<_>>()?;
         Some(Self {
-            range: Range { desc, frozen },
+            range: Range {
+                desc,
+                frozen,
+                floor,
+            },
             voters,
             pairs,
             sessions,
@@ -1008,15 +1050,32 @@ mod tests {
         let begin = TxnOp::Record {
             anchor: key(3),
             txn: 7,
-            op: RecordOp::Begin { ts: Hybrid::at(10) },
+            op: RecordOp::Begin {
+                ts: Hybrid::at(10),
+                now: Hybrid::at(10),
+            },
         };
         assert!(txn(&db, &mut l, begin).is_some());
+        // A scan at 9 raises the floor: both sides keep it.
+        let scan = |end: Option<u64>| TxnOp::Scan {
+            start: key(0),
+            end: end.map(key),
+            ts: Hybrid::at(9),
+            limit: Hybrid::at(9),
+            txn: None,
+            max: 100,
+        };
+        assert!(txn(&db, &mut l, scan(None)).is_some());
+        assert_eq!(l.floor.ts, Hybrid::at(9));
         for k in [3, 8] {
             let w = TxnOp::Write {
                 key: key(k),
                 intent: intent(k),
             };
-            assert_eq!(txn(&db, &mut l, w), Some(TxnOut::Written(Written::Done)));
+            assert_eq!(
+                txn(&db, &mut l, w),
+                Some(TxnOut::Written(Written::Done(Hybrid::at(10))))
+            );
         }
         let resolve = |k: u64| TxnOp::Resolve {
             key: key(k),
@@ -1047,7 +1106,16 @@ mod tests {
         // version.
         assert_eq!(keys(&left), vec![key(3), key(3)]);
         assert_eq!(keys(&right), vec![key(8)]);
+        assert_eq!(r.floor.ts, Hybrid::at(9));
+        assert_eq!(right.range.floor.ts, Hybrid::at(9));
+        let mut w = Writer::default();
+        right.encode(&mut w);
+        assert_eq!(Image::decode(&mut Reader::new(&w.0)), Some(right));
         drop(t);
+        // A span past the left's end is refused there.
+        assert_eq!(txn(&db, &mut l, scan(None)), None);
+        assert_eq!(txn(&db, &mut l, scan(Some(6))), None);
+        assert!(txn(&db, &mut l, scan(Some(5))).is_some());
         // Key 3 is the left's now: refused on the right.
         assert_eq!(txn(&db, &mut r, resolve(3)), None);
         assert_eq!(txn(&db, &mut l, resolve(3)), Some(TxnOut::Resolved(true)));
@@ -1108,6 +1176,7 @@ mod tests {
         let frozen = Range {
             desc: r.desc.clone(),
             frozen: true,
+            floor: Mark::default(),
         };
         assert_eq!(r, frozen);
         let merge = Admin::Merge {

@@ -52,6 +52,7 @@ pub mod range;
 pub mod sim;
 mod store;
 pub mod time;
+pub mod txn;
 pub mod wire;
 
 pub use crate::core::{ChangeRefused, Config, HardState, NotLeader, Raft, ReadState, Ready, Role};

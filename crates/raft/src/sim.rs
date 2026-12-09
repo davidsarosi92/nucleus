@@ -68,6 +68,9 @@ use crate::time::{Hybrid, Source};
 use crate::wire::Frame;
 use crate::{Config, Entry, Index, Kind, LogStore, NodeId, Raft, Role, Term};
 
+mod txn;
+pub use txn::{Done, Ended, Mop, check as check_txn_history};
+
 /// A client's key in the simulator: a number (the store's key is
 /// [`crate::range::key`] of it).
 type Key = u64;
@@ -553,6 +556,10 @@ pub struct Stats {
     pub merge_micros: u64,
     /// Requests for timestamps answered (PLAN.md §M21 T1).
     pub timestamps: u64,
+    /// Transactional commands answered (§M21).
+    pub txn_commands: u64,
+    /// Nodes stopped for a clock off (§M21 T5).
+    pub clock_stops: u64,
     /// Frames refused for a clock ahead beyond the bound.
     pub clock_refused: u64,
 }
@@ -703,6 +710,8 @@ pub struct Cluster {
     /// Requests for timestamps a second, in [`chaos`](Self::chaos).
     pub time_asks_per_second: u64,
     times: Times,
+    /// The transactional clients (§M21).
+    txns: txn::Work,
 }
 
 /// How the nodes' disks behave, by the seed.
@@ -848,6 +857,7 @@ impl Cluster {
             source,
             time_asks_per_second: 0,
             times: Times::default(),
+            txns: txn::Work::default(),
         };
         for &id in &voters {
             c.add_node(id, &voters);
@@ -999,8 +1009,14 @@ impl Cluster {
         self.stats.collected += c.collected;
         for e in n.node.take_events() {
             match e {
-                Event::Answer { client, seq, out } => self.answer(id, client, seq, out),
-                Event::Moved { client, seq } => self.moved(id, client, seq),
+                Event::Answer { client, seq, out } => match self.txn_client(client) {
+                    Some(i) => self.txn_answer(i, id, seq, out),
+                    None => self.answer(id, client, seq, out),
+                },
+                Event::Moved { client, seq } => match self.txn_client(client) {
+                    Some(i) => self.txn_moved(i, id, seq),
+                    None => self.moved(id, client, seq),
+                },
                 Event::Gone(g) => self.gone_here(id, g),
                 Event::Applied(g, entries) => {
                     let check = &self.checks[&g];
@@ -1015,6 +1031,7 @@ impl Cluster {
                 } => self.timestamps(id, ask, first, count),
                 // (Counted where the frame was refused.)
                 Event::ClockAhead { .. } => {}
+                Event::ClockOff { .. } => self.clock_off(id),
             }
         }
     }
@@ -1519,8 +1536,11 @@ impl Cluster {
         let mut next_time = self.now + self.exp(self.time_asks_per_second);
         let mut next_drive = self.now;
         let mut next_retry = self.now;
+        let txns = self.txn_clients() > 0;
+        let mut next_txn = self.now;
         while self.now < end {
             let until = next_time
+                .min(if txns { next_txn } else { end })
                 .min(next_fault)
                 .min(next_propose)
                 .min(next_replace)
@@ -1530,6 +1550,10 @@ impl Cluster {
                 .min(next_retry)
                 .min(end);
             self.run_until(until);
+            if txns && self.now >= next_txn {
+                self.txn_tick();
+                next_txn = self.now + TICK / 10;
+            }
             if self.now >= next_drive {
                 self.reconfigure();
                 next_drive = self.now + 5 * TICK;
@@ -1857,6 +1881,18 @@ impl Cluster {
         (EPOCH as i64 + t + n.wall_offset + t / 1_000_000 * n.wall_drift) as u64
     }
 
+    /// Node `id` found its clock off (§M21 T5): it stops, as a server
+    /// does.
+    fn clock_off(&mut self, id: NodeId) {
+        let n = self.nodes.get_mut(&id).expect("a node");
+        n.stopped = true;
+        n.paused = true;
+        self.stats.clock_stops += 1;
+        if self.trace {
+            eprintln!("{:>9} n{id} stops: its clock is off", self.now);
+        }
+    }
+
     /// Node `id` told its wall clock.
     fn set_wall(&mut self, id: NodeId) {
         let w = self.wall(id);
@@ -1959,6 +1995,7 @@ impl Cluster {
         }
         self.stats.timestamps += 1;
         self.times.done.push((at, self.now, first, count, id));
+        self.txn_time(ask, first);
     }
 
     /// Every timestamp handed out checked (PLAN.md §M21 T1).
@@ -2335,6 +2372,12 @@ impl Cluster {
                     )?
                     .map(|kv| kv.map(|(k, _)| k))
                     .collect::<nucleus_kv::Result<Vec<_>>>()?;
+                // Versions, intents, marks and records: of a key in a
+                // range too (§M21).
+                let mut keys = keys;
+                for (k, _) in crate::mvcc::entries(t, b"", None)? {
+                    keys.push(crate::mvcc::key_of(&k).expect("an entry's key"));
+                }
                 Ok((held, keys))
             })
             .map_err(|e| format!("node {id}: the store unreadable: {e}"));

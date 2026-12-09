@@ -180,7 +180,24 @@ pub enum Event {
         /// By how many microseconds.
         by: u64,
     },
+    /// This node's clock is off from most others' by more than 80 % of
+    /// the cluster's bound (hybrid clocks, PLAN.md §M21 T5): it must stop
+    /// — its timestamps could break the read uncertainty interval's
+    /// promise (CockroachDB's node stops the same way).  Told once.
+    ClockOff {
+        /// The median offset of the others' clocks from this one's (µs;
+        /// positive: they are ahead).
+        offset: i64,
+    },
 }
+
+/// The window over which a node keeps the highest offset each other
+/// node's stamps showed (µs).
+pub const OFFSET_WINDOW: u64 = 1_000_000;
+
+/// How long a node's clock must look off before it stops (µs): a pause,
+/// a burst of late frames, do not stop it.
+pub const OFF_FOR: u64 = 3_000_000;
 
 /// What a node counted, since its caller last took it.
 #[derive(Debug, Default, Clone, Copy)]
@@ -340,6 +357,16 @@ pub struct Node {
     pub db: Engine,
     cfg: Config,
     compact_every: u64,
+    /// Each group's last snapshot's size, bytes (made here since start).
+    snapshot_bytes: BTreeMap<GroupId, usize>,
+    /// Each node's clock's offset from this one's (µs; hybrid clocks
+    /// only): the highest its frames' stamps showed in a window of
+    /// [`OFFSET_WINDOW`], and when the window began (this node's wall).
+    offsets: BTreeMap<NodeId, (i64, u64)>,
+    /// Since when (its wall) its clock looks off, if it does.
+    off_since: Option<u64>,
+    /// Its clock found off ([`Event::ClockOff`]).
+    clock_off: bool,
     /// Every entry applied kept ([`Setup::keep_history`]).
     pub keep_history: bool,
     /// Reads asked by clients, by context: the client, its command, the
@@ -411,6 +438,10 @@ impl Node {
             db,
             cfg: setup.config.clone(),
             compact_every: setup.compact_every,
+            snapshot_bytes: BTreeMap::new(),
+            offsets: BTreeMap::new(),
+            off_since: None,
+            clock_off: false,
             keep_history: setup.keep_history,
             asked: BTreeMap::new(),
             events: Vec::new(),
@@ -907,9 +938,31 @@ impl Node {
         if !app.ready || index.saturating_sub(held) < due {
             return Ok(());
         }
+        // Not before the log since the last snapshot holds a quarter of
+        // that snapshot's bytes: snapshots written stay within four times
+        // the log's bytes however large the state grows (by entries
+        // alone, a large state written every few entries costs the
+        // square of the log — found by §M21's transactions in the
+        // simulator).
+        if !now {
+            let last = self.snapshot_bytes.get(&g).copied().unwrap_or(0);
+            let logged: usize = r
+                .log()
+                .slice(held + 1, index)
+                .iter()
+                .map(|e| match &e.kind {
+                    crate::Kind::Command(c) => c.len() + 16,
+                    _ => 16,
+                })
+                .sum();
+            if logged < last / 4 {
+                return Ok(());
+            }
+        }
         // The range as the store holds it now: what was applied.
         let image = self.db.read(|t| Image::read(t, g))?.expect("a range held");
         let snap = r.snapshot(index, Arc::new(encode_state(&image, &app.applied)));
+        self.snapshot_bytes.insert(g, snap.data.len());
         let before = self.groups.store().rewrites();
         let done = self.groups.compact(g, snap);
         self.counts.rewrites += self.groups.store().rewrites() - before;
@@ -1292,6 +1345,9 @@ impl Node {
         if stamp == 0 {
             return true;
         }
+        if let Some(Source::Hlc { max_offset }) = self.source {
+            self.measure(from, Hybrid::from_raw(stamp), max_offset);
+        }
         match self.hlc.update(Hybrid::from_raw(stamp), self.wall) {
             Ok(_) => true,
             Err(e) if matches!(self.source, Some(Source::Hlc { .. })) => {
@@ -1300,6 +1356,49 @@ impl Node {
             }
             Err(_) => true,
         }
+    }
+
+    /// Node `from`'s clock as its frame's stamp shows it.  A stamp is
+    /// its sender's hybrid clock — never behind its wall clock — less the
+    /// frame's delay, so the highest offset of a window is the truest.
+    /// Most others off from this one's by more than 80 % of the bound,
+    /// all the while for [`OFF_FOR`] — this one is the odd one —
+    /// [`Event::ClockOff`] (CockroachDB's rule, measured here from the
+    /// frames' stamps rather than pings).
+    fn measure(&mut self, from: NodeId, stamp: Hybrid, max_offset: u64) {
+        if from == self.id() || self.clock_off {
+            return;
+        }
+        let wall = self.wall;
+        let off = stamp.micros() as i64 - wall as i64;
+        let e = self.offsets.entry(from).or_insert((off, wall));
+        if wall.saturating_sub(e.1) > OFFSET_WINDOW {
+            *e = (off, wall);
+        } else {
+            e.0 = e.0.max(off);
+        }
+        let bound = (max_offset as i64) * 4 / 5;
+        let n = self.offsets.len();
+        let ahead = self.offsets.values().filter(|o| o.0 > bound).count();
+        let behind = self.offsets.values().filter(|o| o.0 < -bound).count();
+        // Two others at least: with one, which clock is wrong is not
+        // known (the receivers' refusal still cuts a clock ahead off).
+        if n < 2 || (2 * ahead <= n && 2 * behind <= n) {
+            self.off_since = None;
+            return;
+        }
+        let since = *self.off_since.get_or_insert(wall);
+        if wall.saturating_sub(since) >= OFF_FOR {
+            let mut v: Vec<i64> = self.offsets.values().map(|o| o.0).collect();
+            v.sort_unstable();
+            self.clock_off = true;
+            self.events.push(Event::ClockOff { offset: v[n / 2] });
+        }
+    }
+
+    /// Whether its clock was found off ([`Event::ClockOff`]).
+    pub fn clock_off(&self) -> bool {
+        self.clock_off
     }
 
     /// `count` timestamps (at least one) asked, for request `id`; they

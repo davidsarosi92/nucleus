@@ -391,7 +391,7 @@ impl Run {
                     // Far behind (a pause): one tick, not a burst.
                     next = now + self.config.tick;
                 }
-                if !self.tick() {
+                if !self.tick() || self.node.clock_off() {
                     break;
                 }
                 continue;
@@ -399,7 +399,7 @@ impl Run {
             match rx.recv_timeout(next - now) {
                 Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(input) => {
-                    if !self.take(input) {
+                    if !self.take(input) || self.node.clock_off() {
                         break;
                     }
                 }
@@ -731,6 +731,12 @@ impl Run {
                 Event::ClockAhead { by, .. } => {
                     let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
                     s.clock_refused = (s.clock_refused.0 + 1, by);
+                }
+                Event::ClockOff { offset } => {
+                    // It stops (below): its clock must be put right first.
+                    self.status.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(format!(
+                        "this node's clock is off from the others' by {offset} µs, more than the cluster's bound allows (§M21): stopped"
+                    ));
                 }
             }
         }

@@ -1,26 +1,38 @@
 // SPDX-FileCopyrightText: 2026 Dávid Sárosi
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Versions, intents and transaction records on ranges (PLAN.md §M21
-//! T2, D29).
+//! Versions, intents, read marks and transaction records on ranges
+//! (PLAN.md §M21 T2–T6, D29).
 //!
 //! A range's plain keys hold one value each (§M19's key-value store, the
 //! driver's records).  A transaction's keys are kept apart, under
 //! [`MVCC`] (`00 25`, below every range's span, as the ranges' local
-//! keys are): for each client key `k`, its **versions** — the value as of
-//! each commit timestamp, newest first — and at most one **intent**: a
-//! provisional value written by a transaction not yet resolved, naming
-//! it, its timestamp and its record's key (CockroachDB's write intents).
-//! A transaction's **record** — pending, committed or aborted — lives
-//! beside its *anchor* key (the first it wrote), so it moves with that
-//! key's range through splits and merges.
+//! keys are): for each client key `k`,
+//!
+//! - its **versions** — the value as of each commit timestamp, newest
+//!   first (a deletion as none);
+//! - at most one **intent**: a provisional value written by a
+//!   transaction not yet resolved, naming it, its timestamp and its
+//!   record's key (CockroachDB's write intents);
+//! - its **read mark**: the highest timestamp it was read at, and by
+//!   which transaction — a write by another at or below it would change
+//!   what that read saw, so it is pushed above it (CockroachDB's
+//!   timestamp cache, kept here in the range's state through its log, so
+//!   a new leader has it);
+//! - and, beside a transaction's *anchor* key (the first it wrote), the
+//!   transaction's **record**: pending, staging, committed or aborted.
+//!
+//! A range's scans mark the whole range instead, its *scan floor*
+//! ([`crate::range::Range::floor`]): coarser, but a scan's gaps — keys
+//! not there yet — are covered too.
 //!
 //! Keys are laid out so one range's are one span:
 //! `00 25 · esc(k) · 00 01 · kind · …`, `esc` writing a `00` byte as
 //! `00 ff` (order-preserving and prefix-free — the memcomparable
 //! encoding of MySQL's and FoundationDB's tuple layer), kind `00` the
-//! intent, `01` a version (`!ts`, so newest first), `02` a record.  Keys
-//! `[a, b)` are then `[00 25 · body(a), 00 25 · body(b))` ([`span`]).
+//! intent, `01` a version (`!ts`, so newest first), `02` a record, `03`
+//! the read mark.  Keys `[a, b)` are then `[00 25 · body(a),
+//! 00 25 · body(b))` ([`span`]).
 //!
 //! Nothing here is replicated by itself: the range's state machine
 //! applies these as its log's commands, so every member holds the same.
@@ -32,16 +44,23 @@ use nucleus_kv::{KvTxn, Result};
 use crate::codec::{Reader, Writer};
 use crate::time::Hybrid;
 
-/// The keyspace of versions, intents and records.
+/// The keyspace of versions, intents, marks and records.
 pub const MVCC: &[u8] = &[0x00, 0x25];
 const MVCC_END: &[u8] = &[0x00, 0x26];
 
 const INTENT: u8 = 0x00;
 const VERSION: u8 = 0x01;
 const RECORD: u8 = 0x02;
+const MARK: u8 = 0x03;
 
-/// A transaction's id (random, 128 bits).
+/// A transaction's id (random, 128 bits; never 0).
 pub type TxnId = u128;
+
+/// A key and its value.
+pub type Row = (Vec<u8>, Vec<u8>);
+
+/// A write: a key and its value (`None`: deleted).
+pub type Put = (Vec<u8>, Option<Vec<u8>>);
 
 /// `k` escaped, without its terminator: `00` as `00 ff`.
 fn body(k: &[u8], out: &mut Vec<u8>) {
@@ -53,37 +72,34 @@ fn body(k: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// `00 25 · esc(k) · 00 01`: where key `k`'s entries start.
-fn head(k: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(MVCC.len() + k.len() + 12);
+/// `00 25 · esc(k) · 00 01 · kind`.
+fn kind_key(k: &[u8], kind: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MVCC.len() + k.len() + 28);
     out.extend_from_slice(MVCC);
     body(k, &mut out);
-    out.extend_from_slice(&[0x00, 0x01]);
-    out
-}
-
-fn intent_key(k: &[u8]) -> Vec<u8> {
-    let mut out = head(k);
-    out.push(INTENT);
+    out.extend_from_slice(&[0x00, 0x01, kind]);
     out
 }
 
 fn version_key(k: &[u8], ts: Hybrid) -> Vec<u8> {
-    let mut out = head(k);
-    out.push(VERSION);
+    let mut out = kind_key(k, VERSION);
     out.extend_from_slice(&(!ts.raw()).to_be_bytes());
     out
 }
 
 fn record_key(anchor: &[u8], txn: TxnId) -> Vec<u8> {
-    let mut out = head(anchor);
-    out.push(RECORD);
+    let mut out = kind_key(anchor, RECORD);
     out.extend_from_slice(&txn.to_be_bytes());
     out
 }
 
-/// The client key an entry's key is of, and what follows its head.
-fn split_key(stored: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+/// Past every entry of key `k`, before the next key's.
+fn after(k: &[u8]) -> Vec<u8> {
+    kind_key(k, 0xff)
+}
+
+/// The client key an entry's stored key is of.
+fn split_key(stored: &[u8]) -> Option<Vec<u8>> {
     let rest = stored.strip_prefix(MVCC)?;
     let mut k = Vec::with_capacity(rest.len());
     let mut i = 0;
@@ -93,7 +109,7 @@ fn split_key(stored: &[u8]) -> Option<(Vec<u8>, &[u8])> {
                 k.push(0);
                 i += 2;
             }
-            (0, Some(0x01)) => return Some((k, &rest[i + 2..])),
+            (0, Some(0x01)) => return Some(k),
             (0, _) => return None,
             (b, _) => {
                 k.push(b);
@@ -120,6 +136,64 @@ pub fn span(start: &[u8], end: Option<&[u8]>) -> (Vec<u8>, Vec<u8>) {
     (s, e)
 }
 
+/// The first client key at or after `from` (a stored key) below `to`
+/// that has entries.
+fn next_key(t: &dyn KvTxn, from: &[u8], to: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut it = t.scan(Bound::Included(from), Bound::Excluded(to))?;
+    match it.next() {
+        None => Ok(None),
+        Some(kv) => Ok(Some(split_key(&kv?.0).ok_or_else(|| corrupt("entry"))?)),
+    }
+}
+
+/// The highest timestamp something was read at, and by which
+/// transaction (0: by none, or by several).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mark {
+    #[allow(missing_docs)]
+    pub ts: Hybrid,
+    #[allow(missing_docs)]
+    pub txn: TxnId,
+}
+
+impl Mark {
+    /// Raised by a read at `ts` by `txn` (0: none); whether it changed.
+    pub fn raise(&mut self, ts: Hybrid, txn: TxnId) -> bool {
+        if ts > self.ts {
+            *self = Mark { ts, txn };
+            true
+        } else if ts == self.ts && self.txn != txn && self.txn != 0 {
+            self.txn = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Where a write at `ts` by `txn` must go to stay above the reads:
+    /// `ts`, or just above the mark (a transaction's own read at its
+    /// timestamp is not in its way).
+    pub fn push(&self, ts: Hybrid, txn: TxnId) -> Hybrid {
+        if self.ts > ts || (self.ts == ts && ts != Hybrid::ZERO && (self.txn != txn || txn == 0)) {
+            self.ts.next()
+        } else {
+            ts
+        }
+    }
+
+    pub(crate) fn write(&self, w: &mut Writer) {
+        w.u64(self.ts.raw());
+        id(w, self.txn);
+    }
+
+    pub(crate) fn read(r: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            ts: Hybrid::from_raw(r.u64()?),
+            txn: read_id(r)?,
+        })
+    }
+}
+
 /// A provisional value: written by transaction `txn` at `ts`, its record
 /// beside `anchor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,35 +208,43 @@ pub struct Intent {
     pub value: Option<Vec<u8>>,
 }
 
+fn id(w: &mut Writer, t: TxnId) {
+    w.bytes(&t.to_be_bytes());
+}
+
+fn read_id(r: &mut Reader<'_>) -> Option<TxnId> {
+    Some(TxnId::from_be_bytes(r.bytes()?.try_into().ok()?))
+}
+
 impl Intent {
+    fn write(&self, w: &mut Writer) {
+        id(w, self.txn);
+        w.u64(self.ts.raw());
+        w.bytes(&self.anchor);
+        value(w, self.value.as_deref());
+    }
+
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            txn: read_id(r)?,
+            ts: Hybrid::from_raw(r.u64()?),
+            anchor: r.bytes()?.to_vec(),
+            value: read_value(r)?,
+        })
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(1);
-        w.bytes(&self.txn.to_be_bytes());
-        w.u64(self.ts.raw());
-        w.bytes(&self.anchor);
-        value(&mut w, self.value.as_deref());
+        self.write(&mut w);
         w.0
     }
 
     fn decode(v: &[u8]) -> Option<Self> {
         let mut r = Reader::new(v);
         (r.u8()? == 1).then_some(())?;
-        let i = Self {
-            txn: TxnId::from_be_bytes(r.bytes()?.try_into().ok()?),
-            ts: Hybrid::from_raw(r.u64()?),
-            anchor: r.bytes()?.to_vec(),
-            value: read_value(&mut r)?,
-        };
+        let i = Self::read(&mut r)?;
         r.done().then_some(i)
-    }
-
-    pub(crate) fn write(&self, w: &mut Writer) {
-        w.bytes(&self.encode());
-    }
-
-    pub(crate) fn read(r: &mut Reader<'_>) -> Option<Self> {
-        Self::decode(r.bytes()?)
     }
 }
 
@@ -184,11 +266,26 @@ fn read_value(r: &mut Reader<'_>) -> Option<Option<Vec<u8>>> {
     }
 }
 
+fn keys(w: &mut Writer, ks: &[Vec<u8>]) {
+    w.u32(u32::try_from(ks.len()).expect("fewer"));
+    for k in ks {
+        w.bytes(k);
+    }
+}
+
+fn read_keys(r: &mut Reader<'_>) -> Option<Vec<Vec<u8>>> {
+    (0..r.u32()?).map(|_| Some(r.bytes()?.to_vec())).collect()
+}
+
 /// A transaction's state, as its record holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     /// Running: its intents are not yet values.
     Pending,
+    /// Committing in parallel (§M21 T6): committed at its timestamp once
+    /// every key listed holds its intent at or below it — the commit's
+    /// last writes and this record were sent at once.
+    Staging(Vec<Vec<u8>>),
     /// Committed at its timestamp: its intents are values as of it.
     Committed,
     /// Aborted: its intents are nothing.
@@ -200,50 +297,61 @@ pub enum Status {
 pub struct Record {
     #[allow(missing_docs)]
     pub status: Status,
-    /// Its timestamp: its commit's, once committed.
+    /// While open, its rank — the timestamp its first attempt began at
+    /// (wound-wait's age, kept through retries); once committed, its
+    /// commit's; staging, the commit's it stages.
     pub ts: Hybrid,
-    /// When its coordinator last said it is alive (T4 aborts one silent
-    /// too long).
+    /// When its coordinator last said it is alive.
     pub heartbeat: Hybrid,
 }
 
 impl Record {
+    fn write(&self, w: &mut Writer) {
+        match &self.status {
+            Status::Pending => w.u8(0),
+            Status::Committed => w.u8(1),
+            Status::Aborted => w.u8(2),
+            Status::Staging(ks) => {
+                w.u8(3);
+                keys(w, ks);
+            }
+        }
+        w.u64(self.ts.raw());
+        w.u64(self.heartbeat.raw());
+    }
+
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        let status = match r.u8()? {
+            0 => Status::Pending,
+            1 => Status::Committed,
+            2 => Status::Aborted,
+            3 => Status::Staging(read_keys(r)?),
+            _ => return None,
+        };
+        Some(Self {
+            status,
+            ts: Hybrid::from_raw(r.u64()?),
+            heartbeat: Hybrid::from_raw(r.u64()?),
+        })
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(1);
-        w.u8(match self.status {
-            Status::Pending => 0,
-            Status::Committed => 1,
-            Status::Aborted => 2,
-        });
-        w.u64(self.ts.raw());
-        w.u64(self.heartbeat.raw());
+        self.write(&mut w);
         w.0
     }
 
     fn decode(v: &[u8]) -> Option<Self> {
         let mut r = Reader::new(v);
         (r.u8()? == 1).then_some(())?;
-        let status = match r.u8()? {
-            0 => Status::Pending,
-            1 => Status::Committed,
-            2 => Status::Aborted,
-            _ => return None,
-        };
-        let rec = Self {
-            status,
-            ts: Hybrid::from_raw(r.u64()?),
-            heartbeat: Hybrid::from_raw(r.u64()?),
-        };
+        let rec = Self::read(&mut r)?;
         r.done().then_some(rec)
     }
 
-    pub(crate) fn write(&self, w: &mut Writer) {
-        w.bytes(&self.encode());
-    }
-
-    pub(crate) fn read(r: &mut Reader<'_>) -> Option<Self> {
-        Self::decode(r.bytes()?)
+    /// Ended: committed or aborted.
+    pub fn ended(&self) -> bool {
+        matches!(self.status, Status::Committed | Status::Aborted)
     }
 }
 
@@ -253,7 +361,7 @@ fn corrupt(what: &str) -> nucleus_kv::Error {
 
 /// Key `k`'s intent, if it has one.
 pub fn intent(t: &dyn KvTxn, k: &[u8]) -> Result<Option<Intent>> {
-    t.get(&intent_key(k))?
+    t.get(&kind_key(k, INTENT))?
         .map(|v| Intent::decode(&v).ok_or_else(|| corrupt("intent")))
         .transpose()
 }
@@ -266,8 +374,7 @@ pub fn version_at(
     ts: Hybrid,
 ) -> Result<Option<(Hybrid, Option<Vec<u8>>)>> {
     let from = version_key(k, ts);
-    let mut to = head(k);
-    to.push(VERSION + 1);
+    let to = kind_key(k, VERSION + 1);
     let mut it = t.scan(Bound::Included(&from), Bound::Excluded(&to))?;
     let Some(kv) = it.next() else {
         return Ok(None);
@@ -290,34 +397,66 @@ pub fn newest(t: &dyn KvTxn, k: &[u8]) -> Result<Option<Hybrid>> {
     Ok(version_at(t, k, Hybrid::from_raw(u64::MAX))?.map(|v| v.0))
 }
 
+/// Key `k`'s read mark.
+pub fn mark(t: &dyn KvTxn, k: &[u8]) -> Result<Mark> {
+    match t.get(&kind_key(k, MARK))? {
+        None => Ok(Mark::default()),
+        Some(v) => {
+            let mut r = Reader::new(&v);
+            Mark::read(&mut r)
+                .filter(|_| r.done())
+                .ok_or_else(|| corrupt("read mark"))
+        }
+    }
+}
+
+fn raise_mark(t: &mut dyn KvTxn, k: &[u8], ts: Hybrid, txn: TxnId) -> Result<()> {
+    let mut m = mark(t, k)?;
+    if m.raise(ts, txn) {
+        let mut w = Writer::default();
+        m.write(&mut w);
+        t.put(&kind_key(k, MARK), &w.0)?;
+    }
+    Ok(())
+}
+
 fn put_version(t: &mut dyn KvTxn, k: &[u8], ts: Hybrid, v: Option<&[u8]>) -> Result<()> {
     let mut w = Writer::default();
     value(&mut w, v);
     t.put(&version_key(k, ts), &w.0)
 }
 
-/// What a read found.
+/// What a read of one key found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Read {
     /// The value as of the read's timestamp (`None`: none), and the
     /// version's timestamp (`None`: the reader's own intent, or nothing).
     Value(Option<Vec<u8>>, Option<Hybrid>),
-    /// Another transaction's intent at or below the read's timestamp:
-    /// its outcome decides what the read sees.
+    /// Another transaction's intent at or below the read's uncertainty
+    /// limit: its outcome decides what the read sees.
     Locked(Intent),
+    /// A version above the read's timestamp but within its uncertainty
+    /// limit (§M21 T5): it may have been written before the read began,
+    /// by a clock ahead — the read must move above it.
+    Uncertain(Hybrid),
 }
 
-/// Key `k` read at `ts` by transaction `txn` (if it is one): its own
-/// intent's value, or the newest version at or below `ts` — unless
-/// another's intent at or below `ts` is in the way.
-pub fn read(t: &dyn KvTxn, k: &[u8], ts: Hybrid, txn: Option<TxnId>) -> Result<Read> {
+/// What key `k` holds for `txn` reading at `ts`, uncertain up to `limit`
+/// (≥ `ts`); no mark left.
+fn look(t: &dyn KvTxn, k: &[u8], ts: Hybrid, limit: Hybrid, txn: Option<TxnId>) -> Result<Read> {
     if let Some(i) = intent(t, k)? {
         if Some(i.txn) == txn {
             return Ok(Read::Value(i.value, None));
         }
-        if i.ts <= ts {
+        if i.ts <= limit {
             return Ok(Read::Locked(i));
         }
+    }
+    if limit > ts
+        && let Some((at, _)) = version_at(t, k, limit)?
+        && at > ts
+    {
+        return Ok(Read::Uncertain(at));
     }
     Ok(match version_at(t, k, ts)? {
         Some((at, v)) => Read::Value(v, Some(at)),
@@ -325,32 +464,152 @@ pub fn read(t: &dyn KvTxn, k: &[u8], ts: Hybrid, txn: Option<TxnId>) -> Result<R
     })
 }
 
+/// Key `k` read at `ts` (uncertain up to `limit`) by transaction `txn`
+/// (if it is one): its own intent's value, or the newest version at or
+/// below `ts` — the key's mark raised to `ts` — unless another's intent
+/// or an uncertain version is in the way.
+pub fn read(
+    t: &mut dyn KvTxn,
+    k: &[u8],
+    ts: Hybrid,
+    limit: Hybrid,
+    txn: Option<TxnId>,
+) -> Result<Read> {
+    let r = look(t, k, ts, limit.max(ts), txn)?;
+    if let Read::Value(..) = &r {
+        raise_mark(t, k, ts, txn.unwrap_or(0))?;
+    }
+    Ok(r)
+}
+
+/// What a scan found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scan {
+    /// The keys and values there (deleted keys left out), in order; and
+    /// the key to go on from (`None`: the span is done).
+    Rows(Vec<Row>, Option<Vec<u8>>),
+    /// Another's intent on this key.
+    Locked(Vec<u8>, Intent),
+    #[allow(missing_docs)]
+    Uncertain(Hybrid),
+}
+
+/// Client keys `[start, end)` read at `ts` (uncertain up to `limit`) by
+/// `txn`, at most `max` rows; the range's scan floor raised to `ts` (the
+/// whole range's, a part read or all).
+#[allow(clippy::too_many_arguments)]
+pub fn scan(
+    t: &mut dyn KvTxn,
+    floor: &mut Mark,
+    start: &[u8],
+    end: Option<&[u8]>,
+    ts: Hybrid,
+    limit: Hybrid,
+    txn: Option<TxnId>,
+    max: u32,
+) -> Result<Scan> {
+    let limit = limit.max(ts);
+    let (mut from, to) = span(start, end);
+    let mut rows = Vec::new();
+    let mut resume = None;
+    while let Some(k) = next_key(t, &from, &to)? {
+        if rows.len() >= max.max(1) as usize {
+            resume = Some(k);
+            break;
+        }
+        match look(t, &k, ts, limit, txn)? {
+            Read::Value(Some(v), _) => rows.push((k.clone(), v)),
+            Read::Value(None, _) => {}
+            Read::Locked(i) => return Ok(Scan::Locked(k, i)),
+            Read::Uncertain(at) => return Ok(Scan::Uncertain(at)),
+        }
+        from = after(&k);
+    }
+    floor.raise(ts, txn.unwrap_or(0));
+    Ok(Scan::Rows(rows, resume))
+}
+
+/// Whether client keys `[start, end)` (`end` `None`: key `start` alone)
+/// read at `from` by transaction `txn` would read the same at `to`: no
+/// version in `(from, to]`, no other's intent at or below `to`.  If so,
+/// the reads are marked at `to` (the key's mark, or the range's floor).
+pub fn refresh(
+    t: &mut dyn KvTxn,
+    floor: &mut Mark,
+    start: &[u8],
+    end: Option<Option<&[u8]>>,
+    from: Hybrid,
+    to: Hybrid,
+    txn: TxnId,
+) -> Result<bool> {
+    let clean = |t: &dyn KvTxn, k: &[u8]| -> Result<bool> {
+        if let Some(i) = intent(t, k)?
+            && i.txn != txn
+            && i.ts <= to
+        {
+            return Ok(false);
+        }
+        Ok(version_at(t, k, to)?.is_none_or(|(at, _)| at <= from))
+    };
+    let Some(end) = end else {
+        if !clean(t, start)? {
+            return Ok(false);
+        }
+        raise_mark(t, start, to, txn)?;
+        return Ok(true);
+    };
+    let (mut s, e) = span(start, end);
+    while let Some(k) = next_key(t, &s, &e)? {
+        if !clean(t, &k)? {
+            return Ok(false);
+        }
+        s = after(&k);
+    }
+    floor.raise(to, txn);
+    Ok(true)
+}
+
 /// What an intent's write came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Written {
-    /// Written (or rewritten: the transaction's own, again).
-    Done,
+    /// Written at this timestamp: the intent's, or pushed above reads.
+    Done(Hybrid),
     /// Another transaction's intent is there.
     Locked(Intent),
-    /// A version at or above the write's timestamp is there: the
-    /// transaction must move above it (CockroachDB's write-too-old).
+    /// A version at or above the write's timestamp is there (a write
+    /// committed since: CockroachDB's write-too-old).
     TooOld(Hybrid),
 }
 
-/// Intent `i` written on its key `k`.
-pub fn write(t: &mut dyn KvTxn, k: &[u8], i: &Intent) -> Result<Written> {
-    if let Some(old) = intent(t, k)?
-        && old.txn != i.txn
+/// Where a write by `txn` at `ts` on `k` may go: above `k`'s mark and
+/// the range's floor.
+fn pushed(t: &dyn KvTxn, floor: &Mark, k: &[u8], ts: Hybrid, txn: TxnId) -> Result<Hybrid> {
+    Ok(mark(t, k)?.push(ts, txn).max(floor.push(ts, txn)))
+}
+
+/// Intent `i` written on its key `k` (pushed above reads after it).
+pub fn write(t: &mut dyn KvTxn, floor: &Mark, k: &[u8], i: &Intent) -> Result<Written> {
+    let old = intent(t, k)?;
+    if let Some(o) = &old
+        && o.txn != i.txn
     {
-        return Ok(Written::Locked(old));
+        return Ok(Written::Locked(o.clone()));
     }
     if let Some(n) = newest(t, k)?
         && n >= i.ts
     {
         return Ok(Written::TooOld(n));
     }
-    t.put(&intent_key(k), &i.encode())?;
-    Ok(Written::Done)
+    let mut at = pushed(t, floor, k, i.ts, i.txn)?;
+    if let Some(o) = &old {
+        at = at.max(o.ts);
+    }
+    let w = Intent {
+        ts: at,
+        ..i.clone()
+    };
+    t.put(&kind_key(k, INTENT), &w.encode())?;
+    Ok(Written::Done(at))
 }
 
 /// What a transaction came to, for its intents.
@@ -369,10 +628,60 @@ pub fn resolve(t: &mut dyn KvTxn, k: &[u8], txn: TxnId, outcome: Outcome) -> Res
         return Ok(false);
     };
     if let Outcome::Commit(ts) = outcome {
-        put_version(t, k, ts, i.value.as_deref())?;
+        put_version(t, k, ts.max(i.ts), i.value.as_deref())?;
     }
-    t.delete(&intent_key(k))?;
+    t.delete(&kind_key(k, INTENT))?;
     Ok(true)
+}
+
+/// What a one-phase commit came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnePhase {
+    /// Committed: every write a version at the timestamp.
+    Done,
+    /// Not committed: another's intent on this key is in the way.
+    Locked(Vec<u8>, Intent),
+    /// Not committed: a version at or above the timestamp.
+    TooOld(Hybrid),
+    /// Not committed: a read at or after the timestamp — the commit
+    /// must move here (its reads refreshed first).
+    Pushed(Hybrid),
+}
+
+/// Transaction `txn`'s writes, all on this range, committed at `ts` in
+/// one step if nothing is in the way (§M21 T3: no intent, no record).
+pub fn one_phase(
+    t: &mut dyn KvTxn,
+    floor: &Mark,
+    txn: TxnId,
+    ts: Hybrid,
+    writes: &[Put],
+) -> Result<OnePhase> {
+    let mut push = ts;
+    for (k, _) in writes {
+        if let Some(i) = intent(t, k)?
+            && i.txn != txn
+        {
+            return Ok(OnePhase::Locked(k.clone(), i));
+        }
+        if let Some(n) = newest(t, k)?
+            && n >= ts
+        {
+            return Ok(OnePhase::TooOld(n));
+        }
+        push = push.max(pushed(t, floor, k, ts, txn)?);
+    }
+    if push > ts {
+        return Ok(OnePhase::Pushed(push));
+    }
+    for (k, v) in writes {
+        put_version(t, k, ts, v.as_deref())?;
+        if intent(t, k)?.is_some() {
+            // Its own, from before: gone.
+            t.delete(&kind_key(k, INTENT))?;
+        }
+    }
+    Ok(OnePhase::Done)
 }
 
 /// Transaction `txn`'s record beside `anchor`.
@@ -388,42 +697,66 @@ pub fn set_record(t: &mut dyn KvTxn, anchor: &[u8], txn: TxnId, r: &Record) -> R
 }
 
 /// Every entry of client keys `[start, end)`: as a snapshot carries them.
-pub fn entries(t: &dyn KvTxn, start: &[u8], end: Option<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+pub fn entries(t: &dyn KvTxn, start: &[u8], end: Option<&[u8]>) -> Result<Vec<Row>> {
     let (s, e) = span(start, end);
     t.scan(Bound::Included(&s), Bound::Excluded(&e))?.collect()
 }
 
 /// The client key an entry's stored key is of (`None`: not an entry).
 pub fn key_of(stored: &[u8]) -> Option<Vec<u8>> {
-    split_key(stored).map(|(k, _)| k)
+    split_key(stored)
 }
 
 /// A change to a transaction's record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordOp {
-    /// Made pending at `ts`, if it is not there (else left as it is).
+    /// Made pending, ranked `ts`, if it is not there (else left as it is).
     Begin {
         #[allow(missing_docs)]
         ts: Hybrid,
+        /// The coordinator's clock now.
+        now: Hybrid,
     },
-    /// Its coordinator alive at `now` (a pending record only).
+    /// Its coordinator alive at `now` (an open record only).
     Heartbeat {
         #[allow(missing_docs)]
         now: Hybrid,
     },
-    /// Ended: committed or aborted (a pending record, or none — an
-    /// abort of one never begun leaves an aborted record, so a late
-    /// begin finds it).  An ended record is left as it is.
+    /// Staged (§M21 T6): to commit at `ts` once each of `writes` holds its
+    /// intent (a pending record only).
+    Stage {
+        #[allow(missing_docs)]
+        ts: Hybrid,
+        #[allow(missing_docs)]
+        writes: Vec<Vec<u8>>,
+    },
+    /// Ended: committed or aborted (an open record, or none — an abort
+    /// of one never begun leaves an aborted record, so a late begin finds
+    /// it).  An ended record is left as it is.
     End {
         #[allow(missing_docs)]
         outcome: Outcome,
+    },
+    /// Pushed by transaction `pusher`, ranked `pusher_ts`, at `now`:
+    /// aborted if pending — or not begun — and younger than the pusher
+    /// (wound-wait: the older wounds the younger), or silent past
+    /// `expiry` microseconds (abandoned; a staging record too).
+    Push {
+        #[allow(missing_docs)]
+        pusher: TxnId,
+        #[allow(missing_docs)]
+        pusher_ts: Hybrid,
+        #[allow(missing_docs)]
+        now: Hybrid,
+        #[allow(missing_docs)]
+        expiry: u64,
     },
     /// Read only.
     Get,
 }
 
-/// A transactional command on a range (PLAN.md §M21 T2): on one key, or
-/// on a transaction's record beside its anchor.
+/// A transactional command on a range (PLAN.md §M21): on one key or a
+/// span of them, or on a transaction's record beside its anchor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxnOp {
     /// Intent written ([`write`]).
@@ -433,14 +766,45 @@ pub enum TxnOp {
         #[allow(missing_docs)]
         intent: Intent,
     },
-    /// Key read at `ts` by `txn` ([`read`]).
+    /// Key read at `ts`, uncertain up to `limit`, by `txn` ([`read`]).
     Read {
         #[allow(missing_docs)]
         key: Vec<u8>,
         #[allow(missing_docs)]
         ts: Hybrid,
         #[allow(missing_docs)]
+        limit: Hybrid,
+        #[allow(missing_docs)]
         txn: Option<TxnId>,
+    },
+    /// Keys `[start, end)` read ([`scan`]); `end` within the range.
+    Scan {
+        #[allow(missing_docs)]
+        start: Vec<u8>,
+        #[allow(missing_docs)]
+        end: Option<Vec<u8>>,
+        #[allow(missing_docs)]
+        ts: Hybrid,
+        #[allow(missing_docs)]
+        limit: Hybrid,
+        #[allow(missing_docs)]
+        txn: Option<TxnId>,
+        #[allow(missing_docs)]
+        max: u32,
+    },
+    /// Reads refreshed from `from` to `to` ([`refresh`]): key `start`
+    /// (`end` `None`), or `[start, end)`.
+    Refresh {
+        #[allow(missing_docs)]
+        start: Vec<u8>,
+        #[allow(missing_docs)]
+        end: Option<Option<Vec<u8>>>,
+        #[allow(missing_docs)]
+        from: Hybrid,
+        #[allow(missing_docs)]
+        to: Hybrid,
+        #[allow(missing_docs)]
+        txn: TxnId,
     },
     /// `txn`'s intent on `key` resolved ([`resolve`]).
     Resolve {
@@ -450,6 +814,16 @@ pub enum TxnOp {
         txn: TxnId,
         #[allow(missing_docs)]
         outcome: Outcome,
+    },
+    /// `txn`'s writes committed at once ([`one_phase`]); keys of one
+    /// range.
+    OnePhase {
+        #[allow(missing_docs)]
+        txn: TxnId,
+        #[allow(missing_docs)]
+        ts: Hybrid,
+        #[allow(missing_docs)]
+        writes: Vec<Put>,
     },
     /// `txn`'s record beside `anchor` changed.
     Record {
@@ -469,8 +843,14 @@ pub enum TxnOut {
     Written(Written),
     #[allow(missing_docs)]
     Read(Read),
+    #[allow(missing_docs)]
+    Scanned(Scan),
+    /// Whether the reads were the same.
+    Refreshed(bool),
     /// Whether the intent was there.
     Resolved(bool),
+    #[allow(missing_docs)]
+    OnePhase(OnePhase),
     /// The record as it is after the change (`None`: none).
     Record(Option<Record>),
 }
@@ -493,22 +873,61 @@ fn read_outcome(r: &mut Reader<'_>) -> Option<Outcome> {
     }
 }
 
-fn ts_opt(w: &mut Writer, t: Option<Hybrid>) {
-    // (A timestamp is never 0.)
-    w.u64(t.map_or(0, Hybrid::raw));
+fn txn_opt(w: &mut Writer, t: Option<TxnId>) {
+    match t {
+        None => w.u8(0),
+        Some(t) => {
+            w.u8(1);
+            id(w, t);
+        }
+    }
 }
 
-fn read_ts_opt(r: &mut Reader<'_>) -> Option<Option<Hybrid>> {
-    let v = r.u64()?;
-    Some((v != 0).then(|| Hybrid::from_raw(v)))
+fn read_txn_opt(r: &mut Reader<'_>) -> Option<Option<TxnId>> {
+    match r.u8()? {
+        0 => Some(None),
+        1 => Some(Some(read_id(r)?)),
+        _ => None,
+    }
+}
+
+fn read_bool(r: &mut Reader<'_>) -> Option<bool> {
+    match r.u8()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn ts(r: &mut Reader<'_>) -> Option<Hybrid> {
+    Some(Hybrid::from_raw(r.u64()?))
 }
 
 impl TxnOp {
-    /// The key it is on (the anchor, for a record's).
+    /// The key it is on: the anchor, for a record's; the first, for a
+    /// span's or a one-phase commit's.
     pub fn key(&self) -> &[u8] {
         match self {
             TxnOp::Write { key, .. } | TxnOp::Read { key, .. } | TxnOp::Resolve { key, .. } => key,
+            TxnOp::Scan { start, .. } | TxnOp::Refresh { start, .. } => start,
+            TxnOp::OnePhase { writes, .. } => writes.first().map_or(&[][..], |w| &w.0),
             TxnOp::Record { anchor, .. } => anchor,
+        }
+    }
+
+    /// Every single key it is on (a span's first; its end apart).
+    pub fn keys(&self) -> Vec<&[u8]> {
+        match self {
+            TxnOp::OnePhase { writes, .. } => writes.iter().map(|w| w.0.as_slice()).collect(),
+            _ => vec![self.key()],
+        }
+    }
+
+    /// A span's end, if it is a span's (`Some(None)`: to the last key).
+    pub fn end(&self) -> Option<Option<&[u8]>> {
+        match self {
+            TxnOp::Scan { end, .. } | TxnOp::Refresh { end: Some(end), .. } => Some(end.as_deref()),
+            _ => None,
         }
     }
 
@@ -519,17 +938,17 @@ impl TxnOp {
                 w.bytes(key);
                 intent.write(w);
             }
-            TxnOp::Read { key, ts, txn } => {
+            TxnOp::Read {
+                key,
+                ts,
+                limit,
+                txn,
+            } => {
                 w.u8(2);
                 w.bytes(key);
                 w.u64(ts.raw());
-                match txn {
-                    None => w.u8(0),
-                    Some(id) => {
-                        w.u8(1);
-                        w.bytes(&id.to_be_bytes());
-                    }
-                }
+                w.u64(limit.raw());
+                txn_opt(w, *txn);
             }
             TxnOp::Resolve {
                 key,
@@ -538,17 +957,18 @@ impl TxnOp {
             } => {
                 w.u8(3);
                 w.bytes(key);
-                w.bytes(&txn.to_be_bytes());
+                id(w, *txn);
                 outcome(w, *o);
             }
             TxnOp::Record { anchor, txn, op } => {
                 w.u8(4);
                 w.bytes(anchor);
-                w.bytes(&txn.to_be_bytes());
+                id(w, *txn);
                 match op {
-                    RecordOp::Begin { ts } => {
+                    RecordOp::Begin { ts, now } => {
                         w.u8(1);
                         w.u64(ts.raw());
+                        w.u64(now.raw());
                     }
                     RecordOp::Heartbeat { now } => {
                         w.u8(2);
@@ -559,15 +979,75 @@ impl TxnOp {
                         outcome(w, *o);
                     }
                     RecordOp::Get => w.u8(4),
+                    RecordOp::Stage { ts, writes } => {
+                        w.u8(5);
+                        w.u64(ts.raw());
+                        keys(w, writes);
+                    }
+                    RecordOp::Push {
+                        pusher,
+                        pusher_ts,
+                        now,
+                        expiry,
+                    } => {
+                        w.u8(6);
+                        id(w, *pusher);
+                        w.u64(pusher_ts.raw());
+                        w.u64(now.raw());
+                        w.u64(*expiry);
+                    }
+                }
+            }
+            TxnOp::Scan {
+                start,
+                end,
+                ts,
+                limit,
+                txn,
+                max,
+            } => {
+                w.u8(5);
+                w.bytes(start);
+                value(w, end.as_deref());
+                w.u64(ts.raw());
+                w.u64(limit.raw());
+                txn_opt(w, *txn);
+                w.u32(*max);
+            }
+            TxnOp::Refresh {
+                start,
+                end,
+                from,
+                to,
+                txn,
+            } => {
+                w.u8(6);
+                w.bytes(start);
+                match end {
+                    None => w.u8(0),
+                    Some(e) => {
+                        w.u8(1);
+                        value(w, e.as_deref());
+                    }
+                }
+                w.u64(from.raw());
+                w.u64(to.raw());
+                id(w, *txn);
+            }
+            TxnOp::OnePhase { txn, ts, writes } => {
+                w.u8(7);
+                id(w, *txn);
+                w.u64(ts.raw());
+                w.u32(u32::try_from(writes.len()).expect("fewer"));
+                for (k, v) in writes {
+                    w.bytes(k);
+                    value(w, v.as_deref());
                 }
             }
         }
     }
 
     pub(crate) fn decode(r: &mut Reader<'_>) -> Option<Self> {
-        let id = |r: &mut Reader<'_>| -> Option<TxnId> {
-            Some(TxnId::from_be_bytes(r.bytes()?.try_into().ok()?))
-        };
         Some(match r.u8()? {
             1 => TxnOp::Write {
                 key: r.bytes()?.to_vec(),
@@ -575,38 +1055,102 @@ impl TxnOp {
             },
             2 => TxnOp::Read {
                 key: r.bytes()?.to_vec(),
-                ts: Hybrid::from_raw(r.u64()?),
-                txn: match r.u8()? {
-                    0 => None,
-                    1 => Some(id(r)?),
-                    _ => return None,
-                },
+                ts: ts(r)?,
+                limit: ts(r)?,
+                txn: read_txn_opt(r)?,
             },
             3 => TxnOp::Resolve {
                 key: r.bytes()?.to_vec(),
-                txn: id(r)?,
+                txn: read_id(r)?,
                 outcome: read_outcome(r)?,
             },
             4 => TxnOp::Record {
                 anchor: r.bytes()?.to_vec(),
-                txn: id(r)?,
+                txn: read_id(r)?,
                 op: match r.u8()? {
                     1 => RecordOp::Begin {
-                        ts: Hybrid::from_raw(r.u64()?),
+                        ts: ts(r)?,
+                        now: ts(r)?,
                     },
-                    2 => RecordOp::Heartbeat {
-                        now: Hybrid::from_raw(r.u64()?),
-                    },
+                    2 => RecordOp::Heartbeat { now: ts(r)? },
                     3 => RecordOp::End {
                         outcome: read_outcome(r)?,
                     },
                     4 => RecordOp::Get,
+                    5 => RecordOp::Stage {
+                        ts: ts(r)?,
+                        writes: read_keys(r)?,
+                    },
+                    6 => RecordOp::Push {
+                        pusher: read_id(r)?,
+                        pusher_ts: ts(r)?,
+                        now: ts(r)?,
+                        expiry: r.u64()?,
+                    },
                     _ => return None,
                 },
+            },
+            5 => TxnOp::Scan {
+                start: r.bytes()?.to_vec(),
+                end: read_value(r)?,
+                ts: ts(r)?,
+                limit: ts(r)?,
+                txn: read_txn_opt(r)?,
+                max: r.u32()?,
+            },
+            6 => TxnOp::Refresh {
+                start: r.bytes()?.to_vec(),
+                end: match r.u8()? {
+                    0 => None,
+                    1 => Some(read_value(r)?),
+                    _ => return None,
+                },
+                from: ts(r)?,
+                to: ts(r)?,
+                txn: read_id(r)?,
+            },
+            7 => TxnOp::OnePhase {
+                txn: read_id(r)?,
+                ts: ts(r)?,
+                writes: (0..r.u32()?)
+                    .map(|_| Some((r.bytes()?.to_vec(), read_value(r)?)))
+                    .collect::<Option<_>>()?,
             },
             _ => return None,
         })
     }
+}
+
+fn read_out(w: &mut Writer, x: &Read) {
+    match x {
+        Read::Value(v, at) => {
+            w.u8(0);
+            value(w, v.as_deref());
+            // (A version's timestamp is never 0.)
+            w.u64(at.map_or(0, Hybrid::raw));
+        }
+        Read::Locked(i) => {
+            w.u8(1);
+            i.write(w);
+        }
+        Read::Uncertain(at) => {
+            w.u8(2);
+            w.u64(at.raw());
+        }
+    }
+}
+
+fn read_read_out(r: &mut Reader<'_>) -> Option<Read> {
+    Some(match r.u8()? {
+        0 => {
+            let v = read_value(r)?;
+            let at = r.u64()?;
+            Read::Value(v, (at != 0).then(|| Hybrid::from_raw(at)))
+        }
+        1 => Read::Locked(Intent::read(r)?),
+        2 => Read::Uncertain(ts(r)?),
+        _ => return None,
+    })
 }
 
 impl TxnOut {
@@ -617,7 +1161,10 @@ impl TxnOut {
             TxnOut::Written(x) => {
                 w.u8(1);
                 match x {
-                    Written::Done => w.u8(0),
+                    Written::Done(at) => {
+                        w.u8(0);
+                        w.u64(at.raw());
+                    }
                     Written::Locked(i) => {
                         w.u8(1);
                         i.write(&mut w);
@@ -630,17 +1177,7 @@ impl TxnOut {
             }
             TxnOut::Read(x) => {
                 w.u8(2);
-                match x {
-                    Read::Value(v, at) => {
-                        w.u8(0);
-                        value(&mut w, v.as_deref());
-                        ts_opt(&mut w, *at);
-                    }
-                    Read::Locked(i) => {
-                        w.u8(1);
-                        i.write(&mut w);
-                    }
-                }
+                read_out(&mut w, x);
             }
             TxnOut::Resolved(b) => {
                 w.u8(3);
@@ -656,6 +1193,52 @@ impl TxnOut {
                     }
                 }
             }
+            TxnOut::Scanned(s) => {
+                w.u8(5);
+                match s {
+                    Scan::Rows(rows, resume) => {
+                        w.u8(0);
+                        w.u32(u32::try_from(rows.len()).expect("fewer"));
+                        for (k, v) in rows {
+                            w.bytes(k);
+                            w.bytes(v);
+                        }
+                        value(&mut w, resume.as_deref());
+                    }
+                    Scan::Locked(k, i) => {
+                        w.u8(1);
+                        w.bytes(k);
+                        i.write(&mut w);
+                    }
+                    Scan::Uncertain(at) => {
+                        w.u8(2);
+                        w.u64(at.raw());
+                    }
+                }
+            }
+            TxnOut::Refreshed(b) => {
+                w.u8(6);
+                w.u8(u8::from(*b));
+            }
+            TxnOut::OnePhase(o) => {
+                w.u8(7);
+                match o {
+                    OnePhase::Done => w.u8(0),
+                    OnePhase::Locked(k, i) => {
+                        w.u8(1);
+                        w.bytes(k);
+                        i.write(&mut w);
+                    }
+                    OnePhase::TooOld(ts) => {
+                        w.u8(2);
+                        w.u64(ts.raw());
+                    }
+                    OnePhase::Pushed(ts) => {
+                        w.u8(3);
+                        w.u64(ts.raw());
+                    }
+                }
+            }
         }
         w.0
     }
@@ -663,26 +1246,38 @@ impl TxnOut {
     /// From a command's result's bytes.
     pub fn decode(b: &[u8]) -> Option<Self> {
         let mut r = Reader::new(b);
+        let r = &mut r;
         let out = match r.u8()? {
             1 => TxnOut::Written(match r.u8()? {
-                0 => Written::Done,
-                1 => Written::Locked(Intent::read(&mut r)?),
-                2 => Written::TooOld(Hybrid::from_raw(r.u64()?)),
+                0 => Written::Done(ts(r)?),
+                1 => Written::Locked(Intent::read(r)?),
+                2 => Written::TooOld(ts(r)?),
                 _ => return None,
             }),
-            2 => TxnOut::Read(match r.u8()? {
-                0 => Read::Value(read_value(&mut r)?, read_ts_opt(&mut r)?),
-                1 => Read::Locked(Intent::read(&mut r)?),
-                _ => return None,
-            }),
-            3 => TxnOut::Resolved(match r.u8()? {
-                0 => false,
-                1 => true,
-                _ => return None,
-            }),
+            2 => TxnOut::Read(read_read_out(r)?),
+            3 => TxnOut::Resolved(read_bool(r)?),
             4 => TxnOut::Record(match r.u8()? {
                 0 => None,
-                1 => Some(Record::read(&mut r)?),
+                1 => Some(Record::read(r)?),
+                _ => return None,
+            }),
+            5 => TxnOut::Scanned(match r.u8()? {
+                0 => {
+                    let rows = (0..r.u32()?)
+                        .map(|_| Some((r.bytes()?.to_vec(), r.bytes()?.to_vec())))
+                        .collect::<Option<Vec<_>>>()?;
+                    Scan::Rows(rows, read_value(r)?)
+                }
+                1 => Scan::Locked(r.bytes()?.to_vec(), Intent::read(r)?),
+                2 => Scan::Uncertain(ts(r)?),
+                _ => return None,
+            }),
+            6 => TxnOut::Refreshed(read_bool(r)?),
+            7 => TxnOut::OnePhase(match r.u8()? {
+                0 => OnePhase::Done,
+                1 => OnePhase::Locked(r.bytes()?.to_vec(), Intent::read(r)?),
+                2 => OnePhase::TooOld(ts(r)?),
+                3 => OnePhase::Pushed(ts(r)?),
                 _ => return None,
             }),
             _ => return None,
@@ -691,33 +1286,62 @@ impl TxnOut {
     }
 }
 
-/// `op` applied to a range's keys (its state machine's turn).
-pub fn apply(t: &mut dyn KvTxn, op: &TxnOp) -> Result<TxnOut> {
+/// Whether a transaction ranked `(a_ts, a)` is older than one ranked
+/// `(b_ts, b)`: the earlier timestamp, then the lower id.
+pub fn older(a_ts: Hybrid, a: TxnId, b_ts: Hybrid, b: TxnId) -> bool {
+    (a_ts, a) < (b_ts, b)
+}
+
+/// `op` applied to a range's keys (its state machine's turn), `floor`
+/// the range's scan floor (raised by scans and refreshes of spans).
+pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> {
     Ok(match op {
-        TxnOp::Write { key, intent } => TxnOut::Written(write(t, key, intent)?),
-        TxnOp::Read { key, ts, txn } => TxnOut::Read(read(t, key, *ts, *txn)?),
+        TxnOp::Write { key, intent } => TxnOut::Written(write(t, floor, key, intent)?),
+        TxnOp::Read {
+            key,
+            ts,
+            limit,
+            txn,
+        } => TxnOut::Read(read(t, key, *ts, *limit, *txn)?),
+        TxnOp::Scan {
+            start,
+            end,
+            ts,
+            limit,
+            txn,
+            max,
+        } => TxnOut::Scanned(scan(
+            t,
+            floor,
+            start,
+            end.as_deref(),
+            *ts,
+            *limit,
+            *txn,
+            *max,
+        )?),
+        TxnOp::Refresh {
+            start,
+            end,
+            from,
+            to,
+            txn,
+        } => TxnOut::Refreshed(refresh(
+            t,
+            floor,
+            start,
+            end.as_ref().map(|e| e.as_deref()),
+            *from,
+            *to,
+            *txn,
+        )?),
         TxnOp::Resolve { key, txn, outcome } => TxnOut::Resolved(resolve(t, key, *txn, *outcome)?),
+        TxnOp::OnePhase { txn, ts, writes } => {
+            TxnOut::OnePhase(one_phase(t, floor, *txn, *ts, writes)?)
+        }
         TxnOp::Record { anchor, txn, op } => {
             let now = record(t, anchor, *txn)?;
-            let next = match (op, &now) {
-                (RecordOp::Get, _) => now.clone(),
-                (RecordOp::Begin { ts }, None) => Some(Record {
-                    status: Status::Pending,
-                    ts: *ts,
-                    heartbeat: *ts,
-                }),
-                (RecordOp::Heartbeat { now: hb }, Some(r)) if r.status == Status::Pending => {
-                    Some(Record {
-                        heartbeat: r.heartbeat.max(*hb),
-                        ..r.clone()
-                    })
-                }
-                (RecordOp::End { outcome }, None) => Some(ended(None, *outcome)),
-                (RecordOp::End { outcome }, Some(r)) if r.status == Status::Pending => {
-                    Some(ended(Some(r), *outcome))
-                }
-                _ => now.clone(),
-            };
+            let next = record_change(now.as_ref(), *txn, op);
             if next != now
                 && let Some(r) = &next
             {
@@ -728,19 +1352,58 @@ pub fn apply(t: &mut dyn KvTxn, op: &TxnOp) -> Result<TxnOut> {
     })
 }
 
-fn ended(was: Option<&Record>, outcome: Outcome) -> Record {
-    let (ts, heartbeat) = was.map_or((Hybrid::ZERO, Hybrid::ZERO), |r| (r.ts, r.heartbeat));
-    match outcome {
-        Outcome::Commit(at) => Record {
-            status: Status::Committed,
-            ts: at,
-            heartbeat,
-        },
-        Outcome::Abort => Record {
-            status: Status::Aborted,
-            ts,
-            heartbeat,
-        },
+/// A record (`None`: none) after `op`.
+fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Record> {
+    let open = now.is_none_or(|r| !r.ended());
+    let aborted = |r: Option<&Record>| Record {
+        status: Status::Aborted,
+        ts: r.map_or(Hybrid::ZERO, |r| r.ts),
+        heartbeat: r.map_or(Hybrid::ZERO, |r| r.heartbeat),
+    };
+    match (op, now) {
+        (RecordOp::Begin { ts, now: at }, None) => Some(Record {
+            status: Status::Pending,
+            ts: *ts,
+            heartbeat: *at,
+        }),
+        (RecordOp::Heartbeat { now: at }, Some(r)) if open => Some(Record {
+            heartbeat: r.heartbeat.max(*at),
+            ..r.clone()
+        }),
+        (RecordOp::Stage { ts, writes }, Some(r)) if r.status == Status::Pending => Some(Record {
+            status: Status::Staging(writes.clone()),
+            ts: *ts,
+            heartbeat: r.heartbeat,
+        }),
+        (RecordOp::End { outcome }, _) if open => Some(match outcome {
+            Outcome::Commit(at) => Record {
+                status: Status::Committed,
+                ts: *at,
+                heartbeat: now.map_or(Hybrid::ZERO, |r| r.heartbeat),
+            },
+            Outcome::Abort => aborted(now),
+        }),
+        (
+            RecordOp::Push {
+                pusher,
+                pusher_ts,
+                now: at,
+                expiry,
+            },
+            _,
+        ) if open => {
+            let abandoned =
+                now.is_none_or(|r| at.micros() > r.heartbeat.micros().saturating_add(*expiry));
+            let wounded = now.is_none_or(|r| {
+                r.status == Status::Pending && older(*pusher_ts, *pusher, r.ts, txn)
+            });
+            if abandoned || wounded {
+                Some(aborted(now))
+            } else {
+                now.cloned()
+            }
+        }
+        _ => now.cloned(),
     }
 }
 
@@ -753,10 +1416,14 @@ mod tests {
         Database::open_in_memory(Options::in_memory()).unwrap()
     }
 
+    fn at(n: u64) -> Hybrid {
+        Hybrid::at(n)
+    }
+
     fn intent_of(txn: TxnId, ts: u64, v: Option<&[u8]>) -> Intent {
         Intent {
             txn,
-            ts: Hybrid::at(ts),
+            ts: at(ts),
             anchor: b"a".to_vec(),
             value: v.map(<[u8]>::to_vec),
         }
@@ -777,27 +1444,46 @@ mod tests {
             b"\xff",
         ];
         for w in keys.windows(2) {
-            assert!(head(w[0]) < head(w[1]), "{:?} {:?}", w[0], w[1]);
-            // Every entry of the smaller below the larger's span.
-            let mut last = version_key(w[0], Hybrid::ZERO);
-            last.extend_from_slice(&[0xff; 4]);
-            assert!(last < span(w[1], None).0);
-            // In [w0, w1)'s span; not in [w1, …)'s.
+            assert!(
+                kind_key(w[0], 0) < kind_key(w[1], 0),
+                "{:?} {:?}",
+                w[0],
+                w[1]
+            );
+            assert!(after(w[0]) < span(w[1], None).0, "{:?} {:?}", w[0], w[1]);
             let (s, e) = span(w[0], Some(w[1]));
             for k in [
-                intent_key(w[0]),
-                version_key(w[0], Hybrid::at(5)),
+                kind_key(w[0], INTENT),
+                version_key(w[0], at(5)),
                 record_key(w[0], 9),
+                kind_key(w[0], MARK),
             ] {
                 assert!(s <= k && k < e, "{:?}", w[0]);
             }
-            assert!(intent_key(w[1]) >= e);
+            assert!(kind_key(w[1], INTENT) >= e);
         }
         for k in keys {
-            assert_eq!(key_of(&version_key(k, Hybrid::at(3))), Some(k.to_vec()));
+            assert_eq!(key_of(&version_key(k, at(3))), Some(k.to_vec()));
             assert_eq!(key_of(&record_key(k, 3)), Some(k.to_vec()));
+            assert_eq!(key_of(&kind_key(k, MARK)), Some(k.to_vec()));
         }
-        assert!(span(b"\xff\xff", None).1.as_slice() > intent_key(b"\xff\xff\xff").as_slice());
+        assert!(span(b"\xff\xff", None).1 > kind_key(b"\xff\xff\xff", INTENT));
+    }
+
+    #[test]
+    fn marks_rise_and_push() {
+        let mut m = Mark::default();
+        assert_eq!(m.push(at(5), 1), at(5));
+        assert!(m.raise(at(10), 1));
+        assert!(!m.raise(at(9), 2));
+        assert_eq!(m.push(at(10), 1), at(10), "its own read");
+        assert_eq!(m.push(at(10), 2), at(10).next());
+        assert_eq!(m.push(at(5), 1), at(10).next());
+        assert_eq!(m.push(at(11), 2), at(11));
+        assert!(m.raise(at(10), 2), "a second reader at the same time");
+        assert_eq!(m.push(at(10), 1), at(10).next());
+        assert!(!m.raise(at(10), 1));
+        assert_eq!(m.txn, 0);
     }
 
     #[test]
@@ -805,163 +1491,282 @@ mod tests {
         let db = db();
         let mut t = db.begin(TxnOptions::default()).unwrap();
         let t = t.as_mut();
+        let f = Mark::default();
         let k = b"k";
-        assert_eq!(
-            read(t, k, Hybrid::at(10), None).unwrap(),
-            Read::Value(None, None)
-        );
+        let rd = |t: &mut dyn KvTxn, ts: u64, txn| read(t, k, at(ts), at(ts), txn).unwrap();
+        assert_eq!(rd(t, 1, None), Read::Value(None, None));
         // Transaction 1 writes at 10; others reading at or above it are
         // held, below it see nothing; it sees its own.
         assert_eq!(
-            write(t, k, &intent_of(1, 10, Some(b"one"))).unwrap(),
-            Written::Done
+            write(t, &f, k, &intent_of(1, 10, Some(b"one"))).unwrap(),
+            Written::Done(at(10))
         );
-        assert!(
-            matches!(read(t, k, Hybrid::at(10), Some(2)).unwrap(), Read::Locked(i) if i.txn == 1)
+        assert!(matches!(rd(t, 10, Some(2)), Read::Locked(i) if i.txn == 1));
+        assert_eq!(rd(t, 9, None), Read::Value(None, None));
+        assert_eq!(rd(t, 1, Some(1)), Read::Value(Some(b"one".to_vec()), None));
+        assert!(matches!(
+            write(t, &f, k, &intent_of(2, 20, Some(b"two"))).unwrap(),
+            Written::Locked(i) if i.txn == 1
+        ));
+        // Rewritten by its own: not below its earlier.
+        assert_eq!(
+            write(t, &f, k, &intent_of(1, 10, Some(b"uno"))).unwrap(),
+            Written::Done(at(10))
+        );
+        assert!(resolve(t, k, 1, Outcome::Commit(at(15))).unwrap());
+        assert!(!resolve(t, k, 1, Outcome::Commit(at(15))).unwrap(), "once");
+        assert_eq!(rd(t, 14, None), Read::Value(None, None));
+        assert_eq!(
+            rd(t, 15, None),
+            Read::Value(Some(b"uno".to_vec()), Some(at(15)))
         );
         assert_eq!(
-            read(t, k, Hybrid::at(9), None).unwrap(),
-            Read::Value(None, None)
+            write(t, &f, k, &intent_of(2, 15, Some(b"two"))).unwrap(),
+            Written::TooOld(at(15))
         );
+        // Uncertain: a version above the read but within its limit.
         assert_eq!(
-            read(t, k, Hybrid::at(1), Some(1)).unwrap(),
-            Read::Value(Some(b"one".to_vec()), None)
+            read(t, k, at(14), at(20), None).unwrap(),
+            Read::Uncertain(at(15))
         );
-        // Another's write is held; its own rewrites.
-        assert!(
-            matches!(write(t, k, &intent_of(2, 20, Some(b"two"))).unwrap(), Written::Locked(i) if i.txn == 1)
-        );
+        // A delete committed at 30, a write aborted.
         assert_eq!(
-            write(t, k, &intent_of(1, 12, Some(b"uno"))).unwrap(),
-            Written::Done
+            write(t, &f, k, &intent_of(3, 30, None)).unwrap(),
+            Written::Done(at(30))
         );
-        // Committed at 15: a version at 15.
-        assert!(resolve(t, k, 1, Outcome::Commit(Hybrid::at(15))).unwrap());
-        assert!(
-            !resolve(t, k, 1, Outcome::Commit(Hybrid::at(15))).unwrap(),
-            "once"
-        );
+        assert!(resolve(t, k, 3, Outcome::Commit(at(30))).unwrap());
         assert_eq!(
-            read(t, k, Hybrid::at(14), None).unwrap(),
-            Read::Value(None, None)
-        );
-        assert_eq!(
-            read(t, k, Hybrid::at(15), None).unwrap(),
-            Read::Value(Some(b"uno".to_vec()), Some(Hybrid::at(15)))
-        );
-        // A write at or below the newest version: too old.
-        assert_eq!(
-            write(t, k, &intent_of(2, 15, Some(b"two"))).unwrap(),
-            Written::TooOld(Hybrid::at(15))
-        );
-        // A delete committed at 30, a write aborted: versions newest
-        // first.
-        assert_eq!(write(t, k, &intent_of(3, 30, None)).unwrap(), Written::Done);
-        assert!(resolve(t, k, 3, Outcome::Commit(Hybrid::at(30))).unwrap());
-        assert_eq!(
-            write(t, k, &intent_of(4, 40, Some(b"four"))).unwrap(),
-            Written::Done
+            write(t, &f, k, &intent_of(4, 40, Some(b"four"))).unwrap(),
+            Written::Done(at(40))
         );
         assert!(resolve(t, k, 4, Outcome::Abort).unwrap());
+        assert_eq!(rd(t, 50, None), Read::Value(None, Some(at(30))));
         assert_eq!(
-            read(t, k, Hybrid::at(50), None).unwrap(),
-            Read::Value(None, Some(Hybrid::at(30)))
+            rd(t, 29, None),
+            Read::Value(Some(b"uno".to_vec()), Some(at(15)))
         );
-        assert_eq!(
-            read(t, k, Hybrid::at(29), None).unwrap(),
-            Read::Value(Some(b"uno".to_vec()), Some(Hybrid::at(15)))
-        );
-        assert_eq!(newest(t, k).unwrap(), Some(Hybrid::at(30)));
+        assert_eq!(newest(t, k).unwrap(), Some(at(30)));
         // A neighbour key's versions never seen through `k`.
         assert_eq!(
-            write(t, b"k\x00", &intent_of(5, 5, Some(b"x"))).unwrap(),
-            Written::Done
+            write(t, &f, b"k\x00", &intent_of(5, 60, Some(b"x"))).unwrap(),
+            Written::Done(at(60))
         );
-        assert!(resolve(t, b"k\x00", 5, Outcome::Commit(Hybrid::at(60))).unwrap());
-        assert_eq!(newest(t, k).unwrap(), Some(Hybrid::at(30)));
-        assert_eq!(entries(t, b"k", Some(b"k\x00")).unwrap().len(), 2);
+        assert!(resolve(t, b"k\x00", 5, Outcome::Commit(at(60))).unwrap());
+        assert_eq!(newest(t, k).unwrap(), Some(at(30)));
     }
 
     #[test]
-    fn records_round_trip() {
+    fn reads_push_later_writes_above_them() {
         let db = db();
         let mut t = db.begin(TxnOptions::default()).unwrap();
         let t = t.as_mut();
-        assert_eq!(record(t, b"a", 7).unwrap(), None);
-        for status in [Status::Pending, Status::Committed, Status::Aborted] {
-            let r = Record {
-                status,
-                ts: Hybrid::new(5, 2),
-                heartbeat: Hybrid::at(6),
-            };
-            set_record(t, b"a", 7, &r).unwrap();
-            assert_eq!(record(t, b"a", 7).unwrap(), Some(r));
-        }
-        let i = intent_of(u128::MAX, 3, None);
-        assert_eq!(Intent::decode(&i.encode()), Some(i));
+        let mut floor = Mark::default();
+        // Read at 20 by 5: another's write at 10 lands just above 20; 5's
+        // own at 20 stays.
+        read(t, b"k", at(20), at(20), Some(5)).unwrap();
+        assert_eq!(mark(t, b"k").unwrap(), Mark { ts: at(20), txn: 5 });
+        assert_eq!(
+            write(t, &floor, b"j", &intent_of(5, 20, Some(b"y"))).unwrap(),
+            Written::Done(at(20))
+        );
+        assert_eq!(
+            write(t, &floor, b"k", &intent_of(1, 10, Some(b"x"))).unwrap(),
+            Written::Done(at(20).next())
+        );
+        // A scan at 30 meets the intent; once resolved, reads; raises the
+        // floor: every key's write lands above it.
+        let sc = |t: &mut dyn KvTxn, floor: &mut Mark, max| {
+            scan(t, floor, b"k", None, at(30), at(30), None, max).unwrap()
+        };
+        assert!(matches!(sc(t, &mut floor, 10), Scan::Locked(k, i) if i.txn == 1 && k == b"k"));
+        assert_eq!(floor, Mark::default(), "not read");
+        assert!(resolve(t, b"k", 1, Outcome::Commit(at(25))).unwrap());
+        assert_eq!(
+            sc(t, &mut floor, 10),
+            Scan::Rows(vec![(b"k".to_vec(), b"x".to_vec())], None)
+        );
+        assert_eq!(floor.ts, at(30));
+        assert_eq!(
+            write(t, &floor, b"z", &intent_of(2, 10, Some(b"y"))).unwrap(),
+            Written::Done(at(30).next())
+        );
+        // A partial scan: where to go on from.
+        resolve(t, b"z", 2, Outcome::Commit(at(31))).unwrap();
+        assert_eq!(
+            scan(t, &mut floor, b"k", None, at(40), at(40), None, 1).unwrap(),
+            Scan::Rows(vec![(b"k".to_vec(), b"x".to_vec())], Some(b"z".to_vec()))
+        );
+        // One phase: refused while a push is needed, done when not.
+        let ws = vec![(b"q".to_vec(), Some(b"1".to_vec()))];
+        assert_eq!(
+            one_phase(t, &floor, 3, at(39), &ws).unwrap(),
+            OnePhase::Pushed(at(40).next())
+        );
+        assert_eq!(
+            one_phase(t, &floor, 3, at(41), &ws).unwrap(),
+            OnePhase::Done
+        );
+        assert_eq!(
+            one_phase(t, &floor, 4, at(41), &ws).unwrap(),
+            OnePhase::TooOld(at(41))
+        );
+        assert_eq!(
+            read(t, b"q", at(41), at(41), None).unwrap(),
+            Read::Value(Some(b"1".to_vec()), Some(at(41)))
+        );
     }
 
     #[test]
-    fn records_change_only_while_pending() {
+    fn refreshes_see_what_changed() {
         let db = db();
         let mut t = db.begin(TxnOptions::default()).unwrap();
         let t = t.as_mut();
-        let rec = |op| TxnOp::Record {
-            anchor: b"a".to_vec(),
-            txn: 9,
-            op,
+        let mut floor = Mark::default();
+        write(t, &floor, b"b", &intent_of(1, 10, Some(b"x"))).unwrap();
+        resolve(t, b"b", 1, Outcome::Commit(at(10))).unwrap();
+        // Read at 5 by txn 9: refreshing to 8 is clean, to 12 not.
+        assert!(refresh(t, &mut floor, b"b", None, at(5), at(8), 9).unwrap());
+        assert_eq!(mark(t, b"b").unwrap(), Mark { ts: at(8), txn: 9 });
+        assert!(!refresh(t, &mut floor, b"b", None, at(5), at(12), 9).unwrap());
+        assert!(!refresh(t, &mut floor, b"a", Some(Some(b"c")), at(5), at(12), 9).unwrap());
+        assert_eq!(floor, Mark::default());
+        assert!(refresh(t, &mut floor, b"a", Some(Some(b"c")), at(10), at(12), 9).unwrap());
+        assert!(refresh(t, &mut floor, b"c", Some(None), at(1), at(40), 9).unwrap());
+        assert_eq!(floor, Mark { ts: at(40), txn: 9 });
+        // Another's intent in the window: not clean; one's own: clean.
+        write(t, &floor, b"d", &intent_of(2, 50, Some(b"y"))).unwrap();
+        assert!(!refresh(t, &mut floor, b"d", None, at(1), at(60), 9).unwrap());
+        assert!(refresh(t, &mut floor, b"d", None, at(1), at(60), 2).unwrap());
+    }
+
+    #[test]
+    fn records_change_only_while_open() {
+        let rec = |status, ts, hb| Record {
+            status,
+            ts: at(ts),
+            heartbeat: at(hb),
         };
-        let status = |out: TxnOut| match out {
-            TxnOut::Record(r) => r.map(|r| (r.status, r.ts)),
-            o => panic!("{o:?}"),
+        let p = rec(Status::Pending, 10, 10);
+        let begin = |ts| RecordOp::Begin {
+            ts: at(ts),
+            now: at(ts),
         };
-        let b = rec(RecordOp::Begin { ts: Hybrid::at(5) });
-        assert_eq!(
-            status(apply(t, &b).unwrap()),
-            Some((Status::Pending, Hybrid::at(5)))
-        );
-        apply(t, &rec(RecordOp::Heartbeat { now: Hybrid::at(8) })).unwrap();
-        let commit = rec(RecordOp::End {
-            outcome: Outcome::Commit(Hybrid::at(9)),
-        });
-        assert_eq!(
-            status(apply(t, &commit).unwrap()),
-            Some((Status::Committed, Hybrid::at(9)))
-        );
-        // Ended: an abort, a begin again, change nothing.
-        let abort = rec(RecordOp::End {
-            outcome: Outcome::Abort,
-        });
-        assert_eq!(
-            status(apply(t, &abort).unwrap()),
-            Some((Status::Committed, Hybrid::at(9)))
-        );
-        assert_eq!(
-            status(apply(t, &b).unwrap()),
-            Some((Status::Committed, Hybrid::at(9)))
-        );
-        // Aborted before it began: a late begin finds it aborted.
-        let other = |op| TxnOp::Record {
-            anchor: b"a".to_vec(),
-            txn: 10,
-            op,
+        assert_eq!(record_change(None, 9, &begin(10)), Some(p.clone()));
+        assert_eq!(record_change(Some(&p), 9, &begin(20)), Some(p.clone()));
+        let hb = record_change(Some(&p), 9, &RecordOp::Heartbeat { now: at(15) }).unwrap();
+        assert_eq!(hb, rec(Status::Pending, 10, 15));
+        // Wound-wait: an older pusher aborts it; a younger does not,
+        // unless it is abandoned.
+        let push = |by_ts: u64, by: TxnId, now: u64| RecordOp::Push {
+            pusher: by,
+            pusher_ts: at(by_ts),
+            now: at(now),
+            expiry: 100,
         };
-        apply(
-            t,
-            &other(RecordOp::End {
+        let aborted = |r: Option<Record>| r.is_some_and(|r| r.status == Status::Aborted);
+        assert!(aborted(record_change(Some(&hb), 9, &push(9, 1, 16))));
+        assert!(!aborted(record_change(Some(&hb), 9, &push(11, 1, 16))));
+        assert!(!aborted(record_change(Some(&hb), 9, &push(10, 10, 16))));
+        assert!(aborted(record_change(Some(&hb), 9, &push(10, 8, 16))));
+        assert!(
+            aborted(record_change(Some(&hb), 9, &push(11, 1, 116))),
+            "abandoned"
+        );
+        assert!(
+            aborted(record_change(None, 9, &push(11, 1, 16))),
+            "never begun"
+        );
+        // Staging: not wounded; abandoned, aborted (§M21 T6 checks its
+        // writes first); it ends.
+        let st = record_change(
+            Some(&hb),
+            9,
+            &RecordOp::Stage {
+                ts: at(20),
+                writes: vec![b"k".to_vec()],
+            },
+        )
+        .unwrap();
+        assert_eq!(st.status, Status::Staging(vec![b"k".to_vec()]));
+        assert_eq!(st.ts, at(20));
+        assert_eq!(
+            record_change(Some(&st), 9, &push(1, 1, 16)),
+            Some(st.clone())
+        );
+        let c = record_change(
+            Some(&st),
+            9,
+            &RecordOp::End {
+                outcome: Outcome::Commit(at(20)),
+            },
+        )
+        .unwrap();
+        assert_eq!(c, rec(Status::Committed, 20, 15));
+        // Ended: nothing changes it.
+        for op in [
+            RecordOp::End {
                 outcome: Outcome::Abort,
+            },
+            push(1, 1, 999),
+            begin(1),
+            RecordOp::Heartbeat { now: at(99) },
+        ] {
+            assert_eq!(record_change(Some(&c), 9, &op), Some(c.clone()));
+        }
+        // Aborted before it began: a late begin finds it aborted.
+        let a = record_change(
+            None,
+            9,
+            &RecordOp::End {
+                outcome: Outcome::Abort,
+            },
+        );
+        assert!(aborted(a.clone()));
+        assert!(aborted(record_change(a.as_ref(), 9, &begin(1))));
+    }
+
+    #[test]
+    fn records_are_stored_beside_their_anchor() {
+        let db = db();
+        let mut t = db.begin(TxnOptions::default()).unwrap();
+        let t = t.as_mut();
+        let mut f = Mark::default();
+        let op = |op| TxnOp::Record {
+            anchor: b"a".to_vec(),
+            txn: 7,
+            op,
+        };
+        assert_eq!(
+            apply(t, &mut f, &op(RecordOp::Get)).unwrap(),
+            TxnOut::Record(None)
+        );
+        let begun = apply(
+            t,
+            &mut f,
+            &op(RecordOp::Begin {
+                ts: at(5),
+                now: at(6),
             }),
         )
         .unwrap();
-        assert_eq!(
-            status(apply(t, &other(RecordOp::Begin { ts: Hybrid::at(1) })).unwrap()).map(|s| s.0),
-            Some(Status::Aborted)
-        );
+        assert_eq!(apply(t, &mut f, &op(RecordOp::Get)).unwrap(), begun);
+        assert_eq!(entries(t, b"a", Some(b"a\x00")).unwrap().len(), 1);
+        assert_eq!(record(t, b"a", 8).unwrap(), None);
     }
 
     #[test]
     fn ops_and_outs_round_trip() {
         let i = intent_of(3, 4, Some(b"v"));
+        let r = Record {
+            status: Status::Staging(vec![b"a".to_vec(), Vec::new()]),
+            ts: at(1),
+            heartbeat: at(2),
+        };
+        let rec = |op| TxnOp::Record {
+            anchor: b"a".to_vec(),
+            txn: 3,
+            op,
+        };
         for op in [
             TxnOp::Write {
                 key: b"k".to_vec(),
@@ -969,69 +1774,113 @@ mod tests {
             },
             TxnOp::Read {
                 key: b"k".to_vec(),
-                ts: Hybrid::at(4),
+                ts: at(4),
+                limit: at(9),
                 txn: None,
             },
             TxnOp::Read {
                 key: Vec::new(),
-                ts: Hybrid::at(4),
+                ts: at(4),
+                limit: at(4),
+                txn: Some(u128::MAX),
+            },
+            TxnOp::Scan {
+                start: Vec::new(),
+                end: Some(b"z".to_vec()),
+                ts: at(4),
+                limit: at(4),
                 txn: Some(7),
+                max: 10,
+            },
+            TxnOp::Scan {
+                start: Vec::new(),
+                end: None,
+                ts: at(4),
+                limit: at(4),
+                txn: None,
+                max: 1,
+            },
+            TxnOp::Refresh {
+                start: b"k".to_vec(),
+                end: None,
+                from: at(1),
+                to: at(2),
+                txn: 3,
+            },
+            TxnOp::Refresh {
+                start: b"k".to_vec(),
+                end: Some(None),
+                from: at(1),
+                to: at(2),
+                txn: 3,
             },
             TxnOp::Resolve {
                 key: b"k".to_vec(),
                 txn: 3,
-                outcome: Outcome::Commit(Hybrid::at(6)),
+                outcome: Outcome::Commit(at(6)),
             },
             TxnOp::Resolve {
                 key: b"k".to_vec(),
                 txn: 3,
                 outcome: Outcome::Abort,
             },
-            TxnOp::Record {
-                anchor: b"a".to_vec(),
+            TxnOp::OnePhase {
                 txn: 3,
-                op: RecordOp::Begin { ts: Hybrid::at(1) },
+                ts: at(5),
+                writes: vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(b"1".to_vec()))],
             },
-            TxnOp::Record {
-                anchor: b"a".to_vec(),
-                txn: 3,
-                op: RecordOp::Heartbeat { now: Hybrid::at(2) },
-            },
-            TxnOp::Record {
-                anchor: b"a".to_vec(),
-                txn: 3,
-                op: RecordOp::End {
-                    outcome: Outcome::Abort,
-                },
-            },
-            TxnOp::Record {
-                anchor: b"a".to_vec(),
-                txn: 3,
-                op: RecordOp::Get,
-            },
+            rec(RecordOp::Begin {
+                ts: at(1),
+                now: at(2),
+            }),
+            rec(RecordOp::Heartbeat { now: at(2) }),
+            rec(RecordOp::Stage {
+                ts: at(2),
+                writes: vec![b"x".to_vec()],
+            }),
+            rec(RecordOp::End {
+                outcome: Outcome::Abort,
+            }),
+            rec(RecordOp::Push {
+                pusher: 1,
+                pusher_ts: at(2),
+                now: at(3),
+                expiry: 4,
+            }),
+            rec(RecordOp::Get),
         ] {
             let mut w = Writer::default();
             op.encode(&mut w);
-            let mut r = Reader::new(&w.0);
-            assert_eq!(TxnOp::decode(&mut r), Some(op));
-            assert!(r.done());
+            let mut rd = Reader::new(&w.0);
+            assert_eq!(TxnOp::decode(&mut rd), Some(op));
+            assert!(rd.done());
         }
         for out in [
-            TxnOut::Written(Written::Done),
+            TxnOut::Written(Written::Done(at(3))),
             TxnOut::Written(Written::Locked(i.clone())),
-            TxnOut::Written(Written::TooOld(Hybrid::at(3))),
+            TxnOut::Written(Written::TooOld(at(3))),
             TxnOut::Read(Read::Value(None, None)),
-            TxnOut::Read(Read::Value(Some(Vec::new()), Some(Hybrid::at(2)))),
-            TxnOut::Read(Read::Locked(i)),
+            TxnOut::Read(Read::Value(Some(Vec::new()), Some(at(2)))),
+            TxnOut::Read(Read::Locked(i.clone())),
+            TxnOut::Read(Read::Uncertain(at(8))),
+            TxnOut::Scanned(Scan::Rows(
+                vec![(b"a".to_vec(), b"1".to_vec())],
+                Some(b"b".to_vec()),
+            )),
+            TxnOut::Scanned(Scan::Rows(Vec::new(), None)),
+            TxnOut::Scanned(Scan::Locked(b"k".to_vec(), i.clone())),
+            TxnOut::Scanned(Scan::Uncertain(at(1))),
+            TxnOut::Refreshed(false),
             TxnOut::Resolved(true),
+            TxnOut::OnePhase(OnePhase::Done),
+            TxnOut::OnePhase(OnePhase::Locked(Vec::new(), i.clone())),
+            TxnOut::OnePhase(OnePhase::TooOld(at(1))),
+            TxnOut::OnePhase(OnePhase::Pushed(at(2))),
             TxnOut::Record(None),
-            TxnOut::Record(Some(Record {
-                status: Status::Aborted,
-                ts: Hybrid::at(1),
-                heartbeat: Hybrid::at(2),
-            })),
+            TxnOut::Record(Some(r)),
         ] {
             assert_eq!(TxnOut::decode(&out.encode()), Some(out));
         }
+        assert_eq!(Intent::decode(&i.encode()), Some(i));
     }
 }

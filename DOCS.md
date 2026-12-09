@@ -2795,9 +2795,55 @@ resolve an intent (a version at the commit's timestamp, or nothing),
 and begin, heartbeat, end or read a record — an ended record never
 changes.  Their results travel as bytes in the command's answer.
 
+Each key also keeps a **read mark** (`03`): the highest timestamp it
+was read at and by which transaction; a range keeps a **scan floor** in
+its state for its scans (gaps included).  A write by another
+transaction at or below a mark is pushed just above it; a
+transaction's own read does not push its own write.  Marks go through
+the log with the reads, so a new leader has them; a split gives the
+right range the left's floor, a merge keeps the higher.  Further
+commands: scan a span (rows, and where to go on), refresh reads from
+one timestamp to another (no version and no other's intent between:
+then marked there), one-phase commit (every write a version at once,
+refused when it would have to move), and a record's push (below).
+
+**Transactions across ranges** (`nucleus_raft::txn`, §M21 T3–T5).  A
+coordinator — `async` over a transport, polled step by step by the
+simulator, run to its end on a host — reads at the timestamp it took
+when it began and keeps its writes until it commits (its own reads see
+them).  Commit: no writes, nothing to do; writes on one range, one
+command; on several, the record begun beside the first write's key,
+an intent on each key, the record ended committed (the commit point),
+the intents resolved after.  A write pushed above the transaction's
+timestamp, or a version within its read's uncertainty interval (hybrid
+clocks: `ts + max_offset`), moves the transaction there: every read is
+refreshed — unchanged up to the new timestamp, and marked there — or
+it aborts to be retried.  Conflicts on an intent are settled by age,
+wound-wait: the older transaction (by the timestamp its first attempt
+began at, kept through retries) aborts the younger's pending record,
+the younger waits — waits are always on an older one, so they form no
+cycle; a record silent for 2 s is aborted by whoever meets it.  A
+committed transaction's timestamp is passed by the source before its
+answer (the oracle asked until past it; a hybrid clock's timestamps
+never run ahead of the highest wall clock, so a later reader's
+uncertainty limit is above it).  Every wait is bounded: past its
+deadline (10 s) a transaction gives up, unavailable.  With hybrid
+clocks a node measures the others' clocks from their frames' stamps
+(the highest offset of each second, a late frame being only further
+behind) and stops when most are off from its own by more than 80 % of
+the bound for 3 s (CockroachDB's rule).
+
+The simulator runs clients' list-append transactions (appends, reads,
+scans — Elle's workload, 32 appends a key) through crashes,
+partitions, lost and late messages, and ranges split and merged; then
+checks that every one ended, the replicas agree, and the history
+replays one transaction at a time in timestamp order with every read
+seeing what the replay holds — a scan's keys exactly the replay's —
+strictly in real time's order with the oracle, and with no stale read
+with hybrid clocks.
+
 **Not yet:** rebalancing ranges over nodes that joined (§M23);
-transactions over these (§M21 T2b–T7: the coordinator, conflicts,
-serializability, SQL).
+parallel commits (§M21 T6); SQL on the cluster (T7).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it

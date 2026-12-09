@@ -76,6 +76,12 @@ impl<'a> Reader<'a> {
     pub(crate) fn done(&self) -> bool {
         self.at == self.b.len()
     }
+    /// What is left, all taken.
+    pub(crate) fn rest(&mut self) -> &'a [u8] {
+        let s = &self.b[self.at..];
+        self.at = self.b.len();
+        s
+    }
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let s = self.b.get(self.at..self.at.checked_add(n)?)?;
         self.at += n;

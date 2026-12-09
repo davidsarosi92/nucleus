@@ -1,0 +1,1057 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The simulator's transactions (PLAN.md §M21 T3–T5): clients running
+//! list-append transactions — Jepsen's Elle workload — through the
+//! coordinator ([`crate::txn`]) under the run's faults, and the checks
+//! of what they saw.
+//!
+//! A client is an `async` task polled by the simulation: what it asks
+//! (a command, a timestamp, a wait) is posted on its port, carried by
+//! the simulation as the other clients' commands are (sessions, retries,
+//! the routing), and the answer posted back before its next poll — so a
+//! seed replays exactly.
+//!
+//! The checks, of the transactions committed (every one ends: the run
+//! drains them):
+//!
+//! - **serializable**: replayed one by one in the order of their
+//!   timestamps (ties ordered by what they read of each other), each
+//!   reads what the replay holds — no lost append, none aborted seen,
+//!   none twice, no read skewed;
+//! - with the oracle, **strict**: one acknowledged before another began
+//!   has the lower timestamp;
+//! - with hybrid clocks, **no stale read**: one acknowledged before
+//!   another began that touched a key of its has no higher timestamp.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+
+use nucleus_platform::{Rng, SplitMix64};
+
+use super::{Cluster, EPOCH, Micros, RETRY, TICK};
+use crate::NodeId;
+use crate::kv::{Command, Op};
+use crate::multi::GroupId;
+use crate::mvcc::{TxnId, TxnOp, TxnOut};
+use crate::time::{Hybrid, Source};
+use crate::txn::{Error, Fault, Transport, Txn};
+
+/// Attempts of one transaction before it is given up.
+const ATTEMPTS: u32 = 30;
+
+/// A micro-operation, as the history keeps it: an append of a value to a
+/// key's list, a read of a key's list, or a scan of slots `[a, b)` —
+/// every key there with its list.
+///
+/// A key is a slot and a generation (`slot << 32 | generation`): a key
+/// takes [`APPENDS`] appends, then its slot's next generation takes its
+/// place (Jepsen's `max-writes-per-key`: short lists keep each commit's
+/// bytes small).  A generation's bytes follow its slot's
+/// ([`key_bytes`]), so a slot's keys stay on the slot's range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mop {
+    #[allow(missing_docs)]
+    Append(u64, u64),
+    #[allow(missing_docs)]
+    Read(u64, Vec<u64>),
+    #[allow(missing_docs)]
+    Scan(u64, u64, Vec<(u64, Vec<u64>)>),
+}
+
+/// Appends a key takes before its slot moves to the next generation.
+pub const APPENDS: u32 = 32;
+
+/// Key `k`'s bytes: its slot's key, then its generation.
+pub fn key_bytes(k: u64) -> Vec<u8> {
+    let mut b = crate::range::key(k >> 32);
+    b.extend_from_slice(&(k as u32).to_be_bytes());
+    b
+}
+
+/// The key stored as `b`.
+fn key_of(b: &[u8]) -> Option<u64> {
+    let (slot, generation) = b.split_at_checked(9)?;
+    let slot = crate::range::key_number(slot)?;
+    Some(slot << 32 | u64::from(u32::from_be_bytes(generation.try_into().ok()?)))
+}
+
+/// Which generation each slot is at, shared by the clients.
+#[derive(Debug)]
+struct Keys {
+    generation: Vec<u32>,
+    appends: BTreeMap<u64, u32>,
+}
+
+impl Keys {
+    fn key(&self, slot: u64) -> u64 {
+        slot << 32 | u64::from(self.generation[slot as usize])
+    }
+
+    /// The key an append to `slot` goes to (its next generation's once
+    /// it took [`APPENDS`]).
+    fn append(&mut self, slot: u64) -> u64 {
+        let k = self.key(slot);
+        let n = self.appends.entry(k).or_default();
+        *n += 1;
+        if *n >= APPENDS {
+            self.generation[slot as usize] += 1;
+        }
+        k
+    }
+}
+
+/// What a transaction came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// Committed at this timestamp.
+    Committed(Hybrid),
+    /// Given up: nothing of it took effect.
+    Failed(String),
+    /// Its commit's answer lost: it may have taken effect.
+    Unknown,
+}
+
+/// A transaction as its client saw it.
+#[derive(Debug, Clone)]
+pub struct Done {
+    #[allow(missing_docs)]
+    pub client: u64,
+    /// When asked and when answered.
+    pub call: Micros,
+    #[allow(missing_docs)]
+    pub ret: Micros,
+    #[allow(missing_docs)]
+    pub ended: Ended,
+    /// What it did (a failed one's appends only).
+    pub mops: Vec<Mop>,
+    /// Attempts it took.
+    pub attempts: u32,
+    /// Why its attempts before the last were aborted.
+    pub retried: Vec<&'static str>,
+}
+
+/// What a client asks of the simulation.
+#[derive(Debug)]
+enum Want {
+    Call(TxnOp),
+    Time,
+    Sleep(Micros),
+}
+
+/// The simulation's answer.
+#[derive(Debug)]
+enum Got {
+    Out(Result<TxnOut, Fault>),
+    Time(Hybrid),
+    Woke,
+}
+
+/// Between a client's task and the simulation.
+#[derive(Debug)]
+struct Port {
+    now: Micros,
+    want: Option<Want>,
+    got: Option<Got>,
+    /// Where each range starts, as the routing has it.
+    starts: Vec<Vec<u8>>,
+    rng: SplitMix64,
+    max_offset: u64,
+    /// The highest timestamp it was given.
+    highest: Hybrid,
+    done: Vec<Done>,
+    id: u64,
+}
+
+/// A wait on the simulation's answer to `want`.
+struct Ask {
+    port: Rc<RefCell<Port>>,
+    want: Option<Want>,
+}
+
+impl Future for Ask {
+    type Output = Got;
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Got> {
+        if let Some(w) = self.want.take() {
+            self.port.borrow_mut().want = Some(w);
+            return Poll::Pending;
+        }
+        match self.port.borrow_mut().got.take() {
+            Some(g) => Poll::Ready(g),
+            None => Poll::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SimTransport(Rc<RefCell<Port>>);
+
+impl SimTransport {
+    fn ask(&self, want: Want) -> Ask {
+        Ask {
+            port: self.0.clone(),
+            want: Some(want),
+        }
+    }
+
+    fn below(&self, n: u64) -> u64 {
+        self.0.borrow().rng.below(n)
+    }
+}
+
+impl Transport for SimTransport {
+    async fn call(&self, op: TxnOp) -> Result<TxnOut, Fault> {
+        match self.ask(Want::Call(op)).await {
+            Got::Out(r) => r,
+            _ => Err(Fault::Unavailable),
+        }
+    }
+
+    async fn timestamp(&self) -> Result<Hybrid, Fault> {
+        match self.ask(Want::Time).await {
+            Got::Time(ts) => {
+                let mut p = self.0.borrow_mut();
+                p.highest = p.highest.max(ts);
+                Ok(ts)
+            }
+            _ => Err(Fault::Unavailable),
+        }
+    }
+
+    async fn wait_past(&self, ts: Hybrid) -> Result<(), Fault> {
+        if self.0.borrow().max_offset > 0 {
+            return Ok(());
+        }
+        // The oracle: asked until it hands out one at or past `ts` (it
+        // follows the wall clock, so a few asks at most).
+        for _ in 0..1_000 {
+            if self.0.borrow().highest >= ts {
+                return Ok(());
+            }
+            self.timestamp().await?;
+        }
+        Err(Fault::Unavailable)
+    }
+
+    async fn sleep(&self, micros: u64) {
+        let until = self.0.borrow().now + micros;
+        self.ask(Want::Sleep(until)).await;
+    }
+
+    fn now(&self) -> Hybrid {
+        Hybrid::at(EPOCH + self.0.borrow().now)
+    }
+
+    fn bound(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let p = self.0.borrow();
+        p.starts.iter().find(|s| s.as_slice() > key).cloned()
+    }
+
+    fn txn_id(&self) -> TxnId {
+        let p = self.0.borrow();
+        loop {
+            let id = (u128::from(p.rng.next_u64()) << 64) | u128::from(p.rng.next_u64());
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    fn max_offset(&self) -> u64 {
+        self.0.borrow().max_offset
+    }
+}
+
+fn list(v: Option<&[u8]>) -> Vec<u64> {
+    v.unwrap_or_default()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_be_bytes(*c))
+        .collect()
+}
+
+fn bytes(l: &[u64]) -> Vec<u8> {
+    l.iter().flat_map(|x| x.to_be_bytes()).collect()
+}
+
+/// What a transaction is to do: appends, reads, and scans of `[a, b)`.
+#[derive(Debug, Clone)]
+enum Plan {
+    Append(u64, u64),
+    Read(u64),
+    Scan(u64, u64),
+}
+
+/// `plan` run in `txn`: what it saw.
+async fn run(txn: &mut Txn<'_, SimTransport>, plan: &[Plan]) -> Result<Vec<Mop>, Error> {
+    let mut mops = Vec::new();
+    for p in plan {
+        match *p {
+            Plan::Append(k, x) => {
+                let key = key_bytes(k);
+                let mut l = list(txn.get(&key).await?.as_deref());
+                l.push(x);
+                txn.put(&key, Some(bytes(&l)));
+                mops.push(Mop::Append(k, x));
+            }
+            Plan::Read(k) => {
+                let l = list(txn.get(&key_bytes(k)).await?.as_deref());
+                mops.push(Mop::Read(k, l));
+            }
+            Plan::Scan(a, b) => {
+                let rows = txn
+                    .scan(&crate::range::key(a), Some(&crate::range::key(b)), 10_000)
+                    .await?;
+                let got: Vec<(u64, Vec<u64>)> = rows
+                    .iter()
+                    .map(|(k, v)| (key_of(k).expect("a key of the workload's"), list(Some(v))))
+                    .collect();
+                mops.push(Mop::Scan(a, b, got));
+            }
+        }
+    }
+    Ok(mops)
+}
+
+/// A client: transactions one after another, a pause between.
+async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micros) {
+    let mut next = 0u64;
+    loop {
+        t.sleep(1 + t.below(2 * gap)).await;
+        let id = t.0.borrow().id;
+        let plan: Vec<Plan> = (0..1 + t.below(4))
+            .map(|_| {
+                let slot = t.below(keys);
+                match t.below(10) {
+                    0..5 => {
+                        next += 1;
+                        Plan::Append(shared.borrow_mut().append(slot), id * 1_000_000 + next)
+                    }
+                    5..8 => Plan::Read(shared.borrow().key(slot)),
+                    _ => Plan::Scan(slot, (slot + 1 + t.below(4)).min(keys + 1)),
+                }
+            })
+            .collect();
+        let call = t.0.borrow().now;
+        let mut rank = None;
+        let mut attempts = 0;
+        let mut retried = Vec::new();
+        let (ended, mops) = loop {
+            attempts += 1;
+            let mut txn = match Txn::begin(&t, rank).await {
+                Ok(x) => x,
+                Err(e) => break (Ended::Failed(e.to_string()), Vec::new()),
+            };
+            rank = Some(txn.rank());
+            let r = run(&mut txn, &plan).await;
+            let r = match r {
+                Ok(mops) => txn.commit().await.map(|ts| (ts, mops)),
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok((ts, mops)) => break (Ended::Committed(ts), mops),
+                Err(Error::Retry(why)) if attempts < ATTEMPTS => retried.push(why),
+                Err(Error::Ambiguous) => break (Ended::Unknown, Vec::new()),
+                Err(e) => break (Ended::Failed(e.to_string()), Vec::new()),
+            }
+        };
+        let mops = match ended {
+            Ended::Committed(_) => mops,
+            _ => plan
+                .iter()
+                .filter_map(|p| match *p {
+                    Plan::Append(k, x) => Some(Mop::Append(k, x)),
+                    _ => None,
+                })
+                .collect(),
+        };
+        let mut p = t.0.borrow_mut();
+        let ret = p.now;
+        p.done.push(Done {
+            client: id,
+            call,
+            ret,
+            ended,
+            mops,
+            attempts,
+            retried,
+        });
+    }
+}
+
+/// A command out.
+#[derive(Debug)]
+struct Out {
+    cmd: Command,
+    /// Its key's group, as routed.
+    group: GroupId,
+    sent_to: Vec<NodeId>,
+    retry_at: Micros,
+}
+
+/// A transactional client.
+struct TxnClient {
+    id: u64,
+    seq: u64,
+    target: BTreeMap<GroupId, NodeId>,
+    port: Rc<RefCell<Port>>,
+    task: Pin<Box<dyn Future<Output = ()>>>,
+    out: Option<Out>,
+    /// It waits for a timestamp.
+    need_time: bool,
+    /// A request for a timestamp out: its id, the node asked, since when.
+    ask: Option<(u64, NodeId, Micros)>,
+    sleep: Option<Micros>,
+    /// An answer waits to be taken.
+    ready: bool,
+}
+
+impl std::fmt::Debug for TxnClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxnClient")
+            .field("id", &self.id)
+            .field("out", &self.out)
+            .field("ask", &self.ask)
+            .field("sleep", &self.sleep)
+            .finish()
+    }
+}
+
+/// The transactional clients and their history.
+#[derive(Debug, Default)]
+pub(super) struct Work {
+    clients: Vec<TxnClient>,
+    /// Timestamp requests out: the client's index.
+    asks: BTreeMap<u64, usize>,
+    /// Every transaction ended.
+    history: Vec<Done>,
+    /// No new transaction begins (the run drains).
+    pub(super) draining: bool,
+}
+
+impl Cluster {
+    /// `clients` clients running transactions on keys `0..keys`, a pause
+    /// of about `gap` between each one's (PLAN.md §M21).
+    pub fn start_txns(&mut self, clients: u64, keys: u64, gap: Micros) {
+        let max_offset = match self.source {
+            Source::Oracle => 0,
+            Source::Hlc { max_offset } => max_offset,
+        };
+        let shared = Rc::new(RefCell::new(Keys {
+            generation: vec![0; keys as usize + 1],
+            appends: BTreeMap::new(),
+        }));
+        for i in 0..clients {
+            let id = 1_000 + i;
+            let port = Rc::new(RefCell::new(Port {
+                now: self.now,
+                want: None,
+                got: None,
+                starts: Vec::new(),
+                rng: SplitMix64::new(self.seed ^ (id << 32) ^ 0x7478),
+                max_offset,
+                highest: Hybrid::ZERO,
+                done: Vec::new(),
+                id,
+            }));
+            let task = Box::pin(client(
+                SimTransport(port.clone()),
+                shared.clone(),
+                keys,
+                gap,
+            ));
+            self.txns.clients.push(TxnClient {
+                id,
+                seq: 0,
+                target: BTreeMap::new(),
+                port,
+                task,
+                out: None,
+                need_time: false,
+                ask: None,
+                sleep: None,
+                ready: true,
+            });
+        }
+    }
+
+    /// Its transactional clients.
+    pub fn txn_clients(&self) -> usize {
+        self.txns.clients.len()
+    }
+
+    /// The transactions ended so far.
+    pub fn txn_history(&self) -> &[Done] {
+        &self.txns.history
+    }
+
+    /// Whether client `client`'s command is a transactional client's (its
+    /// answer then taken here).
+    pub(super) fn txn_client(&self, client: u64) -> Option<usize> {
+        self.txns.clients.iter().position(|c| c.id == client)
+    }
+
+    /// The clients' turn: answers due delivered, the tasks polled, what
+    /// they ask sent.
+    pub(super) fn txn_tick(&mut self) {
+        let starts: Vec<Vec<u8>> = self.meta.keys().skip(1).cloned().collect();
+        for i in 0..self.txns.clients.len() {
+            let now = self.now;
+            let c = &mut self.txns.clients[i];
+            if c.sleep.is_some_and(|u| u <= now) {
+                c.sleep = None;
+                c.port.borrow_mut().got = Some(Got::Woke);
+                c.ready = true;
+            }
+            // A command unanswered: sent again.
+            if c.out.as_ref().is_some_and(|o| o.retry_at <= now) {
+                self.send_txn(i);
+            }
+            // A timestamp request to a node down: asked of another.
+            let c = &mut self.txns.clients[i];
+            if let Some((ask, node, at)) = c.ask
+                && now >= at + 3 * RETRY
+                && self.nodes.get(&node).is_none_or(|n| n.stopped || n.paused)
+            {
+                c.ask = None;
+                self.txns.asks.remove(&ask);
+                self.times.out.remove(&ask);
+            }
+            let c = &self.txns.clients[i];
+            if c.need_time && c.ask.is_none() {
+                self.ask_txn_time(i);
+            }
+            let c = &mut self.txns.clients[i];
+            if !c.ready {
+                continue;
+            }
+            c.ready = false;
+            {
+                let mut p = c.port.borrow_mut();
+                p.now = now;
+                p.starts.clone_from(&starts);
+            }
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ = c.task.as_mut().poll(&mut cx);
+            let done: Vec<Done> = std::mem::take(&mut c.port.borrow_mut().done);
+            self.txns.history.extend(done);
+            let want = c.port.borrow_mut().want.take();
+            match want {
+                None => {}
+                Some(Want::Sleep(until)) => {
+                    if self.txns.draining {
+                        // Between transactions while draining: parked.
+                        c.sleep = Some(Micros::MAX);
+                    } else {
+                        c.sleep = Some(until);
+                    }
+                }
+                Some(Want::Time) => {
+                    c.need_time = true;
+                    self.ask_txn_time(i);
+                }
+                Some(Want::Call(op)) => {
+                    c.seq += 1;
+                    c.out = Some(Out {
+                        cmd: Command {
+                            client: c.id,
+                            seq: c.seq,
+                            op: Op::Txn(op),
+                        },
+                        group: 0,
+                        sent_to: Vec::new(),
+                        retry_at: 0,
+                    });
+                    self.send_txn(i);
+                }
+            }
+        }
+    }
+
+    /// Client `i` asks a live node at random for a timestamp.
+    fn ask_txn_time(&mut self, i: usize) {
+        let live: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| !n.stopped && !n.paused)
+            .map(|(&id, _)| id)
+            .collect();
+        if live.is_empty() {
+            // (Asked again at its next turn.)
+            return;
+        }
+        let node = live[self.rng.below(live.len() as u64) as usize];
+        self.times.next += 1;
+        let ask = self.times.next;
+        self.times.out.insert(ask, (node, self.now, 1));
+        self.txns.asks.insert(ask, i);
+        self.txns.clients[i].ask = Some((ask, node, self.now));
+        self.send_time(node, ask, 1);
+    }
+
+    /// Timestamps for request `ask` came: a client's, taken.
+    pub(super) fn txn_time(&mut self, ask: u64, first: Hybrid) {
+        let Some(i) = self.txns.asks.remove(&ask) else {
+            return;
+        };
+        let c = &mut self.txns.clients[i];
+        if c.ask.is_some_and(|a| a.0 == ask) {
+            c.ask = None;
+            c.need_time = false;
+            c.port.borrow_mut().got = Some(Got::Time(first));
+            c.ready = true;
+        }
+    }
+
+    /// The group holding `key`, by the routing.
+    fn txn_group(&self, key: &[u8]) -> (GroupId, Option<Vec<u8>>) {
+        let g = *self
+            .meta
+            .range(..=key.to_vec())
+            .next_back()
+            .expect("a range from the first key")
+            .1;
+        let end = self
+            .meta
+            .range((
+                std::ops::Bound::Excluded(key.to_vec()),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .map(|(k, _)| k.clone());
+        (g, end)
+    }
+
+    /// Whether client `i`'s command fits one range by the routing (a
+    /// span's end, a one-phase commit's keys).
+    fn txn_fits(&self, op: &TxnOp) -> bool {
+        let (g, end) = self.txn_group(op.key());
+        if !op.keys().iter().all(|k| self.txn_group(k).0 == g) {
+            return false;
+        }
+        match (op.end(), end.as_deref()) {
+            (None, _) | (Some(_), None) => true,
+            (Some(None), Some(_)) => false,
+            (Some(Some(x)), Some(e)) => x <= e,
+        }
+    }
+
+    /// Client `i`'s command sent where it thinks its range's leader is.
+    fn send_txn(&mut self, i: usize) {
+        let ids = self.live();
+        let Some(op) = self.txns.clients[i].out.as_ref().map(|o| match &o.cmd.op {
+            Op::Txn(op) => op.clone(),
+            _ => unreachable!("a transactional command"),
+        }) else {
+            return;
+        };
+        if !self.txn_fits(&op) {
+            let c = &mut self.txns.clients[i];
+            c.out = None;
+            c.port.borrow_mut().got = Some(Got::Out(Err(Fault::Moved)));
+            c.ready = true;
+            return;
+        }
+        let (g, _) = self.txn_group(op.key());
+        let c = &mut self.txns.clients[i];
+        let o = c.out.as_mut().expect("out");
+        o.group = g;
+        o.retry_at = self.now + RETRY;
+        if ids.is_empty() {
+            return;
+        }
+        let target = c
+            .target
+            .get(&g)
+            .copied()
+            .filter(|t| ids.contains(t))
+            .unwrap_or_else(|| ids[self.rng.below(ids.len() as u64) as usize]);
+        let cmd = o.cmd.clone();
+        let n = self.nodes.get_mut(&target).expect("a node");
+        if n.paused {
+            c.target.remove(&g);
+            return;
+        }
+        if !n.node.has(g) {
+            c.target.remove(&g);
+            o.retry_at = self.now + TICK;
+            return;
+        }
+        o.sent_to.push(target);
+        let refused = n
+            .node
+            .raft_mut(g)
+            .expect("a group")
+            .propose(cmd.encode())
+            .err();
+        let c = &mut self.txns.clients[i];
+        match refused {
+            Some(e) => {
+                match e.leader {
+                    Some(l) => c.target.insert(g, l),
+                    None => c.target.remove(&g),
+                };
+                if let Some(o) = c.out.as_mut() {
+                    o.sent_to.retain(|&s| s != target);
+                    o.retry_at = self.now + TICK;
+                }
+            }
+            None => self.drain(target),
+        }
+    }
+
+    /// Node `id` answers client `i`'s `seq`-th command.
+    pub(super) fn txn_answer(&mut self, i: usize, id: NodeId, seq: u64, out: crate::kv::Out) {
+        let c = &mut self.txns.clients[i];
+        let Some(o) = &c.out else { return };
+        if o.cmd.seq != seq || !o.sent_to.contains(&id) {
+            return;
+        }
+        let got = out
+            .as_deref()
+            .and_then(TxnOut::decode)
+            .ok_or(Fault::Unavailable);
+        assert!(got.is_ok(), "a transactional command's result unreadable");
+        c.target.insert(o.group, id);
+        c.out = None;
+        c.port.borrow_mut().got = Some(Got::Out(got));
+        c.ready = true;
+        self.stats.txn_commands += 1;
+    }
+
+    /// Node `id` refuses client `i`'s `seq`-th command: not its range's
+    /// (now) — a span or keys no longer of one range, told so; else sent
+    /// again where the routing says.
+    pub(super) fn txn_moved(&mut self, i: usize, id: NodeId, seq: u64) {
+        let fits = match self.txns.clients[i].out.as_ref().map(|o| &o.cmd.op) {
+            Some(Op::Txn(op)) => self.txn_fits(op),
+            _ => return,
+        };
+        let c = &mut self.txns.clients[i];
+        let Some(o) = c.out.as_mut() else { return };
+        if o.cmd.seq != seq || !o.sent_to.contains(&id) {
+            return;
+        }
+        o.sent_to.retain(|&s| s != id);
+        o.retry_at = self.now + TICK;
+        c.target.remove(&o.group);
+        if !fits {
+            c.out = None;
+            c.port.borrow_mut().got = Some(Got::Out(Err(Fault::Moved)));
+            c.ready = true;
+        }
+    }
+
+    /// No transaction begins any more; those under way run to their end
+    /// within `millis` (faults healed first by the caller) — else the
+    /// clients still busy, as an error.
+    pub fn drain_txns(&mut self, millis: u64) -> Result<(), String> {
+        self.txns.draining = true;
+        let deadline = self.now + millis * 1_000;
+        loop {
+            let busy: Vec<&TxnClient> = self
+                .txns
+                .clients
+                .iter()
+                .filter(|c| {
+                    c.out.is_some()
+                        || c.need_time
+                        || c.sleep.is_some_and(|s| s != Micros::MAX)
+                        || c.ready
+                })
+                .collect();
+            if busy.is_empty() {
+                return Ok(());
+            }
+            if self.now >= deadline {
+                return Err(format!("transactions not ended in {millis} ms: {busy:?}"));
+            }
+            self.run_until(self.now + TICK / 10);
+            self.retry_times();
+            self.observe();
+            self.txn_tick();
+        }
+    }
+
+    /// The transactions' history checked (see the module's notes): a
+    /// summary, or what is wrong.
+    pub fn check_txns(&self) -> Result<String, String> {
+        check(&self.txns.history, self.source)
+    }
+}
+
+/// The checks of a history (the module's notes).
+pub fn check(history: &[Done], source: Source) -> Result<String, String> {
+    let mut committed: Vec<(Hybrid, &Done)> = Vec::new();
+    let (mut failed, mut unknown) = (0, 0);
+    for d in history {
+        match d.ended {
+            Ended::Committed(ts) => committed.push((ts, d)),
+            Ended::Failed(_) => failed += 1,
+            Ended::Unknown => unknown += 1,
+        }
+    }
+    if unknown > 0 {
+        return Err(format!(
+            "{unknown} transactions of unknown outcome: the simulation answers every command"
+        ));
+    }
+    // Who appended each value (values are unique).
+    let mut appender: BTreeMap<u64, usize> = BTreeMap::new();
+    for (i, (_, d)) in committed.iter().enumerate() {
+        for m in &d.mops {
+            if let Mop::Append(_, x) = m
+                && appender.insert(*x, i).is_some()
+            {
+                return Err(format!("value {x} appended twice"));
+            }
+        }
+    }
+    let writes = |d: &Done| d.mops.iter().any(|m| matches!(m, Mop::Append(..)));
+    // The order: by timestamp; within a tie, a writer before what read
+    // its appends, writers before readers.
+    let mut order: Vec<usize> = (0..committed.len()).collect();
+    order.sort_by_key(|&i| (committed[i].0, !writes(committed[i].1)));
+    let mut sorted = Vec::with_capacity(order.len());
+    let mut at = 0;
+    while at < order.len() {
+        let ts = committed[order[at]].0;
+        let mut end = at;
+        while end < order.len() && committed[order[end]].0 == ts {
+            end += 1;
+        }
+        let group: Vec<usize> = order[at..end].to_vec();
+        if group.len() == 1 {
+            sorted.push(group[0]);
+        } else {
+            sorted.extend(tie_order(&committed, &appender, &group)?);
+        }
+        at = end;
+    }
+    // Replayed.
+    let mut state: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for &i in &sorted {
+        let (ts, d) = committed[i];
+        let mut mine: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for m in &d.mops {
+            match m {
+                Mop::Append(k, x) => mine
+                    .entry(*k)
+                    .or_insert_with(|| state.get(k).cloned().unwrap_or_default())
+                    .push(*x),
+                Mop::Read(k, got) => {
+                    let want = mine
+                        .get(k)
+                        .or_else(|| state.get(k))
+                        .cloned()
+                        .unwrap_or_default();
+                    if *got != want {
+                        return Err(unlike(
+                            &committed,
+                            &appender,
+                            ts,
+                            d,
+                            &format!("key {k:#x}"),
+                            got,
+                            &want,
+                        ));
+                    }
+                }
+                Mop::Scan(a, b, got) => {
+                    let mut want: BTreeMap<u64, Vec<u64>> = state
+                        .range(a << 32..b << 32)
+                        .map(|(k, l)| (*k, l.clone()))
+                        .collect();
+                    for (k, l) in mine.range(a << 32..b << 32) {
+                        want.insert(*k, l.clone());
+                    }
+                    let want: Vec<(u64, Vec<u64>)> = want.into_iter().collect();
+                    if *got != want {
+                        let flat = |v: &[(u64, Vec<u64>)]| -> Vec<u64> {
+                            v.iter().flat_map(|(_, l)| l.iter().copied()).collect()
+                        };
+                        return Err(format!(
+                            "{}\n  scanned: {got:?}\n  replayed: {want:?}",
+                            unlike(
+                                &committed,
+                                &appender,
+                                ts,
+                                d,
+                                &format!("slots [{a}, {b})"),
+                                &flat(got),
+                                &flat(&want)
+                            )
+                        ));
+                    }
+                }
+            }
+        }
+        state.extend(mine);
+    }
+    // Real time.
+    match source {
+        Source::Oracle => {
+            // One answered before another was asked: the lower timestamp.
+            let mut by_ret: Vec<(Micros, Hybrid, usize)> = committed
+                .iter()
+                .enumerate()
+                .map(|(i, (ts, d))| (d.ret, *ts, i))
+                .collect();
+            by_ret.sort();
+            let mut by_call: Vec<(Micros, usize)> = committed
+                .iter()
+                .enumerate()
+                .map(|(i, (_, d))| (d.call, i))
+                .collect();
+            by_call.sort();
+            let (mut j, mut high): (usize, Option<(Hybrid, usize)>) = (0, None);
+            for (call, i) in by_call {
+                while j < by_ret.len() && by_ret[j].0 < call {
+                    if high.is_none_or(|h| by_ret[j].1 > h.0) {
+                        high = Some((by_ret[j].1, by_ret[j].2));
+                    }
+                    j += 1;
+                }
+                if let Some((h, a)) = high
+                    && committed[i].0 <= h
+                {
+                    return Err(format!(
+                        "not strict: client {}'s transaction answered at {} with {h}, then client {}'s asked at {call} given {} ({:?})",
+                        committed[a].1.client,
+                        committed[a].1.ret,
+                        committed[i].1.client,
+                        committed[i].0,
+                        committed[i].1.mops,
+                    ));
+                }
+            }
+        }
+        Source::Hlc { .. } => {
+            // Per key: one answered before another touching the key was
+            // asked, not above it.
+            let mut by_key: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+            for (i, (_, d)) in committed.iter().enumerate() {
+                let keys: BTreeSet<u64> = d
+                    .mops
+                    .iter()
+                    .flat_map(|m| match m {
+                        Mop::Append(k, _) | Mop::Read(k, _) => vec![*k],
+                        Mop::Scan(_, _, got) => got.iter().map(|(k, _)| *k).collect(),
+                    })
+                    .collect();
+                for k in keys {
+                    by_key.entry(k).or_default().push(i);
+                }
+            }
+            for (k, ts) in by_key {
+                for &b in &ts {
+                    for &a in &ts {
+                        let (ta, da) = committed[a];
+                        let (tb, db) = committed[b];
+                        if writes(da) && da.ret < db.call && ta > tb {
+                            return Err(format!(
+                                "a stale read of key {k}: client {}'s transaction answered at {} with {ta}, client {}'s asked at {} read at {tb}",
+                                da.client, da.ret, db.client, db.call
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+    for d in history {
+        for w in &d.retried {
+            *why.entry(w).or_default() += 1;
+        }
+        if let Ended::Failed(e) = &d.ended {
+            *why.entry(e.as_str()).or_default() += 1;
+        }
+    }
+    Ok(format!(
+        "{} committed, {failed} given up; retried or given up: {why:?}",
+        committed.len()
+    ))
+}
+
+/// What is wrong with a read that is not what the replay holds: the
+/// transaction, and the last appenders of what it or the replay has.
+fn unlike(
+    committed: &[(Hybrid, &Done)],
+    appender: &BTreeMap<u64, usize>,
+    ts: Hybrid,
+    d: &Done,
+    what: &str,
+    got: &[u64],
+    want: &[u64],
+) -> String {
+    let mut s = format!(
+        "not serializable: client {}'s transaction at {ts} (asked at {}, answered at {}) read {what} as {got:?}; replayed in timestamp order it holds {want:?}\n  its operations: {:?}\n  the last appenders:",
+        d.client, d.call, d.ret, d.mops
+    );
+    for x in got.iter().chain(want).rev().take(4) {
+        if let Some(&j) = appender.get(x) {
+            let (t, o) = committed[j];
+            let _ = write!(
+                s,
+                "\n    {x}: client {} at {t} ({}–{}) {:?}",
+                o.client, o.call, o.ret, o.mops
+            );
+        } else {
+            let _ = write!(s, "\n    {x}: appended by none committed");
+        }
+    }
+    s
+}
+
+/// Transactions of one timestamp ordered: one before another that read
+/// its appends; else as they come.
+fn tie_order(
+    committed: &[(Hybrid, &Done)],
+    appender: &BTreeMap<u64, usize>,
+    group: &[usize],
+) -> Result<Vec<usize>, String> {
+    let set: BTreeSet<usize> = group.iter().copied().collect();
+    let mut before: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &b in group {
+        for m in &committed[b].1.mops {
+            let seen: Vec<&Vec<u64>> = match m {
+                Mop::Read(_, l) => vec![l],
+                Mop::Scan(_, _, got) => got.iter().map(|(_, l)| l).collect(),
+                Mop::Append(..) => Vec::new(),
+            };
+            for l in seen {
+                for x in l {
+                    if let Some(&a) = appender.get(x)
+                        && a != b
+                        && set.contains(&a)
+                    {
+                        before.entry(b).or_default().insert(a);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(group.len());
+    let mut left: Vec<usize> = group.to_vec();
+    while !left.is_empty() {
+        let Some(p) = left.iter().position(|b| {
+            before
+                .get(b)
+                .is_none_or(|s| s.iter().all(|a| out.contains(a)))
+        }) else {
+            return Err(format!(
+                "not serializable: transactions of one timestamp {} read each other's appends",
+                committed[group[0]].0
+            ));
+        };
+        out.push(left.remove(p));
+    }
+    Ok(out)
+}
