@@ -2314,7 +2314,11 @@ one append-only file of records — `[length u32][crc32c u32][group
 u64][tag u8][body]`, a hard state, a run of entries or a snapshot — on
 the platform's `FileSystem`.  Each group's `Ready` is saved, and all are
 written with one write and one sync a round (TiKV's batch system: the
-cost of a sync shared by every group with something to persist).
+cost of a sync shared by every group with something to persist) — a
+sync only when a group's ready holds entries, a snapshot, or a new term
+or vote (etcd's `MustSync`): a commit index alone is written and synced
+with the next, since one lost in a crash is learned again and what was
+applied is found in the store (§M21 T8).
 Recovery reads the records in order and stops at the first that is
 short or whose checksum fails (a torn write's zeros make an empty
 record, refused by its length), truncating the file there: what follows
@@ -2686,8 +2690,11 @@ leader it knows of the system range, and its address.
 
 **A node in a server** (`nucleus_raft::host`, `nucleus_server::kvnode`,
 §M20 C4b).  A `Host` drives a `Node` on a thread of its own as the
-simulator does: ticks of a real clock (10 ms), frames in, a round after
-each, its heartbeat to the driver (every 50 ticks), the driver's turn.
+simulator does: ticks of a real clock (10 ms), frames and calls in —
+every one waiting taken (up to 256) before one round for all, so
+calls at once share a sync (group commit, §M21 T8) — what the round
+came to told at once (an answer, a timestamp), its heartbeat to the
+driver (every 50 ticks), the driver's turn.
 Frames go to other nodes over `ncp` (version 16): a superuser's login,
 as §M17.5's members have, then `T` messages, one frame each, never
 answered — a thread and a connection a peer, a second for frames of
@@ -2849,7 +2856,11 @@ checks that every one ended, the replicas agree, and the history
 replays one transaction at a time in timestamp order with every read
 seeing what the replay holds — a scan's keys exactly the replay's —
 strictly in real time's order with the oracle, and with no stale read
-with hybrid clocks.
+with hybrid clocks (no append to a key acknowledged before a
+transaction touching it began is above it).  With `NUCLEUS_ELLE_OUT`
+each seed's history is written in Elle's list-append EDN, which
+`scripts/sim-elle.sh` checks with elle-cli: strict serializability with
+the oracle, serializability with hybrid clocks (§M21 T8).
 
 **SQL on the cluster** (`nucleus_server::clusterkv`, §M21 T7).  `nucleus
 server <dir> --join … --cluster-sql <host:port>` serves SQL there on the

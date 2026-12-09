@@ -407,7 +407,7 @@ impl MultiNode {
                 groups.push((g, rd));
             }
         }
-        if !groups.is_empty() {
+        if groups.iter().any(|(_, rd)| rd.must_sync) {
             self.store.sync()?;
         }
         let mut out: BTreeMap<NodeId, Packet> = BTreeMap::new();

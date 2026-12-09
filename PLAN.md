@@ -314,7 +314,7 @@ are marked ✅.
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
-| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅ (2026-12-09); T8 next |
+| | M21 | Distributed transactions (a timestamp oracle and HLC) | ✅ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅; T8 measured ✅ (2026-12-09) — ✅ |
 | | M22 | Distributed query execution | ⬜ |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
@@ -18904,7 +18904,7 @@ real servers on one machine keep serving their keys through a node
 killed, the driver killed, a node decommissioned and one lost for good
 (C5).
 
-### §M21 — Distributed transactions ◐
+### §M21 — Distributed transactions ✅
 
 - Timestamps from an oracle in the driver and from HLC (swapping in the
   principle-3 type) — D29.
@@ -19234,9 +19234,62 @@ killed, the driver killed, a node decommissioned and one lost for good
       through each.  *Not yet*: snapshots at a timestamp (`AS OF`) and
       the SQL layer's own retries keeping a transaction's rank (a retry
       begins younger).
-    - **T8** — measured: a commit within one range and across ranges,
-      against one node's and against CockroachDB's and TiDB's published
-      numbers for the same shape.
+    - **T8** ✅ (2026-12-09) — measured
+      (`crates/server/tests/txn_bench.rs`, `--ignored`): three servers in
+      one process on this Mac (M2 Pro, one SSD for all three), on disk,
+      every range on all three, one writer at a time; medians of 300,
+      three runs, both timestamp sources alike:
+
+      | | median |
+      |---|---:|
+      | one node's commit of one key (a `Database` on disk) | 0.11–0.18 ms |
+      | a timestamp from the cluster's source | 6 µs |
+      | one round of consensus (the replicated store's put) | 0.70 ms |
+      | three puts at once, one range | 1.3 ms |
+      | a transaction writing one key (one-phase) | 0.68 ms |
+      | … a key on each of two ranges, new keys (parallel commit) | 2.45 ms |
+      | … the same two keys again and again | 7.0 ms |
+      | a transaction reading one key | 0.69 ms |
+
+      A transaction within one range costs one round of consensus — no
+      more than the replicated put itself (the done-when's bound).
+      *Found and fixed while measuring*: a timestamp waited for the
+      host's next tick (10 ms: events told only by a tick; now after
+      every round — 6 µs); a host took one input a round, so calls at
+      once took a round each (group commit, after DeWitt et al. 1984
+      and PostgreSQL's shared WAL flushes: the inputs waiting taken
+      before one round — the parallel commit 5.2 → 2.5 ms); every round
+      synced its log, a commit index alone too (etcd's `MustSync`: only
+      entries, a snapshot, a term or vote need it; a lost commit index
+      is learned again, `Node::open` already takes what the store
+      applied — a round 0.95 → 0.70 ms).  *Left, as issues*: a range's
+      apply commits its store durably, a second sync a round on each
+      side (#35; CockroachDB applies without one); a write meeting a
+      just-committed parallel commit's intents polls with sleeps, two
+      rounds a poll (#36; CockroachDB's wait queue); a read-only
+      transaction takes a round for its read marks (#37; CockroachDB's
+      leaseholder keeps its timestamp cache in memory).  *Against
+      others' published numbers* (their hardware and deployments, so the
+      shape, not the figures): CockroachDB's parallel commits made a
+      transaction across ranges one round of consensus instead of two
+      (its blog, 2019), and it quotes single-row reads in 1 ms and
+      writes in 2 ms within one zone (its performance docs) — nucleus's
+      shape is the same (one round for one range or many), its read
+      still a round (#37); TiDB 5.0's async commit took the second
+      round off Percolator's two (its release notes: −37 % on sysbench
+      inserts, 12.04 → 7.01 ms an index update at 64 threads), its
+      one-phase commit for one region as nucleus's.  *Checked with
+      Elle*: the simulator's histories written in Elle's list-append
+      EDN (`NUCLEUS_ELLE_OUT`) and checked by elle-cli
+      (`scripts/sim-elle.sh`; a history spoilt on purpose found):
+      1,000 seeds of `transactions_under_faults` — partitions, loss,
+      delays, crashes, splits and merges, coordinators dying — none
+      failed; Elle found no anomaly in 972 (strict serializable with
+      the oracle, serializable with hybrid clocks; 28 too small to
+      judge).  Two seeds first failed the simulator's own no-stale-read
+      check — wrongly: it held any transaction that wrote to the rule,
+      where only one appending to the key read may; the read the two
+      flagged saw what the other had (the rule narrowed).
   - **Done when** (proposed): SQL transactions spanning ranges on
     different nodes are atomic and serializable (or snapshot-isolated,
     as asked) through node crashes, partitions and a driver failover —
@@ -19244,6 +19297,16 @@ killed, the driver killed, a node decommissioned and one lost for good
     seeds and on real servers with nodes killed; a transaction within
     one range costs at most one round of consensus more than one
     node's commit.
+  - *Done (2026-12-09), as checked*: atomic and serializable — every
+    transaction serializable, so a snapshot-isolation request gets
+    more — through crashes (the driver's node's among them),
+    partitions, splits and merges: 1,000 simulated seeds, no anomaly
+    found by the simulator's replay nor by Elle (T8); on real servers,
+    three `nucleus server` processes, one killed and started again
+    under SQL transfers through all three, the total kept everywhere
+    (`cluster_sql_kill`; an invariant there, not Elle — Elle on real
+    servers, with Jepsen's nemeses, is §M26's); within one range one
+    round of consensus (T8).
 
 ### §M22 — Distributed query execution ⬜
 

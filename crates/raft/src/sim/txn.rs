@@ -21,8 +21,10 @@
 //!   none twice, no read skewed;
 //! - with the oracle, **strict**: one acknowledged before another began
 //!   has the lower timestamp;
-//! - with hybrid clocks, **no stale read**: one acknowledged before
-//!   another began that touched a key of its has no higher timestamp.
+//! - with hybrid clocks, **no stale read**: one that appended to a key,
+//!   acknowledged before another touching that key began, has no higher
+//!   timestamp (one that only read the key may: the reads of both see
+//!   what the appends before them made).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -888,6 +890,99 @@ impl Cluster {
     }
 }
 
+/// The history in Jepsen's EDN for Elle's list-append checker
+/// (`elle-cli --model list-append`): each transaction's invocation at
+/// its call and its completion at its answer, in time's order
+/// (invocations first at one instant: no real-time order claimed there);
+/// committed `:ok`, given up `:fail`, unknown `:info`.  A scan is
+/// written as reads: of each key it found, and — empty — of every key of
+/// the history within its bounds it did not.
+pub fn edn(history: &[Done]) -> String {
+    let known: BTreeSet<u64> = history
+        .iter()
+        .flat_map(|d| d.mops.iter())
+        .flat_map(|m| match m {
+            Mop::Append(k, _) | Mop::Read(k, _) => vec![*k],
+            Mop::Scan(_, _, got) => got.iter().map(|(k, _)| *k).collect(),
+        })
+        .collect();
+    let list = |l: &[u64]| {
+        let l: Vec<String> = l.iter().map(u64::to_string).collect();
+        format!("[{}]", l.join(" "))
+    };
+    let value = |mops: &[Mop], reads: bool| {
+        let mut v = Vec::new();
+        for m in mops {
+            match m {
+                Mop::Append(k, x) => v.push(format!("[:append {k} {x}]")),
+                Mop::Read(k, l) if reads => v.push(format!("[:r {k} {}]", list(l))),
+                Mop::Read(k, _) => v.push(format!("[:r {k} nil]")),
+                Mop::Scan(a, b, got) => {
+                    let found: BTreeMap<u64, &Vec<u64>> =
+                        got.iter().map(|(k, l)| (*k, l)).collect();
+                    for &k in known.range(a << 32..b << 32) {
+                        match (reads, found.get(&k)) {
+                            (true, Some(l)) => v.push(format!("[:r {k} {}]", list(l))),
+                            (true, None) => v.push(format!("[:r {k} []]")),
+                            (false, _) => v.push(format!("[:r {k} nil]")),
+                        }
+                    }
+                }
+            }
+        }
+        format!("[{}]", v.join(" "))
+    };
+    // A client's process after an unknown outcome is a new one (Jepsen's
+    // rule: a process whose operation is `:info` may still be running it).
+    let mut order: Vec<&Done> = history.iter().collect();
+    order.sort_by_key(|d| (d.client, d.call));
+    let mut processes = Vec::with_capacity(order.len());
+    let (mut last, mut process) = (None, 0u64);
+    for d in &order {
+        if last != Some(d.client) {
+            process = d.client << 20;
+            last = Some(d.client);
+        }
+        processes.push(process);
+        if d.ended == Ended::Unknown {
+            process += 1;
+        }
+    }
+    // (time, completion?, process, line)
+    let mut events: Vec<(u64, bool, u64, String)> = Vec::new();
+    for (d, &process) in order.iter().zip(&processes) {
+        events.push((
+            d.call,
+            false,
+            process,
+            format!(
+                ":type :invoke, :f :txn, :value {}, :process {process}",
+                value(&d.mops, false)
+            ),
+        ));
+        let (ty, reads) = match d.ended {
+            Ended::Committed(_) => ("ok", true),
+            Ended::Failed(_) => ("fail", false),
+            Ended::Unknown => ("info", false),
+        };
+        events.push((
+            d.ret,
+            true,
+            process,
+            format!(
+                ":type :{ty}, :f :txn, :value {}, :process {process}",
+                value(&d.mops, reads)
+            ),
+        ));
+    }
+    events.sort_by_key(|e| (e.0, e.1, e.2));
+    let mut out = String::new();
+    for (index, (time, _, _, body)) in events.iter().enumerate() {
+        let _ = writeln!(out, "{{{body}, :time {}, :index {index}}}", time * 1_000);
+    }
+    out
+}
+
 /// The checks of a history (the module's notes).
 pub fn check(history: &[Done], source: Source) -> Result<String, String> {
     let mut committed: Vec<(Hybrid, &Done)> = Vec::new();
@@ -1035,8 +1130,8 @@ pub fn check(history: &[Done], source: Source) -> Result<String, String> {
             }
         }
         Source::Hlc { .. } => {
-            // Per key: one answered before another touching the key was
-            // asked, not above it.
+            // Per key: one appending to it, answered before another
+            // touching it was asked, not above it.
             let mut by_key: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
             for (i, (_, d)) in committed.iter().enumerate() {
                 let keys: BTreeSet<u64> = d
@@ -1056,7 +1151,11 @@ pub fn check(history: &[Done], source: Source) -> Result<String, String> {
                     for &a in &ts {
                         let (ta, da) = committed[a];
                         let (tb, db) = committed[b];
-                        if writes(da) && da.ret < db.call && ta > tb {
+                        let appends = da
+                            .mops
+                            .iter()
+                            .any(|m| matches!(m, Mop::Append(x, _) if *x == k));
+                        if appends && da.ret < db.call && ta > tb {
                             return Err(format!(
                                 "a stale read of key {k}: client {}'s transaction answered at {} with {ta}, client {}'s asked at {} read at {tb}",
                                 da.client, da.ret, db.client, db.call

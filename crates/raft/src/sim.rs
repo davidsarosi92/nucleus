@@ -69,7 +69,7 @@ use crate::wire::Frame;
 use crate::{Config, Entry, Index, Kind, LogStore, NodeId, Raft, Role, Term};
 
 mod txn;
-pub use txn::{Done, Ended, Mop, check as check_txn_history};
+pub use txn::{Done, Ended, Mop, check as check_txn_history, edn as txn_edn};
 
 /// A client's key in the simulator: a number (the store's key is
 /// [`crate::range::key`] of it).

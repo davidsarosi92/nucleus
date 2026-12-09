@@ -513,6 +513,20 @@ fn transactions_under_faults() {
                 Err(e) => panic!("{e}"),
             }
         }));
+        // The history for Elle (`NUCLEUS_ELLE_OUT`: a directory; checked
+        // by scripts/sim-elle.sh).
+        if let Ok(dir) = std::env::var("NUCLEUS_ELLE_OUT") {
+            let model = match source {
+                Source::Oracle => "strict-serializable",
+                _ => "serializable",
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                format!("{dir}/seed-{seed}.{model}.edn"),
+                nucleus_raft::sim::txn_edn(c.txn_history()),
+            )
+            .unwrap();
+        }
         match result {
             Ok(summary) => {
                 for d in c.txn_history() {

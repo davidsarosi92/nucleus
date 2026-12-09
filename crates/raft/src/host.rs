@@ -386,6 +386,10 @@ struct TimeAsk {
 /// A request for timestamps unanswered goes again after this many ticks.
 const TIME_RETRY_TICKS: u64 = 20;
 
+/// At most this many inputs taken before a round (a bound on an answer's
+/// wait behind others').
+const BATCH: usize = 256;
+
 /// The wall clock, microseconds since the Unix epoch.
 fn wall() -> u64 {
     std::time::SystemTime::now()
@@ -412,7 +416,20 @@ impl Run {
             match rx.recv_timeout(next - now) {
                 Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(input) => {
-                    if !self.take(input) || self.node.clock_off() {
+                    // What is waiting taken with it, then one round for all
+                    // (group commit: one write of the log, one message a
+                    // peer, for every call that came meanwhile — §M21 T8
+                    // found three calls at once taking three rounds).
+                    let mut go = self.take(input);
+                    let mut more = 1;
+                    while go && more < BATCH {
+                        match rx.try_recv() {
+                            Ok(input) => go = self.take(input),
+                            Err(_) => break,
+                        }
+                        more += 1;
+                    }
+                    if !go || !self.drain() || self.node.clock_off() {
                         break;
                     }
                 }
@@ -442,6 +459,8 @@ impl Run {
         }
     }
 
+    /// One input taken (its round runs after: [`Run::drain`]); `false`:
+    /// stop.
     fn take(&mut self, input: Input) -> bool {
         self.node.set_wall(wall());
         match input {
@@ -499,7 +518,7 @@ impl Run {
             }
             Input::Stop => return false,
         }
-        self.drain()
+        true
     }
 
     /// Request `id` for timestamps sent (or answered here).
@@ -708,6 +727,10 @@ impl Run {
             }
             self.events();
         }
+        // What came of no round — a timestamp handed out, a driver's
+        // answer — told now, not at the next tick (found measuring §M21
+        // T8: every timestamp waited for one, 10 ms).
+        self.events();
         true
     }
 

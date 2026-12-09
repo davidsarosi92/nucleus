@@ -2234,6 +2234,37 @@ behind, and has the last commit 28 ms after it was answered.  The tails
 (p99, the lag's largest, "caught up") vary from run to run (⚠), as
 tails do; the medians and rates hold within 4 %.
 
+## Transactions across ranges
+
+`cargo test --release -p nucleus-server --test txn_bench -- --ignored
+--nocapture` (PLAN.md §M21 T8): three servers in one process on this
+machine, on disk (each node's Raft log synced, the store's default
+syncs), every range on all three; one writer at a time, so each figure
+is a commit's latency, not contention's.  The median of 300, the
+middle of three runs; the oracle and hybrid clocks within a few per
+cent of each other (the oracle's shown):
+
+| what | median |
+|---|---:|
+| one node's commit of one key (no cluster) | 0.11–0.18 ms |
+| a timestamp from the cluster's source | 0.006 ms |
+| one round of consensus: the replicated store's put | 0.70 ms |
+| three puts at once on one range | 1.3 ms |
+| a transaction writing one key (one-phase commit) | 0.68 ms |
+| a transaction writing a key on each of two ranges, new keys (parallel commit) | 2.45 ms |
+| … the same two keys each time | 6.9 ms |
+| a transaction reading one key | 0.69 ms |
+
+Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS 27.2 — nucleus cad930d9+changes — 2026-12-09
+
+A transaction on one range costs one round of consensus, as the
+replicated put does.  Across two ranges it is one round too (the
+record and the intents sent at once) and its rest after the answer;
+writing the same keys again meets that rest's intents and waits on
+them by polling (issue #36).  A round costs two syncs a side where one
+would do (the apply's, #35); a read-only transaction a round for its
+read marks (#37).
+
 ## Embedded editions
 
 PLAN.md §M14.23.  Python's in the process and over TCP are under *Local

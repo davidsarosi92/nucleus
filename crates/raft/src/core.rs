@@ -164,6 +164,12 @@ pub struct Ready {
     pub committed: Vec<Entry>,
     /// Reads confirmed, each to serve once its index is applied.
     pub reads: Vec<ReadState>,
+    /// What it holds must be synced before its messages go: entries, a
+    /// snapshot, a new term or vote.  A commit index alone need not be
+    /// (etcd's `MustSync`): lost in a crash, it is learned again, and
+    /// what was applied is found in the store (§M21 T8: a sync after every
+    /// acknowledgement doubled a round's).
+    pub must_sync: bool,
 }
 
 impl Ready {
@@ -1398,11 +1404,15 @@ impl Raft {
         }
         let hs = self.hard_state();
         let hard_state = (hs != self.saved).then_some(hs);
+        let voted = hs.term != self.saved.term || hs.vote != self.saved.vote;
         self.saved = hs;
+        let snapshot = self.installing.take();
+        let entries = self.log.take_unstable();
         Ready {
-            snapshot: self.installing.take(),
+            must_sync: voted || snapshot.is_some() || !entries.is_empty(),
+            snapshot,
             hard_state,
-            entries: self.log.take_unstable(),
+            entries,
             messages: std::mem::take(&mut self.msgs),
             committed: self.log.take_committed(),
             reads: std::mem::take(&mut self.reads_ready),
