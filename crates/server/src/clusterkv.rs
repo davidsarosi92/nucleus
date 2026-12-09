@@ -13,6 +13,15 @@
 //! command goes to the node leading its key's range: run here when this
 //! node leads it, else forwarded ([`KvNode::call`]); a parallel
 //! commit's commands go at once, each on a thread of its own.
+//!
+//! The catalog's cache (`nucleus_sql`'s, §M14.20 W8) holds on a cluster
+//! too (§M22 Q0): every commit that writes a watched key ([`Kv::watch`]:
+//! the catalog's) also writes the *catalog's epoch* ([`EPOCH`]) — a value
+//! of its own — and a transaction holds a cache filled at a snapshot
+//! whose epoch it reads the same.  The epoch read leaves its read mark,
+//! so a later catalog change commits above this transaction: what it took
+//! from the cache stays serializable, its writes too.  One read a
+//! transaction instead of every catalog key a statement reads.
 
 use std::collections::VecDeque;
 use std::ops::Bound;
@@ -31,6 +40,13 @@ use crate::kvnode::KvNode;
 
 /// The byte the SQL layer's keys go under.
 const PREFIX: u8 = 0x01;
+
+/// The catalog's epoch: changed by every commit writing a watched key
+/// (outside the SQL layer's keys, under `02`).
+pub const EPOCH: &[u8] = &[0x02, 0x00, b'c', b'a', b't'];
+
+/// Snapshots whose epoch is remembered, for caches filled there.
+const FILLS: usize = 64;
 
 /// Rows a scan asks a range for at a time.
 const PAGE: usize = 256;
@@ -155,6 +171,23 @@ impl Transport for NodeTransport {
 #[derive(Debug)]
 pub struct ClusterKv {
     t: Arc<NodeTransport>,
+    watch: Arc<Watch>,
+}
+
+/// The watched keys, and the catalog's epoch at the snapshots caches were
+/// filled at.
+#[derive(Debug, Default)]
+struct Watch {
+    spans: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    fills: Mutex<VecDeque<(Timestamp, Option<Vec<u8>>)>>,
+}
+
+impl Watch {
+    fn covers(&self, key: &[u8]) -> bool {
+        lock(&self.spans)
+            .iter()
+            .any(|(s, e)| s.as_slice() <= key && key < e.as_slice())
+    }
 }
 
 impl ClusterKv {
@@ -165,6 +198,7 @@ impl ClusterKv {
                 node,
                 platform: RealPlatform::new()?,
             }),
+            watch: Arc::default(),
         })
     }
 }
@@ -182,7 +216,13 @@ impl Kv for ClusterKv {
             txn: Mutex::new(Some(txn)),
             t: Arc::clone(&self.t),
             read_only: opts.read_only,
+            watch: Arc::clone(&self.watch),
+            wrote_watched: false,
         }))
+    }
+
+    fn watch(&self, start: &[u8], end: &[u8]) {
+        lock(&self.watch.spans).push((start.to_vec(), end.to_vec()));
     }
 
     fn wall_clock(&self) -> SystemTime {
@@ -212,9 +252,17 @@ struct ClusterTxn {
     txn: Mutex<Option<Txn<Arc<NodeTransport>>>>,
     t: Arc<NodeTransport>,
     read_only: bool,
+    watch: Arc<Watch>,
+    /// Whether it wrote a watched key (its commit changes the epoch).
+    wrote_watched: bool,
 }
 
 impl ClusterTxn {
+    /// The catalog's epoch as it reads it (`None`: never changed).
+    fn epoch(&self) -> Result<Option<Vec<u8>>> {
+        self.with(EPOCH, async |t| t.get(EPOCH).await)
+    }
+
     fn with<R>(
         &self,
         key: &[u8],
@@ -316,6 +364,7 @@ impl KvTxn for ClusterTxn {
             .as_mut()
             .ok_or_else(|| Error::Storage("the transaction has ended".into()))?;
         txn.put(&prefixed(key), Some(value.to_vec()));
+        self.wrote_watched |= self.watch.covers(key);
         Ok(())
     }
 
@@ -328,13 +377,39 @@ impl KvTxn for ClusterTxn {
             .as_mut()
             .ok_or_else(|| Error::Storage("the transaction has ended".into()))?;
         txn.put(&prefixed(key), None);
+        self.wrote_watched |= self.watch.covers(key);
         Ok(())
     }
 
+    fn watched_as_at(&self, at: Timestamp) -> bool {
+        if self.wrote_watched {
+            return false;
+        }
+        let Ok(now) = self.epoch() else {
+            return false;
+        };
+        let mut fills = lock(&self.watch.fills);
+        if at == self.ts {
+            // A cache filled here: its epoch remembered.
+            if !fills.iter().any(|(t, _)| *t == at) {
+                if fills.len() == FILLS {
+                    fills.pop_front();
+                }
+                fills.push_back((at, now));
+            }
+            return true;
+        }
+        fills.iter().any(|(t, e)| *t == at && *e == now)
+    }
+
     fn commit(self: Box<Self>) -> Result<Timestamp> {
-        let txn = lock(&self.txn)
+        let mut txn = lock(&self.txn)
             .take()
             .ok_or_else(|| Error::Storage("the transaction has ended".into()))?;
+        if self.wrote_watched {
+            // A value no other commit writes: its id.
+            txn.put(EPOCH, Some(txn.id().to_be_bytes().to_vec()));
+        }
         let done = block_on(txn.commit()).map_err(|e| error(e, &[]))?;
         let ts = Timestamp::from(done.ts.raw());
         // The rest after the answer, on a thread of its own (lost, whoever

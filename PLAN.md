@@ -19484,9 +19484,25 @@ killed, the driver killed, a node decommissioned and one lost for good
     write path's cost (loading above), the read mark's round (#37) and
     the apply's sync (#35) — the performance issues kept for F2's end.
   - Steps (proposed, to be agreed):
-    - **Q0** — the bench above (`dist_query_bench`, in the tree) and the
-      catalog cached on the gateway (one version read a statement): a
-      point read near one round.
+    - **Q0** ✅ (2026-12-09) — the bench above (`dist_query_bench`, in
+      the tree) and the catalog cached on the gateway (one version read a
+      statement): a point read near one round.
+      *As built*: the session's catalog cache (§M14.20 W8) already asked
+      the store whether a transaction reads the catalog as the snapshot
+      it was filled at (`Kv::watch`, `KvTxn::watched_as_at`); `ClusterKv`
+      now answers it — a commit writing a watched key writes the
+      catalog's epoch (`02 00 cat`, the commit's id) too, and a
+      transaction holds a cache filled at a snapshot whose epoch it reads
+      the same.  Unlike one node's answer, a serializable transaction
+      that writes may use it: the epoch's read mark pushes any later
+      catalog change above it (CockroachDB's leased descriptors and
+      TiDB's schema lease solve the same with leases and versions; one
+      key's read is enough here).  *Measured*: a point read 10.6 →
+      2.4 ms (52× one server; what is left: a timestamp and a round for
+      each of the two reads, the epoch's and the row's — a round a read
+      is #37's); the transfers of `cluster_sql` 4.5 → 2.3 s.  *Checked*:
+      a column added, a table dropped and made again through one server,
+      seen at once through another whose session had cached them.
     - **Q1** — range fragments: scan, filter, projection; the
       expressions' wire form; the evaluator hook; every range of a span
       at once, paged; intents, uncertainty and ranges moving mid-scan;

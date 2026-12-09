@@ -2876,6 +2876,17 @@ node's own port (`--listen`) keeps its logins on the server's own
 store: the nodes' traffic never waits for the cluster it carries.
 Not yet served there: snapshots at a timestamp (`AS OF`).
 
+The catalog's cache (§M14.20 W8) holds on the cluster too (§M22 Q0):
+a commit that writes the catalog also writes the *catalog's epoch*
+(`02 00 cat`, a value no other commit writes), and a transaction uses
+what a session cached at a snapshot when it reads the epoch there the
+same — one read a transaction instead of the catalog's keys each
+statement (17 for a simple one).  The epoch's read leaves its read
+mark, so a catalog change committing later is pushed above the
+transaction: what it took from the cache stays serializable, a writing
+transaction's too.  A point read through the cluster 10.6 → 2.4 ms
+(`dist_query_bench`).
+
 **Not yet:** rebalancing ranges over nodes that joined (§M23).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of

@@ -220,3 +220,37 @@ fn sql_on_a_cluster_with_the_oracle() {
 fn sql_on_a_cluster_with_hybrid_clocks() {
     check("hlc");
 }
+
+/// The catalog cached on each server (§M22 Q0): a change made through one
+/// server is seen at once through another whose session cached it — a
+/// column added, a table dropped and made again.
+#[test]
+fn a_catalog_change_is_seen_through_every_server() {
+    let root = temp("catalog");
+    let (_nodes, ports) = servers(&root, "oracle");
+    let (mut a, mut b) = (client(ports[0]), client(ports[1]));
+    run(&mut a, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    run(&mut a, "INSERT INTO t VALUES (1, 10)");
+    // Cached by `a`'s session (read twice).
+    for _ in 0..2 {
+        let rows = a.rows("SELECT * FROM t", &[]).unwrap();
+        assert_eq!(rows[0].len(), 2);
+    }
+    run(&mut b, "ALTER TABLE t ADD COLUMN note TEXT");
+    let rows = a.rows("SELECT * FROM t", &[]).unwrap();
+    assert_eq!(
+        rows[0].len(),
+        3,
+        "the added column seen through the other server"
+    );
+    run(&mut b, "DROP TABLE t");
+    assert!(a.rows("SELECT * FROM t", &[]).is_err(), "the dropped table");
+    run(
+        &mut b,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c INT)",
+    );
+    run(&mut b, "INSERT INTO t VALUES (1, 2, 3, 4)");
+    let rows = a.rows("SELECT * FROM t", &[]).unwrap();
+    assert_eq!((rows.len(), rows[0].len()), (1, 4), "the table made again");
+    let _ = std::fs::remove_dir_all(&root);
+}
