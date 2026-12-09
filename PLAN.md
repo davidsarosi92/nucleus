@@ -323,6 +323,7 @@ are marked ✅.
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⬜ |
+| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ⬜ |
 
 ---
 
@@ -19524,6 +19525,52 @@ keys; each installs and runs its first query on its platform in CI; the
 compatibility matrix is generated, tested and published with the
 release; and the drivers live where their languages' users look for
 them.
+
+### §M29 — Upgrading a database in place ⬜
+
+Asked by the owner, 2026-12-09: there must be a way to upgrade a
+database — to move one written by an older nucleus to a newer one —
+and a solution for it is still to be found.  This is the place for it,
+at F4's end; a production release that users keep data in needs it.
+
+**What exists.**  Each format carries its own version, a build reads
+every older one and refuses a newer one (D15, principle 6): the
+store's pager header, the WAL, catalog records, the row encoding, the
+SQL keyspace layout (`00 00`), types' encodings (rewritten lazily or by
+`nucleus upgrade`, §M14.19) and `ncp`'s Hello.  Schema migrations of a
+user's own tables are §M14.16's.  *Not there:* a defined path from one
+release to the next for a whole deployment — what happens to a
+replica set or a cluster whose nodes run different versions for a
+while, when a new format may first be written, how an upgrade is
+rolled back, and how an embedded application ships a newer library
+over an older file.
+
+**To find (research first, as F3's milestones were).**  Survey how
+others do it and pick what fits nucleus's principles: PostgreSQL's
+`pg_upgrade` (catalog dumped and restored, data files linked) and its
+logical-replication upgrades; SQLite's format kept backward compatible
+for decades; MySQL's in-place upgrade and its data dictionary
+upgrade; CockroachDB's cluster version and finalization (a mixed-
+version cluster runs at the old version's behaviour until every node
+is upgraded, a new format first written after it is finalized; a
+rollback possible until then); MongoDB's feature compatibility
+version; FoundationDB's and TiDB's rolling upgrades; Kubernetes
+operators' upgrade flows.  Questions to settle: in-place rewrite vs.
+lazy rewrite vs. read-old-forever; a cluster version gate for every
+new format and wire change (the simulator and the real-process tests
+running a mixed-version cluster through faults); a downgrade window;
+the upgrade of replicas and clusters node by node without downtime;
+the embedded edition's (an app update opens an older file); and the
+tests that prove it (every released version's databases kept as
+fixtures and opened by each later build, as the type-encoding and
+format-version tests already do in part).
+
+**Done when** (to be set with the study): a database of every
+released version, embedded or served, single-node, replicated or
+clustered, is upgraded to the newest without dumping and loading it
+and without downtime for replicated and clustered deployments, the
+path tested in CI from every released version, and an upgrade that
+fails part-way left recoverable.
 
 ---
 
