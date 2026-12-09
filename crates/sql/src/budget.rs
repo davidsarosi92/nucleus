@@ -46,7 +46,7 @@ pub fn workers() -> usize {
     SPENT.with(|s| {
         s.borrow()
             .as_ref()
-            .and_then(|s| s.budget.workers)
+            .and_then(|s| s.budget().workers)
             .unwrap_or(1)
             .max(1)
     })
@@ -69,7 +69,7 @@ pub(crate) fn as_worker<T>(f: impl FnOnce() -> T) -> T {
 /// The current statement's budget (to run its work on other threads
 /// within it).
 pub fn current() -> Option<Budget> {
-    SPENT.with(|s| s.borrow().as_ref().map(|s| s.budget.clone()))
+    SPENT.with(|s| s.borrow().as_ref().map(|s| s.budget().clone()))
 }
 
 /// Counts `n` rows read on another thread for the current statement.
@@ -90,8 +90,8 @@ pub const DEFAULT_BATCH: usize = 1024;
 /// reached.
 pub fn batch_size() -> usize {
     SPENT.with(|s| match s.borrow().as_ref() {
-        Some(s) if s.budget.max_scan.is_some() => 0,
-        Some(s) => s.budget.batch.unwrap_or(DEFAULT_BATCH),
+        Some(s) if s.budget().max_scan.is_some() => 0,
+        Some(s) => s.budget().batch.unwrap_or(DEFAULT_BATCH),
         None => DEFAULT_BATCH,
     })
 }
@@ -105,13 +105,15 @@ pub fn work_mem() -> usize {
     SPENT.with(|s| {
         s.borrow()
             .as_ref()
-            .and_then(|s| s.budget.work_mem)
+            .and_then(|s| s.budget().work_mem)
             .unwrap_or(DEFAULT_WORK_MEM)
     })
 }
 
 struct Spent {
-    budget: Budget,
+    budget: RefCell<Budget>,
+    /// The database's settings of it, not read yet ([`settle`]).
+    pending: RefCell<Option<Pending>>,
     scanned: Cell<u64>,
     /// Work done that reads no rows ([`charge_work`]).
     work: Cell<u64>,
@@ -119,6 +121,44 @@ struct Spent {
     waited: Cell<i64>,
     /// Its calls to models: shared with its workers, which call too.
     models: Arc<Mutex<ModelCost>>,
+}
+
+/// A budget's reading of the database's settings: through the statement's
+/// transaction when given, else through one of its own.
+pub type Pending = Box<dyn FnOnce(Option<&dyn nucleus_kv::KvTxn>) -> Result<Budget>>;
+
+impl Spent {
+    /// The budget, the database's settings read first if not yet (through
+    /// a transaction of their own: [`settle`] had not run).
+    fn budget(&self) -> std::cell::Ref<'_, Budget> {
+        if let Some(p) = self.pending.borrow_mut().take()
+            && let Ok(b) = p(None)
+        {
+            *self.budget.borrow_mut() = b;
+        }
+        self.budget.borrow()
+    }
+}
+
+/// The current statement's budget completed through `txn`, the statement's
+/// own transaction: the database's settings read there, not in a
+/// transaction of their own begun before it — on a cluster a timestamp
+/// and a round less a statement (PLAN.md §M22 Q0).
+pub fn settle(txn: &dyn nucleus_kv::KvTxn) -> Result<()> {
+    let Some(p) = SPENT.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|s| s.pending.borrow_mut().take())
+    }) else {
+        return Ok(());
+    };
+    let b = p(Some(txn))?;
+    SPENT.with(|s| {
+        if let Some(s) = s.borrow().as_ref() {
+            *s.budget.borrow_mut() = b;
+        }
+    });
+    Ok(())
 }
 
 /// What a statement's calls to embedding models cost (PLAN.md §M14.22
@@ -201,6 +241,16 @@ pub fn with_budget<T>(budget: Budget, f: impl FnOnce() -> T) -> T {
     with_budget_sharing(budget, None, f)
 }
 
+/// Runs `f` within `budget`, completed by `pending` ([`settle`]) before
+/// it is first looked at.
+pub fn with_budget_pending<T>(
+    budget: Budget,
+    pending: Option<Pending>,
+    f: impl FnOnce() -> T,
+) -> T {
+    run_within(budget, pending, None, f)
+}
+
 /// Runs `f` within `budget`, charging its calls to models to `models`
 /// (a statement's, on its worker) or to its own.
 pub(crate) fn with_budget_sharing<T>(
@@ -208,9 +258,19 @@ pub(crate) fn with_budget_sharing<T>(
     models: Option<Arc<Mutex<ModelCost>>>,
     f: impl FnOnce() -> T,
 ) -> T {
+    run_within(budget, None, models, f)
+}
+
+fn run_within<T>(
+    budget: Budget,
+    pending: Option<Pending>,
+    models: Option<Arc<Mutex<ModelCost>>>,
+    f: impl FnOnce() -> T,
+) -> T {
     let before = SPENT.with(|s| {
         s.replace(Some(Spent {
-            budget,
+            budget: RefCell::new(budget),
+            pending: RefCell::new(pending),
             scanned: Cell::new(0),
             work: Cell::new(0),
             waited: Cell::new(0),
@@ -263,14 +323,14 @@ pub fn charge_scan() -> Result<()> {
         };
         let n = s.scanned.get() + 1;
         s.scanned.set(n);
-        if s.budget.max_scan.is_some_and(|m| n > m) {
+        if s.budget().max_scan.is_some_and(|m| n > m) {
             return Err(Error::program_limit(format!(
                 "the statement read more than {} rows, the session's budget",
-                s.budget.max_scan.unwrap_or_default()
+                s.budget().max_scan.unwrap_or_default()
             )));
         }
         if n % 64 == 0 {
-            check_time(&s.budget)?;
+            check_time(&s.budget())?;
         }
         Ok(())
     })
@@ -286,14 +346,14 @@ pub fn charge_scans(n: u64) -> Result<()> {
         let before = s.scanned.get();
         let after = before + n;
         s.scanned.set(after);
-        if s.budget.max_scan.is_some_and(|m| after > m) {
+        if s.budget().max_scan.is_some_and(|m| after > m) {
             return Err(Error::program_limit(format!(
                 "the statement read more than {} rows, the session's budget",
-                s.budget.max_scan.unwrap_or_default()
+                s.budget().max_scan.unwrap_or_default()
             )));
         }
         if after / 64 != before / 64 {
-            check_time(&s.budget)?;
+            check_time(&s.budget())?;
         }
         Ok(())
     })
@@ -315,7 +375,7 @@ pub fn charge_work(n: u64) -> Result<()> {
         let after = before + n;
         s.work.set(after);
         if after / 4096 != before / 4096 {
-            check_time(&s.budget)?;
+            check_time(&s.budget())?;
         }
         Ok(())
     })
@@ -331,7 +391,8 @@ pub fn paused<T>(f: impl FnOnce() -> T) -> T {
             if let Some(s) = s.borrow_mut().as_mut() {
                 let w = b.saturating_sub(a).max(0);
                 s.waited.set(s.waited.get() + w);
-                if let Some(d) = &mut s.budget.deadline {
+                drop(s.budget());
+                if let Some(d) = &mut s.budget.borrow_mut().deadline {
                     *d = d.saturating_add(w);
                 }
             }
@@ -343,7 +404,7 @@ pub fn paused<T>(f: impl FnOnce() -> T) -> T {
 /// The current statement's deadline (µs since 2000-01-01 UTC, by the
 /// database's clock), if it has one.
 pub fn deadline() -> Option<i64> {
-    SPENT.with(|s| s.borrow().as_ref().and_then(|s| s.budget.deadline))
+    SPENT.with(|s| s.borrow().as_ref().and_then(|s| s.budget().deadline))
 }
 
 /// The time the current statement has left before its deadline (zero
@@ -371,7 +432,7 @@ pub fn scanned() -> u64 {
 /// rows but can run long (a JSON path's items).
 pub fn check_deadline() -> Result<()> {
     SPENT.with(|s| match s.borrow().as_ref() {
-        Some(s) => check_time(&s.budget),
+        Some(s) => check_time(&s.budget()),
         None => Ok(()),
     })
 }
@@ -394,12 +455,12 @@ pub fn charge_rows(n: usize) -> Result<()> {
         let Some(s) = s.as_ref() else {
             return Ok(());
         };
-        if s.budget.max_rows.is_some_and(|m| n as u64 > m) {
+        if s.budget().max_rows.is_some_and(|m| n as u64 > m) {
             return Err(Error::program_limit(format!(
                 "the statement returns more than {} rows, the session's budget",
-                s.budget.max_rows.unwrap_or_default()
+                s.budget().max_rows.unwrap_or_default()
             )));
         }
-        check_time(&s.budget)
+        check_time(&s.budget())
     })
 }

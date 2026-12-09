@@ -48,8 +48,17 @@ pub const EPOCH: &[u8] = &[0x02, 0x00, b'c', b'a', b't'];
 /// Snapshots whose epoch is remembered, for caches filled there.
 const FILLS: usize = 64;
 
-/// Rows a scan asks a range for at a time.
+/// Rows a scan's first page asks for; each next page twice the last's
+/// (a short scan stays cheap, a long one takes few rounds — CockroachDB's
+/// growing batches), up to [`PAGE_MAX`] rows or about [`PAGE_BYTES`].
 const PAGE: usize = 256;
+
+/// The most rows a page asks for.
+const PAGE_MAX: usize = 16_384;
+
+/// About the most bytes a page carries: rows asked for by the last page's
+/// size a row.
+const PAGE_BYTES: usize = 1 << 20;
 
 /// The most an oracle is asked again for a timestamp past a commit's.
 const WAIT_PAST: u32 = 1_000;
@@ -283,6 +292,8 @@ struct Pages<'a> {
     next: Option<Vec<u8>>,
     end: Vec<u8>,
     rows: VecDeque<(Vec<u8>, Vec<u8>)>,
+    /// Rows the next page asks for.
+    page: usize,
 }
 
 impl Iterator for Pages<'_> {
@@ -295,11 +306,15 @@ impl Iterator for Pages<'_> {
             }
             let start = self.next.take()?;
             let end = self.end.clone();
+            let page = self.page;
             let got = self
                 .txn
-                .with(&start, async |t| t.scan(&start, Some(&end), PAGE).await);
+                .with(&start, async |t| t.scan(&start, Some(&end), page).await);
             match got {
                 Ok((rows, next)) => {
+                    let bytes: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
+                    let fit = PAGE_BYTES / (bytes / rows.len().max(1)).max(1);
+                    self.page = (page * 2).min(fit).clamp(PAGE, PAGE_MAX);
                     self.rows.extend(rows);
                     self.next = next;
                 }
@@ -343,6 +358,7 @@ impl KvTxn for ClusterTxn {
             next: (from < to).then_some(from),
             end: to,
             rows: VecDeque::new(),
+            page: PAGE,
         }))
     }
 

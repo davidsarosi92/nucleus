@@ -2884,8 +2884,12 @@ same — one read a transaction instead of the catalog's keys each
 statement (17 for a simple one).  The epoch's read leaves its read
 mark, so a catalog change committing later is pushed above the
 transaction: what it took from the cache stays serializable, a writing
-transaction's too.  A point read through the cluster 10.6 → 2.4 ms
-(`dist_query_bench`).
+transaction's too.  A statement's budget reads the database's settings
+through the statement's own transaction (autocommit; `budget::settle`),
+not one begun apart before it.  A scan asks a range for 256 rows, then
+twice the last page's, up to 16,384 rows or about 1 MiB a page.  A
+point read through the cluster: 10.6 → 1.9 ms through a node not
+leading its range (`dist_query_bench`).
 
 **Not yet:** rebalancing ranges over nodes that joined (§M23).
 

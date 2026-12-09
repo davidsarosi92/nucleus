@@ -767,37 +767,19 @@ impl Session {
     /// The next statement's budget: the session's `statement_timeout` (or
     /// the database's), and the ceiling's — the tighter of each.
     fn budget(&self, who: &crate::access::Who) -> Result<crate::budget::Budget> {
-        // The session's settings, else the database's (read once).
-        let mut db: Option<Box<dyn KvTxn>> = None;
-        let mut setting = |name: &str| -> Result<String> {
-            if let Some(v) = self.settings.get(name) {
-                return Ok(v.clone());
-            }
-            if db.is_none() {
-                db = Some(self.kv.begin(TxnOptions::read_only())?);
-            }
-            crate::dbsettings::get(db.as_deref().expect("just begun"), name)
-        };
-        let timeout = crate::dbsettings::duration(&setting("statement_timeout")?)?;
-        let work_mem = crate::dbsettings::memory(&setting("work_mem")?)?;
-        let batch = crate::dbsettings::batch(&setting("batch_size")?)?;
-        let workers = match crate::dbsettings::workers(&setting("parallel_workers")?)? {
-            0 => self.kv.parallelism(),
-            n => n,
-        };
-        let timeout = [(timeout > 0).then_some(timeout), who.ceiling.timeout]
-            .into_iter()
-            .flatten()
-            .min();
-        let now = crate::datetime::from_system(self.kv.wall_clock());
-        Ok(crate::budget::Budget {
-            deadline: timeout.map(|t| now + t),
+        self.budget_inputs(who).budget(None)
+    }
+
+    /// What a statement's budget is made of, taken when it starts.
+    fn budget_inputs(&self, who: &crate::access::Who) -> BudgetInputs {
+        BudgetInputs {
+            session: BUDGET_SETTINGS.map(|n| self.settings.get(n).cloned()),
+            kv: Arc::clone(&self.kv),
+            ceiling: who.ceiling.timeout,
             max_scan: who.ceiling.max_scan,
             max_rows: who.ceiling.max_rows,
-            work_mem: Some(work_mem),
-            batch: Some(batch),
-            workers: Some(workers),
-        })
+            now: crate::datetime::from_system(self.kv.wall_clock()),
+        }
     }
 
     /// Who the session's statements run as.
@@ -1654,12 +1636,34 @@ impl Session {
                 who.settings = self.settings.clone();
                 let who = Arc::new(who);
                 self.charge_rate(&who)?;
-                let budget = self.budget(&who)?;
+                // The database's settings read by the statement's own
+                // transaction, unless its embeddings are waited for first.
+                let waits = self
+                    .settings
+                    .get(crate::embedding::PENDING_SETTING)
+                    .is_some_and(|v| {
+                        crate::embedding::PendingRows::parse(v).ok()
+                            == Some(crate::embedding::PendingRows::Wait)
+                    });
+                let (budget, pending) = if waits {
+                    (self.budget(&who)?, None)
+                } else {
+                    let inputs = self.budget_inputs(&who);
+                    let pending: crate::budget::Pending = Box::new(move |txn| inputs.budget(txn));
+                    let unsettled = crate::budget::Budget {
+                        max_scan: who.ceiling.max_scan,
+                        max_rows: who.ceiling.max_rows,
+                        ..Default::default()
+                    };
+                    (unsettled, Some(pending))
+                };
                 self.wait_for_embeddings(stmt, &budget)?;
                 let presented = Arc::clone(&self.presented);
                 crate::access::with_who(&who, || {
                     crate::sealed::with_presented(&presented, || {
-                        crate::budget::with_budget(budget, || self.run_in_txn(stmt, params, sink))
+                        crate::budget::with_budget_pending(budget, pending, || {
+                            self.run_in_txn(stmt, params, sink)
+                        })
                     })
                 })
             }
@@ -2119,13 +2123,21 @@ impl Session {
             let mut apart = None;
             // (A `TAKE` run again after a conflict spreads its choice.)
             crate::queue::set_retry(attempt);
-            let r = self.check_format(txn.as_mut()).and_then(|()| {
-                crate::datetime::with_now(now, &self.kv, || {
-                    crate::catalog_cache::with_text(stmt, text, || {
-                        execute(txn.as_mut(), &self.registry, stmt, params, sink)
+            // The budget's database settings read here, at the present (a
+            // snapshot in the past would give the past's).
+            let settled = match opts.at {
+                None => crate::budget::settle(&*txn),
+                Some(_) => Ok(()),
+            };
+            let r = settled
+                .and_then(|()| self.check_format(txn.as_mut()))
+                .and_then(|()| {
+                    crate::datetime::with_now(now, &self.kv, || {
+                        crate::catalog_cache::with_text(stmt, text, || {
+                            execute(txn.as_mut(), &self.registry, stmt, params, sink)
+                        })
                     })
-                })
-            });
+                });
             // In the statement's transaction when it went through and may
             // write; else apart (a read, a refusal).
             let decided = crate::datetime::with_now(now, &self.kv, || -> Result<()> {
@@ -2688,6 +2700,65 @@ fn plan_query(txn: &dyn KvTxn, reg: &Registry, q: &crate::ast::Query) -> Result<
         columns: columns_of(bound.scope.cols.into_iter().map(|c| (c.name, c.ty))),
         touched,
     }))
+}
+
+/// The settings a statement's budget is made of.
+const BUDGET_SETTINGS: [&str; 4] = [
+    "statement_timeout",
+    "work_mem",
+    "batch_size",
+    "parallel_workers",
+];
+
+/// What a statement's budget is made of: the session's settings, else the
+/// database's; a token's ceiling; when it started.
+struct BudgetInputs {
+    session: [Option<String>; 4],
+    kv: Arc<dyn Kv>,
+    ceiling: Option<i64>,
+    max_scan: Option<u64>,
+    max_rows: Option<u64>,
+    now: i64,
+}
+
+impl BudgetInputs {
+    /// The budget, the database's settings read through `txn` (`None`: a
+    /// read-only transaction of its own, begun only if one is needed).
+    fn budget(self, txn: Option<&dyn KvTxn>) -> Result<crate::budget::Budget> {
+        let mut own: Option<Box<dyn KvTxn>> = None;
+        let mut values = Vec::with_capacity(4);
+        for (name, set) in BUDGET_SETTINGS.iter().zip(&self.session) {
+            values.push(match (set, txn) {
+                (Some(v), _) => v.clone(),
+                (None, Some(t)) => crate::dbsettings::get(t, name)?,
+                (None, None) => {
+                    if own.is_none() {
+                        own = Some(self.kv.begin(TxnOptions::read_only())?);
+                    }
+                    crate::dbsettings::get(own.as_deref().expect("just begun"), name)?
+                }
+            });
+        }
+        let timeout = crate::dbsettings::duration(&values[0])?;
+        let work_mem = crate::dbsettings::memory(&values[1])?;
+        let batch = crate::dbsettings::batch(&values[2])?;
+        let workers = match crate::dbsettings::workers(&values[3])? {
+            0 => self.kv.parallelism(),
+            n => n,
+        };
+        let timeout = [(timeout > 0).then_some(timeout), self.ceiling]
+            .into_iter()
+            .flatten()
+            .min();
+        Ok(crate::budget::Budget {
+            deadline: timeout.map(|t| self.now + t),
+            max_scan: self.max_scan,
+            max_rows: self.max_rows,
+            work_mem: Some(work_mem),
+            batch: Some(batch),
+            workers: Some(workers),
+        })
+    }
 }
 
 /// Runs a statement inside `txn`.

@@ -105,3 +105,56 @@ fn a_nested_loop_and_a_sliding_window_stop_at_the_statement_timeout() {
         }
     }
 }
+
+/// The database's `statement_timeout` (`ALTER DATABASE … SET`) holds for
+/// a session that set none — in autocommit, where the statement's own
+/// transaction reads it (PLAN.md §M22 Q0), and in a block, where the
+/// budget reads it apart — until the session sets its own or the
+/// database's is reset.
+#[test]
+fn the_databases_statement_timeout_holds_where_the_session_set_none() {
+    let kv: Arc<dyn Kv> =
+        Arc::new(Database::open_in_memory(nucleus_kv::Options::in_memory()).unwrap());
+    let mut s = Session::new(Arc::clone(&kv));
+    s.execute(
+        "CREATE TABLE r (id INT PRIMARY KEY, v TEXT); \
+         INSERT INTO r SELECT i, 'v' || i FROM generate_series(1, 40000) i",
+    )
+    .unwrap();
+    // 1,500 × 40,000 pairs: far past 20 ms.
+    let long = "SELECT count(*) FROM r a, r b WHERE a.v < b.v AND a.id <= 1500";
+    let stopped = |s: &mut Session, sql: &str, what: &str| {
+        let started = std::time::Instant::now();
+        let e = s.execute(sql).map(|_| ()).unwrap_err();
+        assert_eq!(e.code, "57014", "{what}: {e:?}");
+        assert!(started.elapsed().as_millis() < 1500, "{what}: stopped late");
+    };
+    s.execute("ALTER DATABASE nucleus SET statement_timeout = '20ms'")
+        .unwrap();
+    stopped(&mut s, long, "autocommit");
+    let mut other = Session::new(Arc::clone(&kv));
+    stopped(&mut other, long, "another session");
+    other.execute("BEGIN").unwrap();
+    stopped(&mut other, long, "in a block");
+    other.execute("ROLLBACK").unwrap();
+    // The session's own setting first.
+    s.execute("SET statement_timeout = '1h'").unwrap();
+    assert_eq!(
+        count(
+            &mut s,
+            "SELECT count(*) FROM r a, r b WHERE a.id < b.id AND a.id <= 2"
+        ),
+        Value::Int(79_997)
+    );
+    s.execute("RESET statement_timeout").unwrap();
+    stopped(&mut s, long, "the session's reset");
+    s.execute("SET statement_timeout = 0; ALTER DATABASE nucleus RESET statement_timeout; RESET statement_timeout")
+        .unwrap();
+    assert_eq!(
+        count(
+            &mut s,
+            "SELECT count(*) FROM r a, r b WHERE a.id < b.id AND a.id <= 2"
+        ),
+        Value::Int(79_997)
+    );
+}

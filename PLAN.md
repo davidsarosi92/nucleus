@@ -19503,10 +19503,31 @@ killed, the driver killed, a node decommissioned and one lost for good
       is #37's); the transfers of `cluster_sql` 4.5 → 2.3 s.  *Checked*:
       a column added, a table dropped and made again through one server,
       seen at once through another whose session had cached them.
+      *Then* (measuring through the node leading the ranges and through
+      another, the bench now does both): each statement began a second
+      transaction — its budget read the database's settings
+      (`statement_timeout`, `work_mem`, …) in one of their own before the
+      statement's began — a timestamp and the epoch's round more.  The
+      budget now reads them through the statement's own transaction
+      (`budget::settle`, autocommit at the present; in a block, or before
+      the statement's transaction, through one of its own as before):
+      a point read 2.3 → 1.9 ms through another node, 5–6 → 3.5–4.5 ms
+      through the leading one.  That a command from the leader's own
+      node takes ~1.5 ms where one forwarded to it takes ~0.6 ms is the
+      leader's apply syncing before it answers (#35, at F2's end).
+      *Checked*: the database's `statement_timeout` holds where the
+      session set none — autocommit, another session, a block — until
+      the session sets its own or it is reset (`tests/budget.rs`).
     - **Q1** — range fragments: scan, filter, projection; the
       expressions' wire form; the evaluator hook; every range of a span
       at once, paged; intents, uncertainty and ranges moving mid-scan;
       the simulator's fragments.
+      *Begun* (2026-12-09): a scan's pages grow — 256 rows, then twice
+      the last, up to 16,384 rows or about 1 MiB (CockroachDB's row
+      fetcher grows its batches so): `count(*)` over 50,000 rows in six
+      ranges 472 → 265 ms; what is left is a round of consensus a page
+      (#37) and every row carried to the gateway, which the fragments
+      remove.
     - **Q2** — partial aggregation (`count`, `sum`, `min`, `max`, `avg`
       and the other decomposable ones, `GROUP BY` per range), top-N,
       limit and `DISTINCT` pushed down; merged on the gateway.

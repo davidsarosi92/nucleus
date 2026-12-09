@@ -155,8 +155,8 @@ fn load(c: &mut nucleus_client::Client, rows: i64) {
 }
 
 /// The big table's keys cut into [`PARTS`] ranges, at keys read through
-/// the cluster's store.
-fn cut(nodes: &[Arc<KvNode>]) {
+/// the cluster's store: which node leads the most of them.
+fn cut(nodes: &[Arc<KvNode>]) -> usize {
     let kv = ClusterKv::new(Arc::clone(&nodes[0])).unwrap();
     let t = kv.begin(TxnOptions::read_only()).unwrap();
     let keys: Vec<Vec<u8>> = t
@@ -196,8 +196,16 @@ fn cut(nodes: &[Arc<KvNode>]) {
         })
     });
     let d = directory();
-    let leaders: Vec<_> = d.ranges.iter().map(|r| r.leader).collect();
-    eprintln!("{} ranges, led by {leaders:?}", d.ranges.len());
+    let ids: Vec<_> = nodes.iter().map(|n| n.status().node).collect();
+    let led: Vec<Option<usize>> = d
+        .ranges
+        .iter()
+        .map(|r| r.leader.and_then(|l| ids.iter().position(|&i| i == l)))
+        .collect();
+    eprintln!("{} ranges, led by nodes {led:?}", d.ranges.len());
+    (0..nodes.len())
+        .max_by_key(|&i| led.iter().filter(|&&l| l == Some(i)).count())
+        .unwrap_or(0)
 }
 
 const QUERIES: [(&str, &str); 6] = [
@@ -246,6 +254,30 @@ fn run(c: &mut nucleus_client::Client, runs: usize) -> Vec<(Duration, String)> {
         .collect()
 }
 
+/// `NUCLEUS_DQ_PROFILE=<i>`: query `i` run over and over for 20 s on the
+/// cluster, before the measured runs and after them, for a profiler to
+/// watch.
+fn profile(c: &mut nucleus_client::Client, when: &str) {
+    let Some(i) = std::env::var("NUCLEUS_DQ_PROFILE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return;
+    };
+    eprintln!(
+        "profiling {:?} {when}: pid {}",
+        QUERIES[i].0,
+        std::process::id()
+    );
+    let start = Instant::now();
+    let mut n = 0u32;
+    while start.elapsed() < Duration::from_secs(20) {
+        c.rows(QUERIES[i].1, &[]).unwrap();
+        n += 1;
+    }
+    eprintln!("profiled {when}: {n} runs, {:?} each", start.elapsed() / n);
+}
+
 #[test]
 #[ignore = "a measurement: run with --ignored --nocapture"]
 fn what_a_query_costs_on_the_cluster() {
@@ -268,8 +300,28 @@ fn what_a_query_costs_on_the_cluster() {
     let s = Instant::now();
     load(&mut c, rows);
     eprintln!("cluster: {rows} rows loaded in {:?}", s.elapsed());
-    cut(&nodes);
+    // Through the node leading the ranges (no command forwarded), as one
+    // server is measured; a point read through another node besides.
+    let leader = cut(&nodes);
+    drop(c);
+    let mut c = client(ports[leader]);
+    profile(&mut c, "before");
     let spread = run(&mut c, 3);
+    profile(&mut c, "after");
+    let mut other = client(ports[(leader + 1) % ports.len()]);
+    let point = QUERIES
+        .iter()
+        .position(|(_, q)| q.contains("id = "))
+        .unwrap();
+    let forwarded: Vec<Duration> = (0..20)
+        .map(|_| {
+            let s = Instant::now();
+            other.rows(QUERIES[point].1, &[]).unwrap();
+            s.elapsed()
+        })
+        .collect();
+    let mut forwarded = forwarded[1..].to_vec();
+    forwarded.sort();
 
     eprintln!(
         "{:<40} {:>12} {:>12} {:>8}",
@@ -282,5 +334,11 @@ fn what_a_query_costs_on_the_cluster() {
             b.as_secs_f64() / a.as_secs_f64()
         );
     }
+    eprintln!(
+        "{:<40} {:>12} {:>12.2?}",
+        "  …through a node not leading its range",
+        "",
+        forwarded[forwarded.len() / 2]
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
