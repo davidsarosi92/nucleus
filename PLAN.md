@@ -19519,8 +19519,10 @@ killed, the driver killed, a node decommissioned and one lost for good
     ranges or more, every query of the bench and of TPC-H answers as
     one server does; a scan, filter or aggregate over the table costs
     one request a range, not a request per 256 rows, and gets faster
-    as ranges spread over nodes; a point read costs one round; the
-    simulator's fragments under faults keep every answer serializable.
+    as ranges spread over nodes; a point read costs a timestamp and one
+    round for its row (the catalog's epoch aside; a round a read is
+    #37's); the simulator's fragments under faults keep every answer
+    serializable.
 
 ### §M23 — Fault tolerance + testing ⬜
 
