@@ -796,3 +796,91 @@ fn a_lookup_joins_prefix_spans_go_to_the_ranges_at_once() {
     c.execute("ROLLBACK", &[]).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A lookup join through a secondary index (TPC-H's `orders` by
+/// `o_custkey`) reads a batch of left rows' index spans at once, then
+/// their rows at once — or none, where the entries hold the columns
+/// wanted (§M22): the same rows as the hashed join, with keys with no
+/// rows and several, the right side's own conditions, and a
+/// transaction's own writes among the entries and rows read.
+#[test]
+fn a_lookup_joins_index_spans_go_to_the_ranges_at_once() {
+    let root = temp("index-lookups");
+    let (nodes, ports) = servers(&root, "oracle");
+    let mut c = client(ports[0]);
+    run(
+        &mut c,
+        "CREATE TABLE orders (id INT PRIMARY KEY, cust INT, v INT, t TEXT)",
+    );
+    // Customer c has c % 4 orders (none for a multiple of four).
+    for from in (1..=6000).step_by(1000) {
+        run(
+            &mut c,
+            &format!(
+                "INSERT INTO orders SELECT c * 4 + n, c, (c * 7 + n) % 11, 'x' || n \
+                 FROM generate_series({from}, {}) c, generate_series(1, 3) n WHERE n <= c % 4",
+                from + 999
+            ),
+        );
+    }
+    run(&mut c, "CREATE INDEX orders_cust ON orders (cust)");
+    run(
+        &mut c,
+        "CREATE TABLE cust (id INT PRIMARY KEY, ref INT, w INT)",
+    );
+    run(
+        &mut c,
+        "INSERT INTO cust SELECT g, CASE WHEN g % 10 = 0 THEN g + 100000 ELSE g * 17 % 6000 + 1 END, \
+         g % 4 FROM generate_series(1, 50) g",
+    );
+    cut(&nodes, 3);
+    run(&mut c, "ANALYZE");
+    let same = |c: &mut nucleus_client::Client, sql: &str| {
+        let direct = sql.replace("{orders}", "orders");
+        let plan = format!("{:?}", c.rows(&format!("EXPLAIN {direct}"), &[]).unwrap());
+        assert!(
+            (plan.contains("Index Nested Loop") || plan.contains("or lookups"))
+                && plan.contains("orders_cust"),
+            "{direct}: {plan}"
+        );
+        let apart = sql.replace("{orders}", "(SELECT * FROM orders OFFSET 0)");
+        let x = c.rows(&direct, &[]).map_err(|e| e.to_string());
+        let y = c.rows(&apart, &[]).map_err(|e| e.to_string());
+        assert!(x.is_ok(), "{direct}: {x:?}");
+        assert_eq!(format!("{x:?}"), format!("{y:?}"), "{direct}");
+    };
+    let queries = [
+        // The rows' columns: each entry's row read.
+        "SELECT s.id, o.id, o.v, o.t FROM cust s JOIN {orders} o ON o.cust = s.ref ORDER BY s.id, o.id",
+        "SELECT s.id, o.v FROM cust s LEFT JOIN {orders} o ON o.cust = s.ref \
+         WHERE s.w = 1 ORDER BY s.id, o.v",
+        "SELECT count(*), sum(o.v) FROM cust s JOIN {orders} o ON o.cust = s.ref WHERE o.v > 3",
+        // The entries' columns alone: no row read.
+        "SELECT s.id, o.id FROM cust s JOIN {orders} o ON o.cust = s.ref ORDER BY s.id, o.id",
+        "SELECT s.id FROM cust s WHERE EXISTS (SELECT 1 FROM {orders} o WHERE o.cust = s.ref AND o.v < 5) \
+         ORDER BY s.id",
+        "SELECT s.id FROM cust s WHERE NOT EXISTS (SELECT 1 FROM {orders} o WHERE o.cust = s.ref) \
+         ORDER BY s.id",
+    ];
+    for sql in queries {
+        same(&mut c, sql);
+    }
+    // A transaction's own writes among the entries and rows read.
+    c.execute("BEGIN", &[]).unwrap();
+    c.execute("UPDATE orders SET v = 1000 WHERE cust = 18", &[])
+        .unwrap();
+    c.execute("UPDATE orders SET cust = 52 WHERE id = 35 * 4 + 2", &[])
+        .unwrap();
+    c.execute("DELETE FROM orders WHERE id = 69 * 4 + 1", &[])
+        .unwrap();
+    c.execute(
+        "INSERT INTO orders VALUES (900001, 52, 77, 'new'), (900002, 100010, 5, 'new')",
+        &[],
+    )
+    .unwrap();
+    for sql in queries {
+        same(&mut c, sql);
+    }
+    c.execute("ROLLBACK", &[]).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

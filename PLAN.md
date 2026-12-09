@@ -19658,18 +19658,32 @@ killed, the driver killed, a node decommissioned and one lost for good
       once (a mutant passing a locked span by caught on 3 of 12
       seeds).  TPC-H's Q3 1,240 → 50 ms, Q5 1,210 → 86 ms, the
       geometric mean 191 → 92 ms.
+      *And:* lookups through a secondary index read the batch's index
+      spans at once, then the columns wanted from the entries where
+      they hold them, else every entry's row with one `get_many` (two
+      rounds a batch, not two a row; a sealed table's as before); the
+      row executor's lookup joins — an adaptive hash join's lookups
+      among them — batch their left rows as the pipelines do (1,024 at
+      a time).  A batch's error is the pipeline's to redo a row at a
+      time, so a mutant failing the batch hides behind the redo: the
+      tests' mutants give wrong rows silently instead (a span's first
+      row dropped, the rows fetched in reverse), both caught.  TPC-H's
+      Q8 332 → 31 ms, Q20 287 → 24 ms, Q22 183 → 19 ms, Q12 333 →
+      137 ms, the geometric mean 92 → 70 ms.
     - **Q4** — measured: the bench and TPC-H on the cluster against one
       server; flows between nodes taken or not on those numbers.
       *Measured (2026-12-09).*  `bench/tpch_cluster.py` writes TPC-H's
       data, schema and queries for `dist_query_bench`'s
       `tpch_on_the_cluster`: every answer the same on one server and on
       three nodes (SF 0.01, seven ranges); the cluster 18–400× slower,
-      the geometric mean 1.46 against 92 ms (docs/benchmarks.md).  What
+      the geometric mean 1.46 against 92 ms, 70 after the batching below
+      (docs/benchmarks.md).  What
       costs: every read a round through the range's log on every
       replica, its whole result written there as the client's session's
       (#37 — a full scan of 232,000 keys grew the process by 600 MB);
       a statement's ranges asked one after another; lookups through a
-      secondary index and an adaptive join's lookups a row at a time.
+      secondary index and an adaptive join's lookups a row at a time
+      (batched since, Q3's *And*).
       Flows between nodes not taken: the gateway's requests, not the
       data moved, are the cost.  Found on the way and fixed: a commit
       given up asked for its own record once, so a leader elected

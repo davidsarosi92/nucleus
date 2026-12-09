@@ -2273,46 +2273,45 @@ dist_query_bench tpch -- --ignored --nocapture` (PLAN.md §M22 Q4): TPC-H's
 22 queries, on one server on disk and on three servers in one process on
 this machine (every range on all three, the keys cut into seven ranges),
 each after `ANALYZE`; the median of three warm runs, every answer the
-same on both.  The middle of three runs (their geometric means 91.7,
-91.7 and 95.8 ms):
+same on both.  The middle of three runs (their geometric means 59.4,
+70.3 and 76.3 ms):
 
 | query | one server | cluster | ratio |
 |---|---:|---:|---:|
-| Q1 | 2.37ms | 135.47ms | 57.1× |
-| Q2 | 887.38µs | 91.24ms | 102.8× |
-| Q3 | 2.29ms | 58.40ms | 25.5× |
-| Q4 | 1.14ms | 44.06ms | 38.7× |
-| Q5 | 2.36ms | 81.32ms | 34.5× |
-| Q6 | 1.06ms | 93.51ms | 88.2× |
-| Q7 | 2.07ms | 80.34ms | 38.9× |
-| Q8 | 1.31ms | 332.41ms | 254.5× |
-| Q9 | 4.90ms | 172.23ms | 35.2× |
-| Q10 | 2.37ms | 73.36ms | 31.0× |
-| Q11 | 1.02ms | 42.81ms | 41.8× |
-| Q12 | 1.81ms | 333.36ms | 184.2× |
-| Q13 | 1.64ms | 29.74ms | 18.2× |
-| Q14 | 2.55ms | 127.97ms | 50.1× |
-| Q15 | 1.41ms | 108.28ms | 76.9× |
-| Q16 | 1.38ms | 32.76ms | 23.7× |
-| Q17 | 303.88µs | 8.33ms | 27.4× |
-| Q18 | 3.19ms | 196.51ms | 61.5× |
-| Q19 | 438.71µs | 70.71ms | 161.2× |
-| Q20 | 730.42µs | 287.20ms | 393.2× |
-| Q21 | 2.75ms | 154.34ms | 56.2× |
-| Q22 | 713.00µs | 182.50ms | 256.0× |
+| Q1 | 2.37ms | 140.12ms | 59.0× |
+| Q2 | 829.12µs | 87.07ms | 105.0× |
+| Q3 | 2.21ms | 67.95ms | 30.8× |
+| Q4 | 1.07ms | 61.63ms | 57.4× |
+| Q5 | 2.30ms | 92.25ms | 40.0× |
+| Q6 | 1.05ms | 144.03ms | 136.8× |
+| Q7 | 2.01ms | 99.05ms | 49.3× |
+| Q8 | 1.23ms | 32.98ms | 26.9× |
+| Q9 | 4.50ms | 210.63ms | 46.8× |
+| Q10 | 2.16ms | 79.32ms | 36.8× |
+| Q11 | 831.67µs | 57.19ms | 68.8× |
+| Q12 | 1.76ms | 137.45ms | 77.9× |
+| Q13 | 1.64ms | 54.46ms | 33.2× |
+| Q14 | 1.48ms | 135.93ms | 92.1× |
+| Q15 | 1.40ms | 158.03ms | 113.2× |
+| Q16 | 1.54ms | 36.74ms | 23.8× |
+| Q17 | 293.33µs | 7.16ms | 24.4× |
+| Q18 | 3.52ms | 222.85ms | 63.3× |
+| Q19 | 505.79µs | 24.17ms | 47.8× |
+| Q20 | 694.04µs | 19.54ms | 28.1× |
+| Q21 | 2.66ms | 200.80ms | 75.6× |
+| Q22 | 691.54µs | 22.34ms | 32.3× |
 
-Geometric mean: one server 1.46 ms, the cluster 91.7 ms.
+Geometric mean: one server 1.39 ms, the cluster 70.3 ms.
 
-Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS 27.2 — nucleus 8c5e5c80+changes — 2026-12-09
+Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS 27.2 — nucleus 44991db7+changes — 2026-12-09
 
 A scan, filter or aggregate is a request a range (its fragment run
-there, §M22 Q1–Q2) and a lookup join's reads a request a range for a
-batch of rows (Q3); what is left is the cost of a request: every read
-goes through the range's Raft log and runs on every replica, its result
-written there as the client's session's (#37), and a statement's
-ranges are asked one after another.  Q8, Q12, Q20 and Q22 cost most:
-their lookups through a secondary index (Q8, Q20, Q22) and an adaptive
-join's lookups (Q12) still read a row at a time.
+there, §M22 Q1–Q2), and a lookup join's reads — by the key, a prefix of
+it or a secondary index — a request a range for a batch of rows (Q3);
+what is left is the cost of a request: every read goes through the
+range's Raft log and runs on every replica, its result written there as
+the client's session's (#37), and a statement's ranges are asked one
+after another.
 
 ## Embedded editions
 

@@ -2959,7 +2959,12 @@ read uncertainly is handled as a single read's is, and its keys asked
 again.  A thousand rows' lookups cost 31 ms on three nodes, not 776.
 A lookup by a prefix of the primary key (an order's lines) reads its
 batch's spans so (`KvTxn::scan_many`): each range one command reading
-its spans, every range's at once.
+its spans, every range's at once.  A lookup through a secondary index
+reads its batch's index spans so, then takes the columns wanted from the
+entries where they hold them, or reads every entry's row at once (a
+sealed table's lookups read as before: a destroyed row's entries are
+passed over).  The row executor's lookup joins, an adaptive hash join's
+lookups among them, batch their left rows as the pipelines do.
 
 **What the reader keeps** (§M22 Q2).  A `DISTINCT`, and a sort under a
 `LIMIT` (a top-N, the rows `OFFSET` skips counted), tell the scan below

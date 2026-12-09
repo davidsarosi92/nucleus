@@ -2984,11 +2984,61 @@ fn lookup_join<'a>(left: Rows<'a>, right: &'a Plan, spec: JoinSpec<'a>) -> Resul
             Box::new(each),
         )));
     }
+    // On a store whose reads go far (a cluster's ranges), a right side
+    // read by its key: a batch of left rows' rows read at once (§M22).
+    let batched = point
+        .as_ref()
+        .is_some_and(|p| p.reads_many() && spec.outer.is_none() && spec.ctx.txn.takes_fragments());
+    if batched && let Some(point) = point {
+        let mut left = left;
+        let mut ready: std::collections::VecDeque<Result<Row>> = std::collections::VecDeque::new();
+        let mut done = false;
+        return Ok(Box::new(std::iter::from_fn(move || {
+            loop {
+                if let Some(r) = ready.pop_front() {
+                    return Some(r);
+                }
+                if done {
+                    return None;
+                }
+                let mut batch = Vec::with_capacity(LOOKUP_BATCH);
+                let mut failed = None;
+                for l in left.by_ref().take(LOOKUP_BATCH) {
+                    match l {
+                        Ok(l) => batch.push(l),
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                done = batch.len() < LOOKUP_BATCH || failed.is_some();
+                let mut out = Vec::new();
+                let r = point.join_many(batch, &spec, &mut out, &mut |l, out| {
+                    for r in lookup_one(l, right, &spec, None) {
+                        out.push(r?);
+                    }
+                    Ok(())
+                });
+                ready.extend(out.into_iter().map(Ok));
+                if let Err(e) = r {
+                    ready.push_back(Err(e));
+                    done = true;
+                } else if let Some(e) = failed {
+                    ready.push_back(Err(e));
+                }
+            }
+        })));
+    }
     Ok(Box::new(left.flat_map(move |l| match l {
         Ok(l) => lookup_one(l, right, &spec, point.as_ref()),
         Err(e) => vec![Err(e)],
     })))
 }
+
+/// Left rows a lookup join reads its right rows for at once, on a store
+/// whose reads go far ([`lookup_join`]).
+const LOOKUP_BATCH: usize = 1024;
 
 /// Whether `plan` gives a recursive query's last round, as it is or
 /// through projections and filters: rows at hand, cheap to count before a
@@ -3284,7 +3334,86 @@ impl<'a> KeyLookup<'a> {
     /// ([`join_many`](Self::join_many)): by the whole primary key, or by
     /// a prefix of it.
     pub(crate) fn reads_many(&self) -> bool {
-        self.index.is_none()
+        // (A sealed row whose key is destroyed has entries without it:
+        // read as the scan reads them.)
+        self.index.is_none() || self.table.storage != crate::sealed::SEALED
+    }
+
+    /// The rows of each of `fetch`'s spans of secondary index `i`, read at
+    /// once: the spans' entries in one round ([`KvTxn::scan_many`]), then
+    /// the columns wanted from the entries where they hold them
+    /// ([`FromEntries`]), else every entry's row in one more
+    /// ([`get_many`](crate::storage::TableStorage::get_many)).
+    fn index_spans(
+        &self,
+        i: usize,
+        fetch: &[Vec<u8>],
+        ctx: &Ctx,
+        wanted: Option<&[bool]>,
+        labels: &mut crate::enums::Labels,
+    ) -> Result<Vec<Vec<Row>>> {
+        let spans = fetch
+            .iter()
+            .map(|k| prefix_end(k).map(|e| (k.clone(), e)))
+            .collect::<Option<Vec<_>>>();
+        let Some(spans) = spans else {
+            return fetch
+                .iter()
+                .map(|k| {
+                    scan_range(self.table, k.clone(), prefix_end(k), Some(i), ctx, wanted)?
+                        .map(|r| r.map(|(_, row)| row))
+                        .collect()
+                })
+                .collect();
+        };
+        let refs: Vec<(&[u8], &[u8])> = spans
+            .iter()
+            .map(|(a, b)| (a.as_slice(), b.as_slice()))
+            .collect();
+        let mut entries = Vec::with_capacity(spans.len());
+        ctx.txn.scan_many(&refs, &mut entries)?;
+        let all;
+        let w = match wanted {
+            Some(w) => w,
+            None => {
+                all = vec![true; self.table.columns.len()];
+                &all
+            }
+        };
+        if let Some(f) = FromEntries::of(self.table, &self.table.indexes[i], w) {
+            return entries
+                .iter()
+                .map(|span| {
+                    span.iter()
+                        .map(|(e, pk)| f.row(self.table, e, pk))
+                        .collect()
+                })
+                .collect();
+        }
+        let base = self.table.index_prefix(0);
+        let keys: Vec<Vec<u8>> = entries
+            .iter()
+            .flatten()
+            .map(|(_, pk)| [base.as_slice(), pk].concat())
+            .collect();
+        let mut rows = Vec::with_capacity(keys.len());
+        if !keys.is_empty() {
+            self.storage
+                .get_many(ctx.txn, self.table, &keys, wanted, labels, &mut rows)?;
+        }
+        let mut rows = rows.into_iter();
+        entries
+            .iter()
+            .map(|span| {
+                span.iter()
+                    .map(|_| {
+                        rows.next()
+                            .flatten()
+                            .ok_or_else(|| Error::internal("index entry without its row"))
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// [`join`](Self::join) for many left rows, a right side read by its
@@ -3330,6 +3459,8 @@ impl<'a> KeyLookup<'a> {
                     &mut rows,
                 )?;
                 found.extend(rows.into_iter().map(|r| r.into_iter().collect()));
+            } else if let Some(i) = self.index {
+                found = self.index_spans(i, &fetch, ctx, wanted, &mut labels)?;
             } else {
                 let spans = fetch
                     .iter()
