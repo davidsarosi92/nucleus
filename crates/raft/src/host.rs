@@ -310,6 +310,12 @@ impl Host {
         self.halt();
     }
 
+    /// Told to stop where others still hold it: its thread ends after its
+    /// round (joined when it is dropped), and calls after that fail.
+    pub fn stop_shared(&self) {
+        let _ = self.tx.send(Input::Stop);
+    }
+
     fn halt(&mut self) {
         let _ = self.tx.send(Input::Stop);
         if let Some(t) = self.thread.take() {

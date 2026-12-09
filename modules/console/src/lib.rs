@@ -235,7 +235,11 @@ impl Ctx<'_> {
             (self.tls || loopback)
                 && nucleus_server::directory_accepts(config, user, password).unwrap_or(false)
         } else {
-            config.accepts(&**kv, user, password)
+            match config.accepts(&**kv, user, password) {
+                Ok(b) => b,
+                // Not checked (the catalog could not be read): told as it is.
+                Err(e) => return Reply::sql_error(503, &e),
+            }
         };
         let method = if !config.auth.wants_password() {
             "trust"

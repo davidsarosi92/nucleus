@@ -20786,3 +20786,18 @@ fails part-way left recoverable.
   #37.  The performance issues deferred to "F2's end" (#35, #36, #37,
   and the older #19–#21) are kept for **F3's end** instead: F2 had
   ended with §M17.5 (2026-12-04) — the owner's correction.
+- **2026-12-09** — CI after §M22 (3b2ccf1): the cluster SQL tests, three
+  of them before §M22 and eleven after, ran their clusters at once and
+  kept every finished one running (a node's Raft round every 10 ms):
+  transactions out of time on every slow runner, and i686 out of address
+  space.  They now run one cluster at a time and stop its nodes when the
+  test ends (`KvNode::stop`).  Found with it: a login the server could
+  not check (its roles unread: the cluster out of time) was told as a
+  wrong password (`28P01`), counted by the throttle and audited as
+  refused, on every front end — the authenticator's read errors are now
+  the login's error.  And a call forwarded to a node just killed waited
+  for the client's 10 s connect (a port with no listener takes ~2 s to
+  refuse on Windows: a writer of the five-node test paused 5.09 s past
+  its 5 s bound): forwards connect within 1 s and skip a node they could
+  not reach for 500 ms.  gh #33's second part (a replica past the fork)
+  came back once on i686: reopened.

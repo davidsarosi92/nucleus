@@ -991,7 +991,11 @@ fn login(
     }
     let mut identity = None;
     let mut method = "trust";
-    if crate::certificate_login(config, &**kv, tls, &user) {
+    let by_certificate = match crate::certificate_login(config, &**kv, tls, &user) {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(unchecked(e))),
+    };
+    if by_certificate {
         log("login", &format!("{user} by its client certificate"));
         method = "certificate";
     } else if config.auth.wants_password() {
@@ -1024,8 +1028,12 @@ fn login(
             {
                 return Ok(Err(refused(kv, config, &user, peer, tls, method, "ncp")));
             }
-        } else if !config.accepts(&**kv, &user, &password) {
-            return Ok(Err(refused(kv, config, &user, peer, tls, method, "ncp")));
+        } else {
+            match config.accepts(&**kv, &user, &password) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Err(refused(kv, config, &user, peer, tls, method, "ncp"))),
+                Err(e) => return Ok(Err(unchecked(e))),
+            }
         }
     }
     Ok(admitted(
@@ -1046,6 +1054,17 @@ fn context(
         front_end: front_end.into(),
         auth_method: method.into(),
         tls: tls.is_some(),
+    }
+}
+
+/// A login that could not be checked (the catalog could not be read): the
+/// error as it is — not a refusal, so not counted against the user (found
+/// by CI: a cluster out of time told a client its password was wrong).
+fn unchecked(e: nucleus_sql::Error) -> Error {
+    Error {
+        code: e.code,
+        message: e.message,
+        hint: e.hint,
     }
 }
 
@@ -1266,7 +1285,7 @@ fn login_once(
                 }
             }
         }
-        _ if crate::certificate_login(config, &**kv, tls, &user) => {
+        _ if crate::certificate_login(config, &**kv, tls, &user).map_err(unchecked)? => {
             log("login", &format!("{user} by its client certificate"));
             method = "certificate";
         }
@@ -1288,7 +1307,7 @@ fn login_once(
             let accepted = if crate::directory_user(config, &**kv, &user) {
                 tls.is_some() && crate::directory_accepts(config, &user, &password).unwrap_or(false)
             } else {
-                config.accepts(&**kv, &user, &password)
+                config.accepts(&**kv, &user, &password).map_err(unchecked)?
             };
             if !accepted {
                 return Err(refused(kv, config, &user, peer, tls, method, &front_end));
@@ -1342,7 +1361,10 @@ fn exchange(
     user: &str,
     tls: Option<&crate::TlsInfo>,
 ) -> io::Result<Result<Proved, Error>> {
-    let mut server = crate::scram_server(config, kv, user);
+    let mut server = match crate::scram_server(config, kv, user) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(unchecked(e))),
+    };
     let directory = crate::directory_user(config, kv, user);
     let mut mechanisms = if directory {
         if tls.is_none() {

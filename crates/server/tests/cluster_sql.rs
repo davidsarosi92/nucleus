@@ -46,10 +46,39 @@ fn wait(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A test's three nodes: one test's at a time in the process (a cluster
+/// is three nodes' Raft rounds every tick; eleven at once outran CI's few
+/// cores), stopped when the test ends.
+struct Nodes {
+    nodes: Vec<Arc<KvNode>>,
+    _one: std::sync::MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for Nodes {
+    type Target = Vec<Arc<KvNode>>;
+    fn deref(&self) -> &Vec<Arc<KvNode>> {
+        &self.nodes
+    }
+}
+
+impl Drop for Nodes {
+    fn drop(&mut self) {
+        for n in &self.nodes {
+            n.stop();
+        }
+    }
+}
+
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Three servers of one cluster, timestamps from `source`, each serving
 /// SQL on the cluster's ranges on a port of its own (the ports given);
 /// every range on all three.
-fn servers(root: &std::path::Path, source: &str) -> (Vec<Arc<KvNode>>, Vec<u16>) {
+fn servers(root: &std::path::Path, source: &str) -> (Nodes, Vec<u16>) {
+    let one = one_at_a_time();
     let listeners: Vec<TcpListener> = (0..3)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -97,6 +126,7 @@ fn servers(root: &std::path::Path, source: &str) -> (Vec<Arc<KvNode>>, Vec<u16>)
         };
         std::thread::spawn(move || nucleus_server::serve(sql, kv, config));
     }
+    let nodes = Nodes { nodes, _one: one };
     wait("every range on all three", || {
         nodes.iter().all(|n| {
             n.status()
@@ -883,4 +913,38 @@ fn a_lookup_joins_index_spans_go_to_the_ranges_at_once() {
     }
     c.execute("ROLLBACK", &[]).unwrap();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A login the server cannot check — the catalog's roles out of reach,
+/// the cluster's nodes stopped — fails with why, not as a wrong password
+/// (which the throttle would count against the user and the audit record
+/// as refused): found by CI, where a cluster out of time told a client
+/// its password was wrong.
+#[test]
+fn a_login_that_cannot_be_checked_is_not_refused() {
+    let root = temp("unchecked");
+    let (nodes, ports) = servers(&root, "oracle");
+    // Logged in once while the cluster runs: the password is right.
+    drop(client(ports[0]));
+    for n in nodes.iter() {
+        n.stop();
+    }
+    let started = Instant::now();
+    let Err(e) = nucleus_client::Client::connect(nucleus_client::Config {
+        host: "127.0.0.1".into(),
+        port: ports[1],
+        password: Some("nucleus".into()),
+        read_timeout: Some(Duration::from_secs(60)),
+        ..Default::default()
+    }) else {
+        panic!("a login without the catalog");
+    };
+    let text = e.to_string();
+    assert!(!text.contains("28P01"), "{text}");
+    assert!(!text.contains("password authentication failed"), "{text}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
 }

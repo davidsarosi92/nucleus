@@ -10523,7 +10523,10 @@ verifier given as such, from a dump, is not checked); one set without
 client address, an answer waits a quarter second, doubling up to four;
 after `login_lock_failures` the role is locked for `login_lock_time` —
 even its password is refused (`28000`); a success clears the count;
-unknown names count alike; the counts are the server's memory.
+unknown names count alike; the counts are the server's memory.  A
+login the server cannot check — the roles unread, a cluster's ranges out
+of reach — fails with that error (`58030` on a cluster), on every front
+end: not a wrong password, not counted, not audited as refused.
 *Connection limits*: a role's `CONNECTION LIMIT` (administrators aside)
 and the server's `--max-connections` (`Config::max_connections`) — past
 either, `53300`.  *Statement budgets* (`budget.rs`): `SET

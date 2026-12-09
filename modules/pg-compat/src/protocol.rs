@@ -241,12 +241,9 @@ fn numeric_from_binary(b: &[u8]) -> Option<Decimal> {
 fn sasl(
     input: &mut impl Read,
     out: &mut impl Write,
-    kv: &dyn Kv,
-    config: &Config,
-    user: &str,
+    mut server: nucleus_server::ScramServer,
     binding: Option<&[u8]>,
 ) -> io::Result<bool> {
-    let mut server = nucleus_server::scram_server(config, kv, user);
     let mut offer = Msg::new(b'R').i32(10);
     if let Some(b) = binding {
         server = server.with_channel_binding(b.to_vec());
@@ -546,7 +543,11 @@ fn serve(
         out.flush()?;
         return Ok(());
     }
-    let by_certificate = nucleus_server::certificate_login(config, &*kv, tls_info.as_ref(), &user);
+    let by_certificate =
+        match nucleus_server::certificate_login(config, &*kv, tls_info.as_ref(), &user) {
+            Ok(b) => b,
+            Err(e) => return unchecked(&mut out, e),
+        };
     if config.auth.wants_password()
         && !by_certificate
         && tls_info.is_none()
@@ -578,12 +579,14 @@ fn serve(
             tag == b'p' && nucleus_server::directory_accepts(config, &user, &given).unwrap_or(false)
         }
     } else {
+        let server = match nucleus_server::scram_server(config, &*kv, &user) {
+            Ok(s) => s,
+            Err(e) => return unchecked(&mut out, e),
+        };
         sasl(
             &mut input,
             &mut out,
-            &*kv,
-            config,
-            &user,
+            server,
             tls_info.as_ref().and_then(|t| t.channel_binding.as_deref()),
         )?
     };
@@ -736,6 +739,20 @@ fn read_message<R: Read + ?Sized>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
     let mut body = vec![0u8; len as usize - 4];
     r.read_exact(&mut body)?;
     Ok((tag[0], body))
+}
+
+/// A login that could not be checked (the catalog could not be read): the
+/// error as it is — not a refusal, so not counted against the user.
+fn unchecked(out: &mut impl Write, e: nucleus_sql::ext::Error) -> io::Result<()> {
+    send_error(
+        out,
+        &Error {
+            code: e.code,
+            message: e.message,
+            hint: e.hint,
+        },
+    )?;
+    out.flush()
 }
 
 fn send_error(out: &mut impl Write, e: &Error) -> io::Result<()> {

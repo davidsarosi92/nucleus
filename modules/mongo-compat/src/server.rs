@@ -615,7 +615,9 @@ impl Conn<'_> {
                 ),
             ));
         }
-        let mut server = nucleus_server::scram_server(self.config, &*self.kv, &user);
+        // Not checked (the catalog could not be read): told as it is.
+        let mut server = nucleus_server::scram_server(self.config, &*self.kv, &user)
+            .map_err(|e| from_sql(&e))?;
         let skip = bson::get(cmd, "options")
             .and_then(B::as_doc)
             .and_then(|o| bson::get(o, "skipEmptyExchange"))

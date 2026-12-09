@@ -67,20 +67,27 @@ pub trait Authenticator: Send + Sync + std::fmt::Debug {
     fn wants_password(&self) -> bool;
 
     /// Whether `user` with `password` may log in to the database `kv` (a
-    /// password sent in clear: `ncp` versions before 4).
-    fn accepts(&self, kv: &dyn Kv, user: &str, password: &str) -> bool;
+    /// password sent in clear: `ncp` versions before 4).  An error: it
+    /// could not tell (the catalog could not be read) — no refusal, so
+    /// not counted against the user.
+    fn accepts(&self, kv: &dyn Kv, user: &str, password: &str) -> nucleus_sql::Result<bool>;
 
     /// The SCRAM-SHA-256 verifier `user` logs in to `kv` with (`None`: it
-    /// may not — an unknown user, no password, no `LOGIN`, expired).
-    fn verifier(&self, _kv: &dyn Kv, _user: &str) -> Option<nucleus_crypto::ScramVerifier> {
-        None
+    /// may not — an unknown user, no password, no `LOGIN`, expired; an
+    /// error: it could not tell).
+    fn verifier(
+        &self,
+        _kv: &dyn Kv,
+        _user: &str,
+    ) -> nucleus_sql::Result<Option<nucleus_crypto::ScramVerifier>> {
+        Ok(None)
     }
 
     /// Whether `user` — the common name of a client certificate the TLS
     /// handshake verified, the same name the client logs in as — may log in
-    /// without a password (mutual TLS).
-    fn accepts_certificate(&self, _kv: &dyn Kv, _user: &str) -> bool {
-        false
+    /// without a password (mutual TLS); an error: it could not tell.
+    fn accepts_certificate(&self, _kv: &dyn Kv, _user: &str) -> nucleus_sql::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -183,10 +190,15 @@ pub fn room_for(
 }
 
 /// Whether a client logs in by its certificate: TLS verified one naming
-/// `user`, and the authenticator admits that.
-pub fn certificate_login(config: &Config, kv: &dyn Kv, tls: Option<&TlsInfo>, user: &str) -> bool {
-    tls.and_then(|t| t.client_name.as_deref()) == Some(user)
-        && config.auth.accepts_certificate(kv, user)
+/// `user`, and the authenticator admits that (an error: it could not tell).
+pub fn certificate_login(
+    config: &Config,
+    kv: &dyn Kv,
+    tls: Option<&TlsInfo>,
+    user: &str,
+) -> nucleus_sql::Result<bool> {
+    Ok(tls.and_then(|t| t.client_name.as_deref()) == Some(user)
+        && config.auth.accepts_certificate(kv, user)?)
 }
 
 /// A stand-in salt for `user`, stable while the process runs and not
@@ -206,13 +218,14 @@ pub fn fake_salt(kv: &dyn Kv, user: &str) -> Vec<u8> {
 /// the verifier `config`'s authenticator gives — or, for a user that may
 /// not log in, a stand-in exchange that ends in a refusal and looks like a
 /// real one until then.  Front ends carry its messages in their own
-/// framing (`ncp` version 4, PostgreSQL's SASL).
-pub fn scram_server(config: &Config, kv: &dyn Kv, user: &str) -> ScramServer {
-    ScramServer::new(
-        config.auth.verifier(kv, user),
+/// framing (`ncp` version 4, PostgreSQL's SASL).  An error: the verifier
+/// could not be read (told to the client as it is — not a refusal).
+pub fn scram_server(config: &Config, kv: &dyn Kv, user: &str) -> nucleus_sql::Result<ScramServer> {
+    Ok(ScramServer::new(
+        config.auth.verifier(kv, user)?,
         &fake_salt(kv, user),
         &scram_nonce(kv),
-    )
+    ))
 }
 
 /// A random SCRAM nonce: printable, without commas.
@@ -243,34 +256,32 @@ impl Authenticator for Password {
     fn wants_password(&self) -> bool {
         true
     }
-    fn accepts(&self, kv: &dyn Kv, user: &str, password: &str) -> bool {
-        let check = || -> nucleus_sql::Result<bool> {
-            let txn = kv.begin(nucleus_kv::TxnOptions::read_only())?;
-            if let Some(v) = token_verifier(kv, &*txn, user)? {
-                return Ok(v.is_some_and(|v| v.matches(password)));
-            }
-            if nucleus_sql::roles::unclaimed(&*txn)? {
-                return Ok(user == self.user && password == self.password);
-            }
-            let now = nucleus_sql::datetime::from_system(kv.wall_clock());
-            Ok(nucleus_sql::roles::authenticate(&*txn, user, password, now)?.is_ok())
-        };
-        check().unwrap_or(false)
-    }
-    fn accepts_certificate(&self, kv: &dyn Kv, user: &str) -> bool {
-        if user.starts_with(nucleus_sql::tokens::PREFIX) {
-            return false;
+    fn accepts(&self, kv: &dyn Kv, user: &str, password: &str) -> nucleus_sql::Result<bool> {
+        let txn = kv.begin(nucleus_kv::TxnOptions::read_only())?;
+        if let Some(v) = token_verifier(kv, &*txn, user)? {
+            return Ok(v.is_some_and(|v| v.matches(password)));
         }
-        let check = || -> nucleus_sql::Result<bool> {
-            let txn = kv.begin(nucleus_kv::TxnOptions::read_only())?;
-            if nucleus_sql::roles::unclaimed(&*txn)? {
-                return Ok(user == self.user);
-            }
-            Ok(nucleus_sql::roles::get(&*txn, user)?.is_some_and(|r| r.login))
-        };
-        check().unwrap_or(false)
+        if nucleus_sql::roles::unclaimed(&*txn)? {
+            return Ok(user == self.user && password == self.password);
+        }
+        let now = nucleus_sql::datetime::from_system(kv.wall_clock());
+        Ok(nucleus_sql::roles::authenticate(&*txn, user, password, now)?.is_ok())
     }
-    fn verifier(&self, kv: &dyn Kv, user: &str) -> Option<nucleus_crypto::ScramVerifier> {
+    fn accepts_certificate(&self, kv: &dyn Kv, user: &str) -> nucleus_sql::Result<bool> {
+        if user.starts_with(nucleus_sql::tokens::PREFIX) {
+            return Ok(false);
+        }
+        let txn = kv.begin(nucleus_kv::TxnOptions::read_only())?;
+        if nucleus_sql::roles::unclaimed(&*txn)? {
+            return Ok(user == self.user);
+        }
+        Ok(nucleus_sql::roles::get(&*txn, user)?.is_some_and(|r| r.login))
+    }
+    fn verifier(
+        &self,
+        kv: &dyn Kv,
+        user: &str,
+    ) -> nucleus_sql::Result<Option<nucleus_crypto::ScramVerifier>> {
         let find = || -> nucleus_sql::Result<Option<nucleus_crypto::ScramVerifier>> {
             let txn = kv.begin(nucleus_kv::TxnOptions::read_only())?;
             if let Some(v) = token_verifier(kv, &*txn, user)? {
@@ -300,7 +311,7 @@ impl Authenticator for Password {
                 .as_deref()
                 .and_then(nucleus_crypto::ScramVerifier::parse))
         };
-        find().ok().flatten()
+        find()
     }
 }
 
@@ -332,8 +343,8 @@ impl Authenticator for Trust {
     fn wants_password(&self) -> bool {
         false
     }
-    fn accepts(&self, _: &dyn Kv, _: &str, _: &str) -> bool {
-        true
+    fn accepts(&self, _: &dyn Kv, _: &str, _: &str) -> nucleus_sql::Result<bool> {
+        Ok(true)
     }
 }
 
@@ -440,8 +451,9 @@ impl Config {
         self
     }
 
-    /// Whether `user` / `password` may log in to `kv`.
-    pub fn accepts(&self, kv: &dyn Kv, user: &str, password: &str) -> bool {
+    /// Whether `user` / `password` may log in to `kv` (an error: it could
+    /// not tell — see [`Authenticator::accepts`]).
+    pub fn accepts(&self, kv: &dyn Kv, user: &str, password: &str) -> nucleus_sql::Result<bool> {
         self.auth.accepts(kv, user, password)
     }
 }

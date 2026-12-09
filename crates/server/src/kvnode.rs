@@ -275,6 +275,10 @@ pub struct KvNode {
     peer: nucleus_client::Config,
     /// Connections for calls forwarded, by address.
     pool: Mutex<BTreeMap<String, Vec<nucleus_client::Client>>>,
+    /// Addresses a forward could not connect to lately, and when: not
+    /// tried again for [`UNREACHED_FOR`] (a node just killed stays the
+    /// leader its peers know until they elect another).
+    unreached: Mutex<BTreeMap<String, Instant>>,
     call_timeout: Duration,
     /// A tick of its clock.
     tick: Duration,
@@ -330,6 +334,7 @@ impl KvNode {
             id,
             peer: config.peer,
             pool: Mutex::new(BTreeMap::new()),
+            unreached: Mutex::new(BTreeMap::new()),
             call_timeout,
             tick: config.tick,
         });
@@ -354,6 +359,13 @@ impl KvNode {
     /// What it is now.
     pub fn status(&self) -> host::Status {
         self.host.status()
+    }
+
+    /// Stopped: it runs Raft no more and its calls fail, while those who
+    /// hold it (its front ends' threads) may still ask it.  For a process
+    /// that runs nodes and goes on without them (tests).
+    pub fn stop(&self) {
+        self.host.stop_shared();
     }
 
     /// A request to the driver, if it runs here: whether it was taken.
@@ -456,15 +468,34 @@ impl KvNode {
         let mut client = match pooled {
             Some(c) => c,
             None => {
+                if lock(&self.unreached)
+                    .get(address)
+                    .is_some_and(|at| at.elapsed() < UNREACHED_FOR)
+                {
+                    return Err(Sent::No);
+                }
                 let (host, port) = split_address(address).ok_or(Sent::No)?;
                 let config = nucleus_client::Config {
                     host,
                     port,
                     client_name: "nucleus node".into(),
+                    // A node's peers answer at once or are gone (a port
+                    // with no listener takes about 2 s to refuse on
+                    // Windows: found by CI, a writer paused 5 s).
+                    connect_timeout: FORWARD_CONNECT,
                     read_timeout: Some(4 * self.call_timeout),
                     ..self.peer.clone()
                 };
-                nucleus_client::Client::connect(config).map_err(|_| Sent::No)?
+                match nucleus_client::Client::connect(config) {
+                    Ok(c) => {
+                        lock(&self.unreached).remove(address);
+                        c
+                    }
+                    Err(_) => {
+                        lock(&self.unreached).insert(address.to_string(), Instant::now());
+                        return Err(Sent::No);
+                    }
+                }
             }
         };
         match client.kv(op, hops) {
@@ -481,6 +512,12 @@ impl KvNode {
         }
     }
 }
+
+/// How long a forward waits to connect to another node.
+const FORWARD_CONNECT: Duration = Duration::from_secs(1);
+
+/// How long an address a forward could not connect to is not tried again.
+const UNREACHED_FOR: Duration = Duration::from_millis(500);
 
 /// About the most bytes an answer narrowed by a fragment carries: cut
 /// there, the scan goes on after its last row.

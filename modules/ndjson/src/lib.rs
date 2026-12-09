@@ -166,7 +166,10 @@ impl Conn<'_> {
         let accepted = if nucleus_server::directory_user(config, &**kv, user) {
             nucleus_server::directory_accepts(config, user, password).unwrap_or(false)
         } else {
-            config.accepts(&**kv, user, password)
+            // Not checked (the catalog could not be read): told as it is.
+            config
+                .accepts(&**kv, user, password)
+                .map_err(|e| error_line(e.code, &e.message, ""))?
         };
         if !accepted {
             config.throttle.failed(&**kv, user, self.peer);
