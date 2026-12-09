@@ -139,7 +139,8 @@ pub struct Done {
 /// What a client asks of the simulation.
 #[derive(Debug)]
 enum Want {
-    Call(TxnOp),
+    /// Commands at once, each on its own lane.
+    Calls(Vec<TxnOp>),
     Time,
     Sleep(Micros),
 }
@@ -147,7 +148,7 @@ enum Want {
 /// The simulation's answer.
 #[derive(Debug)]
 enum Got {
-    Out(Result<TxnOut, Fault>),
+    Outs(Vec<Result<TxnOut, Fault>>),
     Time(Hybrid),
     Woke,
 }
@@ -166,6 +167,8 @@ struct Port {
     highest: Hybrid,
     done: Vec<Done>,
     id: u64,
+    /// One in this many parallel commits' coordinators dies (0: none).
+    die: u64,
 }
 
 /// A wait on the simulation's answer to `want`.
@@ -206,10 +209,26 @@ impl SimTransport {
 
 impl Transport for SimTransport {
     async fn call(&self, op: TxnOp) -> Result<TxnOut, Fault> {
-        match self.ask(Want::Call(op)).await {
-            Got::Out(r) => r,
+        match self.ask(Want::Calls(vec![op])).await {
+            Got::Outs(mut r) if r.len() == 1 => r.remove(0),
             _ => Err(Fault::Unavailable),
         }
+    }
+
+    async fn call_all(&self, ops: Vec<TxnOp>) -> Vec<Result<TxnOut, Fault>> {
+        let n = ops.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        match self.ask(Want::Calls(ops)).await {
+            Got::Outs(r) if r.len() == n => r,
+            _ => vec![Err(Fault::Unavailable); n],
+        }
+    }
+
+    fn die(&self) -> bool {
+        let p = self.0.borrow();
+        p.die > 0 && p.rng.below(p.die) == 0
     }
 
     async fn timestamp(&self) -> Result<Hybrid, Fault> {
@@ -289,7 +308,7 @@ enum Plan {
 }
 
 /// `plan` run in `txn`: what it saw.
-async fn run(txn: &mut Txn<'_, SimTransport>, plan: &[Plan]) -> Result<Vec<Mop>, Error> {
+async fn run(txn: &mut Txn<&SimTransport>, plan: &[Plan]) -> Result<Vec<Mop>, Error> {
     let mut mops = Vec::new();
     for p in plan {
         match *p {
@@ -305,7 +324,7 @@ async fn run(txn: &mut Txn<'_, SimTransport>, plan: &[Plan]) -> Result<Vec<Mop>,
                 mops.push(Mop::Read(k, l));
             }
             Plan::Scan(a, b) => {
-                let rows = txn
+                let (rows, _) = txn
                     .scan(&crate::range::key(a), Some(&crate::range::key(b)), 10_000)
                     .await?;
                 let got: Vec<(u64, Vec<u64>)> = rows
@@ -342,6 +361,7 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
         let mut rank = None;
         let mut attempts = 0;
         let mut retried = Vec::new();
+        let mut rest = None;
         let (ended, mops) = loop {
             attempts += 1;
             let mut txn = match Txn::begin(&t, rank).await {
@@ -351,11 +371,15 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
             rank = Some(txn.rank());
             let r = run(&mut txn, &plan).await;
             let r = match r {
-                Ok(mops) => txn.commit().await.map(|ts| (ts, mops)),
+                Ok(mops) => txn.commit().await.map(|c| (c, mops)),
                 Err(e) => Err(e),
             };
             match r {
-                Ok((ts, mops)) => break (Ended::Committed(ts), mops),
+                Ok((c, mops)) => {
+                    let ts = c.ts;
+                    rest = Some(c);
+                    break (Ended::Committed(ts), mops);
+                }
                 Err(Error::Retry(why)) if attempts < ATTEMPTS => retried.push(why),
                 Err(Error::Ambiguous) => break (Ended::Unknown, Vec::new()),
                 Err(e) => break (Ended::Failed(e.to_string()), Vec::new()),
@@ -371,19 +395,32 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
                 })
                 .collect(),
         };
-        let mut p = t.0.borrow_mut();
-        let ret = p.now;
-        p.done.push(Done {
-            client: id,
-            call,
-            ret,
-            ended,
-            mops,
-            attempts,
-            retried,
-        });
+        {
+            let mut p = t.0.borrow_mut();
+            let ret = p.now;
+            p.done.push(Done {
+                client: id,
+                call,
+                ret,
+                ended,
+                mops,
+                attempts,
+                retried,
+            });
+        }
+        // After the answer: the commit's rest done — or not, its
+        // coordinator dying (the record recovered by whoever meets it).
+        if let Some(c) = rest
+            && !t.die()
+        {
+            c.finish(&t).await;
+        }
     }
 }
+
+/// A client's lane's client id: commands at once go on lanes of their
+/// own — each its own session, its own numbering.
+const LANE: u64 = 1 << 32;
 
 /// A command out.
 #[derive(Debug)]
@@ -398,11 +435,14 @@ struct Out {
 /// A transactional client.
 struct TxnClient {
     id: u64,
-    seq: u64,
+    /// Each lane's last command's number.
+    seqs: Vec<u64>,
     target: BTreeMap<GroupId, NodeId>,
     port: Rc<RefCell<Port>>,
     task: Pin<Box<dyn Future<Output = ()>>>,
-    out: Option<Out>,
+    /// Each lane's command out, and its result once in.
+    outs: Vec<Option<Out>>,
+    results: Vec<Option<Result<TxnOut, Fault>>>,
     /// It waits for a timestamp.
     need_time: bool,
     /// A request for a timestamp out: its id, the node asked, since when.
@@ -416,7 +456,7 @@ impl std::fmt::Debug for TxnClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TxnClient")
             .field("id", &self.id)
-            .field("out", &self.out)
+            .field("outs", &self.outs)
             .field("ask", &self.ask)
             .field("sleep", &self.sleep)
             .finish()
@@ -433,6 +473,8 @@ pub(super) struct Work {
     history: Vec<Done>,
     /// No new transaction begins (the run drains).
     pub(super) draining: bool,
+    /// One in this many parallel commits' coordinators dies (0: none).
+    die: u64,
 }
 
 impl Cluster {
@@ -459,6 +501,7 @@ impl Cluster {
                 highest: Hybrid::ZERO,
                 done: Vec::new(),
                 id,
+                die: self.txns.die,
             }));
             let task = Box::pin(client(
                 SimTransport(port.clone()),
@@ -468,17 +511,26 @@ impl Cluster {
             ));
             self.txns.clients.push(TxnClient {
                 id,
-                seq: 0,
+                seqs: Vec::new(),
                 target: BTreeMap::new(),
                 port,
                 task,
-                out: None,
+                outs: Vec::new(),
+                results: Vec::new(),
                 need_time: false,
                 ask: None,
                 sleep: None,
                 ready: true,
             });
         }
+    }
+
+    /// One in `n` of the clients started after this dies in its parallel
+    /// commits (§M21 T6): half with a write unsent (its record recovered
+    /// as aborted by whoever meets an intent), half after its answer,
+    /// not finishing (recovered as committed).  0: none.
+    pub fn txn_coordinators_die(&mut self, n: u64) {
+        self.txns.die = n;
     }
 
     /// Its transactional clients.
@@ -494,7 +546,7 @@ impl Cluster {
     /// Whether client `client`'s command is a transactional client's (its
     /// answer then taken here).
     pub(super) fn txn_client(&self, client: u64) -> Option<usize> {
-        self.txns.clients.iter().position(|c| c.id == client)
+        self.txns.clients.iter().position(|c| c.id == client % LANE)
     }
 
     /// The clients' turn: answers due delivered, the tasks polled, what
@@ -510,8 +562,16 @@ impl Cluster {
                 c.ready = true;
             }
             // A command unanswered: sent again.
-            if c.out.as_ref().is_some_and(|o| o.retry_at <= now) {
-                self.send_txn(i);
+            // (An answer taken at once may end the batch: its lanes gone.)
+            for lane in 0..c.outs.len() {
+                let c = &self.txns.clients[i];
+                if c.outs
+                    .get(lane)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|o| o.retry_at <= now)
+                {
+                    self.send_txn(i, lane);
+                }
             }
             // A timestamp request to a node down: asked of another.
             let c = &mut self.txns.clients[i];
@@ -556,19 +616,30 @@ impl Cluster {
                     c.need_time = true;
                     self.ask_txn_time(i);
                 }
-                Some(Want::Call(op)) => {
-                    c.seq += 1;
-                    c.out = Some(Out {
-                        cmd: Command {
-                            client: c.id,
-                            seq: c.seq,
-                            op: Op::Txn(op),
-                        },
-                        group: 0,
-                        sent_to: Vec::new(),
-                        retry_at: 0,
-                    });
-                    self.send_txn(i);
+                Some(Want::Calls(ops)) => {
+                    let n = ops.len();
+                    if c.seqs.len() < n {
+                        c.seqs.resize(n, 0);
+                    }
+                    c.outs = Vec::with_capacity(n);
+                    c.results = vec![None; n];
+                    for (lane, op) in ops.into_iter().enumerate() {
+                        c.seqs[lane] += 1;
+                        c.outs.push(Some(Out {
+                            cmd: Command {
+                                client: c.id + lane as u64 * LANE,
+                                seq: c.seqs[lane],
+                                op: Op::Txn(op),
+                            },
+                            group: 0,
+                            sent_to: Vec::new(),
+                            retry_at: 0,
+                        }));
+                    }
+                    // (An answer taken at once may end the batch.)
+                    for lane in 0..n {
+                        self.send_txn(i, lane);
+                    }
                 }
             }
         }
@@ -642,25 +713,42 @@ impl Cluster {
         }
     }
 
-    /// Client `i`'s command sent where it thinks its range's leader is.
-    fn send_txn(&mut self, i: usize) {
+    /// Client `i`'s lane `lane`'s result in: once every lane's is, its
+    /// task woken with them.
+    fn txn_result(&mut self, i: usize, lane: usize, r: Result<TxnOut, Fault>) {
+        let c = &mut self.txns.clients[i];
+        c.outs[lane] = None;
+        c.results[lane] = Some(r);
+        if c.results.iter().all(Option::is_some) {
+            let all = c.results.drain(..).map(|r| r.expect("in")).collect();
+            c.outs.clear();
+            c.port.borrow_mut().got = Some(Got::Outs(all));
+            c.ready = true;
+        }
+    }
+
+    /// Client `i`'s lane `lane`'s command sent where it thinks its
+    /// range's leader is.
+    fn send_txn(&mut self, i: usize, lane: usize) {
         let ids = self.live();
-        let Some(op) = self.txns.clients[i].out.as_ref().map(|o| match &o.cmd.op {
-            Op::Txn(op) => op.clone(),
-            _ => unreachable!("a transactional command"),
-        }) else {
+        let Some(op) = self.txns.clients[i]
+            .outs
+            .get(lane)
+            .and_then(Option::as_ref)
+            .map(|o| match &o.cmd.op {
+                Op::Txn(op) => op.clone(),
+                _ => unreachable!("a transactional command"),
+            })
+        else {
             return;
         };
         if !self.txn_fits(&op) {
-            let c = &mut self.txns.clients[i];
-            c.out = None;
-            c.port.borrow_mut().got = Some(Got::Out(Err(Fault::Moved)));
-            c.ready = true;
+            self.txn_result(i, lane, Err(Fault::Moved));
             return;
         }
         let (g, _) = self.txn_group(op.key());
         let c = &mut self.txns.clients[i];
-        let o = c.out.as_mut().expect("out");
+        let o = c.outs[lane].as_mut().expect("out");
         o.group = g;
         o.retry_at = self.now + RETRY;
         if ids.is_empty() {
@@ -697,7 +785,7 @@ impl Cluster {
                     Some(l) => c.target.insert(g, l),
                     None => c.target.remove(&g),
                 };
-                if let Some(o) = c.out.as_mut() {
+                if let Some(o) = c.outs[lane].as_mut() {
                     o.sent_to.retain(|&s| s != target);
                     o.retry_at = self.now + TICK;
                 }
@@ -707,9 +795,19 @@ impl Cluster {
     }
 
     /// Node `id` answers client `i`'s `seq`-th command.
-    pub(super) fn txn_answer(&mut self, i: usize, id: NodeId, seq: u64, out: crate::kv::Out) {
+    pub(super) fn txn_answer(
+        &mut self,
+        i: usize,
+        client: u64,
+        id: NodeId,
+        seq: u64,
+        out: crate::kv::Out,
+    ) {
+        let lane = (client / LANE) as usize;
         let c = &mut self.txns.clients[i];
-        let Some(o) = &c.out else { return };
+        let Some(Some(o)) = c.outs.get(lane) else {
+            return;
+        };
         if o.cmd.seq != seq || !o.sent_to.contains(&id) {
             return;
         }
@@ -719,22 +817,28 @@ impl Cluster {
             .ok_or(Fault::Unavailable);
         assert!(got.is_ok(), "a transactional command's result unreadable");
         c.target.insert(o.group, id);
-        c.out = None;
-        c.port.borrow_mut().got = Some(Got::Out(got));
-        c.ready = true;
+        self.txn_result(i, lane, got);
         self.stats.txn_commands += 1;
     }
 
     /// Node `id` refuses client `i`'s `seq`-th command: not its range's
     /// (now) — a span or keys no longer of one range, told so; else sent
     /// again where the routing says.
-    pub(super) fn txn_moved(&mut self, i: usize, id: NodeId, seq: u64) {
-        let fits = match self.txns.clients[i].out.as_ref().map(|o| &o.cmd.op) {
+    pub(super) fn txn_moved(&mut self, i: usize, client: u64, id: NodeId, seq: u64) {
+        let lane = (client / LANE) as usize;
+        let fits = match self.txns.clients[i]
+            .outs
+            .get(lane)
+            .and_then(Option::as_ref)
+            .map(|o| &o.cmd.op)
+        {
             Some(Op::Txn(op)) => self.txn_fits(op),
             _ => return,
         };
         let c = &mut self.txns.clients[i];
-        let Some(o) = c.out.as_mut() else { return };
+        let Some(o) = c.outs[lane].as_mut() else {
+            return;
+        };
         if o.cmd.seq != seq || !o.sent_to.contains(&id) {
             return;
         }
@@ -742,9 +846,7 @@ impl Cluster {
         o.retry_at = self.now + TICK;
         c.target.remove(&o.group);
         if !fits {
-            c.out = None;
-            c.port.borrow_mut().got = Some(Got::Out(Err(Fault::Moved)));
-            c.ready = true;
+            self.txn_result(i, lane, Err(Fault::Moved));
         }
     }
 
@@ -760,7 +862,7 @@ impl Cluster {
                 .clients
                 .iter()
                 .filter(|c| {
-                    c.out.is_some()
+                    c.outs.iter().any(Option::is_some)
                         || c.need_time
                         || c.sleep.is_some_and(|s| s != Micros::MAX)
                         || c.ready

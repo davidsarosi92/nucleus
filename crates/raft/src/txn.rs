@@ -13,9 +13,15 @@
 //! - **no writes**: nothing to do — its reads are as of its timestamp;
 //! - **writes on one range**: committed by one command at its timestamp
 //!   (one phase, no intent, no record — CockroachDB's 1PC);
-//! - **writes on several**: its record begun beside its first write's
-//!   key (the anchor), an intent written on each key, the record ended
-//!   committed — the commit point — and the intents resolved after.
+//! - **writes on several**: committed in parallel (§M21 T6) — its record
+//!   staged beside its first write's key (the anchor), listing its
+//!   writes, and an intent written on each key, all at once: once every
+//!   intent is there at or below the staged timestamp it is committed,
+//!   one round after its reads; the record is marked committed and the
+//!   intents resolved after the answer.  A staging record met by
+//!   another (older, or the record silent) is *recovered*: each write
+//!   queried — all there, committed; one missing, prevented from ever
+//!   landing below, and aborted (CockroachDB's parallel commits).
 //!
 //! A write pushed above its timestamp (by a read after it, or a version
 //! committed since) moves the transaction there: its reads are
@@ -27,9 +33,10 @@
 //! Conflicts on an intent are settled by age, **wound-wait** (Rosenkrantz,
 //! Stearns and Lewis 1978; Spanner): the transaction ranked older — by
 //! the timestamp its first attempt began at, kept through its retries —
-//! aborts the younger's record and goes on; the younger waits.  A wait
-//! is always on an older one, so waits form no cycle; a record silent
-//! past [`EXPIRY`] is aborted by whoever meets it.
+//! aborts the younger's record (a staging one: recovers it) and goes
+//! on; the younger waits.  A wait is always on an older one, so waits
+//! form no cycle; a record silent past [`EXPIRY`] is aborted (staging:
+//! recovered) by whoever meets it.
 //!
 //! The coordinator is `async`, over a [`Transport`]: the simulator polls
 //! it step by step (deterministic), a host runs it to the end
@@ -43,14 +50,14 @@ use std::task::{Context, Poll, Waker};
 
 use crate::mvcc::{
     Intent, OnePhase, Outcome, Put, Read, Record, RecordOp, Row, Scan, Status, TxnId, TxnOp,
-    TxnOut, Written,
+    TxnOut, Written, older,
 };
 use crate::time::Hybrid;
 
-/// A record silent this long (µs) is taken for abandoned.
+/// A record silent this long (µs) is taken for abandoned (a parallel
+/// commit stages its record again, so says it is alive, at least every
+/// [`WAIT_MAX`] while it waits).
 pub const EXPIRY: u64 = 2_000_000;
-/// How often a committing transaction says it is alive (µs).
-pub const HEARTBEAT: u64 = 500_000;
 /// The first wait on an older transaction's intent (µs); doubled each
 /// time, up to [`WAIT_MAX`].
 pub const WAIT: u64 = 1_000;
@@ -96,6 +103,67 @@ pub trait Transport {
     fn txn_id(&self) -> TxnId;
     /// The bound on clock offset (µs): 0 for the oracle — no uncertainty.
     fn max_offset(&self) -> u64;
+    /// `ops` sent at once (a parallel commit's record and writes, a
+    /// recovery's queries): their results, in order.  By default one
+    /// after another.
+    fn call_all(&self, ops: Vec<TxnOp>) -> impl Future<Output = Vec<Result<TxnOut, Fault>>> {
+        async move {
+            let mut outs = Vec::with_capacity(ops.len());
+            for op in ops {
+                outs.push(self.call(op).await);
+            }
+            outs
+        }
+    }
+    /// A test's fault (§M21 T6): whether this parallel commit's
+    /// coordinator dies having sent its record and all its writes but
+    /// one.  Never, but in the simulator.
+    fn die(&self) -> bool {
+        false
+    }
+}
+
+macro_rules! delegate {
+    () => {
+        fn call(&self, op: TxnOp) -> impl Future<Output = Result<TxnOut, Fault>> {
+            (**self).call(op)
+        }
+        fn timestamp(&self) -> impl Future<Output = Result<Hybrid, Fault>> {
+            (**self).timestamp()
+        }
+        fn wait_past(&self, ts: Hybrid) -> impl Future<Output = Result<(), Fault>> {
+            (**self).wait_past(ts)
+        }
+        fn sleep(&self, micros: u64) -> impl Future<Output = ()> {
+            (**self).sleep(micros)
+        }
+        fn now(&self) -> Hybrid {
+            (**self).now()
+        }
+        fn bound(&self, key: &[u8]) -> Option<Vec<u8>> {
+            (**self).bound(key)
+        }
+        fn txn_id(&self) -> TxnId {
+            (**self).txn_id()
+        }
+        fn max_offset(&self) -> u64 {
+            (**self).max_offset()
+        }
+        fn call_all(&self, ops: Vec<TxnOp>) -> impl Future<Output = Vec<Result<TxnOut, Fault>>> {
+            (**self).call_all(ops)
+        }
+        fn die(&self) -> bool {
+            (**self).die()
+        }
+    };
+}
+
+impl<T: Transport + ?Sized> Transport for &T {
+    delegate!();
+}
+
+impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
+    delegate!();
 }
 
 /// Why a transaction did not commit.
@@ -144,8 +212,8 @@ type Span = (Vec<u8>, Option<Option<Vec<u8>>>);
 
 /// A transaction under way.
 #[derive(Debug)]
-pub struct Txn<'a, T: Transport> {
-    t: &'a T,
+pub struct Txn<T: Transport> {
+    t: T,
     id: TxnId,
     /// Its rank: when its first attempt began.
     rank: Hybrid,
@@ -161,10 +229,10 @@ pub struct Txn<'a, T: Transport> {
     pub calls: u64,
 }
 
-impl<'a, T: Transport> Txn<'a, T> {
+impl<T: Transport> Txn<T> {
     /// Begun: a timestamp taken.  `rank`: an earlier attempt's (a retry
     /// keeps its age).
-    pub async fn begin(t: &'a T, rank: Option<Hybrid>) -> Result<Self, Error> {
+    pub async fn begin(t: T, rank: Option<Hybrid>) -> Result<Self, Error> {
         let start = t.now().micros();
         let ts = t.timestamp().await.map_err(fault)?;
         let off = t.max_offset();
@@ -173,9 +241,10 @@ impl<'a, T: Transport> Txn<'a, T> {
         } else {
             Hybrid::new(ts.micros() + off + 1, 0)
         };
+        let id = t.txn_id();
         Ok(Self {
             t,
-            id: t.txn_id(),
+            id,
             rank: rank.unwrap_or(ts),
             ts,
             limit,
@@ -203,7 +272,8 @@ impl<'a, T: Transport> Txn<'a, T> {
 
     /// The next attempt after `Retry`: a new transaction of the same rank.
     pub async fn retry(self) -> Result<Self, Error> {
-        Txn::begin(self.t, Some(self.rank)).await
+        let rank = self.rank;
+        Txn::begin(self.t, Some(rank)).await
     }
 
     fn late(&self) -> Result<(), Error> {
@@ -256,7 +326,7 @@ impl<'a, T: Transport> Txn<'a, T> {
         start: &[u8],
         end: Option<&[u8]>,
         max: usize,
-    ) -> Result<Vec<Row>, Error> {
+    ) -> Result<(Vec<Row>, Option<Vec<u8>>), Error> {
         let mine = self
             .writes
             .range(start.to_vec()..)
@@ -316,7 +386,18 @@ impl<'a, T: Transport> Txn<'a, T> {
                     None => all.remove(k),
                 };
             }
-            return Ok(all.into_iter().take(max).collect());
+            let more = all.len() > max;
+            let rows: Vec<Row> = all.into_iter().take(max).collect();
+            // Where to go on: after the last row given, if some were left
+            // out; where the read stopped, if before the span's end.
+            let next = if more {
+                rows.last().map(|(k, _)| crate::mvcc::after(k))
+            } else if stop.as_deref() != end {
+                stop
+            } else {
+                None
+            };
+            return Ok((rows, next));
         }
     }
 
@@ -326,8 +407,8 @@ impl<'a, T: Transport> Txn<'a, T> {
     }
 
     /// Another's intent `i` on `k` met: its record pushed — committed or
-    /// aborted, the intent resolved; still open (older than this one),
-    /// waited on a while.
+    /// aborted, the intent resolved; staging and younger than this one
+    /// (or silent), recovered; still open, waited on a while.
     async fn conflict(&mut self, k: &[u8], i: &Intent, wait: &mut u64) -> Result<(), Error> {
         let op = TxnOp::Record {
             anchor: i.anchor.clone(),
@@ -337,6 +418,7 @@ impl<'a, T: Transport> Txn<'a, T> {
                 pusher_ts: self.rank,
                 now: self.t.now(),
                 expiry: EXPIRY,
+                since: i.ts,
             },
         };
         let rec = match self.must(op).await? {
@@ -348,17 +430,28 @@ impl<'a, T: Transport> Txn<'a, T> {
                 status: Status::Committed,
                 ts,
                 ..
-            }) => Outcome::Commit(ts),
+            }) => Some(Outcome::Commit(ts)),
             Some(Record {
-                status: Status::Pending | Status::Staging(_),
+                status: Status::Aborted,
                 ..
-            }) => {
+            }) => Some(Outcome::Abort),
+            Some(r)
+                if r.staging()
+                    && (older(self.rank, self.id, r.rank, i.txn)
+                        || self.t.now().micros() > r.heartbeat.micros().saturating_add(EXPIRY)) =>
+            {
                 self.late()?;
-                self.t.sleep(*wait).await;
-                *wait = (*wait * 2).min(WAIT_MAX);
-                return Ok(());
+                self.recover(&i.anchor, i.txn, &r).await?
             }
-            _ => Outcome::Abort,
+            // Pending or staging, older; or none yet (its record on its
+            // way, a parallel commit's): waited on.
+            _ => None,
+        };
+        let Some(outcome) = outcome else {
+            self.late()?;
+            self.t.sleep(*wait).await;
+            *wait = (*wait * 2).min(WAIT_MAX);
+            return Ok(());
         };
         self.must(TxnOp::Resolve {
             key: k.to_vec(),
@@ -367,6 +460,59 @@ impl<'a, T: Transport> Txn<'a, T> {
         })
         .await?;
         Ok(())
+    }
+
+    /// Transaction `txn`'s staging record `r` beside `anchor` recovered
+    /// (CockroachDB's parallel commits' recovery): each of its writes
+    /// queried — all there at or below its timestamp, it committed; one
+    /// not, that one prevented, and it aborted.  `None`: staged again
+    /// since, or not reached.  (No deadline: its own recovery runs after
+    /// its deadline too.)
+    async fn recover(
+        &mut self,
+        anchor: &[u8],
+        txn: TxnId,
+        r: &Record,
+    ) -> Result<Option<Outcome>, Error> {
+        let Status::Staging(keys) = &r.status else {
+            return Ok(None);
+        };
+        let ops: Vec<TxnOp> = keys
+            .iter()
+            .map(|k| TxnOp::Query {
+                key: k.clone(),
+                txn,
+                ts: r.ts,
+                by: self.id,
+            })
+            .collect();
+        self.calls += ops.len() as u64;
+        let mut commit = true;
+        for o in self.t.call_all(ops).await {
+            match o {
+                Ok(TxnOut::Found(found)) => commit &= found,
+                Ok(_) => return Err(Error::Unavailable),
+                Err(f) => return Err(fault(f)),
+            }
+        }
+        let op = TxnOp::Record {
+            anchor: anchor.to_vec(),
+            txn,
+            op: RecordOp::Recover { ts: r.ts, commit },
+        };
+        let after = self.call(op).await.map_err(fault)?;
+        Ok(match after {
+            TxnOut::Record(Some(Record {
+                status: Status::Committed,
+                ts,
+                ..
+            })) => Some(Outcome::Commit(ts)),
+            TxnOut::Record(Some(Record {
+                status: Status::Aborted,
+                ..
+            })) => Some(Outcome::Abort),
+            _ => None,
+        })
     }
 
     /// Moved to `to`: every read refreshed there, or [`Error::Retry`].
@@ -428,14 +574,15 @@ impl<'a, T: Transport> Txn<'a, T> {
         }
     }
 
-    /// Committed: its timestamp.  When it returns, a transaction begun
+    /// Committed: its timestamp, and what is left to do after the answer
+    /// ([`Committed::finish`]).  When it returns, a transaction begun
     /// after sees it — the source is past its timestamp (commit wait;
     /// with hybrid clocks every timestamp's micros are at most the
     /// highest clock's, so a later reader's uncertainty limit is above
     /// it already).
-    pub async fn commit(mut self) -> Result<Hybrid, Error> {
+    pub async fn commit(mut self) -> Result<Committed, Error> {
         if self.writes.is_empty() {
-            return Ok(self.ts);
+            return Ok(Committed::at(self.ts));
         }
         let writes: Vec<Put> = std::mem::take(&mut self.writes).into_iter().collect();
         let first = &writes[0].0;
@@ -445,9 +592,9 @@ impl<'a, T: Transport> Txn<'a, T> {
             .bound(first)
             .is_none_or(|b| last.as_slice() < b.as_slice());
         if one && let Some(ts) = self.one_phase(&writes).await? {
-            return Ok(ts);
+            return Ok(Committed::at(ts));
         }
-        self.two_phase(writes).await
+        self.parallel(writes).await
     }
 
     /// One command commits it, if its keys are on one range (`None`:
@@ -478,143 +625,239 @@ impl<'a, T: Transport> Txn<'a, T> {
         }
     }
 
-    async fn record(&mut self, anchor: &[u8], op: RecordOp) -> Result<Option<Record>, Error> {
-        let op = TxnOp::Record {
-            anchor: anchor.to_vec(),
-            txn: self.id,
-            op,
-        };
-        match self.must(op).await? {
-            TxnOut::Record(r) => Ok(r),
-            _ => Err(Error::Unavailable),
-        }
-    }
-
-    /// Two phases: record, intents, refresh, commit point, resolution.
-    async fn two_phase(&mut self, writes: Vec<Put>) -> Result<Hybrid, Error> {
+    /// Committed in parallel (§M21 T6, CockroachDB's parallel commits):
+    /// its record staged at its timestamp, listing its writes, and every
+    /// intent written — all sent at once, one round.  Every intent there
+    /// at or below the staged timestamp, it is committed (implicitly:
+    /// the record says so only once marked after the answer, or by
+    /// whoever recovers it).  An intent pushed higher moves it — its reads
+    /// refreshed — and it stages again with what is left to write.
+    async fn parallel(&mut self, writes: Vec<Put>) -> Result<Committed, Error> {
         let anchor = writes[0].0.clone();
-        let now = self.t.now();
-        let begun = self
-            .record(&anchor, RecordOp::Begin { ts: self.rank, now })
-            .await?;
-        if begun.is_none_or(|r| r.status != Status::Pending) {
-            return Err(Error::Retry("aborted by an older transaction"));
-        }
-        let mut beat = now.micros();
-        let mut written: Vec<Vec<u8>> = Vec::with_capacity(writes.len());
+        let keys: Vec<Vec<u8>> = writes.iter().map(|w| w.0.clone()).collect();
         let mut at = self.ts;
-        let r = self
-            .write_intents(&anchor, &writes, &mut written, &mut at, &mut beat)
-            .await;
-        let r = match r {
-            Ok(()) => self.move_to(at).await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = r {
-            self.abort(&anchor, &written).await;
-            return Err(e);
-        }
-        let ended = self
-            .record(
-                &anchor,
-                RecordOp::End {
-                    outcome: Outcome::Commit(at),
-                },
-            )
-            .await;
-        match ended {
-            Ok(Some(r)) if r.status == Status::Committed => {}
-            Ok(_) => {
-                self.abort(&anchor, &written).await;
-                return Err(Error::Retry("aborted by an older transaction"));
+        // Each key's intent written: its timestamp; one refused as too
+        // old: the timestamp to write it at.
+        let mut written: BTreeMap<Vec<u8>, Hybrid> = BTreeMap::new();
+        let mut above: BTreeMap<Vec<u8>, Hybrid> = BTreeMap::new();
+        let mut wait = WAIT;
+        let mut first = true;
+        loop {
+            if let Err(e) = self.late() {
+                return self.give_up(&anchor, e).await;
             }
-            // Unavailable: not sent — its record stays open until
-            // whoever meets an intent finds it silent and aborts it.
-            // Ambiguous: it may have been applied.
-            Err(e) => return Err(e),
-        }
-        self.t.wait_past(at).await.map_err(fault)?;
-        for k in written {
-            // (Lost: whoever meets the intent resolves it.)
-            let _ = self
-                .call(TxnOp::Resolve {
-                    key: k,
-                    txn: self.id,
-                    outcome: Outcome::Commit(at),
-                })
-                .await;
-        }
-        Ok(at)
-    }
-
-    async fn write_intents(
-        &mut self,
-        anchor: &[u8],
-        writes: &[Put],
-        written: &mut Vec<Vec<u8>>,
-        at: &mut Hybrid,
-        beat: &mut u64,
-    ) -> Result<(), Error> {
-        let mut wts = self.ts;
-        for (k, v) in writes {
-            let mut wait = WAIT;
-            loop {
-                let now = self.t.now();
-                if now.micros() >= *beat + HEARTBEAT {
-                    *beat = now.micros();
-                    let r = self.record(anchor, RecordOp::Heartbeat { now }).await?;
-                    if r.is_none_or(|r| r.status != Status::Pending) {
-                        return Err(Error::Retry("aborted by an older transaction"));
-                    }
-                }
-                let op = TxnOp::Write {
+            let todo: Vec<&Put> = writes
+                .iter()
+                .filter(|(k, _)| !written.contains_key(k))
+                .collect();
+            // A test's fault: the coordinator dies with one write unsent.
+            let die = first && todo.len() > 1 && self.t.die();
+            first = false;
+            let sent = &todo[..todo.len() - usize::from(die)];
+            let mut ops = Vec::with_capacity(sent.len() + 1);
+            ops.push(TxnOp::Record {
+                anchor: anchor.clone(),
+                txn: self.id,
+                op: RecordOp::Stage {
+                    ts: at,
+                    rank: self.rank,
+                    now: self.t.now(),
+                    writes: keys.clone(),
+                },
+            });
+            for (k, v) in sent {
+                ops.push(TxnOp::Write {
                     key: k.clone(),
                     intent: Intent {
                         txn: self.id,
-                        ts: wts,
-                        anchor: anchor.to_vec(),
+                        ts: above.get(k).copied().unwrap_or(self.ts),
+                        anchor: anchor.clone(),
                         value: v.clone(),
                     },
-                };
-                match self.must(op).await? {
-                    TxnOut::Written(Written::Done(a)) => {
-                        *at = (*at).max(a);
-                        written.push(k.clone());
-                        break;
+                });
+            }
+            self.calls += ops.len() as u64;
+            let outs = self.t.call_all(ops).await;
+            if die {
+                return Err(Error::Retry("its coordinator died (a test's fault)"));
+            }
+            let mut outs = outs.into_iter();
+            match outs.next() {
+                Some(Ok(TxnOut::Record(Some(r)))) => match r.status {
+                    Status::Staging(_) if r.ts == at => {}
+                    // Recovered by another as committed: every intent was
+                    // there at its staged timestamp.
+                    Status::Committed => return self.done(anchor, keys, r.ts).await,
+                    Status::Aborted => {
+                        self.resolve_all(&keys, Outcome::Abort).await;
+                        return Err(Error::Retry("aborted by an older transaction"));
                     }
-                    TxnOut::Written(Written::TooOld(n)) => wts = wts.max(n.next()),
-                    TxnOut::Written(Written::Locked(i)) => {
-                        self.conflict(k, &i, &mut wait).await?;
+                    _ => return self.give_up(&anchor, Error::Unavailable).await,
+                },
+                _ => return self.give_up(&anchor, Error::Ambiguous).await,
+            }
+            let mut locked = Vec::new();
+            for ((k, _), o) in sent.iter().zip(outs) {
+                match o {
+                    Ok(TxnOut::Written(Written::Done(a))) => {
+                        written.insert(k.clone(), a);
                     }
-                    _ => return Err(Error::Unavailable),
+                    Ok(TxnOut::Written(Written::TooOld(n))) => {
+                        let e = above.entry(k.clone()).or_insert(n.next());
+                        *e = (*e).max(n.next());
+                    }
+                    Ok(TxnOut::Written(Written::Locked(i))) => locked.push((k.clone(), i)),
+                    _ => return self.give_up(&anchor, Error::Ambiguous).await,
                 }
             }
+            for (k, i) in locked {
+                if let Err(e) = self.conflict(&k, &i, &mut wait).await {
+                    return self.give_up(&anchor, e).await;
+                }
+            }
+            let high = written
+                .values()
+                .chain(above.values())
+                .copied()
+                .max()
+                .unwrap_or(at);
+            if written.len() == keys.len() && high <= at {
+                return self.done(anchor, keys, at).await;
+            }
+            if high > at {
+                if let Err(e) = self.move_to(high).await {
+                    return self.give_up(&anchor, e).await;
+                }
+                at = high;
+            }
         }
-        Ok(())
     }
 
-    /// Aborted: its record, then its intents (best effort: whoever meets
-    /// one left resolves it by the record).
-    async fn abort(&mut self, anchor: &[u8], written: &[Vec<u8>]) {
-        let end = TxnOp::Record {
+    /// Committed at `at` in parallel: once the source is past it.
+    async fn done(
+        &mut self,
+        anchor: Vec<u8>,
+        keys: Vec<Vec<u8>>,
+        at: Hybrid,
+    ) -> Result<Committed, Error> {
+        self.t.wait_past(at).await.map_err(fault)?;
+        Ok(Committed {
+            ts: at,
+            rest: Some(Rest {
+                txn: self.id,
+                anchor,
+                keys,
+            }),
+        })
+    }
+
+    /// Its parallel commit given up for `e`: its own record recovered —
+    /// never committed after this (its unsent or late writes prevented),
+    /// or committed already (every intent there) — or, unreachable,
+    /// [`Error::Ambiguous`].  Not staged yet, its record is made aborted,
+    /// so a stage on its way finds it so.
+    async fn give_up(&mut self, anchor: &[u8], e: Error) -> Result<Committed, Error> {
+        let op = TxnOp::Record {
             anchor: anchor.to_vec(),
             txn: self.id,
-            op: RecordOp::End {
-                outcome: Outcome::Abort,
+            op: RecordOp::Push {
+                pusher: self.id,
+                pusher_ts: Hybrid::ZERO,
+                now: self.t.now(),
+                expiry: 0,
+                since: Hybrid::ZERO,
             },
         };
-        if self.call(end).await.is_err() {
+        let rec = match self.call(op).await {
+            Ok(TxnOut::Record(Some(r))) => r,
+            _ => return Err(Error::Ambiguous),
+        };
+        let keys = match &rec.status {
+            Status::Staging(keys) => keys.clone(),
+            _ => Vec::new(),
+        };
+        let outcome = match rec.status {
+            Status::Committed => Outcome::Commit(rec.ts),
+            Status::Aborted => Outcome::Abort,
+            Status::Staging(_) => match self.recover(anchor, self.id, &rec).await {
+                Ok(Some(o)) => o,
+                _ => return Err(Error::Ambiguous),
+            },
+            Status::Pending => return Err(Error::Ambiguous),
+        };
+        match outcome {
+            Outcome::Commit(ts) => self.done(anchor.to_vec(), keys, ts).await,
+            Outcome::Abort => {
+                self.resolve_all(&keys, Outcome::Abort).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Its intents on `keys` resolved (best effort: whoever meets one left
+    /// resolves it by the record).
+    async fn resolve_all(&mut self, keys: &[Vec<u8>], outcome: Outcome) {
+        let ops: Vec<TxnOp> = keys
+            .iter()
+            .map(|k| TxnOp::Resolve {
+                key: k.clone(),
+                txn: self.id,
+                outcome,
+            })
+            .collect();
+        self.calls += ops.len() as u64;
+        let _ = self.t.call_all(ops).await;
+    }
+}
+
+/// What a committed parallel commit leaves to do.
+#[derive(Debug)]
+struct Rest {
+    txn: TxnId,
+    anchor: Vec<u8>,
+    keys: Vec<Vec<u8>>,
+}
+
+/// A transaction committed.
+#[derive(Debug)]
+#[must_use = "finish it, unless its coordinator dies (others then recover it)"]
+pub struct Committed {
+    /// Its commit's timestamp.
+    pub ts: Hybrid,
+    rest: Option<Rest>,
+}
+
+impl Committed {
+    fn at(ts: Hybrid) -> Self {
+        Self { ts, rest: None }
+    }
+
+    /// What is left after the answer (a parallel commit's): its record
+    /// marked committed, its intents resolved — at once.  Lost, whoever
+    /// meets one of its intents recovers the record and resolves it.
+    pub async fn finish<T: Transport>(self, t: &T) {
+        let Some(r) = self.rest else { return };
+        let op = TxnOp::Record {
+            anchor: r.anchor,
+            txn: r.txn,
+            op: RecordOp::Recover {
+                ts: self.ts,
+                commit: true,
+            },
+        };
+        if t.call(op).await.is_err() {
             return;
         }
-        for k in written {
-            let _ = self
-                .call(TxnOp::Resolve {
-                    key: k.clone(),
-                    txn: self.id,
-                    outcome: Outcome::Abort,
-                })
-                .await;
-        }
+        let ops = r
+            .keys
+            .into_iter()
+            .map(|key| TxnOp::Resolve {
+                key,
+                txn: r.txn,
+                outcome: Outcome::Commit(self.ts),
+            })
+            .collect();
+        let _ = t.call_all(ops).await;
     }
 }
 

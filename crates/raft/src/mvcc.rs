@@ -94,7 +94,7 @@ fn record_key(anchor: &[u8], txn: TxnId) -> Vec<u8> {
 }
 
 /// Past every entry of key `k`, before the next key's.
-fn after(k: &[u8]) -> Vec<u8> {
+pub(crate) fn after(k: &[u8]) -> Vec<u8> {
     kind_key(k, 0xff)
 }
 
@@ -297,10 +297,12 @@ pub enum Status {
 pub struct Record {
     #[allow(missing_docs)]
     pub status: Status,
-    /// While open, its rank — the timestamp its first attempt began at
-    /// (wound-wait's age, kept through retries); once committed, its
-    /// commit's; staging, the commit's it stages.
+    /// Pending, its rank; staging, the commit's it stages; committed,
+    /// the commit's.
     pub ts: Hybrid,
+    /// Its rank: the timestamp its first attempt began at (wound-wait's
+    /// age, kept through retries).
+    pub rank: Hybrid,
     /// When its coordinator last said it is alive.
     pub heartbeat: Hybrid,
 }
@@ -317,6 +319,7 @@ impl Record {
             }
         }
         w.u64(self.ts.raw());
+        w.u64(self.rank.raw());
         w.u64(self.heartbeat.raw());
     }
 
@@ -331,6 +334,7 @@ impl Record {
         Some(Self {
             status,
             ts: Hybrid::from_raw(r.u64()?),
+            rank: Hybrid::from_raw(r.u64()?),
             heartbeat: Hybrid::from_raw(r.u64()?),
         })
     }
@@ -352,6 +356,11 @@ impl Record {
     /// Ended: committed or aborted.
     pub fn ended(&self) -> bool {
         matches!(self.status, Status::Committed | Status::Aborted)
+    }
+
+    /// Staging: committing in parallel (§M21 T6).
+    pub fn staging(&self) -> bool {
+        matches!(self.status, Status::Staging(_))
     }
 }
 
@@ -723,12 +732,28 @@ pub enum RecordOp {
         now: Hybrid,
     },
     /// Staged (§M21 T6): to commit at `ts` once each of `writes` holds its
-    /// intent (a pending record only).
+    /// intent at or below it — a pending record, none (made, ranked
+    /// `rank`), or one staged lower (staged again higher); alive at
+    /// `now`.
     Stage {
         #[allow(missing_docs)]
         ts: Hybrid,
         #[allow(missing_docs)]
+        rank: Hybrid,
+        #[allow(missing_docs)]
+        now: Hybrid,
+        #[allow(missing_docs)]
         writes: Vec<Vec<u8>>,
+    },
+    /// A staging record's outcome as its recovery found it (§M21 T6):
+    /// committed (every write's intent there at or below its timestamp)
+    /// or aborted (one never can be) — if it is still staged at `ts`
+    /// (else left as it is: staged again, or ended).
+    Recover {
+        #[allow(missing_docs)]
+        ts: Hybrid,
+        #[allow(missing_docs)]
+        commit: bool,
     },
     /// Ended: committed or aborted (an open record, or none — an abort
     /// of one never begun leaves an aborted record, so a late begin finds
@@ -737,10 +762,13 @@ pub enum RecordOp {
         #[allow(missing_docs)]
         outcome: Outcome,
     },
-    /// Pushed by transaction `pusher`, ranked `pusher_ts`, at `now`:
-    /// aborted if pending — or not begun — and younger than the pusher
-    /// (wound-wait: the older wounds the younger), or silent past
-    /// `expiry` microseconds (abandoned; a staging record too).
+    /// Pushed by transaction `pusher`, ranked `pusher_ts`, at `now`: a
+    /// pending record aborted if younger than the pusher (wound-wait: the
+    /// older wounds the younger) or silent past `expiry` microseconds
+    /// (abandoned); none, aborted if the intent met (written at `since`)
+    /// is older than `expiry` — its record may still be on its way (a
+    /// parallel commit's).  A staging record is never aborted here: it
+    /// may have committed already — the pusher recovers it.
     Push {
         #[allow(missing_docs)]
         pusher: TxnId,
@@ -750,6 +778,8 @@ pub enum RecordOp {
         now: Hybrid,
         #[allow(missing_docs)]
         expiry: u64,
+        #[allow(missing_docs)]
+        since: Hybrid,
     },
     /// Read only.
     Get,
@@ -825,6 +855,19 @@ pub enum TxnOp {
         #[allow(missing_docs)]
         writes: Vec<Put>,
     },
+    /// Whether `txn`'s intent is on `key` at or below `ts` (a staging
+    /// record's recovery, §M21 T6); if not, the key marked read at `ts`
+    /// by `by`, so it never will be — a late write of it is pushed above.
+    Query {
+        #[allow(missing_docs)]
+        key: Vec<u8>,
+        #[allow(missing_docs)]
+        txn: TxnId,
+        #[allow(missing_docs)]
+        ts: Hybrid,
+        #[allow(missing_docs)]
+        by: TxnId,
+    },
     /// `txn`'s record beside `anchor` changed.
     Record {
         #[allow(missing_docs)]
@@ -853,6 +896,8 @@ pub enum TxnOut {
     OnePhase(OnePhase),
     /// The record as it is after the change (`None`: none).
     Record(Option<Record>),
+    /// Whether the intent queried was there.
+    Found(bool),
 }
 
 fn outcome(w: &mut Writer, o: Outcome) {
@@ -908,7 +953,10 @@ impl TxnOp {
     /// span's or a one-phase commit's.
     pub fn key(&self) -> &[u8] {
         match self {
-            TxnOp::Write { key, .. } | TxnOp::Read { key, .. } | TxnOp::Resolve { key, .. } => key,
+            TxnOp::Write { key, .. }
+            | TxnOp::Read { key, .. }
+            | TxnOp::Resolve { key, .. }
+            | TxnOp::Query { key, .. } => key,
             TxnOp::Scan { start, .. } | TxnOp::Refresh { start, .. } => start,
             TxnOp::OnePhase { writes, .. } => writes.first().map_or(&[][..], |w| &w.0),
             TxnOp::Record { anchor, .. } => anchor,
@@ -929,6 +977,20 @@ impl TxnOp {
             TxnOp::Scan { end, .. } | TxnOp::Refresh { end: Some(end), .. } => Some(end.as_deref()),
             _ => None,
         }
+    }
+
+    /// As bytes (a command forwarded between servers).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        self.encode(&mut w);
+        w.0
+    }
+
+    /// From [`TxnOp::to_bytes`]'s.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(b);
+        let op = Self::decode(&mut r)?;
+        r.done().then_some(op)
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
@@ -979,9 +1041,16 @@ impl TxnOp {
                         outcome(w, *o);
                     }
                     RecordOp::Get => w.u8(4),
-                    RecordOp::Stage { ts, writes } => {
+                    RecordOp::Stage {
+                        ts,
+                        rank,
+                        now,
+                        writes,
+                    } => {
                         w.u8(5);
                         w.u64(ts.raw());
+                        w.u64(rank.raw());
+                        w.u64(now.raw());
                         keys(w, writes);
                     }
                     RecordOp::Push {
@@ -989,12 +1058,19 @@ impl TxnOp {
                         pusher_ts,
                         now,
                         expiry,
+                        since,
                     } => {
                         w.u8(6);
                         id(w, *pusher);
                         w.u64(pusher_ts.raw());
                         w.u64(now.raw());
                         w.u64(*expiry);
+                        w.u64(since.raw());
+                    }
+                    RecordOp::Recover { ts, commit } => {
+                        w.u8(7);
+                        w.u64(ts.raw());
+                        w.u8(u8::from(*commit));
                     }
                 }
             }
@@ -1033,6 +1109,13 @@ impl TxnOp {
                 w.u64(from.raw());
                 w.u64(to.raw());
                 id(w, *txn);
+            }
+            TxnOp::Query { key, txn, ts, by } => {
+                w.u8(8);
+                w.bytes(key);
+                id(w, *txn);
+                w.u64(ts.raw());
+                id(w, *by);
             }
             TxnOp::OnePhase { txn, ts, writes } => {
                 w.u8(7);
@@ -1079,6 +1162,8 @@ impl TxnOp {
                     4 => RecordOp::Get,
                     5 => RecordOp::Stage {
                         ts: ts(r)?,
+                        rank: ts(r)?,
+                        now: ts(r)?,
                         writes: read_keys(r)?,
                     },
                     6 => RecordOp::Push {
@@ -1086,6 +1171,11 @@ impl TxnOp {
                         pusher_ts: ts(r)?,
                         now: ts(r)?,
                         expiry: r.u64()?,
+                        since: ts(r)?,
+                    },
+                    7 => RecordOp::Recover {
+                        ts: ts(r)?,
+                        commit: read_bool(r)?,
                     },
                     _ => return None,
                 },
@@ -1115,6 +1205,12 @@ impl TxnOp {
                 writes: (0..r.u32()?)
                     .map(|_| Some((r.bytes()?.to_vec(), read_value(r)?)))
                     .collect::<Option<_>>()?,
+            },
+            8 => TxnOp::Query {
+                key: r.bytes()?.to_vec(),
+                txn: read_id(r)?,
+                ts: ts(r)?,
+                by: read_id(r)?,
             },
             _ => return None,
         })
@@ -1220,6 +1316,10 @@ impl TxnOut {
                 w.u8(6);
                 w.u8(u8::from(*b));
             }
+            TxnOut::Found(b) => {
+                w.u8(8);
+                w.u8(u8::from(*b));
+            }
             TxnOut::OnePhase(o) => {
                 w.u8(7);
                 match o {
@@ -1273,6 +1373,7 @@ impl TxnOut {
                 _ => return None,
             }),
             6 => TxnOut::Refreshed(read_bool(r)?),
+            8 => TxnOut::Found(read_bool(r)?),
             7 => TxnOut::OnePhase(match r.u8()? {
                 0 => OnePhase::Done,
                 1 => OnePhase::Locked(r.bytes()?.to_vec(), Intent::read(r)?),
@@ -1339,6 +1440,7 @@ pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> 
         TxnOp::OnePhase { txn, ts, writes } => {
             TxnOut::OnePhase(one_phase(t, floor, *txn, *ts, writes)?)
         }
+        TxnOp::Query { key, txn, ts, by } => TxnOut::Found(query(t, key, *txn, *ts, *by)?),
         TxnOp::Record { anchor, txn, op } => {
             let now = record(t, anchor, *txn)?;
             let next = record_change(now.as_ref(), *txn, op);
@@ -1352,33 +1454,81 @@ pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> 
     })
 }
 
+/// Whether `txn`'s intent is on `k` at or below `ts`; if not, `k`
+/// marked read at `ts` by `by` — a write of the intent at or below `ts`
+/// afterwards is pushed above it, so a staging record recovered as
+/// aborted can never have committed (CockroachDB's prevention of an
+/// in-flight write).
+pub fn query(t: &mut dyn KvTxn, k: &[u8], txn: TxnId, ts: Hybrid, by: TxnId) -> Result<bool> {
+    if intent(t, k)?.is_some_and(|i| i.txn == txn && i.ts <= ts) {
+        return Ok(true);
+    }
+    // (Marked as another's read even if `by` is `txn`: its own late
+    // write must be pushed too.)
+    raise_mark(t, k, ts, if by == txn { 0 } else { by })?;
+    Ok(false)
+}
+
 /// A record (`None`: none) after `op`.
 fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Record> {
     let open = now.is_none_or(|r| !r.ended());
     let aborted = |r: Option<&Record>| Record {
         status: Status::Aborted,
         ts: r.map_or(Hybrid::ZERO, |r| r.ts),
+        rank: r.map_or(Hybrid::ZERO, |r| r.rank),
         heartbeat: r.map_or(Hybrid::ZERO, |r| r.heartbeat),
     };
     match (op, now) {
         (RecordOp::Begin { ts, now: at }, None) => Some(Record {
             status: Status::Pending,
             ts: *ts,
+            rank: *ts,
             heartbeat: *at,
         }),
         (RecordOp::Heartbeat { now: at }, Some(r)) if open => Some(Record {
             heartbeat: r.heartbeat.max(*at),
             ..r.clone()
         }),
-        (RecordOp::Stage { ts, writes }, Some(r)) if r.status == Status::Pending => Some(Record {
-            status: Status::Staging(writes.clone()),
-            ts: *ts,
-            heartbeat: r.heartbeat,
-        }),
+        (
+            RecordOp::Stage {
+                ts,
+                rank,
+                now: at,
+                writes,
+            },
+            _,
+        ) => match now {
+            None => Some(Record {
+                status: Status::Staging(writes.clone()),
+                ts: *ts,
+                rank: *rank,
+                heartbeat: *at,
+            }),
+            Some(r) if r.status == Status::Pending || (r.staging() && r.ts <= *ts) => {
+                Some(Record {
+                    status: Status::Staging(writes.clone()),
+                    ts: *ts,
+                    rank: r.rank,
+                    heartbeat: r.heartbeat.max(*at),
+                })
+            }
+            Some(r) => Some(r.clone()),
+        },
+        (RecordOp::Recover { ts, commit }, Some(r)) if r.staging() && r.ts == *ts => {
+            Some(if *commit {
+                Record {
+                    status: Status::Committed,
+                    ..r.clone()
+                }
+            } else {
+                aborted(Some(r))
+            })
+        }
         (RecordOp::End { outcome }, _) if open => Some(match outcome {
             Outcome::Commit(at) => Record {
                 status: Status::Committed,
                 ts: *at,
+                rank: now.map_or(Hybrid::ZERO, |r| r.rank),
                 heartbeat: now.map_or(Hybrid::ZERO, |r| r.heartbeat),
             },
             Outcome::Abort => aborted(now),
@@ -1389,15 +1539,19 @@ fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Reco
                 pusher_ts,
                 now: at,
                 expiry,
+                since,
             },
             _,
         ) if open => {
-            let abandoned =
-                now.is_none_or(|r| at.micros() > r.heartbeat.micros().saturating_add(*expiry));
-            let wounded = now.is_none_or(|r| {
-                r.status == Status::Pending && older(*pusher_ts, *pusher, r.ts, txn)
-            });
-            if abandoned || wounded {
+            let silent = |last: Hybrid| at.micros() > last.micros().saturating_add(*expiry);
+            let abort = match now {
+                None => silent(*since),
+                Some(r) => {
+                    r.status == Status::Pending
+                        && (silent(r.heartbeat) || older(*pusher_ts, *pusher, r.rank, txn))
+                }
+            };
+            if abort {
                 Some(aborted(now))
             } else {
                 now.cloned()
@@ -1644,6 +1798,7 @@ mod tests {
         let rec = |status, ts, hb| Record {
             status,
             ts: at(ts),
+            rank: at(10),
             heartbeat: at(hb),
         };
         let p = rec(Status::Pending, 10, 10);
@@ -1662,6 +1817,7 @@ mod tests {
             pusher_ts: at(by_ts),
             now: at(now),
             expiry: 100,
+            since: at(10),
         };
         let aborted = |r: Option<Record>| r.is_some_and(|r| r.status == Status::Aborted);
         assert!(aborted(record_change(Some(&hb), 9, &push(9, 1, 16))));
@@ -1672,26 +1828,48 @@ mod tests {
             aborted(record_change(Some(&hb), 9, &push(11, 1, 116))),
             "abandoned"
         );
+        // None: its intent recent, its record may be on its way — left;
+        // its intent old, aborted (a late stage finds it so).
+        assert_eq!(record_change(None, 9, &push(11, 1, 16)), None);
         assert!(
-            aborted(record_change(None, 9, &push(11, 1, 16))),
+            aborted(record_change(None, 9, &push(11, 1, 111))),
             "never begun"
         );
-        // Staging: not wounded; abandoned, aborted (§M21 T6 checks its
-        // writes first); it ends.
-        let st = record_change(
-            Some(&hb),
-            9,
-            &RecordOp::Stage {
-                ts: at(20),
-                writes: vec![b"k".to_vec()],
-            },
-        )
-        .unwrap();
+        // Staging: not wounded, not aborted when silent (its recovery
+        // decides); staged again higher, not lower; it ends.
+        let stage = |ts| RecordOp::Stage {
+            ts: at(ts),
+            rank: at(1),
+            now: at(16),
+            writes: vec![b"k".to_vec()],
+        };
+        let st = record_change(Some(&hb), 9, &stage(20)).unwrap();
         assert_eq!(st.status, Status::Staging(vec![b"k".to_vec()]));
-        assert_eq!(st.ts, at(20));
+        assert_eq!((st.ts, st.rank, st.heartbeat), (at(20), at(10), at(16)));
+        for p in [push(1, 1, 17), push(11, 1, 999)] {
+            assert_eq!(record_change(Some(&st), 9, &p), Some(st.clone()));
+        }
+        assert_eq!(record_change(Some(&st), 9, &stage(15)), Some(st.clone()));
+        assert_eq!(record_change(Some(&st), 9, &stage(25)).unwrap().ts, at(25));
+        // Made by its stage when none is there, ranked as it says.
+        let made = record_change(None, 9, &stage(20)).unwrap();
+        assert_eq!((made.ts, made.rank), (at(20), at(1)));
+        // Recovered: only as staged at that timestamp.
+        let rec_op = |ts, commit| RecordOp::Recover { ts: at(ts), commit };
         assert_eq!(
-            record_change(Some(&st), 9, &push(1, 1, 16)),
+            record_change(Some(&st), 9, &rec_op(19, true)),
             Some(st.clone())
+        );
+        assert_eq!(
+            record_change(Some(&st), 9, &rec_op(20, true))
+                .unwrap()
+                .status,
+            Status::Committed
+        );
+        assert!(aborted(record_change(Some(&st), 9, &rec_op(20, false))));
+        assert_eq!(
+            record_change(Some(&p), 9, &rec_op(10, false)),
+            Some(p.clone())
         );
         let c = record_change(
             Some(&st),
@@ -1701,7 +1879,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(c, rec(Status::Committed, 20, 15));
+        // (Its stage said it was alive at 16.)
+        assert_eq!(c, rec(Status::Committed, 20, 16));
         // Ended: nothing changes it.
         for op in [
             RecordOp::End {
@@ -1755,11 +1934,38 @@ mod tests {
     }
 
     #[test]
+    fn a_query_finds_an_intent_or_prevents_it() {
+        let db = db();
+        let mut tx = db.begin(TxnOptions::default()).unwrap();
+        let t = tx.as_mut();
+        let floor = Mark::default();
+        write(t, &floor, b"a", &intent_of(5, 10, Some(b"x"))).unwrap();
+        assert!(query(t, b"a", 5, at(10), 9).unwrap());
+        assert!(query(t, b"a", 5, at(12), 9).unwrap());
+        // Above the staged timestamp: not there.
+        assert!(!query(t, b"a", 5, at(9), 9).unwrap());
+        // Not written yet: prevented — written later, it lands above.
+        assert!(!query(t, b"b", 5, at(20), 9).unwrap());
+        assert_eq!(
+            write(t, &floor, b"b", &intent_of(5, 15, Some(b"y"))).unwrap(),
+            Written::Done(at(20).next())
+        );
+        assert!(!query(t, b"b", 5, at(20), 9).unwrap());
+        // Its own recovery prevents its own late write too.
+        assert!(!query(t, b"c", 5, at(20), 5).unwrap());
+        assert_eq!(
+            write(t, &floor, b"c", &intent_of(5, 15, None)).unwrap(),
+            Written::Done(at(20).next())
+        );
+    }
+
+    #[test]
     fn ops_and_outs_round_trip() {
         let i = intent_of(3, 4, Some(b"v"));
         let r = Record {
             status: Status::Staging(vec![b"a".to_vec(), Vec::new()]),
             ts: at(1),
+            rank: at(3),
             heartbeat: at(2),
         };
         let rec = |op| TxnOp::Record {
@@ -1836,8 +2042,20 @@ mod tests {
             rec(RecordOp::Heartbeat { now: at(2) }),
             rec(RecordOp::Stage {
                 ts: at(2),
+                rank: at(1),
+                now: at(3),
                 writes: vec![b"x".to_vec()],
             }),
+            rec(RecordOp::Recover {
+                ts: at(2),
+                commit: true,
+            }),
+            TxnOp::Query {
+                key: b"k".to_vec(),
+                txn: 3,
+                ts: at(2),
+                by: 4,
+            },
             rec(RecordOp::End {
                 outcome: Outcome::Abort,
             }),
@@ -1846,6 +2064,7 @@ mod tests {
                 pusher_ts: at(2),
                 now: at(3),
                 expiry: 4,
+                since: at(1),
             }),
             rec(RecordOp::Get),
         ] {
@@ -1871,6 +2090,7 @@ mod tests {
             TxnOut::Scanned(Scan::Locked(b"k".to_vec(), i.clone())),
             TxnOut::Scanned(Scan::Uncertain(at(1))),
             TxnOut::Refreshed(false),
+            TxnOut::Found(true),
             TxnOut::Resolved(true),
             TxnOut::OnePhase(OnePhase::Done),
             TxnOut::OnePhase(OnePhase::Locked(Vec::new(), i.clone())),

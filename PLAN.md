@@ -314,7 +314,7 @@ are marked ✅.
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
-| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅ (2026-12-09); T6 next |
+| | M21 | Distributed transactions (a timestamp oracle and HLC) | ◐ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅ (2026-12-09); T7 next |
 | | M22 | Distributed query execution | ⬜ |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
@@ -19176,7 +19176,35 @@ killed, the driver killed, a node decommissioned and one lost for good
       stops (CockroachDB's rule, measured from frames rather than
       pings).  *Checked*: the simulator's clock 500 ms ahead stops by
       itself; 300 seeds of faults, pauses and late frames stop no node.
-    - **T6** — parallel commits and their recovery.
+    - **T6** ✅ (2026-12-09) — parallel commits and their recovery
+      (CockroachDB's, from its documentation and its parallel-commits
+      RFC).  A commit across ranges sends its record — *staged* at its
+      timestamp, listing its writes — and every intent at once: one
+      round after its reads instead of three (begin, intents, end);
+      every intent there at or below the staged timestamp, it is
+      committed, and the answer goes back; the record is marked and
+      the intents resolved after.  An intent pushed higher moves it
+      (reads refreshed) and it stages again with what is left.  The
+      record is made by its stage (no begin); a pusher finding no
+      record for a recent intent waits (its record may be on its way),
+      for an old one writes it aborted.  A staging record met by an
+      older transaction, or silent past 2 s, is *recovered*: each
+      write queried (`TxnOp::Query`) — all there at or below its
+      timestamp, committed; one not, marked read there so it never can
+      be (a late write lands above), and aborted (`RecordOp::Recover`,
+      only if still staged at that timestamp).  The coordinator giving
+      up recovers its own record the same way — never aborts it
+      outright, since it may have committed already.  The record keeps
+      its rank apart from its timestamp, so wound-wait holds while it
+      stages.  *Checked*: unit tests (stage, recover, query and its
+      prevention); the simulator's clients send a batch on lanes of
+      their own (each its own session); half the seeds' coordinators
+      die one commit in 16 — with a write unsent, or after the answer
+      without finishing — so others recover both ways: 600 seeds
+      serializable; recovery that always commits, or a commit that
+      ignores the intents' timestamps, fail on seed 3.  On the calm
+      cluster 92 and 77 transactions committed where two phases
+      committed 76 and 57.
     - **T7** — SQL on the cluster: a session's transactions through the
       coordinator, the catalog in ranges; checked with Elle and
       invariants in the simulator and on real servers.

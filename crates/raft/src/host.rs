@@ -284,6 +284,14 @@ impl Host {
         rx.recv().ok().flatten()
     }
 
+    /// Where the range holding `key` ends, as this node's directory says
+    /// (`None`: the last range, or no directory yet) — a transaction's
+    /// coordinator cuts its spans there (§M21 T7).
+    pub fn range_end(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        s.directory.as_ref()?.range_of(key)?.desc.end.clone()
+    }
+
     /// What it is now.
     pub fn status(&self) -> Status {
         self.status

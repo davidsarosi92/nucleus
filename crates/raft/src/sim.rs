@@ -1010,11 +1010,11 @@ impl Cluster {
         for e in n.node.take_events() {
             match e {
                 Event::Answer { client, seq, out } => match self.txn_client(client) {
-                    Some(i) => self.txn_answer(i, id, seq, out),
+                    Some(i) => self.txn_answer(i, client, id, seq, out),
                     None => self.answer(id, client, seq, out),
                 },
                 Event::Moved { client, seq } => match self.txn_client(client) {
-                    Some(i) => self.txn_moved(i, id, seq),
+                    Some(i) => self.txn_moved(i, client, id, seq),
                     None => self.moved(id, client, seq),
                 },
                 Event::Gone(g) => self.gone_here(id, g),

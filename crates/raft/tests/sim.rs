@@ -495,6 +495,8 @@ fn transactions_under_faults() {
         let changes = c.range_changes_per_second;
         let clients = 1 + r.below(6);
         let keys = 1 + r.below(10);
+        // Coordinators dying in their parallel commits (§M21 T6).
+        c.txn_coordinators_die([0, 16][r.below(2) as usize]);
         c.start_txns(clients, keys, [2_000, 20_000][r.below(2) as usize]);
         let source = c.source;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

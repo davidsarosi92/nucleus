@@ -2807,19 +2807,26 @@ one timestamp to another (no version and no other's intent between:
 then marked there), one-phase commit (every write a version at once,
 refused when it would have to move), and a record's push (below).
 
-**Transactions across ranges** (`nucleus_raft::txn`, §M21 T3–T5).  A
+**Transactions across ranges** (`nucleus_raft::txn`, §M21 T3–T6).  A
 coordinator — `async` over a transport, polled step by step by the
 simulator, run to its end on a host — reads at the timestamp it took
 when it began and keeps its writes until it commits (its own reads see
 them).  Commit: no writes, nothing to do; writes on one range, one
-command; on several, the record begun beside the first write's key,
-an intent on each key, the record ended committed (the commit point),
-the intents resolved after.  A write pushed above the transaction's
+command; on several, a **parallel commit**: the record *staged* beside
+the first write's key — its timestamp and the keys it writes — and an
+intent on each key, all sent at once.  Once every intent is there at
+or below the staged timestamp the transaction is committed and
+answered; the record is marked committed and the intents resolved
+after.  A staging record met by an older transaction, or silent, is
+recovered: each listed key queried — all intents there, committed;
+one missing, that key marked so it never can be written below the
+timestamp, and aborted.  A write pushed above the transaction's
 timestamp, or a version within its read's uncertainty interval (hybrid
 clocks: `ts + max_offset`), moves the transaction there: every read is
 refreshed — unchanged up to the new timestamp, and marked there — or
 it aborts to be retried.  Conflicts on an intent are settled by age,
-wound-wait: the older transaction (by the timestamp its first attempt
+wound-wait (a staging record is recovered rather than aborted): the
+older transaction (by the timestamp its first attempt
 began at, kept through retries) aborts the younger's pending record,
 the younger waits — waits are always on an older one, so they form no
 cycle; a record silent for 2 s is aborted by whoever meets it.  A
@@ -2842,8 +2849,8 @@ seeing what the replay holds — a scan's keys exactly the replay's —
 strictly in real time's order with the oracle, and with no stale read
 with hybrid clocks.
 
-**Not yet:** rebalancing ranges over nodes that joined (§M23);
-parallel commits (§M21 T6); SQL on the cluster (T7).
+**Not yet:** rebalancing ranges over nodes that joined (§M23); SQL on
+the cluster (§M21 T7).
 
 **Linearizability** (`nucleus_raft::linearizable`): whether a history of
 operations — each with its call, its answer if one came, and what it
