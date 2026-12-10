@@ -11253,7 +11253,17 @@ with `--peer-tls-ca`, see "Members over TLS"):
     epoch older than the newest it voted for or granted, and learns a
     newer one from a lease it grants. So once a newer epoch is elected
     — or promoted by hand and leased — the old primary never gets its
-    lease again.
+    lease again.  The old primary still takes writes until the lease it
+    holds runs out, and a replica granting the newer epoch's lease takes
+    none of them (gh #33; Raft's follower, which takes no entries from a
+    leader of an older term once it knows a newer): every stream starts
+    with a heartbeat naming its primary's epoch, a commit that writes the
+    epochs names the newer one, and from the grant on, a commit from a
+    primary of an older epoch than one granted ends the stream — the
+    replica follows another member (the grant waits for a commit being
+    applied).  Its history so stops where the new primary's forks, and
+    it follows the new one without a seed; before, a commit there (a
+    login's audit record) left it past the fork.
   - **The election.** A replica that has not heard from its primary for
     two leases and a random part of one first asks whether a majority
     would vote for it (`V` with `pre`, Raft's pre-vote: nothing is kept,

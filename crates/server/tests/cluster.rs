@@ -1281,6 +1281,46 @@ fn a_client_follows_the_primary_through_a_failover() {
     c.end();
 }
 
+/// A replica whose member granted a newer epoch's primary its lease takes
+/// no more commits of the old primary, still leased a while (gh #33): a
+/// commit there after the grant is not in the new primary's history, and
+/// a replica that took it would be past the fork, to be seeded again
+/// (found by CI: a login's audit record, committed on the old primary).
+#[test]
+fn a_replica_takes_no_commit_of_a_replaced_primary() {
+    let c = Cluster::new(
+        "replaced",
+        &[Role::Primary, Role::Replica, Role::Replica],
+        0,
+    );
+    c.cut(&[(0, 1)], true);
+    c.r(1).promote().unwrap();
+    wait(
+        "the new primary's lease granted by the other replica",
+        || c.m(2).status().epoch >= 1,
+    );
+    // The old primary takes writes until its lease runs out: one now.
+    let written = sql(c.db(0), "INSERT INTO t VALUES (700, 'old')").is_ok();
+    wait("the old primary's lease lost", || !writes(c.db(0)));
+    wait("the new primary's lease", || {
+        c.m(1).status().leased && writes(c.db(1))
+    });
+    sql(c.db(1), "INSERT INTO t VALUES (601, 'r1')").unwrap();
+    let last = u64::from(c.db(1).engine().last_commit());
+    let started = Instant::now();
+    while c.r(2).state().applied < last {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the other replica not following the new primary (the old one's write taken: {written}): {:?}",
+            c.r(2).state()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ids(c.db(2)), ids(c.db(1)));
+    assert!(!ids(c.db(2)).contains(&700));
+    c.end();
+}
+
 /// The primary cut off from one replica only, which is then promoted by
 /// hand (`nc_promote`): the other replica learns the newer epoch from the
 /// new primary's lease requests and refuses the old one its lease; the

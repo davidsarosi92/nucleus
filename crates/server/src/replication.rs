@@ -1144,6 +1144,26 @@ impl Primary {
             let (k, b) = wire::encode(&Message::Routes(routes.clone()));
             out.write_all(&frame(k, &b))?;
         }
+        // This primary's epoch before any commit (gh #33): a replica whose
+        // member granted a newer epoch's primary its lease takes no commit
+        // of an older one's, so it must know which this is first.
+        {
+            let others = lock(&self.slots)
+                .by_name
+                .values()
+                .filter(|s| s.name != name)
+                .map(|s| (s.name.clone(), s.applied))
+                .collect();
+            let (k, b) = wire::encode(&Message::Heartbeat {
+                ts: u64::from(engine.last_commit()),
+                now: micros(SystemTime::now()),
+                epoch: epoch_of(&ours),
+                slots: others,
+            });
+            out.write_all(&frame(k, &b))?;
+            out.flush()?;
+            unanswered += 1;
+        }
         // Version 14's: the branches, on the main branch's stream, at the
         // start and again when they changed.
         let branches_sent = version == BRANCHES_VERSION && self.main.upgrade().is_none();
@@ -1484,6 +1504,11 @@ pub struct Replica {
     seeds: std::sync::atomic::AtomicU64,
     /// The main branch's replica: the other branches' replicas, by name.
     followers: Mutex<BTreeMap<String, Follower>>,
+    /// The newest epoch its member granted a primary's lease in (gh #33):
+    /// no commit of an older epoch's primary is applied after it — the
+    /// newer primary's history does not have it (Raft: a follower takes
+    /// no entries from a leader of an older term once it knows a newer).
+    known: Mutex<u64>,
 }
 
 impl std::fmt::Debug for Replica {
@@ -1635,6 +1660,7 @@ impl Replica {
             branch_of_written: std::sync::atomic::AtomicBool::new(false),
             seeds: std::sync::atomic::AtomicU64::new(0),
             followers: Mutex::new(BTreeMap::new()),
+            known: Mutex::new(0),
         });
         match me.position()? {
             Some((_, ts, slot)) => {
@@ -2030,6 +2056,14 @@ impl Replica {
         self.stopped()
     }
 
+    /// Its member granted a primary of `epoch` its lease (gh #33): from
+    /// now no commit of an older epoch's primary is applied here (one
+    /// being applied is committed first); it follows another member.
+    pub fn knows_epoch(&self, epoch: u64) {
+        let mut k = lock(&self.known);
+        *k = (*k).max(epoch);
+    }
+
     /// Follows the primary until [`Replica::stop`]: from where it is,
     /// again after each failure — from the next member
     /// ([`ReplicaConfig::alternates`]), waiting longer after each round
@@ -2192,6 +2226,11 @@ impl Replica {
         lock(&self.state).connected = true;
         lock(&self.state).error = None;
         let engine = self.db.engine();
+        // The epoch of the primary sending: the history's here until it
+        // says (a heartbeat) or a commit starts a newer (a promotion's).
+        let mut epoch = epoch_of(&epochs(&self.db)?);
+        // A commit's parts' newer epoch, if they start one.
+        let mut parts_epoch: Option<u64> = None;
         let mut open: Option<nucleus_txn::Transaction> = None;
         // Where the log was when the open transaction began.
         let mut open_lsn = 0;
@@ -2212,6 +2251,9 @@ impl Replica {
                 Message::Branches(_) => {}
                 Message::Children(list) => self.follow_children(&list)?,
                 Message::CommitPart(writes) => {
+                    if let Some(e) = starts_epoch(&writes)? {
+                        parts_epoch = Some(e);
+                    }
                     if open.is_none() {
                         open_lsn = engine.log_span().1;
                     }
@@ -2230,8 +2272,19 @@ impl Replica {
                     } else {
                         engine.log_span().1
                     };
+                    let of = match starts_epoch(&writes)? {
+                        Some(e) => Some(e),
+                        None => parts_epoch.take(),
+                    }
+                    .map_or(epoch, |e| e.max(epoch));
                     let mut t = open.take().unwrap_or_else(|| engine.begin_replicated());
                     write_all(&mut t, writes)?;
+                    // Held until it is committed: a lease granted in a
+                    // newer epoch waits, then no older commit comes in.
+                    let known = lock(&self.known);
+                    if *known > of {
+                        return Err(older_epoch(of, *known));
+                    }
                     t.put(
                         POSITION_KEY,
                         &position_value(restart, ts, &self.config.slot),
@@ -2250,6 +2303,8 @@ impl Replica {
                     // it is said applied: one sync a batch.
                     t.commit_replicated_lazy(Timestamp::from(ts), time)
                         .map_err(|e| e.to_string())?;
+                    drop(known);
+                    epoch = of;
                     if mark.is_some() {
                         self.branch_of_written
                             .store(true, std::sync::atomic::Ordering::Release);
@@ -2270,7 +2325,17 @@ impl Replica {
                     drop(s);
                     at = (restart, ts);
                 }
-                Message::Heartbeat { ts, now, slots, .. } => {
+                Message::Heartbeat {
+                    ts,
+                    now,
+                    slots,
+                    epoch: theirs,
+                } => {
+                    epoch = epoch.max(theirs);
+                    let known = *lock(&self.known);
+                    if known > epoch {
+                        return Err(older_epoch(epoch, known));
+                    }
                     self.mirror(&slots);
                     {
                         let mut m = lock(&self.marks);
@@ -2292,6 +2357,23 @@ impl Replica {
             }
         }
     }
+}
+
+/// The newest epoch a commit's writes start (a promotion's: its epochs
+/// written), if they do.
+fn starts_epoch(writes: &[wire::Write]) -> Result<Option<u64>, String> {
+    match writes.iter().find(|(k, _)| k == EPOCHS_KEY) {
+        Some((_, Some(v))) => Ok(Some(epoch_of(&read_epochs(v)?))),
+        _ => Ok(None),
+    }
+}
+
+/// A replica leaving a primary of an older epoch than one its member
+/// granted a lease in (gh #33).
+fn older_epoch(of: u64, known: u64) -> String {
+    format!(
+        "this primary is of epoch {of}, and a primary of epoch {known} holds a lease: following another"
+    )
 }
 
 fn write_all(t: &mut nucleus_txn::Transaction, writes: Vec<wire::Write>) -> Result<(), String> {

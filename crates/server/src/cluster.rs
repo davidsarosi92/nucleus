@@ -532,6 +532,11 @@ impl Member {
                         return no(known);
                     }
                 }
+                // Its replica takes no more of an older primary's commits
+                // (their history forks from this one's: gh #33).
+                if let Some(r) = lock(&self.replica).as_ref() {
+                    r.knows_epoch(*epoch);
+                }
                 s.heard = Some(Instant::now());
                 Reply {
                     granted: true,

@@ -20811,3 +20811,17 @@ fails part-way left recoverable.
   entries by `get_many`): one command a range, 750 → 12 ms; the cluster
   SQL tests 93 → 53 s.  A duplicate in the statement or held already is
   `23505` as before (a test, with mutants of both checks caught).
+- **2026-12-10** — gh #33's second part (a replica past the fork after
+  a promotion by hand): a replica granted the new primary its lease at
+  once but went on following the old one, which takes writes until its
+  own lease runs out (400 ms in the tests); a commit there in that time —
+  a login's audit record on CI — reached the replica and not the new
+  primary.  Now a replica takes no commit of an older epoch's primary
+  once its member granted a newer one's lease (Raft's rule for a
+  follower that has seen a newer term): the stream's epoch is known from
+  a heartbeat each primary now sends before any commit, or from a
+  commit writing the epochs (a promotion's); the grant waits for a
+  commit being applied.  A test writes on the old primary after the
+  grant: with the check off the replica is past the fork every time
+  (5 of 5), with it never; the failover tests 20 times in a row green.
+  Votes do not close the old stream (a candidate may lose).
