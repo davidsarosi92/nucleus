@@ -253,6 +253,7 @@ are marked ✅.
 | D29 | How transactions span ranges (§M21) | **Timestamps from both sources, one chosen per cluster: a timestamp oracle in the driver (TiDB's PD: batched, its high-water mark persisted ahead in the system range) — the default — and hybrid logical clocks (CockroachDB's, Kulkarni et al.) with a bound on clock offset and a read uncertainty interval, for clusters across regions; both behind principle 3's type.  Intents naming their transaction and a transaction record on the range of its first write; one-phase commit within a range, parallel commits across ranges with recovery by any reader; serializable by a timestamp cache and read refresh, snapshot isolation by not refreshing; a lock table with wait queues, pushes, deadlock detection, heartbeats** (2026-12-08, proposed with §M21's study; the user chose both timestamp sources now and the steps T1–T8) | TrueTime and commit wait (Spanner's): hardware clocks nucleus's users do not have; FoundationDB's sequencer and resolvers: a central commit pipeline nucleus does not have; Calvin's deterministic ordering: read and write sets known in advance, not interactive SQL; Accord: leaderless, young, built for a leaderless store; one source only: HLC alone rests every cluster's correctness on clocks, the oracle alone leaves regions (§M25) a round trip away |
 | D30 | How queries run on the cluster (§M22) | **Range fragments — scan, filter, projection, partial aggregation, top-N, limit — run by each range's leader inside its scan command at the transaction's timestamp, the whole span marked read; a versioned wire form of the pushable expressions, carried by the range layer as bytes and evaluated by the server's registered evaluator; gateway-centric execution first (every range of a span at once, partial results merged); joins by lookups batched per range and runtime filters pushed into fragments; the catalog cached on the gateway behind one version read a statement; flows between nodes (hash repartitioning) only if measurement shows the gateway as the bottleneck** (2026-12-09, proposed with §M22's study) | rows carried to the gateway and evaluated there (now: 226–906× one server on the bench); a dataflow runtime across nodes from the start (CockroachDB's DistSQL, MPP exchanges): its cost before the measurement that would justify it; SQL inside the range layer: `nucleus_raft` stays free of it |
 | D31 | How the cluster heals and balances itself, and how it is tested (§M23) | **Raft's leadership transfer (TimeoutNow); the driver balancing replicas and leaderships by count toward the mean (a band, a cap of moves per node), splitting ranges by size and by load (a key sampled from requests), moving leaderships off nodes scored slow; Jepsen-style tests on real processes — partitions, kills, pauses, clock skew — checked by Elle, a bank's sum and linearizability** (2026-12-10, proposed with §M23's study) | Rebalancing by load alone (CockroachDB's store rebalancer): needs the counts' balance first and load measures nucleus does not report yet; an external chaos framework (Chaos Mesh, Jepsen's Clojure harness) for §M23: Kubernetes or Clojure in the loop — Jepsen's own analysis is §M23.5 |
+| D32 | Time series, graphs and wide-column (§M17) | **Time series as functions and table forms over the column storage — TimescaleDB's names (`time_bucket`, `time_bucket_gapfill`, `locf`, `interpolate`, `first` / `last`, continuous aggregates), DuckDB's `ASOF JOIN`, partitions made as time goes on and dropped by retention, ALP for doubles; graph algorithms as table functions over a property graph, on a CSR built per call (DuckPGQ's way); PGQ's path modes and searches; wide-column as a table keyed by (partition, clustering)** (2026-12-11, proposed with §M17's study) | A time-series store of its own (InfluxDB TSM, Prometheus blocks): the column storage and partitions are one; a disk CSR (Kùzu): measured first; Cypher / GQL: SQL/PGQ is the standard; Gorilla / Chimp: ALP smaller and vectorizes; a CQL module: compatibility, not asked for |
 
 ---
 
@@ -311,7 +312,7 @@ are marked ✅.
 | | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
-| | M17 | Further models (decide later) | ⏸ |
+| | M17 | Further models: time series (buckets, gap filling, `ASOF JOIN`, partitions by time and retention, continuous aggregates, ALP), graph algorithms, PGQ completed; wide-column as tables | ◐ study written (2026-12-11, D32); steps TS1–TS7, GR1–GR4 |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
@@ -16452,10 +16453,179 @@ only rows its policies allow.
       `build-native.sh` checks: grown to 12 MiB on the user's word
       (2026-12-02, §M14.23 step 3).
 
-### §M17 — Further models ⏸
+### §M17 — Further models: time series and graphs ◐ (study 2026-12-11, D32)
 
-Decided later: wide-column, time series, graph (vectors are §M14.12).  All follow the same
-pattern: a mapping onto the ordered KV + operators in the shared executor.
+Decided later until 2026-12-11: wide-column, time series, graph (vectors
+are §M14.12).  All follow the same pattern: a mapping onto the ordered KV
++ operators in the shared executor.
+
+**Study (2026-12-11, D32).**  Begun on the owner's word (2026-12-11:
+"write the study for time series and graphs, and finish §M17").
+  - *What exists.*
+    - **Time series.**  `column` storage (§M14.20) encodes timestamps by
+      frame of reference and bit packing and is the layout meant for
+      events, logs and metrics; tables partition by range of a time
+      column and a storage policy moves old partitions from rows to
+      columns (§8.16); a table's expiry deletes rows whose time has
+      passed (§8.28); streams and changefeeds (§M16.5), live queries
+      (§M16.6); window functions, `date_trunc`, `generate_series` over
+      timestamps, quantiles and sketches (§M14.27); time travel
+      (`AS OF`).  Missing: buckets of any width (`date_trunc` has only
+      calendar units), filling the buckets with no rows, a join to "the
+      latest row at or before", partitions made as time goes on,
+      retention by dropping whole partitions, aggregates kept current as
+      rows arrive, and encodings that suit metrics (doubles are stored as
+      they are; a regular timestamp column still costs its frame's width
+      per value).
+    - **Graphs.**  §M14.34: recursive CTEs with per-round adaptive
+      joins, `SEARCH` / `CYCLE`, `USING KEY` (shortest paths as `min`),
+      SQL/PGQ property graphs with `GRAPH_TABLE … MATCH`, quantified
+      edges and `ANY SHORTEST`, all rewritten into ordinary joins.
+      Missing: algorithms over a whole graph (ranks, components,
+      communities, weighted paths, triangles, centrality); PGQ's path
+      modes, `ALL SHORTEST`, `ANY k` / `SHORTEST k`; a measurement
+      against graph engines.
+    - **Wide-column.**  A table whose primary key is (partition key,
+      clustering columns) is Bigtable's and Cassandra's row: rows of one
+      partition adjacent in the ordered KV, scanned in clustering order;
+      sparse columns are a `JSON` column or nullable columns (a `NULL`
+      costs a bit in rows and in columns); per-table LSM (§M14.28) gives
+      their write path; expiry gives their TTL.
+  - *Others.*
+    - **TimescaleDB** (docs): `time_bucket(width, ts [, origin |
+      offset | timezone])` — any width, months included, buckets aligned
+      to an origin (2000-01-03, a Monday, so weeks start on Mondays);
+      `time_bucket_gapfill(width, ts, start, finish)` in `GROUP BY` with
+      `locf(agg)` (last value carried forward) and `interpolate(agg)`
+      (linear, between the neighbouring buckets); `first(v, t)` /
+      `last(v, t)`; hypertables (a table cut into chunks by time,
+      chunks made on insert); retention policies dropping whole chunks;
+      continuous aggregates — a materialized `time_bucket` aggregate
+      refreshed by a policy over a window (`start_offset`,
+      `end_offset`), late writes found by an invalidation log of the
+      time ranges written, and "real-time" ones answering the
+      materialized buckets united with the newest rows computed live;
+      columnar compression with delta-of-delta and Gorilla.  Its names
+      are the ones developers — and models writing SQL — know best.
+    - **PostgreSQL 14+**: `date_bin(stride, source, origin)` (no months).
+    - **ClickHouse**: codecs `Delta`, `DoubleDelta`, `Gorilla`, `T64`,
+      chosen per column; `ORDER BY … WITH FILL FROM … TO … STEP …
+      INTERPOLATE`; `ASOF JOIN`; `TTL` per table and column.
+    - **DuckDB**: `ASOF [LEFT] JOIN b ON a.k = b.k AND a.t >= b.t`
+      (one inequality, `>=`, `>`, `<=` or `<`; each left row joined to
+      the nearest right row satisfying it), executed by sorting both
+      sides on (equalities, time) and merging; `time_bucket`; ALP for
+      doubles.
+    - **QuestDB / kdb+**: `SAMPLE BY 1h FILL(PREV | LINEAR | NULL | x)`,
+      `LATEST ON`, `aj` (the as-of join kdb+ introduced).
+    - **InfluxDB 3 (IOx)**: Arrow and Parquet, `date_bin_gapfill`,
+      `locf`, `interpolate` (TimescaleDB's forms again).
+    - **Compression papers**: Gorilla (Pelkonen et al., VLDB 2015:
+      delta-of-delta timestamps, XOR of consecutive doubles); Chimp
+      (Liakos et al., VLDB 2022); **ALP** (Afroozeh, Kuffó, Boncz, SIGMOD
+      2024): most doubles in practice are decimals printed with few
+      digits — ALP finds, per vector of 1,024, the exponent `e` and factor
+      `f` for which `round(x × 10^e / 10^f)` gives integers that decode
+      back exactly, frame-of-reference bit-packs those integers and keeps
+      the few that do not decode exactly as exceptions; real doubles
+      (no decimal origin) go to "ALP-RD", which bit-packs the front bits
+      by a small dictionary.  Faster to decode than Gorilla/Chimp (no
+      serial dependence: vectorizes) and smaller on most datasets.
+    - **Graph engines.**  **Neo4j GDS** projects a graph into memory and
+      runs algorithms on it: PageRank, weakly / strongly connected
+      components, Louvain / Leiden, label propagation, Dijkstra / A* /
+      delta-stepping, betweenness (Brandes), triangle count, node
+      similarity (Jaccard).  **DuckPGQ** (ten Wolde et al., CIDR 2023)
+      builds a CSR from the edge table on the fly, inside a query, and
+      runs path-finding as a vectorized multi-source BFS over it.  **Kùzu**
+      (CIDR 2023) keeps CSR adjacency lists on disk and joins by them
+      (factorized, worst-case-optimal).  **GraphBLAS** writes the
+      algorithms as sparse linear algebra.  **GAP benchmark** (Beamer et
+      al., 2015) names the kernels and their best known algorithms: BFS
+      direction-optimizing (Beamer 2012), SSSP delta-stepping (Meyer &
+      Sanders), PageRank (Gauss-Seidel / Jacobi), connected components
+      (Afforest, Sutton et al. 2018), betweenness (Brandes 2001), triangle
+      counting (ordered by degree).  Community detection: Louvain (Blondel
+      et al., 2008) and Leiden (Traag et al., 2019, which fixes Louvain's
+      badly connected communities).
+    - **SQL/PGQ** (ISO/IEC 9075-16:2023): path modes `WALK` / `TRAIL`
+      (no repeated edge) / `ACYCLIC` (no repeated vertex) / `SIMPLE`
+      (no repeated vertex but the ends), path searches `ALL SHORTEST`,
+      `ANY k`, `SHORTEST k`, `SHORTEST k GROUP`.
+  - *What nucleus takes* (D32, proposed).
+    - **Wide-column: no model of its own.**  It is a table keyed by
+      (partition, clustering) — DOCS says so with an example; a CQL wire
+      module would be compatibility (principle 11), not taken unless
+      asked.
+    - **Time series: functions and table forms, no "hypertable" kind.**
+      TimescaleDB's names (known to developers and to the models writing
+      their SQL), DuckDB's join, ALP's encoding:
+      - **TS1 — buckets and the time aggregates**: `time_bucket(width,
+        ts [, origin])` for timestamps, timestamptz and dates, months and
+        years included (calendar arithmetic), origin by default
+        2000-01-03 (2000-01-01 for months); `date_bin` as PostgreSQL's;
+        `first(v, t)` / `last(v, t)`; `IGNORE NULLS` / `RESPECT NULLS`
+        on `lag`, `lead`, `first_value`, `last_value`, `nth_value`
+        (SQL:2011's null treatment: "the last value seen").
+      - **TS2 — gaps filled**: `time_bucket_gapfill(width, ts [, start,
+        finish])` in `GROUP BY` makes the buckets no row fell in (per
+        group of the other grouping columns), its range from `start` /
+        `finish` or the query's `WHERE` on `ts`; `locf(agg)` and
+        `interpolate(agg)` around aggregates.
+      - **TS3 — `ASOF JOIN`**: DuckDB's form, `ASOF [LEFT] JOIN`, by
+        sorting both sides on the equalities and the time and merging;
+        an index on the right side's (keys, time) probed per left row
+        when the left side is small.
+      - **TS4 — partitions as time goes on, and retention**: `PARTITION
+        BY RANGE (t) EVERY (interval)` makes a partition for a row's
+        interval when it arrives (Oracle's interval partitioning,
+        TimescaleDB's chunks); `ALTER TABLE t SET RETENTION (interval)`
+        drops the partitions wholly older than now − interval (a range
+        delete, not rows), beside §8.16's storage policy (rows → columns
+        when old).
+      - **TS5 — continuous aggregates**: `CREATE MATERIALIZED VIEW v [WITH
+        (continuous)] AS …` and `REFRESH MATERIALIZED VIEW v` (as
+        PostgreSQL's: a table filled by a query); a continuous one is a
+        `time_bucket` aggregate kept current — buckets a commit wrote
+        recorded as invalidated, recomputed by the maintenance thread,
+        and a read answering the materialized buckets with those not
+        yet refreshed computed live (TimescaleDB's real-time aggregates).
+      - **TS6 — encodings for metrics**: column segments' doubles by ALP
+        (ALP-RD for those without decimal origin), timestamps and
+        integers by delta then frame of reference when that is smaller.
+      - **TS7 — measured**: TSBS's `cpu-only` shapes (Timescale's
+        benchmark: last point per host, max per hour per host, double
+        groupby) against PostgreSQL 18 (plain and with `date_bin`), and
+        DuckDB where it runs; sizes on disk; docs/benchmarks.md.
+    - **Graphs: algorithms over a property graph, built once per call.**
+      DuckPGQ's way: a CSR made from the graph's edge tables when the
+      call runs, in memory under the statement's budget, the algorithms
+      run on it in parallel; no new storage (an index on an edge table's
+      source is already its adjacency in key order):
+      - **GR1 — the CSR and the first algorithms**: table functions over
+        a graph — `graph_pagerank(g …)`, `graph_components(g)` (weakly
+        connected, Afforest), `graph_degrees(g)` — each row a vertex's
+        table, key and value; edge and vertex labels to restrict them.
+      - **GR2 — paths and communities**: `graph_shortest_paths(g, from
+        [, to] [, weight => property])` (Dijkstra, delta-stepping on
+        large graphs; unweighted: direction-optimizing BFS),
+        `graph_communities(g)` (Leiden), `graph_triangles(g)`,
+        `graph_betweenness(g)` (Brandes, sampled for large graphs),
+        `graph_similarity(g)` (Jaccard of neighbours, top k).
+      - **GR3 — PGQ completed**: path modes `TRAIL`, `ACYCLIC`,
+        `SIMPLE`; `ALL SHORTEST`, `ANY k`, `SHORTEST k`.
+      - **GR4 — measured**: LDBC Graphalytics-shaped graphs (generated,
+        power-law) — PageRank, components, BFS, SSSP, Leiden — against
+        NetworkX and igraph (and DuckPGQ's paths where it installs); a
+        GraphRAG example (vectors find the entry points, the graph
+        expands them) in the tutorial.
+  - *Not taken.*  A separate time-series store (InfluxDB's TSM,
+    Prometheus' blocks): the column storage and partitions are that
+    store already; a graph-native storage (Kùzu's disk CSR): measured
+    first (GR4) — a cached CSR per graph and snapshot is the next step if
+    building one per call costs too much; GQL / Cypher as a language:
+    SQL/PGQ is the standard nucleus speaks; Gorilla / Chimp: ALP is
+    smaller and vectorizes.
 
 ### §M17.5 — Read replicas, failover, management ✅
 
