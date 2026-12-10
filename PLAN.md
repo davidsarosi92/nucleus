@@ -318,7 +318,7 @@ are marked ✅.
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
 | | M21 | Distributed transactions (a timestamp oracle and HLC) | ✅ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅; T8 measured ✅ (2026-12-09) — ✅ |
 | | M22 | Distributed query execution | ✅ study and D30 (2026-12-09); Q0 the bench and the catalog cached ✅; Q1 range fragments (scan, filter, projection) ✅; #39 one-pass range scans ✅; Q2 aggregates, DISTINCT, top-N on the ranges ✅; Q3 lookups batched by range (key, prefix, secondary index), runtime filters ✅; Q4 TPC-H on the cluster measured, a statement's ranges read together ✅ — faster as ranges spread waits for #37 — ✅ (2026-12-09) |
-| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ◐ study and D31 (2026-12-10); B1 leadership transfer ✅, B2 balance ✅, B3 splits by size and load ✅, B4 slow nodes ✅, B5 Jepsen-style tests ✅, B6 measured |
+| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
 | **F4 — Above** | M24 | Federation / connectors | ⬜ |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
@@ -19736,7 +19736,7 @@ killed, the driver killed, a node decommissioned and one lost for good
     agreeing); faster as ranges spread: not before #37 (above).  TPC-H
     on the cluster: 191 → 60 ms (geometric mean; one server 1.4 ms).
 
-### §M23 — Fault tolerance + testing ◐
+### §M23 — Fault tolerance + testing ✅
 
 - Rebalancing, node failure handling, slow nodes.
 - Jepsen-style tests on a real network.
@@ -19973,6 +19973,30 @@ reports what each found.
     transactions (21,654 committed) strict-serializable by Elle, 37,395
     register operations on 374 registers (173 unknown) linearizable by
     both checkers; every total whole.
+
+**B6 — measured and closed ✅ (2026-12-10).**  In the simulator
+(`balance_and_slow_nodes_measured`, printed for `docs/benchmarks.md`):
+two nodes joining three with 24 ranges, replicas and leaderships even
+(as the driver judges: a move never makes a range less spread) in 5.1 s
+of simulated time — 12–17 replicas a node, the seed putting two of the
+first three in one region, so no range holds both and 25 replicas
+between them is all they can take; 4–6 leaderships.  A node leading 2 of
+8 ranges with 80 ms syncs: the clients' p50/p99 5/20 ms healthy, 6/91
+ms while it leads (its slow detection off), shed 0.2 s after it is
+judged, 5/12 ms after — asserted: shedding lowers the p99.  On real
+processes (the Jepsen-style test now measures, for each fault, the
+longest time no client's operation succeeded), 5 minutes, 68 faults: a
+slow link 0.14 s median, 0.34 s longest; a one-way cut 0.33 / 3.7 s; a
+pause 0.80 / 3.5 s; a kill 0.47 / 5.1 s.  Elections take 100–200 ms; the
+long ones are the faulted node's transactions holding hot keys until
+their records are taken for abandoned (`EXPIRY`, 2 s), and kills run
+past even that — gh #41, for the end of F3 with the other performance
+issues.  The restart's memory (B5): gh #40.
+  - *A first reading misled:* the join's spread stayed at 12–17 for two
+    minutes and looked stuck; the memberships showed why (no move left
+    that keeps a range as spread).  The measurement waits for the
+    driver's own judgement now, and the reason is checked, not assumed
+    (the localities printed: r1/z0, r0/z1, r0/z0).
 
 ### §M23.5 — Jepsen's analysis ⬜
 

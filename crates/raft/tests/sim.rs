@@ -513,6 +513,109 @@ fn a_slow_node_sheds_its_leaderships() {
     c.check_stores().unwrap();
 }
 
+/// What §M23 B6 measures in the simulator, printed for PLAN.md: how long
+/// replicas and leaderships take to even out once nodes join, how even
+/// they come out, and what a slow node costs the clients — with its
+/// leaderships shed, and without.
+#[test]
+fn balance_and_slow_nodes_measured() {
+    use std::collections::BTreeMap;
+    // Three nodes and 24 ranges; two more join.
+    let mut c = Cluster::with_groups(21, 3, 24, Faults::CALM, |c| c);
+    c.set_io_errors(0);
+    c.settle(20_000);
+    let ids: Vec<u64> = (1..=3)
+        .chain([c.join("zone=x1"), c.join("zone=x2")])
+        .collect();
+    let spread = |c: &Cluster| {
+        let mut r: BTreeMap<u64, usize> = ids.iter().map(|&n| (n, 0)).collect();
+        let mut l = r.clone();
+        let mut led = 0;
+        for &g in c.groups() {
+            // (No leader for a moment: a leadership changing hands.)
+            let Some(m) = c.membership(g) else { continue };
+            for v in m.voters {
+                *r.entry(v).or_default() += 1;
+            }
+            *l.entry(c.leader(g).unwrap()).or_default() += 1;
+            led += 1;
+        }
+        let range =
+            |m: &BTreeMap<u64, usize>| (*m.values().min().unwrap(), *m.values().max().unwrap());
+        (range(&r), range(&l), led == c.groups().len())
+    };
+    let joined = c.now;
+    let mut evened = None;
+    while c.now < joined + 120_000_000 {
+        c.run_until(c.now + 100_000);
+        let ((rlo, _), (llo, _), all) = spread(&c);
+        // Even as the driver judges it — as even as the localities let
+        // a range's replicas be (a move never makes a range less spread).
+        if all && rlo > 0 && llo > 0 && c.driver_idle() {
+            evened = Some(c.now - joined);
+            break;
+        }
+    }
+    let ((rlo, rhi), (llo, lhi), _) = spread(&c);
+    let evened = evened.expect("replicas and leaderships even within 120 s");
+    // (The seed's localities: nodes 2 and 3 share a region, so no range
+    // holds both — 25 replicas between them at most, 50 on the other
+    // three: 12–17 is as even as it gets.)
+    eprintln!(
+        "B6: 2 nodes joining 3 (24 ranges, 3 voters each): even in {} ms — \
+         {rlo}–{rhi} replicas a node, {llo}–{lhi} leaderships",
+        evened / 1_000
+    );
+    c.settle(30_000);
+    c.check_stores().unwrap();
+
+    // Five nodes, 8 ranges, clients at 200 operations a second.
+    let mut c = Cluster::with_groups(22, 5, 8, Faults::CALM, |c| c);
+    c.set_io_errors(0);
+    c.settle(10_000);
+    c.kv_ops_per_second = 200;
+    let leads = |c: &Cluster, n: u64| {
+        c.groups()
+            .iter()
+            .filter(|&&g| c.leader(g) == Some(n))
+            .count()
+    };
+    let phase = |c: &mut Cluster, millis: u64| {
+        let before = c.latencies().len();
+        c.chaos(millis, 0, 0);
+        let mut l = c.latencies()[before..].to_vec();
+        l.sort_unstable();
+        (l[l.len() / 2] / 1_000, l[l.len() * 99 / 100] / 1_000)
+    };
+    let healthy = phase(&mut c, 10_000);
+    let slow = (1..=5).max_by_key(|&n| leads(&c, n)).unwrap();
+    let led = leads(&c, slow);
+    // Its disk 80 ms a sync; nothing judged slow.
+    c.set_slow_sync(0);
+    c.set_sync(slow, 80_000);
+    let kept = phase(&mut c, 10_000);
+    // Judged: its leaderships shed.
+    c.set_slow_sync(30_000);
+    let judged = c.now;
+    while leads(&c, slow) > 0 && c.now < judged + 30_000_000 {
+        c.chaos(100, 0, 0);
+    }
+    assert_eq!(leads(&c, slow), 0, "node {slow} still leads");
+    let shed_in = (c.now - judged) / 1_000;
+    let shed = phase(&mut c, 10_000);
+    eprintln!(
+        "B6: a node leading {led} of 8 ranges syncing in 80 ms — operations' \
+         p50/p99: healthy {}/{} ms, slow and leading {}/{} ms, its leaderships \
+         shed in {shed_in} ms, then {}/{} ms",
+        healthy.0, healthy.1, kept.0, kept.1, shed.0, shed.1
+    );
+    assert!(
+        shed.1 < kept.1,
+        "shedding did not help: {kept:?} → {shed:?}"
+    );
+    c.check_linearizable().unwrap();
+}
+
 /// Ranges split of their own (§M23 B3): past a size, then while hot —
 /// the clients' operations linearizable, the stores agreeing; then,
 /// with a size far past theirs and no load, merged back.

@@ -53,6 +53,23 @@ const EACH: i64 = 1_000;
 const ACTIVE: u64 = 6;
 const APPENDS: u64 = 24;
 
+/// When each operation succeeded, every workload's: the pauses a fault
+/// causes are measured on it (§M23 B6).
+static SUCCEEDED: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+fn succeeded() {
+    SUCCEEDED.lock().unwrap().push(Instant::now());
+}
+
+/// A fault the nemesis did: what, to which node, when it began and when
+/// it was healed.
+struct Fault {
+    what: &'static str,
+    node: usize,
+    began: Instant,
+    healed: Instant,
+}
+
 /// A small generator of the test's own (SplitMix64), for its choices.
 struct Rng(u64);
 
@@ -303,6 +320,9 @@ fn banker(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, wrong: Arc<Mutex<Vec<S
             )
             .map(|_| done += 1)
         };
+        if r.is_ok() {
+            succeeded();
+        }
         if let Err(e) = r {
             let s = e.to_string();
             let _ = c.execute("ROLLBACK", &[]);
@@ -441,6 +461,7 @@ fn lister(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, h: Arc<History>) {
             };
         match run(c, &mut out) {
             Ok(()) => {
+                succeeded();
                 h.record("ok", process, &out);
                 h.done.lock().unwrap().push((Some(true), out));
             }
@@ -640,7 +661,10 @@ fn registrar(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, regs: Arc<Registers
                 .map(|r| (r.count == 1).then_some(op)),
         };
         match r {
-            Ok(Some(done)) => regs.record(k, process, "ok", done),
+            Ok(Some(done)) => {
+                succeeded();
+                regs.record(k, process, "ok", done)
+            }
             // A compare-and-set that found another value.
             Ok(None) => regs.record(k, process, "fail", op),
             Err(e) => {
@@ -851,10 +875,9 @@ fn nemesis(
     proxies: Arc<Vec<Proxy>>,
     stop: Arc<AtomicBool>,
     seed: u64,
-) -> Vec<String> {
+) -> Vec<Fault> {
     let mut rng = Rng(seed);
     let mut log = Vec::new();
-    let started = Instant::now();
     let nap = |stop: &AtomicBool, d: Duration| {
         let end = Instant::now() + d;
         while Instant::now() < end && !stop.load(Ordering::Relaxed) {
@@ -868,7 +891,7 @@ fn nemesis(
         }
         let n = rng.below(NODES as u64) as usize;
         let hold = Duration::from_millis(1_000 + rng.below(3_000));
-        let at = started.elapsed().as_secs_f64();
+        let began = Instant::now();
         let what = match rng.below(4) {
             0 => {
                 servers.lock().unwrap()[n].kill();
@@ -897,7 +920,12 @@ fn nemesis(
                 "slow to reach"
             }
         };
-        log.push(format!("{at:6.1}s n{n} {what} for {hold:?}"));
+        log.push(Fault {
+            what,
+            node: n,
+            began,
+            healed: Instant::now(),
+        });
     }
     log
 }
@@ -1095,12 +1123,51 @@ fn a_cluster_through_a_nemesis() {
         std::thread::sleep(Duration::from_millis(100));
     }
     stop.store(true, Ordering::Relaxed);
+    let run_end = Instant::now();
     let transfers: u64 = bankers.into_iter().map(|b| b.join().unwrap()).sum();
     for l in listers.into_iter().chain(registrars) {
         l.join().unwrap();
     }
-    for line in &log {
-        eprintln!("{line}");
+    // Each fault's pause: the longest time no operation succeeded, from
+    // when it began to 10 s past its healing (or the next fault).
+    let oks = {
+        let mut v = SUCCEEDED.lock().unwrap().clone();
+        v.sort_unstable();
+        v
+    };
+    let mut pauses: HashMap<&str, Vec<Duration>> = HashMap::new();
+    for (i, f) in log.iter().enumerate() {
+        let end = log
+            .get(i + 1)
+            .map_or(f.healed + Duration::from_secs(10), |n| n.began)
+            .min(f.healed + Duration::from_secs(10))
+            .min(run_end);
+        let mut last = f.began;
+        let mut longest = Duration::ZERO;
+        for &t in oks.iter().filter(|&&t| t > f.began && t <= end) {
+            longest = longest.max(t - last);
+            last = t;
+        }
+        longest = longest.max(end.saturating_duration_since(last));
+        eprintln!(
+            "{:7.1}s n{} {} for {:?}: the longest pause {longest:?}",
+            (f.began - history.start).as_secs_f64(),
+            f.node,
+            f.what,
+            f.healed - f.began
+        );
+        pauses.entry(f.what).or_default().push(longest);
+    }
+    let mut kinds: Vec<_> = pauses.into_iter().collect();
+    kinds.sort();
+    for (what, mut p) in kinds {
+        p.sort_unstable();
+        eprintln!(
+            "pauses, {what}: {} faults, median {:?}, longest {:?}",
+            p.len(),
+            p[p.len() / 2],
+            p[p.len() - 1]
+        );
     }
 
     // Every check run, what each finds reported at the end — a test that

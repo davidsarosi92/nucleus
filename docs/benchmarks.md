@@ -2315,6 +2315,42 @@ as the client's session's (#37).  So the ranges' spreading does not pay
 yet: the bench's `count(*)` over 50,000 rows costs 33 ms on one range
 and 58 ms on six.
 
+## Fault tolerance
+
+PLAN.md §M23 B6.  **In the simulator** (`cargo test --release -p
+nucleus-raft --test sim balance_and_slow_nodes_measured -- --nocapture`;
+simulated time, 10 ms ticks, disks syncing at once unless slowed):
+
+| what | measured |
+|---|---|
+| two nodes join three (24 ranges, 3 voters each): replicas and leaderships even | 5.1 s — 12–17 replicas a node (two nodes share a region: as even as the spread lets), 4–6 leaderships |
+| clients' operations, p50 / p99, healthy | 5 / 20 ms |
+| … a node leading 2 of 8 ranges syncing in 80 ms, kept leading | 6 / 91 ms |
+| … judged slow: its leaderships shed in | 0.2 s |
+| … then | 5 / 12 ms |
+
+**On real processes** (`NUCLEUS_JEPSEN_SECS=300 NUCLEUS_JEPSEN_SEED=12
+cargo test --release -p nucleus-cli --test jepsen -- --nocapture`): five
+servers on 127.0.0.1, twelve clients on hot keys through all of them,
+one fault at a time held 1–4 s; for each fault, the longest time no
+client's operation succeeded, from the fault to 10 s past its healing:
+
+| fault | faults | median | longest |
+|---|---:|---:|---:|
+| a link slow (20–200 ms a chunk) | 15 | 0.14 s | 0.34 s |
+| cut off from what comes in | 20 | 0.33 s | 3.7 s |
+| paused (`SIGSTOP`) | 17 | 0.80 s | 3.5 s |
+| killed, started again | 16 | 0.47 s | 5.1 s |
+
+Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS 27.2.1 — nucleus cbced32c+changes — 2026-12-10
+
+An election takes 100–200 ms; the longer pauses are the faulted node's
+transactions: their intents on the hot keys hold every other client
+until their records are taken for abandoned (2 s), and a kill's run
+longer still (issue #41).  A node killed and started again replays at
+most 64 MiB of its range store's log (379 MiB at the peak, from 2 GiB
+before; issue #40).
+
 ## Embedded editions
 
 PLAN.md §M14.23.  Python's in the process and over TCP are under *Local

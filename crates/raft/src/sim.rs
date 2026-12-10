@@ -1024,6 +1024,14 @@ impl Cluster {
         }
     }
 
+    /// Every node judging its syncs slow past `micros` on average from
+    /// now (`0`: never — a node then never sheds its leaderships).
+    pub fn set_slow_sync(&mut self, micros: Micros) {
+        for n in self.nodes.values_mut() {
+            n.node.set_slow_sync(micros);
+        }
+    }
+
     /// The nodes still in service (not removed).
     fn live(&self) -> Vec<NodeId> {
         self.nodes
@@ -1899,8 +1907,8 @@ impl Cluster {
     }
 
     /// Whether a driver runs, nothing under way, the replicas and the
-    /// leaderships even.
-    fn driver_idle(&self) -> bool {
+    /// leaderships even (as even as the localities let them be).
+    pub fn driver_idle(&self) -> bool {
         self.driver_node().is_some_and(|id| {
             self.nodes[&id]
                 .node

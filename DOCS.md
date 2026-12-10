@@ -3205,6 +3205,16 @@ the commits had collected).  The range store is now checkpointed every
 64 MiB of log, not 1 GiB as a database is: the same restart takes
 379 MiB.
 
+**Measured** (§M23 B6; `docs/benchmarks.md`, *Fault tolerance*).  Two
+nodes joining three, 24 ranges: replicas and leaderships even in 5.1 s
+of simulated time.  A node leading two of eight ranges with 80 ms
+syncs: the clients' p99 91 ms while it leads, its leaderships shed
+0.2 s after it is judged slow, 12 ms after (20 ms healthy).  On real
+processes, the longest time no client succeeds after a fault: a slow
+link 0.34 s; a cut, a pause or a kill 0.3–0.8 s at the median, up to
+3.5–5.1 s — the faulted node's transactions holding hot keys until
+their records are taken for abandoned (2 s), a kill's longer (#41).
+
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
 `nucleus-dos-settings`: `Layer` (`machine`, `user/<uid>`), `Settings` over
