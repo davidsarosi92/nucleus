@@ -2655,6 +2655,23 @@ reports show it or a while passes.  The system range's leadership stays:
 its leader runs the driver.  Nothing is evened while the driver has its
 own changes to make.
 
+**Sizes and loads** (§M23 B3, `node::Shape`).  Every 20 heartbeats
+(10 s in a server) a range's leader measures it: its bytes, from the
+store's estimate over its keys and their versions, and its requests a
+second — each command applied and read served counted, and while it
+runs hot a sample of their keys kept (§M18 S4's `nucleus_range::Load`,
+the same sampler and cut choice: CockroachDB's load-based splitting).
+Past 256 MiB it reports a key about its middle by bytes; hot (past
+2,500 requests a second, two measures in a row) the cut the sample
+chose; the driver, when it has nothing else to do, splits the range
+there.  Two neighbours on the same voters, each under 64 MiB and under
+half that load together, are merged back — unless the right one's
+start was a split *asked for* (`Request::Split`: recorded kept, the
+`00 28 08` records) or a part of a split for load is still held (5
+minutes); the gap between the thresholds keeps a range from splitting
+and merging back and forth.  (Ranges on different voters are not
+merged: moving one's replicas to the other's first is a later step.)
+
 Each step is sent to the range's leader as a membership change *from*
 the members it was decided on: stale, it is ignored.  A step is not
 recorded — the range's own membership is the state, so a new driver

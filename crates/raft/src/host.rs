@@ -174,6 +174,7 @@ pub fn joining_node(id: NodeId, address: &[u8], locality: &[u8]) -> Setup {
         timing: crate::driver::Timing::default(),
         address: address.to_vec(),
         locality: locality.to_vec(),
+        shape: crate::node::Shape::DEFAULT,
     }
 }
 

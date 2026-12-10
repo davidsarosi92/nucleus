@@ -294,6 +294,15 @@ fn report(w: &mut Writer, r: &Report) {
     w.u8(u8::from(r.changing));
     w.ids(&r.caught_up);
     w.u64(r.members_at);
+    w.u64(r.bytes);
+    w.u64(r.rate);
+    match &r.split_at {
+        Some(at) => {
+            w.u8(1 + u8::from(r.by_load));
+            w.bytes(at);
+        }
+        None => w.u8(0),
+    }
 }
 
 fn read_report(r: &mut Reader<'_>) -> Option<Report> {
@@ -307,6 +316,21 @@ fn read_report(r: &mut Reader<'_>) -> Option<Report> {
         changing: bool(r)?,
         caught_up: r.ids()?,
         members_at: r.u64()?,
+        bytes: r.u64()?,
+        rate: r.u64()?,
+        split_at: None,
+        by_load: false,
+    })
+    .and_then(|mut rep| {
+        match r.u8()? {
+            0 => {}
+            k @ (1 | 2) => {
+                rep.split_at = Some(r.bytes()?.to_vec());
+                rep.by_load = k == 2;
+            }
+            _ => return None,
+        }
+        Some(rep)
     })
 }
 
@@ -685,6 +709,10 @@ mod tests {
             changing: true,
             caught_up: vec![5],
             members_at: 31,
+            bytes: 1 << 30,
+            rate: 2600,
+            split_at: Some(vec![7, 7]),
+            by_load: true,
         };
         for msg in [
             Control::Heartbeat(Heartbeat {

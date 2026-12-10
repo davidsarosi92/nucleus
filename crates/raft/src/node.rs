@@ -345,6 +345,78 @@ pub struct Setup {
     pub address: Vec<u8>,
     /// Where it stands (`region=…,zone=…`).
     pub locality: Vec<u8>,
+    /// How its ranges are sized.
+    pub shape: Shape,
+}
+
+/// How a cluster's ranges are sized (PLAN.md §M23 B3): a range's leader
+/// measures its size and load every few heartbeats and reports where to
+/// split it, past `sizes.split` or hot; the driver splits it, and merges
+/// neighbours each below `sizes.merge` and half the load threshold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    /// Bytes past which a range splits, below which it merges.
+    pub sizes: nucleus_range::Sizes,
+    /// Requests a second past which it splits by load.
+    pub load: nucleus_range::LoadRules,
+    /// Measured every this many heartbeats (each costs a few pages read).
+    pub check_every: u64,
+    /// The parts of a split for load kept from merges this many ticks.
+    pub hold: u64,
+}
+
+impl Shape {
+    /// A server's: splits past 256 MiB (TiKV's region size) or 2,500
+    /// requests a second (CockroachDB's load threshold), measured every
+    /// 20 heartbeats (10 s, TiKV's split check); merges below 64 MiB and
+    /// half the load; load splits' parts held 5 minutes (30,000 ticks of
+    /// 10 ms).
+    pub const DEFAULT: Self = Self {
+        sizes: nucleus_range::Sizes::DEFAULT,
+        load: nucleus_range::LoadRules::DEFAULT,
+        check_every: 20,
+        hold: 30_000,
+    };
+
+    /// Neither splits nor merges of its own.
+    pub const OFF: Self = Self {
+        sizes: nucleus_range::Sizes {
+            split: u64::MAX,
+            merge: 0,
+            merged: 0,
+        },
+        load: nucleus_range::LoadRules::OFF,
+        check_every: 20,
+        hold: 0,
+    };
+
+    /// Whether it splits or merges at all.
+    fn on(&self) -> bool {
+        self.sizes.split < u64::MAX || self.sizes.merge > 0 || self.load.per_second > 0.0
+    }
+
+    /// The driver's part.
+    fn merging(&self) -> crate::driver::Merging {
+        crate::driver::Merging {
+            below_bytes: self.sizes.merge,
+            below_rate: if self.load.per_second > 0.0 {
+                (self.load.per_second / 2.0) as u64
+            } else {
+                u64::MAX
+            },
+            hold: self.hold,
+        }
+    }
+}
+
+/// A range's size and load as its leader last measured them: bytes,
+/// requests a second, where to split it and whether for load.
+#[derive(Debug, Clone, Default)]
+struct Measured {
+    bytes: u64,
+    rate: u64,
+    split_at: Option<Vec<u8>>,
+    by_load: bool,
 }
 
 /// A node: its groups, their ranges and the store they share.
@@ -385,6 +457,17 @@ pub struct Node {
     /// The term of the last driver here and its commands' last number
     /// (the next one made in that term goes on from it).
     driver_seq: (crate::Term, u64),
+    /// How its ranges are sized.
+    shape: Shape,
+    /// The load of each range it led, counted as it applies.
+    loads: BTreeMap<GroupId, nucleus_range::Load>,
+    /// Each range it leads as last measured.
+    measured: BTreeMap<GroupId, Measured>,
+    /// Heartbeats so far.
+    heartbeats: u64,
+    /// Its wall clock's first reading and the instant then: the instant
+    /// a wall reading stands for (a simulation's clock its own).
+    clock0: Option<(u64, std::time::Instant)>,
     /// Where the driver was last heard of.
     driver_hint: Option<NodeId>,
     /// Heartbeats sent since the driver last answered (mod 8).
@@ -453,6 +536,11 @@ impl Node {
             routing: Routing::default(),
             driver: None,
             driver_seq: (0, 0),
+            shape: setup.shape,
+            loads: BTreeMap::new(),
+            measured: BTreeMap::new(),
+            heartbeats: 0,
+            clock0: None,
             driver_hint: None,
             unanswered: 0,
             directory: None,
@@ -844,6 +932,25 @@ impl Node {
         let id = self.groups.id();
         assert!(app.ready, "node {id} applies group {g} without its state");
         let mut range = app.range().clone();
+        if self
+            .groups
+            .raft(g)
+            .is_some_and(|r| r.role() == Role::Leader)
+        {
+            let load = self.loads.entry(g).or_default();
+            for e in &entries {
+                let Kind::Command(bytes) = &e.kind else {
+                    continue;
+                };
+                if !load.sampling() {
+                    load.count_one();
+                } else if let Some(c) = crate::kv::Command::decode(bytes)
+                    && let Some(&k) = c.op.keys().first()
+                {
+                    load.note(k, c.op.end());
+                }
+            }
+        }
         let effects = apply_entries(&self.db, g, &mut range, &entries)?;
         app.range = Some(range);
         app.index = entries.last().expect("some").index;
@@ -871,6 +978,8 @@ impl Node {
                     }
                 }
                 Effect::Merged { right } => {
+                    self.loads.remove(&right);
+                    self.measured.remove(&right);
                     if !self.groups.is_tombstoned(right) {
                         self.groups.destroy(right);
                     }
@@ -920,6 +1029,9 @@ impl Node {
                 continue;
             };
             if self.apps[&g].range().serves(&key) {
+                if let Some(load) = self.loads.get(&g) {
+                    load.note(&key, None);
+                }
                 let out = self.db.read(|t| crate::range::get(t, &key))?;
                 self.events.push(Event::Answer { client, seq, out });
             } else {
@@ -1166,6 +1278,30 @@ impl Node {
     /// in at once); the destination `None` if it knows no driver (the
     /// caller sends it to a node it knows).
     pub fn heartbeat(&mut self) -> Option<(Option<NodeId>, Control)> {
+        self.heartbeats += 1;
+        if self.shape.on()
+            && self
+                .heartbeats
+                .is_multiple_of(self.shape.check_every.max(1))
+        {
+            let leading: Vec<(GroupId, Descriptor)> = self
+                .groups
+                .rafts()
+                .filter(|(_, r)| r.role() == Role::Leader)
+                .filter_map(|(g, _)| {
+                    let app = self.apps.get(&g).filter(|a| a.ready)?;
+                    Some((g, app.range().desc.clone()))
+                })
+                .collect();
+            self.measured
+                .retain(|g, _| leading.iter().any(|(l, _)| l == g));
+            for (g, d) in leading {
+                // (Unmeasured this time, if the store would not say.)
+                if let Ok(m) = self.measure_range(g, &d) {
+                    self.measured.insert(g, m);
+                }
+            }
+        }
         let mut led = Vec::new();
         let mut frozen = Vec::new();
         for (g, r) in self.groups.rafts() {
@@ -1193,6 +1329,10 @@ impl Node {
                         .filter(|&l| r.caught_up(l))
                         .collect(),
                     members_at: r.membership_index(),
+                    bytes: self.measured.get(&g).map_or(0, |m| m.bytes),
+                    rate: self.measured.get(&g).map_or(0, |m| m.rate),
+                    split_at: self.measured.get(&g).and_then(|m| m.split_at.clone()),
+                    by_load: self.measured.get(&g).is_some_and(|m| m.by_load),
                 });
             }
         }
@@ -1323,6 +1463,70 @@ impl Node {
     /// caller before each turn (the node keeps no clock).
     pub fn set_wall(&mut self, micros: u64) {
         self.wall = micros;
+        self.clock0
+            .get_or_insert((micros, std::time::Instant::now()));
+    }
+
+    /// Its ranges sized so from now.
+    pub fn set_shape(&mut self, shape: Shape) {
+        self.shape = shape;
+        if let Some(d) = self.driver.as_mut() {
+            d.set_merging(shape.merging());
+        }
+    }
+
+    /// The instant its wall clock's reading stands for.
+    fn instant(&mut self) -> std::time::Instant {
+        let wall = self.wall;
+        let (w0, i0) = *self.clock0.get_or_insert((wall, std::time::Instant::now()));
+        i0 + std::time::Duration::from_micros(wall.saturating_sub(w0))
+    }
+
+    /// Range `g`'s size and load measured, with where to split it, if
+    /// anywhere (PLAN.md §M23 B3): past its size, about its middle by
+    /// bytes (the store's estimate, its versions' keys first); hot, where
+    /// its load's sample says (the middle cut, if several).
+    fn measure_range(&mut self, g: GroupId, desc: &Descriptor) -> Fallible<Measured> {
+        let now = self.instant();
+        let shape = self.shape;
+        let load = self.loads.entry(g).or_default();
+        let verdict = load.pass(now, &shape.load, &desc.start);
+        let rate = load.rate() as u64;
+        let end = desc.end.as_deref();
+        let inside = |k: &Vec<u8>| *k > desc.start && end.is_none_or(|e| k.as_slice() < e);
+        let (bytes, by_size) = self.db.read(|t| {
+            let (s, e) = crate::mvcc::span(&desc.start, end);
+            let versions = t.approx_bytes(&s, Some(&e))?.unwrap_or(0);
+            let bytes = versions + t.approx_bytes(&desc.start, end)?.unwrap_or(0);
+            if bytes <= shape.sizes.split {
+                return Ok((bytes, None));
+            }
+            let mut at = t
+                .split_points_fine(&s, Some(&e), 2)?
+                .first()
+                .and_then(|k| crate::mvcc::key_of(k))
+                .filter(inside);
+            if at.is_none() {
+                at = t
+                    .split_points_fine(&desc.start, end, 2)?
+                    .into_iter()
+                    .find(&inside);
+            }
+            Ok((bytes, at))
+        })?;
+        let (split_at, by_load) = match (by_size, verdict) {
+            (Some(at), _) => (Some(at), false),
+            (None, nucleus_range::Verdict::Split(cuts)) => {
+                (cuts.get(cuts.len() / 2).cloned().filter(inside), true)
+            }
+            (None, _) => (None, false),
+        };
+        Ok(Measured {
+            bytes,
+            rate,
+            split_at,
+            by_load,
+        })
     }
 
     /// Where its cluster's timestamps come from, once the driver told it.
@@ -1578,6 +1782,7 @@ impl Node {
             if self.driver_seq.0 == term {
                 d.continue_after(self.driver_seq.1);
             }
+            d.set_merging(self.shape.merging());
             self.driver = Some(d);
         }
         let applied = applied.unwrap_or(0);
@@ -1661,6 +1866,7 @@ mod tests {
                 timing: Timing::default(),
                 address: Vec::new(),
                 locality: Vec::new(),
+                shape: Shape::OFF,
             };
             let mut node = Node::open(groups, Engine::new(db), &setup).expect("opens");
             let hard = HardState {

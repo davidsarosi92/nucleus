@@ -11,9 +11,11 @@
 
 use nucleus_platform::{Rng, SplitMix64};
 use nucleus_raft::driver::{NodeState, Request, Rule};
+use nucleus_raft::node::Shape;
 use nucleus_raft::sim::{Cluster, Faults, SIM_MAX_OFFSET, TICK};
 use nucleus_raft::time::Source;
 use nucleus_raft::{Config, Role};
+use nucleus_range::{LoadRules, Sizes};
 
 /// Group 1's leader of the highest term.
 fn leader(c: &Cluster) -> Option<u64> {
@@ -383,6 +385,21 @@ fn raft_under_faults() {
         let changes = c.range_changes_per_second;
         // Timestamps asked through every node.
         c.time_asks_per_second = 50;
+        // A seed in four, ranges sized of their own (§M23 B3): split past
+        // 16 KiB or 20 requests a second, merged back when small and cold.
+        let shaped = r.below(4) == 0;
+        if shaped {
+            c.set_shape(Shape {
+                sizes: Sizes::split_past(16 << 10),
+                load: LoadRules {
+                    per_second: 20.0,
+                    parts: 2,
+                    hold: std::time::Duration::ZERO,
+                },
+                check_every: 2,
+                hold: 100,
+            });
+        }
         let source = c.source;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.chaos(4_000, faults_per_second, 100);
@@ -434,7 +451,7 @@ fn raft_under_faults() {
             }
             Err(e) => {
                 eprintln!(
-                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}, {replacements} replacements, {changes} range changes a second, timestamps from {source:?}"
+                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {n} nodes, {groups} groups, {net:?}, pre-vote {pre_vote}, CheckQuorum {check_quorum}, {replacements} replacements, {changes} range changes a second, ranges sized of their own {shaped}, timestamps from {source:?}"
                 );
                 std::panic::resume_unwind(e);
             }
@@ -449,6 +466,54 @@ fn raft_under_faults() {
          the slowest to settle {} ms (seed {worst_seed})",
         worst / 1_000
     );
+}
+
+/// Ranges split of their own (§M23 B3): past a size, then while hot —
+/// the clients' operations linearizable, the stores agreeing; then,
+/// with a size far past theirs and no load, merged back.
+#[test]
+fn ranges_split_and_merge_of_their_own() {
+    let mut c = Cluster::with_groups(7, 3, 1, Faults::CALM, |c| c);
+    c.set_io_errors(0);
+    c.settle(10_000);
+    let shape = |split: u64, per_second: f64| Shape {
+        sizes: Sizes::split_past(split),
+        load: LoadRules {
+            per_second,
+            parts: 2,
+            hold: std::time::Duration::ZERO,
+        },
+        check_every: 2,
+        hold: 0,
+    };
+    // By size alone: 3,000 keys over ranges of 16 KiB.
+    c.set_shape(shape(16 << 10, 0.0));
+    c.set_keys(3_000);
+    c.kv_ops_per_second = 1_000;
+    c.chaos(30_000, 0, 0);
+    c.settle(30_000);
+    let by_size = c.stats.splits;
+    assert!(by_size >= 2, "{by_size} splits by size");
+    c.check_linearizable().unwrap();
+    c.check_stores().unwrap();
+    // By load alone: past 30 requests a second (50–90 each now).
+    c.set_shape(shape(64 << 20, 30.0));
+    c.chaos(30_000, 0, 0);
+    c.settle(30_000);
+    let by_load = c.stats.splits - by_size;
+    assert!(by_load >= 1, "{by_load} splits by load");
+    c.check_linearizable().unwrap();
+    c.check_stores().unwrap();
+    // Cold, and small for ranges of 4 MiB: merged back.
+    c.kv_ops_per_second = 0;
+    c.set_shape(shape(4 << 20, 2_500.0));
+    c.chaos(60_000, 0, 0);
+    c.settle(30_000);
+    let merges = c.stats.merges;
+    assert!(merges >= 1, "{merges} merges");
+    c.check_linearizable().unwrap();
+    c.check_stores().unwrap();
+    eprintln!("{by_size} splits by size, {by_load} by load, {merges} merges");
 }
 
 /// Transactions across ranges on a calm cluster (PLAN.md §M21 T3): a

@@ -62,7 +62,7 @@ use crate::driver::{Control, NodeState, Request, SYSTEM, Timing};
 use crate::kv::{Command, Op};
 use crate::linearizable::{Operation, Register, RegisterOp};
 use crate::multi::{GroupId, MultiNode};
-use crate::node::{Engine, Event, Fallible, Fault, Node, Routing, Setup};
+use crate::node::{Engine, Event, Fallible, Fault, Node, Routing, Setup, Shape};
 use crate::range::{Descriptor, INIT_INDEX, Image, key, key_number};
 use crate::time::{Hybrid, Source};
 use crate::wire::Frame;
@@ -706,6 +706,8 @@ pub struct Cluster {
     pub range_changes_per_second: u64,
     /// Idle groups quiesce.
     pub quiescence: bool,
+    /// How the ranges are sized (by default: never of their own).
+    shape: Shape,
     /// The checks across nodes after every event (the lease's, log
     /// matching) — off only to measure what the nodes cost.
     pub checking: bool,
@@ -857,16 +859,28 @@ impl Cluster {
             change_started: 0,
             range_changes_per_second: 0,
             quiescence,
+            shape: Shape::OFF,
             checking: true,
             source,
             time_asks_per_second: 0,
             times: Times::default(),
             txns: txn::Work::default(),
         };
+        // (The load samples' random numbers this run's own.)
+        nucleus_range::reseed_thread(seed);
         for &id in &voters {
             c.add_node(id, &voters);
         }
         c
+    }
+
+    /// The ranges sized so from now.
+    pub fn set_shape(&mut self, shape: Shape) {
+        self.shape = shape;
+        for n in self.nodes.values_mut() {
+            n.node.set_shape(shape);
+            n.setup.shape = shape;
+        }
     }
 
     /// Idle groups quiesce (or not, from now).
@@ -969,6 +983,7 @@ impl Cluster {
             address: id.to_be_bytes().to_vec(),
             locality: format!("region=r{},zone=z{}", self.rng.below(2), self.rng.below(3))
                 .into_bytes(),
+            shape: self.shape,
         };
         let node = boot(&fs, &setup, self.disk.segment_limit, self.trace);
         self.nodes.insert(
@@ -1637,12 +1652,20 @@ impl Cluster {
         let deadline = start + millis * 1_000;
         let mut proposed: BTreeMap<GroupId, (Index, Term)> = BTreeMap::new();
         let mut done: BTreeSet<GroupId> = BTreeSet::new();
+        let mut settled_groups = self.groups.clone();
         while self.now < deadline {
             self.run_until(self.now + TICK);
             self.reconfigure();
             self.observe();
             if self.replacing.is_some() || !self.driver_idle() {
                 continue;
+            }
+            // The ranges split or merged meanwhile (the driver sizes
+            // them, §M23 B3): every group looked at afresh.
+            if self.groups != settled_groups {
+                settled_groups.clone_from(&self.groups);
+                done.clear();
+                proposed.clear();
             }
             for g in self.groups.clone() {
                 if done.contains(&g) {

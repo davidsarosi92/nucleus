@@ -96,6 +96,9 @@ const RANGE: u8 = 0x04;
 const RULE: u8 = 0x05;
 const INTENT: u8 = 0x06;
 const TIME: u8 = 0x07;
+/// A range's start kept from automatic merges: the right range of a split
+/// asked for (PLAN.md §M23 B3), by its id.
+const KEPT: u8 = 0x08;
 
 fn record(kind: u8, id: Option<u64>) -> Vec<u8> {
     let mut k = PREFIX.to_vec();
@@ -542,6 +545,38 @@ pub struct Report {
     pub caught_up: Vec<NodeId>,
     /// Where its members are known as of (their entry's index).
     pub members_at: Index,
+    /// About how many bytes it holds, as last measured (PLAN.md §M23 B3).
+    pub bytes: u64,
+    /// Requests a second it served, as last measured.
+    pub rate: u64,
+    /// Where its leader would split it — past its size, or hot (`by_load`)
+    /// — if anywhere.
+    pub split_at: Option<Vec<u8>>,
+    /// The split is for its load (its parts kept from merges a while).
+    pub by_load: bool,
+}
+
+/// When the driver merges ranges back (PLAN.md §M23 B3; splits are its
+/// ranges' leaders' to propose).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Merging {
+    /// Two neighbours each holding fewer bytes than this ...
+    pub below_bytes: u64,
+    /// ... and serving fewer requests a second than this together, are
+    /// merged (`0` either: never).
+    pub below_rate: u64,
+    /// The parts of a split for load are kept from merges this many
+    /// ticks.
+    pub hold: u64,
+}
+
+impl Merging {
+    /// No merges.
+    pub const OFF: Self = Self {
+        below_bytes: 0,
+        below_rate: 0,
+        hold: 0,
+    };
 }
 
 /// A node to the driver, every few ticks.
@@ -785,6 +820,14 @@ pub struct Driver {
     /// Leaderships being handed over to even the nodes' out: range →
     /// (from, to, when sent) — counted as done until reported or given up.
     leading: BTreeMap<GroupId, (NodeId, NodeId, u64)>,
+    /// When ranges are merged back.
+    merging: Merging,
+    /// Splits it asked of itself (range, at), whether for load.
+    auto: BTreeMap<(GroupId, Vec<u8>), bool>,
+    /// Ranges whose start no automatic merge removes ([`KEPT`]).
+    kept: BTreeSet<GroupId>,
+    /// Ranges made by a split for load: kept from merges until (tick).
+    held: BTreeMap<GroupId, u64>,
     /// When each node was last heard (its tick).
     heard: BTreeMap<NodeId, u64>,
     /// Each range's latest report (the highest term's).
@@ -882,6 +925,10 @@ impl Driver {
                 Rule::decode(start, &v).ok_or_else(|| corrupt("rule"))?,
             );
         }
+        let mut kept = BTreeSet::new();
+        for (k, _) in scan(KEPT)? {
+            kept.insert(id_of(&k)?);
+        }
         let intent = t
             .get(&record(INTENT, None))?
             .map(|v| Intent::decode(&v).ok_or_else(|| corrupt("intent")))
@@ -907,6 +954,10 @@ impl Driver {
             moved: BTreeMap::new(),
             rebalancing: None,
             leading: BTreeMap::new(),
+            merging: Merging::OFF,
+            auto: BTreeMap::new(),
+            kept,
+            held: BTreeMap::new(),
             heard: BTreeMap::new(),
             reports: BTreeMap::new(),
             reporter: BTreeMap::new(),
@@ -1335,6 +1386,9 @@ impl Driver {
             return out;
         }
         if self.intent.is_none() {
+            if self.requests.is_empty() {
+                self.reshape();
+            }
             self.begin(&mut out);
         } else {
             self.drive(&mut out);
@@ -1354,6 +1408,74 @@ impl Driver {
             }
             .encode(),
         )
+    }
+
+    /// The ranges whose start no automatic merge removes (the right
+    /// ranges of splits asked for).
+    pub fn kept(&self) -> &BTreeSet<GroupId> {
+        &self.kept
+    }
+
+    /// When ranges are merged back (by default never).
+    pub fn set_merging(&mut self, m: Merging) {
+        self.merging = m;
+    }
+
+    /// A split or a merge it asks of itself (PLAN.md §M23 B3), if one is
+    /// due: a range whose leader reported where to split it — past its
+    /// size, or hot — split there; else two neighbours small and cold,
+    /// on the same voters, merged — unless the right one's start was
+    /// split for by request ([`KEPT`]) or either is a part of a split for
+    /// load still held.  (TiKV's split checker and PD's merges,
+    /// CockroachDB's split and merge queues.)
+    fn reshape(&mut self) {
+        let now = self.now;
+        self.held.retain(|_, &mut until| until > now);
+        let fresh = |g: GroupId| {
+            self.reported
+                .get(&g)
+                .is_some_and(|&at| now - at < self.timing.suspect_after)
+        };
+        let split = self.reports.values().find_map(|r| {
+            let at = r.split_at.clone()?;
+            (r.range != SYSTEM && !r.frozen && fresh(r.range) && self.ranges.contains_key(&r.range))
+                .then_some((r.range, at, r.by_load))
+        });
+        if let Some((range, at, by_load)) = split {
+            self.auto.insert((range, at.clone()), by_load);
+            self.requests.push_back(Request::Split { range, at });
+            return;
+        }
+        let m = self.merging;
+        if m.below_bytes == 0 || m.below_rate == 0 {
+            return;
+        }
+        let small = |g: GroupId| {
+            fresh(g)
+                && !self.held.contains_key(&g)
+                && self
+                    .reports
+                    .get(&g)
+                    .is_some_and(|r| !r.frozen && r.split_at.is_none() && r.bytes < m.below_bytes)
+        };
+        let rate = |g: GroupId| self.reports.get(&g).map_or(u64::MAX, |r| r.rate);
+        let merge = self.ranges.values().find_map(|l| {
+            let r = self
+                .ranges
+                .values()
+                .find(|d| l.end.as_ref() == Some(&d.start))?;
+            (l.id != SYSTEM
+                && r.id != SYSTEM
+                && !self.kept.contains(&r.id)
+                && small(l.id)
+                && small(r.id)
+                && rate(l.id).saturating_add(rate(r.id)) < m.below_rate
+                && self.colocated(l.id, r.id))
+            .then_some(l.id)
+        });
+        if let Some(left) = merge {
+            self.requests.push_back(Request::Merge { left });
+        }
     }
 
     /// The next change asked begun: its intent written (a split's new
@@ -1454,7 +1576,21 @@ impl Driver {
                         right: *right,
                         generation: generation + 1,
                     };
-                    self.finish(change, vec![l, r], None, out);
+                    let mut extra = Vec::new();
+                    match self.auto.remove(&(*left, at.clone())) {
+                        // Asked for (or by a driver before): kept.
+                        None => {
+                            extra.push((record(KEPT, Some(*right)), Some(Vec::new())));
+                            self.kept.insert(*right);
+                        }
+                        Some(true) => {
+                            let until = self.now + self.merging.hold;
+                            self.held.insert(*left, until);
+                            self.held.insert(*right, until);
+                        }
+                        Some(false) => {}
+                    }
+                    self.finish_with(change, vec![l, r], None, extra, out);
                     return;
                 }
                 let Some(report) = self.reports.get(left) else {
@@ -1609,6 +1745,18 @@ impl Driver {
         gone: Option<GroupId>,
         out: &mut Vec<Action>,
     ) {
+        self.finish_with(change, ranges, gone, Vec::new(), out);
+    }
+
+    /// [`finish`](Self::finish), `extra` written with it.
+    fn finish_with(
+        &mut self,
+        change: Change,
+        ranges: Vec<Descriptor>,
+        gone: Option<GroupId>,
+        extra: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        out: &mut Vec<Action>,
+    ) {
         let mut writes = vec![
             (
                 record(HISTORY, Some(self.history.len() as u64)),
@@ -1620,8 +1768,13 @@ impl Driver {
             writes.push((record(RANGE, Some(d.id)), Some(d.encode())));
             self.ranges.insert(d.id, d);
         }
+        writes.extend(extra);
         if let Some(g) = gone {
             writes.push((record(RANGE, Some(g)), None));
+            if self.kept.remove(&g) {
+                writes.push((record(KEPT, Some(g)), None));
+            }
+            self.held.remove(&g);
             self.ranges.remove(&g);
             self.reports.remove(&g);
             self.reporter.remove(&g);
@@ -2280,6 +2433,10 @@ mod tests {
             changing: false,
             caught_up: Vec::new(),
             members_at: 0,
+            bytes: 0,
+            rate: 0,
+            split_at: None,
+            by_load: false,
         }
     }
 
@@ -2554,6 +2711,8 @@ mod tests {
         assert_eq!(after.ranges()[&2], l);
         assert_eq!(after.ranges()[&4].start, vec![3]);
         assert_eq!(after.ranges()[&4].end, Some(vec![5]));
+        // Asked for: kept from automatic merges.
+        assert_eq!(after.kept(), &BTreeSet::from([4]));
         // A heartbeat is answered with the history it lacks.
         let mut hb = heartbeat(3, Vec::new(), Vec::new());
         hb.history_len = 0;
@@ -2747,6 +2906,106 @@ mod tests {
         // Spread already: placed.
         let d = placing(&at, &[1, 3, 4], &[], &[]);
         assert_eq!(d.placement(2), Placement::Placed);
+    }
+
+    /// A range whose leader reports where to split it is split there, of
+    /// the driver's own accord — not kept from merges (§M23 B3).
+    #[test]
+    fn a_range_reported_too_big_is_split() {
+        let db = store();
+        let mut d = load(&db);
+        let left = desc(2, &[1], Some(&[5]));
+        let mut r = report(&left, false);
+        (r.bytes, r.split_at) = (1 << 30, Some(vec![3]));
+        d.heartbeat(heartbeat(2, vec![r], Vec::new()));
+        let out = d.tick(0);
+        written(&mut d, &db, &out, 1); // node 2 registered
+        let out = d.tick(1);
+        written(&mut d, &db, &out, 2);
+        assert!(
+            matches!(d.intent(), Some(Intent::Split { left: 2, at, right: 4, .. }) if at == &[3]),
+            "{:?}",
+            d.intent()
+        );
+        let mut l = left.clone();
+        l.end = Some(vec![3]);
+        l.generation = 1;
+        d.heartbeat(heartbeat(2, vec![report(&l, false)], Vec::new()));
+        let out = d.tick(2);
+        let out: Vec<Action> = out
+            .into_iter()
+            .filter(|a| matches!(a, Action::Write(_)))
+            .collect();
+        written(&mut d, &db, &out, 3);
+        assert!(d.tick(3).iter().all(|a| !matches!(a, Action::Write(_))));
+        let after = load(&db);
+        assert_eq!(after.ranges()[&4].start, vec![3]);
+        assert!(after.kept().is_empty(), "its own: not kept");
+    }
+
+    /// Two neighbours small and cold (together) on the same voters are
+    /// merged — unless the right one's start was asked for, or merges are
+    /// off.
+    #[test]
+    fn small_cold_neighbours_are_merged() {
+        let merging = Merging {
+            below_bytes: 1000,
+            below_rate: 10,
+            hold: 100,
+        };
+        let freeze = |d: &Driver| {
+            matches!(
+                d.intent(),
+                Some(Intent::Freeze {
+                    left: 2,
+                    right: 3,
+                    ..
+                })
+            )
+        };
+        for (on, kept, rate, merged) in [
+            (true, false, 1, true),
+            (true, false, 5, false),
+            (true, true, 1, false),
+            (false, false, 1, false),
+        ] {
+            let db = store();
+            if kept {
+                let mut t = db.begin(TxnOptions::default()).unwrap();
+                t.put(&record(KEPT, Some(3)), &[]).unwrap();
+                t.commit().unwrap();
+            }
+            let mut d = load(&db);
+            if on {
+                d.set_merging(merging);
+            }
+            let ranges = [desc(2, &[1], Some(&[5])), desc(3, &[5], None)];
+            let reports = ranges
+                .iter()
+                .map(|x| {
+                    let mut r = report(x, false);
+                    (r.bytes, r.rate) = (10, rate);
+                    r
+                })
+                .collect();
+            d.heartbeat(heartbeat(1, reports, Vec::new()));
+            for n in 2..=3 {
+                d.heartbeat(heartbeat(n, Vec::new(), Vec::new()));
+            }
+            let mut at = 1;
+            for _ in 0..10 {
+                let out = d.tick(at);
+                if let Some(w) = out.iter().find(|a| matches!(a, Action::Write(_))) {
+                    apply(&db, w);
+                    at += 1;
+                    d.proposed(at);
+                }
+                if freeze(&d) {
+                    break;
+                }
+            }
+            assert_eq!(freeze(&d), merged, "on {on}, kept {kept}, rate {rate}");
+        }
     }
 
     /// Every range reported by `leaders[i]` (range i + 1) with `voters`,

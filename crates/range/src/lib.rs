@@ -36,7 +36,7 @@ use nucleus_kv::{
 use nucleus_platform::{Rng, SplitMix64};
 
 pub use desc::Descriptor;
-pub use load::{LoadRules, bottleneck_cuts};
+pub use load::{Load, LoadRules, Verdict, bottleneck_cuts, reseed_thread};
 pub use store::{Balanced, Mismatch, RangeStore, Sizes};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -85,6 +85,14 @@ thread_local! {
     static RNG: Cell<u64> = const { Cell::new(0) };
 }
 
+/// This thread's sampling started afresh from `seed` — its reservoir's
+/// random numbers, its count of requests to offer — so that a
+/// deterministic simulation repeats its runs (PLAN.md §M23 B3).
+pub fn reseed_thread(seed: u64) {
+    RNG.with(|r| r.set(seed | 1));
+    TICK.with(|t| t.set(0));
+}
+
 /// This thread's counter stripe.
 pub(crate) fn stripe() -> usize {
     STRIPE.with(|&s| s)
@@ -140,9 +148,10 @@ struct Pass {
     hot: u32,
 }
 
-/// One range's load, kept beside its descriptor.
+/// One range's load, kept beside its descriptor (and by a cluster's
+/// node beside each range it leads, PLAN.md §M23 B3).
 #[derive(Default)]
-pub(crate) struct Load {
+pub struct Load {
     counts: [Stripe; STRIPES],
     /// Whether its requests are sampled (the stripes hold copies).
     sampling: AtomicBool,
@@ -150,8 +159,19 @@ pub(crate) struct Load {
     pass: Mutex<Pass>,
 }
 
+impl std::fmt::Debug for Load {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Load")
+            .field("count", &self.count())
+            .field("rate", &self.rate())
+            .field("sampling", &self.sampling())
+            .finish()
+    }
+}
+
 /// What a range's load asks of a pass.
-pub(crate) enum Verdict {
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
     /// Nothing.
     Cool,
     /// Hot, not yet for long enough or not sampled enough.
@@ -166,7 +186,7 @@ pub(crate) enum Verdict {
 impl Load {
     /// A request served: counted, and while it runs hot offered to the
     /// sample now and then.
-    pub(crate) fn note(&self, key: &[u8], span: Option<Option<&[u8]>>) {
+    pub fn note(&self, key: &[u8], span: Option<Option<&[u8]>>) {
         self.note_on(stripe(), key, span);
     }
 
@@ -227,12 +247,26 @@ impl Load {
     /// taken from now; a load split's part `hot` — taken as one hot pass
     /// already, sampled from now — so that a part still hot at the next
     /// pass is split again then, not two passes later.
-    pub(crate) fn begin(&self, now: Instant, hot: bool) {
+    pub fn begin(&self, now: Instant, hot: bool) {
         let mut p = lock(&self.pass);
         p.count = self.count();
         p.at = Some(now);
         p.hot = u32::from(hot);
         self.set_sampling(hot);
+    }
+
+    /// A request served, counted only — for a caller that finds its keys
+    /// only at a cost, while [`sampling`](Self::sampling) is off.
+    pub fn count_one(&self) {
+        self.counts[stripe() % STRIPES]
+            .count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether its requests are sampled now (it runs hot): a request's
+    /// keys are wanted ([`note`](Self::note)).
+    pub fn sampling(&self) -> bool {
+        self.sampling.load(Ordering::Relaxed)
     }
 
     /// Sampling turned on or off, its stripes' copies too; whether it was.
@@ -252,14 +286,14 @@ impl Load {
     }
 
     /// Requests a second at the last pass.
-    pub(crate) fn rate(&self) -> f64 {
+    pub fn rate(&self) -> f64 {
         lock(&self.pass).rate
     }
 
     /// A pass at `now`: the rate since the last, whether it runs hot, and
     /// once it ran hot two passes in a row with enough requests sampled,
     /// where a split spreads it (`start` its range's first key).
-    pub(crate) fn pass(&self, now: Instant, rules: &LoadRules, start: &[u8]) -> Verdict {
+    pub fn pass(&self, now: Instant, rules: &LoadRules, start: &[u8]) -> Verdict {
         let mut p = lock(&self.pass);
         let count = self.count();
         let elapsed = p.at.map(|a| now.saturating_duration_since(a));

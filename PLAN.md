@@ -318,7 +318,7 @@ are marked ✅.
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
 | | M21 | Distributed transactions (a timestamp oracle and HLC) | ✅ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅; T8 measured ✅ (2026-12-09) — ✅ |
 | | M22 | Distributed query execution | ✅ study and D30 (2026-12-09); Q0 the bench and the catalog cached ✅; Q1 range fragments (scan, filter, projection) ✅; #39 one-pass range scans ✅; Q2 aggregates, DISTINCT, top-N on the ranges ✅; Q3 lookups batched by range (key, prefix, secondary index), runtime filters ✅; Q4 TPC-H on the cluster measured, a statement's ranges read together ✅ — faster as ranges spread waits for #37 — ✅ (2026-12-09) |
-| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ◐ study and D31 (2026-12-10); B1 leadership transfer ✅, B2 balance ✅, B3 splits by size and load, B4 slow nodes, B5 Jepsen-style tests, B6 measured |
+| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ◐ study and D31 (2026-12-10); B1 leadership transfer ✅, B2 balance ✅, B3 splits by size and load ✅, B4 slow nodes, B5 Jepsen-style tests, B6 measured |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
 | **F4 — Above** | M24 | Federation / connectors | ⬜ |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
@@ -19875,6 +19875,31 @@ even as the localities allow: within two).  Two driver tests
 (`replicas_even_out`, `leaders_even_out`).  `raft_under_faults` over
 10,000 seeds and `transactions_under_faults` over 300 with both on; the
 server's cluster tests (`cluster_sql`, `ranges`) unchanged.
+
+**B3 — splits by size and by load ✅ (2026-12-10).**  Taken from §M18
+S3/S4 rather than written again: `nucleus_range::Load` (made public,
+with `reseed_thread` so the simulator's runs repeat) counts a led
+range's commands and reads at its leader and samples them while hot;
+every `check_every` heartbeats (20: 10 s, TiKV's split check) the
+leader measures bytes (`approx_bytes` over the range's keys and its
+MVCC span) and reports `bytes`, `rate` and `split_at` (the middle by
+bytes past `sizes.split`, else the load sample's middle cut).  The
+driver splits on a report when idle; merges two colocated neighbours
+each under `sizes.merge` and together under half the load threshold —
+*together*, not each: the first cut, each, split and merged back over
+and over (35 load splits where 12 were needed, in the simulator's
+test).  Splits asked for are recorded kept (`00 28 08`) and never
+merged automatically; load splits' parts are held 5 minutes.  Not
+here: merges of ranges on different voters (relocate first, as
+CockroachDB's merge queue does), several cuts of one load split at once.
+  - Checked: driver tests (`a_range_reported_too_big_is_split`,
+    `small_cold_neighbours_are_merged` — kept, too warm together, off);
+    the simulator's `ranges_split_and_merge_of_their_own` (6 splits by
+    size, 12 by load, all 18 merged back, linearizable); a quarter of
+    `raft_under_faults`' seeds sized so (16 KiB, 20 requests a second).
+    These found a fault of the simulator's own (seed 3268): `settle`
+    counted groups merged away meanwhile as converged and never ended —
+    it now looks at every group afresh when they change.
 
 ### §M23.5 — Jepsen's analysis ⬜
 
