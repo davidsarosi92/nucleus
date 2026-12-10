@@ -10109,6 +10109,46 @@ group — rows whose time is `NULL` left out, a `NULL` value a value.  They
 combine across workers (the row with the earlier / later time wins), so
 `SELECT host, last(usage, t) FROM cpu GROUP BY host` runs in parallel.
 
+**Gap filling** (`gapfill`).  A query grouped by
+`time_bucket_gapfill(width, ts [, start, finish])` gets a row for every
+bucket of the range in which no row fell, in each group of its other
+grouping columns:
+
+```sql
+SELECT host, time_bucket_gapfill('10 minutes', t) AS b,
+       avg(v), locf(avg(v)), interpolate(avg(v))
+FROM metrics
+WHERE t >= now() - interval '1 hour' AND t < now()
+GROUP BY host, b ORDER BY host, b;
+```
+
+- The range is `start` to `finish` when both are given; else the
+  `WHERE`'s conditions on `ts` (top-level `AND`s, `>=` / `>` for the
+  start, `<` / `<=` for the end, against a value that reads no column —
+  a literal, a parameter, `now()`); without one, `22023`.  `finish` is
+  excluded (with `<=`, its bucket is in).  A group's buckets outside the
+  range are kept as they are.
+- A filled row has the group's columns and its bucket; every aggregate
+  is `NULL` in it (`count(*)` too — `coalesce` for a zero).
+- `locf(x)` is `x`, and in a filled row the value of the group's
+  previous row (filled or not; a `NULL` an own row has stays).
+- `interpolate(x)` is `x`, and in a filled row the value on the line
+  between the group's nearest rows before and after it with a value (by
+  their buckets' times), `NULL` without both; integers rounded.  Of
+  numbers only (`42883`).
+- `x` may be any expression over the groups' columns and aggregates
+  (`locf(max(v) * 2)`); not a call of `locf` or `interpolate`
+  (`0A000`).  Outside such a query both are refused (`0A000`), and so is
+  `time_bucket_gapfill` with grouping sets.
+
+The binder puts a `GapFill` node above the grouping and `HAVING`, below
+the windows (which see the filled rows) and the projection; its input is
+sorted by the other grouping keys, then the bucket.  The grid of buckets
+is made once (at most ten million a group, `54000`), each group's rows
+merged with it; each `locf` / `interpolate` call is a column the node
+appends.  `EXPLAIN` shows `GapFill: #bucket by width from start to
+finish per #keys, locf(…)`.
+
 **Null treatment.**  `lag`, `lead`, `first_value`, `last_value` and
 `nth_value` take `IGNORE NULLS` (or `RESPECT NULLS`, the default) between
 the call and `OVER`: they then count only the rows whose value is not

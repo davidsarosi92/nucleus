@@ -97,6 +97,15 @@ pub enum Plan {
         /// After skipping this many.
         offset: Option<Expr>,
     },
+    /// The buckets no row fell in, filled (§M17 TS2): output = the
+    /// input's rows (sorted by group and bucket) with the missing buckets'
+    /// among them, then one column per fill.
+    GapFill {
+        /// Input: a grouping's rows, sorted by its other keys and bucket.
+        input: Box<Plan>,
+        /// What it fills.
+        fill: Box<crate::gapfill::GapFill>,
+    },
     /// Duplicates removed (first occurrence kept).
     Distinct {
         /// Input.
@@ -891,6 +900,7 @@ impl Plan {
             },
             Plan::Aggregate { group, aggs, .. } => group.len() + aggs.len(),
             Plan::Window { input, funcs } => input.width() + funcs.len(),
+            Plan::GapFill { input, fill } => input.width() + fill.fills.len(),
             Plan::Filter { input, .. }
             | Plan::Secure { input, .. }
             | Plan::Sort { input, .. }
@@ -1127,6 +1137,7 @@ impl Plan {
                     .map_or(String::new(), |o| format!(" offset {}", show(o)))
             ),
             Plan::Distinct { .. } => "Distinct".into(),
+            Plan::GapFill { fill, .. } => fill.show(),
             Plan::Window { funcs, .. } => format!(
                 "Window: {}",
                 funcs
@@ -1239,6 +1250,7 @@ impl Plan {
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
             | Plan::Distinct { input }
+            | Plan::GapFill { input, .. }
             | Plan::Window { input, .. } => vec![input],
         }
     }
@@ -1291,6 +1303,7 @@ impl Plan {
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
             | Plan::Distinct { input }
+            | Plan::GapFill { input, .. }
             | Plan::Window { input, .. } => vec![input],
         }
     }
@@ -1333,6 +1346,7 @@ impl Plan {
             Plan::Window { funcs, .. } => {
                 funcs.iter_mut().flat_map(WindowFunc::exprs_mut).for_each(f)
             }
+            Plan::GapFill { fill, .. } => fill.exprs_mut().for_each(f),
             Plan::Limit { limit, offset, .. } => {
                 limit.iter_mut().chain(offset).for_each(f);
             }
@@ -1416,6 +1430,7 @@ impl Plan {
             }
             Plan::Sort { keys, .. } => keys.iter().for_each(|k| f(&k.expr)),
             Plan::Window { funcs, .. } => funcs.iter().flat_map(WindowFunc::exprs).for_each(f),
+            Plan::GapFill { fill, .. } => fill.exprs().for_each(f),
             Plan::Limit { limit, offset, .. } => {
                 limit.iter().chain(offset).for_each(f);
             }

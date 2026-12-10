@@ -1002,6 +1002,11 @@ fn push(plan: Plan, st: &Stats) -> Plan {
             input: Box::new(push(*input, st)),
             funcs,
         },
+        // A filter above stays above too: it may drop filled rows.
+        Plan::GapFill { input, fill } => Plan::GapFill {
+            input: Box::new(push(*input, st)),
+            fill,
+        },
         Plan::SetOp {
             op,
             left,
@@ -1651,6 +1656,8 @@ pub(crate) fn estimate(plan: &Plan, st: &Stats) -> f64 {
         Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Window { input, .. } => {
             estimate(input, st)
         }
+        // Rows and the buckets between them: a guess.
+        Plan::GapFill { input, .. } => estimate(input, st) * 2.0,
         Plan::Distinct { input } => {
             let rows = estimate(input, st);
             let all: Vec<Expr> = (0..input.width()).map(Expr::Column).collect();
@@ -2292,6 +2299,10 @@ pub(crate) fn map_children(plan: Plan, f: &dyn Fn(Plan) -> Plan) -> Plan {
         Plan::Window { input, funcs } => Plan::Window {
             input: b(input),
             funcs,
+        },
+        Plan::GapFill { input, fill } => Plan::GapFill {
+            input: b(input),
+            fill,
         },
         Plan::SetOp {
             op,

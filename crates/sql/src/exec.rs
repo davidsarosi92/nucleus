@@ -414,6 +414,9 @@ fn build_node<'a>(
             }
             Box::new(Distinct::new(build(input, ctx, outer)?, 0))
         }
+        Plan::GapFill { input, fill } => {
+            crate::gapfill::run(build(input, ctx, outer)?, input.width(), fill, ctx, outer)?
+        }
         Plan::Window { input, funcs } => {
             // Rows with room for the functions' values and the computed
             // keys (a reallocation a row: a quarter of `row_number()` over

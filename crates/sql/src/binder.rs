@@ -1775,6 +1775,9 @@ impl<'a> Binder<'a> {
         let from = self.from(&s.from)?;
         let mut plan = from.plan;
         let scope = from.scope;
+        // The WHERE's condition, bound: a gap filling's range may come
+        // from it (§M17 TS2).
+        let mut where_bound = None;
         if let Some(w) = &s.filter {
             if contains_agg(self.registry, w) {
                 return Err(Error::grouping(
@@ -1782,6 +1785,7 @@ impl<'a> Binder<'a> {
                 ));
             }
             let predicate = self.condition(w, &scope)?;
+            where_bound = Some(predicate.clone());
             plan = Plan::Filter {
                 input: Box::new(plan),
                 predicate,
@@ -1982,7 +1986,16 @@ impl<'a> Binder<'a> {
             });
         }
 
+        let mut filled = false;
         if let Some(g) = grouping {
+            // A bucket by time_bucket_gapfill: its gaps filled (§M17 TS2).
+            let gap = crate::gapfill::find(&g.group);
+            if gap.is_some() && g.sets.is_some() {
+                return Err(Error::feature(
+                    "time_bucket_gapfill cannot be grouped by grouping sets",
+                ));
+            }
+            let ngroup = g.group.len();
             plan = match &g.sets {
                 Some(sets) => crate::grouping_sets::plan(plan, g.group, g.aggs, sets),
                 None => Plan::Aggregate {
@@ -1997,6 +2010,32 @@ impl<'a> Binder<'a> {
                     predicate: h,
                 };
             }
+            if let Some((b, args)) = gap {
+                let mut targets: Vec<&mut Expr> = exprs.iter_mut().collect();
+                for f in &mut windowing.funcs {
+                    targets.extend(f.exprs_mut());
+                }
+                plan = crate::gapfill::plan(
+                    plan,
+                    b,
+                    ngroup,
+                    &args,
+                    where_bound.as_ref(),
+                    &mut targets,
+                )?;
+                filled = true;
+            }
+        }
+        if !filled
+            && (exprs.iter().any(crate::gapfill::fills_in)
+                || windowing
+                    .funcs
+                    .iter()
+                    .any(|f| f.exprs().any(crate::gapfill::fills_in)))
+        {
+            return Err(Error::feature(
+                "locf and interpolate are allowed only in a query grouped by time_bucket_gapfill",
+            ));
         }
         // The order the windows leave their rows in: the last sort's.
         let mut ordered: Vec<SortKey> = Vec::new();

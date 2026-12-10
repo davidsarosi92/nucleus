@@ -38,6 +38,12 @@ use crate::vector::Vector;
 pub fn register(r: &mut Registry) -> Result<()> {
     r.add_function(&["time_bucket"], Arc::new(Bucket::TimeBucket))?;
     r.add_function(&["date_bin"], Arc::new(Bucket::DateBin))?;
+    r.add_function(&["time_bucket_gapfill"], Arc::new(Gapfill))?;
+    r.add_function(&["locf"], Arc::new(Filled(crate::gapfill::FillMode::Locf)))?;
+    r.add_function(
+        &["interpolate"],
+        Arc::new(Filled(crate::gapfill::FillMode::Interpolate)),
+    )?;
     r.add_aggregate(&["first"], Arc::new(FirstLast(Side::First)))?;
     r.add_aggregate(&["last"], Arc::new(FirstLast(Side::Last)))?;
     Ok(())
@@ -136,6 +142,13 @@ impl ScalarFunction for Bucket {
     }
 
     fn call(&self, _: &CallContext<'_>, args: &[Value]) -> Result<Value> {
+        bucket_of(*self, args)
+    }
+}
+
+/// `time_bucket` / `date_bin` of these argument values.
+pub(crate) fn bucket_of(f: Bucket, args: &[Value]) -> Result<Value> {
+    {
         let width = &args[0];
         match (&args[1], args.get(2)) {
             (Value::Int(_), _) => {
@@ -164,7 +177,7 @@ impl ScalarFunction for Bucket {
                     v => {
                         return Err(Error::undefined_function(format!(
                             "function {}(interval, {}) does not exist",
-                            self.name(),
+                            f.name(),
                             crate::types::type_name(v)
                         )));
                     }
@@ -178,11 +191,11 @@ impl ScalarFunction for Bucket {
                         return Err(Error::undefined_function(format!(
                             "an origin of type {} for {}",
                             crate::types::type_name(v),
-                            self.name()
+                            f.name()
                         )));
                     }
                 };
-                let b = bucket(*self, *w, t, origin, offset)?;
+                let b = bucket(f, *w, t, origin, offset)?;
                 Ok(match kind {
                     Kind::Timestamp => Value::Timestamp(b),
                     Kind::TimestampTz => Value::TimestampTz(b),
@@ -190,6 +203,114 @@ impl ScalarFunction for Bucket {
                 })
             }
         }
+    }
+}
+
+/// `time_bucket_gapfill(width, ts [, start, finish])` (§M17 TS2): a
+/// row's bucket, as `time_bucket(width, ts)`; in a query's `GROUP BY` the
+/// binder fills the buckets no row fell in ([`crate::gapfill`]), from
+/// `start` (or the `WHERE`'s lower bound on `ts`) to `finish` (or its
+/// upper bound).
+struct Gapfill;
+
+impl ScalarFunction for Gapfill {
+    fn name(&self) -> &str {
+        "time_bucket_gapfill"
+    }
+
+    fn arity(&self) -> RangeInclusive<usize> {
+        2..=4
+    }
+
+    fn resolve(&self, args: &[ArgInfo]) -> Result<Signature> {
+        if args.len() == 3 {
+            return Err(Error::undefined_function(
+                "time_bucket_gapfill takes its range's start and finish both, or neither",
+            ));
+        }
+        let mut sig = Bucket::TimeBucket.resolve(&args[..2])?;
+        let ts = sig.args[1];
+        for _ in 2..args.len() {
+            sig.args.push(match ts {
+                Arg::Untyped(t) => Arg::Untyped(t),
+                _ => Arg::Keep,
+            });
+        }
+        Ok(sig)
+    }
+
+    fn strict(&self) -> bool {
+        false
+    }
+
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
+    fn call(&self, _: &CallContext<'_>, args: &[Value]) -> Result<Value> {
+        if args[..2].iter().any(Value::is_null) {
+            return Ok(Value::Null);
+        }
+        bucket_of(Bucket::TimeBucket, &args[..2])
+    }
+}
+
+/// `locf(x)` / `interpolate(x)` (§M17 TS2): in the select list of a query
+/// grouped by `time_bucket_gapfill`, `x` with the filled buckets' values
+/// carried forward / interpolated; the binder makes each a column of the
+/// gap filling ([`crate::gapfill`]), so a call left is one outside such a
+/// query.
+struct Filled(crate::gapfill::FillMode);
+
+impl ScalarFunction for Filled {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn arity(&self) -> RangeInclusive<usize> {
+        1..=1
+    }
+
+    fn resolve(&self, args: &[ArgInfo]) -> Result<Signature> {
+        let t = if args[0].text_literal {
+            Some(DataType::Text)
+        } else {
+            args[0].ty
+        };
+        if self.0 == crate::gapfill::FillMode::Interpolate
+            && t.is_some_and(|t| {
+                !matches!(
+                    t,
+                    DataType::SmallInt
+                        | DataType::Integer
+                        | DataType::BigInt
+                        | DataType::Real
+                        | DataType::Float
+                        | DataType::Numeric
+                )
+            })
+        {
+            return Err(Error::undefined_function(format!(
+                "function interpolate({}) does not exist: it interpolates numbers",
+                t.map(|t| t.to_string()).unwrap_or_default()
+            )));
+        }
+        Ok(Signature::new(vec![Arg::Keep], Returns::Type(t)))
+    }
+
+    fn strict(&self) -> bool {
+        false
+    }
+
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
+    fn call(&self, _: &CallContext<'_>, _: &[Value]) -> Result<Value> {
+        Err(Error::feature(format!(
+            "{} is allowed only in the select list of a query grouped by time_bucket_gapfill",
+            self.0.name()
+        )))
     }
 }
 

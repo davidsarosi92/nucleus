@@ -16641,6 +16641,20 @@ a walk from a random origin (2,000 widths), `slt/100_time_series.slt`
 in both executors; expected values worked by hand (DuckDB, for a cross
 check, was not installed here).
 
+**TS2 — gaps filled ✅ (2026-12-11).**  `crates/sql/src/gapfill.rs`: a
+`GapFill` plan node above the grouping and `HAVING`, below the windows
+and the projection, its input sorted by the other keys and the bucket;
+the grid made once and merged into each group's rows.  `locf` /
+`interpolate` calls become the node's own columns (computed on the
+group's rows, filled in the added ones), so an aggregate both filled and
+not (`avg(v), locf(avg(v))`) is two columns, and any expression over the
+aggregates can be filled.  The range from the arguments or the `WHERE`'s
+top-level bounds on the time (bound expressions compared, so a cast or a
+reversed comparison is found).  Found while testing: a grouping key of
+an integer bucket is the call under a conversion to the column's type —
+looked through.  Checked: `slt/100_time_series.slt` in all nine of the
+script runner's modes (rows, batches, LSM, encrypted, changing ranges).
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,

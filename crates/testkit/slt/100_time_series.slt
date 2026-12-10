@@ -129,3 +129,67 @@ SELECT lag(x) IGNORE NULLS FROM g
 
 statement ok
 DROP TABLE g
+
+# Gap filling (§M17 TS2): the buckets no row fell in, per group
+statement ok
+CREATE TABLE m (host TEXT, t TIMESTAMP, v DOUBLE PRECISION)
+
+statement ok
+INSERT INTO m VALUES ('a', '2026-12-11 10:01', 1), ('a', '2026-12-11 10:31', 4), ('b', '2026-12-11 10:12', 10), ('b', '2026-12-11 10:52', NULL)
+
+query TTRRRI
+SELECT host, time_bucket_gapfill('10 minutes', t) AS b, avg(v), locf(avg(v)), interpolate(avg(v)), count(*) FROM m WHERE t >= '2026-12-11 10:00' AND t < '2026-12-11 11:00' GROUP BY host, b ORDER BY host, b
+----
+a 2026-12-11 10:00:00 1.000 1.000 1.000 1
+a 2026-12-11 10:10:00 NULL 1.000 2.000 NULL
+a 2026-12-11 10:20:00 NULL 1.000 3.000 NULL
+a 2026-12-11 10:30:00 4.000 4.000 4.000 1
+a 2026-12-11 10:40:00 NULL 4.000 NULL NULL
+a 2026-12-11 10:50:00 NULL 4.000 NULL NULL
+b 2026-12-11 10:00:00 NULL NULL NULL NULL
+b 2026-12-11 10:10:00 10.000 10.000 10.000 1
+b 2026-12-11 10:20:00 NULL 10.000 NULL NULL
+b 2026-12-11 10:30:00 NULL 10.000 NULL NULL
+b 2026-12-11 10:40:00 NULL 10.000 NULL NULL
+b 2026-12-11 10:50:00 NULL NULL NULL 1
+
+# Expressions over the aggregates, the range's end included, one group
+query TRR
+SELECT time_bucket_gapfill('20 minutes', t) AS b, locf(max(v) * 2), coalesce(sum(v), 0) FROM m WHERE host = 'a' AND '2026-12-11 10:00' <= t AND t <= '2026-12-11 11:00' GROUP BY b ORDER BY b
+----
+2026-12-11 10:00:00 2.000 1.000
+2026-12-11 10:20:00 8.000 4.000
+2026-12-11 10:40:00 8.000 0.000
+2026-12-11 11:00:00 8.000 0.000
+
+# The range given; dates; integers
+query TI
+SELECT time_bucket_gapfill('1 day', d, '2026-12-01', '2026-12-04') AS b, count(*) FROM (VALUES (DATE '2026-12-02'), (DATE '2026-12-02'), (DATE '2026-12-06')) AS x (d) GROUP BY b ORDER BY b
+----
+2026-12-01 NULL
+2026-12-02 2
+2026-12-03 NULL
+2026-12-06 1
+
+query II
+SELECT time_bucket_gapfill(5, n, 0, 20) AS b, interpolate(sum(n)) FROM (VALUES (1), (2), (16)) AS x (n) GROUP BY b ORDER BY b
+----
+0 3
+5 7
+10 12
+15 16
+
+statement error 22023
+SELECT time_bucket_gapfill('10 minutes', t) AS b, count(*) FROM m GROUP BY b
+
+statement error 0A000
+SELECT host, locf(avg(v)) FROM m GROUP BY host
+
+statement error 0A000
+SELECT time_bucket_gapfill('10 minutes', t, '2026-12-11', '2026-12-12') AS b, count(*) FROM m GROUP BY ROLLUP (b)
+
+statement error 42883
+SELECT time_bucket_gapfill('10 minutes', t, '2026-12-11', '2026-12-12') AS b, interpolate(min(host)) FROM m GROUP BY b
+
+statement ok
+DROP TABLE m
