@@ -319,7 +319,7 @@ are marked ✅.
 | | M21 | Distributed transactions (a timestamp oracle and HLC) | ✅ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅; T8 measured ✅ (2026-12-09) — ✅ |
 | | M22 | Distributed query execution | ✅ study and D30 (2026-12-09); Q0 the bench and the catalog cached ✅; Q1 range fragments (scan, filter, projection) ✅; #39 one-pass range scans ✅; Q2 aggregates, DISTINCT, top-N on the ranges ✅; Q3 lookups batched by range (key, prefix, secondary index), runtime filters ✅; Q4 TPC-H on the cluster measured, a statement's ranges read together ✅ — faster as ranges spread waits for #37 — ✅ (2026-12-09) |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
-| | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
+| | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ⬜ |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
@@ -19999,13 +19999,25 @@ issues.  The restart's memory (B5): gh #40.
     driver's own judgement now, and the reason is checked, not assumed
     (the localities printed: r1/z0, r0/z1, r0/z0).
 
-### §M23.5 — Jepsen's analysis ⬜
+### §M23.5 — Jepsen's analysis ◐
 
 - The distributed guarantees — replication (§M17.5), distributed
   transactions (§M21), rebalancing and failures (§M23) — analysed by
   Jepsen itself on a real network with partitions, clock skew and
   crashes, from the one-node checks of §M14.29 S5; the report and the
   fixes published.
+
+**Prepared (2026-12-10).**  `docs/jepsen.md`: a brief for the
+analysis — what nucleus claims (the key-value store linearizable;
+transactions on the ranges strictly serializable with the oracle,
+serializable with hybrid clocks; synchronous replication's promise),
+how to run a cluster, what has tested it (the simulator, Elle on one
+node, §M23 B5 on real processes), what has not (a real network between
+machines, real clock skew, lying disks, membership changes under
+partitions on real processes), the known weaknesses (#35, #37, #40,
+#41) and the workloads and nemeses to start from.  The analysis itself
+is a paid engagement of Jepsen's: the owner's to commission; this
+milestone stays open until its report is published.
 
 **Done when:** Jepsen's report is published and every anomaly it finds
 is fixed or documented as the guarantee it is.
