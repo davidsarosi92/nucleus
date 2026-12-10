@@ -286,6 +286,9 @@ pub struct SimNode {
     /// Applies at its ticks, at most [`APPLY_PER_TICK`] entries each, not
     /// at once (as a state machine on a thread of its own lags).
     apply_lag: bool,
+    /// How long each round's write and sync takes (its packets wait for
+    /// it): a slow disk (§M23 B4).
+    pub sync: Micros,
 }
 
 impl SimNode {
@@ -348,6 +351,11 @@ fn initial_descs(g0: u64) -> Vec<Descriptor> {
     }
     v
 }
+
+/// A simulated node's syncs averaging past this are slow (30 ms: a
+/// tenth of a server's, as the simulator's syncs a slow disk makes are
+/// kept under its election timeout of 100–200 ms).
+const SIM_SLOW_SYNC: u64 = 30_000;
 
 /// The driver's timing in the simulator: suspect after half a second
 /// unheard, dead after two (a node paused a while is found dead too).
@@ -984,6 +992,7 @@ impl Cluster {
             locality: format!("region=r{},zone=z{}", self.rng.below(2), self.rng.below(3))
                 .into_bytes(),
             shape: self.shape,
+            slow_sync: SIM_SLOW_SYNC,
         };
         let node = boot(&fs, &setup, self.disk.segment_limit, self.trace);
         self.nodes.insert(
@@ -1002,8 +1011,17 @@ impl Cluster {
                 setup,
                 segment_limit: self.disk.segment_limit,
                 apply_lag: self.disk.apply_lag,
+                sync: 0,
             },
         );
+    }
+
+    /// Node `id`'s disk syncing in `micros` from now (its rounds' packets
+    /// leave that much later): slow, or well again (PLAN.md §M23 B4).
+    pub fn set_sync(&mut self, id: NodeId, micros: Micros) {
+        if let Some(n) = self.nodes.get_mut(&id) {
+            n.sync = micros;
+        }
     }
 
     /// The nodes still in service (not removed).
@@ -1083,6 +1101,8 @@ impl Cluster {
             let Some(round) = round else { break };
             self.stats.rounds += 1;
             let n = self.nodes.get_mut(&id).expect("a node");
+            let sync = n.sync;
+            n.node.note_sync(sync);
             if self.trace {
                 for (g, rd) in &round.groups {
                     let r = n.raft(*g);
@@ -1141,7 +1161,8 @@ impl Cluster {
             for o in removed {
                 self.gone_here(id, o);
             }
-            let now = self.now;
+            // (Sent once synced.)
+            let now = self.now + sync;
             let groups: Vec<(GroupId, bool)> = round
                 .groups
                 .iter()
@@ -1491,7 +1512,7 @@ impl Cluster {
         self.stats.faults += 1;
         let ids = self.live();
         let pick = |r: &SplitMix64| ids[r.below(ids.len() as u64) as usize];
-        match self.rng.below(10) {
+        match self.rng.below(11) {
             0 => {
                 let (a, b) = (pick(&self.rng), pick(&self.rng));
                 self.net.cut(a, b);
@@ -1558,6 +1579,29 @@ impl Cluster {
                     {
                         self.stats.transfers += 1;
                     }
+                }
+            }
+            9 => {
+                // A disk turning slow (PLAN.md §M23 B4) — one node's at a
+                // time, a gray failure: its syncs, and so its packets, late
+                // by 40 or 80 ms, through the settle too — under the
+                // election timeout: a node a quorum needs (the outgoing
+                // side of a joint membership, say) syncing slower than
+                // that elects no one, in any Raft (etcd's tuning guide asks
+                // for a timeout well past a sync and a round trip).  Or
+                // every disk well again.  Only
+                // with pre-vote: without it a node that cannot keep up
+                // raises its term at each timeout and deposes leader after
+                // leader (the disruption pre-vote is for, Ongaro's thesis
+                // §9.6; servers run with it).
+                if !self.template.pre_vote {
+                    self.net.heal();
+                    return;
+                }
+                let a = pick(&self.rng);
+                let sync = [0, 40_000, 80_000][self.rng.below(3) as usize];
+                for id in self.nodes.keys().copied().collect::<Vec<_>>() {
+                    self.set_sync(id, if id == a { sync } else { 0 });
                 }
             }
             _ => self.net.heal(),

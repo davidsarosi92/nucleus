@@ -2672,6 +2672,22 @@ minutes); the gap between the thresholds keeps a range from splitting
 and merging back and forth.  (Ranges on different voters are not
 merged: moving one's replicas to the other's first is a later step.)
 
+**Slow nodes** (§M23 B4: gray failure).  A node times its rounds' write
+and sync (`Node::note_sync`; the host around each `persist`) and judges
+itself at each heartbeat: three windows in a row averaging past
+`slow_sync` (100 ms in a server) make it *slow*, ten at half of it or
+less (or with nothing to sync) well again — quick to suspect, slow to
+trust again, as TiKV's slow score.  It says so in its heartbeat.  The
+driver then hands every leadership it holds to the least-led voter
+that is not slow, before any evening out — the system range's too, the
+driver moving with it — and places a new replica there only where no
+other node may (a replica on a slow node rather than none), never to
+even counts out or spread a range.  A slow follower costs a majority
+quorum nothing; a slow leader slows every write of its ranges.  (A node
+a quorum needs whose syncs take longer than an election timeout elects
+no one, in any Raft: the election timeout must stay well past a sync
+and a round trip, as etcd's tuning guide asks.)
+
 Each step is sent to the range's leader as a membership change *from*
 the members it was decided on: stale, it is ignored.  A step is not
 recorded — the range's own membership is the state, so a new driver

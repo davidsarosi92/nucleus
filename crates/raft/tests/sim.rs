@@ -468,6 +468,51 @@ fn raft_under_faults() {
     );
 }
 
+/// A node whose disk turns slow (§M23 B4): the driver hears it, moves
+/// every leadership off it and puts no new replica there; well again, it
+/// leads its share once more.
+#[test]
+fn a_slow_node_sheds_its_leaderships() {
+    let mut c = Cluster::with_groups(11, 5, 8, Faults::CALM, |c| c);
+    c.set_io_errors(0);
+    c.settle(10_000);
+    let leads = |c: &Cluster, n: u64| {
+        c.groups()
+            .iter()
+            .filter(|&&g| c.leader(g) == Some(n))
+            .count()
+    };
+    // The node leading most (the driver's, likely).
+    let slow = (1..=5).max_by_key(|&n| leads(&c, n)).unwrap();
+    assert!(leads(&c, slow) > 0);
+    let before: Vec<(u64, bool)> = c
+        .groups()
+        .iter()
+        .map(|&g| (g, c.membership(g).unwrap().voters.contains(&slow)))
+        .collect();
+    c.set_sync(slow, 80_000);
+    c.kv_ops_per_second = 200;
+    c.chaos(10_000, 0, 0);
+    c.settle(30_000);
+    assert_eq!(leads(&c, slow), 0, "node {slow} still leads");
+    // One replica more of every range: none of them on the slow node.
+    assert!(c.ask(Request::Rule(Rule::everywhere(4))));
+    c.settle(30_000);
+    for &(g, held) in &before {
+        let m = c.membership(g).unwrap();
+        assert_eq!(m.voters.len(), 4, "g{g}: {m:?}");
+        assert_eq!(m.voters.contains(&slow), held, "g{g}: {m:?}");
+    }
+    c.check_linearizable().unwrap();
+    // Well again: it leads again (leaderships even out).
+    c.set_sync(slow, 0);
+    c.chaos(10_000, 0, 0);
+    c.settle(30_000);
+    assert!(leads(&c, slow) > 0, "node {slow} leads nothing");
+    c.check_linearizable().unwrap();
+    c.check_stores().unwrap();
+}
+
 /// Ranges split of their own (§M23 B3): past a size, then while hot —
 /// the clients' operations linearizable, the stores agreeing; then,
 /// with a size far past theirs and no load, merged back.

@@ -347,6 +347,56 @@ pub struct Setup {
     pub locality: Vec<u8>,
     /// How its ranges are sized.
     pub shape: Shape,
+    /// Its log's syncs taking longer than this on average (µs; `0`:
+    /// never) make it slow (PLAN.md §M23 B4).
+    pub slow_sync: u64,
+}
+
+/// Its log's syncs timed (PLAN.md §M23 B4), a window a heartbeat: slow
+/// after [`SLOW_WINDOWS`] windows in a row averaging past the limit, well
+/// again after [`WELL_WINDOWS`] at half of it or less (or with nothing to
+/// sync) — quick to suspect, slow to trust again, as TiKV's slow score.
+#[derive(Debug, Default)]
+struct Syncs {
+    limit: u64,
+    sum: u64,
+    n: u64,
+    bad: u32,
+    good: u32,
+    slow: bool,
+}
+
+/// Windows (heartbeats) past the limit in a row that make a node slow.
+const SLOW_WINDOWS: u32 = 3;
+
+/// Windows under half the limit in a row that make it well again.
+const WELL_WINDOWS: u32 = 10;
+
+impl Syncs {
+    /// The window ended: slow or well, as it says.
+    fn window(&mut self) {
+        let (sum, n) = (std::mem::take(&mut self.sum), std::mem::take(&mut self.n));
+        if self.limit == 0 {
+            self.slow = false;
+            return;
+        }
+        let avg = sum.checked_div(n).unwrap_or(0);
+        if avg > self.limit {
+            self.good = 0;
+            self.bad += 1;
+            if self.bad >= SLOW_WINDOWS {
+                self.slow = true;
+            }
+        } else if avg <= self.limit / 2 {
+            self.bad = 0;
+            self.good += 1;
+            if self.good >= WELL_WINDOWS {
+                self.slow = false;
+            }
+        } else {
+            self.bad = 0;
+        }
+    }
 }
 
 /// How a cluster's ranges are sized (PLAN.md §M23 B3): a range's leader
@@ -465,6 +515,8 @@ pub struct Node {
     measured: BTreeMap<GroupId, Measured>,
     /// Heartbeats so far.
     heartbeats: u64,
+    /// Its log's syncs timed.
+    syncs: Syncs,
     /// Its wall clock's first reading and the instant then: the instant
     /// a wall reading stands for (a simulation's clock its own).
     clock0: Option<(u64, std::time::Instant)>,
@@ -540,6 +592,10 @@ impl Node {
             loads: BTreeMap::new(),
             measured: BTreeMap::new(),
             heartbeats: 0,
+            syncs: Syncs {
+                limit: setup.slow_sync,
+                ..Syncs::default()
+            },
             clock0: None,
             driver_hint: None,
             unanswered: 0,
@@ -1279,6 +1335,7 @@ impl Node {
     /// caller sends it to a node it knows).
     pub fn heartbeat(&mut self) -> Option<(Option<NodeId>, Control)> {
         self.heartbeats += 1;
+        self.syncs.window();
         if self.shape.on()
             && self
                 .heartbeats
@@ -1353,6 +1410,7 @@ impl Node {
                 .filter(|(_, r)| self.orphaned(r))
                 .map(|(g, r)| (g, r.membership_index()))
                 .collect(),
+            slow: self.syncs.slow,
         };
         if let Some(d) = self.driver.as_mut() {
             let ack = d.heartbeat(hb);
@@ -1465,6 +1523,22 @@ impl Node {
         self.wall = micros;
         self.clock0
             .get_or_insert((micros, std::time::Instant::now()));
+    }
+
+    /// A round's write and sync took `micros` (its caller timed it).
+    pub fn note_sync(&mut self, micros: u64) {
+        self.syncs.sum = self.syncs.sum.saturating_add(micros);
+        self.syncs.n += 1;
+    }
+
+    /// Whether its syncs are slow lately (PLAN.md §M23 B4).
+    pub fn is_slow(&self) -> bool {
+        self.syncs.slow
+    }
+
+    /// Its syncs slow past `micros` on average from now (`0`: never).
+    pub fn set_slow_sync(&mut self, micros: u64) {
+        self.syncs.limit = micros;
     }
 
     /// Its ranges sized so from now.
@@ -1867,6 +1941,7 @@ mod tests {
                 address: Vec::new(),
                 locality: Vec::new(),
                 shape: Shape::OFF,
+                slow_sync: 0,
             };
             let mut node = Node::open(groups, Engine::new(db), &setup).expect("opens");
             let hard = HardState {

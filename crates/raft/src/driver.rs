@@ -605,6 +605,9 @@ pub struct Heartbeat {
     /// as it knows — perhaps removed while it was away — each with where
     /// its members are known as of there.
     pub orphans: Vec<(GroupId, Index)>,
+    /// Its log's syncs slow lately (PLAN.md §M23 B4): no leader, no new
+    /// replica, while it is.
+    pub slow: bool,
 }
 
 /// Who is where: the nodes and the ranges with their voters, as the
@@ -828,6 +831,8 @@ pub struct Driver {
     kept: BTreeSet<GroupId>,
     /// Ranges made by a split for load: kept from merges until (tick).
     held: BTreeMap<GroupId, u64>,
+    /// Nodes whose syncs are slow, as they said (PLAN.md §M23 B4).
+    slow: BTreeSet<NodeId>,
     /// When each node was last heard (its tick).
     heard: BTreeMap<NodeId, u64>,
     /// Each range's latest report (the highest term's).
@@ -958,6 +963,7 @@ impl Driver {
             auto: BTreeMap::new(),
             kept,
             held: BTreeMap::new(),
+            slow: BTreeSet::new(),
             heard: BTreeMap::new(),
             reports: BTreeMap::new(),
             reporter: BTreeMap::new(),
@@ -1274,6 +1280,13 @@ impl Driver {
             self.changes += 1;
         }
         self.heard.insert(hb.node, self.now);
+        if hb.slow {
+            if self.slow.insert(hb.node) {
+                self.changes += 1;
+            }
+        } else {
+            self.slow.remove(&hb.node);
+        }
         self.silence.insert(hb.node, (self.now, hb.silent));
         for r in hb.led {
             let newer = self.reports.get(&r.range).is_none_or(|o| {
@@ -1864,9 +1877,10 @@ impl Driver {
     }
 
     /// Where a new replica of a range goes, beside `keep`, not on
-    /// `members`: a node that fits, live (not suspect), the most diverse
-    /// from `keep`, then the least loaded (CockroachDB's allocator ranks
-    /// so: constraints, diversity, then range counts).
+    /// `members`: a node that fits, live (not suspect), not slow unless
+    /// no other is, the most diverse from `keep`, then the least loaded
+    /// (CockroachDB's allocator ranks so: constraints, diversity, then
+    /// range counts).
     fn target(
         &self,
         rule: &Rule,
@@ -1882,6 +1896,9 @@ impl Driver {
             })
             .min_by_key(|&n| {
                 (
+                    // A slow node last (§M23 B4): a replica there rather
+                    // than none.
+                    self.slow.contains(&n),
                     self.crowding(n, keep),
                     load.get(&n).copied().unwrap_or(0),
                     n,
@@ -1977,6 +1994,7 @@ impl Driver {
         let worst = self.most_crowded(voters);
         let keep: Vec<NodeId> = voters.iter().copied().filter(|&v| v != worst).collect();
         if let Some(t) = self.target(&rule, &keep, voters, &load)
+            && !self.slow.contains(&t)
             && self.crowding(t, &keep) < self.crowding(worst, &keep)
         {
             return Placement::Move(voters.clone(), vec![t]);
@@ -2080,6 +2098,7 @@ impl Driver {
                 continue;
             };
             if uneven(n(v), n(t))
+                && !self.slow.contains(&t)
                 && self.crowding(t, &keep) <= self.crowding(v, &keep)
                 && best.is_none_or(|(gain, _)| n(v) - n(t) > gain)
             {
@@ -2237,6 +2256,11 @@ impl Driver {
         led
     }
 
+    /// The nodes slow lately, as they said.
+    pub fn slow(&self) -> &BTreeSet<NodeId> {
+        &self.slow
+    }
+
     /// Leaderships handed over to even the nodes' out (PLAN.md §M23 B2):
     /// a range led by a node [`uneven`] with one of its other voters —
     /// live, where its rule wants it — is led by that voter
@@ -2261,12 +2285,16 @@ impl Driver {
     }
 
     /// The leadership to hand over next, the nodes leading `led` ranges:
-    /// the range, from, to — of the biggest gap, if [`uneven`].
+    /// the range, from, to — off a slow node first (to its least-led
+    /// voter that is not slow), else of the biggest gap, if [`uneven`].
     fn lead_move(&self, led: &BTreeMap<NodeId, usize>) -> Option<(GroupId, NodeId, NodeId)> {
         let n = |x: NodeId| led.get(&x).copied().unwrap_or(0);
         let mut best: Option<(usize, GroupId, NodeId, NodeId)> = None;
         for (&g, &from) in &self.reporter {
-            if g == SYSTEM || self.leading.contains_key(&g) {
+            // (The system range's leader runs the driver: it moves only
+            // off a slow node.)
+            let shed = self.slow.contains(&from);
+            if (g == SYSTEM && !shed) || self.leading.contains_key(&g) {
                 continue;
             }
             let fresh = self
@@ -2281,13 +2309,26 @@ impl Driver {
                 .voters
                 .iter()
                 .copied()
-                .filter(|&v| v != from && self.fit(v, &rule) && self.liveness(v) == Liveness::Live)
+                .filter(|&v| {
+                    v != from
+                        && self.fit(v, &rule)
+                        && self.liveness(v) == Liveness::Live
+                        && !self.slow.contains(&v)
+                })
                 .min_by_key(|&v| (n(v), v));
-            if let Some(to) = to
-                && uneven(n(from), n(to))
-                && best.is_none_or(|(gain, ..)| n(from) - n(to) > gain)
-            {
-                best = Some((n(from) - n(to), g, from, to));
+            let Some(to) = to else {
+                continue;
+            };
+            // Off a slow node before all (the gap counted as the most).
+            let gain = if shed {
+                usize::MAX
+            } else if uneven(n(from), n(to)) {
+                n(from) - n(to)
+            } else {
+                continue;
+            };
+            if best.is_none_or(|(g0, ..)| gain > g0) {
+                best = Some((gain, g, from, to));
             }
         }
         best.map(|(_, g, from, to)| (g, from, to))
@@ -2419,6 +2460,7 @@ mod tests {
             directory: 0,
             silent: Vec::new(),
             orphans: Vec::new(),
+            slow: false,
         }
     }
 
@@ -3114,6 +3156,51 @@ mod tests {
                 .any(|(_, c)| matches!(c, Control::Membership { .. })),
             "{out:?}"
         );
+    }
+
+    /// A node that says its syncs are slow (§M23 B4) takes a new replica
+    /// only where no other node may, and leads nothing: its leaderships go
+    /// to its ranges' other voters at once, even the system range's.
+    #[test]
+    fn a_slow_node_takes_nothing_and_leads_nothing() {
+        let at = [(1, "zone=a"), (2, "zone=b"), (3, "zone=c"), (4, "zone=d")];
+        let d = placing(&at, &[1, 2], &[], &[]);
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2], vec![3]));
+        let mut d = placing(&at, &[1, 2], &[], &[]);
+        d.heartbeat(Heartbeat {
+            slow: true,
+            locality: b"zone=c".to_vec(),
+            ..heartbeat(3, Vec::new(), Vec::new())
+        });
+        assert_eq!(d.slow(), &BTreeSet::from([3]));
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2], vec![4]));
+        // Nowhere else: there rather than nowhere.
+        let mut d = placing(&at[..3], &[1, 2], &[], &[]);
+        d.heartbeat(Heartbeat {
+            slow: true,
+            locality: b"zone=c".to_vec(),
+            ..heartbeat(3, Vec::new(), Vec::new())
+        });
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2], vec![3]));
+        // Node 1 slow, leading every range: each handed over.
+        let mut d = reported_by([1, 2, 3], &[1, 2, 3]);
+        d.heartbeat(Heartbeat {
+            slow: true,
+            locality: b"zone=1".to_vec(),
+            ..heartbeat(1, Vec::new(), Vec::new())
+        });
+        let leads: Vec<_> = sends(&d.tick(0))
+            .into_iter()
+            .filter(|(_, c)| matches!(c, Control::Lead { .. }))
+            .collect();
+        assert_eq!(leads, [(1, Control::Lead { range: 1, to: 2 })]);
+        assert!(!d.leaders_even());
+        // Well again: nothing more.
+        d.heartbeat(Heartbeat {
+            locality: b"zone=1".to_vec(),
+            ..heartbeat(1, Vec::new(), Vec::new())
+        });
+        assert!(d.slow().is_empty());
     }
 
     /// Leaderships even out (§M23 B2): node 1 leads every range — the

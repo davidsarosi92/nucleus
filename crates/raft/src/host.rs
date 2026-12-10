@@ -175,6 +175,9 @@ pub fn joining_node(id: NodeId, address: &[u8], locality: &[u8]) -> Setup {
         address: address.to_vec(),
         locality: locality.to_vec(),
         shape: crate::node::Shape::DEFAULT,
+        // (A log's sync averaging 100 ms: something is wrong with its
+        // disk.)
+        slow_sync: 100_000,
     }
 }
 
@@ -702,11 +705,14 @@ impl Run {
     /// given.  False if the node stopped.
     fn drain(&mut self) -> bool {
         loop {
+            let began = std::time::Instant::now();
             let r = self.node.persist();
             let Some(round) = self.fail(r) else {
                 return false;
             };
             let Some(round) = round else { break };
+            let took = began.elapsed().as_micros();
+            self.node.note_sync(u64::try_from(took).unwrap_or(u64::MAX));
             let taken = self.node.take(&round);
             let Some(removed) = self.fail(taken) else {
                 return false;

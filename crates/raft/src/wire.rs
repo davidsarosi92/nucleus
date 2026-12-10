@@ -363,6 +363,7 @@ fn control(w: &mut Writer, m: &Control) {
                 w.u64(g);
                 w.u64(at);
             }
+            w.u8(u8::from(hb.slow));
         }
         Control::Ack(a) => {
             w.u8(2);
@@ -482,6 +483,7 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
                     }
                     orphans
                 },
+                slow: bool(r)?,
             })
         }
         2 => {
@@ -726,6 +728,7 @@ mod tests {
                 directory: 9,
                 silent: vec![(2, 0), (3, 500)],
                 orphans: vec![(5, 0), (6, 40)],
+                slow: true,
             }),
             Control::Ack(Ack {
                 cluster: 77,

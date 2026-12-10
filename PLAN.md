@@ -318,7 +318,7 @@ are marked ✅.
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
 | | M21 | Distributed transactions (a timestamp oracle and HLC) | ✅ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅; T8 measured ✅ (2026-12-09) — ✅ |
 | | M22 | Distributed query execution | ✅ study and D30 (2026-12-09); Q0 the bench and the catalog cached ✅; Q1 range fragments (scan, filter, projection) ✅; #39 one-pass range scans ✅; Q2 aggregates, DISTINCT, top-N on the ranges ✅; Q3 lookups batched by range (key, prefix, secondary index), runtime filters ✅; Q4 TPC-H on the cluster measured, a statement's ranges read together ✅ — faster as ranges spread waits for #37 — ✅ (2026-12-09) |
-| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ◐ study and D31 (2026-12-10); B1 leadership transfer ✅, B2 balance ✅, B3 splits by size and load ✅, B4 slow nodes, B5 Jepsen-style tests, B6 measured |
+| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ◐ study and D31 (2026-12-10); B1 leadership transfer ✅, B2 balance ✅, B3 splits by size and load ✅, B4 slow nodes ✅, B5 Jepsen-style tests, B6 measured |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
 | **F4 — Above** | M24 | Federation / connectors | ⬜ |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
@@ -19900,6 +19900,35 @@ CockroachDB's merge queue does), several cuts of one load split at once.
     These found a fault of the simulator's own (seed 3268): `settle`
     counted groups merged away meanwhile as converged and never ended —
     it now looks at every group afresh when they change.
+
+**B4 — slow nodes ✅ (2026-12-10).**  A node times each round's write
+and sync (the host around `persist`; the simulator gives a node a slow
+disk with `set_sync`, its packets leaving that much later) and judges
+itself every heartbeat: slow after 3 windows averaging past `slow_sync`
+(100 ms), well after 10 at half or less — TiKV's slow score has this
+shape.  The heartbeat says `slow`; the driver sheds the node's
+leaderships first (the system range's too) to the least-led voter not
+slow, and places new replicas there only as a last resort (a node it
+decommissions may have only slow ones left), never for balance or
+spread.  Measured apply lag (the plan's second signal) is left out: a
+slow apply on the leader shows in its sync first, and on a follower it
+costs a quorum nothing.
+  - *Found by the seeds, and why the nemesis is shaped so.*  Without
+    pre-vote a node that cannot keep up raises its term at each timeout
+    and deposes leader after leader (seed 24: the disruption pre-vote is
+    for, thesis §9.6) — the slow disk is a fault only of pre-vote seeds,
+    as servers run with it.  A node a quorum needs (the only outgoing
+    voter of a joint membership, seed 382) syncing slower than the
+    election timeout elects no one: the simulated slow syncs are 40 and
+    80 ms, under its 100–200 ms timeout (slow past 30 ms there).  And
+    a strict "never on a slow node" stalled a replacement whose only
+    target was slow (seed 33): last resort instead.
+  - Checked: driver test `a_slow_node_takes_nothing_and_leads_nothing`
+    (catching the mutant that places on a slow node first); the
+    simulator's `a_slow_node_sheds_its_leaderships` (leads nothing while
+    slow, new replicas elsewhere, leads again once well; without the
+    flag the cluster does not even settle); one node's disk slow at a
+    time as a fault of `raft_under_faults` (10,000 seeds; `transactions_under_faults` 300).
 
 ### §M23.5 — Jepsen's analysis ⬜
 
