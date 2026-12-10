@@ -248,6 +248,12 @@ checked against.
 - **PostgreSQL's `TABLESAMPLE`; Li's Algorithm L (1994); Tirthapura & Woodruff (DISC 2011); Lemire's bounded draw; repeatable hash splits** — sampling. S7.
 - **SciPy, Numerical Recipes and scikit-learn's statistical tests; Siddiqi's PSI** — drift measures. S8a.
 
+## Time series (§M17)
+
+- **TimescaleDB's `time_bucket` (its origins: Monday 2000-01-03, 2000-01-01 for months), `first` / `last`** — names and meanings, from its documentation. §M17 TS1.
+- **PostgreSQL's `date_bin`** — its meaning. §M17 TS1.
+- **SQL:2011's null treatment (`IGNORE NULLS`), as Oracle, DuckDB and Snowflake take it** — the value window functions counting only rows with a value. §M17 TS1.
+
 ## Embeddings and ML kernels (§M14.22)
 
 - **GotoBLAS / BLIS (Goto & van de Geijn, 2008)** — the matrix product. E3b.

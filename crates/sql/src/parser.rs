@@ -5625,6 +5625,14 @@ impl<'a> Parser<'a> {
                 within_group,
                 filter,
             };
+            // The null treatment (SQL:2011), before OVER.
+            let ignore_nulls = if self.eat_kws(&["ignore", "nulls"]) {
+                Some(true)
+            } else if self.eat_kws(&["respect", "nulls"]) {
+                Some(false)
+            } else {
+                None
+            };
             if self.eat_kw("over") {
                 let over = if self.eat_op("(") {
                     Over::Spec(self.window_spec()?)
@@ -5634,7 +5642,11 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::Window {
                     func: Box::new(call),
                     over,
+                    ignore_nulls: ignore_nulls == Some(true),
                 });
+            }
+            if ignore_nulls.is_some() {
+                return Err(self.error("IGNORE NULLS and RESPECT NULLS need OVER"));
             }
             return Ok(call);
         }

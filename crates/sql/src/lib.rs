@@ -77,6 +77,7 @@ mod shape;
 pub use object_cache::{budget as index_cache, set_budget as set_index_cache};
 pub mod text;
 pub mod time_travel;
+pub mod timeseries;
 pub use nucleus_kernels as kernels;
 pub mod large;
 pub mod laws;

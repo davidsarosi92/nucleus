@@ -3965,7 +3965,9 @@ measurements, cached rows).
 … ORDER BY … frame)`, a `WINDOW` clause's named windows (one refining
 another as PostgreSQL allows), every aggregate over its frame and
 `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`,
-`ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`.  The
+`ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value` — the
+last five with SQL:2011's null treatment, `IGNORE NULLS` / `RESPECT
+NULLS` after the call (§8.49).  The
 binder puts the windows above the grouping and `HAVING`, below the
 projection, `DISTINCT` and `ORDER BY`: for each window (the calls with
 the same partition and order, in the order they first appear) a `Sort`
@@ -10073,6 +10075,53 @@ The drivers' tests run a device in the process against a server:
 `editions/embedded/tests/sync.rs` (Rust, a directory closed and opened
 again with writes waiting, and a round that waits), and the Python,
 JavaScript (Node and WebAssembly), Swift and Android suites.
+
+### 8.49 Time series (`timeseries`, §M17)
+
+Time series are tables — a time column, the series' keys, the values —
+stored as §8.15 and §8.16 store any table (`column` storage for scans,
+partitions by range of the time, old partitions moved to columns by a
+storage policy, rows expired by §8.28); what this section adds are the
+functions and forms that make their queries short.  The names are
+TimescaleDB's, which developers — and the models writing their SQL —
+know best.
+
+**Buckets.**
+
+- `time_bucket(width, ts [, origin | offset])` is the start of the
+  bucket of `width` that `ts` falls in — the floor, before the origin
+  too.
+  - `width` is an interval: of days and time (counted in microseconds),
+    or of months and years (calendar months); the two mixed are refused
+    (`0A000`), a width not above zero too (`22023`).
+  - Buckets are laid from `origin`: by default Monday 2000-01-03 (so
+    weeks start on Mondays), 2000-01-01 for widths of months.  An
+    interval as the third argument is an `offset` instead: the default
+    origin moved by it.
+  - For `timestamp`, `timestamptz` (in UTC) and `date` (a date's bucket
+    is a date); `time_bucket(10, n [, offset])` buckets integers.
+- `date_bin(stride, source, origin)` is PostgreSQL's: the same, without
+  months (`0A000`), its origin given.
+
+**The time aggregates.**  `first(value, time)` and `last(value, time)`
+are the value of the row of the least and the greatest `time` in the
+group — rows whose time is `NULL` left out, a `NULL` value a value.  They
+combine across workers (the row with the earlier / later time wins), so
+`SELECT host, last(usage, t) FROM cpu GROUP BY host` runs in parallel.
+
+**Null treatment.**  `lag`, `lead`, `first_value`, `last_value` and
+`nth_value` take `IGNORE NULLS` (or `RESPECT NULLS`, the default) between
+the call and `OVER`: they then count only the rows whose value is not
+`NULL`.  `last_value(x) IGNORE NULLS OVER (ORDER BY t)` is the last value
+seen (a reading carried forward); `lag(x, k) IGNORE NULLS` the `k`-th
+value before this row; `nth_value` the frame's `n`-th value.  The
+indexes of the rows with a value are found once per partition, so a row
+costs a binary search, not a walk of its frame.  On another window
+function it is a syntax error (`42601`), and so is a null treatment
+without `OVER`.
+
+Tests: `crates/testkit/slt/100_time_series.slt` (both executors); the
+module's unit tests check the buckets against a walk from the origin.
 
 ## 9. Server (`nucleus-server`)
 

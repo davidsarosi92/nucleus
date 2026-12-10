@@ -2069,6 +2069,9 @@ pub enum Expr {
         func: Box<Expr>,
         /// The window.
         over: Over,
+        /// `IGNORE NULLS` (SQL:2011's null treatment: `lag`, `lead`,
+        /// `first_value`, `last_value`, `nth_value` skip `NULL`s).
+        ignore_nulls: bool,
     },
     /// A function call; `count(*)` has `star`.
     Function {

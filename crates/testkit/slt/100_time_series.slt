@@ -1,0 +1,131 @@
+# Time series (PLAN.md §M17 TS1): time_bucket (TimescaleDB's), date_bin
+# (PostgreSQL's), first / last, IGNORE NULLS (SQL:2011).  nucleus-only.
+
+query T
+SELECT time_bucket('5 minutes', TIMESTAMP '2026-12-11 10:07:59')
+----
+2026-12-11 10:05:00
+
+# Weeks start on Mondays; months and years by the calendar
+query TTT
+SELECT time_bucket('1 week', TIMESTAMP '2026-12-11 10:00'), time_bucket('1 month', TIMESTAMP '2026-12-31 23:59'), time_bucket('1 year', DATE '2026-06-30')
+----
+2026-12-07 00:00:00 2026-12-01 00:00:00 2026-01-01
+
+# An origin, an offset
+query TT
+SELECT time_bucket('1 hour', TIMESTAMP '2026-12-11 10:20', TIMESTAMP '2026-01-01 00:30'), time_bucket('1 day', TIMESTAMP '2026-12-11 01:00', INTERVAL '2 hours')
+----
+2026-12-11 09:30:00 2026-12-10 02:00:00
+
+query T
+SELECT time_bucket('1 hour', TIMESTAMPTZ '2026-12-11 10:20:00+00')
+----
+2026-12-11 10:00:00+00
+
+# Integers
+query III
+SELECT time_bucket(10, 37), time_bucket(10, -1), time_bucket(10, 37, 5)
+----
+30 -10 35
+
+query T
+SELECT date_bin('15 minutes', TIMESTAMP '2026-12-11 10:07', TIMESTAMP '2001-01-01')
+----
+2026-12-11 10:00:00
+
+statement error 0A000
+SELECT date_bin('1 month', TIMESTAMP '2026-12-11', TIMESTAMP '2001-01-01')
+
+statement error 0A000
+SELECT time_bucket('1 month 2 days', TIMESTAMP '2026-12-11')
+
+statement error 22023
+SELECT time_bucket('0 hours', TIMESTAMP '2026-12-11')
+
+statement error 42883
+SELECT time_bucket('1 hour', 'x'::text)
+
+query T
+SELECT time_bucket('1 hour', NULL::timestamp)
+----
+NULL
+
+statement ok
+CREATE TABLE cpu (host TEXT, t TIMESTAMP, usage DOUBLE PRECISION, PRIMARY KEY (host, t))
+
+statement ok
+INSERT INTO cpu VALUES ('a', '2026-12-11 10:01', 10), ('a', '2026-12-11 10:12', 30), ('a', '2026-12-11 10:24', 20), ('a', '2026-12-11 11:05', NULL), ('b', '2026-12-11 10:30', 5), ('b', '2026-12-11 12:10', 7)
+
+query TTRRRI
+SELECT host, time_bucket('1 hour', t) AS h, avg(usage), first(usage, t), last(usage, t), count(*) FROM cpu GROUP BY host, h ORDER BY host, h
+----
+a 2026-12-11 10:00:00 20.000 10.000 20.000 3
+a 2026-12-11 11:00:00 NULL NULL NULL 1
+b 2026-12-11 10:00:00 5.000 5.000 5.000 1
+b 2026-12-11 12:00:00 7.000 7.000 7.000 1
+
+# The latest row's value per host (a NULL value is a value)
+query TR
+SELECT host, last(usage, t) FROM cpu GROUP BY host ORDER BY host
+----
+a NULL
+b 7.000
+
+query RR
+SELECT first(usage, t), last(usage, t) FROM cpu WHERE host = 'none'
+----
+NULL NULL
+
+# NULL times left out
+query R
+SELECT last(x, t) FROM (VALUES (1.0, 1), (2.0, NULL)) AS v (x, t)
+----
+1.000
+
+statement ok
+DROP TABLE cpu
+
+# IGNORE NULLS: the last value seen, and neighbours with a value
+statement ok
+CREATE TABLE g (t INT PRIMARY KEY, x INT)
+
+statement ok
+INSERT INTO g VALUES (1, 10), (2, NULL), (3, NULL), (4, 40), (5, NULL)
+
+query IIIIII
+SELECT t, last_value(x) IGNORE NULLS OVER (ORDER BY t), lag(x) IGNORE NULLS OVER (ORDER BY t), lead(x) IGNORE NULLS OVER (ORDER BY t), lag(x, 2, -1) IGNORE NULLS OVER (ORDER BY t), lag(x) RESPECT NULLS OVER (ORDER BY t) FROM g ORDER BY t
+----
+1 10 NULL 40 -1 NULL
+2 10 10 40 -1 10
+3 10 10 40 -1 NULL
+4 40 10 NULL -1 NULL
+5 40 40 NULL 10 40
+
+query III
+SELECT t, first_value(x) IGNORE NULLS OVER (ORDER BY t ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), nth_value(x, 2) IGNORE NULLS OVER (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM g ORDER BY t
+----
+1 10 40
+2 10 40
+3 40 40
+4 40 40
+5 40 40
+
+# The frame's exclusions count too
+query II
+SELECT t, last_value(x) IGNORE NULLS OVER (ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM g ORDER BY t
+----
+1 NULL
+2 10
+3 10
+4 10
+5 40
+
+statement error 42601
+SELECT row_number() IGNORE NULLS OVER (ORDER BY t) FROM g
+
+statement error 42601
+SELECT lag(x) IGNORE NULLS FROM g
+
+statement ok
+DROP TABLE g

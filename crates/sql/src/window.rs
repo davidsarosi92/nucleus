@@ -272,6 +272,15 @@ impl Partitions<'_> {
                     })
                     .collect()
             }
+            WinFunc::Lag
+            | WinFunc::Lead
+            | WinFunc::FirstValue
+            | WinFunc::LastValue
+            | WinFunc::NthValue
+                if f.ignore_nulls =>
+            {
+                self.ignoring_nulls(f, frame, shape)?
+            }
             WinFunc::Lag | WinFunc::Lead => {
                 let mut out = Vec::with_capacity(n);
                 for i in 0..n {
@@ -321,6 +330,92 @@ impl Partitions<'_> {
                 out
             }
         })
+    }
+
+    /// `lag`, `lead`, `first_value`, `last_value` and `nth_value` with
+    /// `IGNORE NULLS`: counted over the rows whose value is not `NULL` —
+    /// `lag(x, k)` the `k`-th such row before this one (this row's own
+    /// value when `k` is 0), `last_value(x)` the frame's last such row (the
+    /// last value seen, with the default frame).  Indexes of those rows
+    /// found once a partition, so a row costs a search, not its frame.
+    fn ignoring_nulls(&self, f: &WindowFunc, frame: &Frame, shape: &Shape) -> Result<Vec<Value>> {
+        let (n, part) = (shape.n, shape.rows);
+        let eval = |i: usize, a: usize| self.value(&f.args[a], &part[i]);
+        let int = |v: Value| match v {
+            Value::Int(i) => Ok(Some(i)),
+            Value::Null => Ok(None),
+            v => Err(Error::internal(format!("a window argument {v}"))),
+        };
+        let values: Vec<Value> = (0..n).map(|i| eval(i, 0)).collect::<Result<_>>()?;
+        // The rows with a value, in order.
+        let kept: Vec<usize> = (0..n).filter(|&i| !values[i].is_null()).collect();
+        // How many of them lie before position j.
+        let before = |j: usize| kept.partition_point(|&k| k < j);
+        let at = |k: usize| values[kept[k]].clone();
+        let one = |i: usize| -> Result<Value> {
+            Ok(match f.func {
+                WinFunc::Lag | WinFunc::Lead => {
+                    let Some(off) = int(eval(i, 1)?)? else {
+                        return Ok(Value::Null);
+                    };
+                    let off = if f.func == WinFunc::Lag {
+                        off.saturating_neg()
+                    } else {
+                        off
+                    };
+                    if off == 0 {
+                        values[i].clone()
+                    } else {
+                        // Backwards from the kept rows before i; forwards
+                        // from those after it.
+                        let k = if off < 0 {
+                            (before(i) as i64).checked_add(off)
+                        } else {
+                            (before(i + 1) as i64).checked_add(off - 1)
+                        };
+                        match k {
+                            Some(k) if (0..kept.len() as i64).contains(&k) => at(k as usize),
+                            _ => eval(i, 2)?,
+                        }
+                    }
+                }
+                _ => {
+                    let ranges = frame.ranges(i, shape)?;
+                    let found = match f.func {
+                        WinFunc::FirstValue => ranges.iter().find_map(|&(a, b)| {
+                            let k = before(a);
+                            (k < kept.len() && kept[k] < b).then_some(k)
+                        }),
+                        WinFunc::LastValue => ranges.iter().rev().find_map(|&(a, b)| {
+                            let k = before(b);
+                            (k > 0 && kept[k - 1] >= a).then(|| k - 1)
+                        }),
+                        _ => {
+                            let Some(m) = int(eval(i, 1)?)? else {
+                                return Ok(Value::Null);
+                            };
+                            if m <= 0 {
+                                return Err(Error::invalid_nth_value(
+                                    "argument of nth_value must be greater than zero",
+                                ));
+                            }
+                            let mut m = (m - 1) as usize;
+                            ranges.iter().find_map(|&(a, b)| {
+                                let (lo, hi) = (before(a), before(b));
+                                if m < hi - lo {
+                                    Some(lo + m)
+                                } else {
+                                    m -= hi - lo;
+                                    None
+                                }
+                            })
+                        }
+                    };
+                    found.map_or(Value::Null, at)
+                }
+            })
+        };
+        (0..n).map(one).collect()
     }
 
     /// An aggregate over each row's frame.

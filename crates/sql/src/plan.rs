@@ -684,6 +684,8 @@ pub struct WindowFunc {
     pub order: Vec<SortKey>,
     /// The frame (the default filled in).
     pub frame: WinFrame,
+    /// `IGNORE NULLS`: the value functions skip rows whose value is `NULL`.
+    pub ignore_nulls: bool,
 }
 
 /// A window function.
@@ -850,9 +852,14 @@ impl WindowFunc {
             crate::ast::FrameExclude::Ties => w.push("EXCLUDE TIES".into()),
         }
         format!(
-            "{}({}) OVER ({})",
+            "{}({}){} OVER ({})",
             self.func.name(),
             self.args.iter().map(show).collect::<Vec<_>>().join(", "),
+            if self.ignore_nulls {
+                " IGNORE NULLS"
+            } else {
+                ""
+            },
             w.join(" ")
         )
     }

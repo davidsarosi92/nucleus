@@ -148,6 +148,7 @@ impl Module for Builtin {
         crate::moments::register(r)?;
         crate::quantile::register(r)?;
         crate::buckets::register(r)?;
+        crate::timeseries::register(r)?;
         crate::hll::register(r)?;
         crate::ddsketch::register(r)?;
         crate::topk::register(r)?;

@@ -185,6 +185,7 @@ fn window(func: WinFunc, args: Vec<Expr>, by: Expr, desc: bool) -> WindowFunc {
             end: WinBound::CurrentRow,
             exclude: FrameExclude::NoOthers,
         },
+        ignore_nulls: false,
     }
 }
 
@@ -292,6 +293,7 @@ pub fn fused(plan: Plan) -> Plan {
             end: WinBound::UnboundedFollowing,
             exclude: FrameExclude::NoOthers,
         },
+        ignore_nulls: false,
     };
     // Each ranking's first rows — the scan sorted by it, its ties broken
     // by the primary key, a function of a condition's rows those of the

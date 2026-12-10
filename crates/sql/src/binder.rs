@@ -326,7 +326,7 @@ fn any_node(e: &ast::Expr, f: &dyn Fn(&ast::Expr) -> bool) -> bool {
         A::Function { args, order_by, .. } => {
             args.iter().any(any) || order_by.iter().any(|o| any(&o.expr))
         }
-        A::Window { func, over } => {
+        A::Window { func, over, .. } => {
             let args = match &**func {
                 A::Function { args, .. } => args.iter().any(any),
                 other => any(other),
@@ -2447,7 +2447,11 @@ impl<'a> Binder<'a> {
         w: &mut Windowing,
     ) -> Result<Typed> {
         match e {
-            ast::Expr::Window { func, over } => self.window_call(func, over, scope, g, w),
+            ast::Expr::Window {
+                func,
+                over,
+                ignore_nulls,
+            } => self.window_call(func, over, *ignore_nulls, scope, g, w),
             ast::Expr::Function { name, .. }
                 if contains_window(e) && self.registry.aggregate(name).is_some() =>
             {
@@ -2529,6 +2533,7 @@ impl<'a> Binder<'a> {
         &mut self,
         func: &ast::Expr,
         over: &ast::Over,
+        ignore_nulls: bool,
         scope: &Scope,
         g: &mut Option<Grouping>,
         w: &mut Windowing,
@@ -2702,12 +2707,28 @@ impl<'a> Binder<'a> {
                 "OVER specified, but {name} is not a window function nor an aggregate function"
             )));
         };
+        if ignore_nulls
+            && !matches!(
+                func,
+                WinFunc::Lag
+                    | WinFunc::Lead
+                    | WinFunc::FirstValue
+                    | WinFunc::LastValue
+                    | WinFunc::NthValue
+            )
+        {
+            return Err(Error::syntax(format!(
+                "IGNORE NULLS is not allowed for {name}: only lag, lead, first_value, \
+                 last_value and nth_value take it"
+            )));
+        }
         w.funcs.push(WindowFunc {
             func,
             args,
             partition,
             order,
             frame,
+            ignore_nulls,
         });
         Ok((Expr::Column(WINDOW_MARK + w.funcs.len() - 1), ty))
     }

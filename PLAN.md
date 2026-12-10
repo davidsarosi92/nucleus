@@ -16627,6 +16627,20 @@ are §M14.12).  All follow the same pattern: a mapping onto the ordered KV
     SQL/PGQ is the standard nucleus speaks; Gorilla / Chimp: ALP is
     smaller and vectorizes.
 
+**TS1 — buckets and the time aggregates ✅ (2026-12-11).**
+`crates/sql/src/timeseries.rs` (a module of functions through the
+extension API, principle 12): `time_bucket` (intervals of days and time,
+of months; timestamps, `timestamptz`, dates, integers; origin or offset),
+`date_bin`, `first` / `last` (grouped and combinable: the parallel
+aggregation takes them); `IGNORE NULLS` / `RESPECT NULLS` on the five
+value window functions (parser, binder, `EXPLAIN`, the window node), the
+rows with a value indexed once per partition so a row costs a binary
+search — `last_value(x) IGNORE NULLS` over a growing frame would
+otherwise walk it, quadratic in the partition.  Checked: buckets against
+a walk from a random origin (2,000 widths), `slt/100_time_series.slt`
+in both executors; expected values worked by hand (DuckDB, for a cross
+check, was not installed here).
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,
