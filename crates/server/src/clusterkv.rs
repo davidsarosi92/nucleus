@@ -106,8 +106,83 @@ impl std::fmt::Debug for NodeTransport {
 
 impl NodeTransport {
     fn run(&self, op: &TxnOp) -> std::result::Result<TxnOut, Fault> {
-        reply(self.node.call(&WireOp::Txn { op: op.to_bytes() }, 0))
+        self.ask(op, &WireOp::Txn { op: op.to_bytes() })
     }
+
+    /// `call` (op `op`) asked of the node.  A read whose answer was lost
+    /// is asked again, a few times: it changes nothing but its read
+    /// marks, which a second time leaves as they are — and a read-only
+    /// statement failing with "outcome unknown" told its client nothing
+    /// true (CI, a debug build: `40003` on a `SELECT`, once leaderships
+    /// were spread and reads forwarded, §M23 B2).
+    fn ask(&self, op: &TxnOp, call: &WireOp) -> std::result::Result<TxnOut, Fault> {
+        let read = matches!(
+            op,
+            TxnOp::Read { .. } | TxnOp::Reads { .. } | TxnOp::Scan { .. } | TxnOp::Scans { .. }
+        );
+        let mut tries = 0;
+        loop {
+            match reply(self.node.call(call, 0)) {
+                Err(Fault::Ambiguous) if read && tries < READ_TRIES => tries += 1,
+                r => return r,
+            }
+        }
+    }
+}
+
+/// How many times a read whose answer was lost is asked again.
+const READ_TRIES: u32 = 3;
+
+/// The most calls a statement has under way at once: each a thread here
+/// and a connection, with its thread, at the node it is forwarded to.
+/// One a call, an insert of 1,200 rows made a thousand of each, and the
+/// pool kept the connections (CI ran out of threads: "failed to spawn
+/// thread").  CockroachDB's `DistSender` bounds its fan-out so too.
+const AT_ONCE: usize = 32;
+
+/// `run` on each of `ops`, up to [`AT_ONCE`] at a time — on scoped
+/// threads, this one among them, so it goes on with fewer (or none) when
+/// the system has no thread to give — the outcomes in `ops`' order; a run
+/// that panicked is [`Fault::Ambiguous`].
+fn at_once<F>(ops: &[TxnOp], run: F) -> Vec<std::result::Result<TxnOut, Fault>>
+where
+    F: Fn(&TxnOp) -> std::result::Result<TxnOut, Fault> + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if ops.len() <= 1 {
+        return ops.iter().map(&run).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let outs: Vec<Mutex<Option<std::result::Result<TxnOut, Fault>>>> =
+        ops.iter().map(|_| Mutex::new(None)).collect();
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(op) = ops.get(i) else { break };
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(op)))
+                .unwrap_or(Err(Fault::Ambiguous));
+            *lock(&outs[i]) = Some(out);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..ops.len().min(AT_ONCE) {
+            if std::thread::Builder::new()
+                .name("nucleus call".into())
+                .spawn_scoped(s, work)
+                .is_err()
+            {
+                break;
+            }
+        }
+        work();
+    });
+    outs.into_iter()
+        .map(|o| {
+            o.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or(Err(Fault::Ambiguous))
+        })
+        .collect()
 }
 
 impl Transport for NodeTransport {
@@ -120,7 +195,7 @@ impl Transport for NodeTransport {
             op: op.to_bytes(),
             fragment: fragment.to_vec(),
         };
-        reply(self.node.call(&call, 0))
+        self.ask(&op, &call)
     }
 
     async fn call_all_where(
@@ -133,29 +208,13 @@ impl Transport for NodeTransport {
                 op: op.to_bytes(),
                 fragment: fragment.to_vec(),
             };
-            reply(self.node.call(&call, 0))
+            self.ask(op, &call)
         };
-        if ops.len() <= 1 {
-            return ops.iter().map(run).collect();
-        }
-        std::thread::scope(|s| {
-            let runs: Vec<_> = ops.iter().map(|op| s.spawn(|| run(op))).collect();
-            runs.into_iter()
-                .map(|h| h.join().unwrap_or(Err(Fault::Ambiguous)))
-                .collect()
-        })
+        at_once(&ops, run)
     }
 
     async fn call_all(&self, ops: Vec<TxnOp>) -> Vec<std::result::Result<TxnOut, Fault>> {
-        if ops.len() <= 1 {
-            return ops.iter().map(|op| self.run(op)).collect();
-        }
-        std::thread::scope(|s| {
-            let runs: Vec<_> = ops.iter().map(|op| s.spawn(|| self.run(op))).collect();
-            runs.into_iter()
-                .map(|h| h.join().unwrap_or(Err(Fault::Ambiguous)))
-                .collect()
-        })
+        at_once(&ops, |op| self.run(op))
     }
 
     async fn timestamp(&self) -> std::result::Result<Hybrid, Fault> {

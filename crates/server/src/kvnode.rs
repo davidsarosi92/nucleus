@@ -511,10 +511,13 @@ impl KvNode {
         };
         match client.kv(op, hops) {
             Ok(r) => {
-                lock(&self.pool)
-                    .entry(address.to_string())
-                    .or_default()
-                    .push(client);
+                // Kept for the next forward, up to a few: each is a
+                // thread at the other node.
+                let mut pool = lock(&self.pool);
+                let idle = pool.entry(address.to_string()).or_default();
+                if idle.len() < POOLED {
+                    idle.push(client);
+                }
                 Ok(r)
             }
             // (A Get run twice is harmless: tried again.)
@@ -523,6 +526,10 @@ impl KvNode {
         }
     }
 }
+
+/// The idle connections a node keeps to each other node for forwards
+/// (more at once are made, then closed).
+const POOLED: usize = 8;
 
 /// How long a forward waits to connect to another node.
 const FORWARD_CONNECT: Duration = Duration::from_secs(1);

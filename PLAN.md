@@ -19999,6 +19999,20 @@ issues.  The restart's memory (B5): gh #40.
     driver's own judgement now, and the reason is checked, not assumed
     (the localities printed: r1/z0, r0/z1, r0/z0).
 
+**CI after B2 (2026-12-11).**  Red on every target since §M21's
+`an_inserts_keys_are_looked_at_together`: a statement's calls to the
+ranges ran a thread each, unbounded, and a forward's pool kept every
+connection it made — an insert of 1,200 rows took the test process from
+133 threads to 3,942 and 3,866 sockets (each a thread at the other
+node too), and CI's runners had no thread left ("failed to spawn
+thread", ranges "not reached in time").  Now at most 32 at once
+(`clusterkv::at_once`, on this thread too when no other can be had;
+CockroachDB's `DistSender` bounds its fan-out so) and at most 8 idle
+connections kept a node: 272 threads and 204 sockets at the peak.  And
+with leaderships spread (B2) reads are forwarded more: one whose answer
+was lost came back as `40003` on a `SELECT` (a debug build's) — a read
+is asked again now (its read marks the same a second time).
+
 ### §M23.5 — Jepsen's analysis ◐
 
 - The distributed guarantees — replication (§M17.5), distributed
