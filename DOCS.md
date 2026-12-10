@@ -2298,6 +2298,16 @@ additions (Ongaro, 2014):
 - **CheckQuorum**: a leader that heard no majority for an election
   timeout steps down; a member that heard its leader within one ignores
   votes (the leader still holds its lease).
+- **Leadership transfer** (thesis §3.10; §M23 B1,
+  `Raft::transfer_leadership`): the leader gives its lease up at once,
+  takes no proposals (refused, naming the target) and no membership
+  change, brings the target's log up to date and sends it `TimeoutNow`;
+  the target stands at once, past its timer and pre-vote, and its vote
+  requests (`TransferVote`) carry the leader's word, so members that
+  heard the leader within their lease vote anyway — as long as their log
+  is no newer and they promised no one else.  Given up after an election
+  timeout, the leader then serving again.  A leader whose lease is
+  given up serves no lease read, so two leaders never read at once.
 - Appends sent ahead while a follower keeps up (`next` optimistic), one
   probe at a time after a refusal; a refusal names where the logs may
   agree (the last index at most the refused term's — etcd's
@@ -2629,6 +2639,21 @@ out by the ranges' leaders:
   does: a learner added there, then swapped in for that voter
   (CockroachDB's allocator rebalances for diversity so).  Each swap
   lowers what the voters share, so swaps end.
+
+**Balance** (§M23 B2).  Once every range is placed by its rule and no
+change is under way, the driver evens the nodes' replica counts out: a
+range's most loaded voter whose count is *uneven* with the best target's
+— two more or more, and 5 % of its own (CockroachDB's band around the
+mean; by one, a move only swaps them) — gets a learner on that target,
+then swapped in for the most loaded voter, never making the range less
+spread.  One move at a time; a node that joins gets its share.
+Leaderships are evened the same way by the ranges' reports: a range
+led by a node uneven with one of its other voters (live, where the rule
+wants it) is handed to it (`Control::Lead`, carried out by the leader's
+transfer) — up to 8 at a driver's turn, each counted as done until the
+reports show it or a while passes.  The system range's leadership stays:
+its leader runs the driver.  Nothing is evened while the driver has its
+own changes to make.
 
 Each step is sent to the range's leader as a membership change *from*
 the members it was decided on: stale, it is ignored.  A step is not

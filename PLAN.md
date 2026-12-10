@@ -252,6 +252,7 @@ are marked ✅.
 | D28 | How nodes join and replicas are placed (§M20) | **A central placement driver inside the cluster: the leader of the system range, whose keys hold the nodes, the rules and the descriptors; nodes heartbeat it; it sends operators (add a learner, swap by joint consensus, remove, move a leadership) that each range's leader carries out; rules per span (replicas, locality constraints, spread over the most diverse localities); a node dead only after minutes; `ncp` between servers** (2026-12-04, proposed with §M20's study; taken on the user's word to go on to §M20) | Gossip and an allocator per range (CockroachDB's): views only eventually the same and two deciders for one range, for a scale nucleus does not have; an external coordinator (etcd, ZooKeeper): a second system to run; CRUSH's computed placement: every map change moves data |
 | D29 | How transactions span ranges (§M21) | **Timestamps from both sources, one chosen per cluster: a timestamp oracle in the driver (TiDB's PD: batched, its high-water mark persisted ahead in the system range) — the default — and hybrid logical clocks (CockroachDB's, Kulkarni et al.) with a bound on clock offset and a read uncertainty interval, for clusters across regions; both behind principle 3's type.  Intents naming their transaction and a transaction record on the range of its first write; one-phase commit within a range, parallel commits across ranges with recovery by any reader; serializable by a timestamp cache and read refresh, snapshot isolation by not refreshing; a lock table with wait queues, pushes, deadlock detection, heartbeats** (2026-12-08, proposed with §M21's study; the user chose both timestamp sources now and the steps T1–T8) | TrueTime and commit wait (Spanner's): hardware clocks nucleus's users do not have; FoundationDB's sequencer and resolvers: a central commit pipeline nucleus does not have; Calvin's deterministic ordering: read and write sets known in advance, not interactive SQL; Accord: leaderless, young, built for a leaderless store; one source only: HLC alone rests every cluster's correctness on clocks, the oracle alone leaves regions (§M25) a round trip away |
 | D30 | How queries run on the cluster (§M22) | **Range fragments — scan, filter, projection, partial aggregation, top-N, limit — run by each range's leader inside its scan command at the transaction's timestamp, the whole span marked read; a versioned wire form of the pushable expressions, carried by the range layer as bytes and evaluated by the server's registered evaluator; gateway-centric execution first (every range of a span at once, partial results merged); joins by lookups batched per range and runtime filters pushed into fragments; the catalog cached on the gateway behind one version read a statement; flows between nodes (hash repartitioning) only if measurement shows the gateway as the bottleneck** (2026-12-09, proposed with §M22's study) | rows carried to the gateway and evaluated there (now: 226–906× one server on the bench); a dataflow runtime across nodes from the start (CockroachDB's DistSQL, MPP exchanges): its cost before the measurement that would justify it; SQL inside the range layer: `nucleus_raft` stays free of it |
+| D31 | How the cluster heals and balances itself, and how it is tested (§M23) | **Raft's leadership transfer (TimeoutNow); the driver balancing replicas and leaderships by count toward the mean (a band, a cap of moves per node), splitting ranges by size and by load (a key sampled from requests), moving leaderships off nodes scored slow; Jepsen-style tests on real processes — partitions, kills, pauses, clock skew — checked by Elle, a bank's sum and linearizability** (2026-12-10, proposed with §M23's study) | Rebalancing by load alone (CockroachDB's store rebalancer): needs the counts' balance first and load measures nucleus does not report yet; an external chaos framework (Chaos Mesh, Jepsen's Clojure harness) for §M23: Kubernetes or Clojure in the loop — Jepsen's own analysis is §M23.5 |
 
 ---
 
@@ -317,7 +318,7 @@ are marked ✅.
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
 | | M21 | Distributed transactions (a timestamp oracle and HLC) | ✅ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅; T8 measured ✅ (2026-12-09) — ✅ |
 | | M22 | Distributed query execution | ✅ study and D30 (2026-12-09); Q0 the bench and the catalog cached ✅; Q1 range fragments (scan, filter, projection) ✅; #39 one-pass range scans ✅; Q2 aggregates, DISTINCT, top-N on the ranges ✅; Q3 lookups batched by range (key, prefix, secondary index), runtime filters ✅; Q4 TPC-H on the cluster measured, a statement's ranges read together ✅ — faster as ranges spread waits for #37 — ✅ (2026-12-09) |
-| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ⬜ |
+| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ◐ study and D31 (2026-12-10); B1 leadership transfer ✅, B2 balance ✅, B3 splits by size and load, B4 slow nodes, B5 Jepsen-style tests, B6 measured |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
 | **F4 — Above** | M24 | Federation / connectors | ⬜ |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
@@ -19735,10 +19736,145 @@ killed, the driver killed, a node decommissioned and one lost for good
     agreeing); faster as ranges spread: not before #37 (above).  TPC-H
     on the cluster: 191 → 60 ms (geometric mean; one server 1.4 ms).
 
-### §M23 — Fault tolerance + testing ⬜
+### §M23 — Fault tolerance + testing ◐
 
 - Rebalancing, node failure handling, slow nodes.
 - Jepsen-style tests on a real network.
+
+**Study (2026-12-10, D31).**  Begun on the owner's word (2026-12-10:
+§M23 and §M23.5 to be done without asking between steps).
+  - *What exists.*  The driver (D28, §M20) keeps every range to its
+    rule: a misplaced or missing voter replaced, a dead node's replicas
+    made again elsewhere, a decommissioned node emptied, voters spread
+    over the most diverse localities; a target chosen live, most
+    diverse, then least loaded by replica count.  Splits and merges run
+    when asked.  Not there: replicas moved to a node that joins once
+    every range is placed (counts only break ties); leaderships moved at
+    all (Raft has no transfer: a range's leader is where the last
+    election left it, and §M22 measured that most leaders sit on one
+    node); splits by size or by load; anything for a node that is slow
+    rather than dead; tests across processes with a network in between
+    beyond §M20 C5's kills.
+  - *Others.*
+    - **Rebalancing replicas.**  CockroachDB's allocator converges each
+      store's range count on the mean within a threshold (5 %), and its
+      store rebalancer moves ranges and leases by load (QPS, then CPU);
+      TiKV's placement driver scores stores by regions' sizes and counts
+      (`balance-region`), with a limit of snapshots a store sends and
+      takes at once (`store limit`); YugabyteDB's load balancer moves
+      one tablet at a time per server toward even counts; FoundationDB's
+      data distribution moves shards between storage teams by size and
+      write bandwidth.  Common to all: a band around the mean (no moves
+      for a difference of one), a cap on moves in flight per node, a move
+      that is an add-then-remove (a learner caught up first).
+    - **Leaderships.**  Raft's leadership transfer (Ongaro's thesis
+      §3.10; etcd/raft, raft-rs): the leader stops taking proposals,
+      brings the target's log up to date, and sends it `TimeoutNow`, on
+      which it starts an election at once, past its election timer and
+      pre-vote; aborted after an election timeout.  CockroachDB and
+      TiKV balance leases/leaders by count and by load (`balance-leader`,
+      `hot-region`), and move them off stores that are slow.
+    - **Splits by size and by load.**  CockroachDB splits a range past
+      `range_max_bytes` (512 MiB) and, past a QPS threshold, at a key
+      chosen from sampled requests so that each side gets about half and
+      few requests span both (load-based splitting); TiKV's region split
+      by size (96–256 MiB) and its `load-base-split` the same way.  Both
+      merge small, cold neighbours back.
+    - **Slow nodes** (gray failure: Huang et al., HotOS 2017; fail-slow
+      hardware: Gunawi et al., FAST 2018).  A slow follower costs a
+      majority quorum nothing; a slow leader slows every write of its
+      ranges.  TiKV keeps a slow score per store from inspected disk
+      latency and evicts leaders from a slow store
+      (`evict-slow-store-scheduler`); CockroachDB sheds leases from a
+      store whose disk is overloaded.  So: measure, then move
+      leaderships off, and place no new replicas there.
+    - **Testing.**  Jepsen (Kingsbury): real nodes, a nemesis that
+      partitions (halves, majority rings, bridges), skews clocks, kills
+      and pauses (SIGSTOP) processes, while clients run workloads checked
+      by Elle (transactions) and Knossos (linearizability); CockroachDB's
+      and TiDB's Jepsen suites (bank, register, sets, append, monotonic,
+      sequential), TiDB's Chaos Mesh; FoundationDB's deterministic
+      simulation, which nucleus has (§M19–§M21).  What a simulation
+      cannot find, a real process finds (§M20 C5's lesson): restarts
+      from disk, real sockets and clocks.
+  - *What nucleus takes* (D31, proposed).
+    - **B1 — leadership transfer** in the Raft core (thesis §3.10), its
+      safety and progress checked by the simulator's seeds; the driver
+      gets an operator to move a range's leadership.
+    - **B2 — balance**: replicas by count toward the mean of the nodes
+      that may hold them (a band of 5 % and at least two; a node that
+      joins gets its share), leaderships by count the same way; a cap of
+      moves in flight per node; add-then-remove as now.
+    - **B3 — splits by size and by load**: a range past a size (512 MiB
+      by default, a setting) split at its middle key; a range past a
+      load (commands a second) split at a key sampled from its requests;
+      small cold neighbours merged back (with hysteresis, so a range
+      does not split and merge back and forth).
+    - **B4 — slow nodes**: each node measures its log's sync time and
+      its apply lag and reports a score; the driver moves leaderships off
+      a node scored slow and places nothing new there, until it is well.
+    - **B5 — Jepsen-style tests on real processes**: servers as separate
+      processes on one machine, behind proxies the test cuts, delays and
+      resets; processes killed (-9), paused (SIGSTOP) and restarted;
+      clocks skewed (a node's clock offset, within and past the bound for
+      HLC clusters); workloads checked: bank transfers (the sum kept),
+      list-append over SQL checked by Elle (elle-cli, as §M14.29 S5),
+      registers checked for linearizability.  A short run in CI, long
+      runs locally; every anomaly found fixed or documented.
+    - **B6 — measured and closed**: rebalancing after a node joins,
+      leaders spread, the time to recover from each failure, and what
+      the load of a slow node costs before and after.
+
+**B1 — leadership transfer ✅ (2026-12-10).**  `Raft::transfer_leadership`
+(thesis §3.10, as etcd/raft and raft-rs document it): the leader gives
+its lease up at once (no lease read from then on: the target may be
+elected before the leader's lease would have run out), refuses
+proposals naming the target and any membership change, sends
+`TimeoutNow` once the target's log matches its own, and gives the
+transfer up after an election timeout.  The target stands at once,
+without pre-vote, and asks votes by `TransferVote` — granted past the
+voter's lease promise (the leader asked for it), never past a vote
+given or a newer log.  The driver's operator: `Control::Lead`.  The
+simulator's nemesis transfers a random range's leadership to a random
+voter (`fault` case 8).
+  - *Found by the simulator* (seed 706 of 5,000): a driver whose
+    proposal is refused while its node hands the system range over is
+    dropped, and one made again in the same term numbered its commands
+    from 1 — the same client to the system range's deduplication, so
+    its first writes (a timestamp ceiling) were taken as the first
+    driver's, already applied, and dropped; the oracle then served under
+    a ceiling never written, and a driver after it handed out
+    timestamps lower than ones already given.  Fixed: a node keeps its
+    last driver's term and number, and a driver made again in that term
+    goes on from it (`Driver::continue_after`).  The bug was there
+    before (any refused proposal of the driver's), made likely by
+    transfers.
+  - Checked: two core tests (a transfer elects the target past the
+    third member's lease; one to a lagging target waits for it, one
+    lost is given up and the leader serves again) — each catching its
+    mutant (the lease check put back on `TransferVote`; `TimeoutNow`
+    sent before the target caught up); `raft_under_faults` over 20,000
+    seeds with the transfers (7.3 M commands, 554 k elections, 3.4 M
+    timestamps in order) and `transactions_under_faults` over 500.
+
+**B2 — balance ✅ (2026-12-10).**  Replicas: once every range is placed
+and no change is under way (nothing asked, written or moving), the
+range whose most loaded voter is most uneven with its best target gets
+a learner there, swapped in for the most loaded voter when caught up —
+never less spread (diversity first, then counts, as CockroachDB's
+allocator).  *Uneven*: by two or more and by 5 % of the more loaded
+(CockroachDB's band).  One move at a time in the cluster (the plan said
+a cap per node: one in all is enough at the sizes tested; a cap per
+node is the step up when a cluster has many nodes).  Leaderships: by
+the reports' counts, a range's leadership handed to its least-led live
+voter when uneven, up to 8 at a driver's turn, each counted as done
+until reported or given up; the system range's stays (its leader is the
+driver).  The simulator's `settle` now waits for both to be even;
+`replicas_follow_the_rules` checks that nodes joining get replicas (as
+even as the localities allow: within two).  Two driver tests
+(`replicas_even_out`, `leaders_even_out`).  `raft_under_faults` over
+10,000 seeds and `transactions_under_faults` over 300 with both on; the
+server's cluster tests (`cluster_sql`, `ranges`) unchanged.
 
 ### §M23.5 — Jepsen's analysis ⬜
 

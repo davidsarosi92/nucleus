@@ -227,11 +227,29 @@ fn replicas_follow_the_rules() {
         .map(|z| c.join(&format!("region=east,zone={z}")))
         .collect();
     let west = c.join("region=west,zone=a");
-    c.settle(10_000);
-    // Placed already: nothing moves for a node joining.
+    // (Heard by the driver first: a settle ends once it is idle.)
+    c.run_until(c.now + 2_000_000);
+    c.settle(30_000);
+    // Placed already, but the nodes joining hold nothing: replicas move
+    // onto them until the loads are even (§M23 B2) — as even as the
+    // localities let them be: a move never makes a range less spread.
+    let mut load: std::collections::BTreeMap<u64, usize> = (1..=6)
+        .chain(east.iter().copied())
+        .chain([west])
+        .map(|n| (n, 0))
+        .collect();
     for &g in c.groups() {
-        assert_eq!(c.membership(g).unwrap().voters, vec![1, 2, 3]);
+        let m = c.membership(g).unwrap();
+        assert_eq!(m.voters.len(), 3, "g{g}: {m:?}");
+        for v in m.voters {
+            *load.entry(v).or_default() += 1;
+        }
     }
+    let (lo, hi) = (load.values().min(), load.values().max());
+    assert!(
+        *lo.unwrap() >= 1 && hi.unwrap() - lo.unwrap() <= 2,
+        "{load:?}"
+    );
     assert!(c.ask(Request::Rule(Rule::everywhere(5))));
     c.settle(20_000);
     for &g in c.groups() {
@@ -323,6 +341,7 @@ fn raft_under_faults() {
     };
     let (mut commands, mut elections, mut crashes, mut faults) = (0, 0, 0, 0);
     let (mut snapshots, mut installs, mut rewrites, mut replaced) = (0, 0, 0, 0);
+    let mut transfers = 0;
     let (mut ops, mut answered, mut lease_reads, mut index_reads) = (0, 0, 0, 0);
     let (mut splits, mut merges, mut moved, mut refused, mut subsumed) = (0, 0, 0, 0, 0);
     let mut collected = 0;
@@ -402,6 +421,7 @@ fn raft_under_faults() {
                 installs += stats.installs;
                 rewrites += stats.rewrites;
                 replaced += stats.replaced;
+                transfers += stats.transfers;
                 splits += stats.splits;
                 merges += stats.merges;
                 moved += stats.moved;
@@ -422,7 +442,7 @@ fn raft_under_faults() {
     }
     eprintln!(
         "{commands} commands committed, {elections} elections, {faults} faults, {crashes} crashes, \
-         {snapshots} snapshots, {installs} installed, {rewrites} log rewrites, {replaced} voters replaced; \
+         {snapshots} snapshots, {installs} installed, {rewrites} log rewrites, {replaced} voters replaced, {transfers} leadership transfers begun; \
          {splits} splits, {merges} merges ({moved} commands moved, {refused} snapshots refused, {subsumed} members subsumed, {collected} collected); \
          {ops} client operations ({answered} answered, {index_reads} ReadIndex, {lease_reads} by lease), linearizable; \
          {stamps} requests for timestamps answered ({oracle_seeds} seeds from the oracle, {clock_refused} frames refused), in order; \

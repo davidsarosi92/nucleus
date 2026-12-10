@@ -212,6 +212,15 @@ fn message(w: &mut Writer, m: &Message) {
             w.u64(*last);
             w.u64(*round);
         }
+        Body::TimeoutNow => w.u8(10),
+        Body::TransferVote {
+            last_index,
+            last_term,
+        } => {
+            w.u8(11);
+            w.u64(*last_index);
+            w.u64(*last_term);
+        }
     }
 }
 
@@ -259,6 +268,11 @@ fn read_message(r: &mut Reader<'_>) -> Option<Message> {
         9 => Body::HeartbeatResp {
             last: r.u64()?,
             round: r.u64()?,
+        },
+        10 => Body::TimeoutNow,
+        11 => Body::TransferVote {
+            last_index: r.u64()?,
+            last_term: r.u64()?,
         },
         _ => return None,
     };
@@ -391,6 +405,11 @@ fn control(w: &mut Writer, m: &Control) {
             w.u64(first.raw());
             w.u32(*count);
         }
+        Control::Lead { range, to } => {
+            w.u8(8);
+            w.u64(*range);
+            w.u64(*to);
+        }
         Control::NotDriver { hint } => {
             w.u8(5);
             // Nodes are numbered from 1: 0 is none.
@@ -514,6 +533,10 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
             first: Hybrid::from_raw(r.u64()?),
             count: r.u32()?,
         },
+        8 => Control::Lead {
+            range: r.u64()?,
+            to: r.u64()?,
+        },
         5 => {
             let hint = r.u64()?;
             let address = r.bytes()?.to_vec();
@@ -622,6 +645,11 @@ mod tests {
                 },
             },
             Body::HeartbeatResp { last: 6, round: 11 },
+            Body::TimeoutNow,
+            Body::TransferVote {
+                last_index: 6,
+                last_term: 9,
+            },
         ];
         round_trip(Frame::Raft(Packet {
             from: 1,
@@ -744,6 +772,7 @@ mod tests {
                 hint: Some((2, Vec::new())),
             },
             Control::NotDriver { hint: None },
+            Control::Lead { range: 4, to: 3 },
             Control::Time { id: 9, count: 3 },
             Control::Timestamps {
                 id: 9,

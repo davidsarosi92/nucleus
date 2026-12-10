@@ -34,6 +34,11 @@
 //!   history and the ranges written, the intent removed — each write
 //!   proposed to the system range and waited for until applied.
 //!
+//! - **It evens the nodes out** (PLAN.md §M23 B2): replicas moved by
+//!   count once every range is placed, leaderships handed over by count
+//!   ([`Control::Lead`], Raft's leadership transfer), each when two nodes
+//!   are uneven (by two and 5 %).
+//!
 //! - **It hands out timestamps** ([`Control::Time`]), when the cluster's
 //!   come from its [`Oracle`] (PLAN.md §M21 T1, D29): below a ceiling the
 //!   system range holds (`00 28 07`), raised ahead, and only when no later
@@ -58,6 +63,17 @@ use crate::{Index, NodeId, Term};
 
 /// The system range's group.
 pub const SYSTEM: GroupId = 1;
+
+/// Leaderships handed over at a turn, at most, to even the nodes' out.
+const LEADS_AT_ONCE: usize = 8;
+
+/// Whether a node holding `more` (replicas, leaderships) and one holding
+/// `less` are uneven enough for one to be moved: by two or more (by one,
+/// a move only swaps them) and by 5 % of the more (CockroachDB's band
+/// around the mean), so a large cluster does not move for a little.
+fn uneven(more: usize, less: usize) -> bool {
+    more >= less + 2.max(more.div_ceil(20))
+}
 
 /// The system range's keys: `[00 28, 01)` (`00 27` is the ranges'
 /// local keys, no range's; `01` on, the clients').
@@ -662,6 +678,15 @@ pub enum Control {
         #[allow(missing_docs)]
         count: u32,
     },
+    /// Driver → a range's leader: hand its leadership to voter `to`
+    /// (PLAN.md §M23 B1; ignored if it does not lead or `to` is not a
+    /// voter of a settled membership).
+    Lead {
+        /// The range.
+        range: GroupId,
+        /// The voter to lead it.
+        to: NodeId,
+    },
     /// A node not running the driver → the sender: try there.
     NotDriver {
         /// The system range's leader, as it knows, and its address (empty:
@@ -754,6 +779,12 @@ pub struct Driver {
     reported: BTreeMap<GroupId, u64>,
     /// When a membership change was last sent for each range.
     moved: BTreeMap<GroupId, u64>,
+    /// A replica being moved to even the nodes' loads out: the range, the
+    /// node taking it, and when it was sent (one at a time).
+    rebalancing: Option<(GroupId, NodeId, u64)>,
+    /// Leaderships being handed over to even the nodes' out: range →
+    /// (from, to, when sent) — counted as done until reported or given up.
+    leading: BTreeMap<GroupId, (NodeId, NodeId, u64)>,
     /// When each node was last heard (its tick).
     heard: BTreeMap<NodeId, u64>,
     /// Each range's latest report (the highest term's).
@@ -874,6 +905,8 @@ impl Driver {
             intent,
             reported: BTreeMap::new(),
             moved: BTreeMap::new(),
+            rebalancing: None,
+            leading: BTreeMap::new(),
             heard: BTreeMap::new(),
             reports: BTreeMap::new(),
             reporter: BTreeMap::new(),
@@ -997,6 +1030,21 @@ impl Driver {
     /// The term of the system range it leads in.
     pub fn term(&self) -> Term {
         self.term
+    }
+
+    /// The last of its commands' numbers.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Its commands numbered after `seq`: a driver made again in the term
+    /// of one before it on this node (that one's proposal refused, its
+    /// leadership being handed over) is the same client to the system
+    /// range, whose numbers it must go on from — else its writes are taken
+    /// for that one's, already applied, and dropped (found by the
+    /// simulator: a timestamp ceiling never written, §M23 B1).
+    pub fn continue_after(&mut self, seq: u64) {
+        self.seq = self.seq.max(seq);
     }
 
     /// The cluster's id.
@@ -1727,9 +1775,13 @@ impl Driver {
                 if voters.iter().any(|&v| self.liveness(v) != Liveness::Live) {
                     return Placement::Wait;
                 }
-                match self.spread_by(voters, l) {
+                let load = self.replica_counts();
+                match self
+                    .spread_by(voters, l)
+                    .or_else(|| self.relieved_by(voters, l, &load))
+                {
                     // In the place of the voter it spreads the range wider
-                    // than.
+                    // than, or of one more loaded than it.
                     Some(w) => v.retain(|&x| x != w),
                     None => return Placement::Move(voters.clone(), Vec::new()),
                 }
@@ -1840,6 +1892,67 @@ impl Driver {
         (self.crowding(l, &keep) < self.crowding(worst, &keep)).then_some(worst)
     }
 
+    /// The voter a caught-up learner `l` would take the place of to even
+    /// the nodes' loads out (`load` counting `l`'s replica): the most
+    /// loaded, if more loaded than `l` and the range no less spread.
+    fn relieved_by(
+        &self,
+        voters: &[NodeId],
+        l: NodeId,
+        load: &BTreeMap<NodeId, usize>,
+    ) -> Option<NodeId> {
+        let n = |x: NodeId| load.get(&x).copied().unwrap_or(0);
+        voters
+            .iter()
+            .copied()
+            .filter(|&v| {
+                let keep: Vec<NodeId> = voters.iter().copied().filter(|&x| x != v).collect();
+                n(v) > n(l) && self.crowding(l, &keep) <= self.crowding(v, &keep)
+            })
+            .max_by_key(|&v| (n(v), v))
+    }
+
+    /// A replica to move to even the nodes' loads out (PLAN.md §M23 B2),
+    /// for a range placed by its rule: from its most loaded voter to the
+    /// least loaded node that fits, is live and spreads the range no less
+    /// — if the two are [`uneven`].  The gain and the move.
+    fn rebalance(&self, g: GroupId, load: &BTreeMap<NodeId, usize>) -> Option<(usize, NodeId)> {
+        let r = self.reports.get(&g)?;
+        let rule = self.rule_of(g);
+        let n = |x: NodeId| load.get(&x).copied().unwrap_or(0);
+        let mut best = None;
+        for &v in &r.voters {
+            let keep: Vec<NodeId> = r.voters.iter().copied().filter(|&x| x != v).collect();
+            let Some(t) = self.target(&rule, &keep, &r.voters, load) else {
+                continue;
+            };
+            if uneven(n(v), n(t))
+                && self.crowding(t, &keep) <= self.crowding(v, &keep)
+                && best.is_none_or(|(gain, _)| n(v) - n(t) > gain)
+            {
+                best = Some((n(v) - n(t), t));
+            }
+        }
+        best
+    }
+
+    /// Whether every range is placed by its rule and no replica is to
+    /// move to even the nodes' loads out (none moving).
+    pub fn balanced(&self) -> bool {
+        if !self.placed()
+            || self
+                .reports
+                .values()
+                .any(|r| r.changing || !r.learners.is_empty())
+        {
+            return false;
+        }
+        let load = self.replica_counts();
+        self.ranges
+            .keys()
+            .all(|&g| self.rebalance(g, &load).is_none())
+    }
+
     /// Whether every range is reported lately and placed by its rule.
     pub fn placed(&self) -> bool {
         self.ranges
@@ -1898,6 +2011,143 @@ impl Driver {
             ));
             self.moved.insert(g, self.now);
         }
+        // Evening out waits for the changes asked and under way.
+        if self.intent.is_some()
+            || !self.requests.is_empty()
+            || !self.pending.is_empty()
+            || self.waiting.is_some()
+        {
+            return;
+        }
+        if out.is_empty() {
+            self.even_replicas(out);
+        }
+        self.even_leaders(out);
+    }
+
+    /// One replica moved to even the nodes' loads out, once every range is
+    /// placed by its rule and no other change is under way (CockroachDB's
+    /// allocator and TiKV's PD balance replica counts so, a move at a
+    /// time; PLAN.md §M23 B2).
+    fn even_replicas(&mut self, out: &mut Vec<Action>) {
+        if let Some((g, t, at)) = self.rebalancing {
+            let done = self
+                .reports
+                .get(&g)
+                .is_some_and(|r| r.voters.contains(&t) && r.learners.is_empty() && !r.changing);
+            if !done && self.now < at + self.timing.suspect_after {
+                return;
+            }
+            self.rebalancing = None;
+        }
+        if self
+            .reports
+            .values()
+            .any(|r| r.changing || !r.learners.is_empty())
+            || !self.placed()
+        {
+            return;
+        }
+        let load = self.replica_counts();
+        let best = self
+            .ranges
+            .keys()
+            .filter_map(|&g| self.rebalance(g, &load).map(|(gain, t)| (gain, g, t)))
+            .max_by_key(|&(gain, g, _)| (gain, std::cmp::Reverse(g)));
+        let Some((_, g, t)) = best else {
+            return;
+        };
+        let (Some(r), Some(&to)) = (self.reports.get(&g), self.reporter.get(&g)) else {
+            return;
+        };
+        out.push(Action::Send(
+            to,
+            Control::Membership {
+                range: g,
+                from: (r.voters.clone(), r.learners.clone()),
+                voters: r.voters.clone(),
+                learners: vec![t],
+            },
+        ));
+        self.moved.insert(g, self.now);
+        self.rebalancing = Some((g, t, self.now));
+    }
+
+    /// The ranges each node leads, as reported — those being handed over
+    /// counted as done.
+    pub fn leader_counts(&self) -> BTreeMap<NodeId, usize> {
+        let mut led: BTreeMap<NodeId, usize> = BTreeMap::new();
+        for (g, &n) in &self.reporter {
+            let n = self.leading.get(g).map_or(n, |&(_, to, _)| to);
+            *led.entry(n).or_default() += 1;
+        }
+        led
+    }
+
+    /// Leaderships handed over to even the nodes' out (PLAN.md §M23 B2):
+    /// a range led by a node [`uneven`] with one of its other voters —
+    /// live, where its rule wants it — is led by that voter
+    /// instead (the most led node's first; a few at a time, each counted
+    /// as done until reported, or given up after a while).  The system
+    /// range stays: its leader runs the driver.
+    fn even_leaders(&mut self, out: &mut Vec<Action>) {
+        let (now, wait) = (self.now, self.timing.suspect_after);
+        let reporter = &self.reporter;
+        self.leading
+            .retain(|g, &mut (_, to, at)| reporter.get(g) != Some(&to) && now < at + wait);
+        let mut led = self.leader_counts();
+        for _ in 0..LEADS_AT_ONCE {
+            let Some((g, from, to)) = self.lead_move(&led) else {
+                break;
+            };
+            out.push(Action::Send(from, Control::Lead { range: g, to }));
+            self.leading.insert(g, (from, to, now));
+            *led.entry(from).or_default() -= 1;
+            *led.entry(to).or_default() += 1;
+        }
+    }
+
+    /// The leadership to hand over next, the nodes leading `led` ranges:
+    /// the range, from, to — of the biggest gap, if [`uneven`].
+    fn lead_move(&self, led: &BTreeMap<NodeId, usize>) -> Option<(GroupId, NodeId, NodeId)> {
+        let n = |x: NodeId| led.get(&x).copied().unwrap_or(0);
+        let mut best: Option<(usize, GroupId, NodeId, NodeId)> = None;
+        for (&g, &from) in &self.reporter {
+            if g == SYSTEM || self.leading.contains_key(&g) {
+                continue;
+            }
+            let fresh = self
+                .reported
+                .get(&g)
+                .is_some_and(|&at| self.now - at < self.timing.suspect_after);
+            let Some(r) = self.reports.get(&g).filter(|r| fresh && !r.changing) else {
+                continue;
+            };
+            let rule = self.rule_of(g);
+            let to = r
+                .voters
+                .iter()
+                .copied()
+                .filter(|&v| v != from && self.fit(v, &rule) && self.liveness(v) == Liveness::Live)
+                .min_by_key(|&v| (n(v), v));
+            if let Some(to) = to
+                && uneven(n(from), n(to))
+                && best.is_none_or(|(gain, ..)| n(from) - n(to) > gain)
+            {
+                best = Some((n(from) - n(to), g, from, to));
+            }
+        }
+        best.map(|(_, g, from, to)| (g, from, to))
+    }
+
+    /// Whether the leaderships are even: none being handed over, none to
+    /// hand over.
+    pub fn leaders_even(&self) -> bool {
+        let wait = self.timing.suspect_after;
+        self.leading
+            .iter()
+            .all(|(g, &(_, to, at))| self.reporter.get(g) == Some(&to) || self.now >= at + wait)
+            && self.lead_move(&self.leader_counts()).is_none()
     }
 
     /// Nodes decommissioned whose replicas are all gone: recorded gone.
@@ -2497,6 +2747,148 @@ mod tests {
         // Spread already: placed.
         let d = placing(&at, &[1, 3, 4], &[], &[]);
         assert_eq!(d.placement(2), Placement::Placed);
+    }
+
+    /// Every range reported by `leaders[i]` (range i + 1) with `voters`,
+    /// nodes 1–4 in zones of their own heard.
+    fn reported_by(leaders: [NodeId; 3], voters: &[NodeId]) -> Driver {
+        let db = store();
+        let mut d = load(&db);
+        let ranges = [
+            system_desc(),
+            desc(2, &[1], Some(&[5])),
+            desc(3, &[5], None),
+        ];
+        for n in 1..=4 {
+            let mut hb = heartbeat(n, Vec::new(), Vec::new());
+            hb.locality = format!("zone={n}").into_bytes();
+            d.heartbeat(hb);
+        }
+        for (r, &by) in ranges.iter().zip(&leaders) {
+            let mut r = report(r, false);
+            r.voters = voters.to_vec();
+            let mut hb = heartbeat(by, vec![r], Vec::new());
+            hb.locality = format!("zone={by}").into_bytes();
+            d.heartbeat(hb);
+        }
+        // Its records of the nodes written.
+        let mut at = 1;
+        for _ in 0..20 {
+            let out = d.tick(at);
+            let Some(w) = out.iter().find(|a| matches!(a, Action::Write(_))) else {
+                break;
+            };
+            apply(&db, w);
+            at += 1;
+            d.proposed(at);
+        }
+        d
+    }
+
+    fn sends(out: &[Action]) -> Vec<(NodeId, Control)> {
+        out.iter()
+            .filter_map(|a| match a {
+                Action::Send(to, c) => Some((*to, c.clone())),
+                Action::Write(_) => None,
+            })
+            .collect()
+    }
+
+    /// Replicas even out (§M23 B2): nodes 1–3 hold every range, node 4
+    /// none — a replica moves to node 4, a learner first, then in the
+    /// place of the most loaded voter; one move at a time.
+    #[test]
+    fn replicas_even_out() {
+        let mut d = reported_by([1, 1, 1], &[1, 2, 3]);
+        assert!(d.placed());
+        let out = sends(&d.tick(0));
+        let moves: Vec<_> = out
+            .iter()
+            .filter(|(_, c)| matches!(c, Control::Membership { .. }))
+            .collect();
+        assert_eq!(
+            moves,
+            [&(
+                1,
+                Control::Membership {
+                    range: 1,
+                    from: (vec![1, 2, 3], vec![]),
+                    voters: vec![1, 2, 3],
+                    learners: vec![4],
+                }
+            )],
+            "one range, the lowest of the best"
+        );
+        let again = sends(&d.tick(0));
+        assert!(
+            !again
+                .iter()
+                .any(|(_, c)| matches!(c, Control::Membership { .. })),
+            "one at a time: {again:?}"
+        );
+        // Caught up: in the place of the most loaded voter (the highest
+        // of those equal).
+        let mut d = reported_by([1, 1, 1], &[1, 2, 3]);
+        let mut r = report(&desc(2, &[1], Some(&[5])), false);
+        (r.learners, r.caught_up) = (vec![4], vec![4]);
+        d.heartbeat(heartbeat(1, vec![r], Vec::new()));
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 4], vec![]));
+        // A learner as loaded as the voters (one range only): not wanted.
+        let d = placing(
+            &[(1, "zone=a"), (2, "zone=b"), (3, "zone=c"), (4, "zone=d")],
+            &[1, 2, 3],
+            &[4],
+            &[4],
+        );
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 3], vec![]));
+        // Loads one apart: placed, no move.
+        let mut d = reported_by([1, 1, 1], &[1, 2, 3]);
+        let mut r = report(&desc(3, &[5], None), false);
+        r.voters = vec![2, 3, 4];
+        d.heartbeat(heartbeat(2, vec![r.clone()], Vec::new()));
+        let mut r = report(&desc(2, &[1], Some(&[5])), false);
+        r.voters = vec![1, 3, 4];
+        d.heartbeat(heartbeat(1, vec![r], Vec::new()));
+        let out = sends(&d.tick(0));
+        assert!(
+            !out.iter()
+                .any(|(_, c)| matches!(c, Control::Membership { .. })),
+            "{out:?}"
+        );
+    }
+
+    /// Leaderships even out (§M23 B2): node 1 leads every range — the
+    /// others' handed to their least-led voters at once, counted done
+    /// until reported; the system range's stays with the driver.
+    #[test]
+    fn leaders_even_out() {
+        let mut d = reported_by([1, 1, 1], &[1, 2, 3]);
+        let leads: Vec<_> = sends(&d.tick(0))
+            .into_iter()
+            .filter(|(_, c)| matches!(c, Control::Lead { .. }))
+            .collect();
+        assert_eq!(
+            leads,
+            [
+                (1, Control::Lead { range: 2, to: 2 }),
+                (1, Control::Lead { range: 3, to: 3 })
+            ]
+        );
+        assert_eq!(d.leader_counts(), BTreeMap::from([(1, 1), (2, 1), (3, 1)]));
+        assert!(
+            !sends(&d.tick(0))
+                .iter()
+                .any(|(_, c)| matches!(c, Control::Lead { .. })),
+            "not sent again"
+        );
+        assert!(!uneven(3, 2) && uneven(3, 1) && !uneven(60, 58) && uneven(60, 57));
+        // Led one apart: nothing.
+        let mut d = reported_by([1, 2, 3], &[1, 2, 3]);
+        assert!(
+            !sends(&d.tick(0))
+                .iter()
+                .any(|(_, c)| matches!(c, Control::Lead { .. }))
+        );
     }
 
     /// A new replica goes where it adds diversity — another region over

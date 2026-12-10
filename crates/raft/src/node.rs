@@ -382,6 +382,9 @@ pub struct Node {
     routing: Routing,
     /// The driver, while this node leads the system range.
     driver: Option<Driver>,
+    /// The term of the last driver here and its commands' last number
+    /// (the next one made in that term goes on from it).
+    driver_seq: (crate::Term, u64),
     /// Where the driver was last heard of.
     driver_hint: Option<NodeId>,
     /// Heartbeats sent since the driver last answered (mod 8).
@@ -449,6 +452,7 @@ impl Node {
             trace: false,
             routing: Routing::default(),
             driver: None,
+            driver_seq: (0, 0),
             driver_hint: None,
             unanswered: 0,
             directory: None,
@@ -1484,6 +1488,16 @@ impl Node {
                 }
                 Vec::new()
             }
+            Control::Lead { range, to } => {
+                if let Some(r) = self.groups.raft_mut(range)
+                    && r.role() == Role::Leader
+                    && r.transferring_to().is_none()
+                {
+                    // (Refused or not done: the driver asks again.)
+                    let _ = r.transfer_leadership(to);
+                }
+                Vec::new()
+            }
             Control::Membership {
                 range,
                 from,
@@ -1560,12 +1574,18 @@ impl Node {
                 return Ok(Vec::new());
             }
             let (id, timing) = (self.id(), self.timing);
-            let d = self.db.read(|t| Driver::load(t, id, term, timing))?;
+            let mut d = self.db.read(|t| Driver::load(t, id, term, timing))?;
+            if self.driver_seq.0 == term {
+                d.continue_after(self.driver_seq.1);
+            }
             self.driver = Some(d);
         }
         let applied = applied.unwrap_or(0);
         self.clock_driver(false);
         let actions = self.driver.as_mut().expect("just made").tick(applied);
+        if let Some(d) = self.driver.as_ref() {
+            self.driver_seq = (d.term(), d.seq());
+        }
         if let Some(k) = self.driver.as_mut().and_then(Driver::wants_confirmation)
             && let Some(r) = self.groups.raft_mut(SYSTEM)
         {
@@ -1582,8 +1602,12 @@ impl Node {
                                 d.proposed(index);
                             }
                         }
-                        // No longer the leader: no longer the driver.
+                        // No longer the leader (or handing its leadership
+                        // over): no longer the driver.
                         _ => {
+                            if let Some(d) = self.driver.as_ref() {
+                                self.driver_seq = (d.term(), d.seq());
+                            }
                             self.driver = None;
                             break;
                         }

@@ -258,6 +258,22 @@ pub struct Raft {
     reads: std::collections::VecDeque<PendingRead>,
     /// Reads confirmed, not yet handed out.
     reads_ready: Vec<ReadState>,
+    /// A leadership being handed over (the thesis, §3.10): to whom, the
+    /// ticks since it began, and whether `TimeoutNow` went.  No proposal
+    /// is taken meanwhile; given up after an election timeout.
+    transfer: Option<Transfer>,
+    /// A leadership handed over in this term: no lease read is served in
+    /// it again (the member it went to was elected past the promises its
+    /// voters made this one).
+    lease_given_up: bool,
+}
+
+/// A leadership being handed over.
+#[derive(Debug, Clone, Copy)]
+struct Transfer {
+    to: NodeId,
+    elapsed: u32,
+    sent: bool,
 }
 
 impl Raft {
@@ -299,6 +315,8 @@ impl Raft {
             round_wanted: false,
             reads: std::collections::VecDeque::new(),
             reads_ready: Vec::new(),
+            transfer: None,
+            lease_given_up: false,
             cfg,
         };
         r.refresh_membership(true);
@@ -511,7 +529,9 @@ impl Raft {
         if term > self.term {
             self.term = term;
             self.vote = None;
+            self.lease_given_up = false;
         }
+        self.transfer = None;
         self.role = Role::Follower;
         self.leader = leader;
         self.progress.clear();
@@ -532,6 +552,14 @@ impl Raft {
         self.ticks += 1;
         match self.role {
             Role::Leader => {
+                if let Some(t) = &mut self.transfer {
+                    t.elapsed += 1;
+                    // Not elected within an election timeout: given up,
+                    // and this member leads on (its lease stays given up).
+                    if t.elapsed >= self.cfg.election_ticks {
+                        self.transfer = None;
+                    }
+                }
                 self.heartbeat_elapsed += 1;
                 if self.heartbeat_elapsed >= self.cfg.heartbeat_ticks {
                     self.heartbeat_elapsed = 0;
@@ -594,6 +622,12 @@ impl Raft {
     }
 
     fn campaign(&mut self, pre: bool) {
+        self.stand(pre, false);
+    }
+
+    /// Stands for election: a pre-vote first (`pre`), or at once; on the
+    /// leader's word (`transfer`: its voters' promises to it given up).
+    fn stand(&mut self, pre: bool, transfer: bool) {
         let (term, body) = if pre {
             self.role = Role::PreCandidate;
             self.leader = None;
@@ -609,11 +643,21 @@ impl Raft {
             self.vote = Some(self.cfg.id);
             self.role = Role::Candidate;
             self.leader = None;
+            self.lease_given_up = false;
+            self.transfer = None;
+            let (last_index, last_term) = (self.log.last_index(), self.log.last_term());
             (
                 self.term,
-                Body::Vote {
-                    last_index: self.log.last_index(),
-                    last_term: self.log.last_term(),
+                if transfer {
+                    Body::TransferVote {
+                        last_index,
+                        last_term,
+                    }
+                } else {
+                    Body::Vote {
+                        last_index,
+                        last_term,
+                    }
                 },
             )
         };
@@ -650,6 +694,7 @@ impl Raft {
     fn become_leader(&mut self) {
         self.role = Role::Leader;
         self.leader = Some(self.cfg.id);
+        self.transfer = None;
         self.elapsed = 0;
         self.heartbeat_elapsed = 0;
         let next = self.log.last_index() + 1;
@@ -677,7 +722,64 @@ impl Raft {
                 leader: self.leader,
             });
         }
+        // Handing over: the command waits for the next leader (the
+        // thesis, §3.10 — taken, it could keep the target behind).
+        if let Some(t) = self.transfer {
+            return Err(NotLeader { leader: Some(t.to) });
+        }
         Ok(self.append(Kind::Command(command)))
+    }
+
+    /// Hands this member's leadership to voter `to` (the thesis, §3.10):
+    /// its lease given up for the rest of the term, no proposal taken,
+    /// `to` brought up to the log's end and then told to stand at once
+    /// ([`Body::TimeoutNow`]).  Given up after an election timeout.
+    /// Whether it began (not: not the leader, `to` itself, not a voter of
+    /// a settled membership).
+    pub fn transfer_leadership(&mut self, to: NodeId) -> bool {
+        if self.role != Role::Leader
+            || to == self.cfg.id
+            || self.membership.is_joint()
+            || !self.membership_committed()
+            || !self.membership.voters.contains(&to)
+            || !self.progress.contains_key(&to)
+        {
+            return false;
+        }
+        self.lease_given_up = true;
+        self.transfer = Some(Transfer {
+            to,
+            elapsed: 0,
+            sent: false,
+        });
+        self.maybe_send_timeout_now();
+        if self.transfer.is_some_and(|t| !t.sent) {
+            self.send_append(to);
+        }
+        true
+    }
+
+    /// The member a leadership is being handed to, if one.
+    pub fn transferring_to(&self) -> Option<NodeId> {
+        self.transfer.map(|t| t.to)
+    }
+
+    /// `TimeoutNow` sent once the target holds the whole log.
+    fn maybe_send_timeout_now(&mut self) {
+        let Some(t) = self.transfer.filter(|t| !t.sent) else {
+            return;
+        };
+        let last = self.log.last_index();
+        if self
+            .progress
+            .get(&t.to)
+            .is_some_and(|pr| pr.matched >= last)
+        {
+            self.send(t.to, self.term, Body::TimeoutNow);
+            if let Some(t) = &mut self.transfer {
+                t.sent = true;
+            }
+        }
     }
 
     /// A linearizable read asked, if this member leads (ReadIndex, the
@@ -722,7 +824,7 @@ impl Raft {
     /// a round of heartbeats sent less than [`Config::lease_ticks`] ago
     /// (with CheckQuorum) — no other member can have been elected since.
     pub fn holds_lease(&self) -> bool {
-        if self.role != Role::Leader || !self.cfg.check_quorum {
+        if self.role != Role::Leader || !self.cfg.check_quorum || self.lease_given_up {
             return false;
         }
         let acked = self.round_acked();
@@ -742,6 +844,7 @@ impl Raft {
         let last = self.log.last_index();
         let id = self.cfg.id;
         self.role == Role::Leader
+            && self.transfer.is_none()
             && self.msgs.is_empty()
             && !self.round_wanted
             && self.reads.is_empty()
@@ -850,7 +953,7 @@ impl Raft {
                 leader: self.leader,
             }));
         }
-        if self.membership.is_joint() || !self.membership_committed() {
+        if self.membership.is_joint() || !self.membership_committed() || self.transfer.is_some() {
             return Err(ChangeRefused::Pending);
         }
         let old = &self.membership.voters;
@@ -1045,7 +1148,7 @@ impl Raft {
                 Body::PreVote { .. } => {
                     self.send(m.from, self.term, Body::PreVoteResp { granted: false })
                 }
-                Body::Vote { .. } => {
+                Body::Vote { .. } | Body::TransferVote { .. } => {
                     self.send(m.from, self.term, Body::VoteResp { granted: false })
                 }
                 _ => {}
@@ -1081,6 +1184,28 @@ impl Raft {
                     self.reset_timeout();
                 }
                 self.send(m.from, self.term, Body::VoteResp { granted });
+            }
+            // Asked on the leader's word: its lease given up, the promise
+            // to it binds no more — otherwise as a vote.
+            Body::TransferVote {
+                last_index,
+                last_term,
+            } => {
+                let granted = (self.vote.is_none() || self.vote == Some(m.from))
+                    && !self.abstain
+                    && self.leader.is_none()
+                    && self.log.is_up_to_date(last_index, last_term);
+                if granted {
+                    self.vote = Some(m.from);
+                    self.reset_timeout();
+                }
+                self.send(m.from, self.term, Body::VoteResp { granted });
+            }
+            // From its leader: stand now (it holds the leader's log).
+            Body::TimeoutNow => {
+                if self.leader == Some(m.from) && self.role == Role::Follower && self.promotable() {
+                    self.stand(false, true);
+                }
             }
             Body::PreVoteResp { granted } => {
                 if self.role == Role::PreCandidate && (m.term == self.term + 1 || !granted) {
@@ -1231,6 +1356,9 @@ impl Raft {
             if self.maybe_commit() {
                 // Followers learn the commit now, not at the next round.
                 self.committed_more();
+            }
+            if self.transfer.is_some_and(|t| t.to == from) {
+                self.maybe_send_timeout_now();
             }
         }
         self.send_append(from);
@@ -1484,6 +1612,122 @@ mod tests {
             term,
             body,
         }
+    }
+
+    /// Three members of one group passing their messages until none is
+    /// left (bounded), those `drop` says lost; no tick.
+    fn pump(rs: &mut [Raft], drop: impl Fn(&Message) -> bool) {
+        for _ in 0..1_000 {
+            let mut out = Vec::new();
+            for r in rs.iter_mut() {
+                let rd = r.ready();
+                r.advance(&rd);
+                out.extend(rd.messages);
+            }
+            if out.is_empty() {
+                return;
+            }
+            for m in out {
+                if !drop(&m) {
+                    let to = usize::try_from(m.to).unwrap() - 1;
+                    rs[to].step(m);
+                }
+            }
+        }
+        panic!("messages without end");
+    }
+
+    /// Members 1, 2 and 3, member 1 elected and an entry committed.
+    fn led_by_one() -> Vec<Raft> {
+        let mut rs = vec![member(1, 1, &[]), member(2, 1, &[]), member(3, 1, &[])];
+        for r in &mut rs {
+            // Started long ago: no promise to a leader holds them yet.
+            r.promised_none();
+        }
+        stand(&mut rs[0]);
+        pump(&mut rs, |_| false);
+        assert_eq!(rs[0].role(), Role::Leader);
+        rs[0].propose(vec![7]).unwrap();
+        pump(&mut rs, |_| false);
+        rs
+    }
+
+    /// A leadership handed over (the thesis, §3.10): the target elected
+    /// at once, in the next term, though the third member heard the old
+    /// leader within a lease — its vote asked on the leader's word, the
+    /// old leader's lease given up first.  (Member 1 cut off once it sent
+    /// `TimeoutNow`: member 2 is elected by member 3 alone.)
+    #[test]
+    fn a_leadership_is_handed_over() {
+        let mut rs = led_by_one();
+        let term = rs[0].term();
+        // A round of heartbeats answered: its lease held.
+        rs[0].tick();
+        pump(&mut rs, |_| false);
+        assert!(rs[0].holds_lease());
+        assert!(rs[0].transfer_leadership(2));
+        assert!(!rs[0].holds_lease(), "its lease given up");
+        assert_eq!(rs[0].propose(vec![8]).map_err(|e| e.leader), Err(Some(2)));
+        let sent = std::cell::Cell::new(false);
+        pump(&mut rs, |m| {
+            let cut = sent.get() && (m.from == 1 || m.to == 1);
+            if m.body == Body::TimeoutNow {
+                sent.set(true);
+            }
+            cut
+        });
+        assert_eq!(rs[1].role(), Role::Leader);
+        assert_eq!(rs[1].term(), term + 1);
+        assert_eq!(rs[2].leader(), Some(2));
+        // Without the leader's word a vote within the lease is refused.
+        let mut rs = led_by_one();
+        rs[1].stand(false, false);
+        pump(&mut rs, |m| m.from == 1 || m.to == 1);
+        assert_ne!(rs[1].role(), Role::Leader);
+    }
+
+    /// A target behind is brought up to the log's end before it is told
+    /// to stand; a transfer not done within an election timeout is given
+    /// up — the leader leads on, takes proposals again, and serves no
+    /// lease read for the rest of its term.
+    #[test]
+    fn a_transfer_waits_for_its_target_and_is_given_up() {
+        let mut rs = led_by_one();
+        // Member 3 misses two entries.
+        for c in [8, 9] {
+            rs[0].propose(vec![c]).unwrap();
+        }
+        pump(&mut rs, |m| m.to == 3);
+        assert!(rs[2].log().last_index() < rs[0].log().last_index());
+        assert!(rs[0].transfer_leadership(3));
+        // (Its appends lost before, the leader finds where it is again
+        // by heartbeats.)
+        for _ in 0..rs[0].cfg.election_ticks / 2 {
+            pump(&mut rs, |_| false);
+            if rs[2].role() == Role::Leader {
+                break;
+            }
+            rs[0].tick();
+        }
+        assert_eq!(rs[2].role(), Role::Leader, "caught up, then elected");
+        assert_eq!(rs[2].log().last_index(), rs[1].log().last_index());
+        // Given up: its target unreachable.
+        let mut rs = led_by_one();
+        assert!(rs[0].transfer_leadership(2));
+        pump(&mut rs, |m| m.to == 2 || m.from == 2);
+        for _ in 0..rs[0].cfg.election_ticks {
+            rs[0].tick();
+            pump(&mut rs, |m| m.to == 2 || m.from == 2);
+        }
+        assert_eq!(rs[0].role(), Role::Leader);
+        assert_eq!(rs[0].transferring_to(), None);
+        assert!(rs[0].propose(vec![9]).is_ok());
+        pump(&mut rs, |m| m.to == 2 || m.from == 2);
+        assert!(!rs[0].holds_lease(), "no lease read again this term");
+        // Not to itself, a non-member, or as a follower.
+        assert!(!rs[0].transfer_leadership(1));
+        assert!(!rs[0].transfer_leadership(9));
+        assert!(!rs[1].transfer_leadership(3));
     }
 
     /// A member always an entry behind the commit under steady writes

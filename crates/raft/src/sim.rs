@@ -326,6 +326,8 @@ fn short(b: &crate::Body) -> String {
         B::Snapshot { snapshot } => format!("snap@{}", snapshot.index),
         B::Heartbeat { commit, round } => format!("hb c{commit} r{round}"),
         B::HeartbeatResp { round, .. } => format!("hb-ack r{round}"),
+        B::TimeoutNow => "timeout-now".into(),
+        B::TransferVote { .. } => "transfer-vote".into(),
     }
 }
 
@@ -537,6 +539,8 @@ pub struct Stats {
     pub messages: u64,
     /// Rounds (each one sync of a node's log, if it had anything).
     pub rounds: u64,
+    /// Leaderships handed over (begun).
+    pub transfers: u64,
     /// Ranges split.
     pub splits: u64,
     /// Ranges merged.
@@ -1472,7 +1476,7 @@ impl Cluster {
         self.stats.faults += 1;
         let ids = self.live();
         let pick = |r: &SplitMix64| ids[r.below(ids.len() as u64) as usize];
-        match self.rng.below(9) {
+        match self.rng.below(10) {
             0 => {
                 let (a, b) = (pick(&self.rng), pick(&self.rng));
                 self.net.cut(a, b);
@@ -1520,6 +1524,26 @@ impl Cluster {
                 let a = pick(&self.rng);
                 let at = 1 + self.rng.below(20);
                 self.nodes[&a].fs.crash_after_ops(at);
+            }
+            8 => {
+                // A leadership handed over (PLAN.md §M23 B1): a range the
+                // node leads, to one of its voters, at random.
+                let a = pick(&self.rng);
+                let node = &mut self.nodes.get_mut(&a).expect("a node").node;
+                let led: Vec<(GroupId, Vec<NodeId>)> = node
+                    .rafts()
+                    .filter(|(_, r)| r.role() == crate::core::Role::Leader)
+                    .map(|(g, r)| (g, r.membership().voters.clone()))
+                    .collect();
+                if !led.is_empty() {
+                    let (g, voters) = &led[self.rng.below(led.len() as u64) as usize];
+                    let to = voters[self.rng.below(voters.len() as u64) as usize];
+                    if let Some(r) = node.raft_mut(*g)
+                        && r.transfer_leadership(to)
+                    {
+                        self.stats.transfers += 1;
+                    }
+                }
             }
             _ => self.net.heal(),
         }
@@ -1807,13 +1831,14 @@ impl Cluster {
             .map(|(_, id)| id)
     }
 
-    /// Whether a driver runs, nothing under way.
+    /// Whether a driver runs, nothing under way, the replicas and the
+    /// leaderships even.
     fn driver_idle(&self) -> bool {
         self.driver_node().is_some_and(|id| {
             self.nodes[&id]
                 .node
                 .driver()
-                .is_some_and(|d| d.is_idle() && d.placed())
+                .is_some_and(|d| d.is_idle() && d.balanced() && d.leaders_even())
         })
     }
 

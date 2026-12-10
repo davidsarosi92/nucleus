@@ -264,4 +264,17 @@ pub enum Body {
         #[allow(missing_docs)]
         round: u64,
     },
+    /// The leader hands its leadership over (the thesis, §3.10): stand
+    /// now, past the election timer and the pre-vote — this member's log
+    /// is the leader's.
+    TimeoutNow,
+    /// A vote asked on the leader's word ([`Body::TimeoutNow`]): given
+    /// though its leader was heard within a lease, which the leader gave up
+    /// before it asked (answered as a [`Body::Vote`]).
+    TransferVote {
+        #[allow(missing_docs)]
+        last_index: Index,
+        #[allow(missing_docs)]
+        last_term: Term,
+    },
 }
