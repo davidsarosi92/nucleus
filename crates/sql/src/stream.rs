@@ -285,6 +285,7 @@ pub(crate) fn refuse_change(txn: &dyn KvTxn, stmt: &crate::ast::Statement) -> Re
         | S::SetTableOptions { table, .. }
         | S::SetStoragePolicy { table, .. } => (vec![table], "another storage for"),
         S::SetExpiry { table, .. } => (vec![table], "an expiry on"),
+        S::SetRetention { table, .. } => (vec![table], "a retention on"),
         S::SetSubject { table, .. } => (vec![table], "subject columns on"),
         S::AttachPartition { table, .. } | S::DetachPartition { table, .. } => {
             (vec![table], "partitions of")

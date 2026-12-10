@@ -333,7 +333,7 @@ fn same_group(a: &Row, b: &Row, keys: &[usize]) -> bool {
 }
 
 /// The bucket after `b`.
-fn advance(b: &Value, step: &Value) -> Result<Value> {
+pub(crate) fn advance(b: &Value, step: &Value) -> Result<Value> {
     Ok(match (b, step) {
         (Value::Int(b), Value::Int(w)) => Value::Int(
             b.checked_add(*w)

@@ -1774,6 +1774,18 @@ pub fn insert(
         }
         (std::rc::Rc::new(rows.seal()?), builder.writer, ret, upsert)
     };
+    // A table partitioned EVERY a width: the partitions its rows need,
+    // made first (§M17 TS4).
+    let writer = if crate::partition::make_missing(
+        txn,
+        reg,
+        &writer.table,
+        rows.iter().map(|r| r.map(std::borrow::Cow::Owned)),
+    )? {
+        Writer::new(&*txn, reg, catalog::table(&*txn, &writer.table.name)?)?
+    } else {
+        writer
+    };
     if let Some(up) = upsert {
         return up.run(txn, reg, &writer, &rows, ret, params);
     }

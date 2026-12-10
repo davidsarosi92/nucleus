@@ -2061,6 +2061,18 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // `EVERY (width)` or `EVERY width`: partitions made as rows arrive.
+        let every = if partition_by.is_some() && self.eat_kw("every") {
+            if self.eat_op("(") {
+                let e = self.expr()?;
+                self.expect_op(")")?;
+                Some(e)
+            } else {
+                Some(self.expr()?)
+            }
+        } else {
+            None
+        };
         let options = self.table_options()?;
         Ok(Statement::CreateTable {
             name,
@@ -2069,6 +2081,7 @@ impl<'a> Parser<'a> {
             if_not_exists,
             options,
             partition_by,
+            every,
         })
     }
 
@@ -3362,6 +3375,18 @@ impl<'a> Parser<'a> {
                 table,
                 column: Some(column),
             });
+        }
+        if self.eat_kws(&["set", "retention"]) {
+            self.expect_op("(")?;
+            let after = self.expr()?;
+            self.expect_op(")")?;
+            return Ok(Statement::SetRetention {
+                table,
+                after: Some(after),
+            });
+        }
+        if self.eat_kws(&["drop", "retention"]) {
+            return Ok(Statement::SetRetention { table, after: None });
         }
         if self.eat_kws(&["drop", "expiry"]) {
             return Ok(Statement::SetExpiry {

@@ -593,9 +593,310 @@ pub fn apply_policies(
     Ok(())
 }
 
+// ------------------------------------------- partitions as time goes on
+
+/// A table partitioned by range of one column of a date, a timestamp or
+/// an integer, as `EVERY` and `RETENTION` need it: that column's type.
+fn time_key(t: &Table, what: &str) -> Result<crate::types::DataType> {
+    use crate::types::DataType;
+    let ty = t.partition_by.as_ref().and_then(|s| {
+        (s.kind == Kind::Range && s.columns.len() == 1).then(|| t.columns[s.columns[0]].ty)
+    });
+    match ty {
+        Some(ty @ (DataType::Date | DataType::Timestamp | DataType::TimestampTz)) => Ok(ty),
+        Some(ty) if ty.is_integer() && what == "EVERY" => Ok(ty),
+        _ => Err(Error::wrong_object_type(format!(
+            "{what} needs a table partitioned by range of one {} column, not \"{}\"",
+            if what == "EVERY" {
+                "date, timestamp or integer"
+            } else {
+                "date or timestamp"
+            },
+            t.name
+        ))),
+    }
+}
+
+/// An expression of no row, evaluated.
+fn constant(
+    txn: &dyn nucleus_kv::KvTxn,
+    reg: &crate::ext::Registry,
+    e: &crate::ast::Expr,
+) -> Result<Value> {
+    let (bound, _) =
+        crate::binder::Binder::new(txn, reg).expr(e, &crate::binder::Scope::default())?;
+    let ctx = crate::expr::Ctx::new(txn, reg, &[]);
+    bound.eval(&crate::exec::env(&[], &ctx, None))
+}
+
+/// `PARTITION BY RANGE (c) EVERY (width)` (§M17 TS4): the width of the
+/// partitions made as rows arrive — an interval of days and time, or of
+/// months, for a date or timestamp; a positive integer for an integer.
+pub fn set_every(
+    txn: &mut dyn nucleus_kv::KvTxn,
+    reg: &crate::ext::Registry,
+    name: &str,
+    every: &crate::ast::Expr,
+) -> Result<()> {
+    let mut t = crate::catalog::table(&*txn, name)?;
+    let ty = time_key(&t, "EVERY")?;
+    let v = constant(&*txn, reg, every)?;
+    let ok = match (&v, ty.is_integer()) {
+        (Value::Int(n), true) => *n > 0,
+        (Value::Interval(i), false) => {
+            let months = i.months != 0;
+            let rest = i.days != 0 || i.micros != 0;
+            (months != rest) && i.months >= 0 && i.days >= 0 && i.micros >= 0
+        }
+        _ => false,
+    };
+    if !ok {
+        return Err(Error::invalid_parameter(format!(
+            "EVERY takes {}, not {}",
+            if ty.is_integer() {
+                "a positive integer"
+            } else {
+                "a positive interval, of months or of days and time"
+            },
+            v.render()
+        )));
+    }
+    t.every = Some(v);
+    crate::catalog::update_table(txn, &t)
+}
+
+/// `ALTER TABLE t SET RETENTION (interval) | DROP RETENTION` (§M17 TS4):
+/// partitions whose range ended `interval` before now are dropped.
+pub fn set_retention(
+    txn: &mut dyn nucleus_kv::KvTxn,
+    reg: &crate::ext::Registry,
+    name: &str,
+    after: Option<&crate::ast::Expr>,
+) -> Result<()> {
+    let mut t = crate::catalog::table(&*txn, name)?;
+    time_key(&t, "RETENTION")?;
+    t.retention = match after {
+        None => None,
+        Some(e) => match constant(&*txn, reg, e)? {
+            Value::Interval(i) if i.span() > 0 => Some(i),
+            v => {
+                return Err(Error::invalid_parameter(format!(
+                    "RETENTION takes a positive interval, not {}",
+                    v.render()
+                )));
+            }
+        },
+    };
+    crate::catalog::update_table(txn, &t)
+}
+
+/// The start of `key`'s bucket of `every`, and the next one's.
+fn bucket_of(key: &Value, every: &Value) -> Result<(Value, Value)> {
+    let start = match (key, every) {
+        (Value::Int(k), Value::Int(w)) => Value::Int(k.div_euclid(*w) * w),
+        _ => crate::timeseries::bucket_of(
+            crate::timeseries::Bucket::TimeBucket,
+            &[every.clone(), key.clone()],
+        )?,
+    };
+    let end = crate::gapfill::advance(&start, every)?;
+    Ok((start, end))
+}
+
+/// A partition's name for the bucket starting at `v`: the table's, then
+/// `_p` and the date (`_p20261211`, `_p20261211_1030` past midnight) or
+/// the number (`_p100`, `_pm100` below zero).
+fn bucket_name(table: &str, v: &Value) -> String {
+    let at = match v {
+        Value::Int(n) if *n < 0 => format!("m{}", n.unsigned_abs()),
+        Value::Int(n) => n.to_string(),
+        Value::Date(d) => {
+            let (y, m, d) = crate::datetime::ymd(*d);
+            format!("{y:04}{m:02}{d:02}")
+        }
+        other => {
+            let t = other.as_timestamp().unwrap_or(0);
+            let f = crate::datetime::fields(t);
+            let mut s = format!("{:04}{:02}{:02}", f.year, f.month, f.day);
+            if (f.hour, f.minute, f.second, f.micros) != (0, 0, 0, 0) {
+                s.push_str(&format!("_{:02}{:02}", f.hour, f.minute));
+                if (f.second, f.micros) != (0, 0) {
+                    s.push_str(&format!("{:02}", f.second));
+                }
+                if f.micros != 0 {
+                    s.push_str(&format!("_{:06}", f.micros));
+                }
+            }
+            s
+        }
+    };
+    format!("{table}_p{at}")
+}
+
+/// Before rows are written to `table` (partitioned `EVERY` a width): a
+/// partition made for each bucket a row's key falls in that no partition
+/// takes — its bounds the bucket's, cut where a partition made by hand
+/// overlaps it — owned by the table's owner.  Whether any was made (the
+/// statement's writer is then made again).
+pub fn make_missing<'r>(
+    txn: &mut dyn nucleus_kv::KvTxn,
+    reg: &crate::ext::Registry,
+    table: &Table,
+    rows: impl Iterator<Item = Result<std::borrow::Cow<'r, [Value]>>>,
+) -> Result<bool> {
+    let (Some(every), Some(spec)) = (&table.every, &table.partition_by) else {
+        return Ok(false);
+    };
+    let col = spec.columns[0];
+    let parts = partitions(&*txn, table)?;
+    let mut bounds: Vec<(Option<Value>, Option<Value>)> = parts
+        .iter()
+        .filter_map(|p| match &p.partition_of {
+            Some((_, PartBound::Range { from, to })) => Some((from[0].clone(), to[0].clone())),
+            _ => None,
+        })
+        .collect();
+    if parts
+        .iter()
+        .any(|p| matches!(p.partition_of, Some((_, PartBound::Default))))
+    {
+        // A default partition takes every key no other does.
+        return Ok(false);
+    }
+    let lt = |a: &Value, b: &Value| matches!(a.sql_cmp(b), Ok(Some(Ordering::Less)));
+    let holds = |b: &(Option<Value>, Option<Value>), k: &Value| {
+        b.0.as_ref().is_none_or(|f| !lt(k, f)) && b.1.as_ref().is_none_or(|t| lt(k, t))
+    };
+    let mut made = false;
+    for r in rows {
+        let r = r?;
+        let key = &r[col];
+        if key.is_null() || bounds.iter().any(|b| holds(b, key)) {
+            continue;
+        }
+        let (mut lo, mut hi) = bucket_of(key, every)?;
+        // Cut where a partition made by hand overlaps the bucket.
+        for (f, t) in &bounds {
+            if let Some(t) = t
+                && !lt(key, t)
+                && lt(&lo, t)
+            {
+                lo = t.clone();
+            }
+            if let Some(f) = f
+                && lt(key, f)
+                && lt(f, &hi)
+            {
+                hi = f.clone();
+            }
+        }
+        let name = bucket_name(&table.name, &lo);
+        if crate::catalog::get_table(&*txn, &name)?.is_some() {
+            return Err(Error::duplicate_table(format!(
+                "a partition for the row's bucket would be \"{name}\", a table already"
+            )));
+        }
+        let literal = |v: &Value| Some(crate::ast::Expr::Literal(v.clone()));
+        crate::session::create_partition_of(
+            txn,
+            reg,
+            &name,
+            &table.name,
+            &crate::ast::PartitionBoundSpec::Range {
+                from: vec![literal(&lo)],
+                to: vec![literal(&hi)],
+            },
+            table.owner.clone(),
+        )?;
+        bounds.push((Some(lo), Some(hi)));
+        made = true;
+    }
+    Ok(made)
+}
+
+/// Applies the retentions — of `table`, or of every table — at `now`:
+/// each range partition whose range ended at least the retention before
+/// `now` is dropped (`ALTER TABLE … DROP PARTITION`, as the system).  How
+/// many were dropped.
+pub fn apply_retention(
+    kv: &std::sync::Arc<dyn nucleus_kv::Kv>,
+    reg: &crate::ext::Registry,
+    table: Option<&str>,
+    now: i64,
+) -> Result<u64> {
+    let txn = kv.begin(nucleus_kv::TxnOptions::read_only())?;
+    let all = crate::catalog::tables(&*txn)?;
+    let mut work = Vec::new();
+    for parent in &all {
+        let Some(keep) = parent.retention else {
+            continue;
+        };
+        if table.is_some_and(|n| n != parent.name) {
+            continue;
+        }
+        let cutoff = crate::datetime::ts_add(now, keep.checked_neg()?)?;
+        for p in partitions(&*txn, parent)? {
+            let Some((_, PartBound::Range { to, .. })) = &p.partition_of else {
+                continue;
+            };
+            let ends = to.first().cloned().flatten().and_then(|v| v.as_timestamp());
+            if ends.is_some_and(|e| e <= cutoff) {
+                work.push((parent.name.clone(), p.name.clone()));
+            }
+        }
+    }
+    drop(txn);
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut dropped = 0;
+    for (parent, part) in work {
+        let sql = format!("ALTER TABLE {} DROP PARTITION {}", q(&parent), q(&part));
+        let stmt = crate::parser::parse(&sql)?.remove(0);
+        let mut txn = kv.begin(nucleus_kv::TxnOptions::default())?;
+        let r = crate::datetime::with_now(now, kv, || {
+            crate::session::execute(
+                txn.as_mut(),
+                reg,
+                &stmt,
+                &[],
+                &mut crate::session::Collect::default(),
+            )
+        });
+        match r {
+            Ok(_) => {
+                txn.commit()?;
+                dropped += 1;
+            }
+            // Dropped or detached meanwhile, or another change in its way:
+            // the next round sees.
+            Err(e) if matches!(e.code, "42P01" | "42809" | "40001") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(dropped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buckets_name_their_partitions() {
+        let ts = |s: &str| Value::Timestamp(crate::datetime::parse_timestamp(s, false).unwrap());
+        assert_eq!(bucket_name("m", &ts("2026-12-11 00:00:00")), "m_p20261211");
+        assert_eq!(
+            bucket_name("m", &ts("2026-12-11 10:30:00")),
+            "m_p20261211_1030"
+        );
+        assert_eq!(bucket_name("m", &Value::Int(-100)), "m_pm100");
+        let day = Value::Interval(crate::datetime::parse_interval("1 day").unwrap());
+        let (a, b) = bucket_of(&ts("2026-12-11 10:30:00"), &day).unwrap();
+        assert_eq!(
+            (a, b),
+            (ts("2026-12-11 00:00:00"), ts("2026-12-12 00:00:00"))
+        );
+        let (a, b) = bucket_of(&Value::Int(-1), &Value::Int(10)).unwrap();
+        assert_eq!((a, b), (Value::Int(-10), Value::Int(0)));
+    }
 
     fn range(a: Option<i64>, b: Option<i64>) -> PartBound {
         PartBound::Range {

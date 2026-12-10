@@ -118,6 +118,10 @@ CREATE TABLE ev_2026 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2027-01
 CREATE TABLE ev_rest PARTITION OF ev DEFAULT;
 CREATE INDEX ev_kind ON ev (kind);
 ALTER TABLE ev SET STORAGE POLICY (column AFTER interval '30 days');
+CREATE TABLE metrics (at timestamp NOT NULL, v float) PARTITION BY RANGE (at) EVERY (interval '1 day');
+CREATE TABLE metrics_p20261211 PARTITION OF metrics FOR VALUES FROM ('2026-12-11') TO ('2026-12-12');
+ALTER TABLE metrics SET RETENTION (interval '90 days');
+CREATE TABLE counters (n bigint NOT NULL) PARTITION BY RANGE (n) EVERY 1000;
 CREATE TABLE tenants (tenant text NOT NULL, id int NOT NULL, PRIMARY KEY (tenant, id)) PARTITION BY LIST (tenant);
 CREATE TABLE tenants_a PARTITION OF tenants FOR VALUES IN ('a', 'b');
 CREATE TABLE facts (id int PRIMARY KEY, x float, y float) WITH (storage = column);

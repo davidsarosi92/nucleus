@@ -16670,6 +16670,25 @@ TS7 measures whether it is needed.  Checked: the four comparisons, `LEFT`,
 `USING`, either order of the comparison's sides, no equality, pushdown
 both ways, refusals — `slt/100_time_series.slt` in all nine modes.
 
+**TS4 — partitions as time goes on, and retention ✅ (2026-12-11).**
+`PARTITION BY RANGE (c) EVERY (width)`, `ALTER TABLE … SET RETENTION
+(interval) | DROP RETENTION` (table record version 35: `every`,
+`retention`).  A partition is made before rows are written: the
+statement's rows are built and stashed first (an `INSERT` reads its
+source before writing, a `COPY` batches), so one pass over them finds the
+buckets no partition takes — no writer grown mid-statement, no statement
+started again.  Bounds cut where a partition made by hand overlaps; the
+partition owned by the table's owner (a writer made owner could drop
+it).  Retention drops whole partitions through `DROP PARTITION`, run as
+the system by the maintenance thread (and once when set).  Checked: day,
+month and integer widths, clipping, the refusals, retention dropping
+2020's months and keeping this one (`slt/100_time_series.slt`, nine
+modes); a `COPY` of 60 rows over 20 days making 20 partitions, then one
+more (`tests/copy.rs`); `EVERY` and `SET RETENTION` in the schema's
+definitions replayed (`tests/definitions.rs`).  Not taken: making the
+partitions ahead (pg_partman's premake) — the first row of a bucket pays
+a DDL in its transaction; measured in TS7.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,

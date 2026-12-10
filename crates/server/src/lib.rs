@@ -743,6 +743,10 @@ pub fn maintain_with(
                 if let Err(e) = nucleus_sql::expiry::expire(&kv, &registry, None, now) {
                     nucleus_platform::log!("nucleus-server: expiry: {}", e.message);
                 }
+                // Partitions past their table's retention (§M17 TS4).
+                if let Err(e) = nucleus_sql::partition::apply_retention(&kv, &registry, None, now) {
+                    nucleus_platform::log!("nucleus-server: retention: {}", e.message);
+                }
                 // Streams' entries past their retention (§M16.5 S2).
                 if let Err(e) = nucleus_sql::stream::trim_all(&kv, now) {
                     nucleus_platform::log!("nucleus-server: stream retention: {}", e.message);

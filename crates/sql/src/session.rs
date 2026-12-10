@@ -1494,6 +1494,25 @@ impl Session {
                 crate::partition::apply_policies(&self.kv, Some(table), now)?;
                 Ok(Output::Command("ALTER TABLE".into()))
             }
+            Statement::SetRetention { table, after } if self.block.is_none() => {
+                // Set, then applied at once, and from time to time after
+                // (the server's maintenance, §M17 TS4).
+                let now = crate::datetime::from_system(self.kv.wall_clock());
+                let mut txn = self.kv.begin(TxnOptions::default())?;
+                crate::privileges::authorize_ddl(&*txn, &self.registry, stmt)?;
+                crate::stream::refuse_change(&*txn, stmt)?;
+                crate::partition::set_retention(
+                    txn.as_mut(),
+                    &self.registry,
+                    table,
+                    after.as_ref(),
+                )?;
+                txn.commit()?;
+                if after.is_some() {
+                    crate::partition::apply_retention(&self.kv, &self.registry, Some(table), now)?;
+                }
+                Ok(Output::Command("ALTER TABLE".into()))
+            }
             Statement::SetTransaction(mode) => {
                 match &mut self.block {
                     Some(b) if b.txn.is_some() => {
@@ -3130,6 +3149,7 @@ pub(crate) fn execute_statement(
             if_not_exists,
             options,
             partition_by,
+            every,
         } => {
             if catalog::get_table(&*txn, name)?.is_some() {
                 if *if_not_exists {
@@ -3149,6 +3169,9 @@ pub(crate) fn execute_statement(
                 &opts,
                 partition_by.as_ref(),
             )?;
+            if let Some(every) = every {
+                crate::partition::set_every(txn, reg, name, every)?;
+            }
             let owner = crate::access::current().user.clone();
             crate::privileges::on_create_table(txn, name, &owner)?;
             Output::Command("CREATE TABLE".into())
@@ -3560,6 +3583,10 @@ pub(crate) fn execute_statement(
         }
         Statement::SetExpiry { table, column } => {
             crate::expiry::set(txn, table, column.as_deref())?;
+            Output::Command("ALTER TABLE".into())
+        }
+        Statement::SetRetention { table, after } => {
+            crate::partition::set_retention(txn, reg, table, after.as_ref())?;
             Output::Command("ALTER TABLE".into())
         }
         Statement::SetSubject { table, columns } => {
@@ -4985,6 +5012,24 @@ fn new_bound(
     Ok(bound)
 }
 
+/// A partition made for rows as they arrive (§M17 TS4): `create_partition`'s,
+/// owned by `owner` (the partitioned table's), not by the role writing.
+pub(crate) fn create_partition_of(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    name: &str,
+    parent: &str,
+    bound: &crate::ast::PartitionBoundSpec,
+    owner: Option<String>,
+) -> Result<()> {
+    create_partition(txn, reg, name, parent, bound, &[])?;
+    let mut t = catalog::table(&*txn, name)?;
+    let owner = owner.unwrap_or_else(|| crate::access::current().user.clone());
+    t.owner = Some(owner.clone());
+    catalog::update_table(txn, &t)?;
+    crate::privileges::on_create_table(txn, name, &owner)
+}
+
 /// `CREATE TABLE name PARTITION OF parent bound WITH (options)`: a table of
 /// the parent's definition — columns, keys, checks, indexes, foreign keys —
 /// holding the parent's rows in `bound`.
@@ -4997,6 +5042,12 @@ fn create_partition(
     options: &[(String, String)],
 ) -> Result<()> {
     let parent = catalog::table(&*txn, parent_name)?;
+    if parent.every.is_some() && matches!(bound, crate::ast::PartitionBoundSpec::Default) {
+        return Err(Error::feature(format!(
+            "\"{parent_name}\" makes its partitions EVERY a width: a default partition would \
+             take their rows"
+        )));
+    }
     let bound = new_bound(txn, reg, &parent, name, bound)?;
     // The parent's engine unless the partition's `WITH` names one; row
     // storage unless it names another.
@@ -5183,6 +5234,8 @@ pub(crate) fn create_table(
         next_column: 0,
         sync_conflict: None,
         synced: false,
+        every: None,
+        retention: None,
         columns,
         primary_key: pk,
         indexes: Vec::new(),

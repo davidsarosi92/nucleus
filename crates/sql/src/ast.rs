@@ -62,6 +62,8 @@ pub enum Statement {
         options: Vec<(String, String)>,
         /// `PARTITION BY RANGE | LIST | HASH (columns)`.
         partition_by: Option<(String, Vec<String>)>,
+        /// `… EVERY (width)` after a range partitioning (§M17 TS4).
+        every: Option<Expr>,
     },
     /// `CREATE TABLE name [(column, …)] AS query [WITH [NO] DATA]`: a
     /// table of the query's columns, filled with its rows.
@@ -156,6 +158,14 @@ pub enum Statement {
         table: String,
         /// The column (a `timestamptz`), or none to drop it.
         column: Option<String>,
+    },
+    /// `ALTER TABLE t SET RETENTION (interval) | DROP RETENTION` (§M17
+    /// TS4): partitions whose range ended longer ago are dropped.
+    SetRetention {
+        /// Table.
+        table: String,
+        /// The interval, or none to drop it.
+        after: Option<Expr>,
     },
     /// `ALTER TABLE t SET SUBJECT (column, …) | DROP SUBJECT`: the
     /// columns that say whose a row is, for `FORGET SUBJECT`.

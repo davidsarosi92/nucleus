@@ -1023,6 +1023,7 @@ pub fn authorize_ddl(
         | Statement::SetTableOptions { table, .. }
         | Statement::SetStoragePolicy { table, .. }
         | Statement::SetExpiry { table, .. }
+        | Statement::SetRetention { table, .. }
         | Statement::SetSubject { table, .. }
         | Statement::AttachPartition { table, .. }
         | Statement::DetachPartition { table, .. }

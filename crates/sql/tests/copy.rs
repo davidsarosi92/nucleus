@@ -431,3 +431,48 @@ fn a_bad_record_fails_before_a_missing_parent() {
         assert_eq!(e.code, "23503", "{workers}: {}", e.message);
     }
 }
+
+/// A table partitioned `EVERY` a width (§M17 TS4): a load makes the
+/// partitions its rows need, batch by batch, as an `INSERT` does.
+#[test]
+fn copy_makes_the_partitions_its_rows_need() {
+    let mut s = session();
+    s.execute("CREATE TABLE m (at timestamp NOT NULL, v int) PARTITION BY RANGE (at) EVERY (interval '1 day')")
+        .unwrap();
+    let mut data = String::new();
+    for d in 1..=20 {
+        for h in [0, 12, 23] {
+            data.push_str(&format!("2026-11-{d:02} {h:02}:30:00\t{d}\n"));
+        }
+    }
+    copy(&mut s, "COPY m FROM STDIN", &data).unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM nc_catalog.partitions WHERE table_name = 'm'"
+        ),
+        vec![vec![Value::Int(20)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT count(*), sum(v) FROM m"),
+        vec![vec![Value::Int(60), Value::Int(630)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM m_p20261107"),
+        vec![vec![Value::Int(3)]]
+    );
+    // Again, into partitions made already, and one more day.
+    copy(
+        &mut s,
+        "COPY m FROM STDIN",
+        "2026-11-07 01:00:00\t1\n2026-12-01 00:00:00\t1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM nc_catalog.partitions WHERE table_name = 'm'"
+        ),
+        vec![vec![Value::Int(21)]]
+    );
+}

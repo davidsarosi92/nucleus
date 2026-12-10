@@ -6186,6 +6186,36 @@ server's maintenance thread (`nucleus_server::maintain`;
 `nucleus_sql::partition::apply_policies` for embedders) — so recent data
 stays in rows, for writes, and old data goes to columns, for scans.
 
+**Partitions as time goes on** (§M17 TS4).  `PARTITION BY RANGE (c)
+EVERY (width)` — one column, a date or timestamp with an interval of
+days and time or of months (`22023` for a mix, or none above zero), or
+an integer with a positive integer (a list or several columns, `42809`)
+— makes a partition for each bucket of `width` a row arrives in that no
+partition takes (Oracle's interval partitioning, TimescaleDB's chunks):
+
+- Its bound is the bucket's (`time_bucket(width, c)` to the next),
+  cut where a partition made by hand overlaps it; its name is the
+  table's with `_p` and the bucket's start — `ev_p20261211`,
+  `ev_p20261211_1030` past midnight, `n_p100`, `n_pm100` below zero (a
+  table of that name already there, `42P07`).
+- It is made in the writing transaction, before the rows are written —
+  an `INSERT`'s rows once they are all built, a `COPY`'s each batch —
+  owned by the table's owner, not by the role writing.  Two transactions
+  making the same partition at once: one commits, the other gets
+  `40001` and, tried again, finds it.
+- An `UPDATE` that moves a row to a bucket with no partition fails
+  (`23514`), as without `EVERY`.  A default partition is refused
+  (`0A000`): it would take the rows.
+- `ALTER TABLE t SET RETENTION (interval)` (a date or timestamp
+  partitioning, `42809` otherwise; `DROP RETENTION` takes it away) drops
+  the partitions whose range ended at least the interval before now —
+  whole partitions, as `ALTER TABLE t DROP PARTITION p` does, not rows —
+  when it is set and every minute by the server's maintenance
+  (`partition::apply_retention`).  With the storage policy above, a
+  table's lifecycle is TimescaleDB's: recent buckets in rows, older ones
+  in columns, the oldest gone.
+- The schema's definitions (§8.33) give `EVERY` and `SET RETENTION`.
+
 A query of the partitioned table is an `Append` of its partitions' scans
 (under the table's policies), each partition read when reached.  The
 optimizer pushes the predicates into each partition and, from those
@@ -10187,6 +10217,9 @@ indexes of the rows with a value are found once per partition, so a row
 costs a binary search, not a walk of its frame.  On another window
 function it is a syntax error (`42601`), and so is a null treatment
 without `OVER`.
+
+Partitions made as rows arrive and retention are §8.16's (`EVERY`,
+`SET RETENTION`).
 
 Tests: `crates/testkit/slt/100_time_series.slt` (both executors); the
 module's unit tests check the buckets against a walk from the origin.

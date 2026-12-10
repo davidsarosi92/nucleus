@@ -372,6 +372,8 @@ pub fn copy_from(
         options,
         targets,
         table: &t,
+        reg,
+        fresh: std::sync::Mutex::new(None),
     };
     let workers = crate::budget::workers();
     if workers > 1 && builder.parallel_safe() && txn.shared().is_some() {
@@ -407,6 +409,10 @@ struct Load<'a> {
     options: &'a CopyOptions,
     targets: &'a [usize],
     table: &'a Table,
+    reg: &'a Registry,
+    /// The writer made again once a partition was made for the rows
+    /// (§M17 TS4): the builder's is the statement's first.
+    fresh: std::sync::Mutex<Option<crate::dml::Writer>>,
 }
 
 impl Load<'_> {
@@ -526,9 +532,25 @@ impl Load<'_> {
             })
             .collect();
         let count = rows.len() as u64;
+        // A table partitioned EVERY a width: the partitions these rows
+        // need, made first, and the writer made again (§M17 TS4).
+        let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::partition::make_missing(
+            txn,
+            self.reg,
+            self.table,
+            rows.iter()
+                .map(|b| Ok(std::borrow::Cow::Borrowed(&b.row[..]))),
+        )? {
+            *fresh = Some(crate::dml::Writer::new(
+                &*txn,
+                self.reg,
+                catalog::table(&*txn, &self.table.name)?,
+            )?);
+        }
         insert_batch(
             txn,
-            &self.builder.writer,
+            fresh.as_ref().unwrap_or(&self.builder.writer),
             rows,
             fks,
             &|place, e| match lines[place] {

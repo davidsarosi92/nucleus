@@ -380,6 +380,13 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
                 " PARTITION BY {kind} ({})",
                 list(t, &spec.columns)
             ));
+            match &t.every {
+                Some(crate::types::Value::Interval(i)) => {
+                    sql.push_str(&format!(" EVERY (interval {})", literal(&i.to_string())));
+                }
+                Some(v) => sql.push_str(&format!(" EVERY ({})", v.render())),
+                None => {}
+            }
         }
         if t.storage != crate::storage::ROW && t.storage != crate::column_store::ROW_COLUMN {
             sql.push_str(&with(&[("storage".into(), t.storage.clone())]));
@@ -778,6 +785,17 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
                 &t.name,
                 Some(&t.name),
                 alter(format!("SET STORAGE row, column{cols}")),
+            );
+        }
+        if let Some(keep) = &t.retention {
+            def(
+                "storage",
+                &t.name,
+                Some(&t.name),
+                alter(format!(
+                    "SET RETENTION (interval {})",
+                    literal(&keep.to_string())
+                )),
             );
         }
         if let Some((storage, after)) = &t.storage_policy {

@@ -289,3 +289,103 @@ DROP TABLE trades
 
 statement ok
 DROP TABLE quotes
+
+# Partitions made as rows arrive, and retention (§M17 TS4)
+statement ok
+CREATE TABLE ev (t TIMESTAMP NOT NULL, v INT) PARTITION BY RANGE (t) EVERY (interval '1 day')
+
+statement ok
+INSERT INTO ev VALUES ('2026-12-11 10:00', 1), ('2026-12-11 23:59', 2), ('2026-12-12 00:00', 3), ('2026-12-09 05:00', 4)
+
+statement ok
+INSERT INTO ev VALUES ('2026-12-11 12:00', 5)
+
+query TT
+SELECT partition, bound FROM nc_catalog.partitions WHERE table_name = 'ev' ORDER BY partition
+----
+ev_p20261209 FOR VALUES FROM ('2026-12-09 00:00:00'::timestamp without time zone) TO ('2026-12-10 00:00:00'::timestamp without time zone)
+ev_p20261211 FOR VALUES FROM ('2026-12-11 00:00:00'::timestamp without time zone) TO ('2026-12-12 00:00:00'::timestamp without time zone)
+ev_p20261212 FOR VALUES FROM ('2026-12-12 00:00:00'::timestamp without time zone) TO ('2026-12-13 00:00:00'::timestamp without time zone)
+
+query I
+SELECT count(*) FROM ev_p20261211
+----
+3
+
+query I
+SELECT sum(v) FROM ev
+----
+15
+
+# Integers; a bucket cut where a partition made by hand overlaps it
+statement ok
+CREATE TABLE ev2 (n INT NOT NULL) PARTITION BY RANGE (n) EVERY 100
+
+statement ok
+CREATE TABLE ev2_hand PARTITION OF ev2 FOR VALUES FROM (150) TO (250)
+
+statement ok
+INSERT INTO ev2 VALUES (-5), (120), (160), (260)
+
+query TT
+SELECT partition, bound FROM nc_catalog.partitions WHERE table_name = 'ev2' ORDER BY partition
+----
+ev2_hand FOR VALUES FROM (150) TO (250)
+ev2_p100 FOR VALUES FROM (100) TO (150)
+ev2_p250 FOR VALUES FROM (250) TO (300)
+ev2_pm100 FOR VALUES FROM (-100) TO (0)
+
+statement error 0A000
+CREATE TABLE ev2_rest PARTITION OF ev2 DEFAULT
+
+statement error 42809
+CREATE TABLE ev3 (k INT) PARTITION BY LIST (k) EVERY 10
+
+statement error 22023
+CREATE TABLE ev3 (t TIMESTAMP) PARTITION BY RANGE (t) EVERY (interval '1 month 1 day')
+
+statement error 22023
+CREATE TABLE ev3 (n INT) PARTITION BY RANGE (n) EVERY 0
+
+statement error 22023
+CREATE TABLE ev3 (t DATE) PARTITION BY RANGE (t) EVERY 7
+
+# Retention: partitions whose range ended long enough ago dropped
+statement ok
+CREATE TABLE ev4 (d DATE NOT NULL, v INT) PARTITION BY RANGE (d) EVERY (interval '1 month')
+
+statement ok
+INSERT INTO ev4 VALUES ('2020-01-15', 1), ('2020-02-01', 2), (current_date, 3)
+
+query I
+SELECT count(*) FROM nc_catalog.partitions WHERE table_name = 'ev4'
+----
+3
+
+statement ok
+ALTER TABLE ev4 SET RETENTION (interval '1 year')
+
+query II
+SELECT count(*), (SELECT sum(v) FROM ev4) FROM nc_catalog.partitions WHERE table_name = 'ev4' AND partition LIKE 'ev4_p2020%'
+----
+0 3
+
+query I
+SELECT count(*) FROM nc_catalog.partitions WHERE table_name = 'ev4'
+----
+1
+
+statement ok
+ALTER TABLE ev4 DROP RETENTION
+
+statement error 42809
+ALTER TABLE ev2 SET RETENTION (interval '1 day')
+
+statement ok
+DROP TABLE ev4
+
+statement ok
+DROP TABLE ev
+
+statement ok
+DROP TABLE ev2

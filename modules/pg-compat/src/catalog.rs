@@ -633,6 +633,8 @@ fn def_table(k: usize) -> Table {
         next_column: 0,
         sync_conflict: None,
         synced: false,
+        every: None,
+        retention: None,
         primary_key: Vec::new(),
         indexes: Vec::new(),
         checks: Vec::new(),

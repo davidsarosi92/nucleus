@@ -110,8 +110,10 @@ pub const INDEX_PREFIX_LEN: usize = 1 + 4 + 4;
 /// version 33 the columns' numbers ([`Column::number`]) and the next
 /// (before it, a column's number is its place, 1 first); version 34 the
 /// sync rule ([`Table::sync_conflict`]) and whether a device's writes
-/// are sent ([`Table::synced`]); older versions still read.
-const TABLE_VERSION: u8 = 34;
+/// are sent ([`Table::synced`]); version 35 the width of a table's
+/// partitions made as rows arrive ([`Table::every`]) and its retention
+/// ([`Table::retention`]); older versions still read.
+const TABLE_VERSION: u8 = 35;
 
 /// The version of the keyspace layout above (PLAN.md principle 6).
 pub const KEYSPACE_VERSION: u16 = 1;
@@ -574,6 +576,14 @@ pub struct Table {
     /// On a device, a shape's table: its writes go to the outbox
     /// ([`crate::sync::device`]).
     pub synced: bool,
+    /// `PARTITION BY RANGE (c) EVERY (width)`: a row no partition takes
+    /// gets one made, of its bucket of `width` (an interval, or an
+    /// integer) — §M17 TS4, [`crate::partition::make_missing`].
+    pub every: Option<Value>,
+    /// `SET RETENTION (interval)`: partitions whose range ended longer ago
+    /// are dropped by the maintenance thread (§M17 TS4,
+    /// [`crate::partition::apply_retention`]).
+    pub retention: Option<crate::datetime::Interval>,
 }
 
 /// The engine holding a table's keys — its rows and its indexes (PLAN.md
@@ -1331,6 +1341,14 @@ impl Table {
             Some(rule) => w.u8(1).str(rule),
         };
         w.u8(u8::from(self.synced));
+        match &self.every {
+            None => w.u8(0),
+            Some(v) => w.u8(1).value(v),
+        };
+        match &self.retention {
+            None => w.u8(0),
+            Some(i) => w.u8(1).value(&Value::Interval(*i)),
+        };
         w.0
     }
 
@@ -1703,6 +1721,18 @@ impl Table {
         } else {
             (None, false)
         };
+        let (mut every, mut retention) = (None, None);
+        if version >= 35 {
+            if r.u8()? == 1 {
+                every = Some(r.value()?);
+            }
+            if r.u8()? == 1 {
+                let Value::Interval(i) = r.value()? else {
+                    return Err(Error::internal("a retention without its interval"));
+                };
+                retention = Some(i);
+            }
+        }
         let building = if version >= 24 {
             let n = building_n;
             if n > indexes.len() {
@@ -1752,6 +1782,8 @@ impl Table {
             next_column,
             sync_conflict,
             synced,
+            every,
+            retention,
         })
     }
 
@@ -2647,6 +2679,16 @@ mod tests {
             next_column: 6,
             sync_conflict: None,
             synced: false,
+            every: Some(Value::Interval(crate::datetime::Interval {
+                months: 0,
+                days: 1,
+                micros: 0,
+            })),
+            retention: Some(crate::datetime::Interval {
+                months: 3,
+                days: 0,
+                micros: 0,
+            }),
             columns: vec![
                 Column {
                     name: "id".into(),
