@@ -19942,8 +19942,8 @@ whole, the end's through every server), Elle's **list-append**
 (strict serializability with elle-cli; without Java the prefix,
 provenance and durability checks), **registers** (read, write,
 compare-and-set, a statement each, independent keys of 100 operations:
-linearizable by the test's own Wing–Gong–Lowe search and by Knossos's
-`cas-register`).  An unknown outcome is `:info` — only `40001` and
+linearizable by `nucleus_raft::linearizable`, the simulator's checker,
+and by Knossos's `cas-register`).  An unknown outcome is `:info` — only `40001` and
 "not committed" say a transaction did not commit (`58030` does not: the
 first draft took it for a failure, which would have hidden a lost
 acknowledged commit as a failed one).  All checks run, then the test
@@ -19952,8 +19952,9 @@ reports what each found.
     is caught by every check: 231 bank totals off, list reads not
     prefixes, Elle's lost updates, `G0`, `G-single-item` and
     incompatible orders, 16 of 21 registers not linearizable (both
-    checkers name the same 16).  The search itself has a test of its
-    own on histories whose verdict is known.
+    checkers name the same 16).  The registers' histories as the
+    checker takes them have a test of their own, on histories whose
+    verdict is known.
   - *Found:* no anomaly; a node's restart.  Killed after ~340 MiB of
     the range store's log (1 GiB between checkpoints, as a database),
     it took 2 GiB to replay it and its data file grew to 409 MiB for

@@ -686,97 +686,31 @@ fn registrar(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, regs: Arc<Registers
 }
 
 /// Whether one register's history is linearizable from the value `init`
-/// — Wing and Gong's search with Lowe's memo of states seen (as
-/// Porcupine documents it).  `ops`: each completed or unknown operation,
-/// its invocation's and completion's places in the history (`None` for
-/// an unknown one: it may take effect at any time after it began, or
-/// never).
+/// (the raft crate's checker: Wing and Gong's search with Lowe's memo).
+/// `ops`: each completed or unknown operation, its invocation's and
+/// completion's places in the history (`None` for an unknown one: it may
+/// take effect at any time after it began, or never).
 fn linearizable(init: i64, ops: &[(usize, Option<usize>, RegOp)]) -> bool {
-    if ops.is_empty() {
-        return true;
-    }
-    // The events, in order: (place, a completion?, operation).
-    let mut events: Vec<(usize, bool, usize)> = Vec::new();
-    for (i, &(call, ret, _)) in ops.iter().enumerate() {
-        events.push((call, false, i));
-        // An unknown operation completes after everything.
-        events.push((ret.unwrap_or(usize::MAX - ops.len() + i), true, i));
-    }
-    events.sort_unstable();
-    let n = events.len();
-    // A list of the events not yet linearized, linked both ways; `n` is
-    // its head.
-    let mut next: Vec<usize> = (1..=n + 1).collect();
-    let mut prev: Vec<usize> = (0..=n).map(|i| if i == 0 { n } else { i - 1 }).collect();
-    next[n] = 0;
-    prev[0] = n;
-    next[n - 1] = n;
-    prev[n] = n - 1;
-    let mut call_of = vec![0; ops.len()];
-    let mut ret_of = vec![0; ops.len()];
-    for (e, &(_, ret, op)) in events.iter().enumerate() {
-        if ret {
-            ret_of[op] = e;
-        } else {
-            call_of[op] = e;
-        }
-    }
-    let unlink = |next: &mut Vec<usize>, prev: &mut Vec<usize>, e: usize| {
-        let (p, q) = (prev[e], next[e]);
-        next[p] = q;
-        prev[q] = p;
-    };
-    let relink = |next: &mut Vec<usize>, prev: &mut Vec<usize>, e: usize| {
-        let (p, q) = (prev[e], next[e]);
-        next[p] = e;
-        prev[q] = e;
-    };
-    let words = ops.len().div_ceil(64);
-    let mut done = vec![0u64; words];
-    let mut seen: HashSet<(Vec<u64>, i64)> = HashSet::new();
-    let mut stack: Vec<(usize, i64)> = Vec::new();
-    let mut state = init;
-    let mut e = next[n];
-    loop {
-        if next[n] == n {
-            return true;
-        }
-        if e == n || events[e].1 {
-            // A completion reached: the operations begun before it,
-            // linearized in no order that works — undo the last.
-            let Some((op, before)) = stack.pop() else {
-                return false;
+    use nucleus_raft::linearizable::{Operation, Register, RegisterOp, check};
+    // (Values as the model's: every one the test writes is at least 0.)
+    let v = |x: i64| u64::try_from(x).expect("a value of the test's");
+    let history: Vec<Operation<RegisterOp, Option<u64>>> = ops
+        .iter()
+        .map(|&(call, ret, op)| {
+            let (op, out) = match op {
+                RegOp::Read(r) => (RegisterOp::Read, r.map(v)),
+                RegOp::Write(x) => (RegisterOp::Write(v(x)), None),
+                // A compare-and-set that took effect found its `old`.
+                RegOp::Cas(old, new) => (RegisterOp::Cas(v(old), v(new)), Some(v(old))),
             };
-            state = before;
-            done[op / 64] &= !(1 << (op % 64));
-            relink(&mut next, &mut prev, ret_of[op]);
-            relink(&mut next, &mut prev, call_of[op]);
-            e = next[call_of[op]];
-            continue;
-        }
-        let op = events[e].2;
-        let unknown = ops[op].1.is_none();
-        let after = match ops[op].2 {
-            RegOp::Read(v) => (v == Some(state)).then_some(state),
-            RegOp::Write(x) => Some(x),
-            RegOp::Cas(old, new) if old == state => Some(new),
-            // (Unknown: it may have found another value and done nothing.)
-            RegOp::Cas(..) => unknown.then_some(state),
-        };
-        if let Some(after) = after {
-            done[op / 64] |= 1 << (op % 64);
-            if seen.insert((done.clone(), after)) {
-                stack.push((op, state));
-                state = after;
-                unlink(&mut next, &mut prev, call_of[op]);
-                unlink(&mut next, &mut prev, ret_of[op]);
-                e = next[n];
-                continue;
+            Operation {
+                call: call as u64,
+                ret: ret.map(|r| (r as u64, out)),
+                op,
             }
-            done[op / 64] &= !(1 << (op % 64));
-        }
-        e = next[e];
-    }
+        })
+        .collect();
+    check(&Register(Some(v(init))), &history).is_ok()
 }
 
 /// Each register's operations, in Knossos's terms: completed (`ok`) and
@@ -1210,10 +1144,11 @@ fn a_cluster_through_a_nemesis() {
         (int(&row[0]) as u64, l)
     })
     .collect();
-    let committed = self_check(&history, &last).unwrap_or_else(|e| {
+    let checked = self_check(&history, &last);
+    if let Err(e) = &checked {
         failures.push(format!("lists: {e}"));
-        0
-    });
+    }
+    let committed = checked.clone().unwrap_or(0);
     let all = history.done.lock().unwrap().len();
     // The registers: each linearizable.
     let events = regs.events.lock().unwrap().clone();
@@ -1242,7 +1177,7 @@ fn a_cluster_through_a_nemesis() {
         events.len() / 2,
         by_key.len()
     );
-    if committed <= ok_before {
+    if checked.is_ok() && committed <= ok_before {
         failures.push("lists: none committed once the faults were healed".into());
     }
     let (out, temp) = match std::env::var("ELLE_OUT") {
@@ -1298,8 +1233,8 @@ fn a_cluster_through_a_nemesis() {
     }
 }
 
-/// The linearizability check itself, on histories whose verdict is
-/// known.
+/// The registers' histories as the checker takes them, on histories
+/// whose verdict is known.
 #[test]
 fn the_register_check_tells_right_from_wrong() {
     use RegOp::*;

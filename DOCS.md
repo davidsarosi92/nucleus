@@ -3180,9 +3180,9 @@ server run three workloads all along, each checked as Jepsen checks it:
 - **registers** — reads, writes and compare-and-sets, a statement each,
   on independent registers (100 operations each, as Jepsen's
   `independent` keys keep histories short): each register's history
-  checked linearizable by the test's own search (Wing and Gong's, with
-  Lowe's memo of states, as Porcupine describes it) and, with
-  `ELLE_JAR`, by Knossos (elle-cli's `cas-register`).
+  checked linearizable by the simulator's checker
+  (`nucleus_raft::linearizable`) and, with `ELLE_JAR`, by Knossos
+  (elle-cli's `cas-register`).
 
 An operation whose outcome is unknown — its answer lost with its
 connection, an I/O error, `40003` — is `:info`, as Jepsen's: it may have
