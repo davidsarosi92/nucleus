@@ -97,6 +97,16 @@ pub enum Plan {
         /// After skipping this many.
         offset: Option<Expr>,
     },
+    /// `ASOF [LEFT] JOIN` (§M17 TS3): output = the left's columns, then
+    /// the right's — each left row with its right row nearest in time.
+    AsOf {
+        /// Left input: streamed.
+        left: Box<Plan>,
+        /// Right input: read once, grouped by key and sorted by time.
+        right: Box<Plan>,
+        /// The condition's parts (the right's over its own row).
+        join: Box<crate::asof::AsOfJoin>,
+    },
     /// The buckets no row fell in, filled (§M17 TS2): output = the
     /// input's rows (sorted by group and bucket) with the missing buckets'
     /// among them, then one column per fill.
@@ -901,6 +911,7 @@ impl Plan {
             Plan::Aggregate { group, aggs, .. } => group.len() + aggs.len(),
             Plan::Window { input, funcs } => input.width() + funcs.len(),
             Plan::GapFill { input, fill } => input.width() + fill.fills.len(),
+            Plan::AsOf { left, right, .. } => left.width() + right.width(),
             Plan::Filter { input, .. }
             | Plan::Secure { input, .. }
             | Plan::Sort { input, .. }
@@ -1138,6 +1149,7 @@ impl Plan {
             ),
             Plan::Distinct { .. } => "Distinct".into(),
             Plan::GapFill { fill, .. } => fill.show(),
+            Plan::AsOf { join, .. } => join.show(),
             Plan::Window { funcs, .. } => format!(
                 "Window: {}",
                 funcs
@@ -1239,7 +1251,9 @@ impl Plan {
             | Plan::WorkTable { .. }
             | Plan::Function { .. }
             | Plan::View { .. } => vec![],
-            Plan::Join { left, right, .. } | Plan::SetOp { left, right, .. } => vec![left, right],
+            Plan::Join { left, right, .. }
+            | Plan::SetOp { left, right, .. }
+            | Plan::AsOf { left, right, .. } => vec![left, right],
             Plan::Append { inputs, .. } => inputs.iter().collect(),
             Plan::Recursive { base, step, .. } => vec![base, step],
             Plan::Cte { plan, .. } | Plan::Past { plan, .. } => vec![plan],
@@ -1292,7 +1306,9 @@ impl Plan {
             | Plan::WorkTable { .. }
             | Plan::Function { .. }
             | Plan::View { .. } => vec![],
-            Plan::Join { left, right, .. } | Plan::SetOp { left, right, .. } => vec![left, right],
+            Plan::Join { left, right, .. }
+            | Plan::SetOp { left, right, .. }
+            | Plan::AsOf { left, right, .. } => vec![left, right],
             Plan::Append { inputs, .. } => inputs.iter_mut().collect(),
             Plan::Recursive { base, step, .. } => vec![base, step],
             Plan::Cte { plan, .. } | Plan::Past { plan, .. } => vec![plan],
@@ -1347,6 +1363,7 @@ impl Plan {
                 funcs.iter_mut().flat_map(WindowFunc::exprs_mut).for_each(f)
             }
             Plan::GapFill { fill, .. } => fill.exprs_mut().for_each(f),
+            Plan::AsOf { join, .. } => join.exprs_mut().for_each(f),
             Plan::Limit { limit, offset, .. } => {
                 limit.iter_mut().chain(offset).for_each(f);
             }
@@ -1431,6 +1448,7 @@ impl Plan {
             Plan::Sort { keys, .. } => keys.iter().for_each(|k| f(&k.expr)),
             Plan::Window { funcs, .. } => funcs.iter().flat_map(WindowFunc::exprs).for_each(f),
             Plan::GapFill { fill, .. } => fill.exprs().for_each(f),
+            Plan::AsOf { join, .. } => join.exprs().for_each(f),
             Plan::Limit { limit, offset, .. } => {
                 limit.iter().chain(offset).for_each(f);
             }

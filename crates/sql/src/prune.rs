@@ -189,6 +189,11 @@ fn walk(plan: &Plan, mut wanted: Vec<bool>, out: &mut HashMap<usize, Vec<bool>>)
         Plan::Distinct { input } => walk(input, all(input), out),
         // Its rows are copied whole (a filled row takes the group's keys).
         Plan::GapFill { input, .. } => walk(input, all(input), out),
+        // Both sides whole (its parts read each side's own row).
+        Plan::AsOf { left, right, .. } => {
+            walk(left, all(left), out);
+            walk(right, all(right), out);
+        }
         Plan::Window { input, funcs } => {
             wanted.resize(input.width(), false);
             for e in funcs.iter().flat_map(crate::plan::WindowFunc::exprs) {

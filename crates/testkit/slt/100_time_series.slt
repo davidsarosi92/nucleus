@@ -193,3 +193,99 @@ SELECT time_bucket_gapfill('10 minutes', t, '2026-12-11', '2026-12-12') AS b, in
 
 statement ok
 DROP TABLE m
+
+# ASOF JOIN (§M17 TS3): each left row with the right row nearest in time
+statement ok
+CREATE TABLE trades (id INT PRIMARY KEY, sym TEXT, at TIMESTAMP)
+
+statement ok
+CREATE TABLE quotes (sym TEXT, at TIMESTAMP, px INT, PRIMARY KEY (sym, at))
+
+statement ok
+INSERT INTO trades VALUES (1, 'A', '2026-12-11 10:00:05'), (2, 'A', '2026-12-11 10:00:10'), (3, 'A', '2026-12-11 09:59:00'), (4, 'B', '2026-12-11 10:00:07'), (5, 'C', '2026-12-11 10:00:00'), (6, 'A', NULL)
+
+statement ok
+INSERT INTO quotes VALUES ('A', '2026-12-11 10:00:00', 100), ('A', '2026-12-11 10:00:10', 101), ('B', '2026-12-11 10:00:08', 200), ('A', '2026-12-11 10:00:20', 102)
+
+query II
+SELECT t.id, q.px FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.at >= q.at ORDER BY t.id
+----
+1 100
+2 101
+
+query II
+SELECT t.id, q.px FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.at >= q.at ORDER BY t.id
+----
+1 100
+2 101
+3 NULL
+4 NULL
+5 NULL
+6 NULL
+
+query II
+SELECT t.id, q.px FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.at > q.at ORDER BY t.id
+----
+1 100
+2 100
+
+query II
+SELECT t.id, q.px FROM trades t ASOF JOIN quotes q ON q.sym = t.sym AND q.at >= t.at ORDER BY t.id
+----
+1 101
+2 101
+3 100
+4 200
+
+query II
+SELECT t.id, q.px FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.at < q.at ORDER BY t.id
+----
+1 101
+2 102
+3 100
+4 200
+
+query ITI
+SELECT id, sym, px FROM trades ASOF JOIN quotes USING (sym, at) ORDER BY id
+----
+1 A 100
+2 A 101
+
+# Without equalities: nearest over all the right rows
+query II
+SELECT t.id, q.px FROM trades t ASOF JOIN quotes q ON t.at >= q.at WHERE t.id <= 3 ORDER BY t.id
+----
+1 100
+2 101
+
+# A condition on the left goes below the join; on the right it stays above
+query II
+SELECT t.id, q.px FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.at >= q.at WHERE t.id > 1 ORDER BY t.id
+----
+2 101
+
+query II
+SELECT t.id, q.px FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.at >= q.at WHERE q.px > 100 ORDER BY t.id
+----
+2 101
+
+# `asof` as a table's alias still parses
+query I
+SELECT count(*) FROM trades asof
+----
+6
+
+statement error 0A000
+SELECT * FROM trades t ASOF JOIN quotes q ON t.sym = q.sym
+
+statement error 0A000
+SELECT * FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.at >= q.at AND t.at < q.at
+
+statement error 0A000
+SELECT * FROM trades t ASOF JOIN quotes q ON t.sym <> q.sym AND t.at >= q.at
+
+statement ok
+DROP TABLE trades
+
+statement ok
+DROP TABLE quotes

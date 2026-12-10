@@ -253,6 +253,7 @@ checked against.
 - **TimescaleDB's `time_bucket` (its origins: Monday 2000-01-03, 2000-01-01 for months), `first` / `last`** — names and meanings, from its documentation. §M17 TS1.
 - **PostgreSQL's `date_bin`** — its meaning. §M17 TS1.
 - **TimescaleDB's `time_bucket_gapfill`, `locf` and `interpolate`** — gap filling's forms and meanings (the range from the `WHERE`, `NULL` aggregates in a filled row, an own row's `NULL` kept), from its documentation. §M17 TS2.
+- **DuckDB's `ASOF JOIN` (its syntax, its four comparisons, `USING`'s last column as the time); kdb+'s `aj`** — the as-of join's form and meaning, from their documentation. §M17 TS3.
 - **SQL:2011's null treatment (`IGNORE NULLS`), as Oracle, DuckDB and Snowflake take it** — the value window functions counting only rows with a value. §M17 TS1.
 
 ## Embeddings and ML kernels (§M14.22)

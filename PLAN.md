@@ -16655,6 +16655,21 @@ an integer bucket is the call under a conversion to the column's type —
 looked through.  Checked: `slt/100_time_series.slt` in all nine of the
 script runner's modes (rows, batches, LSM, encrypted, changing ranges).
 
+**TS3 — `ASOF JOIN` ✅ (2026-12-11).**  `crates/sql/src/asof.rs`: a plan
+node of its own (`AsOf`), not a `Join` kind — join reordering must not
+move it, and its sides are not interchangeable.  The right side grouped
+by key (the index key encoding, so equal values of one type are equal
+bytes) and sorted by time, the left streamed: a hash lookup and a binary
+search a row, `O((n + m) log m)`; DuckDB sorts both sides and merges —
+the same bound, but this one needs neither side ordered and keeps the
+left's order.  Predicates: left-only conditions pushed below, others
+kept above.  The parser keeps `asof` usable as a table's alias.  Not
+taken yet: probing an index on the right's (keys, time) per left row when
+the left is small and the right large (the right is read whole now);
+TS7 measures whether it is needed.  Checked: the four comparisons, `LEFT`,
+`USING`, either order of the comparison's sides, no equality, pushdown
+both ways, refusals — `slt/100_time_series.slt` in all nine modes.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,

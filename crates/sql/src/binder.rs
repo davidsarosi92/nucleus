@@ -1634,6 +1634,12 @@ impl<'a> Binder<'a> {
             } => {
                 let l = self.table_ref(left)?;
                 let (r, lateral) = self.item_after(right, &l.scope)?;
+                if matches!(kind, JoinKind::AsOf | JoinKind::AsOfLeft) {
+                    if lateral {
+                        return Err(Error::feature("an ASOF JOIN cannot be LATERAL"));
+                    }
+                    return self.asof_join(l, r, *kind == JoinKind::AsOfLeft, on.as_ref(), using);
+                }
                 // A lateral item runs for each left row: the left side is
                 // the one kept whole (PostgreSQL's rule).
                 if lateral && matches!(kind, JoinKind::Right | JoinKind::Full) {
@@ -1653,6 +1659,7 @@ impl<'a> Binder<'a> {
                     JoinKind::Inner => JoinType::Inner,
                     JoinKind::Left | JoinKind::Right => JoinType::Left,
                     JoinKind::Full => JoinType::Full,
+                    JoinKind::AsOf | JoinKind::AsOfLeft => unreachable!("bound above"),
                 };
                 let mut combined = l.scope.clone();
                 combined.cols.extend(r.scope.cols.clone());
@@ -2141,6 +2148,70 @@ impl<'a> Binder<'a> {
         }
         bound.scope = Scope { cols };
         Ok(bound)
+    }
+
+    /// `l ASOF [LEFT] JOIN r ON … | USING (…)` (§M17 TS3).
+    fn asof_join(
+        &mut self,
+        l: Bound,
+        r: Bound,
+        outer: bool,
+        on: Option<&ast::Expr>,
+        using: &[String],
+    ) -> Result<Bound> {
+        let (lw, rw) = (l.scope.cols.len(), r.scope.cols.len());
+        let mut combined = l.scope.clone();
+        combined.cols.extend(r.scope.cols.clone());
+        if outer {
+            for c in &mut combined.cols[lw..lw + rw] {
+                c.not_null = false;
+            }
+        }
+        let cond = if !using.is_empty() {
+            let mut parts = Vec::new();
+            for (n, col) in using.iter().enumerate() {
+                let li = l.scope.find(None, col)?.ok_or_else(|| {
+                    Error::undefined_column(format!(
+                        "column \"{col}\" specified in USING clause does not exist in left table"
+                    ))
+                })?;
+                let ri = r.scope.find(None, col)?.ok_or_else(|| {
+                    Error::undefined_column(format!(
+                        "column \"{col}\" specified in USING clause does not exist in right table"
+                    ))
+                })?;
+                self.read_column(&l.scope.cols[li])?;
+                self.read_column(&r.scope.cols[ri])?;
+                comparable(l.scope.cols[li].ty, r.scope.cols[ri].ty)?;
+                // The last column is the time: the latest at or before.
+                let op = if n + 1 == using.len() {
+                    BinaryOp::GtEq
+                } else {
+                    BinaryOp::Eq
+                };
+                parts.push(Expr::Binary(
+                    op,
+                    Box::new(Expr::Column(li)),
+                    Box::new(Expr::Column(lw + ri)),
+                ));
+                combined.cols[lw + ri].hidden = true;
+            }
+            conjunction(parts)
+        } else {
+            on.map(|e| self.condition(e, &combined)).transpose()?
+        };
+        let Some(cond) = cond else {
+            return Err(Error::syntax("an ASOF JOIN takes ON or USING"));
+        };
+        let join = crate::asof::AsOfJoin::from_condition(cond, lw, outer)?;
+        Ok(Bound {
+            plan: Plan::AsOf {
+                left: Box::new(l.plan),
+                right: Box::new(r.plan),
+                join: Box::new(join),
+            },
+            scope: combined,
+        })
     }
 
     /// `GROUP BY` items that are positions or aliases of the select list —

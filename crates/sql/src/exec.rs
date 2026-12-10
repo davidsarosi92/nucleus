@@ -414,6 +414,14 @@ fn build_node<'a>(
             }
             Box::new(Distinct::new(build(input, ctx, outer)?, 0))
         }
+        Plan::AsOf { left, right, join } => crate::asof::run(
+            build(left, ctx, outer)?,
+            build(right, ctx, outer)?,
+            right.width(),
+            join,
+            ctx,
+            outer,
+        )?,
         Plan::GapFill { input, fill } => {
             crate::gapfill::run(build(input, ctx, outer)?, input.width(), fill, ctx, outer)?
         }

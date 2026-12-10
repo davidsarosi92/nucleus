@@ -358,6 +358,10 @@ impl<'a> Parser<'a> {
         self.peek().is_some_and(|t| t.is(kw))
     }
 
+    fn peek_kw_at(&self, n: usize, kw: &str) -> bool {
+        self.peek_at(n).is_some_and(|t| t.is(kw))
+    }
+
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.peek_kw(kw) {
             self.pos += 1;
@@ -4452,6 +4456,10 @@ impl<'a> Parser<'a> {
         if self.eat_kw("as") {
             return Ok(Some(self.ident()?));
         }
+        // `ASOF JOIN` / `ASOF LEFT JOIN`: not an alias `asof`.
+        if self.peek_kw("asof") && (self.peek_kw_at(1, "join") || self.peek_kw_at(1, "left")) {
+            return Ok(None);
+        }
         match self.peek() {
             Some(Token::Word(w)) if !RESERVED.contains(&w.as_str()) => Ok(Some(self.ident()?)),
             Some(Token::Quoted(_)) => Ok(Some(self.ident()?)),
@@ -4482,6 +4490,12 @@ impl<'a> Parser<'a> {
                 continue;
             } else if self.eat_kws(&["full", "join"]) || self.eat_kws(&["full", "outer", "join"]) {
                 JoinKind::Full
+            } else if self.eat_kws(&["asof", "join"]) {
+                JoinKind::AsOf
+            } else if self.eat_kws(&["asof", "left", "join"])
+                || self.eat_kws(&["asof", "left", "outer", "join"])
+            {
+                JoinKind::AsOfLeft
             } else {
                 return Ok(left);
             };

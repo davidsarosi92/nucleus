@@ -3818,6 +3818,7 @@ modes (`TRAIL`, `ACYCLIC`, `SIMPLE`), quantified groups of several edges,
 `ALTER PROPERTY GRAPH`.
 `SELECT [DISTINCT]`,
 `FROM` with comma joins, `[INNER|LEFT|RIGHT|FULL|CROSS] JOIN … ON | USING`,
+`ASOF [LEFT] JOIN` (§8.49),
 subqueries and functions in `FROM` (`generate_series`, `unnest`, any
 scalar function; `WITH ORDINALITY`), `LATERAL` before a subquery or a
 function (functions are lateral without it, as PostgreSQL's), alias
@@ -10148,6 +10149,33 @@ is made once (at most ten million a group, `54000`), each group's rows
 merged with it; each `locf` / `interpolate` call is a column the node
 appends.  `EXPLAIN` shows `GapFill: #bucket by width from start to
 finish per #keys, locf(…)`.
+
+**`ASOF JOIN`** (`asof`).  Each left row joined to the one right row
+nearest in time among those its condition allows — DuckDB's form, kdb+'s
+`aj`:
+
+```sql
+SELECT t.id, t.qty, q.price
+FROM trades t ASOF [LEFT] JOIN quotes q
+  ON t.sym = q.sym AND t.at >= q.at;     -- the latest quote at or before
+```
+
+- The condition is equalities between the sides (any number, none
+  too) and one comparison of a left value with a right one, either way
+  round: `l >= r` takes the right row of the greatest `r` at or before
+  `l`, `l > r` strictly before, `l <= r` the least at or after, `l < r`
+  strictly after.  Anything else is `0A000`.  `USING (k…, t)` is
+  equalities on all but the last column and `>=` on it.
+- An inner join drops a left row without a match; `ASOF LEFT [OUTER]
+  JOIN` keeps it, padded with `NULL`s.  `NULL` keys and times match
+  nothing.  Of several right rows at the same nearest time, one.
+- The plan's `AsOf Join` node reads the right side once — its rows
+  grouped by their keys (encoded as index keys are) and sorted by time —
+  and streams the left: a left row costs a hash lookup and a binary
+  search.  The optimizer moves a `WHERE` condition on the left's columns
+  below the join and keeps one reading the right's above (it would
+  change which right row is nearest); join reordering leaves the node
+  as it is.
 
 **Null treatment.**  `lag`, `lead`, `first_value`, `last_value` and
 `nth_value` take `IGNORE NULLS` (or `RESPECT NULLS`, the default) between

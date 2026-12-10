@@ -1007,6 +1007,7 @@ fn push(plan: Plan, st: &Stats) -> Plan {
             input: Box::new(push(*input, st)),
             fill,
         },
+        Plan::AsOf { .. } => push_into(plan, vec![], st),
         Plan::SetOp {
             op,
             left,
@@ -1300,6 +1301,24 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
                     kind,
                     on: conjunction(onp),
                     algo,
+                },
+                above,
+            )
+        }
+        // An ASOF join: a condition on the left's columns alone goes
+        // below it (a left row's match does not depend on the other left
+        // rows); one reading the right's stays above (it would change
+        // which right row is nearest).
+        Plan::AsOf { left, right, join } => {
+            let lw = left.width();
+            let (below, above): (Vec<Expr>, Vec<Expr>) = preds
+                .into_iter()
+                .partition(|p| !p.has_subquery() && p.columns().iter().all(|&c| c < lw));
+            filtered(
+                Plan::AsOf {
+                    left: Box::new(push_into(*left, below, st)),
+                    right: Box::new(push(*right, st)),
+                    join,
                 },
                 above,
             )
@@ -1658,6 +1677,8 @@ pub(crate) fn estimate(plan: &Plan, st: &Stats) -> f64 {
         }
         // Rows and the buckets between them: a guess.
         Plan::GapFill { input, .. } => estimate(input, st) * 2.0,
+        // A left row, a match at most.
+        Plan::AsOf { left, .. } => estimate(left, st),
         Plan::Distinct { input } => {
             let rows = estimate(input, st);
             let all: Vec<Expr> = (0..input.width()).map(Expr::Column).collect();
@@ -2303,6 +2324,11 @@ pub(crate) fn map_children(plan: Plan, f: &dyn Fn(Plan) -> Plan) -> Plan {
         Plan::GapFill { input, fill } => Plan::GapFill {
             input: b(input),
             fill,
+        },
+        Plan::AsOf { left, right, join } => Plan::AsOf {
+            left: b(left),
+            right: b(right),
+            join,
         },
         Plan::SetOp {
             op,

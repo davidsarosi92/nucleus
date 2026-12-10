@@ -1769,6 +1769,10 @@ pub enum JoinKind {
     Right,
     /// `FULL [OUTER] JOIN`.
     Full,
+    /// `ASOF JOIN` (§M17 TS3).
+    AsOf,
+    /// `ASOF LEFT [OUTER] JOIN`.
+    AsOfLeft,
 }
 
 /// An option of `CREATE ROLE` / `ALTER ROLE`.

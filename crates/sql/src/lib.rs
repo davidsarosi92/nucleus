@@ -11,6 +11,7 @@ pub mod adapters;
 pub mod advisor;
 mod agg_filter;
 mod alter;
+pub mod asof;
 pub mod ast;
 pub mod audit;
 pub mod backup;
