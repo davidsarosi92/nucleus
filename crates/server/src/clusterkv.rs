@@ -625,6 +625,28 @@ impl KvTxn for ClusterTxn {
         Ok(())
     }
 
+    // The keys looked at in one read, every range's at once (an insert's
+    // rows a round each otherwise: past its deadline on a slow host).
+    fn put_new_many(&mut self, pairs: &[(&[u8], &[u8])]) -> Result<Option<usize>> {
+        if pairs.len() < 2 {
+            return match pairs.first() {
+                Some((k, v)) => Ok((!self.put_new(k, v)?).then_some(0)),
+                None => Ok(None),
+            };
+        }
+        let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| *k).collect();
+        let mut held = Vec::new();
+        self.get_many(&keys, &mut held)?;
+        let mut stored: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        for (i, ((k, v), h)) in pairs.iter().zip(held).enumerate() {
+            if h.is_some() || !stored.insert(*k) {
+                return Ok(Some(i));
+            }
+            self.put(k, v)?;
+        }
+        Ok(None)
+    }
+
     fn delete(&mut self, key: &[u8]) -> Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly);

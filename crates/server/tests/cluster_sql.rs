@@ -948,3 +948,57 @@ fn a_login_that_cannot_be_checked_is_not_refused() {
         started.elapsed()
     );
 }
+
+/// An insert's keys are looked at together (one read for a statement's
+/// rows, every range's at once — not a round a row, past the deadline on
+/// a slow host: found by CI on Windows); a key held already, or twice in
+/// the statement, is still a duplicate, of the primary key or of a
+/// unique index, and nothing of the statement stays.
+#[test]
+fn an_inserts_keys_are_looked_at_together() {
+    let root = temp("put-new");
+    let (nodes, ports) = servers(&root, "oracle");
+    let mut c = client(ports[0]);
+    run(
+        &mut c,
+        "CREATE TABLE u (id INT PRIMARY KEY, code INT UNIQUE, v INT)",
+    );
+    run(
+        &mut c,
+        "INSERT INTO u SELECT g, g + 10000, g FROM generate_series(1, 600) g",
+    );
+    cut(&nodes, 3);
+    let count = |c: &mut nucleus_client::Client| {
+        let rows = c.rows("SELECT count(*), sum(v) FROM u", &[]).unwrap();
+        (int(&rows[0][0]), int(&rows[0][1]))
+    };
+    let code = |e: nucleus_client::Error| match e {
+        nucleus_client::Error::Server(s) => s.code,
+        other => panic!("{other:?}"),
+    };
+    let start = count(&mut c);
+    assert_eq!(start, (600, 180_300));
+    let failing = [
+        // A key held already, among new ones on every range.
+        "INSERT INTO u SELECT g, g + 20000, g FROM generate_series(590, 1200) g",
+        // A key twice in the statement.
+        "INSERT INTO u VALUES (2000, 30000, 1), (2001, 30001, 1), (2000, 30002, 1)",
+        // A unique value held already.
+        "INSERT INTO u SELECT g, g + 9000, g FROM generate_series(1001, 1600) g",
+        // A unique value twice in the statement.
+        "INSERT INTO u VALUES (3000, 40000, 1), (3001, 40001, 1), (3002, 40000, 1)",
+    ];
+    for sql in failing {
+        let e = c.execute(sql, &[]).map(|_| ()).map_err(code);
+        assert_eq!(e, Err("23505".to_string()), "{sql}");
+        assert_eq!(count(&mut c), start, "{sql}");
+    }
+    // New keys on every range: all stored.
+    run(
+        &mut c,
+        "INSERT INTO u SELECT g, g + 10000, 1 FROM generate_series(601, 1800) g",
+    );
+    assert_eq!(count(&mut c), (1800, 181_500));
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&root);
+}

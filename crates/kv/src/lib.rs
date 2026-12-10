@@ -1141,6 +1141,20 @@ pub trait KvTxn: Send {
         Ok(true)
     }
 
+    /// [`put_new`](Self::put_new) of each pair in order, up to the first
+    /// whose key has a value — its place returned (`None`: all stored),
+    /// the pairs before it stored.  By default a `put_new` each; a store
+    /// whose reads go over a network looks at all the keys at once (a
+    /// cluster, PLAN.md §M22: an insert's rows each a round otherwise).
+    fn put_new_many(&mut self, pairs: &[(&[u8], &[u8])]) -> Result<Option<usize>> {
+        for (i, (k, v)) in pairs.iter().enumerate() {
+            if !self.put_new(k, v)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
     /// Declares the keys in `[start, end)` fresh: none has a version yet,
     /// no other transaction writes one before this one ends, and none
     /// reads them before it commits (a new index's keys, a table made in

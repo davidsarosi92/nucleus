@@ -2966,6 +2966,17 @@ sealed table's lookups read as before: a destroyed row's entries are
 passed over).  The row executor's lookup joins, an adaptive hash join's
 lookups among them, batch their left rows as the pipelines do.
 
+**An insert's keys looked at together.**  An insert's rows are new
+only if their keys hold nothing — a primary key's, a unique index's.  On
+a cluster a statement's keys are read together (`KvTxn::put_new_many`,
+and `get_many` for the unique entries): one command for each range,
+every range's at once, not a round a row.  A key held already, or twice
+in the statement, is a duplicate (`23505`) as on one server.  A
+thousand rows' insert costs 12 ms on three nodes, not 750 (a slow host,
+a CI runner on Windows, ran out of the transaction's 10 s).  A row with a
+value stored out of line, or a table whose column is being retyped, is
+stored on its own, as before.
+
 **A statement's ranges read together** (§M22).  A scan on a cluster cuts
 its span where its ranges end, as the routing has it, and reads several
 ranges' pieces at once (`Txn::scan_pieces`): one piece first, twice as

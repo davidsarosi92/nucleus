@@ -585,6 +585,73 @@ impl TableStorage for RowStorage {
         crate::large::insert(txn, t, key, row)
     }
 
+    // The rows whose values all fit inline handed over together (a
+    // cluster looks at their keys in one read: [`KvTxn::put_new_many`]);
+    // a row with a value out of line on its own, in its place.
+    fn insert_batch(
+        &self,
+        txn: &mut dyn KvTxn,
+        t: &Table,
+        rows: Vec<NewRow>,
+        new_keys: bool,
+    ) -> Result<Option<usize>> {
+        enum New {
+            Inline(Vec<u8>, Vec<u8>),
+            Large(Vec<u8>, Row),
+        }
+        let news: Vec<New> = rows
+            .into_iter()
+            // (A column being retyped: each row through `insert`, which
+            // stores the converted value — `crate::retype`.)
+            .map(|r| {
+                match r.encoded.or_else(|| {
+                    t.converting
+                        .is_none()
+                        .then(|| self.encode_new(t, &r.row))
+                        .flatten()
+                }) {
+                    Some(e) => New::Inline(r.key, e),
+                    None => New::Large(r.key, r.row),
+                }
+            })
+            .collect();
+        let mut i = 0;
+        while i < news.len() {
+            match &news[i] {
+                New::Large(key, row) => {
+                    let stored = if new_keys {
+                        self.write(txn, t, key, row, None)?;
+                        true
+                    } else {
+                        self.insert(txn, t, key, row)?
+                    };
+                    if !stored {
+                        return Ok(Some(i));
+                    }
+                    i += 1;
+                }
+                New::Inline(..) => {
+                    let run: Vec<(&[u8], &[u8])> = news[i..]
+                        .iter()
+                        .map_while(|n| match n {
+                            New::Inline(k, v) => Some((k.as_slice(), v.as_slice())),
+                            New::Large(..) => None,
+                        })
+                        .collect();
+                    if new_keys {
+                        for (k, v) in &run {
+                            txn.put(k, v)?;
+                        }
+                    } else if let Some(at) = txn.put_new_many(&run)? {
+                        return Ok(Some(i + at));
+                    }
+                    i += run.len();
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn encode_new(&self, t: &Table, row: &Row) -> Option<Vec<u8>> {
         crate::large::encode_inline(&t.to_stored(row))
     }

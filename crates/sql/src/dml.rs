@@ -2627,10 +2627,28 @@ fn store_batch(
         .storage
         .insert_batch(txn, t, batch, first_id.is_some())
         .map_err(none)?;
-    for (i, (pk, es)) in entries.into_iter().enumerate().take(dup.unwrap_or(stored)) {
+    // The unique entries' keys looked at together (a cluster reads them
+    // in one round, not one a row); one held already, or put by a row
+    // before, is a duplicate.
+    let entries: Vec<_> = entries.into_iter().take(dup.unwrap_or(stored)).collect();
+    let unique_keys: Vec<&[u8]> = entries
+        .iter()
+        .flat_map(|(_, es)| es.iter().filter(|e| e.2).map(|e| e.1.as_slice()))
+        .collect();
+    let mut held = Vec::new();
+    if !unique_keys.is_empty() {
+        txn.get_many(&unique_keys, &mut held)
+            .map_err(|e| none(e.into()))?;
+    }
+    let mut held = held.into_iter();
+    let mut put: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    for (i, (pk, es)) in entries.into_iter().enumerate() {
         for (j, k, unique) in es {
-            if unique && txn.get(&k).map_err(|e| none(e.into()))?.is_some() {
-                return Err((Some(places[i]), duplicate(&t.indexes[j].name)));
+            if unique {
+                let there = held.next().flatten().is_some();
+                if there || !put.insert(k.clone()) {
+                    return Err((Some(places[i]), duplicate(&t.indexes[j].name)));
+                }
             }
             txn.put(&k, &pk).map_err(|e| none(e.into()))?;
         }

@@ -20801,3 +20801,13 @@ fails part-way left recoverable.
   its 5 s bound): forwards connect within 1 s and skip a node they could
   not reach for 500 ms.  gh #33's second part (a replica past the fork)
   came back once on i686: reopened.
+- **2026-12-10** — CI on 183214a: on Windows seven cluster SQL tests'
+  loads (500–1000 rows a statement) did not commit in the transaction's
+  10 s, on i686 a query, and on Linux the cluster bench's load ended
+  with its outcome unknown.  An insert read each row's key on its own —
+  a round of consensus a row (8,394 reads for eight 1000-row inserts,
+  750 ms each on this Mac, rounds of ~15 ms on Windows).  Its keys are
+  now looked at together (`KvTxn::put_new_many`; a unique index's
+  entries by `get_many`): one command a range, 750 → 12 ms; the cluster
+  SQL tests 93 → 53 s.  A duplicate in the statement or held already is
+  `23505` as before (a test, with mutants of both checks caught).
