@@ -185,6 +185,13 @@ jobs:
           ELLE_TXNS: 8000
           ELLE_OUT: ${{ runner.temp }}/histories
         run: cargo test --release -p nucleus-sql --test elle -- --nocapture --test-threads 1
+      # §M23 B5: five servers through a nemesis, the bank, Elle's
+      # list-append and Knossos's registers.
+      - name: A cluster through faults (Jepsen-style)
+        env:
+          NUCLEUS_JEPSEN_SECS: 60
+          ELLE_OUT: ${{ runner.temp }}/histories
+        run: cargo test --release -p nucleus-cli --test jepsen -- --nocapture
       - name: The histories, when a check failed
         if: failure()
         uses: actions/upload-artifact@v4

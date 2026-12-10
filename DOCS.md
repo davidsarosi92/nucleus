@@ -3157,6 +3157,54 @@ killed 4: the history alone is a weak witness of a stale read (it needs
 a write completed elsewhere, on the same key, in a narrow window) — the
 promises are checked directly since.
 
+**Jepsen-style, on real processes** (§M23 B5;
+`editions/nucleus/tests/jepsen.rs`).  What the simulator cannot reach —
+the real server, its sockets, its files, its threads — is tested as
+Jepsen tests a database: five `nucleus server` processes on 127.0.0.1
+(three voters a range, the oracle's timestamps, SQL on the ranges at
+every node), each node's way in through a proxy of the test's (its
+`--advertise` address), and a nemesis doing one fault at a time, held
+1–4 s: a node killed (`SIGKILL`) and started again, paused (`SIGSTOP`,
+`SIGCONT` — its clock jumps), cut off from what comes in (a one-way
+partition) or slow to reach (20–200 ms a chunk).  Clients of every
+server run three workloads all along, each checked as Jepsen checks it:
+
+- **bank** — transfers between eight accounts, and reads of the total:
+  every total read, and the end's through every server, is the whole;
+- **list-append** — Elle's workload (a list a row, six at a time, 24
+  appends each): with `ELLE_JAR`, elle-cli checks the history for
+  strict serializability; without, the reads are prefixes of one
+  another, every element read was appended (by a transaction that may
+  have committed), none twice, and every committed one is there at the
+  end;
+- **registers** — reads, writes and compare-and-sets, a statement each,
+  on independent registers (100 operations each, as Jepsen's
+  `independent` keys keep histories short): each register's history
+  checked linearizable by the test's own search (Wing and Gong's, with
+  Lowe's memo of states, as Porcupine describes it) and, with
+  `ELLE_JAR`, by Knossos (elle-cli's `cas-register`).
+
+An operation whose outcome is unknown — its answer lost with its
+connection, an I/O error, `40003` — is `:info`, as Jepsen's: it may have
+happened.  Only `40001` and the cluster's "not committed" say it did
+not.  Every check runs and the test fails with all they found: a mutant
+(the refresh of a transaction's reads always clean) is caught by each —
+bank totals off, a list's reads not prefixes, Elle's lost updates,
+`G0`, `G-single-item` and incompatible orders, 16 of 21 registers not
+linearizable by both checkers.  CI's `elle` job
+runs a minute of faults with elle-cli; `NUCLEUS_JEPSEN_SECS` (20 s by
+default) and `NUCLEUS_JEPSEN_SEED` run longer and again.  Clocks set
+apart are the simulator's (§M21 T5): processes on one machine share
+its clock.
+
+The first long runs found no anomaly but a node's restart: killed after
+a few hundred MiB of the range store's log, it replayed it in 2 GiB and
+its data file grew to 400 MiB (gh #40: recovery gathers the writes, up
+to an eighth of the machine's memory, and writes again the old versions
+the commits had collected).  The range store is now checkpointed every
+64 MiB of log, not 1 GiB as a database is: the same restart takes
+379 MiB.
+
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 
 `nucleus-dos-settings`: `Layer` (`machine`, `user/<uid>`), `Settings` over

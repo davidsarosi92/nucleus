@@ -318,7 +318,7 @@ are marked ✅.
 | | M20 | Cluster membership + placement | ✅ (2026-12-05) study and D28 (a placement driver inside the cluster: the system range's leader; data never waits for it; rules per span; operators carried out by the ranges' leaders; `ncp` between servers); C1 ✅ the node out of the simulator; C2 ✅ the system range and the driver; C3 ✅ placement rules, decommissioning, dead nodes replaced; C4 ✅ the wire, servers as nodes over `ncp`, spreading, replica GC, `nc_catalog.nodes`, `nucleus cluster init/kv/nodes/decommission`; C5 ✅ five real servers through failures (a lost node replaced 1 s past dead, decommissioning 1.5 s) |
 | | M21 | Distributed transactions (a timestamp oracle and HLC) | ✅ study and D29 (2026-12-08); T1 timestamp sources ✅; T2a layout and commands ✅; T2b–T5 coordinator, conflicts, serializable ✅; T6 parallel commits ✅; T7 SQL on the cluster ✅; T8 measured ✅ (2026-12-09) — ✅ |
 | | M22 | Distributed query execution | ✅ study and D30 (2026-12-09); Q0 the bench and the catalog cached ✅; Q1 range fragments (scan, filter, projection) ✅; #39 one-pass range scans ✅; Q2 aggregates, DISTINCT, top-N on the ranges ✅; Q3 lookups batched by range (key, prefix, secondary index), runtime filters ✅; Q4 TPC-H on the cluster measured, a statement's ranges read together ✅ — faster as ranges spread waits for #37 — ✅ (2026-12-09) |
-| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ◐ study and D31 (2026-12-10); B1 leadership transfer ✅, B2 balance ✅, B3 splits by size and load ✅, B4 slow nodes ✅, B5 Jepsen-style tests, B6 measured |
+| | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ◐ study and D31 (2026-12-10); B1 leadership transfer ✅, B2 balance ✅, B3 splits by size and load ✅, B4 slow nodes ✅, B5 Jepsen-style tests ✅, B6 measured |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ⬜ |
 | **F4 — Above** | M24 | Federation / connectors | ⬜ |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
@@ -19929,6 +19929,50 @@ costs a quorum nothing.
     slow, new replicas elsewhere, leads again once well; without the
     flag the cluster does not even settle); one node's disk slow at a
     time as a fault of `raft_under_faults` (10,000 seeds; `transactions_under_faults` 300).
+
+**B5 — Jepsen-style tests on real processes ✅ (2026-12-10).**
+`editions/nucleus/tests/jepsen.rs`: five `nucleus server` processes on
+127.0.0.1 (three voters a range, the oracle's timestamps, SQL on the
+ranges at each), every node's way in through a proxy of the test's
+(`--advertise`), a nemesis doing one fault at a time for 1–4 s — kill
+(`SIGKILL`) and restart, pause (`SIGSTOP`/`SIGCONT`), a one-way cut, a
+slow link (20–200 ms a chunk) — and three workloads through every
+server, checked as Jepsen checks them: the **bank** (every total read
+whole, the end's through every server), Elle's **list-append**
+(strict serializability with elle-cli; without Java the prefix,
+provenance and durability checks), **registers** (read, write,
+compare-and-set, a statement each, independent keys of 100 operations:
+linearizable by the test's own Wing–Gong–Lowe search and by Knossos's
+`cas-register`).  An unknown outcome is `:info` — only `40001` and
+"not committed" say a transaction did not commit (`58030` does not: the
+first draft took it for a failure, which would have hidden a lost
+acknowledged commit as a failed one).  All checks run, then the test
+reports what each found.
+  - *Power.*  A mutant — a transaction's read refresh always clean —
+    is caught by every check: 231 bank totals off, list reads not
+    prefixes, Elle's lost updates, `G0`, `G-single-item` and
+    incompatible orders, 16 of 21 registers not linearizable (both
+    checkers name the same 16).  The search itself has a test of its
+    own on histories whose verdict is known.
+  - *Found:* no anomaly; a node's restart.  Killed after ~340 MiB of
+    the range store's log (1 GiB between checkpoints, as a database),
+    it took 2 GiB to replay it and its data file grew to 409 MiB for
+    350 KiB of live keys — the guard stopped a 10-minute run at 8 GiB
+    as restarted nodes piled up.  Reproduced on the storage alone
+    (108 MiB of log: 482 MiB to recover, 128 MiB data file): recovery
+    gathers the writes, up to an eighth of the machine's memory, their
+    allocations uncounted, and writes again the old versions commits
+    had collected.  The range store now checkpoints every 64 MiB of log
+    (a node back soon is what a cluster needs; its Raft log is apart):
+    the same restart 379 MiB, data file 61 MiB.  The storage's own fix
+    is gh #40.
+  - Clock skew is the simulator's (§M21 T5: offsets and drift per node);
+    processes on one machine share its clock, and a pause is the jump.
+  - CI's `elle` job runs a minute of faults with elle-cli.  Locally,
+    20 minutes (seed 11): 266 faults, 13,411 transfers, 34,494 list
+    transactions (21,654 committed) strict-serializable by Elle, 37,395
+    register operations on 374 registers (173 unknown) linearizable by
+    both checkers; every total whole.
 
 ### §M23.5 — Jepsen's analysis ⬜
 

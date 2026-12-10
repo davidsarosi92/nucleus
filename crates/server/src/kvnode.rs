@@ -150,7 +150,18 @@ fn new_id() -> io::Result<NodeId> {
 }
 
 fn open(dir: &Path, setup: &nucleus_raft::node::Setup) -> io::Result<nucleus_raft::node::Node> {
-    let db = Database::open(dir.join("store"), Options::default())
+    // Checkpointed every 64 MiB of log, not 1 GiB as a database is: a
+    // node's restart replays its store's log, and a replica back soon is
+    // what the cluster needs (§M23 B5: a node killed after 340 MiB of
+    // small writes took 2 GiB to replay them — recovery gathers the
+    // writes, up to an eighth of the machine's memory — and its data file
+    // grew to 400 MiB, the old versions the commits had collected
+    // written again).  The ranges' Raft log is a log of its own.
+    let opts = Options {
+        checkpoint_wal_bytes: 64 << 20,
+        ..Options::default()
+    };
+    let db = Database::open(dir.join("store"), opts)
         .map_err(|e| io::Error::other(format!("the ranges' store: {e}")))?;
     let fs = Arc::new(RealFs::new(SyncPolicy::default()));
     std::fs::create_dir_all(dir.join("raft"))?;
