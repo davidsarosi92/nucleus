@@ -4383,9 +4383,20 @@ impl<'a> Parser<'a> {
             return Ok(SetExpr::Values(rows));
         }
         self.expect_kw("select")?;
-        let distinct = self.eat_kw("distinct");
+        let mut distinct = self.eat_kw("distinct");
+        let mut distinct_on = Vec::new();
         if !distinct {
             self.eat_kw("all");
+        } else if self.eat_kw("on") {
+            distinct = false;
+            self.expect_op("(")?;
+            loop {
+                distinct_on.push(self.expr()?);
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op(")")?;
         }
         let items = self.select_items()?;
         self.select_into()?;
@@ -4425,6 +4436,7 @@ impl<'a> Parser<'a> {
         }
         Ok(SetExpr::Select(Box::new(Select {
             distinct,
+            distinct_on,
             items,
             from,
             filter,
@@ -6226,6 +6238,7 @@ impl<'a> Parser<'a> {
             );
             let select = Select {
                 distinct: false,
+                distinct_on: Vec::new(),
                 items: vec![SelectItem::Expr {
                     expr: agg,
                     alias: None,
@@ -6924,6 +6937,7 @@ fn jt_level(
 fn select_body(items: Vec<JtItem>, from: TableRef) -> SetExpr {
     SetExpr::Select(Box::new(Select {
         distinct: false,
+        distinct_on: Vec::new(),
         items: items
             .into_iter()
             .map(|(expr, name, _, _)| SelectItem::Expr {
@@ -7173,6 +7187,7 @@ mod tests {
                 with: None,
                 body: SetExpr::Select(Box::new(Select {
                     distinct: false,
+                    distinct_on: Vec::new(),
                     items: vec![SelectItem::Expr {
                         expr: Expr::Literal(Value::Int(i64::MIN)),
                         alias: None

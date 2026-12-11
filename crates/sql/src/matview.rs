@@ -114,7 +114,8 @@ fn shape(txn: &dyn KvTxn, reg: &Registry, q: &ast::Query) -> Result<Shape> {
     let SetExpr::Select(s) = &q.body else {
         return Err(continuous_form("one SELECT"));
     };
-    if s.distinct || s.grouping_sets.is_some() || !s.windows.is_empty() {
+    if s.distinct || !s.distinct_on.is_empty() || s.grouping_sets.is_some() || !s.windows.is_empty()
+    {
         return Err(continuous_form("no DISTINCT, grouping sets or windows"));
     }
     let [
@@ -438,6 +439,7 @@ fn unchanged(b: &str, ch: &Changed) -> AstExpr {
 fn select_star(from: TableRef, filter: AstExpr) -> SetExpr {
     SetExpr::Select(Box::new(ast::Select {
         distinct: false,
+        distinct_on: Vec::new(),
         items: vec![SelectItem::Wildcard],
         from: vec![from],
         filter: Some(filter),

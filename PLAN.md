@@ -16743,6 +16743,35 @@ SIMD unpacking (ALP's own 0.5 ns/value) — a step of its own;
 Gorilla / Chimp XOR encodings — ALP is smaller on decimals and decodes
 without a serial dependency.
 
+**TS7 — measured ✅ (2026-12-11).**  `bench/tsbs.py` (`bench/all.sh
+tsbs`; docs/benchmarks.md "Time series"): TSBS's `cpu-only` shapes —
+the data made as its documentation describes it (100 hosts × 24 h,
+864,000 rows, metrics random walks of full precision), its 14 query
+types written once with `date_bin` — against PostgreSQL 18 native, every
+answer checked.  Column storage 0.74× PostgreSQL's time in the warm
+geometric mean (cold 0.39×), row storage 1.97× (cold 1.04×); loads
+0.68× / 0.92×; on disk 77.6 MB of segments against PostgreSQL's 134 MB
+heap.  Found and fixed on the way: (1) **`DISTINCT ON`** was missing
+(lastpoint's form): bound as PostgreSQL defines it — the keys as `ORDER
+BY` items, `ORDER BY` beginning with them (`42P10`) — and planned as the
+sort, `row_number()` over the keys and a filter keeping 1 (no new plan
+node); (2) **a TS6 bug**: ALP-RD with a dictionary of one entry packs its
+codes in 0 bits, and `pack` then never ran the iterator that recorded
+the exceptions — values of other high bits (readings clamped to 0 and
+100) came back as the dictionary's (a max of 504 over values ≤ 100); the
+codes are now found before packing, a test puts exceptions off the
+sampled rows, and a probe over the benchmark's every column and segment
+size round-trips bit for bit; (3) the differences layout's point read
+decoded the whole column: every 256th value is now kept (none when the
+steps are equal: a multiplication), a row read in at most 255 additions;
+(4) `tests/format.rs` still expected table record version 34 (TS4 and
+TS5 raised it; that test had not been run).  Behind PostgreSQL, opened
+as issues (performance, for F3's end): #42 an `IN` list on an index's
+leading column takes no index (a row table's one-host queries 45×);
+#43 a column table's index scan fetches each row at 3.1 µs (high-cpu-1
+5.4×) and is costed below the pruned full scan.  DuckDB was not
+installed here (installing it was refused), so its column is missing.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,

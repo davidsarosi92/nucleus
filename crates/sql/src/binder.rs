@@ -1974,7 +1974,19 @@ impl<'a> Binder<'a> {
         // ORDER BY: output columns by name or position, else expressions
         // over the input, carried as hidden extra columns.
         let mut keys = Vec::new();
-        for item in order_by {
+        // DISTINCT ON's keys bound as ORDER BY's are (PostgreSQL's rule),
+        // after them.
+        let on_items: Vec<ast::OrderItem> = s
+            .distinct_on
+            .iter()
+            .map(|e| ast::OrderItem {
+                expr: e.clone(),
+                desc: false,
+                nulls_first: None,
+                using: None,
+            })
+            .collect();
+        for item in order_by.iter().chain(&on_items) {
             let nulls_first = item.nulls_first.unwrap_or(item.desc);
             // `x COLLATE name` sorts as `x USING name`.
             let (key, using) = match (&item.expr, &item.using) {
@@ -2020,6 +2032,7 @@ impl<'a> Binder<'a> {
                 nulls_first,
             });
         }
+        let on = distinct_on_keys(&mut keys, order_by.len())?;
 
         let mut filled = false;
         if let Some(g) = grouping {
@@ -2133,6 +2146,7 @@ impl<'a> Binder<'a> {
         // An ORDER BY the last window's sort already gives (PostgreSQL
         // leaves it out too): no sort of its own.
         if !s.distinct
+            && on.is_empty()
             && keys.len() <= ordered.len()
             && keys.iter().zip(&ordered).all(|(k, o)| {
                 matches!(&k.expr, Expr::Column(i) if exprs.get(*i) == Some(&o.expr))
@@ -2157,7 +2171,35 @@ impl<'a> Binder<'a> {
         if !keys.is_empty() {
             plan = Plan::Sort {
                 input: Box::new(plan),
-                keys,
+                keys: keys.clone(),
+            };
+        }
+        if !on.is_empty() {
+            // Sorted by the keys first: each value's rows together, its
+            // first numbered 1 and kept.
+            let numbered = plan.width();
+            plan = Plan::Filter {
+                input: Box::new(Plan::Window {
+                    input: Box::new(plan),
+                    funcs: vec![WindowFunc {
+                        func: WinFunc::RowNumber,
+                        args: vec![],
+                        partition: on.iter().map(|k| k.expr.clone()).collect(),
+                        order: keys[on.len()..].to_vec(),
+                        frame: WinFrame {
+                            units: ast::FrameUnits::Rows,
+                            start: WinBound::UnboundedPreceding,
+                            end: WinBound::CurrentRow,
+                            exclude: ast::FrameExclude::NoOthers,
+                        },
+                        ignore_nulls: false,
+                    }],
+                }),
+                predicate: Expr::Binary(
+                    BinaryOp::Eq,
+                    Box::new(Expr::Column(numbered)),
+                    Box::new(Expr::Literal(Value::Int(1))),
+                ),
             };
         }
         let mut bound = self.limit(
@@ -4714,4 +4756,40 @@ fn lateral_join(plan: Plan) -> Plan {
         },
         p => p,
     }
+}
+
+/// `DISTINCT ON`'s keys (bound after ORDER BY's, the last `keys` past
+/// `ordered`): taken off `keys` and returned, `keys` then the query's sort
+/// — the ON keys first, as PostgreSQL requires ORDER BY to begin with
+/// them (in any order), those ORDER BY leaves out after it.
+fn distinct_on_keys(keys: &mut Vec<SortKey>, ordered: usize) -> Result<Vec<SortKey>> {
+    let mut on: Vec<SortKey> = Vec::new();
+    for k in keys.split_off(ordered) {
+        if !on.iter().any(|o| o.expr == k.expr) {
+            on.push(k);
+        }
+    }
+    if on.is_empty() {
+        return Ok(on);
+    }
+    let lead = keys.len().min(on.len());
+    if keys[..lead]
+        .iter()
+        .any(|k| !on.iter().any(|o| o.expr == k.expr))
+    {
+        return Err(Error::invalid_column_reference(
+            "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+        ));
+    }
+    let rest: Vec<SortKey> = on
+        .iter()
+        .filter(|o| !keys[..lead].iter().any(|k| k.expr == o.expr))
+        .cloned()
+        .collect();
+    let tail = keys.split_off(lead);
+    keys.extend(rest);
+    keys.extend(tail);
+    // The partition is the ON keys as the sort has them (their direction
+    // does not matter to whether rows are together).
+    Ok(keys[..on.len()].to_vec())
 }

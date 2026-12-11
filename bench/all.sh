@@ -40,7 +40,7 @@ DBPEDIA=$ANN/dbpedia-openai3-1536-100k
 export NUCLEUS_BENCH_HOST=${NUCLEUS_BENCH_HOST:-::1}
 mkdir -p "$R"
 
-STEPS="suite phases tpch clickbench knn ann-sift ann-sift-int8 ann-filtered ann-dbpedia ann-related ann-sparse
+STEPS="suite phases tpch clickbench tsbs knn ann-sift ann-sift-int8 ann-filtered ann-dbpedia ann-related ann-sparse
 stats analyzers bm25 bm25-filters bm25-snippets msmarco hybrid hybrid-sparse tsearch tsearch-rank
 embed-speed embed-beir longmemeval recall erasure backup retype sealing page-crypto encrypted aead aes
 keys json json-pg json-index json-schema json-schema-pg json-forms json-forms-pg upsert multikey wamp wamp-lsm ycsb history branches live sync replication python wasm browser"
@@ -107,6 +107,10 @@ step_tpch() {
 }
 step_clickbench() {
   python3 bench/clickbench.py --nucleus "$N" --rows 1000000 --runs "$RUNS" --out "$R/clickbench.json"
+}
+
+step_tsbs() {
+  python3 bench/tsbs.py --nucleus "$N" --hosts 100 --hours 24 --runs "$RUNS" --out "$R/tsbs.json"
 }
 
 # --- vectors

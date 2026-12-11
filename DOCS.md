@@ -3816,7 +3816,7 @@ privileges (the reader's, on the tables) and row security treat it as the
 same query written by hand.  Not taken: `ALL SHORTEST`, `ANY k`, path
 modes (`TRAIL`, `ACYCLIC`, `SIMPLE`), quantified groups of several edges,
 `ALTER PROPERTY GRAPH`.
-`SELECT [DISTINCT]`,
+`SELECT [DISTINCT | DISTINCT ON (expr, …)]` (`DISTINCT ON`: §8.49),
 `FROM` with comma joins, `[INNER|LEFT|RIGHT|FULL|CROSS] JOIN … ON | USING`,
 `ASOF [LEFT] JOIN` (§8.49),
 subqueries and functions in `FROM` (`generate_series`, `unnest`, any
@@ -10225,6 +10225,22 @@ indexes of the rows with a value are found once per partition, so a row
 costs a binary search, not a walk of its frame.  On another window
 function it is a syntax error (`42601`), and so is a null treatment
 without `OVER`.
+
+**`DISTINCT ON`** (PostgreSQL's).  `SELECT DISTINCT ON (k, …) … ORDER BY
+k, …, t DESC` keeps each value of the keys' first row in the query's
+order — a series' last reading:
+
+```sql
+SELECT DISTINCT ON (hostname) hostname, time, usage_user
+FROM cpu ORDER BY hostname, time DESC;
+```
+
+The keys are bound as `ORDER BY`'s items are (output names, positions,
+expressions over the input); `ORDER BY` must begin with all of them, in
+any order (else `42P10`), and the keys it leaves out are sorted by after
+it; without `ORDER BY`, by the keys, one row of each kind.  The plan is
+the sort, a `row_number()` window over the keys and a filter keeping 1
+(`EXPLAIN` shows them); `NULL` keys are one key, as for `DISTINCT`.
 
 Partitions made as rows arrive and retention are §8.16's (`EVERY`,
 `SET RETENTION`).

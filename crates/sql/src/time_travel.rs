@@ -30,6 +30,7 @@ pub fn snapshot(kv: &Arc<dyn Kv>, registry: &Registry, as_of: &AsOf) -> Result<T
         with: None,
         body: ast::SetExpr::Select(Box::new(ast::Select {
             distinct: false,
+            distinct_on: Vec::new(),
             items: vec![ast::SelectItem::Expr {
                 expr: ast::Expr::Cast {
                     expr: Box::new(expr.clone()),

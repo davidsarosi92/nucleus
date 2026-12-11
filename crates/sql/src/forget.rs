@@ -203,6 +203,7 @@ fn subject_text(
         with: None,
         body: crate::ast::SetExpr::Select(Box::new(crate::ast::Select {
             distinct: false,
+            distinct_on: Vec::new(),
             items: vec![SelectItem::Expr {
                 expr: Expr::Cast {
                     expr: Box::new(subject.clone()),

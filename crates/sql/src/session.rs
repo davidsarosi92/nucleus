@@ -2385,6 +2385,7 @@ impl Session {
                     with: None,
                     body: crate::ast::SetExpr::Select(Box::new(crate::ast::Select {
                         distinct: false,
+                        distinct_on: Vec::new(),
                         items: vec![crate::ast::SelectItem::Expr {
                             expr: subject.clone(),
                             alias: None,

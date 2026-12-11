@@ -257,6 +257,7 @@ checked against.
 - **Oracle's interval partitioning (`INTERVAL (…)`); TimescaleDB's hypertable chunks and retention policies** — partitions made for each bucket a row arrives in, and old ones dropped whole, from their documentation. §M17 TS4.
 - **TimescaleDB's continuous aggregates** — the invalidation log, refreshing the invalidated buckets only, real-time aggregation (materialized buckets united with the rest computed live), from its documentation; **PostgreSQL's materialized views** — the statements' forms. §M17 TS5.
 - **ALP and ALP-RD** (Afroozeh, Kuffó, Boncz, *ALP: Adaptive Lossless floating-Point Compression*, SIGMOD 2023) — doubles as decimal integers with exceptions, and the split with a dictionary of high bits, from the paper; **Parquet's `DELTA_BINARY_PACKED`** and **Gorilla** (Pelkonen et al., VLDB 2015) — integers and times by their differences. `segment.rs`, §M17 TS6.
+- **TSBS, the Time Series Benchmark Suite** (Timescale, MIT) — the `cpu-only` use case's data (ten CPU metrics per host every 10 s, its tags) and its query types, as its documentation describes them; generated and written anew in `bench/tsbs.py` (its generator not used). **PostgreSQL's `DISTINCT ON`** — its meaning and rules (the keys bound as `ORDER BY`'s, which must begin with them), from its documentation. §M17 TS7.
 - **SQL:2011's null treatment (`IGNORE NULLS`), as Oracle, DuckDB and Snowflake take it** — the value window functions counting only rows with a value. §M17 TS1.
 
 ## Embeddings and ML kernels (§M14.22)

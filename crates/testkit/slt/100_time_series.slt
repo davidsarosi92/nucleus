@@ -560,3 +560,83 @@ query I
 SELECT count(*) FROM nc_catalog.tables WHERE name IN ('daily', 'hourly', 'readings')
 ----
 0
+
+# DISTINCT ON (§M17 TS7): each key's first row in the query's order — a
+# series' last reading, as PostgreSQL has it.
+
+statement ok
+CREATE TABLE r (h TEXT, t INT, v INT)
+
+statement ok
+INSERT INTO r VALUES ('a', 1, 10), ('a', 3, 30), ('b', 2, 20), ('b', 5, 50), ('c', 1, NULL), (NULL, 4, 40), (NULL, 2, 7)
+
+query TII
+SELECT DISTINCT ON (h) h, t, v FROM r ORDER BY h, t DESC
+----
+a 3 30
+b 5 50
+c 1 NULL
+NULL 4 40
+
+query TI
+SELECT DISTINCT ON (h) h, v FROM r ORDER BY h, t
+----
+a 10
+b 20
+c NULL
+NULL 7
+
+query TI
+SELECT DISTINCT ON (1) h AS host, v FROM r ORDER BY host, v DESC NULLS LAST LIMIT 2
+----
+a 30
+b 50
+
+query TI
+SELECT DISTINCT ON (h, t > 2) h, t FROM r ORDER BY h, t > 2, t
+----
+a 1
+a 3
+b 2
+b 5
+c 1
+NULL 2
+NULL 4
+
+query TI
+SELECT DISTINCT ON (t > 2, h) h, t FROM r ORDER BY t > 2, h
+----
+a 1
+b 2
+c 1
+NULL 2
+a 3
+b 5
+NULL 4
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (h) * FROM r) x
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (h, v) h FROM r ORDER BY h) x
+----
+7
+
+query TI
+SELECT DISTINCT ON (h) h, sum(v) FROM r GROUP BY h, t ORDER BY h, sum(v) DESC NULLS LAST
+----
+a 30
+b 50
+c NULL
+NULL 40
+
+statement error 42P10
+SELECT DISTINCT ON (h) h, t FROM r ORDER BY t
+
+statement error 42P10
+SELECT DISTINCT ON (h, t) h, t FROM r ORDER BY h, v, t
+
+statement ok
+DROP TABLE r

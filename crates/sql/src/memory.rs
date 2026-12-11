@@ -322,6 +322,7 @@ pub(crate) fn clauses(r: &ast::Remember) -> ast::Query {
         with: None,
         body: ast::SetExpr::Select(Box::new(ast::Select {
             distinct: false,
+            distinct_on: Vec::new(),
             items,
             from: vec![],
             filter: None,

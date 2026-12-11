@@ -367,6 +367,67 @@ F1-end run Q0, a `count(*)`, was even and eight queries cold behind by
 up to 1.12×: issue #6).  The loads 0.87× in rows, 0.84× in columns
 (1.16× and 1.00× in the F1-end run: issue #4).
 
+## Time series
+
+`bench/tsbs.py` (§M17 TS7): TSBS's `cpu-only` use case (the Time Series
+Benchmark Suite, its documentation's description; the data made by the
+script, not its generator) — 100 hosts, ten CPU metrics each every 10 s
+for 24 hours (864,000 rows, each metric a random walk in [0, 100] of full
+precision), an index on `(hostname, time)` — and its query types written
+once for both systems with `date_bin`: single-groupby (1 or 5 metrics, 1
+or 8 hosts, 1 or 12 hours, by minute), cpu-max-all, double-groupby
+(every host, 12 hours, by hour and host), high-cpu, lastpoint (`DISTINCT
+ON`) and groupby-orderby-limit.  Each system's answers checked against
+the other's.  `bash bench/all.sh tsbs`:
+
+| tsbs | nucleus (row) | nucleus (column) | postgresql | nucleus (row) / postgresql | nucleus (column) / postgresql |
+|---|---:|---:|---:|---:|---:|
+| single-groupby-1-1-1 (cold), ms | 18.6 [18.3–19.3] ±2% | 2.15 [1.71–2.36] ±12% ⚠ | 3.08 [3.03–3.43] ±5% | 6.04× | 0.70× |
+| single-groupby-1-1-1, ms | 11.2 [11.1–11.5] ±2% | 1.17 [1.14–1.27] ±6% | 0.246 [0.228–0.275] ±7% | 45.43× | 4.74× |
+| single-groupby-1-1-12 (cold), ms | 20.5 [20.3–20.7] ±1% | 5.95 [5.72–6.26] ±3% | 17.9 [17.2–19.1] ±4% | 1.15× | 0.33× |
+| single-groupby-1-1-12, ms | 13.0 [12.7–13.4] ±2% | 3.84 [3.62–4.10] ±6% | 3.29 [3.17–3.71] ±6% | 3.95× | ≈ (1.16×) |
+| single-groupby-1-8-1 (cold), ms | 21.3 [20.9–28.0] ±13% ⚠ | 2.30 [1.96–2.38] ±8% | 4.34 [4.27–4.59] ±3% | 4.91× | 0.53× |
+| single-groupby-1-8-1, ms | 14.0 [13.6–22.0] ±23% ⚠ | 1.49 [1.16–1.56] ±15% ⚠ | 1.21 [1.12–1.27] ±5% | 11.59× | ≈ (1.24×) |
+| single-groupby-5-1-1 (cold), ms | 19.8 [19.6–20.0] ±1% | 2.75 [2.71–3.41] ±10% ⚠ | 3.35 [3.33–3.80] ±6% | 5.92× | ≈ (0.82×) |
+| single-groupby-5-1-1, ms | 12.2 [12.0–12.4] ±2% | 1.62 [1.35–1.64] ±10% ⚠ | 0.261 [0.257–0.287] ±5% | 46.62× | 6.23× |
+| single-groupby-5-1-12 (cold), ms | 22.6 [21.9–22.7] ±1% | 11.5 [11.0–11.9] ±3% | 18.5 [17.1–20.0] ±6% | 1.22× | 0.62× |
+| single-groupby-5-1-12, ms | 15.2 [14.6–15.6] ±3% | 7.08 [6.96–7.23] ±1% | 4.07 [3.62–4.46] ±10% | 3.73× | 1.74× |
+| single-groupby-5-8-1 (cold), ms | 22.2 [21.8–23.0] ±2% | 3.64 [3.22–3.79] ±7% | 4.61 [4.42–4.92] ±5% | 4.81× | 0.79× |
+| single-groupby-5-8-1, ms | 14.7 [14.3–15.1] ±2% | 1.55 [1.52–1.94] ±12% ⚠ | 1.41 [1.05–1.45] ±15% ⚠ | 10.42× | ≈ (1.10×) |
+| cpu-max-all-8 (cold), ms | 24.6 [23.8–24.6] ±1% | 10.9 [10.1–12.4] ±8% | 17.9 [17.1–18.7] ±3% | 1.37× | 0.61× |
+| cpu-max-all-8, ms | 16.9 [16.2–17.5] ±3% | 5.09 [4.56–5.39] ±7% | 9.14 [8.15–9.34] ±5% | 1.85× | 0.56× |
+| double-groupby-1 (cold), ms | 27.0 [26.7–27.7] ±1% | 14.8 [14.1–17.4] ±9% | 187 [185–201] ±4% | 0.14× | 0.08× |
+| double-groupby-1, ms | 20.0 [19.4–20.7] ±2% | 12.0 [11.7–12.2] ±1% | 162 [160–166] ±1% | 0.12× | 0.07× |
+| double-groupby-5 (cold), ms | 34.0 [33.2–35.2] ±2% | 23.9 [23.3–26.0] ±4% | 209 [205–215] ±2% | 0.16× | 0.11× |
+| double-groupby-5, ms | 26.8 [26.1–27.9] ±3% | 18.3 [17.8–18.4] ±1% | 179 [175–182] ±2% | 0.15× | 0.10× |
+| double-groupby-all (cold), ms | 42.9 [42.2–46.0] ±4% | 36.3 [35.1–37.2] ±2% | 226 [224–228] ±1% | 0.19× | 0.16× |
+| double-groupby-all, ms | 35.0 [33.8–36.8] ±3% | 27.5 [26.8–28.3] ±2% | 195 [191–200] ±2% | 0.18× | 0.14× |
+| high-cpu-all (cold), ms | 31.3 [30.2–32.3] ±3% | 13.2 [12.2–13.8] ±5% | 30.8 [29.4–31.5] ±3% | ≈ (1.02×) | 0.43× |
+| high-cpu-all, ms | 23.7 [22.8–24.7] ±3% | 10.5 [10.2–11.4] ±5% | 18.9 [18.7–19.8] ±2% | 1.25× | 0.55× |
+| high-cpu-1 (cold), ms | 15.3 [14.8–15.5] ±2% | 20.3 [20.0–20.4] ±1% | 15.5 [14.8–16.4] ±4% | ≈ (0.99×) | 1.31× |
+| high-cpu-1, ms | 4.53 [4.49–4.63] ±1% | 14.5 [14.3–15.1] ±2% | 2.59 [2.44–2.81] ±5% | 1.75× | 5.62× |
+| lastpoint (cold), ms | 168 [166–175] ±2% | 155 [154–158] ±1% | 430 [425–442] ±1% | 0.39× | 0.36× |
+| lastpoint, ms | 155 [152–156] ±1% | 147 [147–149] ±1% | 372 [360–381] ±2% | 0.42× | 0.40× |
+| groupby-orderby-limit (cold), ms | 19.9 [19.4–20.5] ±2% | 6.83 [6.69–6.95] ±2% | 31.5 [31.1–33.4] ±3% | 0.63× | 0.22× |
+| groupby-orderby-limit, ms | 12.3 [11.8–12.6] ±3% | 5.20 [5.04–5.32] ±2% | 19.6 [19.4–21.1] ±4% | 0.63× | 0.26× |
+
+| load (COPY, index, VACUUM ANALYZE), s | nucleus (row) | nucleus (column) | postgresql | nucleus (row) / postgresql | nucleus (column) / postgresql |
+|---|---:|---:|---:|---:|---:|
+| load | 1.86 [1.74–1.96] ±4% | 1.37 [1.35–1.45] ±3% | 2.02 [1.97–2.07] ±2% | ≈ (0.92×) | 0.68× |
+
+Every answer agrees.  A column table 0.74× of PostgreSQL's time in the
+geometric mean of the warm runs (cold 0.39×): 7–14× faster on the
+double groupbys and 2.5–4× on lastpoint and groupby-orderby-limit, but
+behind on the narrow ones — one host and hour 4.7–6.2× (a full scan
+pruned by time against PostgreSQL's index), high-cpu-1 5.4× (an index
+scan fetching each row from the segments, #43).  A row table 1.97×
+(cold 1.04×): its one- and eight-host queries read the whole table, as
+an `IN` list takes no index yet (#42).  On disk: PostgreSQL's table 134 MB
+and index 27 MB; nucleus's column table 77.6 MB of segments (the doubles
+of full precision by ALP-RD, the times by their differences), 155 MB in
+its directory with the index and the log; the row table's directory
+377 MB.  DuckDB was not installed here for a third column.
+
 ## Vectors
 
 Against pgvector 0.8 in the native PostgreSQL 18.7 above (its HNSW

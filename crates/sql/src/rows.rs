@@ -155,6 +155,7 @@ pub(crate) fn in_subquery(row: &[Expr], query: &crate::ast::Query, negated: bool
             with: None,
             body: SetExpr::Select(Box::new(Select {
                 distinct: false,
+                distinct_on: Vec::new(),
                 items: vec![SelectItem::Expr {
                     expr: Expr::Literal(Value::Int(1)),
                     alias: None,

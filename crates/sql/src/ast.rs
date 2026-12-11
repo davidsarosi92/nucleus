@@ -1472,6 +1472,9 @@ impl SetOp {
 pub struct Select {
     /// `DISTINCT`.
     pub distinct: bool,
+    /// `DISTINCT ON (…)`: the first row of each of its keys' values, in the
+    /// query's order (§M17 TS7).
+    pub distinct_on: Vec<Expr>,
     /// The select list.
     pub items: Vec<SelectItem>,
     /// `FROM` (comma-separated items are cross joined).

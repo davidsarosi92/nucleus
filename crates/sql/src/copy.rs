@@ -749,6 +749,7 @@ fn table_query(table: &str, columns: &Option<Vec<String>>) -> crate::ast::Query 
         with: None,
         body: SetExpr::Select(Box::new(Select {
             distinct: false,
+            distinct_on: Vec::new(),
             items,
             from: vec![TableRef::Table {
                 schema: None,
