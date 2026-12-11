@@ -2813,10 +2813,14 @@ is known; the answer is the value, *unknown* (no answer in time, or the
 member removed under it: it may have taken effect — never run twice by
 the server), or *unavailable* (not taken effect).  A call that may run
 twice — a read, a refresh, an intent resolved, a write looked for, a
-record pushed — forwarded to a node that falls silent while it waits
-(its node no longer hears it for 250 ms) is given up and asked again
-where the routing then says (gh #41: a paused leader held every such
-call until it woke, though another was elected in 200 ms); a ping
+record pushed, a transaction's every command but a one-phase commit
+(`kv::Op::repeatable`) — forwarded to a node that falls silent while it
+waits (its node no longer hears it for 250 ms), or that its node no
+longer takes for the key's leader, is given up and asked again where
+the routing then says; a host's lane holding such a call answers it
+*unknown* at once when its range's Raft group here stops leading (gh
+#41: a paused or deposed leader held every such call until it woke or
+5 s passed, though another was elected in 200 ms); a ping
 (`M` op 7) is answered by the node itself.  A host runs calls on
 16 client ids of its own, one command out on each — a range keeps one
 result a client to answer a command sent again — so a range keeps hosts
@@ -2969,7 +2973,10 @@ answer (the oracle asked until past it; with hybrid clocks the
 coordinator's own clock waits past it — a write pushed above a new
 lease's floor commits ahead of the clocks, and a later reader, its
 clock within the bound of this one, must find it within its
-uncertainty: CockroachDB's commit wait for future timestamps).
+uncertainty: CockroachDB's commit wait for future timestamps).  The
+source unreachable then, its answer is *unknown* (`40003`), never
+*not committed*: the transaction committed, and a client told so would
+run it again (the Jepsen test's lists on CI's runners, gh #41).
 
 With hybrid clocks a transaction's reads — reads, scans, refreshes —
 take no round of consensus (gh #37, CockroachDB's timestamp cache on a
@@ -12936,7 +12943,7 @@ the Java driver's sources and Kotlin's `Database`) from them.
 (directory `files/nucleus/<name>` of the app's), `connect(user,
 database)` → the Java driver's `NucleusClient` over the session's
 streams, `close()` (`AutoCloseable`), `Database.engineVersion`.  Each
-build checks the size budget (arm64: 12 MiB on Android, 11 MiB on iOS; what the engine adds to
+build checks the size budget (arm64: 13 MiB on Android, 12 MiB on iOS; what the engine adds to
 an app: on iOS a program using the C API linked as an app is and
 stripped; on Android the `.so`).
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The size budget is 13 MiB on arm64-v8a (was 12 MiB, 11 MiB before
+  sync): the engine, 12,602,352 bytes, passed 12 MiB by 19 KB with
+  nucleus's time series, graph algorithms and the cluster's fixes
+  (nucleus PLAN.md §M17, gh #36–#41).
 - A server's cluster through the Java driver's `Config.hosts` and
   `target` (nucleus PLAN.md §M17.5 R5c).
 - Sync with a server (nucleus PLAN.md §M16.7 Y6): the Java driver's

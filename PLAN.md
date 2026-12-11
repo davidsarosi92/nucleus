@@ -7939,7 +7939,10 @@ would use against a server.
   its 11 MiB while it fits.  *Grown to 12 MiB on iOS too* (2026-12-11, as
   Android's): 11,922,736 bytes, 388 KB past 11 MiB — §M17's time series
   (ALP, gap filling, `ASOF`) and graph algorithms (CSR, Leiden, delta-
-  stepping) — CI's iOS job failed on it.
+  stepping) — CI's iOS job failed on it.  *Grown to 13 MiB on Android*
+  (2026-12-11): 12,602,352 bytes, 19 KB past 12 MiB (+1.03 MB since
+  2026-12-02: §M17 and the cluster issues' fixes) — CI's Android job
+  failed on it; iOS keeps its 12 MiB while it fits.
 - **Tested** on the iOS simulator (iOS 18) and an Android emulator
   (API 35, arm64 with 16 KB pages; x86_64 in CI): the Swift suite (19
   tests: the conformance cases on a database in memory and in a
@@ -21923,3 +21926,26 @@ fails part-way left recoverable.
   out an expiry (its documentation of transaction records and node
   liveness); the look-only query is our recovery's own query without
   its prevention.
+- **2026-12-11** — **gh #41, step 2** and a correctness fix it showed.
+  *The fix*: CI's Jepsen runs (20 s, three seeds, on Linux runners) found
+  lists holding an element whose append was answered failed.  The
+  seeds passed on this Mac; in a 4-CPU Linux container (the test built
+  for `aarch64-unknown-linux-musl`, `docker --cpuset-cpus=0-3`) two of
+  three failed, and the step before #41 (cd2a6e83) passed all.  A
+  logging of the failed transactions named it: `58030` *not committed*
+  on a transaction past its commit — the commit wait (the source asked
+  until past its timestamp) mapped the source's unreachability to
+  `Unavailable`; with #41's faster give-ups the source was more often
+  unreachable just then.  Now the commit wait fails only as
+  `Ambiguous` (`40003`, outcome unknown): six runs of the failing seeds
+  green.  *Step 2*: every transaction command but a one-phase commit is
+  repeatable (`kv::Op::repeatable`: each is idempotent or found again by
+  its transaction id, and none depends on its order with another); a
+  forward of one is given up when its node takes another node for the
+  key's leader (`Host::leader_of`, from the hosts' published leads), and
+  a host's lane holding one answers *unknown* at once when its range's
+  Raft group here stops leading — not after 5 s; the caller asks again.
+  Measured (seed 12, 300 s, longest pause per fault): mean 0.76 s →
+  0.59 s, p90 2.06 → 1.65 s, longest 4.02 → 3.00 s.  Left for #41:
+  slow answers from a live leader for 1.2–1.4 s after a peer's kill
+  and restart (not yet traced), a write forwarded to a paused leader.

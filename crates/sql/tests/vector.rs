@@ -1413,8 +1413,12 @@ fn few_lookups_start_no_threads() {
                 .any(|l| l[0].contains("Index Nested Loop") || l[0].contains("or lookups up to")),
             "{q}: {plan:?}"
         );
+        // The one worker's run first: the pages and the code warm — a
+        // cold first lookup on a slow runner (CI's, 250 µs) is a row's
+        // cost measured as worth threads (gh #31).
+        let want = outcome(&mut one, q);
         let before = nucleus_sql::vector::parallel_runs_here();
-        assert_eq!(outcome(&mut many, q), outcome(&mut one, q), "{q}");
+        assert_eq!(outcome(&mut many, q), want, "{q}");
         assert_eq!(
             nucleus_sql::vector::parallel_runs_here(),
             before,

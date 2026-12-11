@@ -1236,9 +1236,14 @@ impl<T: Transport> Txn<T> {
     /// commits ahead of the clocks (gh #37), and a later reader, whose
     /// clock is within the bound of this one, must find it within its
     /// uncertainty (CockroachDB's commit wait for future timestamps).
-    /// Committed already: bounded, never failing.
+    /// Committed already: bounded, failing only as [`Error::Ambiguous`].
     async fn commit_wait(&mut self, at: Hybrid) -> Result<(), Error> {
-        self.t.wait_past(at).await.map_err(fault)?;
+        // Committed already: not answered so before the source is past
+        // it, and never answered "not committed" — its outcome unknown to
+        // the client if the source cannot be reached (a client told 58030
+        // retried a transaction that had committed: the Jepsen test on
+        // CI's runners, gh #41).
+        self.t.wait_past(at).await.map_err(|_| Error::Ambiguous)?;
         let offset = self.t.max_offset();
         if offset == 0 {
             return Ok(());

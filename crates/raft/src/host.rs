@@ -101,6 +101,9 @@ pub struct Status {
     pub driver_hint: Option<NodeId>,
     /// The nodes it hears from, each with the ticks since it last did.
     pub silent: Vec<(NodeId, u64)>,
+    /// The ranges it holds a member of, each with its leader as that
+    /// member knows (gh #41).
+    pub led: Vec<(nucleus_range::Descriptor, Option<NodeId>)>,
     /// Gone (decommissioned), every member let go.
     pub left: bool,
     /// Where its cluster's timestamps come from, once told.
@@ -294,6 +297,17 @@ impl Host {
     pub fn range_end(&self, key: &[u8]) -> Option<Vec<u8>> {
         let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
         s.directory.as_ref()?.range_of(key)?.desc.end.clone()
+    }
+
+    /// The leader of the range holding `key`, as this node knows: its
+    /// member's, if it holds one, else the directory's (`None`: not
+    /// known).
+    pub fn leader_of(&self, key: &[u8]) -> Option<NodeId> {
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, l)) = s.led.iter().find(|(d, _)| d.contains(key)) {
+            return *l;
+        }
+        s.directory.as_ref()?.range_of(key)?.leader
     }
 
     /// Node `n`'s address, as the directory says.
@@ -612,12 +626,18 @@ impl Run {
         for (to, msg) in out {
             self.send_control(to, msg);
         }
-        // Calls out of time: answered so.
+        // Calls out of time: answered so.  One that may run twice, its
+        // member here no longer leading, at once (gh #41: a leader paused
+        // and deposed held them to their deadline, 5 s; the caller asks
+        // again where the range is led now).
         let now = Instant::now();
         for (_, out) in &mut self.lanes.lanes {
-            if out.as_ref().is_some_and(|(_, w)| w.deadline <= now)
-                && let Some((_, w)) = out.take()
-            {
+            let late = out.as_ref().is_some_and(|(g, w)| {
+                w.deadline <= now
+                    || (w.op.repeatable()
+                        && self.node.raft(*g).is_none_or(|r| r.role() != Role::Leader))
+            });
+            if late && let Some((_, w)) = out.take() {
                 let _ = w.reply.send(Answer::Unknown);
             }
         }
@@ -854,6 +874,14 @@ impl Run {
         s.driver = self.node.driver().is_some();
         s.driver_hint = self.node.driver_hint();
         s.silent = self.node.silent();
+        s.led = self
+            .node
+            .rafts()
+            .filter_map(|(g, r)| {
+                let app = self.node.apps.get(&g).filter(|a| a.ready)?;
+                Some((app.range().desc.clone(), r.leader()))
+            })
+            .collect();
         s.left = self.node.left();
         s.source = self.node.source();
     }

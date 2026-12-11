@@ -65,6 +65,29 @@ pub enum Op {
 }
 
 impl Op {
+    /// Whether it may run twice, the second the same as the first to
+    /// whoever asks (gh #41): a get, and every transaction's command but
+    /// a one-phase commit — a read, a refresh (its read marks raised
+    /// again), an intent resolved or looked for, an intent written (the
+    /// transaction's own, written again: the same value, at its timestamp
+    /// or above, as any write can be pushed), a record begun, staged,
+    /// ended, recovered or pushed (each leaves a record it already
+    /// changed as it is).  Run in either order — the first may land after
+    /// the second, by a slow link or a deposed leader's entry committed
+    /// late — each leaves what the other would: an intent written late
+    /// over a version its transaction committed is refused as too old; a
+    /// record staged late below where it was staged again, or once ended,
+    /// is left as it is.  (A one-phase commit run twice finds its own
+    /// versions and answers it failed; a put, delete, compare-and-set or
+    /// batch changes what the second meets.)
+    pub fn repeatable(&self) -> bool {
+        match self {
+            Op::Get { .. } => true,
+            Op::Txn(t) => !matches!(t, crate::mvcc::TxnOp::OnePhase { .. }),
+            _ => false,
+        }
+    }
+
     /// The keys it touches.
     pub fn keys(&self) -> Vec<&[u8]> {
         match self {
