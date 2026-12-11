@@ -1651,7 +1651,13 @@ mod tests {
                     })
                     .collect();
                 let to = Weighted::new(&g, &w);
-                for threads in [1, 2, 4] {
+                // (WASI has no threads.)
+                let counts: &[usize] = if cfg!(target_os = "wasi") {
+                    &[1]
+                } else {
+                    &[1, 2, 4]
+                };
+                for &threads in counts {
                     for s in [0u32, (n / 2) as u32] {
                         let want = dijkstra(&g, &to, s, None).unwrap();
                         let got = delta_stepping(&g, &to, s, None, threads)

@@ -493,9 +493,8 @@ impl KvNode {
                     // was given up on already — a call that may run twice
                     // only.
                     let heard = |t: Option<u64>| t.is_some_and(|t| t < SILENT_TICKS);
-                    let watch = (again
-                        && (heard(self.host.silent_ticks(n)) || gave_up == Some(n)))
-                    .then_some(n);
+                    let watch = (again && (heard(self.host.silent_ticks(n)) || gave_up == Some(n)))
+                        .then_some(n);
                     let heard_n = || self.host.silent_ticks(n).is_none_or(|t| t < SILENT_TICKS);
                     let wait: Option<&dyn Fn() -> bool> = watch.map(|_| &heard_n as _);
                     let fw = self.forward(&address, op, hops + 1, until, wait);

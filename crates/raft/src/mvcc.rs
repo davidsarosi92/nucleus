@@ -1863,7 +1863,13 @@ pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> 
 /// afterwards is pushed above it, so a staging record recovered as
 /// aborted can never have committed (CockroachDB's prevention of an
 /// in-flight write).
-pub fn query(t: &mut dyn KvTxn, k: &[u8], txn: TxnId, ts: Hybrid, by: Option<TxnId>) -> Result<bool> {
+pub fn query(
+    t: &mut dyn KvTxn,
+    k: &[u8],
+    txn: TxnId,
+    ts: Hybrid,
+    by: Option<TxnId>,
+) -> Result<bool> {
     if intent(t, k)?.is_some_and(|i| i.txn == txn && i.ts <= ts) {
         return Ok(true);
     }
