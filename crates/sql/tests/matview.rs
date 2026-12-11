@@ -166,6 +166,7 @@ fn run(storage: &str, seed: u64) {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn a_continuous_view_is_its_query_while_writers_run() {
     for storage in STORAGES {
         for seed in 1..=3 {

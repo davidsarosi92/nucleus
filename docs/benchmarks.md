@@ -428,6 +428,51 @@ of full precision by ALP-RD, the times by their differences), 155 MB in
 its directory with the index and the log; the row table's directory
 377 MB.  DuckDB was not installed here for a third column.
 
+## Graphs
+
+`bench/graphs.py` (§M17 GR4): a graph shaped as LDBC Graphalytics' are —
+Graph500's Kronecker (R-MAT) generator as its specification describes it,
+scale 16 (65,536 vertices, 16 edges a vertex drawn, the vertex numbers
+permuted), made simple and directed (955,025 edges; 18,736 vertices
+without one), each edge a weight in (0, 1].  Graphalytics' algorithms as
+nucleus's graph functions (Leiden in place of label propagation;
+triangles beside them), each answer checked against the definition
+computed in plain Python; breadth first also as a recursive query (on
+both systems) and as SQL/PGQ `ANY SHORTEST`.  `bash bench/all.sh graphs`:
+
+| graphs | nucleus | postgresql | nucleus / postgresql |
+|---|---:|---:|---:|
+| pagerank (cold), ms | 73.7 [72.7–74.6] ±1% | — | — |
+| pagerank, ms | 67.6 [65.3–69.3] ±2% | — | — |
+| components (cold), ms | 74.0 [72.4–77.5] ±3% | — | — |
+| components, ms | 68.5 [66.5–79.5] ±7% | — | — |
+| bfs (cold), ms | 69.7 [68.5–71.6] ±2% | — | — |
+| bfs, ms | 63.4 [61.7–65.2] ±2% | — | — |
+| sssp (cold), ms | 91.0 [87.3–92.7] ±3% | — | — |
+| sssp, ms | 84.2 [80.9–98.9] ±8% | — | — |
+| communities (cold), ms | 311 [302–333] ±4% | — | — |
+| communities, ms | 310 [291–316] ±4% | — | — |
+| triangles (cold), ms | 159 [156–164] ±2% | — | — |
+| triangles, ms | 156 [153–171] ±5% | — | — |
+| bfs (ANY SHORTEST) (cold), ms | 356 [355–357] ±0% | — | — |
+| bfs (ANY SHORTEST), ms | 341 [340–350] ±1% | — | — |
+| bfs (recursive query) (cold), ms | 485 [473–496] ±2% | 397 [379–423] ±4% | 1.22× |
+| bfs (recursive query), ms | 475 [464–480] ±1% | 362 [361–398] ±4% | 1.31× |
+
+| load (COPY, ANALYZE, the graph), s | nucleus | postgresql | nucleus / postgresql |
+|---|---:|---:|---:|
+| load | 0.756 [0.715–0.965] ±12% ⚠ | 1.49 [1.38–1.52] ±4% | 0.51× |
+
+Every answer is the definition's.  A call's floor — the edges read
+through their query and the CSR built — is about 59 ms of these (60 ns an
+edge); PageRank, components and BFS add a few ms over it.  Leiden finds
+18,776 communities of modularity 0.0841 (an independent Python Louvain:
+18,777, 0.0837 — R-MAT graphs have little community structure).
+Breadth first through the CSR is 5.4× faster than the same search as SQL/PGQ
+`ANY SHORTEST` and 5.7× than PostgreSQL's recursive query; nucleus's
+recursive query is 1.31× PostgreSQL's (#45).  NetworkX, igraph and
+DuckPGQ were not installed here for further columns.
+
 ## Vectors
 
 Against pgvector 0.8 in the native PostgreSQL 18.7 above (its HNSW

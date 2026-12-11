@@ -1,0 +1,37 @@
+# Wide-column as a table (PLAN.md §M17, DOCS §8.52): a partition key and
+# a clustering column as the primary key, sparse columns in JSON, the
+# LSM engine, an expiry.  nucleus-only (engine, expiry).
+
+statement ok
+CREATE TABLE readings (sensor text, day date, at timestamptz, attrs json, expires timestamptz, PRIMARY KEY (sensor, day, at)) WITH (engine = lsm)
+
+statement ok
+ALTER TABLE readings SET EXPIRY (expires)
+
+statement ok
+INSERT INTO readings SELECT 's' || (i % 3), DATE '2026-12-11', TIMESTAMPTZ '2026-12-11 00:00:00+00' + i * INTERVAL '1 minute', json_build_object('temp', 20 + i % 7), TIMESTAMPTZ '2999-01-01 00:00:00+00' FROM generate_series(1, 300) i
+
+query TT
+SELECT at::text, attrs->>'temp' FROM readings WHERE sensor = 's1' AND day = DATE '2026-12-11' ORDER BY at DESC LIMIT 3
+----
+2026-12-11 04:58:00+00 24
+2026-12-11 04:55:00+00 21
+2026-12-11 04:52:00+00 25
+
+# A sparse column absent is NULL.
+query I
+SELECT count(*) FROM readings WHERE attrs->>'humidity' IS NULL
+----
+300
+
+# The partition is a range of the key (then sorted: gh #44).
+query T
+EXPLAIN SELECT at FROM readings WHERE sensor = 's1' AND day = DATE '2026-12-11' ORDER BY at DESC LIMIT 3
+----
+Limit: 3
+  Sort: #0 DESC
+    Project: #2
+      Index Scan using primary key on readings (sensor = 's1' AND day = 2026-12-11) filter: ((#0 = 's1') AND (#1 = 2026-12-11))
+
+statement ok
+DROP TABLE readings

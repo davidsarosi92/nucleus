@@ -125,6 +125,29 @@ FROM notes
 WHERE body @@ 'espresso OR coffee'
 ORDER BY score DESC;
 
+-- ## Graphs
+-- Tables are a graph too: CREATE PROPERTY GRAPH names which rows are
+-- vertices and which are edges, MATCH (SQL/PGQ) walks them. GraphRAG in
+-- one query: the vectors find where to start, the graph brings what is
+-- linked to it (ACYCLIC: never back to the start). Graph algorithms run
+-- on it as functions:
+-- graph_pagerank, graph_communities, graph_shortest_paths, …
+CREATE TABLE links (a int, b int, PRIMARY KEY (a, b));
+INSERT INTO links VALUES (1, 3), (3, 2), (2, 4);
+CREATE PROPERTY GRAPH notes_graph
+  VERTEX TABLES (notes)
+  EDGE TABLES (links KEY (a, b)
+    SOURCE KEY (a) REFERENCES notes (id)
+    DESTINATION KEY (b) REFERENCES notes (id));
+WITH hit AS (SELECT id FROM notes ORDER BY v <=> '[1, 0.2, 0]' LIMIT 1)
+SELECT g.related, g.body, g.hops
+FROM hit JOIN GRAPH_TABLE (notes_graph
+  MATCH p = ANY SHORTEST ACYCLIC (s)-[]-{1,2}(n)
+  COLUMNS (s.id AS start, n.id AS related, n.body AS body, path_length(p) AS hops)) g
+  ON g.start = hit.id
+ORDER BY g.hops, g.related;
+SELECT id, round(rank::numeric, 3) AS rank FROM graph_pagerank(notes_graph) ORDER BY rank DESC, id;
+
 -- ## Transactions
 -- BEGIN … COMMIT, snapshot isolation. A failed statement fails the
 -- block; ROLLBACK undoes it. The console's header shows the state.

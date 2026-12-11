@@ -1,0 +1,618 @@
+{
+ "method": 2,
+ "name": "graphs",
+ "script": "bench/graphs.py --nucleus target/release/nucleus --scale 16 --out bench/results/graphs.json",
+ "environment": {
+  "method": 2,
+  "at": "2026-12-11T04:39:06+00:00",
+  "machine": {
+   "arch": "arm64",
+   "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+   "kernel": "27.2.0",
+   "python": "3.13.0",
+   "logical_cpus": 10,
+   "cpu": "Apple M2 Pro",
+   "model": "Mac14,9",
+   "physical_cpus": 10,
+   "performance_cores": 6,
+   "efficiency_cores": 4,
+   "memory_bytes": 34359738368,
+   "low_power_mode": false,
+   "on_battery": false,
+   "thermal_warning": false
+  },
+  "disk": {
+   "path": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-bench-ftzk5muq",
+   "free_bytes": 8968523776,
+   "total_bytes": 494384795648,
+   "device": "/dev/disk3s5",
+   "solid_state": true,
+   "protocol": "Apple Fabric",
+   "file_system": "apfs"
+  },
+  "load_before": [
+   11.18505859375,
+   10.4296875,
+   9.91162109375
+  ],
+  "systems": {
+   "nucleus": {
+    "version": "0.1.0",
+    "settings": {
+     "server": true,
+     "client": "Unix socket",
+     "page cache": "8192MB",
+     "sync": "ordered (the default: fsync at commit, the drive's cache not flushed)"
+    }
+   },
+   "postgresql": {
+    "version": "18.7 (Homebrew)",
+    "build": "postgres (PostgreSQL) 18.7 (Homebrew)",
+    "settings": {
+     "max_connections": "20",
+     "shared_buffers": "8192MB",
+     "effective_cache_size": "24576MB",
+     "maintenance_work_mem": "2048MB",
+     "work_mem": "81MB",
+     "wal_buffers": "16MB",
+     "min_wal_size": "1GB",
+     "max_wal_size": "4GB",
+     "checkpoint_completion_target": "0.9",
+     "default_statistics_target": "100",
+     "random_page_cost": "1.1",
+     "max_worker_processes": "10",
+     "max_parallel_workers": "10",
+     "max_parallel_workers_per_gather": "5",
+     "max_parallel_maintenance_workers": "5",
+     "listen_addresses": "''",
+     "fsync": "on",
+     "synchronous_commit": "on",
+     "jit": "on"
+    },
+    "effective": {
+     "DateStyle": "ISO, MDY",
+     "TimeZone": "Europe/Budapest",
+     "application_name": "psql",
+     "autovacuum_worker_slots": "16",
+     "checkpoint_completion_target": "0.9",
+     "default_statistics_target": "100",
+     "default_text_search_config": "pg_catalog.english",
+     "dynamic_shared_memory_type": "posix",
+     "effective_cache_size": "24GB",
+     "fsync": "on",
+     "jit": "on",
+     "lc_messages": "C",
+     "lc_monetary": "C",
+     "lc_numeric": "C",
+     "lc_time": "C",
+     "listen_addresses": "",
+     "log_timezone": "Europe/Budapest",
+     "maintenance_work_mem": "2GB",
+     "max_connections": "20",
+     "max_parallel_maintenance_workers": "5",
+     "max_parallel_workers": "10",
+     "max_parallel_workers_per_gather": "5",
+     "max_wal_size": "4GB",
+     "max_worker_processes": "10",
+     "min_wal_size": "1GB",
+     "port": "63831",
+     "random_page_cost": "1.1",
+     "shared_buffers": "8GB",
+     "synchronous_commit": "on",
+     "unix_socket_directories": "/var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/pg-lh0ntc9w",
+     "wal_buffers": "16MB",
+     "wal_sync_method": "open_datasync",
+     "work_mem": "81MB"
+    },
+    "native": true
+   }
+  },
+  "data": {
+   "rmat16-v.tsv": "39a68a1a692444bc4a16a7f30ac3c00e65db6d7d635b880e7cfc0e168b54b10c",
+   "rmat16-e.tsv": "e55d18f53fb6546872b582d1b10a9f7158d20894e30108a5e41d2665903518e6"
+  },
+  "nucleus": {
+   "commit": "cdedf500063a41c432448206476550220f00e033",
+   "dirty": false
+  },
+  "graph": {
+   "scale": 16,
+   "vertices": 65536,
+   "edges": 955025,
+   "source": 10625,
+   "generator": "Graph500 Kronecker (R-MAT 0.57/0.19/0.19/0.05), simple, directed"
+  },
+  "communities": {
+   "count": 18776,
+   "modularity": 0.0841
+  },
+  "load_after": [
+   7.666015625,
+   9.68408203125,
+   9.671875
+  ],
+  "quiet": {
+   "rounds": 55,
+   "waited_s": 15.1,
+   "other_cores_max": 2.33,
+   "over_bound": 0,
+   "bound": 2.5
+  }
+ },
+ "samples": [
+  {
+   "name": "pagerank",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    73.249,
+    72.716,
+    73.66,
+    74.627,
+    74.511
+   ],
+   "median": 73.66,
+   "ci": [
+    72.716,
+    74.627
+   ],
+   "cv": 0.011091087173672536,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "pagerank",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    68.564,
+    65.346,
+    67.58,
+    67.592,
+    69.321
+   ],
+   "median": 67.592,
+   "ci": [
+    65.346,
+    69.321
+   ],
+   "cv": 0.022088473456479477,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "components",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    76.831,
+    72.403,
+    73.985,
+    73.179,
+    77.51
+   ],
+   "median": 73.985,
+   "ci": [
+    72.403,
+    77.51
+   ],
+   "cv": 0.03027634725286657,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "components",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    68.538,
+    67.513,
+    66.528,
+    71.981,
+    79.539
+   ],
+   "median": 68.538,
+   "ci": [
+    66.528,
+    79.539
+   ],
+   "cv": 0.07469579651715332,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "bfs",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    70.929,
+    68.47,
+    69.673,
+    68.897,
+    71.585
+   ],
+   "median": 69.673,
+   "ci": [
+    68.47,
+    71.585
+   ],
+   "cv": 0.01892222906638973,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "bfs",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    63.083,
+    64.295,
+    65.222,
+    61.732,
+    63.373
+   ],
+   "median": 63.373,
+   "ci": [
+    61.732,
+    65.222
+   ],
+   "cv": 0.020677108777670337,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "sssp",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    92.676,
+    91.017,
+    89.029,
+    92.186,
+    87.264
+   ],
+   "median": 91.017,
+   "ci": [
+    87.264,
+    92.676
+   ],
+   "cv": 0.025007903397177088,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "sssp",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    98.942,
+    81.961,
+    84.194,
+    88.111,
+    80.942
+   ],
+   "median": 84.194,
+   "ci": [
+    80.942,
+    98.942
+   ],
+   "cv": 0.08417199377502338,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "communities",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    333.076,
+    312.924,
+    302.954,
+    302.351,
+    310.518
+   ],
+   "median": 310.518,
+   "ci": [
+    302.351,
+    333.076
+   ],
+   "cv": 0.03990566343923227,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "communities",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    314.62,
+    315.633,
+    309.862,
+    290.956,
+    294.112
+   ],
+   "median": 309.862,
+   "ci": [
+    290.956,
+    315.633
+   ],
+   "cv": 0.0382669843433237,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "triangles",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    158.677,
+    157.314,
+    164.134,
+    158.715,
+    155.778
+   ],
+   "median": 158.677,
+   "ci": [
+    155.778,
+    164.134
+   ],
+   "cv": 0.01983287771160622,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "triangles",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    153.086,
+    170.909,
+    154.655,
+    155.778,
+    162.173
+   ],
+   "median": 155.778,
+   "ci": [
+    153.086,
+    170.909
+   ],
+   "cv": 0.04608280684512679,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "bfs (ANY SHORTEST)",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    355.459,
+    354.736,
+    356.631,
+    355.509,
+    355.697
+   ],
+   "median": 355.509,
+   "ci": [
+    354.736,
+    356.631
+   ],
+   "cv": 0.0019107906019086012,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "bfs (ANY SHORTEST)",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    349.689,
+    339.899,
+    341.321,
+    343.838,
+    339.815
+   ],
+   "median": 341.321,
+   "ci": [
+    339.815,
+    349.689
+   ],
+   "cv": 0.012022554689342895,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "bfs (recursive query)",
+   "system": "nucleus",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    495.632,
+    492.017,
+    475.63,
+    473.179,
+    484.925
+   ],
+   "median": 484.925,
+   "ci": [
+    473.179,
+    495.632
+   ],
+   "cv": 0.020316273412678235,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "bfs (recursive query)",
+   "system": "nucleus",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    479.808,
+    478.199,
+    464.448,
+    472.148,
+    475.108
+   ],
+   "median": 475.108,
+   "ci": [
+    464.448,
+    479.808
+   ],
+   "cv": 0.012801664034962853,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "bfs (recursive query)",
+   "system": "postgresql",
+   "phase": "cold",
+   "unit": "ms",
+   "times": [
+    422.966,
+    410.05,
+    390.739,
+    396.539,
+    379.007
+   ],
+   "median": 396.539,
+   "ci": [
+    379.007,
+    422.966
+   ],
+   "cv": 0.042712861108685385,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "bfs (recursive query)",
+   "system": "postgresql",
+   "phase": "warm",
+   "unit": "ms",
+   "times": [
+    361.66,
+    398.232,
+    360.931,
+    362.401,
+    362.344
+   ],
+   "median": 362.344,
+   "ci": [
+    360.931,
+    398.232
+   ],
+   "cv": 0.044129062495230596,
+   "flagged": false,
+   "attempts": 1
+  },
+  {
+   "name": "load",
+   "system": "nucleus",
+   "phase": "write",
+   "unit": "s",
+   "times": [
+    0.7151060104370117,
+    0.9654636383056641,
+    0.7564330101013184,
+    0.8194687366485596,
+    0.7554547786712646
+   ],
+   "median": 0.7564330101013184,
+   "ci": [
+    0.7151060104370117,
+    0.9654636383056641
+   ],
+   "cv": 0.12277345837180537,
+   "flagged": true,
+   "attempts": 1
+  },
+  {
+   "name": "load",
+   "system": "postgresql",
+   "phase": "write",
+   "unit": "s",
+   "times": [
+    1.3919382095336914,
+    1.485799789428711,
+    1.5202312469482422,
+    1.5025601387023926,
+    1.3846409320831299
+   ],
+   "median": 1.485799789428711,
+   "ci": [
+    1.3846409320831299,
+    1.5202312469482422
+   ],
+   "cv": 0.043909041310531666,
+   "flagged": false,
+   "attempts": 1
+  }
+ ],
+ "baseline": "postgresql",
+ "checks": {
+  "pagerank": "same",
+  "components": "same",
+  "bfs": "same",
+  "sssp": "same",
+  "communities": "no definition to check against: modularity 0.0841",
+  "triangles": "same",
+  "bfs (ANY SHORTEST)": "same",
+  "bfs (recursive query) on nucleus": "same",
+  "bfs (recursive query) on postgresql": "same"
+ },
+ "plans": {
+  "nucleus": {
+   "pagerank": {
+    "hash": "5d6db3aadd68",
+    "plan": "Project: #0\nLimit: 10\nSort: #1 DESC, #0\nProject: #1, #2\nGraph: graph_pagerank over g (1 vertex tables, 1 edge tables)\nSeq Scan on v\nProject: #0, #1\nSeq Scan on e"
+   },
+   "components": {
+    "hash": "62edd02de1aa",
+    "plan": "Aggregate: count(*), max(#0)\nProject: #1\nAggregate: count(*), group by #2\nGraph: graph_components over g (1 vertex tables, 1 edge tables)\nSeq Scan on v\nProject: #0, #1\nSeq Scan on e"
+   },
+   "bfs": {
+    "hash": "28f583f5572b",
+    "plan": "Aggregate: count(*), sum(#2), max(#2)\nGraph: graph_shortest_paths over g (1 vertex tables, 1 edge tables)\nSeq Scan on v\nProject: #0, #1\nSeq Scan on e"
+   },
+   "sssp": {
+    "hash": "98858e7bb04d",
+    "plan": "Project: #0, round(#1::numeric, 3)\nAggregate: count(*), sum(#2)\nGraph: graph_shortest_paths over g (1 vertex tables, 1 edge tables)\nSeq Scan on v\nSeq Scan on e"
+   },
+   "communities": {
+    "hash": "9fb16e302b14",
+    "plan": "Aggregate: count(DISTINCT #2)\nGraph: graph_communities over g (1 vertex tables, 1 edge tables)\nSeq Scan on v\nProject: #0, #1\nSeq Scan on e"
+   },
+   "triangles": {
+    "hash": "d31d1ed7a95d",
+    "plan": "Aggregate: sum(#2)\nGraph: graph_triangles over g (1 vertex tables, 1 edge tables)\nSeq Scan on v\nProject: #0, #1\nSeq Scan on e"
+   },
+   "bfs (ANY SHORTEST)": {
+    "hash": "21ba6a2182d1",
+    "plan": "Aggregate: count(*), sum(#0), max(#0)\nProject: #2\nHash Join (#0 = #0) or lookups up to N rows on (#1 = #0)\nSeq Scan on v\nProject: #1, #2\nHash Join (#0 = #0) on (#0 = #3)\nCTE \u0001w0\nRecursive Union Using Key (#0, #1, min(#2))\nProject: #0, #0, 0\nIndex Scan using primary key on v (id = 10625) filter: (#0 = 10625)\nProject: #0, #2, (#1 + 1)::integer\nProject: #2, #4, #1\nHash Join (#0 = #1) or lookups up to N rows on (#0 = #3)\nProject: #0, #1\nSeq Scan on e\nWorkTable Scan on \u0001w0\nIndex Scan using primary key on v (id = 10625) filter: (#0 = 10625)"
+   },
+   "bfs (recursive query)": {
+    "hash": "eb719a0ccab0",
+    "plan": "Aggregate: count(*), sum(#0), max(#0)\nProject: #1\nAggregate: min(#1), group by #0\nCTE r\nRecursive Union\nProject: 10625::bigint, 0\nValues (1 rows)\nProject: #1, (#0 + 1)::integer\nProject: #3, #1\nHash Join (#0 = #0) or lookups up to N rows on (#0 = #2)\nProject: #0, #1\nSeq Scan on e\nFilter: (#1 < 4)\nWorkTable Scan on r"
+   }
+  },
+  "postgresql": {
+   "bfs (recursive query)": {
+    "hash": "35283b2a5121",
+    "plan": "Aggregate\nCTE r\n->  Recursive Union\n->  Result\n->  Nested Loop\n->  WorkTable Scan on r r_1\nFilter: (d < 4)\n->  Index Only Scan using e_pkey on e\nIndex Cond: (src = r_1.v)\n->  HashAggregate\nGroup Key: r.v\n->  CTE Scan on r"
+   }
+  }
+ }
+}

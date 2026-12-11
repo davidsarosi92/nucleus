@@ -10340,7 +10340,7 @@ the materialized-only view is its query), `tests/definitions.rs`
 (replayed).
 
 
-### 8.51 Graph algorithms (`graph_algo`, `leiden`, §M17 GR1–GR2)
+### 8.51 Graph algorithms (`graph_algo`, `leiden`, §M17 GR1–GR4)
 
 Algorithms over a property graph (§8 `CREATE PROPERTY GRAPH`), as `FROM`
 items:
@@ -10412,12 +10412,16 @@ edges reference) and each edge table's ends as ordinary queries — the
 reader's privileges (`42501`) and row security apply, a vertex the reader
 cannot see is not in the graph — under a `Graph` plan node (`EXPLAIN`
 shows it and its inputs).  The node numbers the vertices as they are
-read, joins each edge's ends to them by their encoded values (an end
-matching no vertex, or `NULL`, leaves the edge out; parallel edges each
-count), builds a CSR both ways — about 8 bytes an edge and 24 a vertex,
+read, joins each edge's ends to them by their values — one integer
+column hashed as itself, other keys encoded (an end matching no vertex,
+or `NULL`, leaves the edge out; parallel edges each count) —, builds a CSR both ways — about 8 bytes an edge and 24 a vertex,
 in memory for the call — and runs the algorithm, its rounds on the
 statement's threads (`parallel_workers`) and under its deadline.  Nothing
-is stored: each call reads the graph as of its snapshot.
+is stored: each call reads the graph as of its snapshot.  Measured
+(`bench/graphs.py`, docs/benchmarks.md "Graphs"): on an R-MAT graph of
+955,025 edges a call's floor — reading the edges and building the CSR —
+is about 59 ms; PageRank 68 ms, components 69, BFS 63, weighted shortest
+paths 84, triangles 156, Leiden 310, every answer the definition's.
 
 Tests: `crates/testkit/slt/101_graph_algorithms.slt` (values against the
 definitions computed independently); the modules' unit tests — Afforest
@@ -10425,6 +10429,45 @@ against a union–find, paths against Floyd–Warshall, triangles,
 similarity and betweenness against brute force on random graphs, Leiden
 on cliques, planted groups (found exactly) and random graphs (each
 community connected, the same for the same seed).
+
+### 8.52 Wide-column as tables (§M17)
+
+Bigtable's and Cassandra's row — a partition key, clustering columns
+ordering the rows inside a partition, sparse columns, a write-heavy path
+and a time to live — is a table here, not a model of its own (D32):
+
+```sql
+CREATE TABLE readings (
+  sensor  text,         -- the partition key
+  day     date,         -- with it: a partition a sensor's day
+  at      timestamptz,  -- the clustering column
+  attrs   json,         -- the sparse columns
+  expires timestamptz,
+  PRIMARY KEY (sensor, day, at)
+) WITH (engine = lsm);  -- the LSM tree's write path (§4.6)
+ALTER TABLE readings SET EXPIRY (expires);  -- the TTL (§8.28)
+
+-- A partition's newest rows: one range of the key.
+SELECT at, attrs->>'temp' AS temp
+FROM readings
+WHERE sensor = 's1' AND day = DATE '2026-12-11'
+ORDER BY at DESC
+LIMIT 10;
+```
+
+The primary key is the row's place in the ordered store, so a
+partition's rows are adjacent and a range of it is a scan of the key.
+Not yet: the clustering order taken from that scan — the plan reads the
+partition's range and sorts it (a top-k sort under `LIMIT`), forwards or
+backwards (gh #44: an `ORDER BY` of the key's next columns after
+equalities on its prefix, and a backward scan for `DESC`).  A sparse column is a `JSON` member or a
+nullable column (a `NULL` costs a bit, in rows and in columns); the LSM
+engine takes writes as Cassandra's memtable and SSTables do; the expiry
+deletes rows whose time has passed.  What wide-column stores do not
+have comes with it: secondary indexes, joins, transactions across
+partitions.  A CQL wire module would be compatibility (principle 11),
+not taken unless asked.  Tests: `slt/102_wide_column.slt` (the example:
+its answers, its plan a range of the key).
 
 ## 9. Server (`nucleus-server`)
 
@@ -12690,10 +12733,12 @@ layout, for any static host (8 MB, nearly all the engine).
 query, every step of the tour through its button — in
 `driver-tests.sh js-wasm`.
 
-**The tutorial** (`docs/tutorial.sql`, §M14.17 E5): a guided tour of 14
+**The tutorial** (`docs/tutorial.sql`, §M14.17 E5): a guided tour of 15
 steps — a table and its constraints, rows from `generate_series`, joins
 and aggregates, `EXPLAIN ANALYZE`, `ANALYZE QUERY`'s findings, the index
-they ask for and the plan again, JSON, vectors and hnsw, text search,
+they ask for and the plan again, JSON, vectors and hnsw, text search, a
+property graph (GraphRAG: the nearest note by its vector, the notes
+linked to it by `MATCH`; PageRank, §M17 GR4),
 a transaction, time travel, a branch, the catalog.  A step is a line
 `-- ## Title`, its text in the comment lines after it (`--` alone between
 paragraphs) and then its SQL; the file also runs whole (`nucleus sql

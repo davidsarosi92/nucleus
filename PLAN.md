@@ -312,7 +312,7 @@ are marked ✅.
 | | M16.6 | Live queries: subscriptions to query results | ✅ (2026-11-28) S1 a watch of the ranges a commit wrote, S2 `SUBSCRIBE` / `CHANGES … WAIT` / `UNSUBSCRIBE` (Materialize's `(ts, diff, row…)`), S3 every driver's `subscribe`, S4 rows applied for one table's rows and runs shared (Hasura's multiplexing), S5 a killed server, `examples/live`, benchmarks. Next: the D19/D20 modules; §M16.7 on the user's word |
 | | M16.6b | Front ends for the web and for services (D19, D20): `ncp` over WebSocket and HTTP, GraphQL, REST, gRPC | ✅ (2026-11-30) W1 `ncp` over WebSocket, W2 over HTTP, G1–G3 GraphQL queries, mutations, subscriptions, R1 REST in PostgREST's forms, R2 REST changes as server-sent events, P1 gRPC `nucleus.v1.Nucleus` over an HTTP/2 of its own, P2 gRPC per table (column numbers, server reflection, `nucleus codegen proto`); 2026-12-02 MCP over HTTP at `/mcp` (D19) and a connection's session kept between requests (gh #28) |
 | | M16.7 | Sync: embedded databases on devices kept in sync with a server, offline first | ✅ (2026-12-02) Y1 the server's shapes (`SYNC $1`), Y2 a device's writes exactly once with their rows, Y3 the rules (server wins, last writer by hybrid logical clocks, a merge function), Y4 the device (`SYNC SHAPE`, `SYNC REQUEST`, `SYNC APPLY`, the outbox), Y5 convergence under lost messages and crashes (1,500 runs), measured, Y6 every driver's `sync`, `examples/sync`. Android's size budget grown to 12 MiB (its engine 11.57 MB). Next: §M17.5 on the user's word |
-| | M17 | Further models: time series (buckets, gap filling, `ASOF JOIN`, partitions by time and retention, continuous aggregates, ALP), graph algorithms, PGQ completed; wide-column as tables | ◐ study written (2026-12-11, D32); steps TS1–TS7, GR1–GR4 |
+| | M17 | Further models: time series (buckets, gap filling, `ASOF JOIN`, partitions by time and retention, continuous aggregates, ALP), graph algorithms, PGQ completed; wide-column as tables | ✅ 2026-12-11 (D32): TS1–TS7 (`time_bucket` and gap filling, `ASOF JOIN`, time partitions and retention, continuous aggregates, ALP / ALP-RD, TSBS measured), GR1–GR4 (graph functions on a CSR per call, Leiden, PGQ path modes and searches, Graphalytics-shaped bench), wide-column as tables (DOCS §8.52) |
 | | M17.5 | Read replicas, failover, cluster management | ✅ (2026-12-04) study and D25 (logical: the WAL decoded into commits, applied at the same timestamps); steps R1–R7; R1 ✅ the decoder, slots and where a replica starts; R2 ✅ the replica server; R3 ✅ synchronous replication, commit tokens; R4a ✅ epochs and `nucleus promote`; R4b ✅ failover slots; R4c ✅ automatic failover (witness, leases, elections); R4d ✅ replicas follow whichever member serves, a failover under load; R5 ✅ clients of a cluster in every driver; R6 ✅ (2026-12-03) management: metrics, the slots' cap, `nucleus cluster status`, health checks for load balancers, alert rules, timeouts, TLS between members; R7 ✅ (2026-12-03) chaos tests (two safety bugs found and fixed), `--rejoin`, the lease's end in the engine, a replica's sync per batch (a synchronous commit 2.28 → 0.32 ms); every branch followed; the vote by (epoch, commit); the *Done when* checked with real processes killed under synchronous load. Next: §F3, §M18 |
 | **F3 — Distributed** | M18 | Range partitioning (still single-node) | ✅ (2026-12-04) study and D26 (logical ranges, descriptors as keys, a ranged KV beside the local one); steps S1–S5; S1 ✅ descriptors, the router, splits and merges, the SQL scripts through changing ranges; S2 ✅ units and forced boundaries (`KeyLayout`), `SPLIT AT` / `UNSPLIT`, `nc_catalog.ranges`, `nucleus server --ranges`, crashes at every point; S3 ✅ sizes estimated from the store's indexes, splits (tables first) and merges by size in the background (`--range-split`, `--range-check`); S4 ✅ load splits, `k` parts at once by chains-on-chains (`--range-load`); S5 ✅ the router's cost measured and cut to the noise on one range (a thread's view checked by the store's epoch, a branch-free search, striped counts), TPC-H with `--ranges` 1.004× |
 | | M19 | Per-range Raft replication | ✅ (2026-12-04) study and D27 (Raft per range, a pure state machine, a deterministic simulator of nodes, a linearizability checker); steps R1–R5; R1 ✅ the protocol (pre-vote, CheckQuorum) and the simulator, 1,000 seeds of faults; R2 ✅ a node's groups in one log (one write and one sync a round), snapshots, nodes on simulated disks crashing at any operation; R3 ✅ joint consensus and learners, voters replaced under faults; R4 ✅ ReadIndex, leases, client sessions, a linearizable KV checked over 1,000 seeds; R5a ✅ many groups on a node (one log, packets, quiescence); R5b ✅ ranges split and merged as log commands, 5,000 seeds; R5c ✅ measured (split 7 ms, merge 27 ms); R6a ✅ the groups on §M18's ranges in the storage engine (log and store reconciled, the store checked), R6b ✅ merges with the keys in place, fresh snapshots; R6c ✅ closed — a transport stays §M20's |
@@ -16453,7 +16453,7 @@ only rows its policies allow.
       `build-native.sh` checks: grown to 12 MiB on the user's word
       (2026-12-02, §M14.23 step 3).
 
-### §M17 — Further models: time series and graphs ◐ (study 2026-12-11, D32)
+### §M17 — Further models: time series and graphs ✅ (2026-12-11, D32)
 
 Decided later until 2026-12-11: wide-column, time series, graph (vectors
 are §M14.12).  All follow the same pattern: a mapping onto the ordered KV
@@ -16843,6 +16843,44 @@ slt cases from them.  Not taken: `SHORTEST k` / `ANY k` over unbounded
 walks (finite, but the k shortest walks need Eppstein-style search, not
 one recursive query; a bound or a mode serves meanwhile), modes on paths
 of fixed edges, `SHORTEST k GROUP`.
+
+**GR4 — measured ✅ (2026-12-11).**  `bench/graphs.py` (in
+`bench/all.sh` as `graphs`): Graph500's Kronecker (R-MAT) generator from
+its specification (quadrants 0.57 / 0.19 / 0.19 / 0.05, 16 edges a vertex
+drawn, the vertices permuted), made simple and directed as LDBC
+Graphalytics' graphs are, weights in (0, 1]; scale 16 = 65,536 vertices,
+955,025 edges.  PageRank, components, BFS, SSSP (Graphalytics' kernels),
+Leiden in place of label propagation, triangles; answers checked against
+the definitions computed in plain Python (all the same); BFS also as a
+recursive query on nucleus and PostgreSQL and as `ANY SHORTEST`.  The
+first run showed every algorithm at ~180 ms — the floor of reading the
+edges, not the algorithms (`SELECT sum(src), sum(dst) FROM e`: 7 ms):
+the vertex lookup encoded each end's key into a fresh `Vec<u8>` and
+hashed it with SipHash.  One integer column now goes to a `FastMap` of
+`i64` (other keys as before): the floor 168 → 59 ms (a profile then
+spreads it over the scan's decoding, a row's allocation, the lookup and
+the CSR's counting sort — nothing standing out).  Results: PageRank 68
+ms, components 69, BFS 63, SSSP 84, triangles 156, Leiden 310 (18,776
+communities, modularity 0.0841 — an independent Python Louvain written
+for the check: 18,777, 0.0837; R-MAT graphs have little community
+structure); BFS through the CSR 5.4× faster than `ANY SHORTEST` and 5.7×
+than PostgreSQL's recursive query; nucleus's recursive query 1.31×
+PostgreSQL's (gh #45).  Verdict on the open question (a cached CSR per
+graph and snapshot, or Kùzu's disk CSR): not yet — 59 ms for a million
+edges per call is below what an analytical call costs elsewhere; caching
+is the next step when a workload calls often on large graphs.  The
+tutorial has a GraphRAG step (the nearest note by its vector, the notes
+linked to it by `MATCH … ACYCLIC`, PageRank).  Not taken: NetworkX,
+igraph and DuckPGQ as further columns (not installed here).
+
+**Wide-column ✅ (2026-12-11).**  DOCS §8.52: a table keyed by (partition,
+clustering), sparse columns in `JSON`, `engine = lsm`, an expiry —
+`slt/102_wide_column.slt`.  Found: the clustering order is not taken from
+the key's range (a `Sort` after equalities on the key's prefix; `DESC`
+never reads backwards) — gh #44, with the performance issues at the end
+of F3.
+
+**§M17 ✅ (2026-12-11)**: TS1–TS7, GR1–GR4, wide-column.
 
 ### §M17.5 — Read replicas, failover, management ✅
 
