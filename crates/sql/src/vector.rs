@@ -2973,6 +2973,67 @@ fn chain<'p>(
     }
 }
 
+/// A scan's key ranges read in turn (`part IN (…)`, gh #42): each
+/// range's batches begun as the one before ends.
+struct InTurn<'a> {
+    storage: std::sync::Arc<dyn crate::storage::TableStorage>,
+    /// The scan, its range the next's to be set.
+    scan: crate::storage::Scan<'a>,
+    current: Box<dyn crate::storage::BatchSource + 'a>,
+    more: std::vec::IntoIter<KeyRange>,
+}
+
+impl<'a> InTurn<'a> {
+    /// The next range's batches; `false` past the last.
+    fn advance(&mut self) -> Result<bool> {
+        let Some((start, end, _)) = self.more.next() else {
+            return Ok(false);
+        };
+        let s = &self.scan;
+        self.current = self.storage.batches(crate::storage::Scan {
+            txn: s.txn,
+            table: s.table,
+            start,
+            end,
+            wanted: s.wanted,
+            validated: s.validated,
+            bounds: s.bounds.clone(),
+            dicts: s.dicts.clone(),
+            fragment: s.fragment.clone(),
+        })?;
+        Ok(true)
+    }
+}
+
+impl crate::storage::BatchSource for InTurn<'_> {
+    fn next_batch(&mut self, max: usize) -> Result<Option<Batch>> {
+        loop {
+            if let Some(b) = self.current.next_batch(max)? {
+                return Ok(Some(b));
+            }
+            if !self.advance()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn next_batch_tested(
+        &mut self,
+        max: usize,
+        first: &[bool],
+        test: &mut dyn FnMut(&Batch) -> Result<Sel>,
+    ) -> Result<Option<(Batch, usize, bool)>> {
+        loop {
+            if let Some(b) = self.current.next_batch_tested(max, first, test)? {
+                return Ok(Some(b));
+            }
+            if !self.advance()? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
 /// The column ranges the filters right above a scan imply (before any
 /// projection): conjuncts `column op constant`.
 fn scan_bounds(steps: &[(Step, &Plan)], ctx: &Ctx) -> Vec<crate::storage::ColumnBound> {
@@ -3091,9 +3152,16 @@ impl<'a> Pipeline<'a> {
             }
             _ => None,
         };
-        let range = match range {
-            Some(r) => Some(r),
-            None => crate::exec::key_range(table, access, &cx.env(&[]))?,
+        // Several ranges (`part IN (…)`, gh #42): read in turn.
+        let (range, more) = match range {
+            Some(r) => (Some(r), Vec::new()),
+            None => match crate::exec::key_ranges(table, access, &cx.env(&[]))? {
+                None => (None, Vec::new()),
+                Some((mut rs, _)) => {
+                    let more = rs.split_off(rs.len().min(1));
+                    (rs.pop(), more)
+                }
+            },
         };
         // The filters on the scan's own columns (those before the first
         // step that changes its rows), for a store that runs them where
@@ -3121,7 +3189,8 @@ impl<'a> Pipeline<'a> {
         let source = match range {
             None => None,
             Some((start, end, _)) => {
-                Some(crate::storage::of(table)?.batches(crate::storage::Scan {
+                let storage = crate::storage::of(table)?;
+                let scan = crate::storage::Scan {
                     txn: ctx.txn,
                     table,
                     start,
@@ -3131,7 +3200,26 @@ impl<'a> Pipeline<'a> {
                     bounds: scan_bounds(&steps, ctx),
                     dicts: dict.as_ref().map(DictFilter::columns).unwrap_or_default(),
                     fragment,
-                })?)
+                };
+                if more.is_empty() {
+                    Some(storage.batches(scan)?)
+                } else {
+                    let first = storage.batches(crate::storage::Scan {
+                        start: scan.start.clone(),
+                        end: scan.end.clone(),
+                        bounds: scan.bounds.clone(),
+                        dicts: scan.dicts.clone(),
+                        fragment: scan.fragment.clone(),
+                        ..scan
+                    })?;
+                    Some(Box::new(InTurn {
+                        storage,
+                        scan,
+                        current: first,
+                        more: more.into_iter(),
+                    })
+                        as Box<dyn crate::storage::BatchSource + 'a>)
+                }
             }
         };
         if let Some(p) = ctx.profile {
@@ -4405,7 +4493,8 @@ impl<'a> Morsels<'a> {
         let Plan::Scan { table, access, .. } = scan else {
             unreachable!("a chain ends in a scan")
         };
-        if one_key(table, access) {
+        // One key, or several ranges (`part IN (…)`): read in turn.
+        if one_key(table, access) || matches!(access, Access::Key { any, .. } if !any.is_empty()) {
             return Ok(None);
         }
         let mut all: Vec<&Expr> = exprs.to_vec();

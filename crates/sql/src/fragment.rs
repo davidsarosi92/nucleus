@@ -1058,6 +1058,10 @@ pub(crate) fn aggregate<'a>(
         outer: None,
         ctx,
     };
+    // (Several ranges, `part IN (…)`: run here, in turn.)
+    if matches!(access, crate::plan::Access::Key { any, .. } if !any.is_empty()) {
+        return Ok(None);
+    }
     let Some((start, end, None)) = crate::exec::key_range(table, access, &env)? else {
         return Ok(None);
     };

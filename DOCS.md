@@ -4647,7 +4647,12 @@ scan's morsels in key order —, through filters and projections, so an
 `ORDER BY` of a prefix of the key, ascending, is that order (the key is
 never `NULL`; ties, in a stable sort, keep the input's order — the
 key's — too; past the whole key, further keys change nothing), for keys
-of kinds whose encoding orders as `ORDER BY` does.  `ORDER BY id LIMIT
+of kinds whose encoding orders as `ORDER BY` does.  A key column the
+scan's range pins by an equality of its prefix has one value in every row
+it reads: an `ORDER BY` of it is passed over, in either direction, and
+the order goes on past it, through projections that leave it out too
+(`ORDER BY at` after `sensor = 's1' AND day = …` on the key `(sensor,
+day, at)`, gh #44; a range of `IN (…)` values pins nothing).  `ORDER BY id LIMIT
 10` then reads ten rows.  A projection left giving its input's rows as
 they are is dropped (`optimizer::same_rows`).
 An **index nested loop** (`JoinAlgo::Lookup`, `EXPLAIN`: `Index Nested
@@ -4738,7 +4743,12 @@ branch of an `OR` has taken out of it first (`(a AND b) OR (a AND c)` is
 `a AND (b OR c)`; not volatile calls or subqueries), so a join condition
 repeated in each branch joins —, hash joins on equality conjuncts,
 access paths: primary key or index with an equality prefix and a range on
-the next column; the filter always stays, so an access path only narrows.
+the next column — or, on the column after the prefix, `IN (…)` of up to
+1,024 constants (gh #42): a range a value, read in the key's order (a
+value twice, or `NULL`, read once or not at all; one value is an
+equality), the range on the column after it kept in each
+(`Access::Key::any`, `exec::key_ranges`; PostgreSQL's `= ANY` with an
+index descent a value) —; the filter always stays, so an access path only narrows.
 A condition whose correlated subquery reads this row's columns goes only
 where they all are, and moving it (a join side, a reordered join, through
 a projection) rewrites the subquery's references with it.  A scan
@@ -5362,7 +5372,13 @@ rows, else from a uniform sample of 30 000 (reservoir sampling by Li's
 Algorithm L — the gap to the next row taken drawn at once, about
 k·(1 + ln(N/k)) draws for N rows rather than one each, from SplitMix64
 seeded once from `Kv::random_bytes`: lineitem's `ANALYZE` 11.5 → 5.5 s;
-NULLs scaled, distinct values by PostgreSQL's Duj1 estimator); the row
+NULLs scaled, distinct values by PostgreSQL's Duj1 estimator) — and its
+`correlation` (gh #43, statistics version 3): how the values' order
+follows the rows' as the storage keeps them, from −1 through 0 to 1, the
+sample's rows taken in the order they were offered (a parallel sample's
+parts in key order) and each value's rank set against its position
+(Pearson's coefficient of the ranks, ties ranked by position: PostgreSQL's
+`pg_stats.correlation`, as `compute_scalar_stats` makes it); the row
 count is exact.  The storage samples (`TableStorage::sample`, offered
 rows through `stats::Sample`, which builds a row only when it takes it):
 a row table reads every entry but decodes only the rows taken, a column
@@ -5393,7 +5409,16 @@ comparisons 0.33, the rest 0.5).  A condition an index method serves is
 asked of the method first (`index_method::selectivity`, §8.12): the text
 index tells `@@`'s share from its words' document counts (§8.19), where
 the sample would analyze each kept row's text at every planning.  For analyzed tables the access path is the cheapest of a
-full scan and every index (a secondary index pays a row fetch per row),
+full scan and every index: a scan of the table or of a range of its
+primary key runs on the statement's workers (measured 5.9 times faster on
+10, `scan_speedup`), a secondary index fetches its rows on one, each 12
+times a scanned row (1.29 against 0.109 µs, `SECONDARY_FETCH`; gh #42); a
+column table scans a row for a quarter (`COLUMN_SCAN`), fetches one by an
+index for 30 (3.1 µs, `COLUMN_FETCH`), and its full scan reads only the
+segments the scan's bounds on a column cannot rule out — the bounds'
+share of the rows where the column's order follows the rows' (its
+`correlation` ±1), all of them where it does not (0; `column_scan`, gh
+#43),
 `EXPLAIN` shows `rows=`, and chains of up to 8 inner joins are reordered by
 dynamic programming (no cross products unless nothing connects; the
 smaller input becomes the hash build side; a projection restores the

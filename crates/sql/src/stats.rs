@@ -42,7 +42,7 @@ use crate::vector::Vector;
 /// Rows assumed for a table never analyzed.
 pub const DEFAULT_ROWS: f64 = 1000.0;
 const BUCKETS: usize = 16;
-const STATS_VERSION: u8 = 2;
+const STATS_VERSION: u8 = 3;
 /// Columns a group of statistics holds at most (as PostgreSQL's).
 pub const GROUP_COLUMNS: usize = 8;
 
@@ -55,6 +55,14 @@ pub struct ColumnStats {
     pub distinct: u64,
     /// Histogram boundaries, ascending (first = minimum, last = maximum).
     pub bounds: Vec<Value>,
+    /// How the values' order follows the rows' as the storage keeps them
+    /// (key order), from −1 (reversed) through 0 (none) to 1 (the same):
+    /// the sample's values ranked against its rows' positions (Pearson's
+    /// coefficient of the ranks), as PostgreSQL's `pg_stats.correlation`.
+    /// A column table's segments hold runs of rows: the nearer ±1, the
+    /// more of them a range on the column rules out by their bounds (gh
+    /// #43).  0 before version 3.
+    pub correlation: f64,
 }
 
 /// The distinct combinations of some columns' values (NULL counted as a
@@ -118,6 +126,9 @@ impl TableStats {
                 .u32(d.to as u32)
                 .u64(d.degree.to_bits());
         }
+        for c in &self.columns {
+            w.u64(c.correlation.to_bits());
+        }
         w.0
     }
 
@@ -139,6 +150,7 @@ impl TableStats {
                 nulls,
                 distinct,
                 bounds,
+                correlation: 0.0,
             });
         }
         let (mut groups, mut dependencies) = (Vec::new(), Vec::new());
@@ -158,6 +170,11 @@ impl TableStats {
                     to: r.u32()? as usize,
                     degree: f64::from_bits(r.u64()?),
                 });
+            }
+        }
+        if version >= 3 {
+            for c in &mut columns {
+                c.correlation = f64::from_bits(r.u64()?);
             }
         }
         Ok(Self {
@@ -264,7 +281,7 @@ pub fn analyze_table(txn: &mut dyn KvTxn, table: &Table) -> Result<TableStats> {
     let (rows, total) = {
         let sample = sample_table(&*txn, table, seed)?;
         let total = sample.seen();
-        (sample.into_rows(), total)
+        (sample.into_ordered_rows(), total)
     };
     let scale = |n: u64| -> u64 {
         if rows.is_empty() {
@@ -279,6 +296,7 @@ pub fn analyze_table(txn: &mut dyn KvTxn, table: &Table) -> Result<TableStats> {
             .map(|r| r[c].clone())
             .filter(|v| !v.is_null())
             .collect();
+        let correlation = correlation(&vals);
         let nulls = scale((rows.len() - vals.len()) as u64);
         let mut counts: HashMap<Value, u64> = HashMap::new();
         for v in &vals {
@@ -303,6 +321,7 @@ pub fn analyze_table(txn: &mut dyn KvTxn, table: &Table) -> Result<TableStats> {
             nulls,
             distinct,
             bounds,
+            correlation,
         }
     };
     // Each column's on its own: on the statement's workers, a run of
@@ -347,7 +366,8 @@ pub fn analyze_table(txn: &mut dyn KvTxn, table: &Table) -> Result<TableStats> {
 /// not N (PLAN.md §M14.20 W3b).
 pub struct Sample {
     reservoir: crate::sample::Reservoir,
-    rows: Vec<crate::types::Row>,
+    /// The rows taken, each with its position among those offered.
+    rows: Vec<(u64, crate::types::Row)>,
     seen: u64,
 }
 
@@ -366,10 +386,11 @@ impl Sample {
     pub fn offer(&mut self, row: impl FnOnce() -> Result<crate::types::Row>) -> Result<()> {
         crate::budget::charge_scan()?;
         self.seen += 1;
+        let at = self.seen - 1;
         if self.rows.len() < self.reservoir.size() {
-            self.rows.push(row()?);
+            self.rows.push((at, row()?));
         } else if let Some(slot) = self.reservoir.offer(self.seen) {
-            self.rows[slot] = row()?;
+            self.rows[slot] = (at, row()?);
         }
         Ok(())
     }
@@ -390,7 +411,13 @@ impl Sample {
 
     /// The rows taken.
     pub fn into_rows(self) -> Vec<crate::types::Row> {
-        self.rows
+        self.rows.into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// The rows taken in the order they were offered (the storage's).
+    fn into_ordered_rows(mut self) -> Vec<crate::types::Row> {
+        self.rows.sort_unstable_by_key(|(at, _)| *at);
+        self.rows.into_iter().map(|(_, r)| r).collect()
     }
 
     /// Samples of parts of a stream as one sample of the whole
@@ -399,17 +426,48 @@ impl Sample {
     /// thousands of rows' values freed: most of the merge's time).
     fn merged(size: usize, parts: Vec<Sample>, seed: u64) -> Sample {
         let seen = parts.iter().map(|p| p.seen).sum();
-        let (rows, rest) = crate::sample::merge_uniform_many(
-            size,
-            parts.into_iter().map(|p| (p.rows, p.seen)).collect(),
-            seed,
-        );
+        // (The parts in key order: a row's position past the parts before.)
+        let mut before = 0;
+        let parts = parts
+            .into_iter()
+            .map(|p| {
+                let rows = p.rows.into_iter().map(|(at, r)| (before + at, r)).collect();
+                before += p.seen;
+                (rows, p.seen)
+            })
+            .collect();
+        let (rows, rest) = crate::sample::merge_uniform_many(size, parts, seed);
         std::thread::spawn(move || drop(rest));
         let mut out = Sample::new(size, seed);
         out.rows = rows;
         out.seen = seen;
         out
     }
+}
+
+/// How the order of `vals` (in the rows' order) follows their values'
+/// ([`ColumnStats::correlation`]): Pearson's coefficient of each value's
+/// rank among them against its position, ties ranked in position order
+/// (as PostgreSQL's `compute_scalar_stats` does).  0 for fewer than two.
+fn correlation(vals: &[Value]) -> f64 {
+    let n = vals.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    // (Stable: equal values keep their positions' order.)
+    order.sort_by(|&a, &b| vals[a].sort_cmp(&vals[b]));
+    // Σ x·y over (rank x, position y); both run over 0..n, so their means
+    // and variances are the same: r = (Σxy/n − m²) / (Σx²/n − m²).
+    let xy: f64 = order
+        .iter()
+        .enumerate()
+        .map(|(rank, &at)| rank as f64 * at as f64)
+        .sum();
+    let n = n as f64;
+    let mean = (n - 1.0) / 2.0;
+    let var = (n * n - 1.0) / 12.0;
+    ((xy / n - mean * mean) / var).clamp(-1.0, 1.0)
 }
 
 /// The distinct values among `n` sampled, from how often each was seen:

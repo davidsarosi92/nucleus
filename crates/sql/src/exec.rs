@@ -1168,7 +1168,8 @@ fn key_bound(v: Value, t: DataType) -> Option<Value> {
     })
 }
 
-/// The KV key range an access path reads: `(start, end, index)`.
+/// The KV key range an access path reads: `(start, end, index)` — over
+/// all of them where it reads several (`part IN (…)`, [`key_ranges`]).
 pub(crate) fn key_range(
     table: &Table,
     access: &Access,
@@ -1177,19 +1178,46 @@ pub(crate) fn key_range(
     Ok(key_range_exact(table, access, e)?.map(|(r, _)| r))
 }
 
+/// A key range: `(start, end, index)`.
+pub(crate) type KeyRange = (Vec<u8>, Option<Vec<u8>>, Option<usize>);
+
 /// [`key_range`], and whether it is exactly its conditions' — every value
 /// a key part's own type, or converted exactly, none `NULL`.  Where it is
 /// not, the conditions it would apply exactly ([`Access::rest`]) are
-/// checked on its rows after all.
-#[allow(clippy::type_complexity)]
+/// checked on its rows after all.  Several ranges (`part IN (…)`) give
+/// the one from the first's start to the last's end.
 pub(crate) fn key_range_exact(
     table: &Table,
     access: &Access,
     e: &Env,
-) -> Result<Option<((Vec<u8>, Option<Vec<u8>>, Option<usize>), bool)>> {
+) -> Result<Option<(KeyRange, bool)>> {
+    let Some((ranges, exact)) = key_ranges(table, access, e)? else {
+        return Ok(None);
+    };
+    let mut it = ranges.into_iter();
+    let Some((start, mut end, index)) = it.next() else {
+        return Ok(None);
+    };
+    for (_, e, _) in it {
+        // Each starts past the one before: the last ends farthest.
+        end = e;
+    }
+    Ok(Some(((start, end, index), exact)))
+}
+
+/// The KV key ranges an access path reads, in key order — one, or a value
+/// of `part IN (…)` each (gh #42), the same key range read once — and
+/// whether they are exactly its conditions' ([`key_range_exact`]).
+/// `None`: it reads nothing (`col = NULL`).
+pub(crate) fn key_ranges(
+    table: &Table,
+    access: &Access,
+    e: &Env,
+) -> Result<Option<(Vec<KeyRange>, bool)>> {
     let Access::Key {
         index,
         prefix,
+        any,
         lower,
         upper,
         ..
@@ -1197,7 +1225,7 @@ pub(crate) fn key_range_exact(
     else {
         let p = table.index_prefix(0);
         let end = prefix_end(&p);
-        return Ok(Some(((p, end, None), true)));
+        return Ok(Some((vec![(p, end, None)], true)));
     };
     let columns: &[usize] = match index {
         None => &table.primary_key,
@@ -1212,58 +1240,85 @@ pub(crate) fn key_range_exact(
         })
     };
     let coerce = |v: Value, pos: usize| key_bound(v, ty(pos)?);
-    let mut usable = true;
     for (pos, p) in prefix.iter().enumerate() {
         let v = p.eval(e)?;
         if v.is_null() {
             return Ok(None); // `col = NULL` matches nothing
         }
         let Some(v) = coerce(v, pos) else {
-            usable = false;
-            break;
+            let end = prefix_end(&key);
+            return Ok(Some((vec![(key, end, *index)], false)));
         };
         encode_key_value(&mut key, &v);
     }
-    let base_end = prefix_end(&key);
-    if !usable {
-        return Ok(Some(((key.clone(), base_end, *index), false)));
-    }
-    let pos = prefix.len();
-    let exact = std::cell::Cell::new(true);
-    let bound_key = |b: &Expr| -> Result<Option<Vec<u8>>> {
-        let v = b.eval(e)?;
-        let Some(v) = coerce(v, pos).filter(|v| !v.is_null()) else {
-            exact.set(false);
-            return Ok(None);
-        };
-        let mut k = key.clone();
-        encode_key_value(&mut k, &v);
-        Ok(Some(k))
-    };
-    let start = match lower {
-        // Below a bound only: past the part's `NULL`s (its key `0x00`
-        // sorts first), which pass no comparison — the range is then the
-        // condition's exactly ([`Access::rest`]).
-        Bound::Unbounded if !matches!(upper, Bound::Unbounded) => {
+    // The keys the bounds go under: the prefix's, or one a value of `any`.
+    let mut bases = Vec::new();
+    if any.is_empty() {
+        bases.push(key);
+    } else {
+        let pos = prefix.len();
+        for x in any {
+            let v = x.eval(e)?;
+            if v.is_null() {
+                continue; // matches nothing
+            }
+            let Some(v) = coerce(v, pos) else {
+                // A value its part does not hold exactly: the prefix's
+                // range, the condition checked on its rows.
+                let end = prefix_end(&key);
+                return Ok(Some((vec![(key, end, *index)], false)));
+            };
             let mut k = key.clone();
-            k.push(0x01);
-            k
+            encode_key_value(&mut k, &v);
+            bases.push(k);
         }
-        Bound::Unbounded => key.clone(),
-        Bound::Included(b) => bound_key(b)?.unwrap_or_else(|| key.clone()),
-        Bound::Excluded(b) => {
-            bound_key(b)?.map_or_else(|| key.clone(), |k| prefix_end(&k).unwrap_or(k))
+        bases.sort_unstable();
+        bases.dedup();
+        if bases.is_empty() {
+            return Ok(None);
         }
-    };
-    let end = match upper {
-        Bound::Unbounded => base_end,
-        Bound::Included(b) => match bound_key(b)? {
-            Some(k) => prefix_end(&k),
-            None => base_end,
-        },
-        Bound::Excluded(b) => bound_key(b)?.or(base_end),
-    };
-    Ok(Some(((start, end, *index), exact.get())))
+    }
+    let pos = prefix.len() + usize::from(!any.is_empty());
+    let exact = std::cell::Cell::new(true);
+    let mut out = Vec::with_capacity(bases.len());
+    for key in bases {
+        let base_end = prefix_end(&key);
+        let bound_key = |b: &Expr| -> Result<Option<Vec<u8>>> {
+            let v = b.eval(e)?;
+            let Some(v) = coerce(v, pos).filter(|v| !v.is_null()) else {
+                exact.set(false);
+                return Ok(None);
+            };
+            let mut k = key.clone();
+            encode_key_value(&mut k, &v);
+            Ok(Some(k))
+        };
+        let start = match lower {
+            // Below a bound only: past the part's `NULL`s (its key `0x00`
+            // sorts first), which pass no comparison — the range is then
+            // the condition's exactly ([`Access::rest`]).
+            Bound::Unbounded if !matches!(upper, Bound::Unbounded) => {
+                let mut k = key.clone();
+                k.push(0x01);
+                k
+            }
+            Bound::Unbounded => key.clone(),
+            Bound::Included(b) => bound_key(b)?.unwrap_or_else(|| key.clone()),
+            Bound::Excluded(b) => {
+                bound_key(b)?.map_or_else(|| key.clone(), |k| prefix_end(&k).unwrap_or(k))
+            }
+        };
+        let end = match upper {
+            Bound::Unbounded => base_end,
+            Bound::Included(b) => match bound_key(b)? {
+                Some(k) => prefix_end(&k),
+                None => base_end,
+            },
+            Bound::Excluded(b) => bound_key(b)?.or(base_end),
+        };
+        out.push((start, end, *index));
+    }
+    Ok(Some((out, exact.get())))
 }
 
 /// The access path a scan through an index method reads where the index
@@ -1620,14 +1675,9 @@ fn among(
         }
         return Ok(Some(pks));
     }
-    let Some((start, end, Some(_))) = key_range(table, w, &env(&[], ctx, outer))? else {
+    let Some((ranges, _)) = key_ranges(table, w, &env(&[], ctx, outer))? else {
         return Ok(Some(pks));
     };
-    let end = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-    let mut entries = Entries::new(ctx, Bound::Included(&start), end)?;
-    // Only the values (the primary keys) are read: the keys left escaped,
-    // a leaf at a time even over a load's intents not yet vacuumed.
-    entries.escaped_keys();
     // Entries the early conditions drop are read too, up to sixteen times
     // the rows searched among (an entry read is a twentieth of a distance).
     let width = if early.is_empty() {
@@ -1637,19 +1687,30 @@ fn among(
     };
     let mut row = vec![Value::Null; width];
     let mut read = 0u64;
-    while let Some((_, pk)) = entries.next()? {
-        read += 1;
-        if !early.is_empty() && !early_passes(table, pk, early, &mut row, ctx, outer) {
-            if read > 16 * (most as u64 + 1) {
+    for (start, end, index) in ranges {
+        if index.is_none() {
+            return Ok(Some(pks));
+        }
+        let end = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut entries = Entries::new(ctx, Bound::Included(&start), end)?;
+        // Only the values (the primary keys) are read: the keys left
+        // escaped, a leaf at a time even over a load's intents not yet
+        // vacuumed.
+        entries.escaped_keys();
+        while let Some((_, pk)) = entries.next()? {
+            read += 1;
+            if !early.is_empty() && !early_passes(table, pk, early, &mut row, ctx, outer) {
+                if read > 16 * (most as u64 + 1) {
+                    crate::budget::charge_scans(read)?;
+                    return Ok(None);
+                }
+                continue;
+            }
+            pks.push(pk);
+            if pks.len() > most {
                 crate::budget::charge_scans(read)?;
                 return Ok(None);
             }
-            continue;
-        }
-        pks.push(pk);
-        if pks.len() > most {
-            crate::budget::charge_scans(read)?;
-            return Ok(None);
         }
     }
     crate::budget::charge_scans(read)?;
@@ -1736,10 +1797,10 @@ fn scan_where<'a>(
     filter: Option<&Expr>,
     keys: &[(usize, std::sync::Arc<crate::keyfilter::KeyFilter>)],
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
-    let Some((start, end, index)) = key_range(table, access, &env(&[], ctx, outer))? else {
+    let Some((ranges, _)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
         return Ok(Box::new(std::iter::empty()));
     };
-    let fragment = if index.is_none() && ctx.txn.takes_fragments() {
+    let fragment = if ranges.first().is_some_and(|r| r.2.is_none()) && ctx.txn.takes_fragments() {
         crate::fragment::of(
             table,
             wanted,
@@ -1751,7 +1812,42 @@ fn scan_where<'a>(
     } else {
         None
     };
-    scan_range_where(table, start, end, index, ctx, wanted, fragment)
+    in_turn(ranges, move |(start, end, index)| {
+        scan_range_where(table, start, end, index, ctx, wanted, fragment.clone())
+    })
+}
+
+/// The rows of `ranges` in turn, each range's scan begun as the one
+/// before ends.
+fn in_turn<'a, T: 'a>(
+    ranges: Vec<KeyRange>,
+    scan: impl Fn(KeyRange) -> Result<Box<dyn Iterator<Item = Result<T>> + 'a>> + 'a,
+) -> Result<Box<dyn Iterator<Item = Result<T>> + 'a>> {
+    let mut ranges = ranges.into_iter();
+    let Some(first) = ranges.next() else {
+        return Ok(Box::new(std::iter::empty()));
+    };
+    let first = scan(first)?;
+    if ranges.len() == 0 {
+        return Ok(first);
+    }
+    let mut current = Some(first);
+    Ok(Box::new(std::iter::from_fn(move || {
+        loop {
+            if let Some(it) = &mut current
+                && let Some(x) = it.next()
+            {
+                return Some(x);
+            }
+            match scan(ranges.next()?) {
+                Ok(it) => current = Some(it),
+                Err(e) => {
+                    current = None;
+                    return Some(Err(e));
+                }
+            }
+        }
+    })))
 }
 
 /// [`scan`], decoding only the columns `wanted` marks (the others NULL).
@@ -1762,10 +1858,12 @@ pub fn scan_some<'a>(
     outer: Option<&'a Env<'a>>,
     wanted: Option<&'a [bool]>,
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
-    let Some((start, end, index)) = key_range(table, access, &env(&[], ctx, outer))? else {
+    let Some((ranges, _)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
         return Ok(Box::new(std::iter::empty()));
     };
-    scan_range(table, start, end, index, ctx, wanted)
+    in_turn(ranges, move |(start, end, index)| {
+        scan_range(table, start, end, index, ctx, wanted)
+    })
 }
 
 /// [`scan_some`]'s rows of the key range `[start, end)` of the primary
@@ -3199,6 +3297,7 @@ impl<'a> KeyLookup<'a> {
         let Access::Key {
             index,
             prefix,
+            any,
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             exact,
@@ -3206,6 +3305,9 @@ impl<'a> KeyLookup<'a> {
         else {
             return None;
         };
+        if !any.is_empty() {
+            return None;
+        }
         let columns = match index {
             None => table.primary_key.len(),
             // A multi-valued index's range may hold a row more than once

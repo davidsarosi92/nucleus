@@ -21605,3 +21605,50 @@ fails part-way left recoverable.
   grant: with the check off the replica is past the fork every time
   (5 of 5), with it never; the failover tests 20 times in a row green.
   Votes do not close the old stream (a candidate may lose).
+- **2026-12-11** — F3's end, the performance issues (the owner's go:
+  all of them).  **gh #42** — `col IN (…)` of constants on the key part
+  after an index's equality prefix is a key range a value
+  (`Access::Key::any`, at most 1,024; sorted and deduplicated when the
+  plan runs, `NULL`s dropped; one value an equality), the range on the
+  next part kept in each, read in turn by the row and the batch
+  executors (morsels and a cluster's fragments left out: a few small
+  ranges), in the key's order; on a secondary index the `IN` applied
+  exactly where an equality would be.  PostgreSQL's `= ANY` index
+  quals (its documentation) for the idea.  Measuring it turned up the
+  cost model's faults (**gh #43** with it): a secondary index's row was
+  priced at three scanned rows, measured 12 on one thread (1.29 against
+  0.109 µs, TSBS's shape) and ~70 on ten, as a scan runs on the
+  statement's workers (864,000 rows 94 → 16 ms) and an index's fetches
+  on one; a column table's index fetch (3.1 µs) was priced below its
+  scan, and its full scan as if no segment were ruled out.  Now: a scan
+  divided by its speedup on the workers (`scan_speedup`: 5.9 on 10 for
+  many rows, less as the threads' 15 µs starts weigh, none for a few
+  thousand rows), a secondary fetch `SECONDARY_FETCH` 12 (a column
+  table's `COLUMN_FETCH` 30), a filter's checking cost per row on both
+  sides (`filter_cost`: a call one scanned row — JSON's `->` and `@>`
+  added 0.18 µs a row to a 0.05 µs scan —, an array comparison or
+  pattern two), and a column table's full scan only over the segments
+  its bounds on a column cannot rule out, by the column's
+  `correlation` — a new statistic (version 3), PostgreSQL's
+  `pg_stats.correlation` computed as its `compute_scalar_stats` does
+  (the sample's rows now kept with their positions, a parallel sample's
+  parts in key order); a segment (32,768 rows) the least read.  A
+  ranking (HNSW) over a full scan still searches among a B-tree range
+  of the filter where one serves: it reads the range's entries, not its
+  rows.  TSBS (row / column, warm, PostgreSQL 18 beside):
+  single-groupby-1-1-1 11.2 → 0.66 ms (column 1.22, PostgreSQL 0.26),
+  1-8-1 14.0 → 3.7, 5-1-1 12.2 → 0.84, 5-8-1 14.7 → 4.1, 1-1-12 13.0 →
+  6.9; high-cpu-1 on a column table 14.5 → 2.16 ms (PostgreSQL 2.85);
+  the rest within noise; geometric means row 1.97× → 1.05× of
+  PostgreSQL's, column 0.74× → 0.69×; every answer the same.  Two tests
+  asked for an index where the measured costs choose a scan: the
+  multi-valued indexes' (1,500 rows, a sixth fetched) checks its plans
+  before `ANALYZE` (and after it on row storage), and the HNSW filter
+  test's ranges are now searched among under a full scan.  **gh #44**,
+  first half: a key column an equality of the range's prefix pins is
+  passed over when an `ORDER BY` is matched to the scan's order (in
+  either direction, through projections that drop it) — `ORDER BY at`
+  inside a partition `(sensor, day)` sorts nothing (PostgreSQL's
+  pathkeys with a constant's equivalence class); the backward scan for
+  `DESC` needs a reverse iterator through the MVCC layer, the LSM and a
+  cluster's ranges, and stays open.

@@ -199,3 +199,85 @@ SELECT name, is_ready FROM nc_catalog.indexes WHERE table_name = 'events' ORDER 
 events_day true
 events_pkey true
 events_what true
+
+# `part IN (…)` of constants on a key part: a range a value (gh #42), in
+# the key's order, a value twice read once; one value is an equality.
+statement ok
+CREATE TABLE readings (id INT PRIMARY KEY, host TEXT NOT NULL, t INT NOT NULL, v INT)
+
+statement ok
+INSERT INTO readings SELECT g, 'host_' || (g % 7), g / 7, g FROM generate_series(1, 700) g
+
+statement ok
+CREATE INDEX readings_ht ON readings (host, t)
+
+# nucleus-only: EXPLAIN
+query T
+EXPLAIN SELECT max(v) FROM readings WHERE host IN ('host_0') AND t >= 10 AND t < 20
+----
+Aggregate: max(#3)
+  Index Scan using readings_ht on readings (host = 'host_0' AND t >= 10 AND t < 20)
+
+# nucleus-only: EXPLAIN
+query T
+EXPLAIN SELECT max(v), count(*) FROM readings WHERE host IN ('host_3', 'host_0', 'host_3') AND t >= 10 AND t < 20
+----
+Aggregate: max(#3), count(*)
+  Index Scan using readings_ht on readings (host IN ('host_3', 'host_0') AND t >= 10 AND t < 20)
+
+query II
+SELECT max(v), count(*) FROM readings WHERE host IN ('host_3', 'host_0', 'host_3') AND t >= 10 AND t < 20
+----
+136 20
+
+query II
+SELECT max(v), count(*) FROM readings WHERE host IN ('host_3', 'host_0', 'nobody', NULL) AND t >= 10 AND t < 20 AND id % 2 = 0
+----
+136 10
+
+query I
+SELECT id FROM readings WHERE host IN ('host_2', 'host_1') AND t < 2 ORDER BY host, t, id
+----
+1
+8
+2
+9
+
+query I
+SELECT count(*) FROM readings WHERE host IN (NULL, NULL) AND t < 2
+----
+0
+
+# nucleus-only: EXPLAIN
+query T
+EXPLAIN SELECT id FROM readings WHERE id IN (600, 3, 5, NULL, 3) ORDER BY id
+----
+Project: #0
+  Index Scan using primary key on readings (id IN (600, 3, 5, NULL)) filter: #0 IN (600, 3, 5, NULL, 3)
+
+query I
+SELECT id FROM readings WHERE id IN (600, 3, 5, NULL, 3) ORDER BY id
+----
+3
+5
+600
+
+query I
+SELECT id FROM readings WHERE id IN (600, 3, 5) ORDER BY id DESC
+----
+600
+5
+3
+
+# A value the key part does not hold exactly: the range of the prefix,
+# the condition checked on each row.
+query I
+SELECT id FROM readings WHERE id IN (3, 5.5, 7) ORDER BY id
+----
+3
+7
+
+query I
+SELECT count(*) FROM readings WHERE id NOT IN (3, 5, 7)
+----
+697

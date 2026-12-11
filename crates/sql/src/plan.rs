@@ -345,6 +345,11 @@ pub enum Access {
         index: Option<usize>,
         /// Values of the leading index columns.
         prefix: Vec<Expr>,
+        /// The values the part after the prefix takes, when not empty —
+        /// `part IN (…)` of constants (gh #42): a range each, read in the
+        /// key's order, a value twice read once; the bounds are then on
+        /// the part after it.
+        any: Vec<Expr>,
         /// Lower bound on the next column.
         lower: Bound<Expr>,
         /// Upper bound on the next column.
@@ -450,6 +455,7 @@ impl Access {
         let Access::Key {
             index,
             prefix,
+            any,
             lower,
             upper,
             ..
@@ -467,6 +473,13 @@ impl Access {
                 &ix.columns
             }
         };
+        // The values the part after the prefix takes.
+        if let Expr::InList(x, list, false) = pred
+            && !any.is_empty()
+        {
+            return matches!(&**x, Expr::Column(c) if cols.get(prefix.len()) == Some(c))
+                && list == any;
+        }
         let Expr::Binary(op, a, b) = pred else {
             return false;
         };
@@ -491,7 +504,7 @@ impl Access {
         {
             return op == BinaryOp::Eq && prefix[k] == *e;
         }
-        if cols.get(prefix.len()) != Some(&col) {
+        if cols.get(prefix.len() + usize::from(!any.is_empty())) != Some(&col) {
             return false;
         }
         let is = |b: &Bound<Expr>, incl: BinaryOp, excl: BinaryOp| match b {
@@ -530,11 +543,12 @@ impl Access {
             Access::Full => {}
             Access::Key {
                 prefix,
+                any,
                 lower,
                 upper,
                 ..
             } => {
-                prefix.iter().for_each(&mut *f);
+                prefix.iter().chain(any).for_each(&mut *f);
                 for b in [lower, upper] {
                     if let Bound::Included(e) | Bound::Excluded(e) = b {
                         f(e);
@@ -566,11 +580,12 @@ impl Access {
             Access::Full => {}
             Access::Key {
                 prefix,
+                any,
                 lower,
                 upper,
                 ..
             } => {
-                prefix.iter_mut().for_each(&mut *f);
+                prefix.iter_mut().chain(any.iter_mut()).for_each(&mut *f);
                 for b in [lower, upper] {
                     if let Bound::Included(e) | Bound::Excluded(e) = b {
                         f(e);
@@ -631,6 +646,7 @@ fn key_conds(table: &Table, access: &Access) -> (String, String) {
     let Access::Key {
         index,
         prefix,
+        any,
         lower,
         upper,
         ..
@@ -662,7 +678,15 @@ fn key_conds(table: &Table, access: &Access) -> (String, String) {
         .zip(&parts)
         .map(|(e, p)| format!("{p} = {}", show(e)))
         .collect();
-    if let Some(col) = parts.get(prefix.len()) {
+    let mut next = prefix.len();
+    if !any.is_empty() {
+        if let Some(col) = parts.get(next) {
+            let values: Vec<String> = any.iter().map(show).collect();
+            conds.push(format!("{col} IN ({})", values.join(", ")));
+        }
+        next += 1;
+    }
+    if let Some(col) = parts.get(next) {
         match lower {
             Bound::Included(e) => conds.push(format!("{col} >= {}", show(e))),
             Bound::Excluded(e) => conds.push(format!("{col} > {}", show(e))),

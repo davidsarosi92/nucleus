@@ -148,12 +148,17 @@ fn conditions() -> Vec<(String, bool)> {
     out
 }
 
-fn compare(s: &mut Session, what: &str) {
+/// The conditions' answers on `p` (indexed) and `q` (not) compared — and,
+/// `plans`, that each indexed one's plan reads its index.  (With
+/// statistics a column table's scan of these 1,500 rows costs less than
+/// fetching a sixth of them by an index, gh #43: its plan is the
+/// optimizer's choice.)
+fn compare(s: &mut Session, what: &str, plans: bool) {
     for (c, indexed) in conditions() {
         let with = rows(s, &format!("SELECT id FROM p WHERE {c} ORDER BY id"));
         let without = rows(s, &format!("SELECT id FROM q WHERE {c} ORDER BY id"));
         assert_eq!(with, without, "{what}: {c}");
-        if indexed {
+        if indexed && plans {
             let plan = rows(s, &format!("EXPLAIN SELECT id FROM p WHERE {c}")).join("\n");
             assert!(plan.contains("Index Scan using p_"), "{what}: {c}\n{plan}");
         }
@@ -191,9 +196,12 @@ fn indexed_conditions_answer_as_a_scan_in_every_storage() {
             "CREATE INDEX CONCURRENTLY p_n ON p ((json_array_elements(doc -> 'items') -> 'n'), id)",
         )
         .unwrap();
+        // Without statistics an index is taken where it serves.
+        compare(&mut s, &format!("{storage}, not analyzed"), true);
         s.execute("ANALYZE p; ANALYZE q").unwrap();
         check(&kv, &s, storage);
-        compare(&mut s, storage);
+        let row = !storage.contains("column");
+        compare(&mut s, storage, row);
         // Rewritten, moved and deleted rows.
         for _ in 0..300 {
             let id = r.below(1500);
@@ -215,6 +223,6 @@ fn indexed_conditions_answer_as_a_scan_in_every_storage() {
             }
         }
         check(&kv, &s, storage);
-        compare(&mut s, &format!("{storage}, after writes"));
+        compare(&mut s, &format!("{storage}, after writes"), row);
     }
 }

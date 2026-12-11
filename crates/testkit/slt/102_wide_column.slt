@@ -24,7 +24,16 @@ SELECT count(*) FROM readings WHERE attrs->>'humidity' IS NULL
 ----
 300
 
-# The partition is a range of the key (then sorted: gh #44).
+# The partition is a range of the key, in the clustering column's order:
+# no sort (gh #44), its key columns pinned by the equalities passed over.
+query T
+EXPLAIN SELECT at FROM readings WHERE sensor = 's1' AND day = DATE '2026-12-11' ORDER BY day DESC, at LIMIT 3
+----
+Limit: 3
+  Project: #2
+    Index Scan using primary key on readings (sensor = 's1' AND day = 2026-12-11) filter: ((#0 = 's1') AND (#1 = 2026-12-11))
+
+# Newest first: sorted still (no backward scan yet, gh #44).
 query T
 EXPLAIN SELECT at FROM readings WHERE sensor = 's1' AND day = DATE '2026-12-11' ORDER BY at DESC LIMIT 3
 ----

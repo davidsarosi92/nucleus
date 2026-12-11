@@ -647,6 +647,20 @@ fn rank_scan(node: &mut Plan, want: &Want, st: &Stats) -> Option<usize> {
     let within = match access {
         Access::Key { index: Some(_), .. } => Some(Box::new(access.clone())),
         Access::Method { .. } if own.is_none() => Some(Box::new(access.clone())),
+        // A full scan, where a B-tree's range of the filter would fetch
+        // too many rows: ranking among its rows reads only its entries
+        // (their primary keys), so the range is taken still (gh #42's
+        // cost of a row fetched).
+        Access::Full => {
+            let mut fs = Vec::new();
+            if let Some(f) = filter {
+                conjuncts(f.clone(), &mut fs);
+            }
+            match choose_access(table, &fs, None) {
+                range @ Access::Key { index: Some(_), .. } => Some(Box::new(range)),
+                _ => None,
+            }
+        }
         _ => None,
     };
     if within.is_none() {
@@ -801,11 +815,19 @@ fn provides(input: &Plan, keys: &[crate::plan::SortKey]) -> bool {
     let Some((order, unique)) = key_order(input) else {
         return false;
     };
-    for (i, k) in keys.iter().enumerate() {
-        if i == order.len() {
-            return unique;
+    // A key column an equality pins (gh #44) has one value in every row:
+    // ordering on it orders nothing, in either direction, and the order
+    // goes on past it.
+    let pinned = |e: &Expr| matches!(e, Expr::Column(c) if order.contains(&(*c, true)));
+    let mut next = order.iter().filter(|(_, pinned)| !pinned);
+    for k in keys {
+        if pinned(&k.expr) {
+            continue;
         }
-        if k.desc || k.expr != Expr::Column(order[i]) {
+        let Some((c, _)) = next.next() else {
+            return unique;
+        };
+        if k.desc || k.expr != Expr::Column(*c) {
             return false;
         }
     }
@@ -813,8 +835,10 @@ fn provides(input: &Plan, keys: &[crate::plan::SortKey]) -> bool {
 }
 
 /// The output columns `plan`'s rows are in the order of (each ascending,
-/// none `NULL`), and whether they are a key: `None` if none.
-fn key_order(plan: &Plan) -> Option<(Vec<usize>, bool)> {
+/// none `NULL`) — each with whether its key range pins it to one value
+/// (the equalities of its prefix) —, and whether they are a key: `None`
+/// if none.
+fn key_order(plan: &Plan) -> Option<(Vec<(usize, bool)>, bool)> {
     use crate::types::DataType as T;
     match plan {
         Plan::Scan { table, access, .. } => {
@@ -842,8 +866,20 @@ fn key_order(plan: &Plan) -> Option<(Vec<usize>, bool)> {
             let keyed = table.partition_by.is_none()
                 && !table.primary_key.is_empty()
                 && table.primary_key.iter().all(ordered);
+            // The key parts its range's prefix pins.
+            let pins = match access {
+                Access::Key { prefix, .. } => prefix.len(),
+                _ => 0,
+            };
+            let pinned = |order: Vec<usize>| {
+                order
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| (c, i < pins))
+                    .collect::<Vec<_>>()
+            };
             if primary {
-                return keyed.then(|| (table.primary_key.clone(), true));
+                return keyed.then(|| (pinned(table.primary_key.clone()), true));
             }
             // A B-tree's range: its entries' order — the index's columns,
             // then (a plain index's ties) the primary key's — when each is
@@ -866,26 +902,31 @@ fn key_order(plan: &Plan) -> Option<(Vec<usize>, bool)> {
             }
             let mut order = ix.columns.clone();
             if ix.unique {
-                return Some((order, true));
+                return Some((pinned(order), true));
             }
             if !keyed {
-                return Some((order, false));
+                return Some((pinned(order), false));
             }
             for c in &table.primary_key {
                 if !order.contains(c) {
                     order.push(*c);
                 }
             }
-            Some((order, true))
+            Some((pinned(order), true))
         }
         Plan::Filter { input, .. } | Plan::Secure { input, .. } => key_order(input),
         Plan::Project { input, exprs } => {
             let (order, unique) = key_order(input)?;
             let mut out = Vec::new();
-            for c in &order {
-                match exprs.iter().position(|e| *e == Expr::Column(*c)) {
-                    Some(j) => out.push(j),
-                    None => return (!out.is_empty()).then_some((out, false)),
+            for &(c, pinned) in &order {
+                match exprs.iter().position(|e| *e == Expr::Column(c)) {
+                    Some(j) => out.push((j, pinned)),
+                    // A pinned column left out: the order goes on past it.
+                    None if pinned => {}
+                    None => {
+                        let some = out.iter().any(|(_, p)| !p);
+                        return some.then_some((out, false));
+                    }
                 }
             }
             Some((out, unique))
@@ -1406,6 +1447,14 @@ fn hash_keys(onp: &[Expr], lw: usize) -> JoinAlgo {
 /// `Column(c) op e` with `e` free of this row's columns (and of
 /// subqueries): `(c, op, e)` with `op` as if the column were on the left.
 pub(crate) fn column_bound(p: &Expr) -> Option<(usize, BinaryOp, Expr)> {
+    // `c IN (e)`: `c = e` (gh #42).
+    if let Expr::InList(a, list, false) = p
+        && let (Expr::Column(c), [e]) = (&**a, list.as_slice())
+        && e.columns().is_empty()
+        && !e.has_subquery()
+    {
+        return Some((*c, BinaryOp::Eq, e.clone()));
+    }
     let Expr::Binary(op, a, b) = p else {
         return None;
     };
@@ -1503,6 +1552,19 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
     );
     let analyzed = st.filter(|s| s.of(table).is_some());
     let rows = analyzed.map_or(0.0, |s| s.rows(table));
+    // A column table scans its rows for less, the segments whose bounds
+    // rule out a range on a column left out ([`column_scan`]), and fetches
+    // a row by a secondary index for more (gh #43).
+    let column = table.storage != crate::storage::ROW;
+    // A scan of the table or of a range of its primary key runs on the
+    // statement's workers; a secondary index's rows are fetched on one.
+    // Every row read is checked by the filter, at its cost.
+    let check = filter_cost(preds);
+    let full = match analyzed {
+        Some(s) if column => column_scan(table, preds, s, rows),
+        _ => rows,
+    };
+    let full = full * (1.0 + check) / scan_speedup(full);
     // (score or negative cost, access)
     let mut best: Option<(f64, Access)> = None;
     for (index, keys) in candidates {
@@ -1532,8 +1594,39 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
             });
             prefix.push(e);
         }
+        // `part IN (…)` of constants on the part after the prefix: a
+        // range a value (gh #42), the condition left in the filter.
+        let mut any = Vec::new();
+        if let Some(Expr::Column(c)) = keys.get(prefix.len())
+            && let Some((p, list)) = preds.iter().find_map(|p| match p {
+                Expr::InList(x, list, false)
+                    if matches!(&**x, Expr::Column(k) if k == c)
+                        && (2..=ANY_MOST).contains(&list.len())
+                        && list
+                            .iter()
+                            .all(|e| e.columns().is_empty() && !e.has_subquery()) =>
+                {
+                    Some((p, list))
+                }
+                _ => None,
+            })
+        {
+            for e in list {
+                if !any.contains(e) {
+                    any.push(e.clone());
+                }
+            }
+            if index.is_some()
+                && list
+                    .iter()
+                    .all(|e| applied_exactly(key_ty(prefix.len()), BinaryOp::Eq, e))
+            {
+                exact.push(p.clone());
+            }
+            used.push(p.clone());
+        }
         let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
-        if let Some(next) = keys.get(prefix.len()) {
+        if let Some(next) = keys.get(prefix.len() + usize::from(!any.is_empty())) {
             let multi = crate::multikey::of(next).is_some();
             for (p, (op, e)) in preds.iter().filter_map(|p| {
                 key_bound(p, next)
@@ -1557,7 +1650,8 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
                         used.push(p.clone());
                         break;
                     }
-                    if index.is_some() && applied_exactly(key_ty(prefix.len()), op, &e) {
+                    let at = prefix.len() + usize::from(!any.is_empty());
+                    if index.is_some() && applied_exactly(key_ty(at), op, &e) {
                         exact.push(p.clone());
                     }
                     used.push(bin(op, next, &e));
@@ -1565,20 +1659,31 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
             }
         }
         let range = usize::from(lower != Bound::Unbounded) + usize::from(upper != Bound::Unbounded);
-        if prefix.is_empty() && range == 0 {
+        if prefix.is_empty() && any.is_empty() && range == 0 {
             continue;
         }
         let score = match analyzed {
             Some(s) => {
                 let sel = conjunction(used).map_or(1.0, |p| s.selectivity(table, &p));
-                // Seek once, then per row: 1 for the primary index, 3 for a
-                // secondary one (its entry, then the row).
-                let per_row = if index.is_none() { 1.0 } else { 3.0 };
-                -(10.0 + rows * sel * per_row)
+                // Seek once (a value of `any` each), then per row: 1 for
+                // the primary index, 3 for a secondary one (its entry,
+                // then the row).
+                let read = rows * sel;
+                let per_row = match (index, column) {
+                    (None, false) => (1.0 + check) / scan_speedup(read),
+                    (Some(_), false) => SECONDARY_FETCH + check,
+                    (None, true) => (COLUMN_SCAN + check) / scan_speedup(read),
+                    (Some(_), true) => COLUMN_FETCH + check,
+                };
+                -(10.0 * any.len().max(1) as f64 + read * per_row)
             }
             None => {
-                let full = prefix.len() == keys.len();
-                (prefix.len() * 4 + range + usize::from(full) * 2) as f64
+                let parts = prefix.len() + usize::from(!any.is_empty());
+                let full = parts == keys.len();
+                (prefix.len() * 4
+                    + usize::from(!any.is_empty()) * 3
+                    + range
+                    + usize::from(full) * 2) as f64
             }
         };
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
@@ -1587,6 +1692,7 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
                 Access::Key {
                     index,
                     prefix,
+                    any,
                     lower,
                     upper,
                     exact,
@@ -1596,11 +1702,92 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
     }
     match (best, analyzed) {
         // A full scan beats an index that reads most of the table anyway.
-        (Some((score, _)), Some(_)) if -score >= rows => Access::Full,
+        (Some((score, _)), Some(_)) if -score >= full => Access::Full,
         (Some((_, a)), _) => a,
         (None, _) => Access::Full,
     }
 }
+
+/// A column table's full scan, in [`choose_access`]'s units: its rows at
+/// [`COLUMN_SCAN`] each, those of the segments the scan's bounds on a
+/// column cannot rule out — a range's share of the rows where the
+/// column's order follows the rows' ([`crate::stats::ColumnStats::correlation`]
+/// ±1: its segments hold runs of it), none where it does not (0).  The
+/// tightest column's.
+fn column_scan(table: &Table, preds: &[Expr], st: &Stats, rows: f64) -> f64 {
+    let Some(stats) = st.of(table) else {
+        return rows * COLUMN_SCAN;
+    };
+    // A segment is read whole, or not at all.
+    let least = (crate::column_store::SEGMENT_ROWS as f64 / rows.max(1.0)).min(1.0);
+    let mut kept: f64 = 1.0;
+    for (c, cs) in stats.columns.iter().enumerate() {
+        let bounds: Vec<Expr> = preds
+            .iter()
+            .filter(|p| matches!(column_bound(p), Some((col, _, _)) if col == c))
+            .cloned()
+            .collect();
+        let Some(p) = conjunction(bounds) else {
+            continue;
+        };
+        let sel = st.selectivity(table, &p);
+        let r = cs.correlation.abs();
+        kept = kept.min(sel + (1.0 - r) * (1.0 - sel));
+    }
+    rows * kept.max(least) * COLUMN_SCAN
+}
+
+/// What checking `preds` costs a row, in a scanned row's units
+/// ([`choose_access`]): a function's or operator's call one each (a JSON
+/// operator 0.09 µs: `doc -> 'tags' @> '"t0"'` added 0.18 µs a row to a
+/// scan's 0.05), a comparison of a value with an array's elements or a
+/// pattern two, a plain comparison a tenth.
+fn filter_cost(preds: &[Expr]) -> f64 {
+    let mut cost = 0.0;
+    for p in preds {
+        p.walk(&mut |x| {
+            cost += match x {
+                Expr::Call(..) => 1.0,
+                Expr::AnyAll { .. } | Expr::Like { .. } => 2.0,
+                Expr::Binary(..) | Expr::Unary(..) | Expr::IsNull(..) => 0.1,
+                Expr::InList(_, list, _) => 0.05 * list.len() as f64,
+                _ => 0.0,
+            }
+        });
+    }
+    cost
+}
+
+/// A row table's row fetched by a secondary index (its entry read, then
+/// the row by its key, a group at a time), against a row its scan reads
+/// on one thread: 1.29 µs against 0.109 µs (864,000 rows of TSBS's shape,
+/// 23,040 of them by `hostname IN (8 hosts)` and 8 hours, gh #42).
+const SECONDARY_FETCH: f64 = 12.0;
+
+/// A column table's row fetched by a secondary index, against a row
+/// table's scanned row: a segment's columns looked up and decoded per row
+/// — measured 3.1 µs (TSBS `high-cpu-1`, gh #43), 2.4 times a row
+/// table's fetch ([`SECONDARY_FETCH`]).
+const COLUMN_FETCH: f64 = 30.0;
+
+/// How many times faster a scan of `rows` rows runs on the statement's
+/// workers than on one ([`crate::budget::workers`]): 5.9 on 10 for many
+/// rows (measured on an M2 Pro's six performance and four efficiency
+/// cores: 864,000 rows 94 → 16 ms), less as the threads' start (10–17 µs
+/// each, gh #31) weighs against the rows' 0.109 µs, none at all for a few
+/// thousand.
+fn scan_speedup(rows: f64) -> f64 {
+    let w = crate::budget::workers() as f64;
+    if w <= 1.0 {
+        return 1.0;
+    }
+    let shared = 1.0 + (w - 1.0) * 0.55;
+    let serial = rows * 0.109;
+    (serial / (serial / shared + w * 15.0)).max(1.0)
+}
+
+/// The most values of `part IN (…)` read as a range each.
+const ANY_MOST: usize = 1024;
 
 /// Whether a key range applies `key op e` exactly — every row it reads
 /// passes it, none it leaves out would: a key part whose encoding orders

@@ -100,6 +100,7 @@ fn reads(plan: &Plan, st: &Stats) -> f64 {
                     Access::Key {
                         index,
                         prefix,
+                        any,
                         lower,
                         upper,
                         ..
@@ -115,7 +116,12 @@ fn reads(plan: &Plan, st: &Stats) -> f64 {
                     .zip(&keys)
                     .map(|(e, k)| Expr::Binary(BinaryOp::Eq, at(k), Box::new(e.clone())))
                     .collect();
-                if let Some(next) = keys.get(prefix.len()) {
+                if !any.is_empty()
+                    && let Some(k) = keys.get(prefix.len())
+                {
+                    conds.push(Expr::InList(at(k), any.clone(), false));
+                }
+                if let Some(next) = keys.get(prefix.len() + usize::from(!any.is_empty())) {
                     use std::ops::Bound::*;
                     if let Included(e) | Excluded(e) = lower {
                         conds.push(Expr::Binary(BinaryOp::GtEq, at(next), Box::new(e.clone())));
