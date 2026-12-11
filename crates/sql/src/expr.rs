@@ -379,6 +379,8 @@ pub struct Ctx<'a> {
     /// rows, by the input's address: a store narrowing a scan's rows may
     /// pass over others (§M22 Q2).
     pub(crate) keeps: RefCell<HashMap<usize, crate::fragment::Keep>>,
+    /// The per-row costs measured in a kept plan's runs (gh #31).
+    pub(crate) row_costs: Option<&'a crate::exec::RowCosts>,
 }
 
 impl<'a> Ctx<'a> {
@@ -401,6 +403,7 @@ impl<'a> Ctx<'a> {
             bounds: RefCell::new(HashMap::new()),
             join_tables: RefCell::new(HashMap::new()),
             keeps: RefCell::new(HashMap::new()),
+            row_costs: None,
         }
     }
 }

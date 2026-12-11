@@ -227,6 +227,7 @@ fn build_node<'a>(
                     shared,
                     workers,
                     Box::new(each),
+                    RowCost::of(ctx, predicate as *const Expr as usize),
                 )));
             }
             Box::new(rows.filter_map(move |r| match r {
@@ -252,6 +253,7 @@ fn build_node<'a>(
                     shared,
                     workers,
                     Box::new(each),
+                    RowCost::of(ctx, exprs.as_ptr() as usize),
                 )));
             }
             // Calls that read no row, once — on the first row, so a
@@ -3109,6 +3111,7 @@ fn lookup_join<'a>(left: Rows<'a>, right: &'a Plan, spec: JoinSpec<'a>) -> Resul
             shared,
             workers,
             Box::new(each),
+            RowCost::of(spec.ctx, right as *const Plan as usize),
         )));
     }
     // On a store whose reads go far (a cluster's ranges), a right side
@@ -3912,6 +3915,8 @@ struct OnWorkers<'a> {
     block: usize,
     out: std::collections::VecDeque<Result<Row>>,
     done: bool,
+    /// What a row's work costs, as measured (ns; [`RowCost`]).
+    cost: RowCost,
 }
 
 impl<'a> OnWorkers<'a> {
@@ -3921,6 +3926,7 @@ impl<'a> OnWorkers<'a> {
         shared: &'a dyn nucleus_kv::KvRead,
         workers: usize,
         each: Box<dyn Fn(&Ctx, Row) -> Vec<Result<Row>> + Sync + 'a>,
+        cost: RowCost,
     ) -> Self {
         OnWorkers {
             input,
@@ -3931,6 +3937,7 @@ impl<'a> OnWorkers<'a> {
             block: LOOKUP_BLOCK,
             out: std::collections::VecDeque::new(),
             done: false,
+            cost,
         }
     }
 
@@ -3952,7 +3959,35 @@ impl<'a> OnWorkers<'a> {
             }
         }
         self.block = (self.block * 2).min(LOOKUP_BLOCK_MAX);
-        let threads = threads_for(rows.len(), self.workers);
+        // While a row's cost is not known, the block's first rows run
+        // here, timed, until they took a thread's start (one costly row, a
+        // few cheap ones): the threads for the rest are sized by them
+        // (gh #31).
+        if self.cost.unknown() && rows.len() > 1 && self.workers > 1 {
+            let mut prefix = Prefix::default();
+            let mut rest = rows.into_iter();
+            for r in rest.by_ref() {
+                let started = std::time::Instant::now();
+                let got = (self.each)(self.ctx, r);
+                let enough = prefix.ran(started.elapsed());
+                for row in got {
+                    let failed = row.is_err();
+                    self.out.push_back(row);
+                    if failed {
+                        self.done = true;
+                        return;
+                    }
+                }
+                if enough {
+                    break;
+                }
+            }
+            prefix.into(&self.cost);
+            rows = rest.collect();
+        }
+        let threads = self.cost.threads(rows.len(), self.workers);
+        let started = std::time::Instant::now();
+        let n = rows.len();
         if threads < 2 {
             // Too few rows to pay for a thread's start: here.
             for r in rows {
@@ -3965,12 +4000,16 @@ impl<'a> OnWorkers<'a> {
                     }
                 }
             }
+            self.cost.measured(started.elapsed(), n);
         } else {
             crate::vector::note_parallel_run();
             let pieces = (threads * 4).min(rows.len());
             let per = rows.len().div_ceil(pieces);
             let chunks: Vec<&[Row]> = rows.chunks(per).collect();
             let each = &self.each;
+            // The pieces' own time, without the threads' start: what the
+            // rows cost on the workers.
+            let work = std::sync::atomic::AtomicU64::new(0);
             let results = crate::vector::on_workers(
                 self.ctx,
                 self.shared,
@@ -3978,6 +4017,7 @@ impl<'a> OnWorkers<'a> {
                 chunks.len(),
                 false,
                 &|wctx, m| {
+                    let started = std::time::Instant::now();
                     let mut out = Vec::new();
                     for r in chunks[m] {
                         let got = each(wctx, r.clone());
@@ -3987,9 +4027,15 @@ impl<'a> OnWorkers<'a> {
                             break;
                         }
                     }
+                    work.fetch_add(
+                        started.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     Ok(out)
                 },
             );
+            self.cost
+                .measured(std::time::Duration::from_nanos(work.into_inner()), n);
             for r in results {
                 let got = match r {
                     Some(Ok(got)) => got,
@@ -4025,6 +4071,117 @@ impl<'a> OnWorkers<'a> {
 pub(crate) fn threads_for(rows: usize, workers: usize) -> usize {
     const ROWS_PER_START: usize = 5;
     (rows / ROWS_PER_START).isqrt().min(workers)
+}
+
+/// A thread's start and join, ns: measured at 10–17 µs on an idle
+/// machine ([`threads_for`]), taken at 20 — on a busy one a start is
+/// slower as the rows timed are, and a block of a few cheap rows should
+/// not start threads on a load's noise.
+const THREAD_START_NS: f64 = 20_000.0;
+
+/// A row that took this long alone is taken as what a row costs
+/// ([`Prefix`]); one cheaper is timed with two more.
+const TRUSTED_ROW_NS: u64 = 250_000;
+
+/// The timing of a block's first rows on the calling thread while a row's
+/// cost is not known (gh #31): one row if it took [`TRUSTED_ROW_NS`] (a
+/// costly row's parallel run waits no longer), else at least three and a
+/// thread's start in all, their median the cost — one row the system
+/// paused counts as no more than one.
+#[derive(Default)]
+pub(crate) struct Prefix {
+    took: Vec<u64>,
+    total: u64,
+}
+
+impl Prefix {
+    /// A row took `took`: whether the rows timed are enough.
+    pub(crate) fn ran(&mut self, took: std::time::Duration) -> bool {
+        let ns = took.as_nanos() as u64;
+        self.took.push(ns);
+        self.total += ns;
+        (self.took.len() == 1 && ns >= TRUSTED_ROW_NS)
+            || (self.took.len() >= 3 && self.total as f64 >= THREAD_START_NS)
+    }
+
+    /// Their median into `cost`.
+    pub(crate) fn into(mut self, cost: &RowCost) {
+        if self.took.is_empty() {
+            return;
+        }
+        self.took.sort_unstable();
+        // Of two, the lesser.
+        let median = self.took[(self.took.len() - 1) / 2];
+        cost.noted(median as f64);
+    }
+}
+
+/// What a row of per-row work costs, measured as it runs (gh #31): the
+/// threads for a block sized by it — `√(rows · cost / start)` — not by an
+/// index lookup's cost assumed ([`threads_for`]): a lateral search of
+/// 850 µs a row, or a `JSON_TABLE` over a 2 MB document, gets every
+/// worker for a few rows, a cheap lookup's small block none.  Lock-free,
+/// for a step shared by a pipeline's workers; kept with a session's kept
+/// plan ([`RowCosts`], by the node's address), so its next run starts
+/// with every worker a costly row wants instead of timing a row alone.
+#[derive(Default)]
+pub(crate) struct RowCost(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+/// The row costs measured in runs of a kept plan, by a node's address.
+pub(crate) type RowCosts =
+    std::sync::Mutex<HashMap<usize, std::sync::Arc<std::sync::atomic::AtomicU64>>>;
+
+impl RowCost {
+    /// The cost of the work at `at` (a plan node's address): the kept
+    /// plan's, else this run's own.
+    pub(crate) fn of(ctx: &Ctx, at: usize) -> RowCost {
+        match ctx.row_costs {
+            Some(kept) => RowCost(
+                kept.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(at)
+                    .or_default()
+                    .clone(),
+            ),
+            None => RowCost::default(),
+        }
+    }
+
+    /// Whether no row was measured yet.
+    pub(crate) fn unknown(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) == 0
+    }
+
+    /// `rows` rows took `took` of work (on one thread, or the workers'
+    /// own time without their start): `took / rows` each, averaged with
+    /// what was known.
+    pub(crate) fn measured(&self, took: std::time::Duration, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        self.noted(took.as_nanos() as f64 / rows as f64);
+    }
+
+    /// A row cost `each` ns: averaged with what was known.
+    pub(crate) fn noted(&self, each: f64) {
+        let each = each.max(1.0);
+        let was = f64::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed));
+        let now = if was > 0.0 { (was + each) / 2.0 } else { each };
+        self.0
+            .store(now.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The threads worth starting for `rows` rows, at most `workers`:
+    /// [`threads_for`]'s while nothing is measured.
+    pub(crate) fn threads(&self, rows: usize, workers: usize) -> usize {
+        let cost = f64::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed));
+        if cost <= 0.0 {
+            return threads_for(rows, workers);
+        }
+        ((rows as f64 * cost / THREAD_START_NS).sqrt() as usize)
+            .min(workers)
+            .min(rows)
+    }
 }
 
 impl Iterator for OnWorkers<'_> {

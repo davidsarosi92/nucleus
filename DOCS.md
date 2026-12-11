@@ -4683,11 +4683,24 @@ left rows read in blocks (256 at first, each next twice the last, up to
 reads, the pieces' rows given in the left rows' order — a single pass's
 rows, and its error where it would stop (`exec::OnWorkers`, which a
 filter's or projection's subqueries share, §8.5 "Subqueries where
-workers evaluate").  A block starts `√(rows / 5)` threads at most
-(`exec::threads_for`: a thread's start and join cost 10–17 µs, a lookup
-2–2.6 µs, measured), so one of under 20 rows — a recursive query's small
-rounds, each a block — runs on the calling thread; a pipeline's lookup
-step takes its batch the same way.  Not under `EXPLAIN ANALYZE`, for an enclosing row,
+workers evaluate").  A block starts `√(rows · cost / start)` threads at
+most — the least of `k · start + rows · cost / k` — with a row's cost
+measured as it runs (`exec::RowCost`, gh #31): while it is not known, a
+block's first rows run on the calling thread, timed one by one, until
+they took a thread's start in all (at least three, their median the
+cost, so that a row the system paused counts as no more than one) or one
+took 250 µs alone (a costly row's block waits for no other); then rows
+on one thread, and the workers' pieces by their own time (their start
+left out), keep it current, averaged.  A thread's start is taken at 20
+µs (measured 10–17 on an idle machine).  The cost is kept with a
+session's kept plan, by the node's address, so the next run starts with
+the threads its rows want.  So a recursive query's small rounds of cheap
+lookups (each round a block, a lookup 2 µs) run on the calling thread,
+and four `JSON_TABLE` rows over 2 MB documents (70 ms each) or a lateral
+nearest-neighbour search (850 µs a row) get every worker; a pipeline's
+lookup step takes its batch the same way.  (Before, a lookup's cost was
+assumed, `exec::threads_for`'s `√(rows / 5)`, which it still is where
+nothing measured it.)  Not under `EXPLAIN ANALYZE`, for an enclosing row,
 for a lookup or condition with a volatile call or a subquery the workers
 cannot run (`vector::parallel_safe_in`), or while a statement on the
 thread holds rows it inserted into a column table unstored (only that
@@ -4717,7 +4730,11 @@ filter on the scan).  A pipeline with a lookup step is cut into morsels
 as small as two leaves' rows (`KvRead::split_points_fine`, where others
 take 64 leaves at least): a lookup costs a hundred times a row's read,
 so a left table of a few thousand rows runs on the workers once rather
-than starting the lookups' threads batch by batch.  On a probe of 20,000
+than starting the lookups' threads batch by batch — unless its range
+cuts into fewer morsels than there are workers (a few leaves of wide
+rows, as 1,000 rows of 1536-dimension vectors are: four morsels kept 4
+of 10 workers busy), when its batches' lookups are spread on the
+workers instead (gh #31).  On a probe of 20,000
 keys into 2,000,000 rows they took a primary-key join from 46 to 24 ms
 on one worker and 27.5 to 7 ms on ten (PostgreSQL 18's index nested
 loop: 27 ms, not run in parallel), a secondary index's from 52 to 38 ms

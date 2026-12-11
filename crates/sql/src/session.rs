@@ -2722,6 +2722,8 @@ pub(crate) struct Planned {
     touched: Vec<String>,
     /// It read a real-time view (§M17 TS5): planned again each run.
     once: bool,
+    /// What its rows' work cost, as measured (gh #31).
+    costs: crate::exec::RowCosts,
 }
 
 /// Binds (checking privileges), optimizes and prunes `q`, to be kept.
@@ -2742,6 +2744,7 @@ fn plan_query(txn: &dyn KvTxn, reg: &Registry, q: &crate::ast::Query) -> Result<
         columns: columns_of(bound.scope.cols.into_iter().map(|c| (c.name, c.ty))),
         touched,
         once,
+        costs: Default::default(),
     }))
 }
 
@@ -2945,6 +2948,7 @@ pub(crate) fn execute_statement(
                         crate::audit::touched(t);
                     }
                     ctx.needed = kept.needed.clone();
+                    ctx.row_costs = Some(&kept.costs);
                     sink.columns(&kept.columns)?;
                     &*kept.plan
                 }

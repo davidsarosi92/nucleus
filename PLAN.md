@@ -21679,3 +21679,23 @@ fails part-way left recoverable.
   `Kv`): 8 threads, 400,000 transactions 607 → 140 ms (−77 %; the total
   rate now 3.3× one thread's, was 0.8×); one thread unchanged (61 → 58
   ms).
+- **2026-12-11** — **gh #31**: a block of per-row work (an index nested
+  loop's lookups, a lateral search, a `JSON_TABLE` call, a filter's
+  subqueries) started `√(rows / 5)` threads, a 2 µs lookup's cost
+  assumed — 4 `JSON_TABLE` rows of 70 ms got none; and a pipeline with a
+  lookup step cut 1,000 rows of 1536-dimension vectors into 4 morsels,
+  4 of 10 workers busy.  Now the threads are `√(rows · cost / start)`
+  with the cost measured (`exec::RowCost`): a block's first rows timed
+  on the calling thread until they took a thread's start (≥ 3, their
+  median; one row alone if it took 250 µs), then serial runs and the
+  workers' own time, averaged; kept with the session's kept plan by the
+  node's address.  A pipeline whose range makes fewer morsels than
+  workers spreads its batches' lookups instead.  Two tries that did not
+  hold: the first row alone timed (a row the system paused under a
+  loaded test run started threads for 12 cheap lookups), and the
+  workers' wall time with the threads' start (it raised the cost each
+  parallel run).  Measured (release, ten workers): `JSON_TABLE` over the
+  4 `features` rows 285 → 98–101 ms (PostgreSQL 122; 103 before the
+  regression); the lateral 1,000 rows' ten nearest 337 → 151–162 ms
+  (149 before); a recursive walk's 21 ancestors 0.11 ms and 2,047
+  descendants 3.0–3.1 ms, both as before within noise (A/B, twice).

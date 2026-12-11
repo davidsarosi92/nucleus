@@ -2680,6 +2680,9 @@ struct Lookup<'a> {
     /// The right side as a read by its whole primary key, if it is one
     /// (a `get` a left row, no plan built: [`crate::exec::KeyLookup`]).
     point: Option<crate::exec::KeyLookup<'a>>,
+    /// What a left row's lookup costs, measured (gh #31): found on the
+    /// first batch (kept with the plan, if it is).
+    cost: std::sync::OnceLock<crate::exec::RowCost>,
 }
 
 impl Lookup<'_> {
@@ -2723,13 +2726,40 @@ impl Lookup<'_> {
     fn apply(&self, b: Batch, cx: Cx) -> Result<Batch> {
         let mut left: Vec<Row> = b.sel.iter().map(|i| b.row(i)).collect();
         let mut out = Vec::new();
-        let workers = crate::exec::threads_for(left.len(), crate::budget::workers());
-        let shared = (workers > 1
-            && cx.outer.is_none()
-            && cx.ctx.profile.is_none()
-            && crate::exec::lookups_parallel_safe(self.right, self.on, cx.ctx))
-        .then(|| cx.ctx.txn.shared())
-        .flatten();
+        let all = crate::budget::workers();
+        // Whether the workers may look up (walks the right side's plan:
+        // asked only when a row's cost is not known or threads are due).
+        let may = all > 1 && cx.outer.is_none() && cx.ctx.profile.is_none();
+        let safe = std::cell::OnceCell::new();
+        let parallel = || {
+            *safe.get_or_init(|| {
+                may && crate::exec::lookups_parallel_safe(self.right, self.on, cx.ctx)
+            })
+        };
+        let cost = self
+            .cost
+            .get_or_init(|| crate::exec::RowCost::of(cx.ctx, self.right as *const Plan as usize));
+        // While a row's cost is not known, the first rows looked up here,
+        // timed, until they took a thread's start: the threads for the
+        // rest are sized by them (gh #31, `exec::OnWorkers` alike).
+        if may && cost.unknown() && left.len() > 1 && parallel() {
+            let mut prefix = crate::exec::Prefix::default();
+            let mut rest = left.into_iter();
+            for l in rest.by_ref() {
+                let started = std::time::Instant::now();
+                self.into(l, cx.ctx, &mut out)?;
+                if prefix.ran(started.elapsed()) {
+                    break;
+                }
+            }
+            prefix.into(cost);
+            left = rest.collect();
+        }
+        let workers = cost.threads(left.len(), all);
+        let (started, n) = (std::time::Instant::now(), left.len());
+        let shared = (workers > 1 && parallel())
+            .then(|| cx.ctx.txn.shared())
+            .flatten();
         if let Some(shared) = shared {
             note_parallel_run();
             let per = left.len().div_ceil((workers * 4).min(left.len()));
@@ -2740,15 +2770,23 @@ impl Lookup<'_> {
                 let rest = left.split_off(per.min(left.len()));
                 pieces.push(std::sync::Mutex::new(std::mem::replace(&mut left, rest)));
             }
+            // The pieces' own time, without the threads' start.
+            let work = std::sync::atomic::AtomicU64::new(0);
             let done = on_workers(cx.ctx, shared, workers, pieces.len(), true, &|wctx, m| {
+                let started = std::time::Instant::now();
                 let piece =
                     std::mem::take(&mut *pieces[m].lock().unwrap_or_else(|e| e.into_inner()));
                 let mut rows = Vec::with_capacity(piece.len());
                 for l in piece {
                     self.into(l, wctx, &mut rows)?;
                 }
+                work.fetch_add(
+                    started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 Ok(rows)
             });
+            cost.measured(std::time::Duration::from_nanos(work.into_inner()), n);
             for piece in done {
                 out.extend(piece.ok_or_else(|| Error::internal("a piece of rows not run"))??);
             }
@@ -2775,6 +2813,9 @@ impl Lookup<'_> {
                         self.into(l, cx.ctx, &mut out)?;
                     }
                 }
+            }
+            if may {
+                cost.measured(started.elapsed(), n);
             }
         } else {
             for l in left {
@@ -2944,6 +2985,7 @@ fn chain<'p>(
                 algo,
                 widths: (left.width(), right.width()),
                 point: crate::exec::KeyLookup::of(right),
+                cost: std::sync::OnceLock::new(),
             };
             steps.push((Step::Lookup(Box::new(lookup)), plan));
             Some((scan, steps))
@@ -4535,6 +4577,14 @@ impl<'a> Morsels<'a> {
         if splits.is_empty() {
             return Ok(None);
         }
+        // A lookup step's range cut into fewer morsels than workers (a few
+        // leaves of wide rows): some workers would idle — its batches'
+        // lookups are shared on the workers instead (`Lookup::apply`, by
+        // their measured cost; gh #31: a lateral search's 1,000 rows made
+        // 4 morsels, 4 of 10 threads busy).
+        if fine && splits.len() + 1 < workers {
+            return Ok(None);
+        }
         let mut bounds = vec![start];
         bounds.extend(splits);
         let n = bounds.len();
@@ -4709,12 +4759,13 @@ pub(crate) fn on_workers_kept<S, T: Send, U: Send>(
     // and the hash joins' key filters.
     let cache = ctx.cache.borrow().clone();
     let key_filters = ctx.key_filters.borrow().clone();
-    let (registry, params, needed, validated, memoize) = (
+    let (registry, params, needed, validated, memoize, row_costs) = (
         ctx.registry,
         ctx.params,
         &ctx.needed,
         ctx.validated,
         ctx.memoize,
+        ctx.row_costs,
     );
     let next = AtomicUsize::new(0);
     let failed = AtomicUsize::new(usize::MAX);
@@ -4734,6 +4785,7 @@ pub(crate) fn on_workers_kept<S, T: Send, U: Send>(
                         let txn = crate::parallel::SharedTxn(shared, instance);
                         let mut wctx = Ctx::new(&txn, registry, params);
                         wctx.needed = needed.clone();
+                        wctx.row_costs = row_costs;
                         wctx.validated = validated;
                         wctx.memoize = memoize;
                         if !cache.is_empty() {
