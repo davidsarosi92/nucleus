@@ -2991,7 +2991,8 @@ fn chain<'p>(
             Some((scan, steps))
         }
         Plan::Scan { access, filter, .. } => {
-            if access.secondary().is_some() {
+            // (A backward scan is read row by row: `exec::scan_where`.)
+            if access.secondary().is_some() || access.is_backward() {
                 return None;
             }
             let steps = filter.iter().map(|f| (Step::Filter(f), plan)).collect();

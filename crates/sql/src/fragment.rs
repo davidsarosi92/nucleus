@@ -988,7 +988,10 @@ fn source(plan: &Plan) -> Option<(&Plan, Vec<Expr>, Vec<Expr>)> {
             filter,
             ..
         } => {
-            if access.secondary().is_some() || table.storage != crate::storage::ROW {
+            if access.secondary().is_some()
+                || access.is_backward()
+                || table.storage != crate::storage::ROW
+            {
                 return None;
             }
             let out = (0..table.columns.len()).map(Expr::Column).collect();

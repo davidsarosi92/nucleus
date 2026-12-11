@@ -33,14 +33,20 @@ Limit: 3
   Project: #2
     Index Scan using primary key on readings (sensor = 's1' AND day = 2026-12-11) filter: ((#0 = 's1') AND (#1 = 2026-12-11))
 
-# Newest first: sorted still (no backward scan yet, gh #44).
+# Newest first: the partition read backward, no sort (gh #44).
 query T
 EXPLAIN SELECT at FROM readings WHERE sensor = 's1' AND day = DATE '2026-12-11' ORDER BY at DESC LIMIT 3
 ----
 Limit: 3
-  Sort: #0 DESC
-    Project: #2
-      Index Scan using primary key on readings (sensor = 's1' AND day = 2026-12-11) filter: ((#0 = 's1') AND (#1 = 2026-12-11))
+  Project: #2
+    Index Scan Backward using primary key on readings (sensor = 's1' AND day = 2026-12-11) filter: ((#0 = 's1') AND (#1 = 2026-12-11))
+
+query T
+SELECT at FROM readings WHERE sensor = 's1' AND day = DATE '2026-12-11' ORDER BY at DESC LIMIT 3
+----
+2026-12-11 04:58:00+00
+2026-12-11 04:55:00+00
+2026-12-11 04:52:00+00
 
 statement ok
 DROP TABLE readings

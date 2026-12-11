@@ -804,14 +804,135 @@ fn same_rows(plan: Plan) -> Plan {
 /// (PostgreSQL's pathkeys, an index scan for an ordering; DuckDB's and
 /// Umbra's order properties.)  A secondary B-tree index's range is read
 /// in its entries' order too: its columns, then the primary key's.
+///
+/// The key's order reversed — every key descending — is a row table's
+/// key range read backward (gh #44; PostgreSQL's backward index scan)
+/// under a `LIMIT` of a few rows: a row read backward costs a descent
+/// (~2 µs against a forward scan's 0.1), so only for the few the limit
+/// takes does it beat reading the range and sorting it.
 fn sorted(plan: Plan) -> Plan {
     match map_children(plan, &sorted) {
-        Plan::Sort { input, keys } if provides(&input, &keys) => *input,
+        Plan::Sort { input, keys } if provides(&input, &keys, false) => *input,
+        Plan::Limit {
+            input,
+            limit,
+            offset,
+        } => {
+            let input = match *input {
+                Plan::Sort { input: below, keys }
+                    if few(limit.as_ref(), offset.as_ref())
+                        && backward_readable(&below)
+                        && provides(&below, &keys, true) =>
+                {
+                    backward(*below)
+                }
+                p => p,
+            };
+            Plan::Limit {
+                input: Box::new(input),
+                limit,
+                offset,
+            }
+        }
         p => p,
     }
 }
 
-fn provides(input: &Plan, keys: &[crate::plan::SortKey]) -> bool {
+/// The most rows a `LIMIT` (and `OFFSET`) of constants may take for a
+/// backward read ([`sorted`]).
+const BACKWARD_MOST: i64 = 1_000;
+
+fn few(limit: Option<&Expr>, offset: Option<&Expr>) -> bool {
+    let n = |e: Option<&Expr>, none: i64| match e {
+        None => Some(none),
+        Some(Expr::Literal(crate::types::Value::Int(n))) => Some(*n),
+        Some(_) => None,
+    };
+    match (n(limit, i64::MAX), n(offset, 0)) {
+        (Some(l), Some(o)) => l.saturating_add(o) <= BACKWARD_MOST,
+        _ => false,
+    }
+}
+
+/// Whether `plan`'s scan (under filters and projections) can be read
+/// backward: a row table's whole table or key range.
+fn backward_readable(plan: &Plan) -> bool {
+    match plan {
+        Plan::Scan { table, access, .. } => {
+            table.storage == crate::storage::ROW
+                && matches!(access, Access::Full | Access::Key { .. })
+        }
+        Plan::Filter { input, .. } | Plan::Secure { input, .. } | Plan::Project { input, .. } => {
+            backward_readable(input)
+        }
+        _ => false,
+    }
+}
+
+/// `plan` with its scan read backward ([`backward_readable`]).
+fn backward(plan: Plan) -> Plan {
+    match plan {
+        Plan::Scan {
+            table,
+            access,
+            filter,
+            estimate,
+        } => {
+            let access = match access {
+                Access::Full => Access::Key {
+                    index: None,
+                    prefix: Vec::new(),
+                    any: Vec::new(),
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    exact: Vec::new(),
+                    backward: true,
+                },
+                Access::Key {
+                    index,
+                    prefix,
+                    any,
+                    lower,
+                    upper,
+                    exact,
+                    ..
+                } => Access::Key {
+                    index,
+                    prefix,
+                    any,
+                    lower,
+                    upper,
+                    exact,
+                    backward: true,
+                },
+                a => a,
+            };
+            Plan::Scan {
+                table,
+                access,
+                filter,
+                estimate,
+            }
+        }
+        Plan::Filter { input, predicate } => Plan::Filter {
+            input: Box::new(backward(*input)),
+            predicate,
+        },
+        Plan::Secure { input, policy } => Plan::Secure {
+            input: Box::new(backward(*input)),
+            policy,
+        },
+        Plan::Project { input, exprs } => Plan::Project {
+            input: Box::new(backward(*input)),
+            exprs,
+        },
+        p => p,
+    }
+}
+
+/// Whether `input`'s rows come in `keys`' order: its key's order, each
+/// key ascending — or, `reversed`, each descending (read backward).
+fn provides(input: &Plan, keys: &[crate::plan::SortKey], reversed: bool) -> bool {
     let Some((order, unique)) = key_order(input) else {
         return false;
     };
@@ -827,7 +948,7 @@ fn provides(input: &Plan, keys: &[crate::plan::SortKey]) -> bool {
         let Some((c, _)) = next.next() else {
             return unique;
         };
-        if k.desc || k.expr != Expr::Column(*c) {
+        if k.desc != reversed || k.expr != Expr::Column(*c) {
             return false;
         }
     }
@@ -1696,6 +1817,7 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
                     lower,
                     upper,
                     exact,
+                    backward: false,
                 },
             ));
         }

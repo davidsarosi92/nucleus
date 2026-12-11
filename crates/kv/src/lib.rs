@@ -971,6 +971,18 @@ pub trait KvTxn: Send {
     /// The pairs with keys in `(start, end)`, ascending.
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>>;
 
+    /// The pairs with keys in `(start, end)`, descending (gh #44: a
+    /// backward index scan's) — `None` where this store cannot read them
+    /// so (the caller reads forward and reverses).  By default `None`.
+    fn scan_rev<'a>(
+        &'a self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Option<KvIter<'a>>> {
+        let _ = (start, end);
+        Ok(None)
+    }
+
     /// The pairs of each of `spans` (`[start, end)`), ascending, into
     /// `out` in the spans' order: a store may read them together (a
     /// cluster's ranges each asked once, PLAN.md §M22 — a lookup join's
@@ -2084,6 +2096,79 @@ impl KvTxn for LocalTxn {
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let scan = self.0.scan(start, end)?;
         Ok(Box::new(scan.map(|r| r.map_err(Error::from))))
+    }
+
+    fn scan_rev<'a>(
+        &'a self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Option<KvIter<'a>>> {
+        // Each next entry the last below the one before
+        // (`Transaction::last_before`); should it stop being able to tell
+        // part way, the rest read forward and reversed.
+        let Some(first) = self.0.last_before(start, end)? else {
+            return Ok(None);
+        };
+        let start: Bound<Vec<u8>> = start.map(<[u8]>::to_vec);
+        let mut pending = Some(first);
+        let mut below: Option<Vec<u8>> = None;
+        let mut tail: Option<std::vec::IntoIter<(Vec<u8>, Vec<u8>)>> = None;
+        let mut done = false;
+        Ok(Some(Box::new(std::iter::from_fn(move || {
+            if let Some(t) = &mut tail {
+                return t.next().map(Ok);
+            }
+            if done {
+                return None;
+            }
+            let start = start.as_ref().map(Vec::as_slice);
+            let got = match pending.take() {
+                Some(got) => got,
+                None => {
+                    let end = Bound::Excluded(below.as_deref().expect("a key before"));
+                    match self.0.last_before(start, end) {
+                        Ok(Some(got)) => got,
+                        Ok(None) => {
+                            let rest: std::result::Result<Vec<_>, _> = match self.0.scan(start, end)
+                            {
+                                Ok(s) => s.collect(),
+                                Err(e) => {
+                                    done = true;
+                                    return Some(Err(e.into()));
+                                }
+                            };
+                            match rest {
+                                Ok(mut rest) => {
+                                    rest.reverse();
+                                    let mut it = rest.into_iter();
+                                    let next = it.next();
+                                    tail = Some(it);
+                                    return next.map(Ok);
+                                }
+                                Err(e) => {
+                                    done = true;
+                                    return Some(Err(e.into()));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            done = true;
+                            return Some(Err(e.into()));
+                        }
+                    }
+                }
+            };
+            match got {
+                None => {
+                    done = true;
+                    None
+                }
+                Some((k, v)) => {
+                    below = Some(k.clone());
+                    Some(Ok((k, v)))
+                }
+            }
+        }))))
     }
 
     fn first(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {

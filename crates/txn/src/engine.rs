@@ -777,6 +777,44 @@ fn versions<'t>(
     ])
 }
 
+/// The store ranges of `(from, to)` that hold user keys' versions, the
+/// last first ([`versions`]'s pieces, for a backward read): the reserved
+/// area (`[SIDE, RESERVED_END)`) left out.
+fn reversed_pieces<'k>(
+    from: Bound<&'k [u8]>,
+    to: Bound<&'k [u8]>,
+) -> Vec<(Bound<&'k [u8]>, Bound<&'k [u8]>)> {
+    let below = |b: Bound<&[u8]>, k: &[u8]| match b {
+        Bound::Unbounded => true,
+        Bound::Included(f) | Bound::Excluded(f) => f < k,
+    };
+    let after = |b: Bound<&[u8]>, k: &[u8]| match b {
+        Bound::Unbounded => true,
+        Bound::Included(t) => t >= k,
+        Bound::Excluded(t) => t > k,
+    };
+    let mut out = Vec::new();
+    // Above the reserved area.
+    if after(to, &RESERVED_END) {
+        let lo = if below(from, &RESERVED_END) {
+            Bound::Included(&RESERVED_END[..])
+        } else {
+            from
+        };
+        out.push((lo, to));
+    }
+    // Below it.
+    if below(from, &SIDE) {
+        let hi = if after(to, &SIDE) {
+            Bound::Excluded(&SIDE[..])
+        } else {
+            to
+        };
+        out.push((from, hi));
+    }
+    out
+}
+
 /// What a serializable transaction read: keys, and key ranges.
 #[derive(Default)]
 struct ReadSet {
@@ -3946,6 +3984,83 @@ impl Transaction {
         }
         self.flush_unlogged()?;
         self.engine.read_many(keys, self.start, self.spilled, out)
+    }
+
+    /// The last key of `(start, end)` this transaction sees, with its
+    /// value — a backward scan's next entry (gh #44): the newest user key
+    /// below `end` among the store's versions and this transaction's own
+    /// writes, read as [`get`](Self::get) reads it, passed over (and the
+    /// next below tried) where it sees none (deleted, or only another
+    /// transaction's intent).  `Ok(None)` where it cannot tell so: a key
+    /// it sees may be in a side area — its own writes spilled, or a
+    /// committed transaction's not yet resolved — or its reads are
+    /// validated (serializable): the caller reads forward instead.
+    pub fn last_before(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Option<Option<(Vec<u8>, Vec<u8>)>>> {
+        if self.isolation == Isolation::Serializable || self.spilled.is_some() {
+            return Ok(None);
+        }
+        self.flush_unlogged()?;
+        if self
+            .engine
+            .unresolved_over(start, end)
+            .iter()
+            .any(|&(_, ts)| ts <= self.start)
+        {
+            return Ok(None);
+        }
+        let lo = match start {
+            Bound::Unbounded => Bound::Unbounded,
+            Bound::Included(s) => Bound::Included(first_version(s)),
+            Bound::Excluded(s) => Bound::Included(after_versions(s)),
+        };
+        let mut end: Bound<Vec<u8>> = end.map(<[u8]>::to_vec);
+        let mut key = Vec::new();
+        loop {
+            if !valid_range(&start.map(<[u8]>::to_vec), &end) {
+                return Ok(Some(None));
+            }
+            let hi = match &end {
+                Bound::Unbounded => Bound::Unbounded,
+                Bound::Included(e) => Bound::Excluded(after_versions(e)),
+                Bound::Excluded(e) => Bound::Excluded(first_version(e)),
+            };
+            // The store's last user key below `end` (its versions'
+            // keys, the reserved area between passed over as `versions`
+            // does).
+            let stored = {
+                let tree = self.engine.store.read()?;
+                let mut found = None;
+                for (a, b) in reversed_pieces(
+                    lo.as_ref().map(Vec::as_slice),
+                    hi.as_ref().map(Vec::as_slice),
+                ) {
+                    let mut scan = tree.range_rev(a, b)?;
+                    if scan.next_key_into(&mut key)? {
+                        let (user, _) =
+                            decode_key(&key).ok_or(Error::Corrupt("undecodable version key"))?;
+                        found = Some(user);
+                        break;
+                    }
+                }
+                found
+            };
+            let own = self
+                .writes
+                .range(start, end.as_ref().map(Vec::as_slice))
+                .next_back()
+                .map(|(k, _)| k.clone());
+            let Some(user) = stored.max(own) else {
+                return Ok(Some(None));
+            };
+            if let Some(v) = self.get(&user)? {
+                return Ok(Some(Some((user, v))));
+            }
+            end = Bound::Excluded(user);
+        }
     }
 
     /// [`scan`](Self::scan), validated as [`get_validated`](Self::get_validated):

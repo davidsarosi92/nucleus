@@ -4666,7 +4666,20 @@ it reads: an `ORDER BY` of it is passed over, in either direction, and
 the order goes on past it, through projections that leave it out too
 (`ORDER BY at` after `sensor = 's1' AND day = …` on the key `(sensor,
 day, at)`, gh #44; a range of `IN (…)` values pins nothing).  `ORDER BY id LIMIT
-10` then reads ten rows.  A projection left giving its input's rows as
+10` then reads ten rows.  The order **reversed** — every key `DESC` —
+under a `LIMIT` (and `OFFSET`) of constants taking at most 1,000 rows,
+on a row table, is a **backward scan** (`EXPLAIN`: `Index Scan
+Backward`, as PostgreSQL's; gh #44): the key range, a primary or
+secondary index's, `IN (…)`'s ranges in reverse, read last key first —
+each next row `Transaction::last_before` the one before, the newest key
+below among the store's versions and the transaction's own writes, read
+as a `get` reads it (a deleted key, another's intent passed over).
+Where it cannot tell so — the transaction's writes spilled, a committed
+transaction's side area not yet resolved in the range, serializable
+reads, a cluster's ranges (`KvTxn::scan_rev` is `None`) — the range is
+read forward and reversed.  A row read backward is a descent each (~2
+µs, a forward scan's ~0.1): past a thousand rows the sort wins.  Vector
+pipelines, morsels and fragments decline it (row by row).  A projection left giving its input's rows as
 they are is dropped (`optimizer::same_rows`).
 An **index nested loop** (`JoinAlgo::Lookup`, `EXPLAIN`: `Index Nested
 Loop`) runs its right side — a table's scan by an index on the join keys,
@@ -10529,17 +10542,16 @@ LIMIT 10;
 
 The primary key is the row's place in the ordered store, so a
 partition's rows are adjacent and a range of it is a scan of the key.
-Not yet: the clustering order taken from that scan — the plan reads the
-partition's range and sorts it (a top-k sort under `LIMIT`), forwards or
-backwards (gh #44: an `ORDER BY` of the key's next columns after
-equalities on its prefix, and a backward scan for `DESC`).  A sparse column is a `JSON` member or a
+The clustering order is taken from that scan: an `ORDER BY` of the key's
+next columns after equalities on its prefix sorts nothing, and `DESC`
+under a small `LIMIT` reads the partition backward (gh #44, §8 sorts).  A sparse column is a `JSON` member or a
 nullable column (a `NULL` costs a bit, in rows and in columns); the LSM
 engine takes writes as Cassandra's memtable and SSTables do; the expiry
 deletes rows whose time has passed.  What wide-column stores do not
 have comes with it: secondary indexes, joins, transactions across
 partitions.  A CQL wire module would be compatibility (principle 11),
 not taken unless asked.  Tests: `slt/102_wide_column.slt` (the example:
-its answers, its plan a range of the key).
+its answers, its plan a range of the key read backward).
 
 ## 9. Server (`nucleus-server`)
 

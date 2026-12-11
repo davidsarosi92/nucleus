@@ -217,6 +217,15 @@ impl<'a> Iterator for Range<'a> {
     }
 }
 
+impl DoubleEndedIterator for Range<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Range::Sorted(it) => it.next_back().map(|(k, v)| (k, v)),
+            Range::Map(it) => it.as_mut()?.next_back(),
+        }
+    }
+}
+
 /// The writes, owned, in key order.
 pub(crate) enum IntoIter {
     Sorted(std::vec::IntoIter<Write>),

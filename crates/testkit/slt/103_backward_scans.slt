@@ -1,0 +1,144 @@
+# Backward scans (gh #44): ORDER BY a key's order reversed under a small
+# LIMIT reads the key range last key first, no sort — the primary key's,
+# a secondary index's, a range's, IN's ranges in reverse — and gives what
+# the sort gave, a transaction's own writes and deletions included.
+
+statement ok
+CREATE TABLE ev (id int PRIMARY KEY, sensor int NOT NULL, at int NOT NULL, v text)
+
+statement ok
+INSERT INTO ev SELECT g, g % 100, g, 'v' || g FROM generate_series(1, 2000) g
+
+statement ok
+CREATE INDEX ev_sensor_at ON ev (sensor, at)
+
+statement ok
+ANALYZE ev
+
+# nucleus-only: EXPLAIN
+query T
+EXPLAIN SELECT id FROM ev ORDER BY id DESC LIMIT 3
+----
+Limit: 3
+  Project: #0
+    Index Scan Backward using primary key on ev (rows=2000)
+
+query I
+SELECT id FROM ev ORDER BY id DESC LIMIT 3
+----
+2000
+1999
+1998
+
+query I
+SELECT id FROM ev WHERE id < 100 ORDER BY id DESC LIMIT 2 OFFSET 1
+----
+98
+97
+
+query I
+SELECT id FROM ev WHERE id > 1995 AND id <= 1998 ORDER BY id DESC LIMIT 10
+----
+1998
+1997
+1996
+
+query I
+SELECT id FROM ev WHERE id > 5000 ORDER BY id DESC LIMIT 3
+----
+
+# A secondary index, its prefix pinned by an equality.
+# nucleus-only: EXPLAIN
+query T
+EXPLAIN SELECT at FROM ev WHERE sensor = 3 ORDER BY at DESC LIMIT 3
+----
+Limit: 3
+  Project: #2
+    Index Scan Backward using ev_sensor_at on ev (sensor = 3) (rows=20)
+
+query I
+SELECT at FROM ev WHERE sensor = 3 ORDER BY at DESC LIMIT 3
+----
+1903
+1803
+1703
+
+query I
+SELECT at FROM ev WHERE sensor = 3 AND at < 1000 ORDER BY at DESC LIMIT 2
+----
+903
+803
+
+# IN's ranges read in reverse.
+query II
+SELECT sensor, at FROM ev WHERE sensor IN (2, 7) ORDER BY sensor DESC, at DESC LIMIT 3
+----
+7 1907
+7 1807
+7 1707
+
+# A filter on the rows read: they are passed over, the order kept.
+query I
+SELECT id FROM ev WHERE v LIKE '%7' ORDER BY id DESC LIMIT 3
+----
+1997
+1987
+1977
+
+# The transaction's own writes and deletions seen, last first.
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM ev WHERE id >= 1999
+
+statement ok
+INSERT INTO ev VALUES (5000, 3, 5000, 'mine')
+
+statement ok
+UPDATE ev SET at = 4000 WHERE id = 1903
+
+query I
+SELECT id FROM ev ORDER BY id DESC LIMIT 3
+----
+5000
+1998
+1997
+
+query I
+SELECT at FROM ev WHERE sensor = 3 ORDER BY at DESC LIMIT 3
+----
+5000
+4000
+1803
+
+statement ok
+ROLLBACK
+
+query I
+SELECT id FROM ev ORDER BY id DESC LIMIT 2
+----
+2000
+1999
+
+# Mixed directions, a large LIMIT, none at all: sorted as before.
+# nucleus-only: EXPLAIN
+query T
+EXPLAIN SELECT id FROM ev ORDER BY id DESC LIMIT 5000
+----
+Limit: 5000
+  Sort: #0 DESC
+    Project: #0
+      Seq Scan on ev (rows=2000)
+
+# nucleus-only: EXPLAIN
+query T
+EXPLAIN SELECT sensor, at FROM ev WHERE sensor IN (2, 7) ORDER BY sensor, at DESC LIMIT 3
+----
+Limit: 3
+  Sort: #0, #1 DESC
+    Project: #1, #2
+      Index Scan using ev_sensor_at on ev (sensor IN (2, 7)) (rows=40)
+
+statement ok
+DROP TABLE ev

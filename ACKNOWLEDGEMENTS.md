@@ -37,6 +37,7 @@ checked against.
 - **PostgreSQL partitioned indexes and Merge Append; Elasticsearch per-shard statistics** — BM25 statistics summed over a partitioned table. §M14.21 T8c; §M14.24 R3.
 - **PostgreSQL's `= ANY(array)` index scans (`ScalarArrayOpExpr` as index quals)** — `col IN (…)` of constants read as a key range a value, in the key's order. gh #42.
 - **PostgreSQL's `pg_stats.correlation` (`compute_scalar_stats`); zone maps — Moerkotte's small materialized aggregates (VLDB 1998), Netezza's and Oracle's** — the values' order against the rows' from the sample, and a column table's full scan costed by the segments its bounds rule out. gh #43.
+- **PostgreSQL's backward index scan (`Index Scan Backward`)** — `ORDER BY … DESC` read from a key range's last key, no sort; written as a newest-visible-key-below step through the MVCC layer. gh #44, `Transaction::last_before`.
 - **PostgreSQL's pathkeys with equivalence classes pinned to a constant** — a key column fixed by an equality passed over when matching `ORDER BY` to an index's order. gh #44.
 
 ## Recursive queries and graphs

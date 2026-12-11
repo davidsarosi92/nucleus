@@ -1807,9 +1807,15 @@ fn scan_where<'a>(
     filter: Option<&Expr>,
     keys: &[(usize, std::sync::Arc<crate::keyfilter::KeyFilter>)],
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
-    let Some((ranges, _)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
+    let Some((mut ranges, _)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
         return Ok(Box::new(std::iter::empty()));
     };
+    if access.is_backward() {
+        ranges.reverse();
+        return in_turn(ranges, move |(start, end, index)| {
+            scan_range_back(table, start, end, index, ctx, wanted)
+        });
+    }
     let fragment = if ranges.first().is_some_and(|r| r.2.is_none()) && ctx.txn.takes_fragments() {
         crate::fragment::of(
             table,
@@ -1868,12 +1874,56 @@ pub fn scan_some<'a>(
     outer: Option<&'a Env<'a>>,
     wanted: Option<&'a [bool]>,
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
-    let Some((ranges, _)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
+    let Some((mut ranges, _)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
         return Ok(Box::new(std::iter::empty()));
     };
+    if access.is_backward() {
+        ranges.reverse();
+        return in_turn(ranges, move |(start, end, index)| {
+            scan_range_back(table, start, end, index, ctx, wanted)
+        });
+    }
     in_turn(ranges, move |(start, end, index)| {
         scan_range(table, start, end, index, ctx, wanted)
     })
+}
+
+/// [`scan_range`] backward, last key first (gh #44): the store's entries
+/// read so where it can ([`nucleus_kv::KvTxn::scan_rev`]), else — a
+/// validated read, a store that cannot, a table not stored as rows —
+/// read forward and reversed.
+fn scan_range_back<'a>(
+    table: &'a Table,
+    start: Vec<u8>,
+    end: Option<Vec<u8>>,
+    index: Option<usize>,
+    ctx: &'a Ctx<'a>,
+    wanted: Option<&'a [bool]>,
+) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
+    let rows_stored = table.storage == crate::storage::ROW;
+    let end_bound = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    let entries = if ctx.validated || (index.is_none() && !rows_stored) {
+        None
+    } else {
+        ctx.txn.scan_rev(Bound::Included(&start), end_bound)?
+    };
+    let Some(entries) = entries else {
+        let mut rows: Vec<_> =
+            scan_range(table, start, end, index, ctx, wanted)?.collect::<Result<_>>()?;
+        rows.reverse();
+        return Ok(Box::new(rows.into_iter().map(Ok)));
+    };
+    if index.is_some() {
+        return Ok(Box::new(index_rows(table, index, entries, ctx, wanted)?));
+    }
+    // The primary index of a row table: each entry its row.
+    let mut labels = crate::enums::Labels::default();
+    Ok(Box::new(entries.map(move |e| {
+        crate::budget::charge_scan()?;
+        let (k, v) = e?;
+        let row = crate::large::read_some(ctx.txn, table, &k, &v, &mut labels, wanted)?;
+        Ok((k, row))
+    })))
 }
 
 /// [`scan_some`]'s rows of the key range `[start, end)` of the primary
@@ -1924,6 +1974,18 @@ fn scan_range_where<'a>(
     } else {
         ctx.txn.scan(Bound::Included(&start), end_bound)?
     };
+    Ok(Box::new(index_rows(table, index, entries, ctx, wanted)?))
+}
+
+/// A secondary index's rows for its `entries`, in their order.
+fn index_rows<'a>(
+    table: &'a Table,
+    index: Option<usize>,
+    entries: nucleus_kv::KvIter<'a>,
+    ctx: &'a Ctx<'a>,
+    wanted: Option<&'a [bool]>,
+) -> Result<IndexRows<'a>> {
+    let storage = crate::storage::of(table)?;
     // A sealed row whose key is destroyed reads as absent: its entries
     // are passed over, and its rows are always fetched (the fetch tells
     // the destroyed).
@@ -1936,7 +1998,7 @@ fn scan_range_where<'a>(
         },
         _ => None,
     };
-    Ok(Box::new(IndexRows {
+    Ok(IndexRows {
         entries,
         storage,
         table,
@@ -1954,7 +2016,7 @@ fn scan_range_where<'a>(
         ready: std::collections::VecDeque::new(),
         group: INDEX_GROUP_FIRST,
         done: false,
-    }))
+    })
 }
 
 /// The columns a secondary index's entries give a scan, no row fetched:
@@ -3312,6 +3374,7 @@ impl<'a> KeyLookup<'a> {
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             exact,
+            backward: false,
         } = access
         else {
             return None;

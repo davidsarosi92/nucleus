@@ -361,6 +361,10 @@ pub enum Access {
         /// not be read for them (an index-only count, PLAN.md §M14.33
         /// S17).
         exact: Vec<Expr>,
+        /// Read last key first (gh #44): an `ORDER BY` the key's order
+        /// reversed under a small `LIMIT`, its sort dropped
+        /// (`optimizer::sorted`).
+        backward: bool,
     },
     /// The rows an index method finds: exactly, for a condition of the
     /// scan's filter it serves (`col @@ q` by a text index, PLAN.md
@@ -436,6 +440,11 @@ pub struct MethodRank {
 }
 
 impl Access {
+    /// Whether it reads its key range last key first (gh #44).
+    pub fn is_backward(&self) -> bool {
+        matches!(self, Access::Key { backward: true, .. })
+    }
+
     /// The secondary index the path reads, if any.
     pub fn secondary(&self) -> Option<usize> {
         match self {
@@ -994,9 +1003,18 @@ impl Plan {
             } => {
                 let mut s = match access {
                     Access::Full => format!("Seq Scan on {}", table.name),
-                    Access::Key { .. } => {
+                    Access::Key { backward, .. } => {
                         let (name, conds) = key_conds(table, access);
-                        format!("Index Scan using {name} on {} ({conds})", table.name)
+                        let scan = if *backward {
+                            "Index Scan Backward"
+                        } else {
+                            "Index Scan"
+                        };
+                        if conds.is_empty() {
+                            format!("{scan} using {name} on {}", table.name)
+                        } else {
+                            format!("{scan} using {name} on {} ({conds})", table.name)
+                        }
                     }
                     Access::Method {
                         index,

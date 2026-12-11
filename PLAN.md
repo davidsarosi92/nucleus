@@ -21747,3 +21747,30 @@ fails part-way left recoverable.
   each entry found by a descent of the primary tree (43 %), where
   PostgreSQL's bitmap heap scan goes to the page; the containment
   re-check (13 %).
+- **2026-12-11** — **gh #44**, second half: a **backward scan**.  An
+  `ORDER BY` whose every key is the scan's key order reversed (`DESC`,
+  pinned columns passed over as in the first half), under a `LIMIT` and
+  `OFFSET` of constants taking at most 1,000 rows, on a row table, drops
+  its sort and reads the key range last key first (`Access::Key {
+  backward }`; `EXPLAIN`: `Index Scan Backward`, PostgreSQL's name and
+  idea).  Under it: `Transaction::last_before(start, end)` — the last
+  user key below `end` among the store's versions (`Tables::range_rev`,
+  the reserved area passed over as `versions` does) and the
+  transaction's own writes, read as `get` reads it, passed over where it
+  sees none; `KvTxn::scan_rev` its iterator (the LocalTxn's), `None`
+  where a store cannot (a cluster's ranges, by default) or the
+  transaction cannot tell (its writes spilled, a committed transaction's
+  side area unresolved in the range, serializable reads): the executor
+  then reads forward and reverses.  The row engine's vector pipelines,
+  morsels and fragments decline a backward scan (read row by row).  A
+  row read backward is a descent of the tree each (~2 µs against a
+  forward scan's ~0.1): hence the limit — past a thousand rows the
+  sort of a forward read wins.  Tests: `tests/last_before.rs` (random
+  writes, deletions, other transactions' commits and held intents
+  against a scan reversed; an older snapshot; spilled writes decline —
+  a mutation, the own writes' maximum taken as the store's alone, fails
+  it), `slt/103_backward_scans.slt`, `slt/102_wide_column.slt` (its
+  newest-first query now unsorted).  One million rows, median of 21:
+  `ORDER BY id DESC LIMIT 10` 27.8 → 0.098 ms; a sensor's latest ten
+  by a secondary index `(sensor, at)` 8.8 → 0.107 ms; `LIMIT 1000` 53.7
+  → 4.1 ms.  The issue is closed.
