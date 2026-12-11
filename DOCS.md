@@ -4552,7 +4552,10 @@ when four splits leave it too large (one key's rows); its rows are given
 as they are found, never gathered (`BlockJoin`: a `LIMIT` stops it, and
 a join of 30,000 rows on a dozen keys no longer writes 2.4 GB of scratch
 space for its `count(*)`).  A recursive `UNION`'s rows seen are a hash
-set up to the limit; past it the same 32 partitions, each a list of runs:
+set up to the limit (by the executor's own hash, `fasthash`, as
+`DISTINCT`'s and an aggregate's `DISTINCT` arguments are — SipHash was a
+fifth of a breadth-first walk's time, gh #45; its rows charged to the
+statement's budget 64 at a time); past it the same 32 partitions, each a list of runs:
 a round's rows go to their partitions as they come and, at its end, each
 partition's are checked against the runs it holds, the new ones given
 (to the result and the next round) and added as a run of their own

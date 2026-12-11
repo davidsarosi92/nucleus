@@ -546,12 +546,19 @@ fn build_node<'a>(
                     out.push(r.clone())?;
                     round.push(r)
                 };
+                // Each row a round makes counts as read: an endless
+                // recursion runs into the statement's budget (charged 64
+                // rows at a time: a thread-local's look a row was a tenth
+                // of a breadth-first walk, gh #45).
+                let mut uncharged = 0;
                 for r in rows {
                     let r = r?;
                     if counted {
-                        // Each row a round makes counts as read: an endless
-                        // recursion runs into the statement's budget.
-                        crate::budget::charge_scan()?;
+                        uncharged += 1;
+                        if uncharged == 64 {
+                            crate::budget::charge_scans(64)?;
+                            uncharged = 0;
+                        }
                     }
                     if *all {
                         give(r)?;
@@ -559,6 +566,7 @@ fn build_node<'a>(
                         seen.offer(r, &mut give)?;
                     }
                 }
+                crate::budget::charge_scans(uncharged)?;
                 seen.end_round(&mut give)?;
                 round.seal()
             };
@@ -804,7 +812,7 @@ impl<'k> Keyed<'k> {
 /// added as a run of its own.  A round's new rows all come out in the
 /// round (in memory as they come, past it at its end).
 struct Seen {
-    memory: HashSet<Row>,
+    memory: HashSet<Row, crate::fasthash::FastBuild>,
     bytes: usize,
     limit: usize,
     /// Past the limit: each partition's runs of rows seen.
@@ -816,7 +824,7 @@ struct Seen {
 impl Seen {
     fn new() -> Self {
         Seen {
-            memory: HashSet::new(),
+            memory: HashSet::default(),
             bytes: 0,
             limit: crate::budget::work_mem(),
             parts: Vec::new(),
@@ -868,7 +876,7 @@ impl Seen {
             // The partition's rows of the round, the first of equals kept
             // in order, less those it holds.
             let mut order = Vec::new();
-            let mut left = HashSet::new();
+            let mut left: HashSet<Row, crate::fasthash::FastBuild> = HashSet::default();
             for r in run.iter() {
                 let r = r?;
                 if left.insert(r.clone()) {
@@ -905,7 +913,7 @@ impl Seen {
 /// in a partition, so no row comes out twice.
 struct Distinct<'a> {
     input: Option<Rows<'a>>,
-    seen: HashSet<Row>,
+    seen: HashSet<Row, crate::fasthash::FastBuild>,
     bytes: usize,
     limit: usize,
     level: u32,
@@ -918,7 +926,7 @@ impl<'a> Distinct<'a> {
     fn new(input: Rows<'a>, level: u32) -> Self {
         Distinct {
             input: Some(input),
-            seen: HashSet::new(),
+            seen: HashSet::default(),
             bytes: 0,
             limit: crate::budget::work_mem(),
             level,
@@ -933,7 +941,7 @@ impl<'a> Distinct<'a> {
             if let Some(input) = &mut self.input {
                 let Some(row) = input.next().transpose()? else {
                     self.input = None;
-                    self.seen = HashSet::new();
+                    self.seen = HashSet::default();
                     if let Some(p) = self.parts.take() {
                         self.pending = p.seal()?.into();
                     }
@@ -4607,7 +4615,7 @@ impl Iterator for BlockJoin<'_> {
 struct AggState {
     acc: Box<dyn Accumulator>,
     /// `DISTINCT`: the arguments seen.
-    seen: Option<HashSet<Vec<Value>>>,
+    seen: Option<HashSet<Vec<Value>, crate::fasthash::FastBuild>>,
     /// `ORDER BY` in the call: (sort keys, arguments) until the end.
     buffer: Option<Vec<(Vec<Value>, Vec<Value>)>>,
 }
@@ -4680,7 +4688,7 @@ pub(crate) fn aggregate<'a>(
         aggs.iter()
             .map(|a| AggState {
                 acc: a.func.start(),
-                seen: a.distinct.then(HashSet::new),
+                seen: a.distinct.then(HashSet::default),
                 buffer: (!a.order.is_empty()).then(Vec::new),
             })
             .collect()

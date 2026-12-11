@@ -21699,3 +21699,15 @@ fails part-way left recoverable.
   regression); the lateral 1,000 rows' ten nearest 337 → 151–162 ms
   (149 before); a recursive walk's 21 ancestors 0.11 ms and 2,047
   descendants 3.0–3.1 ms, both as before within noise (A/B, twice).
+- **2026-12-11** — **gh #45**: the breadth-first `WITH RECURSIVE … UNION`
+  of `bench/graphs.py` (R-MAT 16, 4.4 million rows made, 205,765 kept)
+  spent a fifth of its time in SipHash — the rows seen (`exec::Seen`),
+  `DISTINCT`'s and an aggregate's `DISTINCT` arguments hashed by the
+  standard library's — and a tenth in the statement budget's
+  thread-local, looked at for each row a round made.  Now `fasthash`
+  (§M14.20 V10) for the three, and the round's rows charged 64 at a
+  time.  A map's entry instead of `contains` then `insert` (one hash a
+  row, not two) measured slower (665 against 560 ms) and was not kept.
+  Measured on one loaded machine, alternating: 700 → 560 ms, PostgreSQL
+  18 (the bench's settings, `VACUUM ANALYZE`) 660 ms at the same time —
+  1.06× → 0.85× (the whole run's 475 against 362 ms was on a quiet one).
