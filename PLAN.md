@@ -21949,3 +21949,32 @@ fails part-way left recoverable.
   0.59 s, p90 2.06 → 1.65 s, longest 4.02 → 3.00 s.  Left for #41:
   slow answers from a live leader for 1.2–1.4 s after a peer's kill
   and restart (not yet traced), a write forwarded to a paused leader.
+- **2026-12-11** — **gh #36, step 2**: another node's transaction
+  meeting an intent.  Traced first: in `tests/txn_bench.rs`'s new case
+  (writers on two nodes taking turns on the same two keys) every intent
+  met had its record *committed* already — the cost was not polling but
+  the push, a round of consensus, before the resolve.  Done:
+  `RecordOp::Watch { seen, max }` (record op tag 8), served by the
+  range's leader off the log (`Host::dispatch`): answered at once if
+  the record's status is not `seen` (`mvcc::status_of`; `ANY_STATUS`:
+  always), else parked (`Parked`) until a round applied on its range
+  changes it, `max` µs pass, or the node stops leading.  A transaction
+  meeting an intent looks first (`Transport::watch(.., ANY_STATUS, 0)`)
+  and resolves an ended record's intent without a push; a waiter's
+  sleep is a watch.  Safe off the log: an ended status is final.  Found
+  on the way: the `&T` / `Arc<T>` delegation left out
+  `Transport::gone` (gh #41's) — the cluster's transport is used
+  through an `Arc`, so a gone coordinator was never looked at; now
+  delegated.  Measured (`txn_bench`, three runs each, medians): the
+  turn-taking case 4.17–4.51 → 3.38–3.47 ms with the oracle, 4.29–4.48
+  → 3.47–3.56 ms with hybrid clocks; the others unchanged.  Jepsen (seed
+  12, 300 s): within the runs' spread.  One run of 28 long ones (and 15
+  in Linux containers) found a register not linearizable — not
+  reproduced, gh #47; the test now prints a failing register's history
+  and errors.  Also: CI's test fixes — `few_lookups_start_no_threads`
+  holds rounds of one row to no threads, a join's 12 lookups to their
+  measured cost (gh #31: on musl's debug build they earn two);
+  `a_node_decommissioned_leaves` asks until a node runs the driver;
+  `cluster_nodes` prints the watcher's directory while a lost node's
+  replicas are not replaced (gh #46).  Idea taken: CockroachDB's
+  `txnwait.Queue` (its documentation).

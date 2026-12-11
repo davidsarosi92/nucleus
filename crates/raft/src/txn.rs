@@ -131,6 +131,26 @@ pub trait Transport {
         let _ = txn;
         async { false }
     }
+    /// Waits at most `micros` for transaction `txn`'s record beside
+    /// `anchor` to leave status `seen` ([`crate::mvcc::status_of`]) —
+    /// told by its range's leader the moment it does (gh #36, CockroachDB's
+    /// wait queue) — and returns it if it ended then (committed or
+    /// aborted).  By default a sleep of `micros`.
+    fn watch(
+        &self,
+        anchor: &[u8],
+        txn: TxnId,
+        seen: u8,
+        micros: u64,
+    ) -> impl Future<Output = Option<Record>> {
+        let _ = (anchor, txn, seen);
+        async move {
+            if micros > 0 {
+                self.sleep(micros).await;
+            }
+            None
+        }
+    }
     /// The bound on clock offset (µs): 0 for the oracle — no uncertainty.
     fn max_offset(&self) -> u64;
     /// `ops` sent at once (a parallel commit's record and writes, a
@@ -227,6 +247,18 @@ macro_rules! delegate {
         }
         fn finished(&self, txn: TxnId) -> impl Future<Output = bool> {
             (**self).finished(txn)
+        }
+        fn gone(&self, txn: TxnId) -> impl Future<Output = bool> {
+            (**self).gone(txn)
+        }
+        fn watch(
+            &self,
+            anchor: &[u8],
+            txn: TxnId,
+            seen: u8,
+            micros: u64,
+        ) -> impl Future<Output = Option<Record>> {
+            (**self).watch(anchor, txn, seen, micros)
         }
         fn die(&self) -> bool {
             (**self).die()
@@ -857,6 +889,27 @@ impl<T: Transport> Txn<T> {
         if self.t.finished(i.txn).await {
             return Ok(());
         }
+        // Ended already — its finish's first round done, its intents not
+        // yet resolved: looked at its range's leader, off the log (one
+        // message, no round of consensus), and resolved without a push (gh
+        // #36).
+        let ended = self
+            .t
+            .watch(&i.anchor, i.txn, crate::mvcc::ANY_STATUS, 0)
+            .await;
+        if let Some(r) = ended {
+            let outcome = match r.status {
+                Status::Committed => Outcome::Commit(r.ts),
+                _ => Outcome::Abort,
+            };
+            self.must(TxnOp::Resolve {
+                key: k.to_vec(),
+                txn: i.txn,
+                outcome,
+            })
+            .await?;
+            return Ok(());
+        }
         // Waited on a while: its coordinator looked at — gone, its record
         // abandoned now (gh #41).
         let gone = *wait >= LOOK_AFTER && self.t.gone(i.txn).await;
@@ -875,6 +928,7 @@ impl<T: Transport> Txn<T> {
             TxnOut::Record(r) => r,
             _ => return Err(Error::Unavailable),
         };
+        let seen = crate::mvcc::status_of(rec.as_ref());
         let outcome = match rec {
             Some(Record {
                 status: Status::Committed,
@@ -906,11 +960,19 @@ impl<T: Transport> Txn<T> {
             // way, a parallel commit's): waited on.
             _ => None,
         };
-        let Some(outcome) = outcome else {
-            self.late()?;
-            self.t.sleep(*wait).await;
-            *wait = (*wait * 2).min(WAIT_MAX);
-            return Ok(());
+        let outcome = match outcome {
+            Some(o) => o,
+            // Waited on at its range's leader: woken as it ends (gh #36).
+            None => {
+                self.late()?;
+                let ended = self.t.watch(&i.anchor, i.txn, seen, *wait).await;
+                *wait = (*wait * 2).min(WAIT_MAX);
+                match ended.map(|r| (r.status, r.ts)) {
+                    Some((Status::Committed, ts)) => Outcome::Commit(ts),
+                    Some((Status::Aborted, _)) => Outcome::Abort,
+                    _ => return Ok(()),
+                }
+            }
         };
         self.must(TxnOp::Resolve {
             key: k.to_vec(),

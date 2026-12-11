@@ -496,10 +496,25 @@ fn a_cluster_of_servers_through_failures() {
     let watcher = (0..5).find(|&i| i != leaving && i != lost).unwrap();
     let t = Instant::now();
     servers[lost].kill();
+    let mut looks = 0;
     let replaced = until(
         "the lost node's replicas replaced",
         Duration::from_secs(120),
-        &mut || placed(watcher, std::slice::from_ref(&lost_id)),
+        &mut || {
+            let done = placed(watcher, std::slice::from_ref(&lost_id));
+            looks += 1;
+            // Not yet, a long while: the directory as the watcher sees it,
+            // for the failure's reader (gh #46).
+            if !done && looks % 300 == 0 {
+                for q in [
+                    "SELECT * FROM nc_catalog.nodes ORDER BY node_id",
+                    "SELECT * FROM nc_catalog.cluster_ranges",
+                ] {
+                    eprintln!("{q}: {:?}", rows(&at(watcher), q));
+                }
+            }
+            done
+        },
     );
     std::thread::sleep(Duration::from_secs(1));
     let pause = longest_pause(&seen.lock().unwrap(), t, Instant::now());

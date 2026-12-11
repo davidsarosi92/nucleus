@@ -183,10 +183,11 @@ fn a_node_decommissioned_leaves() {
     let id = nodes[leaving].id();
     assert!(d.ranges.iter().all(|r| r.voters.contains(&id)));
     let started = Instant::now();
-    assert!(
-        nodes.iter().any(|n| n.ask(Request::Decommission(id))),
-        "one node runs the driver"
-    );
+    // (Asked until a node runs the driver: on a slow runner it may be
+    // moving just then — Windows CI.)
+    wait("the decommission asked", || {
+        nodes.iter().any(|n| n.ask(Request::Decommission(id)))
+    });
     let gone = |n: &Arc<KvNode>| {
         n.status().directory.is_some_and(|d| {
             d.nodes

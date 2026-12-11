@@ -1226,6 +1226,17 @@ impl Node {
         self.compact(g, false)
     }
 
+    /// Transaction `txn`'s record beside `anchor`, as applied here (gh
+    /// #36: a watch's look — an ended record stays so, a status seen
+    /// here was the record's).
+    pub fn record(
+        &self,
+        anchor: &[u8],
+        txn: crate::mvcc::TxnId,
+    ) -> Fallible<Option<crate::mvcc::Record>> {
+        Ok(self.db.read(|t| crate::mvcc::record(t, anchor, txn))?)
+    }
+
     /// A transactional command for group `g`, looked at before it is
     /// proposed (gh #37): a read-only one answered at once by the lease —
     /// this node leading `g`, holding its lease and having applied its

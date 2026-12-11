@@ -2967,7 +2967,15 @@ and resolving still running (a client's next transaction on the keys
 of its last), is waited for there — woken when that finish ends, at
 most 1 s — not pushed and polled (gh #36); the waiter resolves
 nothing itself: an intent resolved before its record says committed
-would read, to another recovering the record, as a write never made.  A
+would read, to another recovering the record, as a write never made.
+An intent of another node's transaction (gh #36, CockroachDB's wait
+queue): its record is first looked at on its range's leader, off the
+log (`RecordOp::Watch`: one message, no round of consensus) — ended
+already, its finish not yet done, the intent is resolved without a
+push; else pushed, and a waiter's wait is a *watch* there: the leader
+holds the answer until the record's status changes (each applied round
+of its range looks) or the wait is up, instead of a sleep.  A record's
+ended status is final, so a look at any applied copy is safe.  A
 committed transaction's timestamp is passed by the source before its
 answer (the oracle asked until past it; with hybrid clocks the
 coordinator's own clock waits past it — a write pushed above a new

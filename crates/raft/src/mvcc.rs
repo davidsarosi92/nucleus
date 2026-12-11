@@ -1003,6 +1003,32 @@ pub enum RecordOp {
     },
     /// Read only.
     Get,
+    /// Read only, its answer held by the range's leader until the
+    /// record's status is no longer `seen` ([`status_of`]) or `max` µs
+    /// passed (gh #36: a waiter told the moment the transaction it waits
+    /// on ends, not polling with pushes and sleeps — CockroachDB's wait
+    /// queue at the record's leaseholder).  Applied, a get.
+    Watch {
+        #[allow(missing_docs)]
+        seen: u8,
+        #[allow(missing_docs)]
+        max: u64,
+    },
+}
+
+/// A watch's `seen` no status has: answered at once, the record as it is.
+pub const ANY_STATUS: u8 = u8::MAX;
+
+/// A record's status as [`RecordOp::Watch`] compares it: 0 none, 1
+/// pending, 2 staging, 3 committed, 4 aborted.
+pub fn status_of(r: Option<&Record>) -> u8 {
+    match r.map(|r| &r.status) {
+        None => 0,
+        Some(Status::Pending) => 1,
+        Some(Status::Staging(_)) => 2,
+        Some(Status::Committed) => 3,
+        Some(Status::Aborted) => 4,
+    }
 }
 
 /// A transactional command on a range (PLAN.md §M21): on one key or a
@@ -1355,6 +1381,11 @@ impl TxnOp {
                         w.u64(ts.raw());
                         w.u8(u8::from(*commit));
                     }
+                    RecordOp::Watch { seen, max } => {
+                        w.u8(8);
+                        w.u8(*seen);
+                        w.u64(*max);
+                    }
                 }
             }
             TxnOp::Scans {
@@ -1517,6 +1548,10 @@ impl TxnOp {
                     7 => RecordOp::Recover {
                         ts: ts(r)?,
                         commit: read_bool(r)?,
+                    },
+                    8 => RecordOp::Watch {
+                        seen: r.u8()?,
+                        max: r.u64()?,
                     },
                     _ => return None,
                 },

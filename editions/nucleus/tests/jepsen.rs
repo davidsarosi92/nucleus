@@ -593,6 +593,8 @@ struct RegEvent {
     process: u64,
     ty: &'static str,
     op: RegOp,
+    /// When it happened, since the test began (a failure's history).
+    at: Duration,
 }
 
 /// Registers each take this many operations, then the next one takes
@@ -601,7 +603,11 @@ struct RegEvent {
 const REG_OPS: u64 = 100;
 
 struct Registers {
+    began: Instant,
     events: Mutex<Vec<RegEvent>>,
+    /// The errors operations failed with, by register and process (a
+    /// failure's history).
+    errors: Mutex<Vec<(u64, u64, String)>>,
     /// Operations planned, and the next value written (each written once).
     ops: AtomicU64,
     value: AtomicU64,
@@ -614,6 +620,7 @@ impl Registers {
             process,
             ty,
             op,
+            at: self.began.elapsed(),
         });
     }
 }
@@ -669,6 +676,7 @@ fn registrar(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, regs: Arc<Registers
             Ok(None) => regs.record(k, process, "fail", op),
             Err(e) => {
                 let e = e.to_string();
+                regs.errors.lock().unwrap().push((k, process, e.clone()));
                 // A read changes nothing: failed, whatever happened.
                 if matches!(op, RegOp::Read(_)) || definitely_not(&e) {
                     regs.record(k, process, "fail", op);
@@ -1011,7 +1019,9 @@ fn a_cluster_through_a_nemesis() {
         })
         .collect();
     let regs = Arc::new(Registers {
+        began: Instant::now(),
         events: Mutex::new(Vec::new()),
+        errors: Mutex::new(Vec::new()),
         ops: AtomicU64::new(0),
         value: AtomicU64::new(1),
     });
@@ -1168,6 +1178,17 @@ fn a_cluster_through_a_nemesis() {
         .collect();
     if !bad.is_empty() {
         failures.push(format!("registers not linearizable: {bad:?}"));
+        // Their histories, with the errors met, for the failure's reader.
+        let errors = regs.errors.lock().unwrap();
+        for k in &bad {
+            eprintln!("---- register {k}");
+            for e in events.iter().filter(|e| e.key == *k) {
+                eprintln!("{:>10.3?} p{} {} {:?}", e.at, e.process, e.ty, e.op);
+            }
+            for (_, p, e) in errors.iter().filter(|e| e.0 == *k) {
+                eprintln!("error p{p}: {e}");
+            }
+        }
     }
     eprintln!(
         "{} faults; {transfers} transfers; {all} list transactions, {committed} committed \

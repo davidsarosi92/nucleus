@@ -26,12 +26,12 @@
 use std::collections::VecDeque;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nucleus_kv::{Error, Kv, KvIter, KvTxn, Result, Timestamp, TxnOptions};
 use nucleus_platform::Platform;
 use nucleus_platform::real::RealPlatform;
-use nucleus_raft::mvcc::{TxnId, TxnOp, TxnOut};
+use nucleus_raft::mvcc::{Record, RecordOp, TxnId, TxnOp, TxnOut};
 use nucleus_raft::time::{Hybrid, Source};
 use nucleus_raft::txn::{self, Fault, Transport, Txn, block_on};
 use nucleus_wire::kv::{Op as WireOp, Reply};
@@ -210,6 +210,26 @@ impl Transport for NodeTransport {
             .wait_timeout_while(g, FINISH_WAIT, |f| f.contains(&txn))
             .unwrap_or_else(|e| e.into_inner());
         true
+    }
+
+    /// Asked of the record's range leader, which holds the answer until
+    /// the record changes (gh #36); failed, the rest of `micros` slept.
+    async fn watch(&self, anchor: &[u8], txn: TxnId, seen: u8, micros: u64) -> Option<Record> {
+        let started = Instant::now();
+        let op = TxnOp::Record {
+            anchor: anchor.to_vec(),
+            txn,
+            op: RecordOp::Watch { seen, max: micros },
+        };
+        match self.run(&op) {
+            Ok(TxnOut::Record(Some(r))) if r.ended() => Some(r),
+            Ok(_) => None,
+            Err(_) => {
+                let left = Duration::from_micros(micros).saturating_sub(started.elapsed());
+                std::thread::sleep(left);
+                None
+            }
+        }
     }
 
     async fn call_where(&self, op: TxnOp, fragment: &[u8]) -> std::result::Result<TxnOut, Fault> {

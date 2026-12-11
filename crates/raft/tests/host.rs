@@ -206,3 +206,70 @@ fn timestamps_from_hybrid_clocks_rise_through_every_node() {
         max_offset: Source::DEFAULT_MAX_OFFSET,
     });
 }
+
+/// A watch of a transaction's record (gh #36): held by the range's
+/// leader while the record keeps the status the watcher saw, answered
+/// the moment it ends — not at its time — and at its time if it does
+/// not; a watch of no status answered at once.
+#[test]
+fn a_watch_is_answered_as_its_record_ends() {
+    use nucleus_raft::mvcc::{ANY_STATUS, Outcome, RecordOp, TxnOp, TxnOut, status_of};
+    use nucleus_raft::time::Hybrid;
+    let net: Net = Arc::default();
+    let mut hosts = BTreeMap::new();
+    hosts.insert(
+        1,
+        start(
+            &net,
+            fast(first_node(1, b"n1", b"zone=a", 1, Source::Oracle)),
+            &[],
+        ),
+    );
+    let anchor = vec![0x01, b'a'];
+    let record = |op| {
+        Op::Txn(TxnOp::Record {
+            anchor: anchor.clone(),
+            txn: 7,
+            op,
+        })
+    };
+    let ts = Hybrid::new(1_000, 0);
+    call(&hosts, 1, record(RecordOp::Begin { ts, now: ts })).expect("begun");
+    let watch = |seen, max| {
+        let began = Instant::now();
+        let out = match hosts[&1].call(record(RecordOp::Watch { seen, max })) {
+            Answer::Done(Some(b)) => TxnOut::decode(&b).expect("an out"),
+            a => panic!("{a:?}"),
+        };
+        let TxnOut::Record(r) = out else {
+            panic!("{out:?}")
+        };
+        (status_of(r.as_ref()), began.elapsed())
+    };
+    // No status seen: at once.
+    let (status, took) = watch(ANY_STATUS, 5_000_000);
+    assert_eq!(status, 1);
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    // Pending seen, nothing changing: at its time.
+    let (status, took) = watch(1, 100_000);
+    assert_eq!(status, 1);
+    assert!(took >= Duration::from_millis(100), "{took:?}");
+    // Pending seen, committed meanwhile: as it ends.
+    std::thread::scope(|s| {
+        let w = s.spawn(|| watch(1, 4_000_000));
+        std::thread::sleep(Duration::from_millis(200));
+        call(
+            &hosts,
+            1,
+            record(RecordOp::End {
+                outcome: Outcome::Commit(ts),
+            }),
+        );
+        let (status, took) = w.join().unwrap();
+        assert_eq!(status, 3, "committed");
+        assert!(
+            took >= Duration::from_millis(150) && took < Duration::from_secs(2),
+            "{took:?}"
+        );
+    });
+}

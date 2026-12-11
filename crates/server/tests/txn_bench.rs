@@ -12,7 +12,8 @@
 //! - one round of consensus: the replicated store's put (`Op::Put`);
 //! - a transaction writing one key (one range: one-phase commit);
 //! - a transaction writing two keys on two ranges led by different
-//!   nodes (a parallel commit);
+//!   nodes (a parallel commit) — again, and by writers on two nodes
+//!   taking turns (each meeting the other's intents, gh #36);
 //! - a transaction reading one key (no commit work).
 //!
 //! `cargo test --release -p nucleus-server --test txn_bench -- --ignored
@@ -202,6 +203,14 @@ fn run(source: &str) {
     });
     measure("a transaction writing a key on each of two ranges", |i| {
         commit_put(&kv, &[b"a".to_vec(), b"z".to_vec()], &i.to_be_bytes())
+    });
+    // Two writers on two nodes taking turns: each meets the intents of
+    // the other's last transaction, its finish still running there (gh
+    // #36: waited for at the record's leader, not polled).
+    let kv1 = ClusterKv::new(Arc::clone(&nodes[1])).unwrap();
+    measure("… two ranges, the last writer on another node", |i| {
+        let kv: &dyn Kv = if i % 2 == 0 { &kv } else { &kv1 };
+        commit_put(kv, &[b"a".to_vec(), b"z".to_vec()], &i.to_be_bytes())
     });
     measure("… two ranges, new keys each time (no intent met)", |i| {
         let (mut a, mut z) = (b"a".to_vec(), b"z".to_vec());

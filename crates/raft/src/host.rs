@@ -28,6 +28,7 @@ use nucleus_platform::FileSystem;
 use crate::driver::{Control, Directory, Request};
 use crate::kv::{Command, Op, Out};
 use crate::multi::{GroupId, MultiNode};
+use crate::mvcc::{RecordOp, TxnId, TxnOp, TxnOut};
 use crate::node::{Engine, Event, Fallible, Leased, Node, Setup};
 use crate::store::LogStore;
 use crate::time::{Hybrid, Source};
@@ -242,6 +243,7 @@ impl Host {
                     ticks: 0,
                     join_at: 0,
                     times: BTreeMap::new(),
+                    parked: Vec::new(),
                     next_time: 0,
                 };
                 run.run(&rx);
@@ -409,6 +411,20 @@ struct Run {
     /// Requests for timestamps out, by id.
     times: BTreeMap<u64, TimeAsk>,
     next_time: u64,
+    /// Watches of transactions' records held until they change (gh #36).
+    parked: Vec<Parked>,
+}
+
+/// A watch of a transaction's record ([`RecordOp::Watch`]) held by the
+/// range's leader here until the record's status is not `seen`, `until`
+/// passes, or it stops leading the range.
+struct Parked {
+    g: GroupId,
+    anchor: Vec<u8>,
+    txn: TxnId,
+    seen: u8,
+    until: Instant,
+    reply: Sender<Answer>,
 }
 
 /// A request for timestamps out.
@@ -450,7 +466,11 @@ impl Run {
                 }
                 continue;
             }
-            match rx.recv_timeout(next - now) {
+            if !self.parked.is_empty() {
+                self.watched(None, now);
+            }
+            let until = self.parked.iter().map(|p| p.until).fold(next, Instant::min);
+            match rx.recv_timeout(until.saturating_duration_since(now)) {
                 Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(input) => {
                     // What is waiting taken with it, then one round for all
@@ -481,6 +501,43 @@ impl Run {
         }
         for w in self.lanes.queue.drain(..) {
             let _ = w.reply.send(Answer::Stopped);
+        }
+        for p in self.parked.drain(..) {
+            let _ = p.reply.send(Answer::Stopped);
+        }
+    }
+
+    /// The watches parked on group `g` (`None`: on any) looked at: each
+    /// whose record's status changed, whose time is up, or whose range
+    /// this node no longer leads, answered with the record as it is here
+    /// (gh #36).
+    fn watched(&mut self, g: Option<GroupId>, now: Instant) {
+        let mut i = 0;
+        while i < self.parked.len() {
+            let p = &self.parked[i];
+            if g.is_some_and(|g| g != p.g) {
+                i += 1;
+                continue;
+            }
+            let read = self.node.record(&p.anchor, p.txn);
+            let Some(rec) = self.fail(read) else {
+                let p = self.parked.swap_remove(i);
+                let _ = p.reply.send(Answer::Unknown);
+                continue;
+            };
+            let p = &self.parked[i];
+            let leads = self
+                .node
+                .raft(p.g)
+                .is_some_and(|r| r.role() == Role::Leader);
+            if crate::mvcc::status_of(rec.as_ref()) != p.seen || p.until <= now || !leads {
+                let p = self.parked.swap_remove(i);
+                let _ = p
+                    .reply
+                    .send(Answer::Done(Some(TxnOut::Record(rec).encode())));
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -707,6 +764,37 @@ impl Run {
                     .send(Answer::Elsewhere(hint.or_else(|| self.elsewhere_for(key))));
                 continue;
             }
+            // A watch of a record: answered at once if it changed, else
+            // parked here until it does (gh #36).
+            if let Op::Txn(TxnOp::Record {
+                anchor,
+                txn,
+                op: RecordOp::Watch { seen, max },
+            }) = &w.op
+            {
+                let p = Parked {
+                    g,
+                    anchor: anchor.clone(),
+                    txn: *txn,
+                    seen: *seen,
+                    until: Instant::now()
+                        + Duration::from_micros(*max).min(self.config.call_timeout),
+                    reply: w.reply,
+                };
+                let read = self.node.record(&p.anchor, p.txn);
+                match self.fail(read) {
+                    Some(rec) if crate::mvcc::status_of(rec.as_ref()) != p.seen => {
+                        let _ = p
+                            .reply
+                            .send(Answer::Done(Some(TxnOut::Record(rec).encode())));
+                    }
+                    Some(_) => self.parked.push(p),
+                    None => {
+                        let _ = p.reply.send(Answer::Unknown);
+                    }
+                }
+                continue;
+            }
             // A transactional read answered by the lease, a write pushed
             // above the reads it served (gh #37).
             let mut op = w.op.clone();
@@ -795,6 +883,9 @@ impl Run {
                 let r = self.node.apply(g, usize::MAX);
                 if self.fail(r).is_none() {
                     return false;
+                }
+                if !self.parked.is_empty() {
+                    self.watched(Some(g), Instant::now());
                 }
                 let r = self.node.send_snapshots(g);
                 if self.fail(r).is_none() {
