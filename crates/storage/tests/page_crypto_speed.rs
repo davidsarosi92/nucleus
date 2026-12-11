@@ -118,6 +118,7 @@ fn store_load_and_scan_encrypted() {
             compaction_bytes_per_sec: 0,
             lsm_cache_bytes: nucleus_storage::lsm::BLOCK_CACHE_BYTES,
             redo_bytes: nucleus_storage::store::REDO_BYTES,
+            redo_filter: None,
         };
         let t = Instant::now();
         {

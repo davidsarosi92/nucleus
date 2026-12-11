@@ -622,6 +622,76 @@ fn recovery_keeps_commits_and_timestamps() {
     assert!(put(&e, "c", "3") > ts);
 }
 
+/// Recovery drops what the commits it replays dropped (gh #40): a crash
+/// after many overwrites of a few keys, with no checkpoint since, leaves
+/// a key's versions as commits left them — not every one the log since
+/// wrote — while what the history keeps still reads, and redo gathering
+/// little or much.
+#[test]
+fn recovery_drops_what_commits_dropped() {
+    for history in [0u64, 7] {
+        for redo_bytes in [0usize, 4096, nucleus_storage::store::REDO_BYTES] {
+            let opts = || EngineOptions {
+                history,
+                checkpoint_wal_bytes: u64::MAX,
+                store: StoreOptions {
+                    redo_bytes,
+                    ..opts().store
+                },
+                ..opts()
+            };
+            let p = Arc::new(SimPlatform::new(history + redo_bytes as u64));
+            let e = engine_on(&p, opts()).unwrap();
+            let rng = SplitMix64::new(9);
+            let mut model: BTreeMap<String, String> = BTreeMap::new();
+            let mut states = Vec::new();
+            for i in 0..600 {
+                let k = format!("k{}", rng.below(12));
+                let ts = if rng.below(9) == 0 {
+                    let mut t = e.begin();
+                    t.delete(k.as_bytes()).unwrap();
+                    model.remove(&k);
+                    t.commit().unwrap()
+                } else {
+                    model.insert(k.clone(), format!("{i}"));
+                    put(&e, &k, &format!("{i}"))
+                };
+                states.push((ts, model.clone()));
+            }
+            drop(e);
+            p.sim_fs().crash();
+            let e = engine_on(&p, opts()).unwrap();
+            let want: Vec<(String, String)> = model.clone().into_iter().collect();
+            assert_eq!(
+                scan_all(&e.begin()),
+                want,
+                "history {history} redo {redo_bytes}"
+            );
+            // What the history keeps reads as it was.
+            for (ts, m) in states.iter().rev().take(history as usize) {
+                let t = e
+                    .begin_with(TxnOptions {
+                        at: Some(*ts),
+                        ..TxnOptions::default()
+                    })
+                    .unwrap();
+                let m: Vec<(String, String)> = m.clone().into_iter().collect();
+                assert_eq!(
+                    scan_all(&t),
+                    m,
+                    "history {history} redo {redo_bytes} at {ts}"
+                );
+            }
+            // A few versions a key, not the log's 600.
+            let versions = e.version_count().unwrap();
+            assert!(
+                versions <= 12 * (history + 3),
+                "history {history} redo {redo_bytes}: {versions} versions"
+            );
+        }
+    }
+}
+
 #[test]
 fn crash_at_every_io_point() {
     for mode in [CrashMode::DropUnsynced, CrashMode::Torn] {

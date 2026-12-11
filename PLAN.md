@@ -21868,3 +21868,24 @@ fails part-way left recoverable.
   424–451 µs: no lease reads there); one-phase writes 413–434 µs, within
   noise.  The cost: just after a lease moves, writes on its range are
   pushed up to the clocks' bound ahead and wait it out at commit.
+- **2026-12-11** — **gh #40** (a crash's replay writes the collected
+  versions back; redo gathers several times its budget): recovery's
+  passes now drop, on the main branch, what the commits they replay
+  dropped — `StoreOptions::redo_filter`, made by the engine for each pass
+  (`recovery_filter`: the commit filter `Collect` at the retention's
+  watermark reckoned from the last commit replayed and the history's
+  start; with a retention by time, from the history's start only; a
+  tombstone that may hide a committed intent kept).  No snapshot is open
+  after a crash, so this watermark is never above the one the engine
+  opens with.  Other branches keep every version (one may still be
+  rolled back to a past snapshot).  The gathered writes are counted as
+  their memory (136 bytes beside key and value, not 64) and deduplicated
+  in place, handed over to the tree (no second list, no copies).  A probe
+  (210 000 commits of 4 puts over 600 keys, 129 MiB of log, reopened
+  after a kill): data file 155 → 1 MiB, peak RSS 414 → 301 MB (that
+  peak is the redo budget, an eighth of the machine, nearly all of the
+  log fitting in one pass), 0.66 → 0.58 s.  Test:
+  `recovery_drops_what_commits_dropped` (history 0 and 7, redo gathering
+  none, little, all; fails without the filter — 600 versions — and with
+  the history left out of the watermark).  No outside technique: the
+  commit's own filter, applied where replay rewrites leaves.

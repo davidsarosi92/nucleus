@@ -51,6 +51,7 @@ fn opts() -> StoreOptions {
         lsm_cache_bytes: nucleus_storage::lsm::BLOCK_CACHE_BYTES,
         // Recovery gathers a few batches at a time: its passes tested.
         redo_bytes: 512,
+        redo_filter: None,
     }
 }
 

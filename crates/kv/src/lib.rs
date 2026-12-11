@@ -1550,6 +1550,8 @@ fn store_options(opts: &Options) -> StoreOptions {
         // leave of it (at least a quarter).
         lsm_cache_bytes: opts.cache_bytes.max(1 << 20),
         redo_bytes: redo_bytes(),
+        // (The engine's own.)
+        redo_filter: None,
     }
 }
 

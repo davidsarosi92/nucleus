@@ -804,7 +804,17 @@ Recovery gathers the replayed batches' puts and deletes, up to
 logged — in one pass over the tree (`apply_sorted`), each leaf read and
 written once a pass rather than once a row; a batch removing ranges is
 applied as logged, after what was gathered (page-ordered redo, issue
-#14).  Recovery checkpoints once if it replayed anything; a checkpoint
+#14).  A gathered write is counted as the memory it takes — its key and
+value and 136 bytes beside (its tuple, the stable sort's buffer, the
+allocations'): measured, the peak stays near `redo_bytes` (gh #40).  On
+the main branch the leaves a pass rewrites drop what `redo_filter`
+(made by the transaction layer for each pass) says: the engine's
+`recovery_filter` drops what its commits dropped — a key's versions
+under its newest at or below the retention's watermark, reckoned from
+the last commit replayed — so the data file does not grow to the log's
+size (a probe: 210 000 commits over 600 keys, 129 MiB of log, reopened
+after a crash: a 155 MiB data file and 414 MB at the peak before, 1 MiB
+and 301 MB after).  Recovery checkpoints once if it replayed anything; a checkpoint
 the WAL does not line up with (ahead of its end, or its start after
 it) is corruption.  Options: `cache_pages` (default 1024),
 `wal_segment_size` (default 16 MiB), `redo_bytes` (default 64 MiB; the

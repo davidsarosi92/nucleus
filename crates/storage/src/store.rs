@@ -130,6 +130,27 @@ pub struct StoreOptions {
     /// pass instead of once a row (issue #14); about twice that at the
     /// peak, while a pass is applied.  0: each batch as it was logged.
     pub redo_bytes: usize,
+    /// What the main branch's recovery drops from the leaves its replay
+    /// rewrites, as its commits did (gh #40): made, for each pass the
+    /// replay applies, from the tree as it stands and the meta of the
+    /// last batch replayed.  `None`: nothing dropped — what commits
+    /// dropped since the checkpoint comes back, for vacuum to sweep.
+    pub redo_filter: Option<RedoFilter>,
+}
+
+/// Makes the filter a recovery's replay drops entries with
+/// ([`StoreOptions::redo_filter`]): given the tree as replayed so far and
+/// the last batch's meta.
+#[derive(Clone)]
+pub struct RedoFilter(pub Arc<RedoFilterFn>);
+
+/// [`RedoFilter`]'s function.
+pub type RedoFilterFn = dyn Fn(&Tables, u64) -> Option<Box<dyn LeafFilter + Send>> + Send + Sync;
+
+impl std::fmt::Debug for RedoFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedoFilter")
+    }
 }
 
 impl Default for StoreOptions {
@@ -142,6 +163,7 @@ impl Default for StoreOptions {
             compaction_bytes_per_sec: 0,
             lsm_cache_bytes: crate::lsm::BLOCK_CACHE_BYTES,
             redo_bytes: REDO_BYTES,
+            redo_filter: None,
         }
     }
 }
@@ -162,15 +184,26 @@ struct Redo {
     ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     bytes: usize,
     budget: usize,
+    /// What the leaves rewritten drop ([`StoreOptions::redo_filter`]).
+    filter: Option<Arc<RedoFilterFn>>,
+    /// The last batch's meta.
+    meta: u64,
 }
 
 impl Redo {
-    fn new(budget: usize) -> Self {
+    fn new(budget: usize, filter: Option<Arc<RedoFilterFn>>, meta: u64) -> Self {
         Self {
             ops: Vec::new(),
             bytes: 0,
             budget,
+            filter,
+            meta,
         }
+    }
+
+    /// The filter for a pass now.
+    fn filter(&self, tree: &Tables) -> Option<Box<dyn LeafFilter + Send>> {
+        self.filter.as_ref().and_then(|f| f(tree, self.meta))
     }
 
     /// `batch` replayed: gathered, or (no budget, or ranges to remove)
@@ -188,7 +221,9 @@ impl Redo {
             // the keys it rewrites.
             self.flush(tree)?;
             resolve_moves(tree, &mut batch, moves)?;
-            apply(tree, &batch, None)?;
+            self.meta = batch.meta;
+            let f = self.filter(tree);
+            apply(tree, &batch, f.as_deref().map(|f| f as &dyn LeafFilter))?;
             remove_covered(tree, covered)?;
             if let Some(r) = rekeying {
                 tree.rekey(&r.ranges, &r.tails)?;
@@ -196,8 +231,12 @@ impl Redo {
             return Ok(());
         }
         // A key and a value's bytes, and what a gathered entry costs
-        // beside them (its two vectors and the tuple).
-        const ENTRY: usize = 64;
+        // beside them, measured (gh #40): its tuple of two vectors (48
+        // bytes, and the list's spare room as it grows: ~1.5×), half a
+        // tuple of the stable sort's buffer, and the two allocations'
+        // headers and rounding.
+        const ENTRY: usize = 136;
+        self.meta = batch.meta;
         for op in batch.ops {
             self.bytes += op.0.len() + op.1.as_ref().map_or(0, Vec::len) + ENTRY;
             self.ops.push(op);
@@ -217,14 +256,16 @@ impl Redo {
         let mut ops = std::mem::take(&mut self.ops);
         self.bytes = 0;
         ops.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut last: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(ops.len());
-        for op in ops {
-            match last.last_mut() {
-                Some(l) if l.0 == op.0 => *l = op,
-                _ => last.push(op),
+        // In place, each key's last write kept (no second list).
+        ops.dedup_by(|later, kept| {
+            if later.0 != kept.0 {
+                return false;
             }
-        }
-        tree.apply_sorted(&last, None)
+            std::mem::swap(&mut later.1, &mut kept.1);
+            true
+        });
+        let f = self.filter(tree);
+        tree.apply_sorted_owned(ops, f.as_deref().map(|f| f as &dyn LeafFilter))
     }
 }
 
@@ -1139,7 +1180,13 @@ fn open_branch(
     }
     let mut deferred = Deferred::new();
     let header = wal.record_len(0);
-    let mut redo = Redo::new(opts.redo_bytes);
+    // (The main branch's only: another's may yet be rolled back to a
+    // past snapshot, its old versions needed.)
+    let filter = match &opts.redo_filter {
+        Some(f) if info.id == MAIN => Some(Arc::clone(&f.0)),
+        _ => None,
+    };
+    let mut redo = Redo::new(opts.redo_bytes, filter, meta);
     wal.replay(applied, |lsn, payload| {
         let d = Batch::decode_full(payload)?;
         // The deferred puts are not the tree's: the order between them

@@ -1134,7 +1134,11 @@ impl Holds {
 impl Engine {
     /// Opens (or creates) the database in `dir` and recovers it.
     pub fn open(platform: Arc<dyn Platform>, dir: &Path, opts: EngineOptions) -> Result<Self> {
-        let (store, recovery) = Store::open(Arc::clone(&platform), dir, &opts.store)?;
+        let mut store_opts = opts.store.clone();
+        if store_opts.redo_filter.is_none() {
+            store_opts.redo_filter = Some(recovery_filter(opts.history, opts.history_time));
+        }
+        let (store, recovery) = Store::open(Arc::clone(&platform), dir, &store_opts)?;
         Self::on_store(platform, store, recovery, opts, Registry::default())
     }
 
@@ -3451,8 +3455,8 @@ impl Inner {
 /// tombstone the leaf ends with stays — older versions of its key may
 /// follow in the next leaf, and would read as live without it.
 ///
-/// Not logged: after a crash, replay brings what it dropped back — unseen
-/// by any snapshot still, and vacuum's to sweep.
+/// Not logged: after a crash, replay drops it again ([`recovery_filter`],
+/// gh #40).
 /// A batch's writes.
 type Ops = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
@@ -3464,6 +3468,37 @@ struct Swept {
     covered: Vec<(Vec<u8>, Vec<u8>)>,
     /// The store key the next chunk starts at (`None`: through).
     next: Option<Vec<u8>>,
+}
+
+/// What a recovery's replay drops (gh #40): what the commits replayed
+/// dropped, near enough — a commit collects the versions under its
+/// leaves' newest at or below the watermark, unlogged, so a replay that
+/// drops none writes every version since the checkpoint back, the data
+/// file growing to the log's size.  After a crash no snapshot is open:
+/// the watermark is the retention's alone, reckoned from the last commit
+/// replayed (`meta`) and the history's start as replayed so far — never
+/// above the one the engine opens with, which reckons from the last
+/// commit of all.  A retention by time keeps all from the history's
+/// start (its floor is found after).  Intents are taken to be there (a
+/// tombstone that may hide one stays).
+fn recovery_filter(history: u64, history_time: u64) -> nucleus_storage::store::RedoFilter {
+    nucleus_storage::store::RedoFilter(Arc::new(move |tree: &Tables, meta: u64| {
+        let start = tree
+            .get(&HISTORY_START)
+            .ok()
+            .flatten()
+            .and_then(|v| v[..].try_into().ok().map(u64::from_be_bytes))
+            .unwrap_or(0)
+            .min(meta);
+        let by_count = meta.saturating_sub(history);
+        let wm = if history_time == 0 {
+            by_count.max(start)
+        } else {
+            start
+        };
+        let f: Box<dyn LeafFilter + Send> = Box::new(Collect { wm, intents: true });
+        Some(f)
+    }))
 }
 
 struct Collect {
