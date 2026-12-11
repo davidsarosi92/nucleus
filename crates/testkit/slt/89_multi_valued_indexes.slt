@@ -63,7 +63,7 @@ query T
 EXPLAIN SELECT id FROM p WHERE doc @> '{"tags": ["b"]}'
 ----
 Project: #0
-  Index Scan using p_tags on p ((json_array_elements(doc -> 'tags')) = "b") filter: @>(json,json)(#1, {"tags": ["b"]})
+  Index Scan using p_tags on p ((json_array_elements(doc -> 'tags')) = "b") unless marked: @>(json,json)(#1, {"tags": ["b"]})
 
 # An element's field (as text); an object no array is its one element
 query I rowsort
@@ -202,7 +202,7 @@ query T
 EXPLAIN SELECT count(*) FROM deep WHERE doc @> '{"a": {"b": ["v7"]}}'
 ----
 Aggregate: count(*)
-  Index Scan using deep_ab on deep ((json_array_elements(doc -> 'a' -> 'b')) = "v7") filter: @>(json,json)(#1, {"a": {"b": ["v7"]}})
+  Index Scan using deep_ab on deep ((json_array_elements(doc -> 'a' -> 'b')) = "v7") unless marked: @>(json,json)(#1, {"a": {"b": ["v7"]}})
 
 # What a multi-valued part may not be
 statement error 0A000
@@ -262,7 +262,7 @@ query T
 EXPLAIN SELECT _id FROM orders WHERE doc @> '{"items": [{"sku": "b"}]}'
 ----
 Project: #0
-  Index Scan using orders_items_sku_idx on orders ((json_array_elements(doc -> 'items') -> 'sku') = "b") filter: @>(json,json)(#1, {"items": [{"sku": "b"}]})
+  Index Scan using orders_items_sku_idx on orders ((json_array_elements(doc -> 'items') -> 'sku') = "b") unless marked: @>(json,json)(#1, {"items": [{"sku": "b"}]})
 
 statement error 0A000
 CREATE INDEX ON orders (items[*].parts[*])

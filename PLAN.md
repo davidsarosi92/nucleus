@@ -22002,3 +22002,44 @@ fails part-way left recoverable.
   (whatever the transaction writes, others commit, hold or spill, and
   whichever snapshot reads, what it gives plus the scan past it is the
   scan's; a mutant passing versions too new fails it).
+- **2026-12-11** — **gh #22**, marked entries (the issue's last idea):
+  a plain json multi-valued part's entry whose value is *regular* — a
+  json array's element (not a value that is no array), down the part's
+  keys through objects, a string, an integer or a boolean — carries a
+  byte `00` after its row's primary key (`multikey::MARK`,
+  `Each::values_marked`, `dml::IndexKeys`; told from an unmarked key by
+  the entry's value, the primary key, against the key's end).  For an
+  index of that one part a condition a marked entry answers exactly
+  (`multikey::marked_exact`: `x @> c` of one path, one element, one
+  scalar; a strict `@?` of one comparison, a range's constant an
+  integer) leaves the filter (`Access::Key`'s `marked`, `Access::rest`;
+  `EXPLAIN` shows it as `unless marked:`); `exec::IndexRows` reads the
+  rows of the other entries whole and checks it there, and a marked
+  entry's row not at all where the columns wanted are the entries'
+  (`count(*)`).  A range's marked entry answers only where its value is
+  an integer (its key starts as a number's: `number_head`), the range's
+  keys holding strings before and booleans after.  Old entries are
+  unmarked: checked as before.  A first version kept the filter's use of
+  `rest` to exact ranges only, and counted 0 — caught at once by the
+  index-only count.  Tests: `tests/multi_valued.rs` with the shapes no
+  mark may answer for (a tag a number, a nested array or an object; `n`
+  a string, `30.0`, `30.5`, an array, a boolean, absent or twice;
+  `items` an object), every condition's ids, count and whole rows against
+  a table without indexes; three mutants (every entry answering, every
+  value regular, no integer check) each fail it.  Measured
+  (`bench/multikey.py`, 200,000 documents, 100 lookups, median of five,
+  ms, against 7a9f9106 the same hour):
+
+  | | before | after | PostgreSQL 18 | MongoDB 8 |
+  |---|---:|---:|---:|---:|
+  | tag | 78.7 | 23.8 | 36.5 | 47.0 |
+  | sku | 18.8 | 10.4 | 17.5 | 41.0 |
+  | qty range | 1,608 | 305 | 2,890 | 133 |
+
+  Then the integer check from the key's first bytes, not a decoded value:
+  a `qty > 985` count 4.45 → 3.6 ms.  Left: `qty range` 2.3× MongoDB's
+  (an entry's handling, ~0.4 µs, spread over its read, the row keys'
+  set and the row made); the filter documents (`json_filter`, lax path
+  parts: 87 / 24 / 1,405 ms) are not marked yet.  Ideas taken: MongoDB's
+  counts from a multikey index's keys (`COUNT_SCAN`), PostgreSQL GIN's
+  lossy entries rechecked (their documentation).

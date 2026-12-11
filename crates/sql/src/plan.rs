@@ -361,6 +361,12 @@ pub enum Access {
         /// not be read for them (an index-only count, PLAN.md §M14.33
         /// S17).
         exact: Vec<Expr>,
+        /// A multi-valued part's condition its marked entries answer
+        /// exactly (gh #22, [`crate::multikey::marked_exact`]): out of the
+        /// filter ([`Access::rest`]), its columns not read for it; the
+        /// rows of the range's other entries checked for it as they are
+        /// read.  `bool`: only where the entry's value is an integer too.
+        marked: Option<(Expr, bool)>,
         /// Read last key first (gh #44): an `ORDER BY` the key's order
         /// reversed under a small `LIMIT`, its sort dropped
         /// (`optimizer::sorted`).
@@ -528,16 +534,25 @@ impl Access {
     /// exactly (`exact`): what its rows are still checked for.
     pub fn rest(&self, filter: Option<&Expr>) -> Option<Expr> {
         let f = filter?;
-        let Access::Key { exact, .. } = self else {
+        let Access::Key { exact, marked, .. } = self else {
             return Some(f.clone());
         };
-        if exact.is_empty() {
+        if exact.is_empty() && marked.is_none() {
             return Some(f.clone());
         }
         let mut cs = Vec::new();
         crate::binder::conjuncts(f.clone(), &mut cs);
-        cs.retain(|c| !exact.contains(c));
+        cs.retain(|c| !exact.contains(c) && marked.as_ref().is_none_or(|(m, _)| m != c));
         crate::binder::conjunction(cs)
+    }
+
+    /// The multi-valued condition its marked entries answer exactly, if
+    /// one ([`Access::Key`]'s `marked`).
+    pub fn marked(&self) -> Option<&(Expr, bool)> {
+        match self {
+            Access::Key { marked, .. } => marked.as_ref(),
+            _ => None,
+        }
     }
 
     /// Whether its rows carry the ranked function's value past the
@@ -1078,6 +1093,10 @@ impl Plan {
                 // (Less the conditions its key range applies exactly.)
                 if let Some(f) = access.rest(filter.as_ref()) {
                     let _ = write!(s, " filter: {}", show(&f));
+                }
+                // (Checked only on the rows of unmarked entries, gh #22.)
+                if let Some((m, _)) = access.marked() {
+                    let _ = write!(s, " unless marked: {}", show(m));
                 }
                 if let Some(e) = estimate
                     && note.is_none()

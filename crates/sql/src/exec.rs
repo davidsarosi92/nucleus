@@ -160,10 +160,14 @@ fn build_node<'a>(
             // The conditions a key range applies exactly are not checked
             // again (`prune` read no columns for them) — unless a value
             // would not make them exact: then all, on whole rows.
+            // So too a multi-valued condition its marked entries answer
+            // (gh #22): the rows of the others are checked as read.
             let (filter, wanted) = match access {
-                Access::Key { exact, .. } if !exact.is_empty() => {
+                Access::Key { exact, marked, .. } if !exact.is_empty() || marked.is_some() => {
                     let e = env(&[], ctx, outer);
-                    if key_range_exact(table, access, &e)?.is_none_or(|(_, x)| x) {
+                    if exact.is_empty()
+                        || key_range_exact(table, access, &e)?.is_none_or(|(_, x)| x)
+                    {
                         (access.rest(filter.as_ref()), wanted)
                     } else {
                         (filter, None)
@@ -1810,10 +1814,13 @@ fn scan_where<'a>(
     let Some((mut ranges, _)) = key_ranges(table, access, &env(&[], ctx, outer))? else {
         return Ok(Box::new(std::iter::empty()));
     };
+    // A multi-valued condition out of the filter: checked here, on the
+    // rows of entries that do not answer it (gh #22).
+    let marked = access.marked();
     if access.is_backward() {
         ranges.reverse();
         return in_turn(ranges, move |(start, end, index)| {
-            scan_range_back(table, start, end, index, ctx, wanted)
+            scan_range_back(table, start, end, index, ctx, wanted, marked)
         });
     }
     let fragment = if ranges.first().is_some_and(|r| r.2.is_none()) && ctx.txn.takes_fragments() {
@@ -1829,7 +1836,16 @@ fn scan_where<'a>(
         None
     };
     in_turn(ranges, move |(start, end, index)| {
-        scan_range_where(table, start, end, index, ctx, wanted, fragment.clone())
+        scan_range_where(
+            table,
+            start,
+            end,
+            index,
+            ctx,
+            wanted,
+            fragment.clone(),
+            marked,
+        )
     })
 }
 
@@ -1880,7 +1896,7 @@ pub fn scan_some<'a>(
     if access.is_backward() {
         ranges.reverse();
         return in_turn(ranges, move |(start, end, index)| {
-            scan_range_back(table, start, end, index, ctx, wanted)
+            scan_range_back(table, start, end, index, ctx, wanted, None)
         });
     }
     in_turn(ranges, move |(start, end, index)| {
@@ -1899,6 +1915,7 @@ fn scan_range_back<'a>(
     index: Option<usize>,
     ctx: &'a Ctx<'a>,
     wanted: Option<&'a [bool]>,
+    marked: Option<&'a (Expr, bool)>,
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
     let rows_stored = table.storage == crate::storage::ROW;
     let end_bound = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
@@ -1909,12 +1926,15 @@ fn scan_range_back<'a>(
     };
     let Some(entries) = entries else {
         let mut rows: Vec<_> =
-            scan_range(table, start, end, index, ctx, wanted)?.collect::<Result<_>>()?;
+            scan_range_where(table, start, end, index, ctx, wanted, None, marked)?
+                .collect::<Result<_>>()?;
         rows.reverse();
         return Ok(Box::new(rows.into_iter().map(Ok)));
     };
     if index.is_some() {
-        return Ok(Box::new(index_rows(table, index, entries, ctx, wanted)?));
+        return Ok(Box::new(index_rows(
+            table, index, entries, ctx, wanted, marked,
+        )?));
     }
     // The primary index of a row table: each entry its row.
     let mut labels = crate::enums::Labels::default();
@@ -1940,10 +1960,13 @@ fn scan_range<'a>(
     ctx: &'a Ctx<'a>,
     wanted: Option<&'a [bool]>,
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
-    scan_range_where(table, start, end, index, ctx, wanted, None)
+    scan_range_where(table, start, end, index, ctx, wanted, None, None)
 }
 
-/// [`scan_range`] with a scan's fragment for the primary index's rows.
+/// [`scan_range`] with a scan's fragment for the primary index's rows,
+/// and a secondary one's multi-valued condition out of the filter
+/// (`marked`, gh #22).
+#[allow(clippy::too_many_arguments)]
 fn scan_range_where<'a>(
     table: &'a Table,
     start: Vec<u8>,
@@ -1952,6 +1975,7 @@ fn scan_range_where<'a>(
     ctx: &'a Ctx<'a>,
     wanted: Option<&'a [bool]>,
     fragment: Option<Vec<u8>>,
+    marked: Option<&'a (Expr, bool)>,
 ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Row)>> + 'a>> {
     let storage = crate::storage::of(table)?;
     if index.is_none() {
@@ -1992,7 +2016,9 @@ fn scan_range_where<'a>(
     } else {
         ctx.txn.scan(Bound::Included(&start), end_bound)?
     };
-    Ok(Box::new(index_rows(table, index, entries, ctx, wanted)?))
+    Ok(Box::new(index_rows(
+        table, index, entries, ctx, wanted, marked,
+    )?))
 }
 
 /// A secondary index's rows for its `entries`, in their order.
@@ -2002,6 +2028,7 @@ fn index_rows<'a>(
     entries: nucleus_kv::KvIter<'a>,
     ctx: &'a Ctx<'a>,
     wanted: Option<&'a [bool]>,
+    marked: Option<&'a (Expr, bool)>,
 ) -> Result<IndexRows<'a>> {
     let storage = crate::storage::of(table)?;
     // A sealed row whose key is destroyed reads as absent: its entries
@@ -2029,7 +2056,10 @@ fn index_rows<'a>(
         seen: index
             .filter(|&i| table.indexes[i].multi())
             .map(|_| std::collections::HashSet::default()),
+        marked,
+        pending: Vec::new(),
         keys: Vec::new(),
+        checked: Vec::new(),
         rows: Vec::new(),
         ready: std::collections::VecDeque::new(),
         group: INDEX_GROUP_FIRST,
@@ -2124,6 +2154,24 @@ impl<'a> FromEntries<'a> {
     }
 }
 
+/// The bytes a json number's key starts with ([`crate::encoding::encode_key_value`]
+/// of a json value, up to and with its kind): where a json integer's and
+/// a json string's keys part, and the integer's next byte.
+fn number_head() -> &'static [u8] {
+    static HEAD: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    HEAD.get_or_init(|| {
+        let key = |json: &str| {
+            let mut out = Vec::new();
+            let v = crate::json::from_text(json).expect("a json constant");
+            crate::encoding::encode_key_value(&mut out, &v);
+            out
+        };
+        let (int, text) = (key("1"), key("\"x\""));
+        let common = int.iter().zip(&text).take_while(|(a, b)| a == b).count();
+        int[..=common].to_vec()
+    })
+}
+
 /// The rows a secondary index's first entries fetch together: one — a
 /// lookup that wants one row (an existence check: TPC-H Q22's `NOT
 /// EXISTS`, 1.43× slower with four) fetches none past it —, then
@@ -2150,7 +2198,16 @@ struct IndexRows<'a> {
     /// A multi-valued index's (PLAN.md §M15 D5): the rows' keys read,
     /// each row read once however many of its entries the range holds.
     seen: Option<std::collections::HashSet<Vec<u8>, crate::fasthash::FastBuild>>,
+    /// The multi-valued condition out of the scan's filter (gh #22,
+    /// [`Access::marked`]): a row of an entry that does not answer it
+    /// is read whole and checked.
+    marked: Option<&'a (Expr, bool)>,
+    /// This group's rows in their entries' order: a key, and the row
+    /// where the entry gave it; else whether it is to be checked.
+    pending: Vec<(Vec<u8>, Option<Row>, bool)>,
     keys: Vec<Vec<u8>>,
+    /// The keys of rows read whole, to be checked.
+    checked: Vec<Vec<u8>>,
     rows: Vec<Option<Row>>,
     ready: std::collections::VecDeque<(Vec<u8>, Row)>,
     group: usize,
@@ -2158,9 +2215,29 @@ struct IndexRows<'a> {
 }
 
 impl IndexRows<'_> {
+    /// Whether entry `entry` (its row's primary key `pk`) answers the
+    /// marked condition, if there is one: marked, and — a range's —
+    /// its value an integer.
+    fn answers(&self, entry: &[u8], pk: &[u8]) -> Result<bool> {
+        let Some((_, range)) = self.marked else {
+            return Ok(true);
+        };
+        if !crate::multikey::is_marked(entry, pk) {
+            return Ok(false);
+        }
+        if !range {
+            return Ok(true);
+        }
+        // A marked value is a string, an integer or a boolean: a number's
+        // key is an integer's.
+        Ok(entry
+            .get(crate::catalog::INDEX_PREFIX_LEN..)
+            .is_some_and(|at| at.starts_with(number_head())))
+    }
+
     /// The next group's rows into `ready`.
     fn fill(&mut self) -> Result<()> {
-        self.keys.clear();
+        self.pending.clear();
         for _ in 0..self.group {
             let Some(e) = self.entries.next() else {
                 self.done = true;
@@ -2176,36 +2253,47 @@ impl IndexRows<'_> {
             {
                 continue;
             }
+            if !self.answers(&entry, &pk)? {
+                self.pending.push((k, None, true));
+                continue;
+            }
             match &self.from_entries {
                 Some(f) => {
                     let row = f.row(self.table, &entry, &pk)?;
-                    self.ready.push_back((k, row));
+                    self.pending.push((k, Some(row), false));
                 }
-                None => self.keys.push(k),
+                None => self.pending.push((k, None, false)),
             }
         }
         self.group = nucleus_kv::GET_MANY;
-        if self.keys.is_empty() {
-            return Ok(());
+        self.keys.clear();
+        self.checked.clear();
+        for (k, row, check) in &self.pending {
+            if row.is_none() {
+                if *check {
+                    self.checked.push(k.clone());
+                } else {
+                    self.keys.push(k.clone());
+                }
+            }
         }
-        if let [k] = self.keys.as_slice() {
-            // One: a plain fetch, no group's set-up.
-            let row =
-                self.storage
-                    .get(self.ctx.txn, self.table, k, self.wanted, &mut self.labels)?;
-            self.rows.clear();
-            self.rows.push(row);
-        } else {
-            self.storage.get_many(
-                self.ctx.txn,
-                self.table,
-                &self.keys,
-                self.wanted,
-                &mut self.labels,
-                &mut self.rows,
-            )?;
-        }
-        for (k, row) in self.keys.drain(..).zip(self.rows.drain(..)) {
+        let mut fetched = self.fetch(false)?.into_iter();
+        let mut whole = self.fetch(true)?.into_iter();
+        for (k, row, check) in std::mem::take(&mut self.pending) {
+            let row = match (row, check) {
+                (Some(row), _) => Some(row),
+                (None, false) => fetched.next().flatten(),
+                (None, true) => match whole.next().flatten() {
+                    Some(row) => {
+                        let (cond, _) = self.marked.expect("a condition to check");
+                        if !cond.holds(&env(&row, self.ctx, None))? {
+                            continue;
+                        }
+                        Some(row)
+                    }
+                    None => None,
+                },
+            };
             match row {
                 Some(row) => self.ready.push_back((k, row)),
                 None if self.sealed => {}
@@ -2213,6 +2301,36 @@ impl IndexRows<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The rows of the group's keys (`whole`: of those to be checked, all
+    /// their columns), in their order.
+    fn fetch(&mut self, whole: bool) -> Result<Vec<Option<Row>>> {
+        let (keys, wanted) = if whole {
+            (&self.checked, None)
+        } else {
+            (&self.keys, self.wanted)
+        };
+        self.rows.clear();
+        match keys.as_slice() {
+            [] => {}
+            // One: a plain fetch, no group's set-up.
+            [k] => {
+                let row =
+                    self.storage
+                        .get(self.ctx.txn, self.table, k, wanted, &mut self.labels)?;
+                self.rows.push(row);
+            }
+            _ => self.storage.get_many(
+                self.ctx.txn,
+                self.table,
+                keys,
+                wanted,
+                &mut self.labels,
+                &mut self.rows,
+            )?,
+        }
+        Ok(std::mem::take(&mut self.rows))
     }
 }
 
@@ -3392,6 +3510,7 @@ impl<'a> KeyLookup<'a> {
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             exact,
+            marked: None,
             backward: false,
         } = access
         else {

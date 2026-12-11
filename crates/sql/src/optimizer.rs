@@ -886,6 +886,7 @@ fn backward(plan: Plan) -> Plan {
                     lower: Bound::Unbounded,
                     upper: Bound::Unbounded,
                     exact: Vec::new(),
+                    marked: None,
                     backward: true,
                 },
                 Access::Key {
@@ -895,6 +896,7 @@ fn backward(plan: Plan) -> Plan {
                     lower,
                     upper,
                     exact,
+                    marked,
                     ..
                 } => Access::Key {
                     index,
@@ -903,6 +905,7 @@ fn backward(plan: Plan) -> Plan {
                     lower,
                     upper,
                     exact,
+                    marked,
                     backward: true,
                 },
                 a => a,
@@ -1700,11 +1703,23 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
         let mut exact = Vec::new();
         let mut prefix = Vec::new();
         let mut used: Vec<Expr> = Vec::new();
+        // An index of one multi-valued part: its condition, where its
+        // marked entries answer it exactly (gh #22).
+        let mut marked = None;
+        let lone = |p: &Expr, k: &Expr| {
+            (index.is_some() && keys.len() == 1)
+                .then(|| crate::multikey::marked_exact(p, k))
+                .flatten()
+                .map(|range| (p.clone(), range))
+        };
         for (pos, k) in keys.iter().enumerate() {
             let Some((p, (op, e))) = eq(k) else { break };
             // A multi-valued part's value says a row may match: its
             // condition is the filter's still, and the estimate's.
             let multi = crate::multikey::of(k).is_some();
+            if multi {
+                marked = lone(p, k);
+            }
             if index.is_some() && !multi && applied_exactly(key_ty(pos), op, &e) {
                 exact.push(p.clone());
             }
@@ -1769,6 +1784,7 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
                         // Two conditions' bounds may be met by two
                         // elements, not one: a multi-valued part takes one.
                         used.push(p.clone());
+                        marked = lone(p, next);
                         break;
                     }
                     let at = prefix.len() + usize::from(!any.is_empty());
@@ -1817,6 +1833,7 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
                     lower,
                     upper,
                     exact,
+                    marked,
                     backward: false,
                 },
             ));

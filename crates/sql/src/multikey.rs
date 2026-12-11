@@ -95,7 +95,33 @@ impl Each {
     /// keys; `NULL` where an element has no such field).  Not
     /// deduplicated.
     pub fn values(&self, array: &Value) -> Result<Vec<Value>> {
+        Ok(self
+            .values_marked(array)?
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect())
+    }
+
+    /// [`values`](Self::values), each told *regular* or not: a json
+    /// array's element (not a value that is no array, taken as its one
+    /// element), down the part's keys through objects, a string, an
+    /// integer or a boolean — not an array whose elements a field gave,
+    /// nor any other number's form (`1.0` and `1` are one key, not one
+    /// value to every operator).  A regular value's entry is marked
+    /// ([`MARK`]): the conditions a marked entry answers exactly
+    /// ([`marked_exact`]) need no look at its row (gh #22).  Only the
+    /// plain json parts' (not text, not lax).
+    pub fn values_marked(&self, array: &Value) -> Result<Vec<(Value, bool)>> {
+        use crate::json::form::Node;
         let mut out = Vec::new();
+        let markable =
+            self.lax.is_none() && self.kind == (Kind::Json { text: false }) && !self.text;
+        let scalar = |b: &[u8]| -> Result<bool> {
+            Ok(matches!(
+                crate::json::form::root(b)?,
+                Node::Str(_) | Node::Int(_) | Node::Bool(_)
+            ))
+        };
         if let Some((_, path)) = &self.lax {
             if array.is_null() {
                 return Ok(out);
@@ -112,19 +138,25 @@ impl Each {
                 Ok(_) | Err(Fail::Soft(_)) => {}
                 Err(Fail::Hard(e)) => return Err(e),
             }
-            out.extend(found.iter().map(|i| crate::json::value(i.to_json())));
+            out.extend(
+                found
+                    .iter()
+                    .map(|i| (crate::json::value(i.to_json()), false)),
+            );
             return Ok(out);
         }
         match self.kind {
             Kind::Array => {
                 if let Value::Array(items) = array {
-                    out.extend(items.iter().cloned());
+                    out.extend(items.iter().map(|v| (v.clone(), false)));
                 }
             }
             Kind::Json { text } => {
                 if !array.is_null() {
                     let bytes = crate::json::bytes(array)?;
-                    let mut each = |b: &[u8]| -> Result<()> {
+                    // `whole`: an element of an array (not the value
+                    // itself, no array).
+                    let mut each = |b: &[u8], whole: bool| -> Result<()> {
                         let mut at = Some(b);
                         for k in &self.keys {
                             at = match at {
@@ -140,34 +172,175 @@ impl Each {
                             })
                         };
                         match at {
-                            None => out.push(Value::Null),
+                            None => out.push((Value::Null, false)),
                             // An element's field holding an array: its
                             // elements (MongoDB's `items.tags`), so a
                             // containment by the field finds the row.
                             Some(b) if !self.keys.is_empty() => match crate::json::form::root(b)? {
-                                crate::json::form::Node::Array(a) => {
+                                Node::Array(a) => {
                                     for i in 0..a.len() {
-                                        out.push(as_value(a.bytes(i)?)?);
+                                        out.push((as_value(a.bytes(i)?)?, false));
                                     }
                                 }
-                                _ => out.push(as_value(b)?),
+                                _ => out.push((as_value(b)?, markable && whole && scalar(b)?)),
                             },
-                            Some(b) => out.push(as_value(b)?),
+                            Some(b) => out.push((as_value(b)?, markable && whole && scalar(b)?)),
                         }
                         Ok(())
                     };
                     match crate::json::form::root(bytes)? {
-                        crate::json::form::Node::Array(a) => {
+                        Node::Array(a) => {
                             for i in 0..a.len() {
-                                each(a.bytes(i)?)?;
+                                each(a.bytes(i)?, true)?;
                             }
                         }
-                        _ => each(bytes)?,
+                        _ => each(bytes, false)?,
                     }
                 }
             }
         }
         Ok(out)
+    }
+}
+
+/// The byte after a marked entry's primary key: its value regular
+/// ([`Each::values_marked`]).  No primary key's bytes are all zeros (its
+/// first is a value's type, `00` a `NULL`'s), so a key ending in its
+/// row's primary key and one ending in it and this are told apart.
+/// Entries written before marks are unmarked: checked, as before.
+pub const MARK: u8 = 0;
+
+/// Whether index entry `key`, whose value is its row's primary key `pk`,
+/// is marked ([`MARK`]).
+pub fn is_marked(key: &[u8], pk: &[u8]) -> bool {
+    key.len() > pk.len() && key[key.len() - 1] == MARK && key[..key.len() - 1].ends_with(pk)
+}
+
+/// Whether condition `pred` on multi-valued part `part` holds for every
+/// row of a marked entry within the bound [`probe`] gives (gh #22):
+/// `Some(range)` where it does — `range`: only where the entry's value is
+/// an integer too (a range's keys hold other types past and before the
+/// numbers) —, `None` where a row's entry says only that it may.  Two
+/// forms, their constants a string, an integer or a boolean:
+/// - `x @> c`, `c` down the path to the part's array objects of one key,
+///   there an array of one element, down the part's keys objects of one
+///   key, a scalar: the row's array holds an element so;
+/// - `x @? 'strict $.k…[*].f… ? (@.g… op c)'`, the filter that one
+///   comparison (`op` not `<>`; a range's `c` an integer): the element's
+///   value compares so.
+pub fn marked_exact(pred: &Expr, part: &Expr) -> Option<bool> {
+    use crate::json::form::{Node, root};
+    use crate::json::path::ast::{Cmp, Expr as P, Step};
+    let (each, array) = of(part)?;
+    if each.lax.is_some() || each.kind != (Kind::Json { text: false }) || each.text {
+        return None;
+    }
+    let Expr::Call(f, args) = pred else {
+        return None;
+    };
+    let scalar = |b: &[u8]| matches!(root(b), Ok(Node::Str(_) | Node::Int(_) | Node::Bool(_)));
+    match (f.name(), &args[..]) {
+        ("@>(json,json)", [x, Expr::Literal(c)]) => {
+            let path = below(array, x)?;
+            let mut at: &[u8] = crate::json::bytes(c).ok()?;
+            fn one_key<'a>(at: &'a [u8], k: &str) -> Option<&'a [u8]> {
+                match root(at).ok()? {
+                    Node::Object(o) if o.len() == 1 => crate::json::ops::field(at, k).ok()?,
+                    _ => None,
+                }
+            }
+            for k in &path {
+                at = one_key(at, k)?;
+            }
+            let Node::Array(a) = root(at).ok()? else {
+                return None;
+            };
+            if a.len() != 1 {
+                return None;
+            }
+            at = a.bytes(0).ok()?;
+            for k in &each.keys {
+                at = one_key(at, k)?;
+            }
+            scalar(at).then_some(false)
+        }
+        ("@?(json,jsonpath)", [x, Expr::Literal(p)]) => {
+            let path = crate::json::path::compiled(p).ok()?;
+            if !path.strict {
+                return None;
+            }
+            let P::Chain(head, steps) = &path.expr else {
+                return None;
+            };
+            let prefix = below(array, x)?;
+            if !matches!(**head, P::Root) {
+                return None;
+            }
+            let mut steps = steps.iter();
+            for k in &prefix {
+                let Some(Step::Key(s)) = steps.next() else {
+                    return None;
+                };
+                if s != k {
+                    return None;
+                }
+            }
+            let Some(Step::AnyArray) = steps.next() else {
+                return None;
+            };
+            let rest: Vec<&Step> = steps.collect();
+            let (Some(Step::Filter(cond)), between) =
+                (rest.last().copied(), &rest[..rest.len().saturating_sub(1)])
+            else {
+                return None;
+            };
+            let mut keys = Vec::new();
+            for s in between {
+                let Step::Key(k) = s else { return None };
+                keys.push(k.clone());
+            }
+            let P::Cmp(op, l, r) = &**cond else {
+                return None;
+            };
+            let current = |e: &P| -> Option<Vec<String>> {
+                match e {
+                    P::Current => Some(Vec::new()),
+                    P::Chain(h, steps) if matches!(**h, P::Current) => steps
+                        .iter()
+                        .map(|s| match s {
+                            Step::Key(k) => Some(k.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => None,
+                }
+            };
+            // The constant's kind: a string (false) or an integer (true).
+            let constant = |e: &P| -> Option<bool> {
+                match e {
+                    P::Num(_, b) | P::Str(_, b) => match root(b).ok()? {
+                        Node::Str(_) => Some(false),
+                        Node::Int(_) => Some(true),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let (at, c) = match (current(l), constant(r)) {
+                (Some(at), Some(c)) => (at, c),
+                _ => (current(r)?, constant(l)?),
+            };
+            keys.extend(at);
+            if keys != each.keys {
+                return None;
+            }
+            match (op, c) {
+                (Cmp::Eq, _) => Some(false),
+                (Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge, true) => Some(true),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

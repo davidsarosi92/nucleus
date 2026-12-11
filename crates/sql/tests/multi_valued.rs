@@ -65,8 +65,17 @@ impl Rng {
 
 /// A random document: tags an array (maybe with repeats), a scalar, or
 /// absent; items objects whose `sku` is a string or an array of them.
+/// Shapes a marked entry must not answer for (gh #22) now and then: a
+/// tag a number, a nested array or an object; `n` a string, a decimal,
+/// an array, a boolean, absent or twice; `items` an object, not an
+/// array.
 fn document(r: &mut Rng) -> (String, String) {
-    let tag = |r: &mut Rng| format!("\"t{}\"", r.below(12));
+    let tag = |r: &mut Rng| match r.below(14) {
+        0 => format!("[\"t{}\"]", r.below(12)),
+        1 => format!("{}", r.below(12)),
+        2 => format!("{{\"t\": \"t{}\"}}", r.below(12)),
+        _ => format!("\"t{}\"", r.below(12)),
+    };
     let tags = match r.below(6) {
         0 => String::new(),
         1 => format!(", \"tags\": {}", tag(r)),
@@ -84,7 +93,18 @@ fn document(r: &mut Rng) -> (String, String) {
             } else {
                 format!("\"s{}\"", r.below(20))
             };
-            format!("{{\"sku\": {sku}, \"n\": {}}}", r.below(50))
+            let v = r.below(50);
+            let n = match r.below(24) {
+                0 => format!(", \"n\": \"{v}\""),
+                1 => format!(", \"n\": {v}.5"),
+                2 => format!(", \"n\": {v}.0"),
+                3 => format!(", \"n\": [{v}]"),
+                4 => ", \"n\": true".to_string(),
+                5 => String::new(),
+                6 => format!(", \"n\": {}, \"n\": {v}", r.below(50)),
+                _ => format!(", \"n\": {v}"),
+            };
+            format!("{{\"sku\": {sku}{n}}}")
         })
         .collect();
     let arr: Vec<String> = (0..r.below(4))
@@ -95,10 +115,11 @@ fn document(r: &mut Rng) -> (String, String) {
     } else {
         format!("ARRAY[{}]::text[]", arr.join(", "))
     };
-    (
-        format!("{{\"k\": 1{tags}, \"items\": [{}]}}", items.join(", ")),
-        arr,
-    )
+    let items = match (r.below(12), items.first()) {
+        (0, Some(one)) => one.clone(),
+        _ => format!("[{}]", items.join(", ")),
+    };
+    (format!("{{\"k\": 1{tags}, \"items\": {items}}}"), arr)
 }
 
 /// The conditions compared, each with whether its plan reads an index.
@@ -110,6 +131,16 @@ fn conditions() -> Vec<(String, bool)> {
         out.push((format!("doc @> '{{\"tags\": \"t{t}\"}}'"), true));
     }
     out.push(("doc -> 'tags' @> '[\"t1\", \"t2\"]'".into(), true));
+    out.push(("doc @> '{\"tags\": [5]}'".into(), true));
+    out.push(("doc @> '{\"tags\": [[\"t5\"]]}'".into(), false));
+    out.push(("doc @> '{\"items\": [{\"n\": 30}]}'".into(), true));
+    out.push(("doc @> '{\"items\": [{\"n\": 30.0}]}'".into(), true));
+    out.push((
+        "doc @> '{\"items\": [{\"n\": 30, \"sku\": \"s7\"}]}'".into(),
+        true,
+    ));
+    out.push(("doc @? 'strict $.items[*] ? (@.n == \"30\")'".into(), true));
+    out.push(("doc @? 'strict $.items[*] ? (@.n > 45.5)'".into(), true));
     for s in [0, 7, 19] {
         out.push((format!("doc -> 'items' @> '[{{\"sku\": \"s{s}\"}}]'"), true));
         out.push((
@@ -158,6 +189,18 @@ fn compare(s: &mut Session, what: &str, plans: bool) {
         let with = rows(s, &format!("SELECT id FROM p WHERE {c} ORDER BY id"));
         let without = rows(s, &format!("SELECT id FROM q WHERE {c} ORDER BY id"));
         assert_eq!(with, without, "{what}: {c}");
+        // Counted, and the rows themselves: no column but the key read,
+        // and every column read.
+        let count =
+            |s: &mut Session, t: &str| rows(s, &format!("SELECT count(*) FROM {t} WHERE {c}"));
+        assert_eq!(count(s, "p"), count(s, "q"), "{what}: count, {c}");
+        let docs = |s: &mut Session, t: &str| {
+            rows(
+                s,
+                &format!("SELECT id, doc, arr FROM {t} WHERE {c} ORDER BY id"),
+            )
+        };
+        assert_eq!(docs(s, "p"), docs(s, "q"), "{what}: whole rows, {c}");
         if indexed && plans {
             let plan = rows(s, &format!("EXPLAIN SELECT id FROM p WHERE {c}")).join("\n");
             assert!(plan.contains("Index Scan using p_"), "{what}: {c}\n{plan}");
@@ -193,7 +236,7 @@ fn indexed_conditions_answer_as_a_scan_in_every_storage() {
             }
         }
         s.execute(
-            "CREATE INDEX CONCURRENTLY p_n ON p ((json_array_elements(doc -> 'items') -> 'n'), id)",
+            "CREATE INDEX CONCURRENTLY p_n ON p ((json_array_elements(doc -> 'items') -> 'n'))",
         )
         .unwrap();
         // Without statistics an index is taken where it serves.

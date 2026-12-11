@@ -265,7 +265,7 @@ impl IndexKeys {
                 None => row[c].clone(),
                 Some(e) if self.multi[i] == Some(j) => {
                     let (part, array) = crate::multikey::of(e).expect("a multi-valued part");
-                    each = Some(part.values(&array.eval(env)?)?);
+                    each = Some(part.values_marked(&array.eval(env)?)?);
                     Value::Null
                 }
                 Some(e) => e.eval(env)?,
@@ -274,16 +274,32 @@ impl IndexKeys {
         let (Some(j), Some(values)) = (self.multi[i], each) else {
             return Ok(vec![index_key(t, i, vals, pk)]);
         };
-        let mut out: Vec<(Vec<u8>, bool)> = values
+        // A value once, marked where any of its elements is regular
+        // (gh #22).
+        let mut keyed: Vec<((Vec<u8>, bool), bool)> = values
             .into_iter()
-            .map(|v| {
+            .map(|(v, regular)| {
                 let mut vals = vals.clone();
                 vals[j] = v;
-                index_key(t, i, vals, pk)
+                (index_key(t, i, vals, pk), regular)
             })
             .collect();
-        out.sort_unstable();
-        out.dedup();
+        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut out: Vec<(Vec<u8>, bool)> = Vec::with_capacity(keyed.len());
+        let mut marked = Vec::with_capacity(keyed.len());
+        for (k, regular) in keyed {
+            if out.last() == Some(&k) {
+                *marked.last_mut().expect("its mark") |= regular;
+            } else {
+                out.push(k);
+                marked.push(regular);
+            }
+        }
+        for ((k, unique), m) in out.iter_mut().zip(marked) {
+            if m && !*unique {
+                k.push(crate::multikey::MARK);
+            }
+        }
         Ok(out)
     }
 }

@@ -9325,6 +9325,31 @@ row it holds for has an entry in the bound.  `$or`, `$in`, `$ne`,
 equality with a json constant but an array (`doc -> 'a' -> 'b' = '3'`,
 `#>` too): the value there is one of the part's.
 
+*Marked entries* (gh #22): a plain json part's (not text, not lax)
+entry whose value is *regular* — an element of a json array (not a
+value that is no array, taken as its one element), down the part's keys
+through objects, a string, an integer or a boolean (not an element of an
+array a field held, not a decimal's form: `1.0` and `1` share a key) —
+carries a byte `00` after its row's primary key (`multikey::MARK`; no
+primary key is all zeros, so the two are told apart by the entry's
+value, the primary key, against the key's end).  For an index of that
+one part, a condition a marked entry answers exactly
+(`multikey::marked_exact`) leaves the scan's filter (`Access::Key`'s
+`marked`, `Access::rest`): `x @> c`, `c` down the path to the array
+objects of one key, there an array of one element, down the part's keys
+objects of one key, a scalar of those three; `x @? 'strict $.k…[*].f… ?
+(@.g… op c)'`, its filter that one comparison, `c` a string or an
+integer (a range's an integer: its marked entries answer only where
+their value is an integer too — a range's keys hold strings before the
+numbers and booleans after).  `IndexRows` reads the row of an entry
+that does not answer whole and checks the condition on it; a marked
+entry's row is not read for it, nor at all where the columns wanted are
+the entries' (`count(*)`: an index-only count, as MongoDB's
+`countDocuments` by a multikey index).  Entries written before marks are
+unmarked — checked, as before; a version without marks reads marked
+entries (their value is the primary key still) but its integrity check
+would take their keys for strays.
+
 **Filter documents** (§M16 Q1, D22; `json::path::filter`):
 `json_filter(f)` compiles a MongoDB-style filter document to a lax
 SQL/JSON path, which `@?` applies — `doc @? json_filter('{"age": {"$gt":
