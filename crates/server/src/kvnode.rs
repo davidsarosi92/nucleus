@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nucleus_kv::{Database, Options};
@@ -284,8 +284,11 @@ pub struct KvNode {
     host: Host,
     id: NodeId,
     peer: nucleus_client::Config,
-    /// Connections for calls forwarded, by address.
-    pool: Mutex<BTreeMap<String, Vec<nucleus_client::Client>>>,
+    /// Connections for calls forwarded, by address: at most [`LIVE`]
+    /// each, a call waiting for one free past that.
+    pool: Mutex<BTreeMap<String, Peer>>,
+    /// A connection given back or closed.
+    freed: Condvar,
     /// Addresses a forward could not connect to lately, and when: not
     /// tried again for [`UNREACHED_FOR`] (a node just killed stays the
     /// leader its peers know until they elect another).
@@ -345,6 +348,7 @@ impl KvNode {
             id,
             peer: config.peer,
             pool: Mutex::new(BTreeMap::new()),
+            freed: Condvar::new(),
             unreached: Mutex::new(BTreeMap::new()),
             call_timeout,
             tick: config.tick,
@@ -450,7 +454,7 @@ impl KvNode {
                     if n != self.id && !address.is_empty() && hops < MAX_HOPS =>
                 {
                     let address = String::from_utf8_lossy(&address).into_owned();
-                    match self.forward(&address, op, hops + 1) {
+                    match self.forward(&address, op, hops + 1, until) {
                         Ok(Reply::Unavailable) | Err(Sent::No) => {}
                         Ok(r) => return r,
                         // Sent, its answer lost: it may have run.
@@ -474,8 +478,41 @@ impl KvNode {
     }
 
     /// `op` asked of the node at `address`.
-    fn forward(&self, address: &str, op: &WireOp, hops: u8) -> Result<Reply, Sent> {
-        let pooled = lock(&self.pool).get_mut(address).and_then(Vec::pop);
+    /// A connection to it is a free one kept, else a new one while fewer
+    /// than [`LIVE`] are open, else the first given back — waited for up to
+    /// `until` — so a statement's many calls neither open a connection
+    /// each (sockets, a thread at the other node, ports left in TIME_WAIT
+    /// on close: CI's runners failed so) nor fail for want of one.
+    fn forward(&self, address: &str, op: &WireOp, hops: u8, until: Instant) -> Result<Reply, Sent> {
+        let pooled = {
+            let mut pool = lock(&self.pool);
+            loop {
+                let peer = pool.entry(address.to_string()).or_default();
+                if let Some(c) = peer.idle.pop() {
+                    break Some(c);
+                }
+                if peer.live < LIVE {
+                    peer.live += 1;
+                    break None;
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Sent::No);
+                }
+                pool = match self.freed.wait_timeout(pool, left) {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
+            }
+        };
+        // A connection closed: another may be opened in its place.
+        let closed = || {
+            let mut pool = lock(&self.pool);
+            if let Some(peer) = pool.get_mut(address) {
+                peer.live = peer.live.saturating_sub(1);
+            }
+            self.freed.notify_one();
+        };
         let mut client = match pooled {
             Some(c) => c,
             None => {
@@ -483,9 +520,13 @@ impl KvNode {
                     .get(address)
                     .is_some_and(|at| at.elapsed() < UNREACHED_FOR)
                 {
+                    closed();
                     return Err(Sent::No);
                 }
-                let (host, port) = split_address(address).ok_or(Sent::No)?;
+                let Some((host, port)) = split_address(address) else {
+                    closed();
+                    return Err(Sent::No);
+                };
                 let config = nucleus_client::Config {
                     host,
                     port,
@@ -504,6 +545,7 @@ impl KvNode {
                     }
                     Err(_) => {
                         lock(&self.unreached).insert(address.to_string(), Instant::now());
+                        closed();
                         return Err(Sent::No);
                     }
                 }
@@ -511,25 +553,40 @@ impl KvNode {
         };
         match client.kv(op, hops) {
             Ok(r) => {
-                // Kept for the next forward, up to a few: each is a
-                // thread at the other node.
-                let mut pool = lock(&self.pool);
-                let idle = pool.entry(address.to_string()).or_default();
-                if idle.len() < POOLED {
-                    idle.push(client);
-                }
+                // Kept for the next forward.
+                lock(&self.pool)
+                    .entry(address.to_string())
+                    .or_default()
+                    .idle
+                    .push(client);
+                self.freed.notify_one();
                 Ok(r)
             }
             // (A Get run twice is harmless: tried again.)
-            Err(_) if matches!(op, WireOp::Get { .. }) => Err(Sent::No),
-            Err(_) => Err(Sent::Maybe),
+            Err(_) if matches!(op, WireOp::Get { .. }) => {
+                closed();
+                Err(Sent::No)
+            }
+            Err(_) => {
+                closed();
+                Err(Sent::Maybe)
+            }
         }
     }
 }
 
-/// The idle connections a node keeps to each other node for forwards
-/// (more at once are made, then closed).
-const POOLED: usize = 8;
+/// The connections a node keeps open to each other node for forwards,
+/// at most: each is a thread at the other node.
+const LIVE: usize = 16;
+
+/// A node's connections to another, for forwards.
+#[derive(Default)]
+struct Peer {
+    /// Open and free.
+    idle: Vec<nucleus_client::Client>,
+    /// Open: free or in use.
+    live: usize,
+}
 
 /// How long a forward waits to connect to another node.
 const FORWARD_CONNECT: Duration = Duration::from_secs(1);

@@ -464,6 +464,25 @@ fn cut(nodes: &[Arc<KvNode>], parts: usize) {
             directory().range_of(&k).is_some_and(|r| r.desc.start == k)
         });
     }
+    // Settled before the test reads: each range with all its voters and a
+    // leader leading it (a range just split fills its new members, its
+    // leadership perhaps moved to even them out — CI's slow runners read
+    // one before and waited past a call's time).
+    let replicas = nodes.len().min(3);
+    wait("the ranges settled", || {
+        directory().ranges.iter().all(|r| {
+            r.voters.len() == replicas
+                && r.leader.is_some_and(|l| {
+                    nodes.iter().any(|n| {
+                        let s = n.status();
+                        s.node == l
+                            && s.groups.iter().any(|(g, role)| {
+                                *g == r.desc.id && *role == nucleus_raft::Role::Leader
+                            })
+                    })
+                })
+        })
+    });
 }
 
 /// Aggregates run on the ranges (§M22 Q2) answer as the executor's own:
