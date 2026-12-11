@@ -442,35 +442,37 @@ both systems) and as SQL/PGQ `ANY SHORTEST`.  `bash bench/all.sh graphs`:
 
 | graphs | nucleus | postgresql | nucleus / postgresql |
 |---|---:|---:|---:|
-| pagerank (cold), ms | 73.7 [72.7–74.6] ±1% | — | — |
-| pagerank, ms | 67.6 [65.3–69.3] ±2% | — | — |
-| components (cold), ms | 74.0 [72.4–77.5] ±3% | — | — |
-| components, ms | 68.5 [66.5–79.5] ±7% | — | — |
-| bfs (cold), ms | 69.7 [68.5–71.6] ±2% | — | — |
-| bfs, ms | 63.4 [61.7–65.2] ±2% | — | — |
-| sssp (cold), ms | 91.0 [87.3–92.7] ±3% | — | — |
-| sssp, ms | 84.2 [80.9–98.9] ±8% | — | — |
-| communities (cold), ms | 311 [302–333] ±4% | — | — |
-| communities, ms | 310 [291–316] ±4% | — | — |
-| triangles (cold), ms | 159 [156–164] ±2% | — | — |
-| triangles, ms | 156 [153–171] ±5% | — | — |
-| bfs (ANY SHORTEST) (cold), ms | 356 [355–357] ±0% | — | — |
-| bfs (ANY SHORTEST), ms | 341 [340–350] ±1% | — | — |
-| bfs (recursive query) (cold), ms | 485 [473–496] ±2% | 397 [379–423] ±4% | 1.22× |
-| bfs (recursive query), ms | 475 [464–480] ±1% | 362 [361–398] ±4% | 1.31× |
+| pagerank (cold), ms | 73.0 [72.1–74.8] ±1% | — | — |
+| pagerank, ms | 66.8 [66.2–67.1] ±1% | — | — |
+| components (cold), ms | 74.0 [73.0–74.5] ±1% | — | — |
+| components, ms | 65.8 [65.1–66.7] ±1% | — | — |
+| bfs (cold), ms | 67.2 [67.0–76.8] ±6% | — | — |
+| bfs, ms | 61.8 [61.4–70.6] ±6% | — | — |
+| sssp (cold), ms | 80.1 [79.8–81.6] ±1% | — | — |
+| sssp, ms | 73.2 [72.5–73.7] ±1% | — | — |
+| communities (cold), ms | 309 [298–321] ±3% | — | — |
+| communities, ms | 290 [290–295] ±1% | — | — |
+| triangles (cold), ms | 161 [158–169] ±3% | — | — |
+| triangles, ms | 154 [146–164] ±5% | — | — |
+| bfs (ANY SHORTEST) (cold), ms | 357 [356–367] ±1% | — | — |
+| bfs (ANY SHORTEST), ms | 350 [345–352] ±1% | — | — |
+| bfs (recursive query) (cold), ms | 491 [488–505] ±2% | 393 [385–393] ±1% | 1.25× |
+| bfs (recursive query), ms | 474 [465–480] ±1% | 380 [365–387] ±2% | 1.25× |
 
 | load (COPY, ANALYZE, the graph), s | nucleus | postgresql | nucleus / postgresql |
 |---|---:|---:|---:|
-| load | 0.756 [0.715–0.965] ±12% ⚠ | 1.49 [1.38–1.52] ±4% | 0.51× |
+| load | 0.730 [0.714–0.967] ±14% ⚠ | 1.62 [1.53–1.77] ±5% | 0.45× |
 
 Every answer is the definition's.  A call's floor — the edges read
 through their query and the CSR built — is about 59 ms of these (60 ns an
-edge); PageRank, components and BFS add a few ms over it.  Leiden finds
+edge); PageRank, components and BFS add a few ms over it, SSSP about 14
+(delta-stepping on the cores, §M17 GR6: the search itself 7.5 ms, 10.8 by
+Dijkstra's; at scale 18, 3.9 million edges, 27 ms against 49).  Leiden finds
 18,776 communities of modularity 0.0841 (an independent Python Louvain:
 18,777, 0.0837 — R-MAT graphs have little community structure).
-Breadth first through the CSR is 5.4× faster than the same search as SQL/PGQ
-`ANY SHORTEST` and 5.7× than PostgreSQL's recursive query; nucleus's
-recursive query is 1.31× PostgreSQL's (#45).  NetworkX, igraph and
+Breadth first through the CSR is 5.7× faster than the same search as SQL/PGQ
+`ANY SHORTEST` and 6.1× than PostgreSQL's recursive query; nucleus's
+recursive query is 1.25× PostgreSQL's (#45).  NetworkX, igraph and
 DuckPGQ were not installed here for further columns.
 
 ## Vectors

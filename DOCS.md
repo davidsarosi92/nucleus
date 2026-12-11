@@ -10400,8 +10400,12 @@ by `, `), then the algorithm's columns:
   other way: each unreached vertex asks its in-neighbours); with `weight
   => 'p'`, the least sum of the edges' property `p` (every edge table
   kept must have it, `42703`; an edge whose weight is `NULL` is left out;
-  a negative one is `22023`) by Dijkstra's algorithm.  Both stop once the
-  target is reached.
+  a negative one is `22023`) by Dijkstra's algorithm — or, on 65,536
+  edges or more with every weight positive and several workers, by
+  delta-stepping on the cores (§M17 GR6): the same distances and the same
+  `previous` (of the in-neighbours a distance comes from, the nearest,
+  then the least numbered — whom Dijkstra's settles first).  Both stop
+  once the target is reached.
 - `graph_communities` → `community`: Leiden (modularity with `resolution`
   γ, the graph read as undirected with parallel edges adding weight; each
   community found is connected), numbered from 0 in the order of each

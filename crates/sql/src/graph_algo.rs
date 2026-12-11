@@ -225,12 +225,14 @@ impl GraphRun {
 }
 
 /// A directed graph's adjacency, both ways: vertex `v`'s out-neighbours
-/// are `out[out_at[v]..out_at[v + 1]]`, its in-neighbours likewise.
+/// are `out[out_at[v]..out_at[v + 1]]`, its in-neighbours likewise; the
+/// edge each out-neighbour is by (its index in the edges given).
 pub struct Csr {
     /// Vertices.
     pub n: usize,
     out_at: Vec<usize>,
     out: Vec<u32>,
+    out_edge: Vec<u32>,
     in_at: Vec<usize>,
     inn: Vec<u32>,
 }
@@ -238,29 +240,38 @@ pub struct Csr {
 impl Csr {
     /// From `edges` (parallel edges kept, each counting).
     pub fn new(n: usize, edges: &[(u32, u32)]) -> Self {
-        let place = |key: &dyn Fn(&(u32, u32)) -> (u32, u32)| {
+        let offsets = |key: &dyn Fn(&(u32, u32)) -> u32| {
             let mut at = vec![0usize; n + 1];
             for e in edges {
-                at[key(e).0 as usize + 1] += 1;
+                at[key(e) as usize + 1] += 1;
             }
             for v in 0..n {
                 at[v + 1] += at[v];
             }
-            let mut next = at.clone();
-            let mut to = vec![0u32; edges.len()];
-            for e in edges {
-                let (a, b) = key(e);
-                to[next[a as usize]] = b;
-                next[a as usize] += 1;
-            }
-            (at, to)
+            at
         };
-        let (out_at, out) = place(&|&(s, d)| (s, d));
-        let (in_at, inn) = place(&|&(s, d)| (d, s));
+        let out_at = offsets(&|e| e.0);
+        let mut next = out_at.clone();
+        let mut out = vec![0u32; edges.len()];
+        let mut out_edge = vec![0u32; edges.len()];
+        for (i, &(a, b)) in edges.iter().enumerate() {
+            let at = &mut next[a as usize];
+            out[*at] = b;
+            out_edge[*at] = i as u32;
+            *at += 1;
+        }
+        let in_at = offsets(&|e| e.1);
+        let mut next = in_at.clone();
+        let mut inn = vec![0u32; edges.len()];
+        for &(a, b) in edges {
+            inn[next[b as usize]] = a;
+            next[b as usize] += 1;
+        }
         Csr {
             n,
             out_at,
             out,
+            out_edge,
             in_at,
             inn,
         }
@@ -547,33 +558,109 @@ pub fn bfs(g: &Csr, s: u32, target: Option<u32>) -> Result<(Vec<f64>, Vec<u32>)>
     Ok((dist, prev))
 }
 
+/// The out-edges' weights beside the out-neighbours (`w[i]` the weight of
+/// the edge to `g.out[i]`), and the least, greatest and total weight.
+struct Weighted {
+    w: Vec<f64>,
+    least: f64,
+    most: f64,
+    sum: f64,
+}
+
+impl Weighted {
+    /// Put in the out-neighbours' order, on several threads where many.
+    fn new(g: &Csr, weights: &[f64]) -> Self {
+        let m = g.out.len();
+        // Zeroed pages, written by the threads.
+        let mut w = vec![0f64; m];
+        let fill = |at: usize, part: &mut [f64]| {
+            let (mut least, mut most, mut sum) = (f64::INFINITY, f64::NEG_INFINITY, 0.0);
+            for (j, slot) in part.iter_mut().enumerate() {
+                let x = weights[g.out_edge[at + j] as usize];
+                *slot = x;
+                least = least.min(x);
+                most = most.max(x);
+                sum += x;
+            }
+            (least, most, sum)
+        };
+        let threads = crate::budget::workers().min(m / 65536).max(1);
+        let size = m.div_ceil(threads).max(1);
+        let parts: Vec<(f64, f64, f64)> = if threads == 1 {
+            vec![fill(0, &mut w)]
+        } else {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = w
+                    .chunks_mut(size)
+                    .enumerate()
+                    .map(|(t, part)| {
+                        let fill = &fill;
+                        sc.spawn(move || fill(t * size, part))
+                    })
+                    .collect();
+                hs.into_iter()
+                    .map(|h| h.join().expect("a graph worker panicked"))
+                    .collect()
+            })
+        };
+        let (least, most, sum) = parts.into_iter().fold(
+            (f64::INFINITY, f64::NEG_INFINITY, 0.0),
+            |(a, b, c), (x, y, z)| (a.min(x), b.max(y), c + z),
+        );
+        Weighted {
+            w,
+            least,
+            most,
+            sum,
+        }
+    }
+
+    /// `v`'s out-edges: (neighbour, weight).
+    fn of<'a>(&'a self, g: &'a Csr, v: usize) -> impl Iterator<Item = (u32, f64)> + 'a {
+        let r = g.out_at[v]..g.out_at[v + 1];
+        g.out[r.clone()]
+            .iter()
+            .copied()
+            .zip(self.w[r].iter().copied())
+    }
+}
+
 /// Least total weight from `s` along out-edges (weights 0 or more), and
-/// each vertex's previous — Dijkstra's, by a binary heap.  Stops once
-/// `target` is settled.
-pub fn dijkstra(
+/// each vertex's previous: delta-stepping on several threads where the
+/// graph is large and every weight positive, else Dijkstra's.  The same
+/// distances either way (each the least over the paths of their weights
+/// added in order), and the same previous vertices.
+pub fn shortest_paths(
     g: &Csr,
-    edges: &[(u32, u32)],
     weights: &[f64],
     s: u32,
     target: Option<u32>,
 ) -> Result<(Vec<f64>, Vec<u32>)> {
+    let threads = crate::budget::workers();
+    let wt = Weighted::new(g, weights);
+    // With weights of 0 Dijkstra's settles equally near vertices in an
+    // order of its own, which decides their previous vertices.
+    let positive = wt.least > 0.0 && wt.most.is_finite();
+    if threads > 1
+        && positive
+        && wt.w.len() >= DELTA_FROM
+        && let Some(out) = delta_stepping(g, &wt, s, target, threads)?
+    {
+        return Ok(out);
+    }
+    dijkstra(g, &wt, s, target)
+}
+
+/// The fewest edges for which delta-stepping's threads pay.
+const DELTA_FROM: usize = 1 << 16;
+
+/// Least total weight from `s` along out-edges (weights 0 or more), and
+/// each vertex's previous — Dijkstra's, by a binary heap.  Stops once
+/// `target` is settled.
+fn dijkstra(g: &Csr, wt: &Weighted, s: u32, target: Option<u32>) -> Result<(Vec<f64>, Vec<u32>)> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
     let n = g.n;
-    // The out-edges with their weights, by source.
-    let mut at = vec![0usize; n + 1];
-    for &(a, _) in edges {
-        at[a as usize + 1] += 1;
-    }
-    for v in 0..n {
-        at[v + 1] += at[v];
-    }
-    let mut next = at.clone();
-    let mut to = vec![(0u32, 0f64); edges.len()];
-    for (&(a, b), &w) in edges.iter().zip(weights) {
-        to[next[a as usize]] = (b, w);
-        next[a as usize] += 1;
-    }
     let mut dist = vec![f64::INFINITY; n];
     let mut prev = vec![NONE; n];
     let mut done = vec![false; n];
@@ -591,8 +678,8 @@ pub fn dijkstra(
             break;
         }
         let d = f64::from_bits(d);
-        crate::budget::charge_work((at[v + 1] - at[v]) as u64 + 1)?;
-        for &(u, w) in &to[at[v]..at[v + 1]] {
+        crate::budget::charge_work(g.out(v).len() as u64 + 1)?;
+        for (u, w) in wt.of(g, v) {
             let nd = d + w;
             if nd < dist[u as usize] {
                 dist[u as usize] = nd;
@@ -602,6 +689,309 @@ pub fn dijkstra(
         }
     }
     Ok((dist, prev))
+}
+
+/// A barrier its threads spin at, then yield at: a round of
+/// delta-stepping is too short for a sleeping thread's wake-up (a nap of
+/// 20 µs cost a round 140 µs).
+struct Spin {
+    n: usize,
+    count: std::sync::atomic::AtomicUsize,
+    round: std::sync::atomic::AtomicUsize,
+}
+
+impl Spin {
+    fn new(n: usize) -> Self {
+        Spin {
+            n,
+            count: std::sync::atomic::AtomicUsize::new(0),
+            round: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn wait(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let r = self.round.load(Acquire);
+        if self.count.fetch_add(1, AcqRel) + 1 == self.n {
+            self.count.store(0, Release);
+            self.round.fetch_add(1, Release);
+            return;
+        }
+        let mut i = 0u32;
+        while self.round.load(Acquire) == r {
+            if i < 256 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            i = i.saturating_add(1);
+        }
+    }
+}
+
+/// A thread's buckets of vertices to look at, by tentative distance
+/// (bucket `b` holds `[b·Δ, (b+1)·Δ)`): the next `NEAR` buckets in a
+/// ring, the farther ones in a list put in the ring as it comes near.
+struct Buckets {
+    ring: Vec<Vec<u32>>,
+    far: Vec<(usize, u32)>,
+}
+
+const NEAR: usize = 64;
+
+impl Buckets {
+    fn new() -> Self {
+        Buckets {
+            ring: (0..NEAR).map(|_| Vec::new()).collect(),
+            far: Vec::new(),
+        }
+    }
+
+    /// `v` into bucket `b`, the current one being `at`.
+    fn push(&mut self, b: usize, at: usize, v: u32) {
+        if b < at + NEAR {
+            self.ring[b % NEAR].push(v);
+        } else {
+            self.far.push((b, v));
+        }
+    }
+
+    /// The far ones now near (the current bucket `at`) into the ring.
+    fn draw_near(&mut self, at: usize) {
+        let mut i = 0;
+        while i < self.far.len() {
+            let (b, v) = self.far[i];
+            if b < at + NEAR {
+                self.ring[b % NEAR].push(v);
+                self.far.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Δ as a multiple of the mean weight over the mean out-degree (measured
+/// on R-MAT graphs: 0.5–1 alike, 2 and more slower).
+const DELTA_SCALE: f64 = 1.0;
+
+/// Rounds of at least this many edges are shared among the threads.
+const SHARED: usize = 4096;
+
+/// Delta-stepping (Meyer & Sanders, *Δ-stepping: a parallelizable
+/// shortest path algorithm*, J. Algorithms 2003), its edges not split in
+/// light and heavy (as the GAP benchmark suite's description of it): the
+/// vertices of the least bucket not empty relaxed in rounds, a round's
+/// vertices shared among the threads, a vertex whose distance fell put in
+/// its new bucket — the current one again, or a later; the next round the
+/// least bucket not empty.  A round of few edges the calling thread does
+/// alone (no waking the others).  The calling thread also gathers each
+/// round and counts its work against the statement's budget.  Then each
+/// vertex's previous: of the in-neighbours its distance comes from, the
+/// nearest, the least numbered among equals — the one Dijkstra's would
+/// have settled first.  `None` where a vertex's distance comes only from
+/// one as far (a weight too small to add anything): Dijkstra's decides.
+fn delta_stepping(
+    g: &Csr,
+    wt: &Weighted,
+    s: u32,
+    target: Option<u32>,
+    threads: usize,
+) -> Result<Option<(Vec<f64>, Vec<u32>)>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+    use std::sync::{Mutex, RwLock};
+    let n = g.n;
+    // Δ: the mean weight over the mean out-degree — a vertex's edges then
+    // reach about one bucket ahead (Meyer & Sanders's Θ(1/d)).
+    let m = wt.w.len().max(1) as f64;
+    let delta = wt.sum / m * DELTA_SCALE / (m / n as f64).max(1.0);
+    // Weights so far apart that the buckets could not be numbered.
+    let span = wt.most * n as f64 / delta;
+    if span.is_nan() || span >= 1e15 {
+        return Ok(None);
+    }
+    let bucket = |d: f64| (d / delta) as usize;
+    let dist: Vec<AtomicU64> = (0..n)
+        .map(|_| AtomicU64::new(f64::INFINITY.to_bits()))
+        .collect();
+    dist[s as usize].store(0f64.to_bits(), Relaxed);
+    let buckets: Vec<Mutex<Buckets>> = (0..threads).map(|_| Mutex::new(Buckets::new())).collect();
+    let frontier = RwLock::new(vec![s]);
+    let current = AtomicUsize::new(0);
+    let cursor = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let spin = Spin::new(threads);
+    let relax = |v: u32, b: usize, mine: &mut Buckets| {
+        let d = f64::from_bits(dist[v as usize].load(Relaxed));
+        // Looked at already, from a nearer bucket.
+        if bucket(d) != b {
+            return;
+        }
+        for (u, w) in wt.of(g, v as usize) {
+            let nd = d + w;
+            let bits = nd.to_bits();
+            // Read first: a hub's distance, written by every thread at
+            // once, would bounce between their caches.
+            let at_u = &dist[u as usize];
+            if bits < at_u.load(Relaxed) && bits < at_u.fetch_min(bits, Relaxed) {
+                mine.push(bucket(nd), b, u);
+            }
+        }
+    };
+    // A thread's share of a round: chunks of its vertices taken in turn.
+    let share = |t: usize| {
+        const CHUNK: usize = 64;
+        let f = frontier.read().expect("frontier");
+        let b = current.load(Acquire);
+        let mut mine = buckets[t].lock().expect("buckets");
+        loop {
+            let i = cursor.fetch_add(CHUNK, Relaxed);
+            if i >= f.len() {
+                break;
+            }
+            for &v in &f[i..(i + CHUNK).min(f.len())] {
+                relax(v, b, &mut mine);
+            }
+        }
+    };
+    std::thread::scope(|sc| -> Result<()> {
+        for t in 1..threads {
+            let (spin, stop, share) = (&spin, &stop, &share);
+            sc.spawn(move || {
+                crate::budget::as_worker(|| {
+                    loop {
+                        spin.wait();
+                        if stop.load(Acquire) {
+                            break;
+                        }
+                        share(t);
+                        spin.wait();
+                    }
+                })
+            });
+        }
+        let release = || {
+            stop.store(true, Release);
+            spin.wait();
+        };
+        let mut seen = vec![u32::MAX; n];
+        let mut round = 0u32;
+        let mut b = 0usize;
+        loop {
+            let f = frontier.read().expect("frontier");
+            let work: usize = f.iter().map(|&v| g.out(v as usize).len()).sum();
+            drop(f);
+            if let Err(e) = crate::budget::charge_work(work as u64 + 1) {
+                release();
+                return Err(e);
+            }
+            current.store(b, Release);
+            if work >= SHARED && threads > 1 {
+                cursor.store(0, Release);
+                spin.wait();
+                share(0);
+                spin.wait();
+            } else {
+                let f = frontier.read().expect("frontier");
+                let mut mine = buckets[0].lock().expect("buckets");
+                for &v in f.iter() {
+                    relax(v, b, &mut mine);
+                }
+            }
+            // The next round: the least bucket not empty, all threads'.
+            let mut all: Vec<_> = buckets.iter().map(|m| m.lock().expect("buckets")).collect();
+            let next = (b..b + NEAR)
+                .find(|&c| all.iter().any(|m| !m.ring[c % NEAR].is_empty()))
+                .or_else(|| all.iter().flat_map(|m| m.far.iter().map(|&(c, _)| c)).min());
+            let Some(next) = next else { break };
+            // The target's distance is settled once its bucket is done.
+            if target.is_some_and(|t| {
+                let d = f64::from_bits(dist[t as usize].load(Relaxed));
+                d.is_finite() && bucket(d) < next
+            }) {
+                break;
+            }
+            b = next;
+            round = round.wrapping_add(1);
+            let mut f = frontier.write().expect("frontier");
+            f.clear();
+            for m in all.iter_mut() {
+                m.draw_near(b);
+                for v in m.ring[b % NEAR].drain(..) {
+                    if seen[v as usize] != round {
+                        seen[v as usize] = round;
+                        f.push(v);
+                    }
+                }
+            }
+        }
+        release();
+        Ok(())
+    })?;
+    let dist: Vec<f64> = dist
+        .into_iter()
+        .map(|d| f64::from_bits(d.into_inner()))
+        .collect();
+    // Each vertex's previous: of its in-neighbours its distance comes
+    // from, the nearest, then the least numbered as near.
+    let wanted =
+        |v: usize| v != s as usize && dist[v].is_finite() && target.is_none_or(|t| t as usize == v);
+    let tight = |u: usize, v: usize, w: f64| dist[u] < dist[v] && dist[u] + w == dist[v];
+    if let Some(t) = target {
+        // The target's in-neighbours alone.
+        let t = t as usize;
+        let mut prev = vec![NONE; n];
+        if wanted(t) {
+            let best = g
+                .inn(t)
+                .iter()
+                .filter(|&&u| {
+                    wt.of(g, u as usize)
+                        .any(|(v, w)| v as usize == t && tight(u as usize, t, w))
+                })
+                .map(|&u| (dist[u as usize].to_bits(), u))
+                .min();
+            match best {
+                Some((_, u)) => prev[t] = u,
+                None => return Ok(None),
+            }
+        }
+        return Ok(Some((dist, prev)));
+    }
+    // Over the out-edges: the nearest such in-neighbour's distance, then
+    // the least numbered at it.
+    let nearest: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(u64::MAX)).collect();
+    let least: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(NONE)).collect();
+    parts(n, |r| {
+        for u in r.filter(|&u| dist[u].is_finite()) {
+            for (v, w) in wt.of(g, u) {
+                if wanted(v as usize) && tight(u, v as usize, w) {
+                    nearest[v as usize].fetch_min(dist[u].to_bits(), Relaxed);
+                }
+            }
+        }
+    });
+    parts(n, |r| {
+        for u in r.filter(|&u| dist[u].is_finite()) {
+            for (v, w) in wt.of(g, u) {
+                let v = v as usize;
+                if wanted(v) && dist[u].to_bits() == nearest[v].load(Relaxed) && tight(u, v, w) {
+                    least[v].fetch_min(u as u32, Relaxed);
+                }
+            }
+        }
+    });
+    let mut prev = vec![NONE; n];
+    for (v, p) in prev.iter_mut().enumerate() {
+        if wanted(v) {
+            match least[v].load(Relaxed) {
+                NONE => return Ok(None),
+                u => *p = u,
+            }
+        }
+    }
+    Ok(Some((dist, prev)))
 }
 
 /// Each vertex's triangles, the graph read as undirected and simple
@@ -1044,7 +1434,7 @@ pub fn run<'a>(
                 (Some(s), t) => {
                     let t = t.flatten();
                     let (dist, prev) = if run.edges.iter().any(|e| e.weight) {
-                        dijkstra(&g, &edges, &weights, s, t)?
+                        shortest_paths(&g, &weights, s, t)?
                     } else {
                         bfs(&g, s, t)?
                     };
@@ -1205,7 +1595,7 @@ mod tests {
             let least = floyd(n, &e, &w);
             for s in 0..n.min(5) as u32 {
                 let (d, prev) = bfs(&g, s, None).unwrap();
-                let (dw, prevw) = dijkstra(&g, &e, &w, s, None).unwrap();
+                let (dw, prevw) = dijkstra(&g, &Weighted::new(&g, &w), s, None).unwrap();
                 for v in 0..n {
                     assert_eq!(d[v], hops[s as usize][v], "trial {trial} {s}->{v}");
                     assert_eq!(dw[v], least[s as usize][v], "trial {trial} {s}->{v}");
@@ -1230,8 +1620,57 @@ mod tests {
         let e = random_graph(n, n * 8, 99);
         let g = Csr::new(n, &e);
         let (d, _) = bfs(&g, 0, None).unwrap();
-        let (dw, _) = dijkstra(&g, &e, &vec![1.0; e.len()], 0, None).unwrap();
+        let (dw, _) = dijkstra(&g, &Weighted::new(&g, &vec![1.0; e.len()]), 0, None).unwrap();
         assert_eq!(d, dw);
+    }
+
+    #[test]
+    fn delta_stepping_is_dijkstra() {
+        let cases: Vec<(usize, Vec<(u32, u32)>, u64)> = vec![
+            (50, random_graph(50, 200, 1), 1),
+            (2_000, random_graph(2_000, 10_000, 2), 2),
+            (20_000, random_graph(20_000, 160_000, 3), 3),
+            // A chain: many buckets, most of them far.
+            (5_000, (0..4_999).map(|v| (v, v + 1)).collect(), 4),
+        ];
+        for (n, e, seed) in cases {
+            let g = Csr::new(n, &e);
+            // Real weights; small whole ones (ties); weights far apart.
+            let kinds: [&dyn Fn(u64) -> f64; 3] = [
+                &|x| (x % 1_000_000) as f64 / 1e6 + 1e-6,
+                &|x| (1 + x % 4) as f64,
+                &|x| if x % 50 == 0 { 1000.0 } else { 0.5 },
+            ];
+            for (k, kind) in kinds.iter().enumerate() {
+                let mut x = seed * 7 + k as u64;
+                let w: Vec<f64> = e
+                    .iter()
+                    .map(|_| {
+                        x = crate::kernels::mix(x);
+                        kind(x)
+                    })
+                    .collect();
+                let to = Weighted::new(&g, &w);
+                for threads in [1, 2, 4] {
+                    for s in [0u32, (n / 2) as u32] {
+                        let want = dijkstra(&g, &to, s, None).unwrap();
+                        let got = delta_stepping(&g, &to, s, None, threads)
+                            .unwrap()
+                            .expect("positive weights");
+                        let bits = |d: &[f64]| d.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                        assert_eq!(bits(&got.0), bits(&want.0), "n {n} kind {k} t {threads}");
+                        assert_eq!(got.1, want.1, "n {n} kind {k} t {threads}");
+                        let t = ((s as usize + n / 3) % n) as u32;
+                        let want = dijkstra(&g, &to, s, Some(t)).unwrap();
+                        let got = delta_stepping(&g, &to, s, Some(t), threads)
+                            .unwrap()
+                            .expect("positive weights");
+                        assert_eq!(got.0[t as usize].to_bits(), want.0[t as usize].to_bits());
+                        assert_eq!(got.1[t as usize], want.1[t as usize]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

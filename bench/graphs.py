@@ -67,7 +67,8 @@ def rmat(scale, seed=1):
         if u != v:
             edges.add((perm[u], perm[v]))
     edges = sorted(edges)
-    weights = [round(1.0 - rng.random(), 6) for _ in edges]
+    # In (0, 1]: rounding could make the least 0.
+    weights = [max(round(1.0 - rng.random(), 6), 1e-6) for _ in edges]
     return n, edges, weights
 
 

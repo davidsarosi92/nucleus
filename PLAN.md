@@ -16910,6 +16910,40 @@ checker, rerun over both directions: 282 cases, all the same.  Not taken:
 k shortest *paths* under a mode (Yen's algorithm; the modes still
 enumerate), `SHORTEST k GROUP`.
 
+**GR6 — delta-stepping ✅ (2026-12-11, at F3's end).**  `graph_algo.rs`:
+weighted shortest paths on the cores — Meyer & Sanders's Δ-stepping
+(J. Algorithms 2003), its edges not split in light and heavy, as the GAP
+benchmark suite's paper describes its kernel.  Buckets of width Δ = the
+mean weight over the mean out-degree (Θ(1/d); 0.5–1× alike on R-MAT, 2×
+and more slower), the next 64 in a ring per thread and the farther in a
+list; a round's vertices taken by the threads in chunks of 64; distances
+in `AtomicU64` (non-negative doubles order as their bits) lowered by
+`fetch_min` — after a plain read, which mattered most: an R-MAT hub's
+distance written by every thread at once bounced between their caches
+(shared rounds 10.5 → 3 ms).  The calling thread gathers each round,
+does a round of under 4,096 edges alone, and counts the work against the
+statement's budget; the others wait at a spinning barrier that yields
+(a 20 µs nap cost a round 140 µs).  `previous` is not taken from the race
+but after it: of the in-neighbours a distance comes from, the nearest,
+then the least numbered — whom Dijkstra's heap settles first, so both
+give the same rows (two passes of `fetch_min` over the out-edges); where a
+distance comes only from one as near (a weight adding nothing), or with
+any weight 0 (Dijkstra's then settles equals in its own order), Dijkstra's
+runs instead.  The CSR now keeps each out-slot's edge index, so the
+weights are put in its order on the threads (a sequential counting sort
+of the weighted edges had taken 5 ms of 14 at scale 16); Dijkstra's
+gains from it too.  Checked: the same distances, bit for bit, and the
+same previous vertices as Dijkstra's on four graphs (to 160,000 edges, a
+chain of 5,000) under three weightings (real, small whole numbers with
+ties, weights 2,000× apart) on 1, 2 and 4 threads, with and without a
+target.  Measured (the search itself, 10 cores): scale 16 Dijkstra's 14.5
+→ 10.8 ms, delta-stepping 7.5; scale 18 (3.9 million edges) 53 → 49,
+27; the bench's `sssp` call 84.2 → 73.2 ms.  Found on the way: the bench's
+generator rounded a weight to 0 (3 edges at scale 18), against its "(0,
+1]" — now at least 1e-6 (scale 16's data unchanged).  Not taken: the
+previous vertices from the in-edges (a third array of edge indexes in
+every CSR, for ~4 of 27 ms), bucket fusion.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,
