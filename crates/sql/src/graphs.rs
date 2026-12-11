@@ -27,7 +27,7 @@ use nucleus_kv::KvTxn;
 
 use crate::ast::{
     CreateGraph, EdgeDirection, GraphElementDef, GraphEndpointDef, GraphProperties, GraphTable,
-    LabelExpr, Query, Statement,
+    LabelExpr, PathMode, PathSearch, Query, Statement,
 };
 use crate::catalog;
 use crate::definitions::ident;
@@ -681,8 +681,9 @@ struct Walk {
     direction: EdgeDirection,
     min: u32,
     max: Option<u32>,
-    /// `ANY SHORTEST`: one walk of the fewest edges per pair of ends.
-    shortest: bool,
+    /// Its path's search prefix and mode.
+    search: PathSearch,
+    mode: PathMode,
     /// The vertex variable it starts at.
     left: usize,
     /// Its edge tables.
@@ -965,9 +966,10 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
         let mut at = var_of(&path.elements[0], &mut vars)?;
         let mut length: Vec<String> = Vec::new();
         let quantified = path.elements.iter().any(|e| e.quantifier.is_some());
-        if path.any_shortest && (path.elements.len() != 3 || !quantified) {
+        let plain = path.search == PathSearch::All && path.mode == PathMode::Walk;
+        if !plain && (path.elements.len() != 3 || !quantified) {
             return Err(Error::feature(
-                "ANY SHORTEST is supported over one quantified edge: (a)-[e]->+(b)",
+                "a search prefix or path mode is supported over one quantified edge: ANY SHORTEST (a)-[e]->+(b)",
             ));
         }
         for pair in path.elements[1..].chunks(2) {
@@ -990,9 +992,16 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
                     at = next;
                 }
                 Some((min, max)) => {
-                    if max.is_none() && !path.any_shortest {
+                    // Unbounded, the paths kept must be finitely many.
+                    if max.is_none()
+                        && path.mode == PathMode::Walk
+                        && !matches!(
+                            path.search,
+                            PathSearch::AnyShortest | PathSearch::AllShortest | PathSearch::Any(1)
+                        )
+                    {
                         return Err(Error::feature(
-                            "a quantifier without an upper bound needs ANY SHORTEST",
+                            "a quantifier without an upper bound needs ANY SHORTEST, ALL SHORTEST, ANY, or a path mode (TRAIL, ACYCLIC, SIMPLE)",
                         )
                         .with_hint("give an upper bound: {1,5}"));
                     }
@@ -1013,7 +1022,8 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
                         direction,
                         min,
                         max,
-                        shortest: path.any_shortest,
+                        search: path.search,
+                        mode: path.mode,
                         left: at,
                         candidates: vec![],
                     });
@@ -1287,7 +1297,7 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
             from.join(", ")
         ));
     }
-    // Each quantified edge's walks: a recursive query joining the edge
+    // Each quantified edge's walks: recursive queries joining the edge
     // tables themselves (their indexes then serve each step).
     let mut ctes = Vec::new();
     for (w, walk) in walks.iter().enumerate() {
@@ -1302,8 +1312,11 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
         let s: Vec<String> = (0..n).map(|j| col("s", j)).collect();
         let e: Vec<String> = (0..n).map(|j| col("e", j)).collect();
         let len = ident(&hidden("len"));
-        let walk_name = ident(&hidden(&format!("w{w}")));
+        let phase_col = ident(&hidden("phase"));
+        let seen_col = ident(&hidden("seen"));
+        let final_name = ident(&hidden(&format!("w{w}")));
         let wa = ident(&hidden("w"));
+        let da = ident(&hidden("d"));
         let ev = if walk.var.is_empty() {
             hidden("e")
         } else {
@@ -1333,23 +1346,19 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
             .map(|r| format!("{}.{}", ident(&lv.name), ident(&hidden(r))))
             .collect();
         let filters: Vec<String> = walk.filters.iter().map(|f| format!("({f})")).collect();
-        // Below the least length of ANY SHORTEST each length is its own
-        // key (its walks go on); from it on, the fewest edges per pair.
-        let phased = walk.shortest && walk.min >= 2;
         let m = walk.min;
-        let mut bases = Vec::new();
-        let mut steps = Vec::new();
-        if walk.min == 0 {
-            let mut q = format!(
-                "SELECT {}, {}, 0 FROM {start}",
-                lref.join(", "),
-                lref.join(", ")
-            );
-            if !own.is_empty() {
-                q.push_str(&format!(" WHERE {}", own.join(" AND ")));
+        // A vertex's identity (its referenced columns), and an edge's (its
+        // table and key), as text: what a path mode remembers.
+        let vk = |xs: &[String]| -> String {
+            if xs.len() == 1 {
+                format!("CAST({} AS TEXT)", xs[0])
+            } else {
+                format!("CAST(json_build_array({}) AS TEXT)", xs.join(", "))
             }
-            bases.push(q);
-        }
+        };
+        // Each edge table's query, its ways (from, to) and its edges'
+        // identity.
+        let mut edge_ways = Vec::new();
         for &i in &walk.candidates {
             let el = &g.elements[i];
             let (Some(src), Some(dst)) = (&el.source, &el.destination) else {
@@ -1367,70 +1376,221 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
             if matches!(walk.direction, EdgeDirection::Left | EdgeDirection::Any) {
                 ways.push((side(&dst.columns), side(&src.columns)));
             }
+            let keys: Vec<String> = if el.key.is_empty() {
+                src.columns.iter().chain(&dst.columns).cloned().collect()
+            } else {
+                el.key.clone()
+            };
+            let ek = format!(
+                "CAST(json_build_array({i}, {}) AS TEXT)",
+                side(&keys).join(", ")
+            );
             let edge = format!("{} AS {}", derived(g, el, &edge_props), ident(&ev));
-            for (from, to) in ways {
-                if walk.min > 0 {
-                    let mut q = format!(
-                        "SELECT {}, {}, 1{} FROM {edge}",
-                        from.join(", "),
-                        to.join(", "),
-                        if phased { ", 1" } else { "" }
-                    );
-                    let mut conds = Vec::new();
-                    if !own.is_empty() {
-                        q.push_str(&format!(", {start}"));
-                        conds.extend(from.iter().zip(&lref).map(|(a, b)| format!("{a} = {b}")));
-                        conds.extend(own.iter().cloned());
+            edge_ways.push((edge, ways, ek));
+        }
+        // One recursive query of walks: `keyed`, the fewest edges per pair
+        // of ends (below the least length each length its own phase, so
+        // its walks go on); `mode`, the vertices or edges it may not meet
+        // again, carried; `dist`, only the steps on a walk of the fewest
+        // edges (that query's), which every prefix of one is.
+        let build = |name: &str, keyed: bool, mode: PathMode, dist: Option<&str>| -> String {
+            let phased = (keyed || dist.is_some()) && m >= 2;
+            let phase_of = |l: &str| format!("CASE WHEN {l} < {m} THEN {l} ELSE {m} END");
+            let on_dist = |from: &[String], to: &[String], l: &str| -> Vec<String> {
+                let mut c: Vec<String> = from
+                    .iter()
+                    .zip(&s)
+                    .map(|(a, b)| format!("{da}.{b} = {a}"))
+                    .chain(to.iter().zip(&e).map(|(a, b)| format!("{da}.{b} = {a}")))
+                    .collect();
+                c.push(format!("{da}.{len} = {l}"));
+                if phased {
+                    c.push(format!("{da}.{phase_col} = {}", phase_of(l)));
+                }
+                c
+            };
+            let mut bases = Vec::new();
+            let mut steps = Vec::new();
+            if m == 0 {
+                let mut cols = vec![lref.join(", "), lref.join(", "), "0".to_string()];
+                match mode {
+                    PathMode::Walk => {}
+                    PathMode::Acyclic => cols.push(format!("ARRAY[{}]", vk(&lref))),
+                    PathMode::Simple | PathMode::Trail => cols.push("ARRAY[]::TEXT[]".into()),
+                }
+                let mut q = format!("SELECT {} FROM {start}", cols.join(", "));
+                if !own.is_empty() {
+                    q.push_str(&format!(" WHERE {}", own.join(" AND ")));
+                }
+                bases.push(q);
+            }
+            for (edge, ways, ek) in &edge_ways {
+                for (from, to) in ways {
+                    if m > 0 {
+                        let mut cols = vec![from.join(", "), to.join(", "), "1".to_string()];
+                        if phased {
+                            cols.push("1".into());
+                        }
+                        let mut tables = vec![edge.clone()];
+                        let mut conds = Vec::new();
+                        if !own.is_empty() {
+                            tables.push(start.clone());
+                            conds.extend(from.iter().zip(&lref).map(|(a, b)| format!("{a} = {b}")));
+                            conds.extend(own.iter().cloned());
+                        }
+                        conds.extend(filters.iter().cloned());
+                        match mode {
+                            PathMode::Walk => {}
+                            PathMode::Acyclic => {
+                                conds.push(format!("{} <> {}", vk(from), vk(to)));
+                                cols.push(format!("ARRAY[{}, {}]", vk(from), vk(to)));
+                            }
+                            PathMode::Simple => cols.push(format!("ARRAY[{}]", vk(to))),
+                            PathMode::Trail => cols.push(format!("ARRAY[{ek}]")),
+                        }
+                        if let Some(d) = dist {
+                            tables.push(format!("{d} AS {da}"));
+                            conds.extend(on_dist(from, to, "1"));
+                        }
+                        let mut q =
+                            format!("SELECT {} FROM {}", cols.join(", "), tables.join(", "));
+                        if !conds.is_empty() {
+                            q.push_str(&format!(" WHERE {}", conds.join(" AND ")));
+                        }
+                        bases.push(q);
                     }
-                    conds.extend(filters.iter().cloned());
+                    let ws: Vec<String> = s.iter().map(|c| format!("{wa}.{c}")).collect();
+                    let we: Vec<String> = e.iter().map(|c| format!("{wa}.{c}")).collect();
+                    let next = format!("{wa}.{len} + 1");
+                    let mut on: Vec<String> = from
+                        .iter()
+                        .zip(&we)
+                        .map(|(a, b)| format!("{a} = {b}"))
+                        .collect();
+                    on.extend(filters.iter().cloned());
+                    let mut cols = vec![ws.join(", "), to.join(", "), next.clone()];
+                    if phased {
+                        cols.push(phase_of(&next));
+                    }
+                    let mut conds = Vec::new();
+                    if let Some(max) = walk.max {
+                        conds.push(format!("{wa}.{len} < {max}"));
+                    }
+                    match mode {
+                        PathMode::Walk => {}
+                        PathMode::Acyclic | PathMode::Simple => {
+                            conds.push(format!("NOT ({} = ANY({wa}.{seen_col}))", vk(to)));
+                            if mode == PathMode::Simple {
+                                // Back at its first vertex it ends.
+                                conds.push(format!(
+                                    "({wa}.{len} = 0 OR {} <> {})",
+                                    vk(&ws),
+                                    vk(&we)
+                                ));
+                            }
+                            cols.push(format!("{wa}.{seen_col} || {}", vk(to)));
+                        }
+                        PathMode::Trail => {
+                            conds.push(format!("NOT ({ek} = ANY({wa}.{seen_col}))"));
+                            cols.push(format!("{wa}.{seen_col} || {ek}"));
+                        }
+                    }
+                    let mut q = format!(
+                        "SELECT {} FROM {name} AS {wa} JOIN {edge} ON {}",
+                        cols.join(", "),
+                        on.join(" AND ")
+                    );
+                    if let Some(d) = dist {
+                        q.push_str(&format!(
+                            " JOIN {d} AS {da} ON {}",
+                            on_dist(&ws, to, &next).join(" AND ")
+                        ));
+                    }
                     if !conds.is_empty() {
                         q.push_str(&format!(" WHERE {}", conds.join(" AND ")));
                     }
-                    bases.push(q);
+                    steps.push(q);
                 }
-                let mut on: Vec<String> = from
-                    .iter()
-                    .zip(&e)
-                    .map(|(a, b)| format!("{a} = {wa}.{b}"))
-                    .collect();
-                on.extend(filters.iter().cloned());
-                let ws: Vec<String> = s.iter().map(|c| format!("{wa}.{c}")).collect();
-                let phase = if phased {
-                    format!(", CASE WHEN {wa}.{len} + 1 < {m} THEN {wa}.{len} + 1 ELSE {m} END")
+            }
+            let base = if bases.len() == 1 {
+                bases.remove(0)
+            } else {
+                format!("({})", bases.join(" UNION ALL "))
+            };
+            let step = format!("({})", steps.join(" UNION ALL "));
+            let ends = s.iter().chain(&e).cloned().collect::<Vec<_>>().join(", ");
+            let mut names = format!("{ends}, {len}");
+            if phased {
+                names.push_str(&format!(", {phase_col}"));
+            }
+            if mode != PathMode::Walk {
+                names.push_str(&format!(", {seen_col}"));
+            }
+            if keyed {
+                let key = if phased {
+                    format!("{ends}, {phase_col}")
                 } else {
-                    String::new()
+                    ends
                 };
-                let mut q = format!(
-                    "SELECT {}, {}, {wa}.{len} + 1{phase} FROM {walk_name} AS {wa} JOIN {edge} ON {}",
-                    ws.join(", "),
-                    to.join(", "),
-                    on.join(" AND ")
-                );
-                if let Some(max) = walk.max {
-                    q.push_str(&format!(" WHERE {wa}.{len} < {max}"));
+                format!("{name} ({names}) USING KEY ({key}, min({len})) AS ({base} UNION {step})")
+            } else {
+                format!("{name} ({names}) AS ({base} UNION ALL {step})")
+            }
+        };
+        // Which paths are kept (PLAN.md §M17 GR3).  The walks of the fewest
+        // edges between two vertices are paths in every mode (a shorter
+        // walk cuts out any repeat) — so with at most one edge required,
+        // ANY / ALL SHORTEST need no mode carried; ACYCLIC drops only a
+        // walk back to where it began.
+        let ends = s.iter().chain(&e).cloned().collect::<Vec<_>>().join(", ");
+        let pairs = s.iter().chain(&e).cloned().collect::<Vec<_>>().join(", ");
+        let fast = walk.mode == PathMode::Walk || m <= 1;
+        let inner = ident(&hidden(&format!("w{w}r")));
+        let dist = ident(&hidden(&format!("w{w}d")));
+        let acyclic_only = if walk.mode == PathMode::Acyclic {
+            format!(" WHERE NOT ({len} > 0 AND {} = {})", vk(&s), vk(&e))
+        } else {
+            String::new()
+        };
+        let keep = |from: &str| {
+            format!(
+                "{final_name} ({ends}, {len}) AS (SELECT {ends}, {len} FROM {from}{acyclic_only})"
+            )
+        };
+        match walk.search {
+            PathSearch::AnyShortest | PathSearch::Any(1) if fast => {
+                if acyclic_only.is_empty() {
+                    ctes.push(build(&final_name, true, PathMode::Walk, None));
+                } else {
+                    ctes.push(build(&inner, true, PathMode::Walk, None));
+                    ctes.push(keep(&inner));
                 }
-                steps.push(q);
+            }
+            PathSearch::AllShortest if fast => {
+                ctes.push(build(&dist, true, PathMode::Walk, None));
+                if acyclic_only.is_empty() {
+                    ctes.push(build(&final_name, false, PathMode::Walk, Some(&dist)));
+                } else {
+                    ctes.push(build(&inner, false, PathMode::Walk, Some(&dist)));
+                    ctes.push(keep(&inner));
+                }
+            }
+            PathSearch::All => ctes.push(build(&final_name, false, walk.mode, None)),
+            search => {
+                // Every path the mode allows (finite: a mode, or a bound),
+                // ranked by length for each pair of ends.
+                let (func, k) = match search {
+                    PathSearch::AllShortest => ("rank", 1),
+                    PathSearch::Any(k) | PathSearch::Shortest(k) => ("row_number", k),
+                    _ => ("row_number", 1),
+                };
+                let rk = ident(&hidden("rank"));
+                ctes.push(build(&inner, false, walk.mode, None));
+                ctes.push(format!(
+                    "{final_name} ({ends}, {len}) AS (SELECT {ends}, {len} FROM (SELECT {ends}, {len}, {func}() OVER (PARTITION BY {pairs} ORDER BY {len}) AS {rk} FROM {inner} WHERE {len} >= {m}) AS {wa} WHERE {rk} <= {k})"
+                ));
             }
         }
-        let base = if bases.len() == 1 {
-            bases.remove(0)
-        } else {
-            format!("({})", bases.join(" UNION ALL "))
-        };
-        let step = format!("({})", steps.join(" UNION ALL "));
-        let names = s.iter().chain(&e).cloned().collect::<Vec<_>>().join(", ");
-        ctes.push(if phased {
-            let phase = ident(&hidden("phase"));
-            format!(
-                "{walk_name} ({names}, {len}, {phase}) USING KEY ({names}, {phase}, min({len})) AS ({base} UNION {step})"
-            )
-        } else if walk.shortest {
-            format!(
-                "{walk_name} ({names}, {len}) USING KEY ({names}, min({len})) AS ({base} UNION {step})"
-            )
-        } else {
-            format!("{walk_name} ({names}, {len}) AS ({base} UNION ALL {step})")
-        });
     }
     let body = selects.join(" UNION ALL ");
     if ctes.is_empty() {

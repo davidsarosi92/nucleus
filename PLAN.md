@@ -16820,6 +16820,30 @@ connected and the same for the same seed; the slt's values against
 independent Python.  Not taken: delta-stepping (Dijkstra first; GR4
 measures whether it is needed), weighted betweenness and communities.
 
+**GR3 — PGQ completed ✅ (2026-12-11).**  `graphs.rs`: a path of one
+quantified edge takes a search prefix (`ALL`, `ANY SHORTEST`, `ALL
+SHORTEST`, `ANY [k]`, `SHORTEST k`) and a mode (`WALK`, `TRAIL`,
+`ACYCLIC`, `SIMPLE`), their meaning from the SQL/PGQ (ISO/IEC 9075-16)
+and GQL descriptions.  Still one recursive query per walk, written three
+ways: (1) `ANY SHORTEST` with `USING KEY (ends, min(len))` as before —
+and taken for any mode when at most one edge is required, since a
+shortest walk is a path (only `ACYCLIC`'s walks back to the start
+dropped); (2) `ALL SHORTEST` the same distances, then the walks again
+with each step joined to them (`len + 1` must equal the next vertex's
+distance; the phase too when at least two edges are required — the
+prefix of a walk of the fewest edges among those of ≥ m is one of the
+fewest to its end, for the same phase); (3) otherwise the walks under the
+mode, carrying the vertices (`ACYCLIC`, `SIMPLE`) or the edges (`TRAIL`,
+an edge's table and key) met as a text array, then `row_number()` (`ANY
+k`, `SHORTEST k`, `ANY SHORTEST`) or `rank()` (`ALL SHORTEST`) over each
+pair of ends by length.  Checked: 135 combinations (four modes, six
+quantifiers, six searches) against every path enumerated independently in
+Python on a graph with cycles, a loop and parallel edges, the same rows;
+slt cases from them.  Not taken: `SHORTEST k` / `ANY k` over unbounded
+walks (finite, but the k shortest walks need Eppstein-style search, not
+one recursive query; a bound or a mode serves meanwhile), modes on paths
+of fixed edges, `SHORTEST k GROUP`.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,

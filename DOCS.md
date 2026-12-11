@@ -3803,19 +3803,35 @@ quantified `{m,n}`, `{n}`, `{m,}`, `{,n}`, `+` or `*` is a walk of that
 many edges (each walk a row), over edge tables that each join one vertex
 table to itself by the same columns (else `0A000`); `p = …` names the
 path and `path_length(p)` is its number of edges; a quantified edge's
-variable is not read outside it (`0A000`).  Without an upper bound a walk
-needs `ANY SHORTEST` (`0A000`): `p = ANY SHORTEST (a)-[e]->+(b)` gives
-one walk of the fewest edges for each pair of ends (a path of one
-quantified edge).  `GRAPH_TABLE` is rewritten into the query it means
+variable is not read outside it (`0A000`).  A path of one quantified
+edge takes a search prefix and a mode (§M17 GR3): `p = [search] [mode]
+[PATH | PATHS] (a)-[e]->+(b)`, the search `ALL` (the default), `ANY
+SHORTEST` (one path of the fewest edges for each pair of ends), `ALL
+SHORTEST` (every one of the fewest), `ANY [k]` (`k` paths for each pair:
+the shortest `k`, a choice the standard leaves open) or `SHORTEST k`; the
+mode `WALK` (the default), `TRAIL` (no edge twice — parallel edges are
+two), `ACYCLIC` (no vertex twice) or `SIMPLE` (no vertex twice, but the
+last may be the first; the path ends there).  Without an upper bound the
+paths kept must be finitely many: `ANY SHORTEST`, `ALL SHORTEST`, `ANY`,
+or a mode other than `WALK` (else `0A000`; `SHORTEST k` / `ANY k` over
+unbounded walks are not taken).  A prefix or mode on any other path is
+`0A000`.  `GRAPH_TABLE` is rewritten into the query it means
 before binding — for each choice of tables for its variables whose edges
 join them (at most 4,096, `54000`), one join of derived tables over them,
 `UNION ALL`; a quantified edge a recursive CTE over its edge tables
 (`ANY SHORTEST` with `USING KEY (start, end, min(len))`), started at its
 first vertex's own conditions — so the optimizer, every executor,
 privileges (the reader's, on the tables) and row security treat it as the
-same query written by hand.  Not taken: `ALL SHORTEST`, `ANY k`, path
-modes (`TRAIL`, `ACYCLIC`, `SIMPLE`), quantified groups of several edges,
-`ALTER PROPERTY GRAPH`.
+same query written by hand.  A walk of the fewest edges between two
+vertices is a path in every mode (a shorter walk would cut out a repeat),
+so with at most one edge required `ANY` / `ALL SHORTEST` carry no mode
+(`ACYCLIC` drops only walks back to their start); `ALL SHORTEST` joins
+each step to those fewest edges (every prefix of a shortest walk is one).
+Otherwise the walks carry the vertices (or edges, `TRAIL`) they met, as a
+text array no step may meet again, and `row_number()` / `rank()` over
+each pair of ends, by length, keeps the `k` asked for.  Not taken:
+quantified groups of several edges, prefixes and modes on paths of fixed
+edges, `SHORTEST k GROUP`, `ALTER PROPERTY GRAPH`.
 `SELECT [DISTINCT | DISTINCT ON (expr, …)]` (`DISTINCT ON`: §8.49),
 `FROM` with comma joins, `[INNER|LEFT|RIGHT|FULL|CROSS] JOIN … ON | USING`,
 `ASOF [LEFT] JOIN` (§8.49),

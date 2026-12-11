@@ -1772,12 +1772,41 @@ pub struct GraphCall {
 pub struct GraphPath {
     /// `p =`: the path's variable.
     pub var: Option<String>,
-    /// `ANY SHORTEST`: one path of the fewest edges for each pair of its
-    /// ends.
-    pub any_shortest: bool,
+    /// Its search prefix: which of the matching paths are kept.
+    pub search: PathSearch,
+    /// Its mode: which walks are paths (§M17 GR3).
+    pub mode: PathMode,
     /// Vertices and edges, in order (a vertex first and last, one between
     /// two edges).
     pub elements: Vec<GraphPattern>,
+}
+
+/// A path pattern's search prefix (SQL/PGQ).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathSearch {
+    /// `ALL` (or none): every matching path.
+    All,
+    /// `ANY SHORTEST`: one of the fewest edges for each pair of ends.
+    AnyShortest,
+    /// `ALL SHORTEST`: every one of the fewest edges for each pair.
+    AllShortest,
+    /// `ANY [k]`: `k` paths for each pair (any: here the shortest).
+    Any(u32),
+    /// `SHORTEST k`: the `k` of fewest edges for each pair.
+    Shortest(u32),
+}
+
+/// A path pattern's mode (SQL/PGQ).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathMode {
+    /// `WALK` (or none): any walk.
+    Walk,
+    /// `TRAIL`: no edge twice.
+    Trail,
+    /// `ACYCLIC`: no vertex twice.
+    Acyclic,
+    /// `SIMPLE`: no vertex twice, but the first may be the last.
+    Simple,
 }
 
 /// A vertex or edge pattern.

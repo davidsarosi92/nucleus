@@ -4982,7 +4982,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `[p =] [ANY SHORTEST] (v) edge (w) …`.
+    /// `[p =] [search prefix] [mode] [PATH[S]] (v) edge (w) …`.
     fn graph_path(&mut self) -> Result<GraphPath> {
         let var = if matches!(self.peek(), Some(Token::Word(_) | Token::Quoted(_)))
             && matches!(self.peek_at(1), Some(Token::Op("=")))
@@ -4993,7 +4993,51 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let any_shortest = self.eat_kws(&["any", "shortest"]);
+        // `ANY SHORTEST`, `ALL SHORTEST`, `ANY [k]`, `SHORTEST k`, `ALL`.
+        let count = |p: &mut Self| -> Result<Option<u32>> {
+            match p.peek() {
+                Some(Token::Number(n)) => {
+                    let k = n
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&k| k > 0)
+                        .ok_or_else(|| p.error("expected a count of paths, 1 or more"))?;
+                    p.pos += 1;
+                    Ok(Some(k))
+                }
+                _ => Ok(None),
+            }
+        };
+        let search = if self.eat_kws(&["any", "shortest"]) {
+            PathSearch::AnyShortest
+        } else if self.eat_kws(&["all", "shortest"]) {
+            PathSearch::AllShortest
+        } else if self.eat_kw("shortest") {
+            let k = count(self)?.ok_or_else(|| self.error("expected SHORTEST's count"))?;
+            if self.eat_kw("group") || self.eat_kw("groups") {
+                return Err(Error::feature("SHORTEST k GROUP"));
+            }
+            PathSearch::Shortest(k)
+        } else if self.eat_kw("any") {
+            PathSearch::Any(count(self)?.unwrap_or(1))
+        } else {
+            self.eat_kw("all");
+            PathSearch::All
+        };
+        let mode = if self.eat_kw("walk") {
+            PathMode::Walk
+        } else if self.eat_kw("trail") {
+            PathMode::Trail
+        } else if self.eat_kw("acyclic") {
+            PathMode::Acyclic
+        } else if self.eat_kw("simple") {
+            PathMode::Simple
+        } else {
+            PathMode::Walk
+        };
+        if !self.eat_kw("paths") {
+            self.eat_kw("path");
+        }
         let mut elements = vec![self.graph_vertex()?];
         while let Some(edge) = self.graph_edge()? {
             elements.push(edge);
@@ -5001,7 +5045,8 @@ impl<'a> Parser<'a> {
         }
         Ok(GraphPath {
             var,
-            any_shortest,
+            search,
+            mode,
             elements,
         })
     }
