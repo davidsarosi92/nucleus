@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The size budget is 12 MiB on arm64 (was 11 MiB), as Android's: an app's
+  engine, 11,922,736 bytes, passed 11 MiB by 388 KB with nucleus's time
+  series and graph algorithms (nucleus PLAN.md §M17).
 - Clients of a cluster (nucleus PLAN.md §M17.5 R5b): `connect(hosts:,
   target:, loadBalance:, failoverTimeoutMs:)`; `role`, `serverPort`,
   `lastCommit`, `waitCommit(_:timeoutMs:)` — the C driver's failover

@@ -27,15 +27,27 @@ fn temp(name: &str) -> PathBuf {
     d
 }
 
+/// A client of the server at `port` — its login tried again a while, as
+/// [`run`] tries a statement: a login is a commit on the cluster (its
+/// audit record), which a slow runner's busy cluster may not reach in
+/// time (Windows CI: `58030` while six clients made transfers).
 fn client(port: u16) -> nucleus_client::Client {
-    nucleus_client::Client::connect(nucleus_client::Config {
-        host: "127.0.0.1".into(),
-        port,
-        password: Some("nucleus".into()),
-        read_timeout: Some(Duration::from_secs(60)),
-        ..Default::default()
-    })
-    .unwrap()
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        match nucleus_client::Client::connect(nucleus_client::Config {
+            host: "127.0.0.1".into(),
+            port,
+            password: Some("nucleus".into()),
+            read_timeout: Some(Duration::from_secs(60)),
+            ..Default::default()
+        }) {
+            Ok(c) => return c,
+            Err(e) => {
+                assert!(Instant::now() < until, "a login at port {port}: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 fn wait(what: &str, mut done: impl FnMut() -> bool) {

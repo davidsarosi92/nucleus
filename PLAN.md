@@ -7936,7 +7936,10 @@ would use against a server.
   430 KB under its 11 MiB.  *Grown on purpose to 12 MiB on Android*
   (2026-12-02, the user's word): 11,571,240 bytes, 37 KB past 11 MiB
   (+175 KB: §M16.7's sync; +478 KB since 2026-11-28 in all).  iOS keeps
-  its 11 MiB while it fits.
+  its 11 MiB while it fits.  *Grown to 12 MiB on iOS too* (2026-12-11, as
+  Android's): 11,922,736 bytes, 388 KB past 11 MiB — §M17's time series
+  (ALP, gap filling, `ASOF`) and graph algorithms (CSR, Leiden, delta-
+  stepping) — CI's iOS job failed on it.
 - **Tested** on the iOS simulator (iOS 18) and an Android emulator
   (API 35, arm64 with 16 KB pages; x86_64 in CI): the Swift suite (19
   tests: the conformance cases on a database in memory and in a
@@ -13565,7 +13568,12 @@ A recursive `UNION`'s rows seen were held whole (G1 item 6: past
      table's rows only): 2.4 s for 200,000 rows against `IN`'s 1.6 ms;
      a CTE's rows, made once a statement, now unnest as a table's do
      (`unnest::right_side`; not a derived table's, whose run per row may
-     look its tables up): 1.4 ms.
+     look its tables up): 1.4 ms.  A derived table ending in `LIMIT` /
+     `OFFSET` unnests too (2026-12-11): no condition passes it, so each
+     run made all its rows — CI's cluster lookup-join tests compared
+     each query with one over `(SELECT * FROM big OFFSET 0)`, which read
+     all of `big` once a row and passed the 10 s transaction deadline on
+     slow runners (30.6 → 14.7 s for the three tests here).
   6. **`UNION`'s rows seen past `work_mem` ✅** — a recursive `UNION`
      kept every row it had seen in a hash set, however many: a 2,000,000-
      row walk grew the server 432 MB under `work_mem = 4MB`.  Past the

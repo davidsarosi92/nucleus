@@ -4758,7 +4758,9 @@ filter's top-level conjuncts, which become the join condition — a CTE's
 rows are made once a statement however often they are read, so the join
 never costs more than the subquery run per row (`EXISTS (SELECT 1 FROM d
 WHERE d.id = t.id)` over a walk's rows and 200,000 rows: 2.4 s → 1.4 ms);
-not a derived table's, whose run per row may look its tables up.  The right side keeps only
+not a derived table's, whose run per row may look its tables up — unless
+it ends in `LIMIT` / `OFFSET`, which no condition passes (each run would
+make all its rows).  The right side keeps only
 the columns the condition reads.  Once the inner joins are ordered, each
 semi and anti join moves down among them, as far as the columns it reads
 allow and while the rows it meets there are no more (a subquery filtering

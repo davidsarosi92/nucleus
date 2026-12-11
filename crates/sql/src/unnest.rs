@@ -9,7 +9,8 @@
 //!
 //! A subquery unnests when its rows do not depend on the row it runs for
 //! (uncorrelated — `IN` only: an uncorrelated `EXISTS` is one value, run
-//! once), or when it reads one table or a CTE's rows (under projections,
+//! once), or when it reads one table, a CTE's rows or a derived table's
+//! cut by `LIMIT` / `OFFSET` (under projections,
 //! `DISTINCT` and sorts, which cannot change whether a row exists) and
 //! refers to the row only in its filter's top-level conjuncts: those
 //! become the join condition, the rest stays its filter.  `NOT IN` stays a subquery (its
@@ -500,7 +501,10 @@ fn right_side(s: &SubPlan, lw: usize) -> Option<(Plan, Expr)> {
     // subquery per row, 1.3 ms a join), filtered by it — rows made once a
     // statement however often they are read, so a join of them never
     // costs more.  (Not a derived table's: a join's run per row may look
-    // its tables up where the join would make all of its rows.)
+    // its tables up where the join would make all of its rows — unless
+    // it ends in `LIMIT` / `OFFSET`, which no condition passes, so each
+    // run makes all of them: `EXISTS (SELECT 1 FROM (SELECT * FROM big
+    // OFFSET 0) b WHERE b.id = s.ref)` read the whole of `big` a row.)
     let (source, mut parts) = match body {
         Plan::Filter { input, predicate } => {
             let mut parts = Vec::new();
@@ -512,7 +516,9 @@ fn right_side(s: &SubPlan, lw: usize) -> Option<(Plan, Expr)> {
                     }
                     (Source::Table(table), parts)
                 }
-                rows @ (Plan::Cte { .. } | Plan::Past { .. }) if rows.outer_depth() == 0 => {
+                rows @ (Plan::Cte { .. } | Plan::Past { .. } | Plan::Limit { .. })
+                    if rows.outer_depth() == 0 =>
+                {
                     (Source::Rows(rows), parts)
                 }
                 _ => return None,
@@ -601,6 +607,7 @@ fn right_side(s: &SubPlan, lw: usize) -> Option<(Plan, Expr)> {
 enum Source<'a> {
     /// A table's rows.
     Table(&'a crate::catalog::Table),
-    /// A CTE's rows (or a past snapshot's), made once a statement.
+    /// A CTE's rows (or a past snapshot's, or a derived table's under
+    /// `LIMIT` / `OFFSET`), made once a statement.
     Rows(&'a Plan),
 }

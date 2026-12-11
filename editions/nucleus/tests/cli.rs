@@ -2857,12 +2857,15 @@ fn nodes_of_ranges_joined_seen_and_decommissioned() {
     assert!(ok && out == "v0\n", "{out}");
     let (ok, out) = nucleus(&["cluster", "kv", "put", "\\x00x", "v", "-h", &at(1)], "");
     assert!(!ok, "the cluster's own keys: {out}");
+    // The driver as this node knows it: a moment unknown while its
+    // range's leadership moves (§M23 B2 evens them out).
+    until("the driver known at the third node", &|| {
+        let (ok, nodes) = nucleus(&["cluster", "nodes", "-h", &at(2)], "");
+        ok && nodes.contains("(driver)")
+    });
     let (ok, nodes) = nucleus(&["cluster", "nodes", "-h", &at(2)], "");
     assert!(ok && nodes.lines().count() == 5, "{nodes}");
-    assert!(
-        nodes.contains("(this)") && nodes.contains("(driver)"),
-        "{nodes}"
-    );
+    assert!(nodes.contains("(this)"), "{nodes}");
     let first = nodes
         .lines()
         .find(|l| l.contains(&at(0)))

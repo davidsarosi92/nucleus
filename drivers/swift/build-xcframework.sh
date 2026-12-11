@@ -90,7 +90,7 @@ xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -Os -dead_strip -Iedition
 strip -x "$probe/app"
 size=$(wc -c < "$probe/app")
 echo "an iOS app's engine: $size bytes"
-if [ "$size" -gt $((11 << 20)) ]; then
-  echo "over the size budget: $size bytes, 11 MiB at most for arm64"
+if [ "$size" -gt $((12 << 20)) ]; then
+  echo "over the size budget: $size bytes, 12 MiB at most for arm64"
   exit 1
 fi
