@@ -21652,3 +21652,12 @@ fails part-way left recoverable.
   pathkeys with a constant's equivalence class); the backward scan for
   `DESC` needs a reverse iterator through the MVCC layer, the LSM and a
   cluster's ranges, and stays open.
+- **2026-12-11** — **gh #32**: a read of a binned exact sum (a running
+  sum's, after every row) copied the whole sum with its 256 bins and
+  folded every bin; it now copies the chunks alone and adds the bins
+  touched since the last fold (a 256-bit mask kept by each addition).
+  `bench/stats/aggs.py`, ten million rows, `sum(x) OVER (ORDER BY id)`:
+  3,410 → 2,180 ms (PostgreSQL 2,302; `lag`, the control, 1,820–1,880
+  ms both times: the running sum 1.87× → 1.17× of it, 1.03× before the
+  bins).  A buffer of the thread's kept between reads instead of the
+  chunks' copy measured slower (2,660 ms) and was not kept.

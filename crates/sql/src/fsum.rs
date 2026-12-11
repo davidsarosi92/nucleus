@@ -51,9 +51,41 @@ const FOLD_EVERY: u32 = 1 << 10;
 #[derive(Clone, Debug)]
 struct Bins {
     sums: [i64; BINS],
+    /// The bins added to since the last fold, a bit each: a read folds
+    /// those alone (a running sum of like values touches one or two, gh
+    /// #32).
+    touched: [u64; BINS / 64],
     /// The exponent field of `sums[0]`.
     base: usize,
     adds: u32,
+}
+
+impl Bins {
+    /// Calls `f` with each touched bin's sum (not zero) and its index.
+    fn each_touched(&self, mut f: impl FnMut(i64, usize)) {
+        for (w, &bits) in self.touched.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if self.sums[i] != 0 {
+                    f(self.sums[i], i);
+                }
+            }
+        }
+    }
+
+    /// [`each_touched`](Self::each_touched), the bins emptied.
+    fn take_touched(&mut self, mut f: impl FnMut(i64, usize)) {
+        self.each_touched(&mut f);
+        for (w, bits) in self.touched.iter_mut().enumerate() {
+            while *bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                *bits &= *bits - 1;
+                self.sums[i] = 0;
+            }
+        }
+    }
 }
 
 /// A sum of doubles kept exactly.
@@ -167,6 +199,7 @@ impl ExactSum {
         if self.adds == BINNED_AFTER && self.bins.is_none() {
             self.bins = Some(Box::new(Bins {
                 sums: [0; BINS],
+                touched: [0; BINS / 64],
                 base: exp.saturating_sub(BINS / 4),
                 adds: 0,
             }));
@@ -181,12 +214,8 @@ impl ExactSum {
         let Some(mut b) = self.bins.take() else {
             return;
         };
-        for (i, v) in b.sums.iter_mut().enumerate() {
-            if *v != 0 {
-                self.add_int(*v, b.base + i);
-                *v = 0;
-            }
-        }
+        let base = b.base;
+        b.take_touched(|v, i| self.add_int(v, base + i));
         b.adds = 0;
         self.bins = Some(b);
     }
@@ -217,12 +246,20 @@ impl ExactSum {
     /// This sum with its bins folded into the chunks (itself where it
     /// has none): what every read of it reads.
     fn settled(&self) -> std::borrow::Cow<'_, ExactSum> {
-        if self.bins.is_none() {
+        let Some(b) = self.bins.as_deref() else {
             return std::borrow::Cow::Borrowed(self);
-        }
-        let mut s = self.clone();
-        s.fold();
-        s.bins = None;
+        };
+        // The chunks copied, the bins not: the touched ones added (gh #32:
+        // a running sum reads after every row; the whole sum's copy and
+        // fold of 256 bins cost 140 ns a row).
+        let mut s = ExactSum {
+            chunks: self.chunks.clone(),
+            lo: self.lo,
+            adds: self.adds,
+            special: self.special,
+            bins: None,
+        };
+        b.each_touched(|v, i| s.add_int(v, b.base + i));
         std::borrow::Cow::Owned(s)
     }
 
@@ -240,6 +277,7 @@ impl ExactSum {
                     m |= 1 << 52;
                 }
                 b.sums[i] += if (bits >> 63 != 0) != negate { -m } else { m };
+                b.touched[i >> 6] |= 1 << (i & 63);
                 b.adds += 1;
                 if b.adds == FOLD_EVERY {
                     self.fold();

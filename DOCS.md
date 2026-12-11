@@ -4435,7 +4435,10 @@ accumulator over a window of 256 exponents: a bin per exponent field,
 each value's significand one integer addition into its bin, and a
 product split by `fma` into its rounded value and its error (both exact
 doubles where its bits lie at or above 2⁻¹⁰⁷⁴), the bins folded into
-the chunks every 1,024 additions and before any read;
+the chunks every 1,024 additions and before any read — a read (a
+running sum's, after every row) folding into a copy of the chunks only
+the bins added to since the last fold, a bit each (gh #32), not the
+whole sum copied with its 256 bins;
 the result rounded once to nearest even from the integer;
 a worker's state passed as bytes — the chunks carried, all but the top
 in four bytes, without the zeros at either end — and added from them
