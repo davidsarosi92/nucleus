@@ -1263,6 +1263,15 @@ pub trait KvTxn: Send {
     /// was written.
     fn commit(self: Box<Self>) -> Result<Timestamp>;
 
+    /// [`commit`](Self::commit), returning before it is durable where the
+    /// store can (gh #35: a cluster node's applied commands, durable in
+    /// its Raft log): a crash may lose it, never a commit before it
+    /// without it; [`Database::sync_log`] makes it durable.  By default a
+    /// commit.
+    fn commit_unsynced(self: Box<Self>) -> Result<Timestamp> {
+        self.commit()
+    }
+
     /// Discards the transaction's writes.
     fn rollback(self: Box<Self>);
 
@@ -1692,6 +1701,12 @@ impl Database {
     /// Writes everything to the data file and trims the WAL.
     pub fn checkpoint(&self) -> Result<()> {
         Ok(self.engine.checkpoint()?)
+    }
+
+    /// Returns once every commit so far is durable — those committed
+    /// unsynced ([`KvTxn::commit_unsynced`]) too: one sync for all.
+    pub fn sync_log(&self) -> Result<()> {
+        Ok(self.engine.sync_log()?)
     }
 
     /// Removes versions no snapshot can see; returns how many.
@@ -2293,6 +2308,10 @@ impl KvTxn for LocalTxn {
 
     fn commit(self: Box<Self>) -> Result<Timestamp> {
         Ok(self.0.commit()?)
+    }
+
+    fn commit_unsynced(self: Box<Self>) -> Result<Timestamp> {
+        Ok(self.0.commit_lazy()?)
     }
 
     fn rollback(self: Box<Self>) {

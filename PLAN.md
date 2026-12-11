@@ -21795,3 +21795,21 @@ fails part-way left recoverable.
   ahead of it — the scheduler's share, not the lock's; `std`'s
   `RwLock` under the same load did not finish 1,000 writes in 60 s.
   Windows not measured here (CI's runner, after the push).
+- **2026-12-11** — **gh #35** (a range's apply synced its store, a
+  second sync each round on every side): `node::apply_entries` commits
+  unsynced (`KvTxn::commit_unsynced`, `Transaction::commit_lazy` — the
+  replica's lazy commit of §M17.5 R7 for any transaction —
+  `Database::sync_log`).  Safe because the log is durable and a node's
+  start already reconciles: entries past the store's applied index are
+  applied again, and a log snapshot above it is installed first.  A
+  batch that splits, freezes or merges is synced: the simulator
+  (`raft_under_faults`, seed 73) found a merge applied again before the
+  right range's lost freeze — a restart re-applies the groups in turn.
+  1,000 seeds of `raft_under_faults` and `transactions_under_faults`,
+  the server's cluster tests: green.  `tests/txn_bench.rs` (three
+  servers on one Mac, medians of three runs): a round of consensus
+  818–894 → 459–474 µs (the issue expected ~450); three puts at once on
+  one range 1.47–2.13 → 0.77–0.81 ms; a one-phase transaction 739–767 →
+  454–471 µs; a transaction on two ranges 7.7–7.85 → 4.5–4.7 ms (fresh
+  keys 2.7–3.2 → 1.48–1.53); a read 782–839 → 479–506 µs.  The issue
+  is closed.

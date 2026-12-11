@@ -4757,6 +4757,17 @@ impl Transaction {
         self.commit_replicated(ts, time)
     }
 
+    /// [`commit`](Self::commit) returning before the commit is durable —
+    /// visible at once —, made so by a later [`Engine::sync_log`] or any
+    /// commit waiting for its own (its log record comes first): for a
+    /// state durable elsewhere already and rebuilt from there after a
+    /// crash — a cluster node's applied commands, whose Raft log is
+    /// synced (gh #35).
+    pub fn commit_lazy(mut self) -> Result<Timestamp> {
+        self.lazy = true;
+        self.commit()
+    }
+
     /// Makes its commit where the database's history begins (§M17.5 R7):
     /// a replica's seed, the primary's snapshot written as one commit at
     /// its timestamp — a snapshot before it (`AS OF`) would read a

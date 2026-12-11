@@ -2476,9 +2476,18 @@ store's keys in its span, and beside them, by range id, what its log
 made of it (CockroachDB's range-ID-local keys, `00 27 <id>`): the last
 entry applied, the descriptor and whether frozen, each client's session,
 the members it started with, and — once removed here — a tombstone.  An
-entry applies in one transaction with what it writes, the store's
-commit durable, so a crash leaves a range at an entry's edge and a node
-restarted goes on from there.  The Raft log and the store are two
+entry applies in one transaction with what it writes, so a crash
+leaves a range at an entry's edge and a node restarted goes on from
+there.  The commit is **not synced** (gh #35; CockroachDB applies to
+Pebble so): the entries are durable in the Raft log, and a crash that
+loses applied batches leaves the store's applied index behind — the
+node applies them again from the log, or, below a snapshot the log
+holds, installs that first.  A batch that splits, freezes or merges a
+range is synced at once: the groups started or ended are persisted in
+the log's store, and a merge reads the right range as its freeze left
+it (a restart applies the groups one by one, the left one's merge maybe
+before the right one's freeze).  A round of consensus syncs once a side
+instead of twice (on one Mac: a put 0.82–0.89 → 0.46–0.47 ms).  The Raft log and the store are two
 files; wherever they change together the store goes first — a split
 writes the new range there before its group starts, a member removed
 goes from the store before its log's tombstone — and a node starting

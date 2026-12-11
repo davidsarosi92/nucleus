@@ -81,6 +81,24 @@ impl Engine {
         Ok(v)
     }
 
+    /// [`write`](Self::write) committed unsynced (gh #35): for what the
+    /// Raft log holds durably already — lost by a crash, it is applied
+    /// again from there ([`Node::open`]).
+    pub fn write_unsynced<T>(
+        &self,
+        f: impl FnOnce(&mut dyn KvTxn) -> nucleus_kv::Result<T>,
+    ) -> nucleus_kv::Result<T> {
+        let mut t = self.0.begin(TxnOptions::default())?;
+        let v = f(t.as_mut())?;
+        t.commit_unsynced()?;
+        Ok(v)
+    }
+
+    /// Every commit so far durable (one sync).
+    pub fn sync(&self) -> nucleus_kv::Result<()> {
+        self.0.sync_log()
+    }
+
     /// `f` run on the latest snapshot.
     pub fn read<T>(
         &self,
@@ -300,6 +318,17 @@ fn group_config(cfg: &Config, g: GroupId) -> Config {
 /// Group `g`'s `entries` applied to its range `range` in one
 /// transaction of the node's store, the last recorded as applied: what
 /// they did.
+///
+/// Committed unsynced (gh #35): the entries are durable in the Raft log,
+/// and a node restarted applies again those after the index its store
+/// holds — or installs its log's snapshot, should the store's index be
+/// below it ([`Node::open`]).  A batch that splits, freezes or merges a
+/// range is synced at once: the groups it starts or ends are persisted in
+/// the log's store, which must not run ahead of the ranges', and a merge
+/// reads the right range as its freeze left it — a restart applies the
+/// groups again one by one, the left one's merge maybe before the right
+/// one's freeze (found by the simulator, seed 73).  CockroachDB applies
+/// to Pebble unsynced, its Raft log the durable record.
 fn apply_entries(
     db: &Engine,
     g: GroupId,
@@ -307,7 +336,7 @@ fn apply_entries(
     entries: &[Entry],
 ) -> nucleus_kv::Result<Vec<Effect>> {
     let last = entries.last().expect("some").index;
-    db.write(|t| {
+    let effects = db.write_unsynced(|t| {
         let mut effects = Vec::new();
         for e in entries {
             if let Kind::Command(c) = &e.kind {
@@ -316,7 +345,16 @@ fn apply_entries(
         }
         crate::range::set_applied(t, g, last)?;
         Ok(effects)
-    })
+    })?;
+    if effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::Split { .. } | Effect::Frozen | Effect::Merged { .. }
+        )
+    }) {
+        db.sync()?;
+    }
+    Ok(effects)
 }
 
 /// How a node is set up.
