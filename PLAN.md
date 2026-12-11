@@ -16882,6 +16882,34 @@ of F3.
 
 **§M17 ✅ (2026-12-11)**: TS1–TS7, GR1–GR4, wide-column.
 
+**GR5 — the k shortest walks ✅ (2026-12-11, at F3's end).**  `SHORTEST k`
+and `ANY k` over walks, bounded or not, without listing them: the walks
+are counted.  A prefix of one of the k shortest walks to `t` that ends at
+`v` is one of the k shortest walks to `v` (a shorter one there would make
+a shorter walk to `t`) — the property behind Bellman & Kalaba's k-th best
+paths (1960) and Eppstein's k shortest paths (SIAM J. Comput. 1998), where
+each vertex is settled up to k times.  So one recursive query keyed by
+(ends, length) with a new `USING KEY … sum(count)` combine (counts capped
+at k) goes on to a vertex only while fewer than k walks of at least the
+least length, all shorter, reached it — read from `recurring.name`, now
+allowed in a derived table of the step (an expression's subquery still
+`42P19`); below the least length every length counts on its own (cutting
+there could fall under it).  Each pair's lengths then give k rows
+(`generate_series` over `LEAST(count, k − before)`).  `ANY k` takes the
+shortest k too, and bounded `ANY k WALK` now counts instead of
+enumerating.  Checked: 84 cases (two directions, seven quantifiers, six
+searches) against walks enumerated in Python on the ring graph (cycles, a
+loop, parallel edges) — all the same.  Measured on 20,000 vertices and
+100,000 edges from one start: `ANY SHORTEST` 176 ms, `SHORTEST 3` 421 ms,
+`SHORTEST 10` 663 ms.  The checks, run over undirected patterns too,
+found two bugs, fixed: a walk took a loop twice either way round (a
+pattern without a quantifier takes it once), and an undirected `TRAIL`
+took the shortcut of plain shortest walks, which there may go out and
+back over one edge (`ANY SHORTEST TRAIL` 5-4-5) — now enumerated; GR3's
+checker, rerun over both directions: 282 cases, all the same.  Not taken:
+k shortest *paths* under a mode (Yen's algorithm; the modes still
+enumerate), `SHORTEST k GROUP`.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,

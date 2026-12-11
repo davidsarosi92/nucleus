@@ -995,13 +995,10 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
                     // Unbounded, the paths kept must be finitely many.
                     if max.is_none()
                         && path.mode == PathMode::Walk
-                        && !matches!(
-                            path.search,
-                            PathSearch::AnyShortest | PathSearch::AllShortest | PathSearch::Any(1)
-                        )
+                        && path.search == PathSearch::All
                     {
                         return Err(Error::feature(
-                            "a quantifier without an upper bound needs ANY SHORTEST, ALL SHORTEST, ANY, or a path mode (TRAIL, ACYCLIC, SIMPLE)",
+                            "a quantifier without an upper bound needs a search (ANY SHORTEST, ALL SHORTEST, SHORTEST k, ANY k) or a path mode (TRAIL, ACYCLIC, SIMPLE)",
                         )
                         .with_hint("give an upper bound: {1,5}"));
                     }
@@ -1371,10 +1368,21 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
             };
             let mut ways = Vec::new();
             if matches!(walk.direction, EdgeDirection::Right | EdgeDirection::Any) {
-                ways.push((side(&src.columns), side(&dst.columns)));
+                ways.push((side(&src.columns), side(&dst.columns), Vec::new()));
             }
             if matches!(walk.direction, EdgeDirection::Left | EdgeDirection::Any) {
-                ways.push((side(&dst.columns), side(&src.columns)));
+                // Either way round, a loop is still one edge: taken once.
+                let once = if walk.direction == EdgeDirection::Any {
+                    let same: Vec<String> = side(&src.columns)
+                        .iter()
+                        .zip(side(&dst.columns))
+                        .map(|(a, b)| format!("{a} = {b}"))
+                        .collect();
+                    vec![format!("NOT ({})", same.join(" AND "))]
+                } else {
+                    Vec::new()
+                };
+                ways.push((side(&dst.columns), side(&src.columns), once));
             }
             let keys: Vec<String> = if el.key.is_empty() {
                 src.columns.iter().chain(&dst.columns).cloned().collect()
@@ -1425,7 +1433,7 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
                 bases.push(q);
             }
             for (edge, ways, ek) in &edge_ways {
-                for (from, to) in ways {
+                for (from, to, once) in ways {
                     if m > 0 {
                         let mut cols = vec![from.join(", "), to.join(", "), "1".to_string()];
                         if phased {
@@ -1439,6 +1447,7 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
                             conds.extend(own.iter().cloned());
                         }
                         conds.extend(filters.iter().cloned());
+                        conds.extend(once.iter().cloned());
                         match mode {
                             PathMode::Walk => {}
                             PathMode::Acyclic => {
@@ -1468,6 +1477,7 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
                         .map(|(a, b)| format!("{a} = {b}"))
                         .collect();
                     on.extend(filters.iter().cloned());
+                    on.extend(once.iter().cloned());
                     let mut cols = vec![ws.join(", "), to.join(", "), next.clone()];
                     if phased {
                         cols.push(phase_of(&next));
@@ -1544,7 +1554,10 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
         // walk back to where it began.
         let ends = s.iter().chain(&e).cloned().collect::<Vec<_>>().join(", ");
         let pairs = s.iter().chain(&e).cloned().collect::<Vec<_>>().join(", ");
-        let fast = walk.mode == PathMode::Walk || m <= 1;
+        // (Not for an undirected trail: there the shortest walk back to the
+        // start may be one edge there and back.)
+        let fast = walk.mode == PathMode::Walk
+            || (m <= 1 && !(walk.mode == PathMode::Trail && walk.direction == EdgeDirection::Any));
         let inner = ident(&hidden(&format!("w{w}r")));
         let dist = ident(&hidden(&format!("w{w}d")));
         let acyclic_only = if walk.mode == PathMode::Acyclic {
@@ -1576,6 +1589,26 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
                 }
             }
             PathSearch::All => ctes.push(build(&final_name, false, walk.mode, None)),
+            PathSearch::Any(k) | PathSearch::Shortest(k) if walk.mode == PathMode::Walk => {
+                // The k shortest walks (ANY k takes them too), counted, not
+                // listed: each pair of ends with a length, its number of
+                // walks.  A prefix of one of the k shortest walks to a
+                // vertex is one of the k shortest to where it ends (a
+                // shorter prefix would make a shorter walk), so a vertex's
+                // walks of a length go on only while fewer than k shorter
+                // ones reached it — lengths under the least each counted
+                // on (cutting one there could fall below the least).
+                // Counts are capped at k: no more is ever needed.
+                ctes.push(k_shortest(
+                    &inner, &edge_ways, &lref, &start, &own, &filters, &s, &e, &len, m, walk.max, k,
+                ));
+                let cnt = ident(&hidden("count"));
+                let before = ident(&hidden("before"));
+                let n = ident(&hidden("n"));
+                ctes.push(format!(
+                    "{final_name} ({ends}, {len}) AS (SELECT {ends}, {len} FROM (SELECT {ends}, {len}, LEAST({cnt}, {k}) AS {cnt}, sum(LEAST({cnt}, {k})) OVER (PARTITION BY {pairs} ORDER BY {len}) - LEAST({cnt}, {k}) AS {before} FROM {inner} WHERE {len} >= {m}) AS {wa} CROSS JOIN LATERAL generate_series(1, LEAST({cnt}, {k} - {before})) AS {n} WHERE {before} < {k})"
+                ));
+            }
             search => {
                 // Every path the mode allows (finite: a mode, or a bound),
                 // ranked by length for each pair of ends.
@@ -1598,6 +1631,121 @@ fn rewrite_sql(g: &Graph, gt: &GraphTable) -> Result<String> {
     } else {
         Ok(format!("WITH RECURSIVE {} {body}", ctes.join(", ")))
     }
+}
+
+/// An edge table's query, its ways (from, to, and what else a step that
+/// way needs), and its edges' identity.
+type Ways = (String, Vec<(Vec<String>, Vec<String>, Vec<String>)>, String);
+
+/// The recursive query counting the walks of a quantified edge for its k
+/// shortest (PLAN.md §M17 GR5): rows (ends, length, walks), keyed by ends
+/// and length and summed; a step goes on to a vertex only while fewer
+/// than `k` walks of at least `m` edges, all shorter, reached it there —
+/// read from the table as the round began (`recurring`).
+#[allow(clippy::too_many_arguments)]
+fn k_shortest(
+    name: &str,
+    edge_ways: &[Ways],
+    lref: &[String],
+    start: &str,
+    own: &[String],
+    filters: &[String],
+    s: &[String],
+    e: &[String],
+    len: &str,
+    m: u32,
+    max: Option<u32>,
+    k: u32,
+) -> String {
+    let cnt = ident(&hidden("count"));
+    let wa = ident(&hidden("w"));
+    let da = ident(&hidden("d"));
+    let ra = ident(&hidden("r"));
+    let mut bases = Vec::new();
+    let mut steps = Vec::new();
+    if m == 0 {
+        let mut q = format!(
+            "SELECT {}, {}, 0, CAST(1 AS BIGINT) FROM {start}",
+            lref.join(", "),
+            lref.join(", ")
+        );
+        if !own.is_empty() {
+            q.push_str(&format!(" WHERE {}", own.join(" AND ")));
+        }
+        bases.push(q);
+    }
+    // What reached each vertex: its walks of at least `m` edges.
+    let reached = format!(
+        "(SELECT {sr}, sum(LEAST({ra}.{cnt}, {k})) AS {cnt} FROM recurring.{name} AS {ra} WHERE {ra}.{len} >= {m} GROUP BY {sr})",
+        sr = s
+            .iter()
+            .chain(e)
+            .map(|c| format!("{ra}.{c}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    for (edge, ways, _) in edge_ways {
+        for (from, to, once) in ways {
+            if m > 0 {
+                let mut tables = vec![edge.clone()];
+                let mut conds = Vec::new();
+                if !own.is_empty() {
+                    tables.push(start.to_string());
+                    conds.extend(from.iter().zip(lref).map(|(a, b)| format!("{a} = {b}")));
+                    conds.extend(own.iter().cloned());
+                }
+                conds.extend(filters.iter().cloned());
+                conds.extend(once.iter().cloned());
+                let mut q = format!(
+                    "SELECT {}, {}, 1, CAST(1 AS BIGINT) FROM {}",
+                    from.join(", "),
+                    to.join(", "),
+                    tables.join(", ")
+                );
+                if !conds.is_empty() {
+                    q.push_str(&format!(" WHERE {}", conds.join(" AND ")));
+                }
+                bases.push(q);
+            }
+            let ws: Vec<String> = s.iter().map(|c| format!("{wa}.{c}")).collect();
+            let mut on: Vec<String> = from
+                .iter()
+                .zip(e)
+                .map(|(a, b)| format!("{a} = {wa}.{b}"))
+                .collect();
+            on.extend(filters.iter().cloned());
+            on.extend(once.iter().cloned());
+            let at: Vec<String> = s
+                .iter()
+                .zip(&ws)
+                .map(|(c, w)| format!("{da}.{c} = {w}"))
+                .chain(e.iter().zip(to).map(|(c, t)| format!("{da}.{c} = {t}")))
+                .collect();
+            let next = format!("{wa}.{len} + 1");
+            let mut conds = vec![format!("({next} < {m} OR COALESCE({da}.{cnt}, 0) < {k})")];
+            if let Some(max) = max {
+                conds.push(format!("{wa}.{len} < {max}"));
+            }
+            steps.push(format!(
+                "SELECT {}, {}, {next}, LEAST({wa}.{cnt}, {k}) FROM {name} AS {wa} JOIN {edge} ON {} LEFT JOIN {reached} AS {da} ON {} WHERE {}",
+                ws.join(", "),
+                to.join(", "),
+                on.join(" AND "),
+                at.join(" AND "),
+                conds.join(" AND ")
+            ));
+        }
+    }
+    let base = if bases.len() == 1 {
+        bases.remove(0)
+    } else {
+        format!("({})", bases.join(" UNION ALL "))
+    };
+    let ends = s.iter().chain(e).cloned().collect::<Vec<_>>().join(", ");
+    format!(
+        "{name} ({ends}, {len}, {cnt}) USING KEY ({ends}, {len}, sum({cnt})) AS ({base} UNION ({}))",
+        steps.join(" UNION ALL ")
+    )
 }
 
 /// Every property name of a kind: a table without one reads NULL.

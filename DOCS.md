@@ -3759,20 +3759,23 @@ BY s` lists the rows in that order.  `CYCLE` adds `p`, the path of
 followed, so `UNION ALL` ends on a graph with cycles.  The recursive term
 must read the query in its own `FROM` (a join there too), not in a
 subquery (`0A000`, as PostgreSQL's).  `WITH RECURSIVE name [(cols)]
-USING KEY (k…, [min(c) | max(c)]…) AS (base UNION [ALL] step)` (DuckDB's,
+USING KEY (k…, [min(c) | max(c) | sum(c)]…) AS (base UNION [ALL] step)` (DuckDB's,
 from Hirn and Grust's "A Fix for the Fixation on Fixpoints"; not in
 PostgreSQL) keeps the query's rows as a table by key: each round's rows
 (the base's first) are applied to it — a key's row replaced, its columns
 the last row's, or the least / greatest non-NULL value of those named
-with `min` / `max` —, a key's rows in one round combined the same way.
+with `min` / `max`, or for `sum` (a `bigint`, nucleus's) the old value and
+the new ones added up (`22003` past its range) —, a key's rows in one
+round combined the same way.
 The next round reads all of the round's rows (`UNION ALL`) or the rows of
 the keys new or changed (`UNION`, so a cycle ends when nothing
 improves); the query's rows are the table's, in the order keys first
 came.  In the step, `recurring.name` reads the table as the round began
-(not in a subquery, `42P19`).  Shortest paths are `USING KEY (node,
+(in `FROM`, a derived table's too; not in an expression's subquery,
+`42P19`).  Shortest paths are `USING KEY (node,
 min(dist))` with `UNION`; NULL keys are one key; no `SEARCH` / `CYCLE`
-with it (`0A000`); `min` and `max` only (`0A000`); a key column must
-hash (`42883`).
+with it (`0A000`); `min`, `max` and `sum` only (`0A000`); a key column
+must hash (`42883`).
 Property graphs (SQL/PGQ, ISO/IEC 9075-16; `crates/sql/src/graphs.rs`):
 `CREATE PROPERTY GRAPH g VERTEX TABLES (t [AS a] [KEY (c…)] [labels], …)
 [EDGE TABLES (t [AS a] [KEY (c…)] SOURCE [KEY (c…) REFERENCES] v [(c…)]
@@ -3800,7 +3803,8 @@ named twice is one element; two patterns sharing a variable are joined
 by it; patterns match as joins do (two edge variables may be one edge).
 A property a table of the variable's labels lacks is `NULL`.  An edge
 quantified `{m,n}`, `{n}`, `{m,}`, `{,n}`, `+` or `*` is a walk of that
-many edges (each walk a row), over edge tables that each join one vertex
+many edges (each walk a row; either way round, `-[e]-`, a loop is one
+edge), over edge tables that each join one vertex
 table to itself by the same columns (else `0A000`); `p = …` names the
 path and `path_length(p)` is its number of edges; a quantified edge's
 variable is not read outside it (`0A000`).  A path of one quantified
@@ -3812,9 +3816,8 @@ the shortest `k`, a choice the standard leaves open) or `SHORTEST k`; the
 mode `WALK` (the default), `TRAIL` (no edge twice — parallel edges are
 two), `ACYCLIC` (no vertex twice) or `SIMPLE` (no vertex twice, but the
 last may be the first; the path ends there).  Without an upper bound the
-paths kept must be finitely many: `ANY SHORTEST`, `ALL SHORTEST`, `ANY`,
-or a mode other than `WALK` (else `0A000`; `SHORTEST k` / `ANY k` over
-unbounded walks are not taken).  A prefix or mode on any other path is
+paths kept must be finitely many: a search, or a mode other than `WALK`
+(else `0A000`).  A prefix or mode on any other path is
 `0A000`.  `GRAPH_TABLE` is rewritten into the query it means
 before binding — for each choice of tables for its variables whose edges
 join them (at most 4,096, `54000`), one join of derived tables over them,
@@ -3825,10 +3828,18 @@ privileges (the reader's, on the tables) and row security treat it as the
 same query written by hand.  A walk of the fewest edges between two
 vertices is a path in every mode (a shorter walk would cut out a repeat),
 so with at most one edge required `ANY` / `ALL SHORTEST` carry no mode
-(`ACYCLIC` drops only walks back to their start); `ALL SHORTEST` joins
+(`ACYCLIC` drops only walks back to their start; an undirected `TRAIL` is
+enumerated, its shortest walk back may be one edge out and back); `ALL SHORTEST` joins
 each step to those fewest edges (every prefix of a shortest walk is one).
-Otherwise the walks carry the vertices (or edges, `TRAIL`) they met, as a
-text array no step may meet again, and `row_number()` / `rank()` over
+`SHORTEST k` and `ANY k` over walks count them instead of listing them
+(§M17 GR5): a row is a pair of ends, a length and its number of walks
+(`USING KEY (ends, len, sum(n))`), and a step reaches a vertex only while
+fewer than `k` shorter walks reached it — a prefix of one of the `k`
+shortest walks is one of the `k` shortest to where it ends; under the
+least length each length counts on its own —, read from `recurring`; each
+pair's lengths then give `k` rows.  Otherwise the walks carry the
+vertices (or edges, `TRAIL`) they met, as a text array no step may meet
+again, and `row_number()` / `rank()` over
 each pair of ends, by length, keeps the `k` asked for.  Not taken:
 quantified groups of several edges, prefixes and modes on paths of fixed
 edges, `SHORTEST k GROUP`, `ALTER PROPERTY GRAPH`.

@@ -310,7 +310,7 @@ pub struct RecursiveKey {
     /// The key's columns.
     pub columns: Vec<usize>,
     /// How each column combines a key's rows: its last value (and a key
-    /// column's), or the least or greatest of them.
+    /// column's), the least or greatest of them, or their sum.
     pub combine: Vec<Combine>,
     /// The table's work table id (`recurring.name`), when the step reads
     /// it: the table as it was when the round began.
@@ -326,6 +326,9 @@ pub enum Combine {
     Min,
     /// The greatest non-NULL value.
     Max,
+    /// The sum of the non-NULL values (a `bigint`): a round's rows of a
+    /// key added up, and added to the key's row in the table.
+    Sum,
 }
 
 /// How a scan finds rows: an index (primary = `None`), equal values for a
@@ -1179,6 +1182,7 @@ impl Plan {
                         match how {
                             Combine::Min => items.push(format!("min(#{c})")),
                             Combine::Max => items.push(format!("max(#{c})")),
+                            Combine::Sum => items.push(format!("sum(#{c})")),
                             Combine::Last => {}
                         }
                     }

@@ -4101,7 +4101,7 @@ impl<'a> Parser<'a> {
     }
 
     /// After `USING KEY`: `(item [, item …])`, an item a column or
-    /// `min(column)` / `max(column)`.
+    /// `min(column)` / `max(column)` / `sum(column)`.
     fn cte_key(&mut self) -> Result<Vec<CteKey>> {
         self.expect_op("(")?;
         let mut out = Vec::new();

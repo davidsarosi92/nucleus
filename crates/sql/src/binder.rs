@@ -248,13 +248,24 @@ fn using_key(
                 combine[i] = match f {
                     "min" => Combine::Min,
                     "max" => Combine::Max,
+                    "sum" => Combine::Sum,
                     _ => {
                         return Err(Error::feature(format!(
-                            "USING KEY combines a column by min or max, not {f}"
+                            "USING KEY combines a column by min, max or sum, not {f}"
                         )));
                     }
                 };
-                require(ty, &[Need::Ordering], f)?;
+                if combine[i] == Combine::Sum {
+                    if ty.is_some_and(|t| t != DataType::BigInt) {
+                        return Err(Error::type_mismatch(format!(
+                            "USING KEY sums a bigint column: \"{}\" is {}",
+                            item.column,
+                            ty.map(|t| t.name()).unwrap_or_default()
+                        )));
+                    }
+                } else {
+                    require(ty, &[Need::Ordering], f)?;
+                }
             }
         }
     }

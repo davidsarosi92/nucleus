@@ -702,8 +702,8 @@ impl<'k> Keyed<'k> {
     }
 
     /// `old` and `new` rows of a key combined: each column's last value,
-    /// or the least or greatest of them (NULLs left out).
-    fn combine(&self, old: &mut Row, new: Row) {
+    /// the least or greatest of them, or their sum (NULLs left out).
+    fn combine(&self, old: &mut Row, new: Row) -> Result<()> {
         use crate::plan::Combine;
         for ((o, n), how) in old.iter_mut().zip(new).zip(&self.key.combine) {
             let take = match how {
@@ -712,11 +712,22 @@ impl<'k> Keyed<'k> {
                 _ if o.is_null() => true,
                 Combine::Min => n.sort_cmp(o) == std::cmp::Ordering::Less,
                 Combine::Max => n.sort_cmp(o) == std::cmp::Ordering::Greater,
+                Combine::Sum => {
+                    let (Value::Int(a), Value::Int(b)) = (&*o, &n) else {
+                        return Err(Error::internal("USING KEY sums a bigint"));
+                    };
+                    *o = Value::Int(
+                        a.checked_add(*b)
+                            .ok_or_else(|| Error::out_of_range("bigint out of range"))?,
+                    );
+                    false
+                }
             };
             if take {
                 *o = n;
             }
         }
+        Ok(())
     }
 
     /// A round's rows, gathered by key (`counted`: as read, the step's).
@@ -738,7 +749,7 @@ impl<'k> Keyed<'k> {
             }
             let k = self.key_of(&r);
             match c.at.get(&k) {
-                Some(&i) => self.combine(&mut c.rows[i], r),
+                Some(&i) => self.combine(&mut c.rows[i], r)?,
                 None => {
                     c.at.insert(k, c.rows.len());
                     c.rows.push(r);
@@ -760,7 +771,7 @@ impl<'k> Keyed<'k> {
             match self.at.get(&k) {
                 Some(&i) => {
                     let mut row = self.rows[i].clone();
-                    self.combine(&mut row, new);
+                    self.combine(&mut row, new)?;
                     if row != self.rows[i] {
                         if !all {
                             next.push(row.clone())?;

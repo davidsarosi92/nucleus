@@ -1388,12 +1388,13 @@ pub struct Cte {
 }
 
 /// An item of `USING KEY (…)`: a key column, or a payload column and how
-/// a key's rows combine in it (`min(c)`, `max(c)`; others take the last).
+/// a key's rows combine in it (`min(c)`, `max(c)`, `sum(c)`; others take
+/// the last).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CteKey {
     /// The column.
     pub column: String,
-    /// `min` or `max` (a payload column), or none (a key column).
+    /// `min`, `max` or `sum` (a payload column), or none (a key column).
     pub agg: Option<String>,
 }
 
