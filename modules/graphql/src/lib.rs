@@ -401,7 +401,25 @@ pub fn rows(
 /// The schema of the session's database, read from `nc_catalog` with the
 /// session's eyes; `constraints`: with the names of its primary key and
 /// unique constraints (an insert's `on_conflict`; a catalog read more).
+/// Kept in the session's catalog cache while no commit writes the
+/// catalog ([`Session::catalog_memo`], gh #27): read once, not on every
+/// request.
 pub fn read_schema(
+    session: &mut Session,
+    constraints: bool,
+) -> Result<std::sync::Arc<Schema>, nucleus_sql::ext::Error> {
+    let name = if constraints {
+        "graphql schema with constraints"
+    } else {
+        "graphql schema"
+    };
+    session.catalog_memo(name, |s| {
+        read_schema_now(s, constraints).map(std::sync::Arc::new)
+    })
+}
+
+/// [`read_schema`], from the catalog now.
+fn read_schema_now(
     session: &mut Session,
     constraints: bool,
 ) -> Result<Schema, nucleus_sql::ext::Error> {

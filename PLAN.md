@@ -21661,3 +21661,11 @@ fails part-way left recoverable.
   ms both times: the running sum 1.87× → 1.17× of it, 1.03× before the
   bins).  A buffer of the thread's kept between reads instead of the
   chunks' copy measured slower (2,660 ms) and was not kept.
+- **2026-12-11** — **gh #27**: GraphQL's (and REST's) schema — three or
+  four catalog statements a request — is kept in the session's catalog
+  cache (§M14.20 W8) while no commit writes the catalog
+  (`Session::catalog_memo`, for any front end: a value by name, read
+  again after DDL or a grant, per identity as the cache is; inside a
+  transaction block always read).  A point query (`posts_by_pk`, a
+  Python keep-alive client, a password checked, 3,000 requests):
+  139 → 107 µs, the same client against a build without the cache.

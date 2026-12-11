@@ -73,6 +73,9 @@ pub(crate) enum Part {
     /// What a table's writer binds of its definition, by the table's
     /// name (`crate::dml::Writer`).
     Writer,
+    /// What a front end derives from the catalog, by its name
+    /// ([`crate::session::Session::catalog_memo`]).
+    Module,
 }
 
 /// An entry kept by a statement's text ([`crate::by_text`]).

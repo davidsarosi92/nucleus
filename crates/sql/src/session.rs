@@ -1043,6 +1043,25 @@ impl Session {
         self.last_commit
     }
 
+    /// What `read` derives from the catalog as this session sees it —
+    /// a front end's schema (gh #27) —, kept in the session's catalog
+    /// cache by `name` while no commit writes the catalog (§M14.20 W8):
+    /// `read` runs again only after one has.  Inside a transaction block
+    /// (its snapshot, its own writes) it always runs.
+    pub fn catalog_memo<T: Clone + Send + 'static>(
+        &mut self,
+        name: &str,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.block.is_some() || self.read_as_of().is_some() {
+            return read(self);
+        }
+        let txn = self.kv.begin(TxnOptions::read_only())?;
+        self.with_catalog(|s| {
+            crate::catalog_cache::memo(&*txn, crate::catalog_cache::Part::Module, name, || read(s))
+        })
+    }
+
     /// Runs `f` with the session's catalog cache lent to this thread.
     fn with_catalog<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         if !Arc::ptr_eq(&self.catalog_who, &self.who) {

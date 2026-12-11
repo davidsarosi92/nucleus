@@ -11325,7 +11325,11 @@ login is `401` as at `/ncp`.
   each foreign key a relation both ways: one row (`author` for
   `author_id`, else the table's name) and many (the referencing table's
   name; `<table>_by_<columns>` when that is taken).  Introspection
-  (`__schema`, `__type`, `__typename`) is answered from it in Rust.
+  (`__schema`, `__type`, `__typename`) is answered from it in Rust.  It
+  is read once and kept in the session's catalog cache while no commit
+  writes the catalog (`Session::catalog_memo`, any front end's for what
+  it derives from the catalog; gh #27): a DDL statement or a grant reads
+  it again, another identity has its own.  REST's is the same.
 - *Queries* take Hasura's forms: `posts(where:, order_by:, limit:,
   offset:)`, `posts_by_pk(id:)`; `where:` a `posts_bool_exp` — per column
   `_eq`, `_neq`, `_gt`, `_gte`, `_lt`, `_lte`, `_in`, `_nin`,
