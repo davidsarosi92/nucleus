@@ -2929,7 +2929,13 @@ wound-wait (a staging record is recovered rather than aborted): the
 older transaction (by the timestamp its first attempt
 began at, kept through retries) aborts the younger's pending record,
 the younger waits — waits are always on an older one, so they form no
-cycle; a record silent for 2 s is aborted by whoever meets it.  A
+cycle; a record silent for 2 s is aborted by whoever meets it.  An
+intent of a transaction committed through the same node, its marking
+and resolving still running (a client's next transaction on the keys
+of its last), is waited for there — woken when that finish ends, at
+most 1 s — not pushed and polled (gh #36); the waiter resolves
+nothing itself: an intent resolved before its record says committed
+would read, to another recovering the record, as a write never made.  A
 committed transaction's timestamp is passed by the source before its
 answer (the oracle asked until past it; a hybrid clock's timestamps
 never run ahead of the highest wall clock, so a later reader's

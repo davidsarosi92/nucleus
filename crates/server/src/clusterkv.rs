@@ -90,10 +90,18 @@ fn error(e: txn::Error, key: &[u8]) -> Error {
     }
 }
 
+/// The longest a transaction waits for another's finish here
+/// ([`Transport::finished`]).
+const FINISH_WAIT: Duration = Duration::from_secs(1);
+
 /// How a server's transactions reach the cluster: through its node.
 pub struct NodeTransport {
     node: Arc<KvNode>,
     platform: RealPlatform,
+    /// Transactions committed through it whose finish is running
+    /// ([`Transport::finished`], gh #36), and its end's wake-up.
+    finishing: Mutex<std::collections::HashSet<TxnId>>,
+    finished: std::sync::Condvar,
 }
 
 impl std::fmt::Debug for NodeTransport {
@@ -188,6 +196,20 @@ where
 impl Transport for NodeTransport {
     async fn call(&self, op: TxnOp) -> std::result::Result<TxnOut, Fault> {
         self.run(&op)
+    }
+
+    async fn finished(&self, txn: TxnId) -> bool {
+        let g = lock(&self.finishing);
+        if !g.contains(&txn) {
+            return false;
+        }
+        // (Bounded: a finish is two rounds; one stuck past this is left
+        // to the push and the record's recovery.)
+        let _ = self
+            .finished
+            .wait_timeout_while(g, FINISH_WAIT, |f| f.contains(&txn))
+            .unwrap_or_else(|e| e.into_inner());
+        true
     }
 
     async fn call_where(&self, op: TxnOp, fragment: &[u8]) -> std::result::Result<TxnOut, Fault> {
@@ -330,6 +352,8 @@ impl ClusterKv {
             t: Arc::new(NodeTransport {
                 node,
                 platform: RealPlatform::new()?,
+                finishing: Mutex::default(),
+                finished: std::sync::Condvar::new(),
             }),
             watch: Arc::default(),
         })
@@ -751,11 +775,29 @@ impl KvTxn for ClusterTxn {
         let done = block_on(txn.commit()).map_err(|e| error(e, &[]))?;
         let ts = Timestamp::from(done.ts.raw());
         // The rest after the answer, on a thread of its own (lost, whoever
-        // meets one of its intents finishes it).
+        // meets one of its intents finishes it) — known meanwhile, so that
+        // this node's next transactions meeting its intents resolve them
+        // at once (gh #36).
         let t = Arc::clone(&self.t);
-        let _ = std::thread::Builder::new()
+        let id = done.unfinished();
+        if let Some(id) = id {
+            lock(&t.finishing).insert(id);
+        }
+        let end = move |t: &NodeTransport| {
+            if let Some(id) = id {
+                lock(&t.finishing).remove(&id);
+                t.finished.notify_all();
+            }
+        };
+        let spawned = std::thread::Builder::new()
             .name("commit finish".into())
-            .spawn(move || block_on(done.finish(&t)));
+            .spawn(move || {
+                block_on(done.finish(&t));
+                end(&t);
+            });
+        if spawned.is_err() {
+            end(&self.t);
+        }
         Ok(ts)
     }
 

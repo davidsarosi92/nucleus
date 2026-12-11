@@ -105,6 +105,18 @@ pub trait Transport {
     fn bound(&self, key: &[u8]) -> Option<Vec<u8>>;
     /// A new transaction's id: random, never 0.
     fn txn_id(&self) -> TxnId;
+    /// Returns once transaction `txn`'s [`Committed::finish`] is done, if
+    /// a coordinator using this transport committed it and its finish is
+    /// running (a client's next transaction meeting its last one's
+    /// intents, gh #36) — woken when it ends, bounded: whether it waited.
+    /// Its intents are then resolved (or, the finish failed, met again and
+    /// pushed).  Not resolved by the waiter: an intent resolved before the
+    /// record says committed would read, to another recovering it, as a
+    /// write never made — and abort it.  By default never.
+    fn finished(&self, txn: TxnId) -> impl Future<Output = bool> {
+        let _ = txn;
+        async { false }
+    }
     /// The bound on clock offset (µs): 0 for the oracle — no uncertainty.
     fn max_offset(&self) -> u64;
     /// `ops` sent at once (a parallel commit's record and writes, a
@@ -191,6 +203,16 @@ macro_rules! delegate {
             fragment: &[u8],
         ) -> impl Future<Output = Result<TxnOut, Fault>> {
             (**self).call_where(op, fragment)
+        }
+        fn call_all_where(
+            &self,
+            ops: Vec<TxnOp>,
+            fragment: &[u8],
+        ) -> impl Future<Output = Vec<Result<TxnOut, Fault>>> {
+            (**self).call_all_where(ops, fragment)
+        }
+        fn finished(&self, txn: TxnId) -> impl Future<Output = bool> {
+            (**self).finished(txn)
         }
         fn die(&self) -> bool {
             (**self).die()
@@ -816,6 +838,11 @@ impl<T: Transport> Txn<T> {
     /// aborted, the intent resolved; staging and younger than this one
     /// (or silent), recovered; still open, waited on a while.
     async fn conflict(&mut self, k: &[u8], i: &Intent, wait: &mut u64) -> Result<(), Error> {
+        // Committed here, its finish on its way (a client's next
+        // transaction on the keys of its last): waited for, not pushed.
+        if self.t.finished(i.txn).await {
+            return Ok(());
+        }
         let op = TxnOp::Record {
             anchor: i.anchor.clone(),
             txn: i.txn,
@@ -1137,7 +1164,16 @@ impl<T: Transport> Txn<T> {
                     _ => return self.give_up(&anchor, Error::Ambiguous).await,
                 }
             }
+            // (A finish waited for resolved its other intents too.)
+            let mut finished = Vec::new();
             for (k, i) in locked {
+                if finished.contains(&i.txn) {
+                    continue;
+                }
+                if self.t.finished(i.txn).await {
+                    finished.push(i.txn);
+                    continue;
+                }
                 if let Err(e) = self.conflict(&k, &i, &mut wait).await {
                     return self.give_up(&anchor, e).await;
                 }
@@ -1271,6 +1307,12 @@ pub struct Committed {
 impl Committed {
     fn at(ts: Hybrid) -> Self {
         Self { ts, rest: None }
+    }
+
+    /// The transaction's id, if [`finish`](Self::finish) has work left
+    /// (a parallel commit's).
+    pub fn unfinished(&self) -> Option<TxnId> {
+        self.rest.as_ref().map(|r| r.txn)
     }
 
     /// What is left after the answer (a parallel commit's): its record

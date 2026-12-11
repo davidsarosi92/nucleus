@@ -21813,3 +21813,23 @@ fails part-way left recoverable.
   454–471 µs; a transaction on two ranges 7.7–7.85 → 4.5–4.7 ms (fresh
   keys 2.7–3.2 → 1.48–1.53); a read 782–839 → 479–506 µs.  The issue
   is closed.
+- **2026-12-11** — **gh #36** (a write meeting a committed-in-parallel
+  intent polls with sleeps), the case measured — one client writing the
+  same keys again: a node's transport keeps the transactions committed
+  through it whose finish (record marked, intents resolved) is running;
+  a transaction meeting one of their intents waits for that finish,
+  woken by its end (`Transport::finished`, at most 1 s), instead of
+  pushing and sleeping 1 ms doubling.  Tried first and dropped:
+  resolving such an intent at once with the known commit timestamp —
+  wrong: while the record is still staging, another node recovering it
+  would find that key's intent gone, prevent it, and abort a
+  transaction whose other key was committed.  Found on the way: the
+  transport's `&T` / `Arc<T>` delegation left out `call_all_where`, so
+  a statement's fragment scans (§M22 Q1) went one range after another
+  through an `Arc` — now delegated.  `tests/txn_bench.rs`: the same two
+  keys on two ranges 4.51–4.65 → 2.72–2.76 ms (medians, three runs);
+  new keys each time within noise (their number depends on the phase
+  before: 1.50 after the same-key phase, 1.83 first, both builds).
+  Still open: another node's transaction meeting such an intent still
+  pushes and polls (CockroachDB's `txnwait.Queue` at the record's
+  leaseholder would answer it on the record's change).
