@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use crate::error::{Error, Result};
 use crate::exec::{Rows, env};
 use crate::expr::{Ctx, Env, Expr};
+use crate::fasthash::FastMap;
 use crate::types::{Row, Value};
 
 /// A graph algorithm a [`GraphRun`] runs.
@@ -789,10 +790,40 @@ pub fn similarity(g: &Csr, top: usize) -> Result<Vec<(u32, u32, f64)>> {
 }
 
 /// The vertices read: each one's input and key, and per input and list
-/// of referenced columns, the vertices by their encoded values.
+/// of referenced columns, the vertices by their values.
 struct Vertices {
     keys: Vec<(usize, Vec<Value>)>,
-    by: Vec<Vec<HashMap<Vec<u8>, u32>>>,
+    by: Vec<Vec<KeyMap>>,
+}
+
+/// Vertices by the values of their referenced columns: one integer (the
+/// usual key) hashed as itself, without encoding it; others encoded.
+#[derive(Clone, Default)]
+struct KeyMap {
+    ints: FastMap<i64, u32>,
+    other: FastMap<Vec<u8>, u32>,
+}
+
+impl KeyMap {
+    fn insert(&mut self, vals: &[Value], id: u32) {
+        match vals {
+            [Value::Int(i)] => {
+                self.ints.insert(*i, id);
+            }
+            _ => {
+                if let Some(k) = encoded(vals) {
+                    self.other.insert(k, id);
+                }
+            }
+        }
+    }
+
+    fn get(&self, vals: &[Value]) -> Option<u32> {
+        match vals {
+            [Value::Int(i)] => self.ints.get(i).copied(),
+            _ => encoded(vals).and_then(|k| self.other.get(&k).copied()),
+        }
+    }
 }
 
 fn encoded(vals: &[Value]) -> Option<Vec<u8>> {
@@ -816,7 +847,7 @@ pub fn run<'a>(
         by: Vec::new(),
     };
     for (i, vi) in run.vertices.iter().enumerate() {
-        let mut by: Vec<HashMap<Vec<u8>, u32>> = vec![HashMap::new(); vi.refs.len()];
+        let mut by: Vec<KeyMap> = vec![KeyMap::default(); vi.refs.len()];
         for row in inputs
             .next()
             .ok_or_else(|| Error::internal("a graph's input"))?
@@ -825,9 +856,11 @@ pub fn run<'a>(
             let id = u32::try_from(vs.keys.len())
                 .map_err(|_| Error::program_limit("a graph of more than 4,294,967,295 vertices"))?;
             for (j, refs) in vi.refs.iter().enumerate() {
-                let vals: Vec<Value> = refs.iter().map(|&c| row[c].clone()).collect();
-                if let Some(k) = encoded(&vals) {
-                    by[j].insert(k, id);
+                if let [c] = refs[..] {
+                    by[j].insert(std::slice::from_ref(&row[c]), id);
+                } else {
+                    let vals: Vec<Value> = refs.iter().map(|&c| row[c].clone()).collect();
+                    by[j].insert(&vals, id);
                 }
             }
             vs.keys.push((i, row[..vi.key].to_vec()));
@@ -853,9 +886,7 @@ pub fn run<'a>(
             } else {
                 None
             };
-            let end = |(v, j): (usize, usize), vals: &[Value]| {
-                encoded(vals).and_then(|k| vs.by[v][j].get(&k).copied())
-            };
+            let end = |(v, j): (usize, usize), vals: &[Value]| vs.by[v][j].get(vals);
             if let (Some(s), Some(d)) = (end(ei.source, &row[..w]), end(ei.destination, &row[w..]))
             {
                 edges.push((s, d));
@@ -1000,13 +1031,12 @@ pub fn run<'a>(
             // A vertex by its key's value, in any vertex table of one key
             // column.
             let find = |name: &str| -> Option<u32> {
-                let v = keys.get(name)?;
-                let k = encoded(std::slice::from_ref(v))?;
+                let v = std::slice::from_ref(keys.get(name)?);
                 run.vertices
                     .iter()
                     .enumerate()
                     .filter(|(_, vi)| vi.key == 1)
-                    .find_map(|(i, _)| vs.by[i][0].get(&k).copied())
+                    .find_map(|(i, _)| vs.by[i][0].get(v))
             };
             let target = keys.get("target").map(|_| find("target"));
             match (find("source"), target) {
