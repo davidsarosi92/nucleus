@@ -541,11 +541,13 @@ impl AlpRd {
         dict.sort_unstable();
         let code_bits = bits_for(dict.len().saturating_sub(1) as u64);
         let mask = (1u64 << right) - 1;
+        // The codes found first: with one entry they take no bits, and
+        // `pack` reads nothing — the exceptions must not be found in it.
         let mut exceptions = Vec::new();
-        let mut codes = Vec::new();
-        let mut rights = Vec::new();
-        pack(
-            xs.iter().enumerate().map(|(i, v)| {
+        let found: Vec<u64> = xs
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
                 let left = (v.to_bits() >> right) as u16;
                 match dict.binary_search(&left) {
                     Ok(c) => c as u64,
@@ -554,10 +556,11 @@ impl AlpRd {
                         0
                     }
                 }
-            }),
-            code_bits,
-            &mut codes,
-        );
+            })
+            .collect();
+        let mut codes = Vec::new();
+        let mut rights = Vec::new();
+        pack(found.into_iter(), code_bits, &mut codes);
         pack(xs.iter().map(|v| v.to_bits() & mask), right, &mut rights);
         AlpRd {
             n: xs.len(),
@@ -709,13 +712,22 @@ fn encode_floats(out: &mut Vec<u8>, xs: &[f64], nulls: Option<&[bool]>) {
 /// Integers as the first and the differences after it, those by frame of
 /// reference: a clock's readings, a counter — the differences small and
 /// alike where the values are not (§M17 TS6, Gorilla's and Parquet's
-/// `DELTA_BINARY_PACKED` idea, without their per-block widths).
+/// `DELTA_BINARY_PACKED` idea, without their per-block widths).  Every
+/// [`ANCHOR`]th value is kept as it is too, so a row is read by adding at
+/// most that many differences (an index's reads, a row at a time), and
+/// differences all alike (a reading every 10 s) by one multiplication.
 struct Deltas {
     first: i64,
     lo: i64,
     bits: u8,
+    /// The values at rows `ANCHOR`, `2 · ANCHOR`, … (none when `bits` is
+    /// 0).
+    anchors: Vec<i64>,
     packed: Vec<u8>,
 }
+
+/// Rows between [`Deltas`]' values kept as they are.
+const ANCHOR: usize = 256;
 
 impl Deltas {
     /// `ints`' differences — a `NULL` taking its neighbour's value, so as
@@ -749,41 +761,95 @@ impl Deltas {
             first: filled[0],
             lo,
             bits,
+            // (Differences all alike need none: a multiplication.)
+            anchors: if bits == 0 {
+                Vec::new()
+            } else {
+                filled.iter().step_by(ANCHOR).skip(1).copied().collect()
+            },
             packed,
         })
     }
 
     fn size(&self) -> usize {
-        17 + self.packed.len()
+        17 + 8 * self.anchors.len() + self.packed.len()
     }
 
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.first.to_le_bytes());
         out.extend_from_slice(&self.lo.to_le_bytes());
         out.push(self.bits);
+        for a in &self.anchors {
+            out.extend_from_slice(&a.to_le_bytes());
+        }
         out.extend_from_slice(&self.packed);
     }
 
-    /// The `n` integers (a `NULL`'s its neighbour's).
-    fn read(r: &mut Reader<'_>, n: usize) -> Result<Vec<i64>> {
-        let first = r.u64().map_err(|_| bad())? as i64;
-        let lo = r.u64().map_err(|_| bad())? as i64;
-        let bits = r.u8().map_err(|_| bad())?;
-        let rest = r.take(r.remaining()).map_err(|_| bad())?;
+    /// The layout of `n` values, read.
+    fn read(r: &mut Reader<'_>, n: usize) -> Result<Self> {
         if n > MAX_ROWS {
             return Err(bad());
         }
+        let first = r.u64().map_err(|_| bad())? as i64;
+        let lo = r.u64().map_err(|_| bad())? as i64;
+        let bits = r.u8().map_err(|_| bad())?;
+        if bits > 64 {
+            return Err(bad());
+        }
+        let kept = if bits == 0 {
+            0
+        } else {
+            n.saturating_sub(1) / ANCHOR
+        };
+        let mut anchors = Vec::with_capacity(kept);
+        for _ in 0..kept {
+            anchors.push(r.u64().map_err(|_| bad())? as i64);
+        }
+        let packed = r.take(r.remaining()).map_err(|_| bad())?.to_vec();
+        if packed.len() < (n.saturating_sub(1) * bits as usize).div_ceil(8) {
+            return Err(bad());
+        }
+        Ok(Deltas {
+            first,
+            lo,
+            bits,
+            anchors,
+            packed,
+        })
+    }
+
+    /// The `n` integers (a `NULL`'s its neighbour's).
+    fn all(&self, n: usize) -> Result<Vec<i64>> {
         let mut out = Vec::with_capacity(n);
         if n == 0 {
             return Ok(out);
         }
-        let mut x = first;
+        let mut x = self.first;
         out.push(x);
-        for d in unpack(rest, n - 1, bits)? {
+        let lo = self.lo;
+        for d in unpack(&self.packed, n - 1, self.bits)? {
             x = x.wrapping_add(lo.wrapping_add(d as i64));
             out.push(x);
         }
         Ok(out)
+    }
+
+    /// Row `i`'s integer: from the anchor before it.
+    fn at(&self, i: usize) -> Result<i64> {
+        let k = i / ANCHOR;
+        if self.bits == 0 {
+            return Ok(self.first.wrapping_add(self.lo.wrapping_mul(i as i64)));
+        }
+        let mut x = match k {
+            0 => self.first,
+            _ => *self.anchors.get(k - 1).ok_or_else(bad)?,
+        };
+        let from = k * ANCHOR;
+        for j in from..i {
+            let d = packed_at(&self.packed, j, self.bits)? as i64;
+            x = x.wrapping_add(self.lo.wrapping_add(d));
+        }
+        Ok(x)
     }
 }
 
@@ -987,11 +1053,10 @@ pub fn values_at(b: &[u8], rows: &[usize]) -> Result<Option<Vec<Value>>> {
             each(&|i| Ok(Value::Float(a.at(i)?)))
         }
         DELTAS => {
-            // Each value the sum of the differences before it: decoded
-            // whole, once for all the rows.
+            // Each from the value kept before it.
             let k = r.u8().map_err(|_| bad())?;
-            let data = Deltas::read(&mut r, n)?;
-            each(&|i| int(k, data[i]))
+            let d = Deltas::read(&mut r, n)?;
+            each(&|i| int(k, d.at(i)?))
         }
         BOOLS => {
             let bytes = r.take(n.div_ceil(8)).map_err(|_| bad())?;
@@ -1134,7 +1199,7 @@ fn decode_kinds(b: &[u8]) -> Result<Vector> {
         ALP_RD => Ok(Vector::Float(AlpRd::read(&mut r, n)?.all()?, nulls)),
         DELTAS => {
             let k = r.u8().map_err(|_| bad())?;
-            let mut data = Deltas::read(&mut r, n)?;
+            let mut data = Deltas::read(&mut r, n)?.all(n)?;
             // A `NULL`'s 0, as the other layouts give it.
             if let Some(z) = &nulls {
                 for (x, &null) in data.iter_mut().zip(z) {
@@ -1726,6 +1791,28 @@ mod tests {
         assert_eq!(b[0], ALP_RD);
         assert!(b.len() < 8 * 2048, "{}", b.len());
         roundtrip(floats(&noise));
+        // The same with a few values of other high bits (readings clamped
+        // to 0 and 100): one dictionary entry, its codes no bits, and the
+        // exceptions kept all the same (they were lost, 2026-12-11).
+        let mut clamped = noise.clone();
+        // (Off the rows the layout is chosen on, every 32nd: not in the
+        // dictionary.)
+        for (i, v) in clamped.iter_mut().enumerate() {
+            match i % 97 {
+                5 if i % 32 != 0 => *v = 0.0,
+                6 if i % 32 != 0 => *v = 100.0,
+                _ => {}
+            }
+        }
+        let (b, _) = encode(floats(&clamped));
+        assert_eq!(b[0], ALP_RD);
+        let back = decode(&b).unwrap();
+        for (i, v) in clamped.iter().enumerate() {
+            match back.value(i) {
+                Value::Float(f) => assert_eq!(f.to_bits(), v.to_bits(), "row {i}"),
+                o => panic!("{o:?}"),
+            }
+        }
         // Bits of every kind: as they are.
         let bits: Vec<f64> = (0..512)
             .map(|i| f64::from_bits(crate::kernels::mix(i as u64 * 7 + 1)))
@@ -1761,11 +1848,12 @@ mod tests {
             .collect();
         let (b, _) = encode(jitter.clone());
         assert_eq!(b[0], DELTAS);
-        roundtrip(jitter);
-        // A point read of each layout, without decoding the column.
-        for col in [floats(&prices), floats(&noise)] {
+        roundtrip(jitter.clone());
+        // A point read of each layout, without decoding the column (the
+        // differences' from the value kept before it).
+        for col in [floats(&prices), floats(&noise), jitter] {
             let (b, _) = encode(col.clone());
-            for i in [0, 1, 777, col.len() - 1] {
+            for i in [0, 1, 255, 256, 257, 777, col.len() - 1] {
                 assert_eq!(value_at(&b, i).unwrap(), Some(col[i].clone()));
             }
         }
