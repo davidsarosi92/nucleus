@@ -1948,7 +1948,7 @@ fn scan_range_where<'a>(
         from_entries,
         seen: index
             .filter(|&i| table.indexes[i].multi())
-            .map(|_| std::collections::HashSet::new()),
+            .map(|_| std::collections::HashSet::default()),
         keys: Vec::new(),
         rows: Vec::new(),
         ready: std::collections::VecDeque::new(),
@@ -2069,7 +2069,7 @@ struct IndexRows<'a> {
     from_entries: Option<FromEntries<'a>>,
     /// A multi-valued index's (PLAN.md §M15 D5): the rows' keys read,
     /// each row read once however many of its entries the range holds.
-    seen: Option<std::collections::HashSet<Vec<u8>>>,
+    seen: Option<std::collections::HashSet<Vec<u8>, crate::fasthash::FastBuild>>,
     keys: Vec<Vec<u8>>,
     rows: Vec<Option<Row>>,
     ready: std::collections::VecDeque<(Vec<u8>, Row)>,

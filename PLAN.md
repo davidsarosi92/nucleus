@@ -21725,3 +21725,25 @@ fails part-way left recoverable.
   issue's first direction).  Seen on the way: right after a 2,000,000-row
   load the primary-key lookups take 28 ms, after the committed intents
   are swept (`VACUUM`, or 30 s) 19–20 ms (PostgreSQL 24.7).
+- **2026-12-11** — **gh #22** (steps; the issue stays open):
+  1. *A plan regression, fixed*: the measured cost model (gh #43) priced
+     every call in a filter at one scanned row, so a strict `@?` path
+     over a collection's documents (`json`: their text parsed by each
+     call, 1.0 µs a row — nine rows' reading) looked cheap enough to
+     scan for: `qty > 985` took a seq scan, 38 ms, where the multi-valued
+     index takes 17.5 (`optimizer::filter_cost`: a call reading a `json`
+     column costs nine).
+  2. The bench was unequal: PostgreSQL's side ran `VACUUM ANALYZE`, ours
+     `ANALYZE` alone, so our reads ran while the load's committed
+     versions were still unswept — every row read alone
+     (`read_many`'s group seek waits for a quiet store).  It runs
+     `VACUUM` now as well.
+  3. The multi-valued scan's set of row keys seen hashed by `fasthash`.
+  `bench/multikey.py` (one loaded machine, PostgreSQL alongside): tag
+  131 → 80.5 ms (PostgreSQL 44.8), sku 44 → 21.5 (17.6), qty range 2,370
+  → 1,667 (2,931).  Tried and not kept: sorting `read_many`'s keys for
+  the group seek — a multi-valued index's entries for one value already
+  come in key order (no change).  What is left on `tag`: the row behind
+  each entry found by a descent of the primary tree (43 %), where
+  PostgreSQL's bitmap heap scan goes to the page; the containment
+  re-check (13 %).

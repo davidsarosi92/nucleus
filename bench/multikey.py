@@ -119,6 +119,9 @@ def run_nucleus(binary, docs, filtered=False):
             db.execute(f"INSERT INTO c (doc) {load_sql(docs, False)}")
             loads.append(time.perf_counter() - start)
         out["load"] = loads
+        # As PostgreSQL's `VACUUM ANALYZE c`: the load's committed versions
+        # swept, so that reads take the store's quiet path (gh #22).
+        db.execute("VACUUM")
         db.execute("ANALYZE c")
         for kind in KINDS:
             plan = "\n".join(r[0] for r in db.execute(

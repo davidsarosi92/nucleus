@@ -1559,7 +1559,7 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
     // A scan of the table or of a range of its primary key runs on the
     // statement's workers; a secondary index's rows are fetched on one.
     // Every row read is checked by the filter, at its cost.
-    let check = filter_cost(preds);
+    let check = filter_cost(table, preds);
     let full = match analyzed {
         Some(s) if column => column_scan(table, preds, s, rows),
         _ => rows,
@@ -1741,12 +1741,23 @@ fn column_scan(table: &Table, preds: &[Expr], st: &Stats, rows: f64) -> f64 {
 /// ([`choose_access`]): a function's or operator's call one each (a JSON
 /// operator 0.09 µs: `doc -> 'tags' @> '"t0"'` added 0.18 µs a row to a
 /// scan's 0.05), a comparison of a value with an array's elements or a
-/// pattern two, a plain comparison a tenth.
-fn filter_cost(preds: &[Expr]) -> f64 {
+/// pattern two, a plain comparison a tenth — and a call that reads a
+/// `json` column (its text, parsed by each call) nine: a collection's
+/// documents of ~150 bytes, `doc @? 'strict $.items[*] ? (@.qty > n)'`
+/// 1.0 µs a row on one thread (gh #22: at one, a seq scan was taken
+/// over a multi-valued index 3.6 times faster).
+fn filter_cost(table: &Table, preds: &[Expr]) -> f64 {
+    let parsed = |args: &[Expr]| {
+        args.iter().any(|a| {
+            matches!(a, Expr::Column(c) if table.columns.get(*c).is_some_and(
+                |col| matches!(col.ty, crate::types::DataType::Ext(t) if t.name() == "json")))
+        })
+    };
     let mut cost = 0.0;
     for p in preds {
         p.walk(&mut |x| {
             cost += match x {
+                Expr::Call(_, args) if parsed(args) => 9.0,
                 Expr::Call(..) => 1.0,
                 Expr::AnyAll { .. } | Expr::Like { .. } => 2.0,
                 Expr::Binary(..) | Expr::Unary(..) | Expr::IsNull(..) => 0.1,
