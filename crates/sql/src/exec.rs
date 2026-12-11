@@ -422,6 +422,13 @@ fn build_node<'a>(
             ctx,
             outer,
         )?,
+        Plan::Graph { inputs, run } => {
+            let rows = inputs
+                .iter()
+                .map(|p| build(p, ctx, outer))
+                .collect::<Result<Vec<_>>>()?;
+            crate::graph_algo::run(rows, run, ctx, outer)?
+        }
         Plan::GapFill { input, fill } => {
             crate::gapfill::run(build(input, ctx, outer)?, input.width(), fill, ctx, outer)?
         }

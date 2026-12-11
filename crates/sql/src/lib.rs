@@ -58,6 +58,7 @@ pub mod forget;
 pub mod fragment;
 pub mod fsum;
 pub mod gapfill;
+pub mod graph_algo;
 pub mod graphs;
 mod grouping_sets;
 pub mod hint;

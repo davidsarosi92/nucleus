@@ -10323,6 +10323,56 @@ both views — row, column and LSM storage, three seeds each; refreshed,
 the materialized-only view is its query), `tests/definitions.rs`
 (replayed).
 
+
+### 8.51 Graph algorithms (`graph_algo`, §M17 GR1)
+
+Algorithms over a property graph (§8 `CREATE PROPERTY GRAPH`), as `FROM`
+items:
+
+```sql
+SELECT * FROM graph_pagerank(g [, damping => 0.85] [, iterations => 100]
+                               [, tolerance => 1e-6] [, vertices => 'label']
+                               [, edges => 'label']);
+SELECT * FROM graph_components(g [, vertices => …] [, edges => …]);
+SELECT * FROM graph_degrees(g [, vertices => …] [, edges => …]);
+```
+
+The graph is named bare or as a string; options are `name => value`
+(`=>` is a token, as in PostgreSQL), the numbers fixed for the call
+(parameters allowed).  `vertices` / `edges` keep the vertex and edge
+tables of that label (read as a name: folded to lower case unless in
+double quotes; none such is `42704`); an edge table counts only when its
+both ends' vertex tables are kept.  Each row is a vertex: `element` (its
+table's name in the graph), `id` (its key — typed when every vertex table
+kept has one key column of one type, else text, the key's values joined
+by `, `), then the algorithm's columns:
+
+- `graph_pagerank` → `rank`: PageRank by power iteration, as NetworkX's
+  `pagerank` defines it (a vertex without out-edges gives its rank to
+  all; stopped when the ranks moved by less than `n · tolerance` in all,
+  or after `iterations`); the ranks sum to 1.  A damping outside [0, 1] is
+  `22023`.
+- `graph_components` → `component`: weakly connected components
+  (direction ignored) by Afforest, numbered from 0 in the order of each
+  one's first vertex.
+- `graph_degrees` → `in_degree`, `out_degree`.
+
+How it runs: the binder reads each vertex table's key (and the columns
+edges reference) and each edge table's ends as ordinary queries — the
+reader's privileges (`42501`) and row security apply, a vertex the reader
+cannot see is not in the graph — under a `Graph` plan node (`EXPLAIN`
+shows it and its inputs).  The node numbers the vertices as they are
+read, joins each edge's ends to them by their encoded values (an end
+matching no vertex, or `NULL`, leaves the edge out; parallel edges each
+count), builds a CSR both ways — about 8 bytes an edge and 24 a vertex,
+in memory for the call — and runs the algorithm, its rounds on the
+statement's threads (`parallel_workers`) and under its deadline.  Nothing
+is stored: each call reads the graph as of its snapshot.
+
+Tests: `crates/testkit/slt/101_graph_algorithms.slt` (values against the
+definition iterated independently); the module's unit tests (Afforest
+against a union–find on 60 random graphs and a long chain).
+
 ## 9. Server (`nucleus-server`)
 
 ```

@@ -1643,6 +1643,9 @@ pub enum TableRef {
     Lateral(Box<TableRef>),
     /// `GRAPH_TABLE (…)` (SQL/PGQ).
     GraphTable(Box<GraphTable>),
+    /// A graph algorithm's call: `graph_pagerank(g, damping => 0.9)`
+    /// (§M17 GR1).
+    GraphCall(Box<GraphCall>),
     /// A join.
     Join {
         /// Left side.
@@ -1746,6 +1749,22 @@ pub struct GraphTable {
     pub alias: Option<String>,
     /// Column aliases.
     pub column_aliases: Vec<String>,
+}
+
+/// A graph algorithm in `FROM` (§M17 GR1): `graph_pagerank(g [, name =>
+/// value, …])`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphCall {
+    /// The function, lowercase.
+    pub function: String,
+    /// The property graph.
+    pub graph: String,
+    /// The options, by name.
+    pub args: Vec<(String, Expr)>,
+    /// Alias.
+    pub alias: Option<String>,
+    /// Column aliases.
+    pub columns: Vec<String>,
 }
 
 /// A path pattern: `[p =] [ANY SHORTEST] (v) -[e]-> (w) …`.

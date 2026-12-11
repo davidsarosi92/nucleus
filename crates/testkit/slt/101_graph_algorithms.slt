@@ -1,0 +1,124 @@
+# Graph algorithms over a property graph (PLAN.md §M17 GR1): the CSR made
+# from the edge tables when the call runs.  nucleus-only.  PageRank's
+# values checked against the definition iterated independently.
+
+statement ok
+CREATE TABLE person (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE TABLE city (code TEXT PRIMARY KEY)
+
+statement ok
+CREATE TABLE knows (a INT, b INT)
+
+statement ok
+CREATE TABLE lives (p INT REFERENCES person, c TEXT REFERENCES city)
+
+statement ok
+INSERT INTO person VALUES (0, 'a'), (1, 'b'), (2, 'c'), (3, 'd'), (4, 'e')
+
+statement ok
+INSERT INTO city VALUES ('bud'), ('vie')
+
+statement ok
+INSERT INTO knows VALUES (0, 1), (0, 2), (1, 2), (2, 0), (3, 2), (7, 0), (NULL, 1)
+
+statement ok
+INSERT INTO lives VALUES (0, 'bud'), (4, 'vie')
+
+statement ok
+CREATE PROPERTY GRAPH g VERTEX TABLES (person LABEL Person, city LABEL City) EDGE TABLES (knows KEY (a, b) SOURCE KEY (a) REFERENCES person (id) DESTINATION KEY (b) REFERENCES person (id) LABEL knows, lives KEY (p, c) SOURCE person DESTINATION city LABEL lives)
+
+# One kind of key: typed.  An edge whose end is no vertex (7, NULL) is
+# left out.
+query TIT
+SELECT element, id, round(rank::numeric, 9)::text FROM graph_pagerank(g, vertices => 'Person') ORDER BY id
+----
+person 0 0.359061852
+person 1 0.188746717
+person 2 0.379902275
+person 3 0.036144578
+person 4 0.036144578
+
+query T
+SELECT round(sum(rank)::numeric, 9)::text FROM graph_pagerank(g, damping => 0.5, iterations => 3, edges => 'knows')
+----
+1.000000000
+
+# Two kinds of key: as text.  Components are weak (either way round),
+# numbered by their first vertex.
+query TTI
+SELECT element, id, component FROM graph_components(g) ORDER BY element, id
+----
+city bud 0
+city vie 1
+person 0 0
+person 1 0
+person 2 0
+person 3 0
+person 4 1
+
+query TTII
+SELECT * FROM graph_degrees('g') AS d (kind, key, i, o) WHERE o > 0 OR i > 0 ORDER BY 1, 2
+----
+city bud 1 0
+city vie 1 0
+person 0 1 3
+person 1 1 1
+person 2 3 1
+person 3 0 1
+person 4 0 1
+
+query TT
+SELECT p.name, round(r.rank::numeric, 4)::text FROM graph_pagerank(g, vertices => '"person"') r JOIN person p ON p.id = r.id ORDER BY r.rank DESC LIMIT 2
+----
+c 0.3799
+a 0.3591
+
+statement error 22023
+SELECT * FROM graph_pagerank(g, nope => 1)
+
+statement error 22023
+SELECT * FROM graph_pagerank(g, damping => 2)
+
+statement error 42804
+SELECT * FROM graph_pagerank(g, damping => 'x')
+
+statement error 42601
+SELECT * FROM graph_pagerank(g, damping => 0.5, damping => 0.6)
+
+statement error 42704
+SELECT * FROM graph_pagerank(nog)
+
+statement error 42704
+SELECT * FROM graph_components(g, vertices => 'Nope')
+
+# A reader without rights on an edge table reads nothing through it.
+statement ok
+CREATE ROLE reader
+
+statement ok
+GRANT SELECT ON person, city, lives TO reader
+
+statement ok
+SET ROLE reader
+
+statement error 42501
+SELECT * FROM graph_degrees(g)
+
+query I
+SELECT count(*) FROM graph_degrees(g, edges => 'lives')
+----
+7
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP PROPERTY GRAPH g
+
+statement ok
+DROP TABLE lives, knows, person, city
+
+statement ok
+DROP ROLE reader

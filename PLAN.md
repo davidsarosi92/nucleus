@@ -16772,6 +16772,27 @@ leading column takes no index (a row table's one-host queries 45×);
 5.4×) and is costed below the pruned full scan.  DuckDB was not
 installed here (installing it was refused), so its column is missing.
 
+**GR1 — the CSR and the first algorithms ✅ (2026-12-11).**
+`crates/sql/src/graph_algo.rs`: `graph_pagerank`, `graph_components`,
+`graph_degrees` as `FROM` items of their own (`ast::GraphCall`: the graph,
+then options `name => value` — `=>` made a token, as PostgreSQL has had it
+since 9.5), bound into a `Plan::Graph` over the vertex and edge tables'
+queries (`graphs::algorithm_inputs` writes them; bound as the reader's,
+so privileges and row security hold — no table function reading tables
+behind the binder's back).  The node numbers vertices as read, joins
+edges' ends by encoded keys, builds a CSR both ways by counting sort and
+runs: PageRank by pull over in-edges (NetworkX's definition: dangling
+rank shared by all, L1 stop at `n · tolerance`), parts on the statement's
+threads; components by Afforest (Sutton, Ben-Nun & Barak, IPDPS 2018,
+from the paper: two neighbour rounds, the largest component found from a
+1,024-vertex sample and skipped, hooks by compare-and-swap) over both
+directions; degrees from the CSR's offsets.  Checked: PageRank against
+the definition iterated independently in Python (to 1e-9), Afforest
+against a union–find on 60 random graphs and a 50,000-vertex chain given
+backwards, the slt in every executor and on changing ranges, a reader
+without rights on an edge table refused.  NetworkX and igraph were not
+installed here, so the cross-check is by definition; GR4 measures.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,

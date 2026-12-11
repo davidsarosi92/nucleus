@@ -4447,6 +4447,35 @@ impl<'a> Parser<'a> {
         })))
     }
 
+    /// A graph algorithm's call after its `(` (§M17 GR1): the graph's
+    /// name, then options `name => value`.
+    fn graph_call(&mut self, function: String) -> Result<TableRef> {
+        let graph = match self.peek() {
+            Some(Token::Str(_)) => self.string()?,
+            _ => self.ident()?,
+        };
+        let mut args = Vec::new();
+        while self.eat_op(",") {
+            let name = self.ident()?;
+            self.expect_op("=>")?;
+            args.push((name, self.expr()?));
+        }
+        self.expect_op(")")?;
+        let alias = self.alias()?;
+        let columns = if alias.is_some() {
+            self.column_aliases()?
+        } else {
+            Vec::new()
+        };
+        Ok(TableRef::GraphCall(Box::new(GraphCall {
+            function,
+            graph,
+            args,
+            alias,
+            columns,
+        })))
+    }
+
     /// A window's contents, after its `(`, through its `)`.
     fn window_spec(&mut self) -> Result<WindowSpec> {
         let mut spec = WindowSpec::default();
@@ -4666,6 +4695,12 @@ impl<'a> Parser<'a> {
                 alias,
                 columns,
             })));
+        }
+        if schema.is_none()
+            && crate::graph_algo::Algorithm::named(&name).is_some()
+            && self.eat_op("(")
+        {
+            return self.graph_call(name);
         }
         if self.eat_op("(") {
             let mut args = Vec::new();

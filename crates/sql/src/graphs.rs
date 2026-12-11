@@ -694,6 +694,114 @@ fn hidden(c: &str) -> String {
     format!("\u{1}{c}")
 }
 
+/// A graph algorithm's inputs (§M17 GR1): for each vertex table (those
+/// with label `vertices`, or all), the query of its key and the columns
+/// its edges reference; for each edge table (those with label `edges`, or
+/// all) whose ends are both among them, the query of its ends' columns.
+pub fn algorithm_inputs(
+    g: &Graph,
+    vertices: Option<&str>,
+    edges: Option<&str>,
+) -> Result<(
+    Vec<(String, crate::graph_algo::VertexInput)>,
+    Vec<(String, crate::graph_algo::EdgeInput)>,
+)> {
+    use crate::graph_algo::{EdgeInput, VertexInput};
+    let vs: Vec<&Element> = g
+        .elements
+        .iter()
+        .filter(|e| !e.edge && vertices.is_none_or(|l| e.has_label(l)))
+        .collect();
+    if let Some(l) = vertices
+        && vs.is_empty()
+    {
+        return Err(Error::undefined_object(format!(
+            "property graph \"{}\" has no vertex table labeled \"{l}\"",
+            g.name
+        )));
+    }
+    let es: Vec<&Element> = g
+        .elements
+        .iter()
+        .filter(|e| e.edge && edges.is_none_or(|l| e.has_label(l)))
+        .collect();
+    if let Some(l) = edges
+        && es.is_empty()
+    {
+        return Err(Error::undefined_object(format!(
+            "property graph \"{}\" has no edge table labeled \"{l}\"",
+            g.name
+        )));
+    }
+    // Per vertex table: its columns read, its key's first, and the lists
+    // of columns edges reference (the key's the first list).
+    let mut cols: Vec<Vec<String>> = vs.iter().map(|v| v.key.clone()).collect();
+    let mut lists: Vec<Vec<Vec<String>>> = vs.iter().map(|v| vec![v.key.clone()]).collect();
+    let mut edge_inputs = Vec::new();
+    for e in es {
+        let (Some(src), Some(dst)) = (&e.source, &e.destination) else {
+            continue;
+        };
+        let mut end = |ep: &Endpoint| -> Option<(usize, usize)> {
+            let v = vs.iter().position(|v| v.alias == ep.vertex)?;
+            let j = match lists[v].iter().position(|l| *l == ep.references) {
+                Some(j) => j,
+                None => {
+                    for c in &ep.references {
+                        if !cols[v].contains(c) {
+                            cols[v].push(c.clone());
+                        }
+                    }
+                    lists[v].push(ep.references.clone());
+                    lists[v].len() - 1
+                }
+            };
+            Some((v, j))
+        };
+        let (Some(source), Some(destination)) = (end(src), end(dst)) else {
+            continue; // an end outside the vertices chosen
+        };
+        let read: Vec<String> = src
+            .columns
+            .iter()
+            .chain(&dst.columns)
+            .map(|c| ident(c))
+            .collect();
+        edge_inputs.push((
+            format!("SELECT {} FROM {}", read.join(", "), ident(&e.table)),
+            EdgeInput {
+                source,
+                destination,
+                width: src.columns.len(),
+            },
+        ));
+    }
+    let vertex_inputs = vs
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let read: Vec<String> = cols[i].iter().map(|c| ident(c)).collect();
+            let refs = lists[i]
+                .iter()
+                .map(|l| {
+                    l.iter()
+                        .map(|c| cols[i].iter().position(|x| x == c).expect("read"))
+                        .collect()
+                })
+                .collect();
+            (
+                format!("SELECT {} FROM {}", read.join(", "), ident(&v.table)),
+                VertexInput {
+                    element: v.alias.clone(),
+                    key: v.key.len(),
+                    refs,
+                },
+            )
+        })
+        .collect();
+    Ok((vertex_inputs, edge_inputs))
+}
+
 /// `GRAPH_TABLE (…)` as the query it means.
 pub fn rewrite(txn: &dyn KvTxn, gt: &GraphTable) -> Result<Query> {
     let g = get(txn, &gt.graph)?.ok_or_else(|| {

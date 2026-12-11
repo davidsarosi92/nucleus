@@ -1008,6 +1008,12 @@ fn push(plan: Plan, st: &Stats) -> Plan {
             fill,
         },
         Plan::AsOf { .. } => push_into(plan, vec![], st),
+        // Its inputs each optimized; a filter above stays above (a
+        // vertex's value depends on the others').
+        Plan::Graph { inputs, run } => Plan::Graph {
+            inputs: inputs.into_iter().map(|p| push(p, st)).collect(),
+            run,
+        },
         Plan::SetOp {
             op,
             left,
@@ -1679,6 +1685,11 @@ pub(crate) fn estimate(plan: &Plan, st: &Stats) -> f64 {
         Plan::GapFill { input, .. } => estimate(input, st) * 2.0,
         // A left row, a match at most.
         Plan::AsOf { left, .. } => estimate(left, st),
+        // A row a vertex.
+        Plan::Graph { inputs, run } => inputs[..run.vertices.len()]
+            .iter()
+            .map(|p| estimate(p, st))
+            .sum(),
         Plan::Distinct { input } => {
             let rows = estimate(input, st);
             let all: Vec<Expr> = (0..input.width()).map(Expr::Column).collect();
@@ -2329,6 +2340,10 @@ pub(crate) fn map_children(plan: Plan, f: &dyn Fn(Plan) -> Plan) -> Plan {
             left: b(left),
             right: b(right),
             join,
+        },
+        Plan::Graph { inputs, run } => Plan::Graph {
+            inputs: inputs.into_iter().map(f).collect(),
+            run,
         },
         Plan::SetOp {
             op,

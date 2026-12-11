@@ -194,6 +194,12 @@ fn walk(plan: &Plan, mut wanted: Vec<bool>, out: &mut HashMap<usize, Vec<bool>>)
             walk(left, all(left), out);
             walk(right, all(right), out);
         }
+        // Each input whole (its columns are the call's).
+        Plan::Graph { inputs, .. } => {
+            for p in inputs {
+                walk(p, all(p), out);
+            }
+        }
         Plan::Window { input, funcs } => {
             wanted.resize(input.width(), false);
             for e in funcs.iter().flat_map(crate::plan::WindowFunc::exprs) {

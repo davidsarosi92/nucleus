@@ -107,6 +107,14 @@ pub enum Plan {
         /// The condition's parts (the right's over its own row).
         join: Box<crate::asof::AsOfJoin>,
     },
+    /// A graph algorithm's call (§M17 GR1): output = each vertex's
+    /// table, key and the algorithm's values.
+    Graph {
+        /// The vertex tables' rows, then the edge tables'.
+        inputs: Vec<Plan>,
+        /// The call.
+        run: Box<crate::graph_algo::GraphRun>,
+    },
     /// The buckets no row fell in, filled (§M17 TS2): output = the
     /// input's rows (sorted by group and bucket) with the missing buckets'
     /// among them, then one column per fill.
@@ -912,6 +920,7 @@ impl Plan {
             Plan::Window { input, funcs } => input.width() + funcs.len(),
             Plan::GapFill { input, fill } => input.width() + fill.fills.len(),
             Plan::AsOf { left, right, .. } => left.width() + right.width(),
+            Plan::Graph { run, .. } => run.width(),
             Plan::Filter { input, .. }
             | Plan::Secure { input, .. }
             | Plan::Sort { input, .. }
@@ -1150,6 +1159,7 @@ impl Plan {
             Plan::Distinct { .. } => "Distinct".into(),
             Plan::GapFill { fill, .. } => fill.show(),
             Plan::AsOf { join, .. } => join.show(),
+            Plan::Graph { run, .. } => run.show(),
             Plan::Window { funcs, .. } => format!(
                 "Window: {}",
                 funcs
@@ -1254,7 +1264,7 @@ impl Plan {
             Plan::Join { left, right, .. }
             | Plan::SetOp { left, right, .. }
             | Plan::AsOf { left, right, .. } => vec![left, right],
-            Plan::Append { inputs, .. } => inputs.iter().collect(),
+            Plan::Append { inputs, .. } | Plan::Graph { inputs, .. } => inputs.iter().collect(),
             Plan::Recursive { base, step, .. } => vec![base, step],
             Plan::Cte { plan, .. } | Plan::Past { plan, .. } => vec![plan],
             Plan::Filter { input, .. }
@@ -1309,7 +1319,7 @@ impl Plan {
             Plan::Join { left, right, .. }
             | Plan::SetOp { left, right, .. }
             | Plan::AsOf { left, right, .. } => vec![left, right],
-            Plan::Append { inputs, .. } => inputs.iter_mut().collect(),
+            Plan::Append { inputs, .. } | Plan::Graph { inputs, .. } => inputs.iter_mut().collect(),
             Plan::Recursive { base, step, .. } => vec![base, step],
             Plan::Cte { plan, .. } | Plan::Past { plan, .. } => vec![plan],
             Plan::Filter { input, .. }
@@ -1364,6 +1374,7 @@ impl Plan {
             }
             Plan::GapFill { fill, .. } => fill.exprs_mut().for_each(f),
             Plan::AsOf { join, .. } => join.exprs_mut().for_each(f),
+            Plan::Graph { run, .. } => run.options.iter_mut().map(|(_, e)| e).for_each(f),
             Plan::Limit { limit, offset, .. } => {
                 limit.iter_mut().chain(offset).for_each(f);
             }
@@ -1449,6 +1460,7 @@ impl Plan {
             Plan::Window { funcs, .. } => funcs.iter().flat_map(WindowFunc::exprs).for_each(f),
             Plan::GapFill { fill, .. } => fill.exprs().for_each(f),
             Plan::AsOf { join, .. } => join.exprs().for_each(f),
+            Plan::Graph { run, .. } => run.options.iter().map(|(_, e)| e).for_each(f),
             Plan::Limit { limit, offset, .. } => {
                 limit.iter().chain(offset).for_each(f);
             }

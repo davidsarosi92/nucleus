@@ -1642,6 +1642,7 @@ impl<'a> Binder<'a> {
                 rename_columns(&mut b.scope, alias, columns)?;
                 Ok(b)
             }
+            TableRef::GraphCall(call) => self.graph_call(call),
             TableRef::GraphTable(gt) => {
                 // The query the patterns mean, bound as a subquery.
                 let query = crate::graphs::rewrite(self.txn, gt)?;
@@ -2218,6 +2219,127 @@ impl<'a> Binder<'a> {
         }
         bound.scope = Scope { cols };
         Ok(bound)
+    }
+
+    /// A graph algorithm's call (§M17 GR1): its vertex and edge tables'
+    /// queries bound as the reader's, under a [`Plan::Graph`].
+    fn graph_call(&mut self, call: &ast::GraphCall) -> Result<Bound> {
+        use crate::graph_algo::{Algorithm, GraphRun};
+        let algorithm = Algorithm::named(&call.function)
+            .ok_or_else(|| Error::undefined_function(call.function.clone()))?;
+        let g = crate::graphs::get(self.txn, &call.graph)?.ok_or_else(|| {
+            Error::undefined_object(format!("property graph \"{}\" does not exist", call.graph))
+        })?;
+        let (mut vertices, mut edges) = (None, None);
+        let mut options: Vec<(String, Expr)> = Vec::new();
+        for (name, e) in &call.args {
+            if options.iter().any(|(n, _)| n == name)
+                || (name == "vertices" && vertices.is_some())
+                || (name == "edges" && edges.is_some())
+            {
+                return Err(Error::syntax(format!(
+                    "{}'s option \"{name}\" is given twice",
+                    call.function
+                )));
+            }
+            match name.as_str() {
+                "vertices" | "edges" => {
+                    let ast::Expr::Literal(Value::Text(l)) = e else {
+                        return Err(Error::invalid_parameter(format!(
+                            "{}'s {name} is a label's name, a string",
+                            call.function
+                        )));
+                    };
+                    // Read as a name is: folded to lower case, unless
+                    // in double quotes (as PostgreSQL reads a regclass).
+                    let l = match l.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                        Some(q) => q.replace("\"\"", "\""),
+                        None => l.to_lowercase(),
+                    };
+                    if name == "vertices" {
+                        vertices = Some(l);
+                    } else {
+                        edges = Some(l);
+                    }
+                }
+                n if algorithm.options().iter().any(|(o, _)| *o == n) => {
+                    let (x, t) = self.expr(e, &Scope::default())?;
+                    if !matches!(
+                        t,
+                        None | Some(
+                            DataType::SmallInt
+                                | DataType::Integer
+                                | DataType::BigInt
+                                | DataType::Float
+                                | DataType::Real
+                                | DataType::Numeric
+                        )
+                    ) {
+                        return Err(Error::type_mismatch(format!(
+                            "{}'s {name} is a number",
+                            call.function
+                        )));
+                    }
+                    options.push((name.clone(), x));
+                }
+                _ => {
+                    return Err(Error::invalid_parameter(format!(
+                        "{} takes no option \"{name}\"",
+                        call.function
+                    )));
+                }
+            }
+        }
+        let (vin, ein) =
+            crate::graphs::algorithm_inputs(&g, vertices.as_deref(), edges.as_deref())?;
+        let mut inputs = Vec::new();
+        let mut key_types = Vec::new();
+        let mut vs = Vec::new();
+        for (sql, vi) in vin {
+            let b = self.query(&parse_query(&sql)?)?;
+            key_types.push((vi.key == 1).then(|| b.scope.cols[0].ty).flatten());
+            inputs.push(b.plan);
+            vs.push(vi);
+        }
+        let mut es = Vec::new();
+        for (sql, ei) in ein {
+            inputs.push(self.query(&parse_query(&sql)?)?.plan);
+            es.push(ei);
+        }
+        let key_ty = match key_types.first() {
+            Some(Some(t)) if key_types.iter().all(|k| *k == Some(*t)) => Some(*t),
+            _ => None,
+        };
+        let alias = call.alias.clone().unwrap_or_else(|| call.function.clone());
+        let col = |name: &str, ty| ScopeCol {
+            table: Some(alias.clone()),
+            name: name.into(),
+            ty: Some(ty),
+            hidden: false,
+            origin: None,
+            not_null: false,
+        };
+        let mut cols = vec![
+            col("element", DataType::Text),
+            col("id", key_ty.unwrap_or(DataType::Text)),
+        ];
+        cols.extend(algorithm.columns().into_iter().map(|(n, t)| col(n, t)));
+        let mut scope = Scope { cols };
+        rename_columns(&mut scope, &alias, &call.columns)?;
+        Ok(Bound {
+            plan: Plan::Graph {
+                inputs,
+                run: Box::new(GraphRun {
+                    algorithm,
+                    graph: g.name,
+                    options,
+                    vertices: vs,
+                    edges: es,
+                    key_text: key_ty.is_none(),
+                }),
+            },
+            scope,
+        })
     }
 
     /// `l ASOF [LEFT] JOIN r ON … | USING (…)` (§M17 TS3).
@@ -4792,4 +4914,12 @@ fn distinct_on_keys(keys: &mut Vec<SortKey>, ordered: usize) -> Result<Vec<SortK
     // The partition is the ON keys as the sort has them (their direction
     // does not matter to whether rows are together).
     Ok(keys[..on.len()].to_vec())
+}
+
+/// A query written as SQL by the binder itself (a graph's inputs).
+fn parse_query(sql: &str) -> Result<ast::Query> {
+    match crate::parser::parse_one(sql)? {
+        ast::Statement::Query(q) => Ok(q),
+        _ => Err(Error::internal("a query written by the binder")),
+    }
 }
