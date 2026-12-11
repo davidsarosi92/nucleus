@@ -6000,7 +6000,15 @@ in a table made before record version 23) — (index
 `u32::MAX - 3`; with its first key, rows, and each column's least and
 greatest values and `NULL`s).  Columns are encoded by what they hold:
 integers, dates, times and timestamps by frame of reference and bit
-packing, or runs; doubles as they are, booleans a bit each; text (and
+packing, by runs, or by the differences between neighbours (frame of
+reference over them: a clock's readings every 10 s are 24 bytes a
+segment) — the least; doubles by ALP when they were decimals (an integer
+and a power of ten each: the integers by frame of reference; `NaN`,
+infinities, `-0.0` and too many digits kept as they are with their rows),
+by ALP-RD's split when not (the high 1–16 bits from a dictionary of at
+most eight, the rest as they are) when that saves an eighth, else as they
+are (§M17 TS6: prices of two decimals 2.1 bytes a row, decoded at about
+2 ns a row); booleans a bit each; text (and
 `char(n)`, as kinds of its own) as a dictionary and bit-packed codes when
 values repeat, else Arrow's offsets and bytes; decimals of one scale whose unscaled values fit 64 bits as
 those integers, by frame of reference and bit packing; anything else value

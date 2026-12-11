@@ -6,8 +6,13 @@
 //!
 //! - integers, dates, times and timestamps: frame of reference and bit
 //!   packing (each value less the least, in as many bits as the largest
-//!   difference needs), or runs of equal values when there are few;
-//! - doubles as they are, booleans a bit each;
+//!   difference needs), runs of equal values when there are few, or the
+//!   differences between neighbours by frame of reference when those are
+//!   smaller (a clock's readings: §M17 TS6) — whichever is least;
+//! - doubles by ALP when they were decimals (an integer and a power of
+//!   ten each, exceptions kept as they are), by ALP-RD's split when not
+//!   (the high bits from a small dictionary), else as they are — whichever
+//!   is least (§M17 TS6); booleans a bit each;
 //! - text (and `char(n)`, as its own kinds): a dictionary and bit-packed
 //!   codes when values repeat, else offsets and bytes (Arrow's layout);
 //! - decimals of one scale whose unscaled values fit 64 bits: those
@@ -35,6 +40,11 @@ const DECIMALS: u8 = 7;
 /// `DICT` and `TEXT` of `char(n)` values.
 const CHAR_DICT: u8 = 8;
 const CHAR_TEXT: u8 = 9;
+/// Doubles as decimals (ALP), and split (ALP-RD) (§M17 TS6).
+const ALP: u8 = 10;
+const ALP_RD: u8 = 11;
+/// Integers as their first and the differences after it (§M17 TS6).
+const DELTAS: u8 = 12;
 
 fn bad() -> Error {
     Error::internal("a malformed column segment")
@@ -75,11 +85,16 @@ fn pack(values: impl Iterator<Item = u64>, bits: u8, out: &mut Vec<u8>) {
 }
 
 fn unpack(b: &[u8], n: usize, bits: u8) -> Result<Vec<u64>> {
-    if bits == 0 {
-        return Ok(vec![0; n]);
-    }
+    unpack_map(b, n, bits, |x| x)
+}
+
+/// [`unpack`], each value mapped as it is read (no array between).
+fn unpack_map<T>(b: &[u8], n: usize, bits: u8, f: impl Fn(u64) -> T) -> Result<Vec<T>> {
     if bits > 64 || b.len() < (n * bits as usize).div_ceil(8) {
         return Err(bad());
+    }
+    if bits == 0 {
+        return Ok((0..n).map(|_| f(0)).collect());
     }
     let mask = if bits == 64 {
         u64::MAX
@@ -87,16 +102,26 @@ fn unpack(b: &[u8], n: usize, bits: u8) -> Result<Vec<u64>> {
         (1u64 << bits) - 1
     };
     let mut out = Vec::with_capacity(n);
-    let (mut acc, mut have, mut i) = (0u128, 0u32, 0);
-    for _ in 0..n {
-        while have < u32::from(bits) {
-            acc |= u128::from(b[i]) << have;
-            i += 1;
-            have += 8;
-        }
-        out.push(acc as u64 & mask);
-        acc >>= bits;
-        have -= u32::from(bits);
+    let w = usize::from(bits);
+    let mut i = 0;
+    // A word read at each value's first byte, while eight bytes are there
+    // (its bits and the shift into that byte fit a word up to 56 bits).
+    if bits <= 56 {
+        let fast = if b.len() >= 8 {
+            ((b.len() - 8) * 8 / w + 1).min(n)
+        } else {
+            0
+        };
+        out.extend((0..fast).map(|i| {
+            let start = i * w;
+            let at = start / 8;
+            let word = u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"));
+            f((word >> (start % 8)) & mask)
+        }));
+        i = fast;
+    }
+    for i in i..n {
+        out.push(f(packed_at(b, i, bits)?));
     }
     Ok(out)
 }
@@ -215,10 +240,7 @@ fn encode_vector(v: Vector, n: usize) -> (Vec<u8>, Stats) {
             (out, stats)
         }
         Vector::Float(d, nulls) => {
-            header(&mut out, FLOATS, n, nulls.as_deref());
-            for f in d {
-                out.extend_from_slice(&f.to_le_bytes());
-            }
+            encode_floats(&mut out, d, nulls.as_deref());
             let stats = measured(&v, nulls, &|i, j| crate::types::total_cmp(d[i], d[j]));
             (out, stats)
         }
@@ -270,6 +292,501 @@ fn encode_vector(v: Vector, n: usize) -> (Vec<u8>, Stats) {
     }
 }
 
+// ------------------------------------------------- doubles (§M17 TS6)
+
+/// Powers of ten a double holds exactly, and their reciprocals.
+const POW10: [f64; 19] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18,
+];
+const INV10: [f64; 19] = [
+    1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14,
+    1e-15, 1e-16, 1e-17, 1e-18,
+];
+
+/// More rows than a segment of the new layouts holds: a header saying so
+/// is damage (the layouts' values may take no bytes, so the count is not
+/// checked by their length).
+const MAX_ROWS: usize = 1 << 24;
+
+/// The rows a choice of encoding is tried on: at most this many, spread.
+const SAMPLE: usize = 64;
+
+fn sample<T: Copy>(xs: &[T]) -> Vec<T> {
+    if xs.len() <= SAMPLE {
+        return xs.to_vec();
+    }
+    (0..SAMPLE).map(|i| xs[i * xs.len() / SAMPLE]).collect()
+}
+
+/// ALP's integer of `v` for exponent `e` and factor `f` — if it gives
+/// `v` back, bit for bit (else `v` is an exception).
+fn alp_int(v: f64, e: usize, f: usize) -> Option<i64> {
+    let x = v * POW10[e] * INV10[f];
+    if !x.is_finite() || x.abs() >= (1u64 << 62) as f64 {
+        return None;
+    }
+    let d = x.round() as i64;
+    (alp_value(d, e, f).to_bits() == v.to_bits()).then_some(d)
+}
+
+fn alp_value(d: i64, e: usize, f: usize) -> f64 {
+    d as f64 * POW10[f] * INV10[e]
+}
+
+/// Doubles by ALP (Afroozeh, Kuffó, Boncz, SIGMOD 2023): each `v` as an
+/// integer `d` with `v = d · 10^f / 10^e`, the exponent and factor one
+/// choice for the column (tried on a sample), the integers by frame of
+/// reference; the doubles no such integer gives back — `NaN`, infinities,
+/// `-0.0`, too many digits — kept as they are, with their rows.
+struct Alp {
+    n: usize,
+    e: usize,
+    f: usize,
+    exceptions: Vec<(u32, f64)>,
+    lo: i64,
+    bits: u8,
+    packed: Vec<u8>,
+}
+
+impl Alp {
+    /// The exponent and factor least costly on `xs`'s sample.
+    fn choose(xs: &[f64]) -> (usize, usize) {
+        let s = sample(xs);
+        let mut best = (usize::MAX, 0, 0);
+        for e in 0..POW10.len() {
+            for f in 0..=e {
+                let (mut lo, mut hi, mut misses) = (i64::MAX, i64::MIN, 0usize);
+                for &v in &s {
+                    match alp_int(v, e, f) {
+                        Some(d) => {
+                            lo = lo.min(d);
+                            hi = hi.max(d);
+                        }
+                        None => misses += 1,
+                    }
+                }
+                let bits = if lo > hi {
+                    0
+                } else {
+                    bits_for((hi as i128 - lo as i128) as u64) as usize
+                };
+                let cost = s.len() * bits + misses * 96;
+                if cost < best.0 {
+                    best = (cost, e, f);
+                }
+            }
+        }
+        (best.1, best.2)
+    }
+
+    fn encode(xs: &[f64]) -> Self {
+        let (e, f) = Self::choose(xs);
+        let mut ds = Vec::with_capacity(xs.len());
+        let mut exceptions = Vec::new();
+        for (i, &v) in xs.iter().enumerate() {
+            match alp_int(v, e, f) {
+                Some(d) => ds.push(Some(d)),
+                None => {
+                    exceptions.push((i as u32, v));
+                    ds.push(None);
+                }
+            }
+        }
+        let lo = ds.iter().flatten().copied().min().unwrap_or(0);
+        let hi = ds.iter().flatten().copied().max().unwrap_or(0);
+        let bits = bits_for((hi as i128 - lo as i128) as u64);
+        let mut packed = Vec::new();
+        // An exception's slot: the least integer (0 bits of difference).
+        pack(
+            ds.iter().map(|d| d.unwrap_or(lo).wrapping_sub(lo) as u64),
+            bits,
+            &mut packed,
+        );
+        Alp {
+            n: xs.len(),
+            e,
+            f,
+            exceptions,
+            lo,
+            bits,
+            packed,
+        }
+    }
+
+    fn size(&self) -> usize {
+        16 + self.exceptions.len() * 12 + self.packed.len()
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.push(self.e as u8);
+        out.push(self.f as u8);
+        out.extend_from_slice(&(self.exceptions.len() as u32).to_le_bytes());
+        for (i, _) in &self.exceptions {
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        for (_, v) in &self.exceptions {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&self.lo.to_le_bytes());
+        out.push(self.bits);
+        out.extend_from_slice(&self.packed);
+    }
+
+    fn read(r: &mut Reader<'_>, n: usize) -> Result<Self> {
+        let e = usize::from(r.u8().map_err(|_| bad())?);
+        let f = usize::from(r.u8().map_err(|_| bad())?);
+        if e >= POW10.len() || f > e || n > MAX_ROWS {
+            return Err(bad());
+        }
+        let m = r.u32().map_err(|_| bad())? as usize;
+        if m > n {
+            return Err(bad());
+        }
+        let mut rows = Vec::with_capacity(m);
+        for _ in 0..m {
+            rows.push(r.u32().map_err(|_| bad())?);
+        }
+        let mut exceptions = Vec::with_capacity(m);
+        for &i in &rows {
+            if i as usize >= n || exceptions.last().is_some_and(|&(p, _)| p >= i) {
+                return Err(bad());
+            }
+            exceptions.push((i, f64::from_bits(r.u64().map_err(|_| bad())?)));
+        }
+        let lo = r.u64().map_err(|_| bad())? as i64;
+        let bits = r.u8().map_err(|_| bad())?;
+        let packed = r.take(r.remaining()).map_err(|_| bad())?.to_vec();
+        if bits > 64 || packed.len() < (n * bits as usize).div_ceil(8) {
+            return Err(bad());
+        }
+        Ok(Alp {
+            n,
+            e,
+            f,
+            exceptions,
+            lo,
+            bits,
+            packed,
+        })
+    }
+
+    fn at(&self, i: usize) -> Result<f64> {
+        if let Ok(k) = self
+            .exceptions
+            .binary_search_by_key(&(i as u32), |&(p, _)| p)
+        {
+            return Ok(self.exceptions[k].1);
+        }
+        let d = self
+            .lo
+            .wrapping_add(packed_at(&self.packed, i, self.bits)? as i64);
+        Ok(alp_value(d, self.e, self.f))
+    }
+
+    fn all(&self) -> Result<Vec<f64>> {
+        let (lo, up, down) = (self.lo, POW10[self.f], INV10[self.e]);
+        let mut out = unpack_map(&self.packed, self.n, self.bits, |d| {
+            lo.wrapping_add(d as i64) as f64 * up * down
+        })?;
+        for &(i, v) in &self.exceptions {
+            out[i as usize] = v;
+        }
+        Ok(out)
+    }
+}
+
+/// Doubles by ALP-RD (the same paper): each split at a bit — the high
+/// part from a dictionary of at most eight (its code a few bits; a high
+/// part not in it an exception, kept with its row), the low part as it is.
+/// For doubles that were no decimals, whose high bits (sign, exponent,
+/// the leading mantissa) repeat.
+struct AlpRd {
+    n: usize,
+    right: u8,
+    dict: Vec<u16>,
+    code_bits: u8,
+    exceptions: Vec<(u32, u16)>,
+    codes: Vec<u8>,
+    rights: Vec<u8>,
+}
+
+impl AlpRd {
+    /// The split least costly on `xs`'s sample, and its dictionary.
+    fn choose(xs: &[f64]) -> (u8, Vec<u16>) {
+        let s = sample(xs);
+        let mut best = (usize::MAX, 64u8, Vec::new());
+        for left in 1..=16u8 {
+            let right = 64 - left;
+            let mut counts: std::collections::HashMap<u16, usize> =
+                std::collections::HashMap::new();
+            for &v in &s {
+                *counts.entry((v.to_bits() >> right) as u16).or_default() += 1;
+            }
+            let mut by: Vec<(u16, usize)> = counts.into_iter().collect();
+            by.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            by.truncate(8);
+            let kept: usize = by.iter().map(|&(_, c)| c).sum();
+            let code_bits = bits_for(by.len().saturating_sub(1) as u64) as usize;
+            let cost = s.len() * (code_bits + right as usize) + (s.len() - kept) * 48;
+            if cost < best.0 {
+                best = (cost, right, by.into_iter().map(|(l, _)| l).collect());
+            }
+        }
+        (best.1, best.2)
+    }
+
+    fn encode(xs: &[f64]) -> Self {
+        let (right, mut dict) = Self::choose(xs);
+        dict.sort_unstable();
+        let code_bits = bits_for(dict.len().saturating_sub(1) as u64);
+        let mask = (1u64 << right) - 1;
+        let mut exceptions = Vec::new();
+        let mut codes = Vec::new();
+        let mut rights = Vec::new();
+        pack(
+            xs.iter().enumerate().map(|(i, v)| {
+                let left = (v.to_bits() >> right) as u16;
+                match dict.binary_search(&left) {
+                    Ok(c) => c as u64,
+                    Err(_) => {
+                        exceptions.push((i as u32, left));
+                        0
+                    }
+                }
+            }),
+            code_bits,
+            &mut codes,
+        );
+        pack(xs.iter().map(|v| v.to_bits() & mask), right, &mut rights);
+        AlpRd {
+            n: xs.len(),
+            right,
+            dict,
+            code_bits,
+            exceptions,
+            codes,
+            rights,
+        }
+    }
+
+    fn size(&self) -> usize {
+        12 + 2 * self.dict.len() + 6 * self.exceptions.len() + self.codes.len() + self.rights.len()
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.push(self.right);
+        out.push(self.dict.len() as u8);
+        for l in &self.dict {
+            out.extend_from_slice(&l.to_le_bytes());
+        }
+        out.push(self.code_bits);
+        out.extend_from_slice(&(self.exceptions.len() as u32).to_le_bytes());
+        for (i, _) in &self.exceptions {
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        for (_, l) in &self.exceptions {
+            out.extend_from_slice(&l.to_le_bytes());
+        }
+        out.extend_from_slice(&self.codes);
+        out.extend_from_slice(&self.rights);
+    }
+
+    fn read(r: &mut Reader<'_>, n: usize) -> Result<Self> {
+        let right = r.u8().map_err(|_| bad())?;
+        if !(48..64).contains(&right) || n > MAX_ROWS {
+            return Err(bad());
+        }
+        let m = usize::from(r.u8().map_err(|_| bad())?);
+        if m > 8 {
+            return Err(bad());
+        }
+        let mut dict = Vec::with_capacity(m);
+        for _ in 0..m {
+            let b = r.take(2).map_err(|_| bad())?;
+            dict.push(u16::from_le_bytes([b[0], b[1]]));
+        }
+        let code_bits = r.u8().map_err(|_| bad())?;
+        if code_bits > 3 {
+            return Err(bad());
+        }
+        let x = r.u32().map_err(|_| bad())? as usize;
+        if x > n {
+            return Err(bad());
+        }
+        let mut rows = Vec::with_capacity(x);
+        for _ in 0..x {
+            rows.push(r.u32().map_err(|_| bad())?);
+        }
+        let mut exceptions = Vec::with_capacity(x);
+        for &i in &rows {
+            if i as usize >= n || exceptions.last().is_some_and(|&(p, _)| p >= i) {
+                return Err(bad());
+            }
+            let b = r.take(2).map_err(|_| bad())?;
+            exceptions.push((i, u16::from_le_bytes([b[0], b[1]])));
+        }
+        let codes = r
+            .take((n * code_bits as usize).div_ceil(8))
+            .map_err(|_| bad())?
+            .to_vec();
+        let rights = r
+            .take((n * right as usize).div_ceil(8))
+            .map_err(|_| bad())?
+            .to_vec();
+        Ok(AlpRd {
+            n,
+            right,
+            dict,
+            code_bits,
+            exceptions,
+            codes,
+            rights,
+        })
+    }
+
+    fn left(&self, i: usize, code: u64) -> Result<u16> {
+        match self
+            .exceptions
+            .binary_search_by_key(&(i as u32), |&(p, _)| p)
+        {
+            Ok(k) => Ok(self.exceptions[k].1),
+            Err(_) => self.dict.get(code as usize).copied().ok_or_else(bad),
+        }
+    }
+
+    fn at(&self, i: usize) -> Result<f64> {
+        let left = self.left(i, packed_at(&self.codes, i, self.code_bits)?)?;
+        let low = packed_at(&self.rights, i, self.right)?;
+        Ok(f64::from_bits((u64::from(left) << self.right) | low))
+    }
+
+    fn all(&self) -> Result<Vec<f64>> {
+        let codes = unpack(&self.codes, self.n, self.code_bits)?;
+        let lows = unpack(&self.rights, self.n, self.right)?;
+        let mut out = Vec::with_capacity(self.n);
+        for (&c, &low) in codes.iter().zip(&lows) {
+            let left = *self.dict.get(c as usize).ok_or_else(bad)?;
+            out.push(f64::from_bits((u64::from(left) << self.right) | low));
+        }
+        for &(i, left) in &self.exceptions {
+            let k = i as usize;
+            out[k] = f64::from_bits((u64::from(left) << self.right) | lows[k]);
+        }
+        Ok(out)
+    }
+}
+
+/// Doubles (a `NULL` as 0.0) in the least of their layouts: ALP, ALP-RD
+/// or as they are.
+fn encode_floats(out: &mut Vec<u8>, xs: &[f64], nulls: Option<&[bool]>) {
+    let n = xs.len();
+    let raw = 8 * n;
+    let alp = Alp::encode(xs);
+    // Few exceptions: decimals, ALP's; else perhaps split.
+    let rd = (alp.exceptions.len() * 8 > n).then(|| AlpRd::encode(xs));
+    match rd {
+        // Split only when it saves an eighth: its reads cost more.
+        Some(rd) if rd.size() < alp.size().min(raw - raw / 8) => {
+            header(out, ALP_RD, n, nulls);
+            rd.write(out);
+        }
+        _ if alp.size() < raw => {
+            header(out, ALP, n, nulls);
+            alp.write(out);
+        }
+        _ => {
+            header(out, FLOATS, n, nulls);
+            for f in xs {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+}
+
+// -------------------------------------------- integers' differences
+
+/// Integers as the first and the differences after it, those by frame of
+/// reference: a clock's readings, a counter — the differences small and
+/// alike where the values are not (§M17 TS6, Gorilla's and Parquet's
+/// `DELTA_BINARY_PACKED` idea, without their per-block widths).
+struct Deltas {
+    first: i64,
+    lo: i64,
+    bits: u8,
+    packed: Vec<u8>,
+}
+
+impl Deltas {
+    /// `ints`' differences — a `NULL` taking its neighbour's value, so as
+    /// not to break the run — or `None` for fewer than two values.
+    fn of(ints: &[i64], nulls: Option<&[bool]>) -> Option<Self> {
+        if ints.len() < 2 {
+            return None;
+        }
+        let null = |i: usize| nulls.is_some_and(|z| z[i]);
+        let start = (0..ints.len()).find(|&i| !null(i)).unwrap_or(0);
+        let mut prev = ints[start];
+        let filled: Vec<i64> = (0..ints.len())
+            .map(|i| {
+                if !null(i) {
+                    prev = ints[i];
+                }
+                prev
+            })
+            .collect();
+        let ds: Vec<i64> = filled.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
+        let lo = ds.iter().copied().min().unwrap_or(0);
+        let hi = ds.iter().copied().max().unwrap_or(0);
+        let bits = bits_for((hi as i128 - lo as i128) as u64);
+        let mut packed = Vec::new();
+        pack(
+            ds.iter().map(|&d| d.wrapping_sub(lo) as u64),
+            bits,
+            &mut packed,
+        );
+        Some(Deltas {
+            first: filled[0],
+            lo,
+            bits,
+            packed,
+        })
+    }
+
+    fn size(&self) -> usize {
+        17 + self.packed.len()
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.first.to_le_bytes());
+        out.extend_from_slice(&self.lo.to_le_bytes());
+        out.push(self.bits);
+        out.extend_from_slice(&self.packed);
+    }
+
+    /// The `n` integers (a `NULL`'s its neighbour's).
+    fn read(r: &mut Reader<'_>, n: usize) -> Result<Vec<i64>> {
+        let first = r.u64().map_err(|_| bad())? as i64;
+        let lo = r.u64().map_err(|_| bad())? as i64;
+        let bits = r.u8().map_err(|_| bad())?;
+        let rest = r.take(r.remaining()).map_err(|_| bad())?;
+        if n > MAX_ROWS {
+            return Err(bad());
+        }
+        let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return Ok(out);
+        }
+        let mut x = first;
+        out.push(x);
+        for d in unpack(rest, n - 1, bits)? {
+            x = x.wrapping_add(lo.wrapping_add(d as i64));
+            out.push(x);
+        }
+        Ok(out)
+    }
+}
+
 /// Integers of kind `k` (0, or a time kind's), a `NULL` as 0: runs of
 /// equal values when there are few, else frame of reference and bit
 /// packing.
@@ -279,7 +796,16 @@ fn encode_ints(out: &mut Vec<u8>, k: u8, ints: &[i64], nulls: Option<&[bool]>) {
     let lo = ints.iter().copied().min().unwrap_or(0);
     let hi = ints.iter().copied().max().unwrap_or(0);
     let bits = bits_for((hi as i128 - lo as i128) as u64);
-    if runs * 12 < n * bits as usize / 8 {
+    let packed = n * bits as usize / 8;
+    if let Some(d) = Deltas::of(ints, nulls)
+        && d.size() < packed.min(runs * 12)
+    {
+        header(out, DELTAS, n, nulls);
+        out.push(k);
+        d.write(out);
+        return;
+    }
+    if runs * 12 < packed {
         header(out, RUNS, n, nulls);
         out.push(k);
         out.extend_from_slice(&(runs as u32).to_le_bytes());
@@ -452,6 +978,21 @@ pub fn values_at(b: &[u8], rows: &[usize]) -> Result<Option<Vec<Value>>> {
                 ))))
             })
         }
+        ALP => {
+            let a = Alp::read(&mut r, n)?;
+            each(&|i| Ok(Value::Float(a.at(i)?)))
+        }
+        ALP_RD => {
+            let a = AlpRd::read(&mut r, n)?;
+            each(&|i| Ok(Value::Float(a.at(i)?)))
+        }
+        DELTAS => {
+            // Each value the sum of the differences before it: decoded
+            // whole, once for all the rows.
+            let k = r.u8().map_err(|_| bad())?;
+            let data = Deltas::read(&mut r, n)?;
+            each(&|i| int(k, data[i]))
+        }
         BOOLS => {
             let bytes = r.take(n.div_ceil(8)).map_err(|_| bad())?;
             each(&|i| Ok(Value::Bool(packed_at(bytes, i, 1)? == 1)))
@@ -580,11 +1121,29 @@ fn decode_kinds(b: &[u8]) -> Result<Vector> {
             ints(k, data, nulls)
         }
         FLOATS => {
-            let mut data = Vec::with_capacity(n);
-            for _ in 0..n {
-                data.push(f64::from_bits(r.u64().map_err(|_| bad())?));
-            }
+            let bytes = r.take(8 * n).map_err(|_| bad())?;
+            let data = bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
             Ok(Vector::Float(data, nulls))
+        }
+        ALP => Ok(Vector::Float(Alp::read(&mut r, n)?.all()?, nulls)),
+        ALP_RD => Ok(Vector::Float(AlpRd::read(&mut r, n)?.all()?, nulls)),
+        DELTAS => {
+            let k = r.u8().map_err(|_| bad())?;
+            let mut data = Deltas::read(&mut r, n)?;
+            // A `NULL`'s 0, as the other layouts give it.
+            if let Some(z) = &nulls {
+                for (x, &null) in data.iter_mut().zip(z) {
+                    if null {
+                        *x = 0;
+                    }
+                }
+            }
+            ints(k, data, nulls)
         }
         BOOLS => {
             let bytes = r.take(n.div_ceil(8)).map_err(|_| bad())?;
@@ -780,42 +1339,15 @@ mod tests {
                     .iter()
                     .map(|v| int_of(v).map_or(0, |(_, x)| x))
                     .collect();
-                let runs = 1 + ints.windows(2).filter(|w| w[0] != w[1]).count();
-                let lo = ints.iter().copied().min().unwrap_or(0);
-                let hi = ints.iter().copied().max().unwrap_or(0);
-                let bits = bits_for((hi as i128 - lo as i128) as u64);
-                if runs * 12 < n * bits as usize / 8 {
-                    header(&mut out, RUNS);
-                    out.push(k);
-                    out.extend_from_slice(&(runs as u32).to_le_bytes());
-                    let mut i = 0;
-                    while i < n {
-                        let mut j = i;
-                        while j < n && ints[j] == ints[i] {
-                            j += 1;
-                        }
-                        out.extend_from_slice(&ints[i].to_le_bytes());
-                        out.extend_from_slice(&((j - i) as u32).to_le_bytes());
-                        i = j;
-                    }
-                } else {
-                    header(&mut out, INTS);
-                    out.push(k);
-                    out.extend_from_slice(&lo.to_le_bytes());
-                    out.push(bits);
-                    pack(
-                        ints.iter().map(|&x| x.wrapping_sub(lo) as u64),
-                        bits,
-                        &mut out,
-                    );
-                }
+                // The layout chosen as the typed path chooses it (§M17 TS6).
+                encode_ints(&mut out, k, &ints, Some(&nulls));
             }
             FLOATS => {
-                header(&mut out, FLOATS);
-                for v in values {
-                    let f = if let Value::Float(f) = v { *f } else { 0.0 };
-                    out.extend_from_slice(&f.to_le_bytes());
-                }
+                let xs: Vec<f64> = values
+                    .iter()
+                    .map(|v| if let Value::Float(f) = v { *f } else { 0.0 })
+                    .collect();
+                encode_floats(&mut out, &xs, Some(&nulls));
             }
             BOOLS => {
                 header(&mut out, BOOLS);
@@ -1136,6 +1668,109 @@ mod tests {
         }
     }
 
+    /// Doubles that were decimals by ALP, others split by ALP-RD, the rest
+    /// as they are — each read back bit for bit, a row at a time and
+    /// whole; timestamps a clock reads by their differences (§M17 TS6).
+    #[test]
+    fn metrics_take_their_own_encodings() {
+        let floats = |xs: &[f64]| -> Vec<Value> { xs.iter().map(|&x| Value::Float(x)).collect() };
+        // Prices with two decimals: ALP, a quarter of the bytes or less.
+        let prices: Vec<f64> = (0..4096)
+            .map(|i| ((i * 7919) % 100_000) as f64 / 100.0)
+            .collect();
+        let (b, _) = encode(floats(&prices));
+        assert_eq!(b[0], ALP);
+        assert!(b.len() < 8 * 4096 * 3 / 10, "{}", b.len()); // 17 bits a price
+        roundtrip(floats(&prices));
+        // Sensor readings, one decimal, with NaN, infinities, -0.0 and NULLs.
+        let mut col = floats(
+            &(0..1000)
+                .map(|i| 20.0 + (i % 50) as f64 / 10.0)
+                .collect::<Vec<_>>(),
+        );
+        col[3] = Value::Float(f64::NAN);
+        col[10] = Value::Float(f64::INFINITY);
+        col[11] = Value::Float(f64::NEG_INFINITY);
+        col[12] = Value::Float(-0.0);
+        col[13] = Value::Float(1e300);
+        col[14] = Value::Null;
+        col[999] = Value::Float(0.1 + 0.2);
+        let (b, _) = encode(col.clone());
+        assert_eq!(b[0], ALP);
+        // Bit for bit (`-0.0` is `0.0` and `NaN` itself to `=`).
+        let back = decode(&b).unwrap();
+        for (i, v) in col.iter().enumerate() {
+            let at = value_at(&b, i).unwrap().unwrap();
+            match (v, back.value(i), at) {
+                (Value::Float(x), Value::Float(y), Value::Float(z)) => {
+                    assert_eq!(
+                        (x.to_bits(), x.to_bits()),
+                        (y.to_bits(), z.to_bits()),
+                        "row {i}"
+                    );
+                }
+                (Value::Null, Value::Null, Value::Null) => {}
+                o => panic!("{o:?}"),
+            }
+        }
+        roundtrip(col);
+        // Doubles of no decimal: their high bits repeat — ALP-RD.
+        let mut x = 0x1234_5678_u64;
+        let noise: Vec<f64> = (0..2048)
+            .map(|_| {
+                x = crate::kernels::mix(x.wrapping_add(0x9e37_79b9_7f4a_7c15));
+                1.0 + (x >> 11) as f64 / (1u64 << 53) as f64
+            })
+            .collect();
+        let (b, _) = encode(floats(&noise));
+        assert_eq!(b[0], ALP_RD);
+        assert!(b.len() < 8 * 2048, "{}", b.len());
+        roundtrip(floats(&noise));
+        // Bits of every kind: as they are.
+        let bits: Vec<f64> = (0..512)
+            .map(|i| f64::from_bits(crate::kernels::mix(i as u64 * 7 + 1)))
+            .collect();
+        let (b, _) = encode(floats(&bits));
+        assert_eq!(b[0], FLOATS);
+        let back = decode(&b).unwrap();
+        for (i, v) in bits.iter().enumerate() {
+            match back.value(i) {
+                Value::Float(f) => assert_eq!(f.to_bits(), v.to_bits()),
+                o => panic!("{o:?}"),
+            }
+        }
+        // A reading every 10 s: two bytes and a little, not 8 a row.
+        let ts: Vec<Value> = (0..10_000)
+            .map(|i| Value::Timestamp(850_000_000_000_000 + i * 10_000_000))
+            .collect();
+        let (b, _) = encode(ts.clone());
+        assert_eq!(b[0], DELTAS);
+        assert!(b.len() < 64, "{}", b.len());
+        roundtrip(ts);
+        // With jitter and NULLs: still differences, read back.
+        let mut y = 7u64;
+        let jitter: Vec<Value> = (0..5000)
+            .map(|i| {
+                y = crate::kernels::mix(y);
+                if y.is_multiple_of(17) {
+                    Value::Null
+                } else {
+                    Value::Timestamp(850_000_000_000_000 + i * 1_000_000 + (y % 1000) as i64)
+                }
+            })
+            .collect();
+        let (b, _) = encode(jitter.clone());
+        assert_eq!(b[0], DELTAS);
+        roundtrip(jitter);
+        // A point read of each layout, without decoding the column.
+        for col in [floats(&prices), floats(&noise)] {
+            let (b, _) = encode(col.clone());
+            for i in [0, 1, 777, col.len() - 1] {
+                assert_eq!(value_at(&b, i).unwrap(), Some(col[i].clone()));
+            }
+        }
+    }
+
     #[test]
     fn damaged_segments_are_errors() {
         let b = encode(
@@ -1149,6 +1784,34 @@ mod tests {
         }
         let mut bad = b.clone();
         bad[0] = 99;
-        assert!(decode(&bad).is_err());
+        assert!(decode(&bad).is_err()); // The metrics' layouts (§M17 TS6): cut anywhere, or a byte
+        // changed anywhere, an error or values — never a panic.
+        let mut x = 3u64;
+        let cols: Vec<Vec<Value>> = vec![
+            (0..300).map(|i| Value::Float(i as f64 / 4.0)).collect(),
+            (0..300)
+                .map(|_| {
+                    x = crate::kernels::mix(x);
+                    Value::Float(1.0 + (x >> 12) as f64 / (1u64 << 52) as f64)
+                })
+                .collect(),
+            (0..300).map(|i| Value::Timestamp(i * 1_000)).collect(),
+        ];
+        for col in cols {
+            let b = encode(col).0;
+            assert!(matches!(b[0], ALP | ALP_RD | DELTAS), "{}", b[0]);
+            for cut in 0..b.len() {
+                let _ = decode(&b[..cut]);
+                let _ = values_at(&b[..cut], &[0, 299]);
+            }
+            for at in 0..b.len() {
+                for flip in [1u8, 0x80, 0xff] {
+                    let mut d = b.clone();
+                    d[at] ^= flip;
+                    let _ = decode(&d);
+                    let _ = values_at(&d, &[0, 150, 299]);
+                }
+            }
+        }
     }
 }

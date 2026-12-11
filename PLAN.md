@@ -16715,6 +16715,34 @@ replayed.  Not taken: refresh windows (`start_offset`, `end_offset`) —
 the log says what changed; hierarchical continuous views (one over
 another) — the source must be a table.
 
+**TS6 — encodings for metrics ✅ (2026-12-11).**  Column segments gain
+three layouts (`segment.rs`; kinds 10–12, older segments read as they
+were): ALP (Afroozeh, Kuffó, Boncz, SIGMOD 2023 — from the paper): the
+exponent and factor chosen on 64 rows spread over the column from all
+190 pairs by bits + exceptions, the integers by our frame of reference;
+ALP-RD (same paper): the split tried at 1–16 high bits on the sample,
+a dictionary of at most eight high parts; differences between neighbours
+for integers and times (Parquet's `DELTA_BINARY_PACKED` and Gorilla's
+delta-of-time idea, one width a segment, not per block), a `NULL` taking
+its neighbour's value so as not to break the run.  Each chosen by size
+— ALP-RD only when it saves an eighth (on random bits it saved 3 % and
+cost 40× the decode).  Measured (release, 32 768 rows, M-series Mac):
+prices of two decimals 8 → 2.13 B/row, decoded 1.9 ns/row; doubles in
+[1, 2) of full precision 8 → 6.5 B/row, 3.6 ns/row; a timestamp every
+10 s 8 B/row → 24 bytes the segment; integers unchanged in size.  Found
+on the way: the bit unpacking read a byte at a time — reading a word at
+each value's first byte made every packed column's decode 4–5× faster
+(integers 4.4 → ~1 ns/row), and doubles stored as they are 3.4 →
+0.25 ns/row (read by chunks, not value by value).  Checked: bit-for-bit
+round trips (`NaN`, ±∞, `-0.0`, 1e300, `0.1 + 0.2`, `NULL`s), point reads
+of each layout, the typed path equal to the reference encoder byte for
+byte (400 random columns), every cut and single-byte change of each new
+layout an error or values, never a panic (row counts past 2^24 refused:
+a layout's values may take no bytes).  Not taken: FastLanes' layout for
+SIMD unpacking (ALP's own 0.5 ns/value) — a step of its own;
+Gorilla / Chimp XOR encodings — ALP is smaller on decimals and decodes
+without a serial dependency.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,
