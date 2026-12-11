@@ -21711,3 +21711,17 @@ fails part-way left recoverable.
   Measured on one loaded machine, alternating: 700 → 560 ms, PostgreSQL
   18 (the bench's settings, `VACUUM ANALYZE`) 660 ms at the same time —
   1.06× → 0.85× (the whole run's 475 against 362 ms was on a quiet one).
+- **2026-12-11** — **gh #20** (a step, the issue stays open): an index
+  nested loop's lookup by a secondary index is a range scan of one or two
+  entries, and the transaction's `Scan` allocated its buffers (the
+  chunk, the liveness flags, three key buffers) for each.  A thread now
+  keeps up to four sets of small ones between scans
+  (`engine::ScanBuffers`).  `probe JOIN big ON b.g = p.h`, 20,000
+  lookups, index-only, one loaded machine, alternating, best of 15: one
+  worker 32.5–35.9 → 30.2–31.5 ms, ten 10.4–10.9 → 9.4 ms.  PostgreSQL
+  18's forced index nested loop at the same time: ~26 ms — still about
+  1.2×.  Left: the descent (35 % of a lookup, as PostgreSQL's) and the
+  scan's set-up around one entry (a light read of a short range, the
+  issue's first direction).  Seen on the way: right after a 2,000,000-row
+  load the primary-key lookups take 28 ms, after the committed intents
+  are swept (`VACUUM`, or 30 s) 19–20 ms (PostgreSQL 24.7).

@@ -4531,14 +4531,15 @@ impl Transaction {
             Bound::Excluded(k) => Some(first_version(k)),
         };
         let writes = self.writes.range(start, end).peekable();
+        let (buffer, live, bufs) = ScanBuffers::take();
         Ok(Scan {
             txn: self,
             from: Some(start.map(<[u8]>::to_vec)),
             store_end,
-            buffer: Chunk::default(),
-            live: Vec::new(),
+            buffer,
+            live,
             pos: 0,
-            bufs: Default::default(),
+            bufs,
             writes,
             range: (start.map(<[u8]>::to_vec), end.map(<[u8]>::to_vec)),
             last: None,
@@ -5081,6 +5082,11 @@ pub struct Scan<'t> {
 
 impl Drop for Scan<'_> {
     fn drop(&mut self) {
+        ScanBuffers::give(
+            std::mem::take(&mut self.buffer),
+            std::mem::take(&mut self.live),
+            std::mem::take(&mut self.bufs),
+        );
         if !self.validated {
             return;
         }
@@ -5104,6 +5110,55 @@ impl std::fmt::Debug for Scan<'_> {
 }
 
 const SCAN_BATCH: usize = 128;
+
+/// A thread's buffers of ended scans, for its next ones (gh #20): an
+/// index nested loop's lookup is a scan of a range of one or two entries,
+/// and its buffers' allocations were a tenth of it.  A few kept, and only
+/// small ones — a long scan's grown buffers are let go.
+struct ScanBuffers;
+
+type Buffers = (Chunk, Vec<bool>, [Vec<u8>; 3]);
+
+thread_local! {
+    static SCAN_BUFFERS: std::cell::RefCell<Vec<Buffers>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl ScanBuffers {
+    /// Buffers kept (emptied), else new ones.
+    fn take() -> Buffers {
+        SCAN_BUFFERS
+            .try_with(|b| b.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// An ended scan's buffers, kept if small and few are.
+    fn give(mut chunk: Chunk, mut live: Vec<bool>, mut bufs: [Vec<u8>; 3]) {
+        const KEPT: usize = 4;
+        const SMALL: usize = 64 << 10;
+        if chunk.data.capacity() > SMALL
+            || chunk.ents.capacity() > SMALL / 16
+            || live.capacity() > SMALL
+            || bufs.iter().any(|b| b.capacity() > SMALL)
+        {
+            return;
+        }
+        chunk.data.clear();
+        chunk.ents.clear();
+        chunk.escaped = false;
+        live.clear();
+        for b in &mut bufs {
+            b.clear();
+        }
+        let _ = SCAN_BUFFERS.try_with(|b| {
+            let mut b = b.borrow_mut();
+            if b.len() < KEPT {
+                b.push((chunk, live, bufs));
+            }
+        });
+    }
+}
 
 /// Store entries a refill passes over (intents no one sees, versions too
 /// new) before it ends its batch, letting the tree's lock go.
