@@ -2700,12 +2700,15 @@ pub(crate) struct Planned {
     columns: Vec<OutColumn>,
     /// The tables its privilege checks looked at.
     touched: Vec<String>,
+    /// It read a real-time view (§M17 TS5): planned again each run.
+    once: bool,
 }
 
 /// Binds (checking privileges), optimizes and prunes `q`, to be kept.
 fn plan_query(txn: &dyn KvTxn, reg: &Registry, q: &crate::ast::Query) -> Result<Arc<Planned>> {
     let before = crate::audit::noted();
-    let bound = Binder::new(txn, reg).checked().query(q)?;
+    let (bound, once) = crate::matview::binding(|| Binder::new(txn, reg).checked().query(q));
+    let bound = bound?;
     let plan = Box::new(optimize(bound.plan, txn));
     let needed = crate::prune::needed(&plan);
     let touched = crate::audit::noted()
@@ -2718,6 +2721,7 @@ fn plan_query(txn: &dyn KvTxn, reg: &Registry, q: &crate::ast::Query) -> Result<
         needed,
         columns: columns_of(bound.scope.cols.into_iter().map(|c| (c.name, c.ty))),
         touched,
+        once,
     }))
 }
 
@@ -2913,7 +2917,7 @@ pub(crate) fn execute_statement(
                         ro,
                         crate::catalog_cache::Part::Plan,
                         &text,
-                        |p: &Arc<Planned>| p.query == *q,
+                        |p: &Arc<Planned>| p.query == *q && !p.once,
                         || plan_query(ro, reg, q),
                     )?;
                     // What its checks looked at (for the audit log).
@@ -3193,43 +3197,7 @@ pub(crate) fn execute_statement(
                 )));
             }
             let opts = TableOptions::defaults()?.with(options)?;
-            // The query's columns: their names (or those given) and types.
-            let cols = {
-                let ro: &dyn KvTxn = &*txn;
-                Binder::new(ro, reg).checked().query(query)?.scope.cols
-            };
-            if columns.len() > cols.len() {
-                return Err(Error::syntax("too many column names were specified"));
-            }
-            // A record is a query's value, not a column's.
-            if let Some((i, c)) = cols
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.ty == Some(DataType::Record))
-            {
-                return Err(Error::invalid_table_definition(format!(
-                    "column \"{}\" has pseudo-type record",
-                    columns.get(i).unwrap_or(&c.name)
-                )));
-            }
-            let specs: Vec<_> = cols
-                .into_iter()
-                .enumerate()
-                .map(|(i, c)| crate::ast::ColumnSpec {
-                    name: columns.get(i).cloned().unwrap_or(c.name),
-                    ty: crate::ast::SqlType::builtin(c.ty.unwrap_or(DataType::Text)),
-                    max_len: None,
-                    numeric: None,
-                    not_null: false,
-                    primary_key: false,
-                    unique: false,
-                    default: None,
-                    check: None,
-                    references: None,
-                    generated: None,
-                    auto: None,
-                })
-                .collect();
+            let specs = query_columns(&*txn, reg, query, columns)?;
             create_table(txn, reg, name, &specs, &[], &opts, None)?;
             let owner = crate::access::current().user.clone();
             crate::privileges::on_create_table(txn, name, &owner)?;
@@ -3402,6 +3370,53 @@ pub(crate) fn execute_statement(
                 execute_statement(txn, reg, &drop, params, sink)?;
             }
             Output::Command("DROP CHANGEFEED".into())
+        }
+        Statement::CreateMaterializedView {
+            name,
+            columns,
+            query,
+            text,
+            options,
+            if_not_exists,
+            with_data,
+        } => {
+            crate::matview::create(
+                txn,
+                reg,
+                name,
+                columns,
+                query,
+                text,
+                options,
+                *if_not_exists,
+                *with_data,
+            )?;
+            Output::Command("CREATE MATERIALIZED VIEW".into())
+        }
+        Statement::RefreshMaterializedView { name } => {
+            crate::privileges::Checker::new().require_owner(
+                &*txn,
+                crate::privileges::Kind::Table,
+                name,
+            )?;
+            crate::matview::refresh(txn, reg, name)?;
+            Output::Command("REFRESH MATERIALIZED VIEW".into())
+        }
+        Statement::DropMaterializedView {
+            names,
+            if_exists,
+            cascade,
+        } => {
+            let there = crate::matview::views_to_drop(&*txn, names, *if_exists)?;
+            if !there.is_empty() {
+                let drop = Statement::DropTable {
+                    names: there,
+                    if_exists: false,
+                    cascade: *cascade,
+                };
+                execute_statement(txn, reg, &drop, params, sink)?;
+            }
+            Output::Command("DROP MATERIALIZED VIEW".into())
         }
         Statement::DropStream { names, if_exists } => {
             let mut there = Vec::new();
@@ -3693,6 +3708,9 @@ pub(crate) fn execute_statement(
                         let mut feeds = crate::changefeed::on_drop(txn, &t, names, *cascade)?;
                         // A queue's dead letters go with it.
                         feeds.extend(crate::queue::on_drop(txn, &t, names)?);
+                        // Its continuous views (with CASCADE); a view
+                        // leaves its table's lists.
+                        feeds.extend(crate::matview::on_drop(txn, &t, names, *cascade)?);
                         if !feeds.is_empty() {
                             let drop = Statement::DropTable {
                                 names: feeds,
@@ -4875,6 +4893,8 @@ fn attach_partition(
         dml::backfill_index(txn, reg, &t, t.indexes.len() - 1)?;
     }
     t.partition_of = Some((parent.name.clone(), bound));
+    // Its writes change the table's continuous views (§M17 TS5).
+    t.aggregates = parent.aggregates.clone();
     catalog::update_table(txn, &t)?;
     for fk in parent.foreign_keys.clone() {
         crate::fk::validate_existing(&*txn, reg, &t, &fk)?;
@@ -4896,6 +4916,7 @@ fn detach_partition(txn: &mut dyn KvTxn, parent_name: &str, name: &str) -> Resul
         )));
     }
     t.partition_of = None;
+    t.aggregates.clear();
     catalog::update_table(txn, &t)
 }
 
@@ -5080,6 +5101,50 @@ fn create_partition(
     Ok(())
 }
 
+/// A query's columns as a new table's (`CREATE TABLE … AS`, a
+/// materialized view): their names (or those given) and types.
+pub(crate) fn query_columns(
+    txn: &dyn KvTxn,
+    reg: &Registry,
+    query: &crate::ast::Query,
+    columns: &[String],
+) -> Result<Vec<crate::ast::ColumnSpec>> {
+    let cols = Binder::new(txn, reg).checked().query(query)?.scope.cols;
+    if columns.len() > cols.len() {
+        return Err(Error::syntax("too many column names were specified"));
+    }
+    // A record is a query's value, not a column's.
+    if let Some((i, c)) = cols
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.ty == Some(DataType::Record))
+    {
+        return Err(Error::invalid_table_definition(format!(
+            "column \"{}\" has pseudo-type record",
+            columns.get(i).unwrap_or(&c.name)
+        )));
+    }
+    let specs: Vec<_> = cols
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| crate::ast::ColumnSpec {
+            name: columns.get(i).cloned().unwrap_or(c.name),
+            ty: crate::ast::SqlType::builtin(c.ty.unwrap_or(DataType::Text)),
+            max_len: None,
+            numeric: None,
+            not_null: false,
+            primary_key: false,
+            unique: false,
+            default: None,
+            check: None,
+            references: None,
+            generated: None,
+            auto: None,
+        })
+        .collect();
+    Ok(specs)
+}
+
 /// A value as a literal of SQL (a text quoted, as `FORGET` looks for it
 /// in the audit log).
 fn literal(v: &Value) -> String {
@@ -5236,6 +5301,8 @@ pub(crate) fn create_table(
         synced: false,
         every: None,
         retention: None,
+        materialized: None,
+        aggregates: Vec::new(),
         columns,
         primary_key: pk,
         indexes: Vec::new(),

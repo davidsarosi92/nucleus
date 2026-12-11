@@ -16689,6 +16689,32 @@ definitions replayed (`tests/definitions.rs`).  Not taken: making the
 partitions ahead (pg_partman's premake) — the first row of a bucket pays
 a DDL in its transaction; measured in TS7.
 
+**TS5 — materialized views and continuous aggregates ✅ (2026-12-11).**
+`CREATE / REFRESH / DROP MATERIALIZED VIEW`; `WITH (continuous[,
+realtime = false])` (table record version 36: `materialized`,
+`aggregates`).  Taken from TimescaleDB's documentation: the invalidation
+log (its hypertable invalidation log; here one log per view), refresh of
+the invalidated buckets only, real-time aggregation as the union of the
+materialized buckets and the unrefreshed ones computed live, retention
+leaving the aggregate's history.  Ours differs: (1) the log records the
+bucket, not a time range, once a statement, as an append that conflicts
+with nothing (a stream's append, §M16.5) — writers of one hour never
+conflict; (2) the real-time side is the changed buckets, not everything
+after a watermark, so an old hour written late costs that hour, not all
+after it; (3) a bucket is computed again whole, so any aggregate works
+(Timescale's older partial-state form is not needed); (4) the table read
+from the earliest changed bucket on, which prunes partitions.  Found on
+the way: plans kept by text (§M14.20) would have kept a real-time
+expansion with the buckets of the moment — a plan that read a real-time
+view is now planned each run.  Checked: `slt/100_time_series.slt` (nine
+modes); `tests/matview.rs` (4 writers × 80 statements on a table
+partitioned by day, a checker comparing the real-time view with its
+query in one snapshot and refreshing, row / column / LSM, 3 seeds; with
+the writes' noting switched off the test fails at once); definitions
+replayed.  Not taken: refresh windows (`start_offset`, `end_offset`) —
+the log says what changed; hierarchical continuous views (one over
+another) — the source must be a table.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,

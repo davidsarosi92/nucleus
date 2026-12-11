@@ -747,6 +747,12 @@ pub fn maintain_with(
                 if let Err(e) = nucleus_sql::partition::apply_retention(&kv, &registry, None, now) {
                     nucleus_platform::log!("nucleus-server: retention: {}", e.message);
                 }
+                // Continuous views' changed buckets computed (§M17 TS5).
+                if let Err(e) = nucleus_sql::datetime::with_now(now, &kv, || {
+                    nucleus_sql::matview::refresh_all(&kv, &registry)
+                }) {
+                    nucleus_platform::log!("nucleus-server: continuous views: {}", e.message);
+                }
                 // Streams' entries past their retention (§M16.5 S2).
                 if let Err(e) = nucleus_sql::stream::trim_all(&kv, now) {
                     nucleus_platform::log!("nucleus-server: stream retention: {}", e.message);

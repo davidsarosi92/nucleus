@@ -635,6 +635,8 @@ fn def_table(k: usize) -> Table {
         synced: false,
         every: None,
         retention: None,
+        materialized: None,
+        aggregates: Vec::new(),
         primary_key: Vec::new(),
         indexes: Vec::new(),
         checks: Vec::new(),

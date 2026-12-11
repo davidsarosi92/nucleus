@@ -1266,6 +1266,23 @@ impl<'a> Parser<'a> {
                 })
             }
             "create" => self.create(),
+            "refresh" => {
+                self.pos += 1;
+                self.expect_kw("materialized")?;
+                self.expect_kw("view")?;
+                // Our refresh never blocks reads: CONCURRENTLY is the way.
+                self.eat_kw("concurrently");
+                let name = self.relation()?;
+                if self.eat_kw("with") {
+                    if self.eat_kw("no") {
+                        return Err(Error::feature(
+                            "REFRESH MATERIALIZED VIEW … WITH NO DATA: drop its rows with DROP",
+                        ));
+                    }
+                    self.expect_kw("data")?;
+                }
+                Ok(Statement::RefreshMaterializedView { name })
+            }
             "drop" => self.drop(),
             "alter" => self.alter(),
             "insert" => self.insert(),
@@ -1615,6 +1632,34 @@ impl<'a> Parser<'a> {
                 None
             };
             return Ok(Statement::CreateBranch { name, from, as_of });
+        }
+        if self.eat_kws(&["materialized", "view"]) {
+            let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+            let name = self.relation()?;
+            let columns = if self.peek_op("(") {
+                self.ident_list()?
+            } else {
+                Vec::new()
+            };
+            let options = self.table_options()?;
+            self.expect_kw("as")?;
+            let (query, text) = self.text_of(|p| p.query())?;
+            let with_data = if self.eat_kw("with") {
+                let no = self.eat_kw("no");
+                self.expect_kw("data")?;
+                !no
+            } else {
+                true
+            };
+            return Ok(Statement::CreateMaterializedView {
+                name,
+                columns,
+                query: Box::new(query),
+                text,
+                options,
+                if_not_exists,
+                with_data,
+            });
         }
         let unique = self.eat_kw("unique");
         if self.eat_kw("index") {
@@ -2609,6 +2654,22 @@ impl<'a> Parser<'a> {
 
     fn drop(&mut self) -> Result<Statement> {
         self.expect_kw("drop")?;
+        if self.eat_kws(&["materialized", "view"]) {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let mut names = vec![self.relation()?];
+            while self.eat_op(",") {
+                names.push(self.relation()?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropMaterializedView {
+                names,
+                if_exists,
+                cascade,
+            });
+        }
         if self.eat_kw("stream") {
             let if_exists = self.eat_kws(&["if", "exists"]);
             let mut names = vec![self.relation()?];

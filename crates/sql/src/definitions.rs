@@ -187,11 +187,15 @@ enum Shape {
     Queue,
     /// A queue's dead letters: its `CREATE QUEUE` makes them.
     DeadLetters,
+    /// A materialized view (§M17 TS5).
+    Materialized,
 }
 
 fn shape(t: &Table) -> Shape {
     if t.partition_of.is_some() {
         Shape::Partition
+    } else if t.materialized.is_some() {
+        Shape::Materialized
     } else if t.memory.is_some() {
         Shape::Memory
     } else if t.chunks.is_some() {
@@ -227,7 +231,7 @@ fn made_column(t: &Table, c: usize) -> bool {
         Shape::Memory => c < MEMORY_COLUMNS,
         Shape::Chunks => crate::chunk_tables::derives(t, c),
         Shape::Collection => c < 2,
-        Shape::Stream | Shape::Queue | Shape::DeadLetters => true,
+        Shape::Stream | Shape::Queue | Shape::DeadLetters | Shape::Materialized => true,
     }
 }
 
@@ -605,6 +609,37 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
                 ident(&t.name),
                 parts.join(", "),
                 with(&options)
+            ),
+        );
+    }
+    // Materialized views, after the tables they read (in the order made:
+    // one may read another); computed as they are made.
+    for t in by_shape(Shape::Materialized) {
+        let Some(m) = &t.materialized else { continue };
+        let mut options = Vec::new();
+        if let Some(c) = &m.continuous {
+            options.push(("continuous".to_string(), "true".to_string()));
+            if !c.realtime {
+                options.push(("realtime".to_string(), "false".to_string()));
+            }
+        }
+        if t.storage != crate::storage::ROW {
+            options.push(("storage".to_string(), t.storage.clone()));
+        }
+        if t.engine != catalog::TableEngine::BTree {
+            options.push(("engine".to_string(), t.engine.name().to_string()));
+        }
+        let columns: Vec<String> = t.columns.iter().map(|c| ident(&c.name)).collect();
+        def(
+            "materialized view",
+            &t.name,
+            Some(&t.name),
+            format!(
+                "CREATE MATERIALIZED VIEW {} ({}){} AS {}",
+                ident(&t.name),
+                columns.join(", "),
+                with(&options),
+                m.query
             ),
         );
     }

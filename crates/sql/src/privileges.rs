@@ -965,7 +965,7 @@ pub fn authorize_ddl(
                 }
             }
         }
-        Statement::CreateTableAs { .. } => {
+        Statement::CreateTableAs { .. } | Statement::CreateMaterializedView { .. } => {
             // (The query's reads are checked as it binds.)
             c.require(txn, Kind::Schema, "public", CREATE, None)?;
         }
@@ -1024,6 +1024,7 @@ pub fn authorize_ddl(
         | Statement::SetStoragePolicy { table, .. }
         | Statement::SetExpiry { table, .. }
         | Statement::SetRetention { table, .. }
+        | Statement::RefreshMaterializedView { name: table }
         | Statement::SetSubject { table, .. }
         | Statement::AttachPartition { table, .. }
         | Statement::DetachPartition { table, .. }

@@ -150,6 +150,9 @@ pub struct Binder<'a> {
     /// (`recall`, [`crate::memory::recall_query`]), innermost last: its
     /// `$n` are they, bound where the call is.
     expansions: Vec<Vec<ast::Expr>>,
+    /// The real-time views being bound as their rows and their changed
+    /// buckets' (§M17 TS5): a reference to one inside is to its rows.
+    realtime: Vec<u32>,
 }
 
 /// A CTE visible to the query being bound.
@@ -453,6 +456,7 @@ impl<'a> Binder<'a> {
             last_origin: Default::default(),
             operator_origin: Default::default(),
             expansions: Vec::new(),
+            realtime: Vec::new(),
         }
     }
 
@@ -1517,6 +1521,30 @@ impl<'a> Binder<'a> {
                         crate::privileges::SELECT,
                         None,
                     ));
+                }
+                // A real-time continuous view: its rows, and its changed
+                // buckets computed from its table — as its owner reads.
+                if !self.realtime.contains(&table.id)
+                    && let Some(query) = crate::matview::realtime(self.txn, &table)?
+                {
+                    if sample.is_some() {
+                        return Err(not_a_table());
+                    }
+                    self.realtime.push(table.id);
+                    let checker = self.checker.take();
+                    let names: Vec<String> = if columns.is_empty() {
+                        table.columns.iter().map(|c| c.name.clone()).collect()
+                    } else {
+                        columns.clone()
+                    };
+                    let bound = self.table_ref(&TableRef::Subquery {
+                        query: Box::new(query),
+                        alias: qual.clone(),
+                        columns: names,
+                    });
+                    self.checker = checker;
+                    self.realtime.pop();
+                    return bound;
                 }
                 let mut scope = Scope {
                     cols: table

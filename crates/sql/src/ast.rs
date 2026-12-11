@@ -248,6 +248,38 @@ pub enum Statement {
         /// `WITH (…)`.
         options: Vec<(String, String)>,
     },
+    /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [(columns)] [WITH
+    /// (…)] AS query [WITH [NO] DATA]` (§M17 TS5).
+    CreateMaterializedView {
+        /// The view.
+        name: String,
+        /// Its columns' names (else the query's).
+        columns: Vec<String>,
+        /// The query.
+        query: Box<Query>,
+        /// The query as written.
+        text: String,
+        /// `WITH (continuous, realtime = …, storage = …)`.
+        options: Vec<(String, String)>,
+        /// `IF NOT EXISTS`.
+        if_not_exists: bool,
+        /// Not `WITH NO DATA`.
+        with_data: bool,
+    },
+    /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH DATA]`.
+    RefreshMaterializedView {
+        /// The view.
+        name: String,
+    },
+    /// `DROP MATERIALIZED VIEW [IF EXISTS] name, … [CASCADE | RESTRICT]`.
+    DropMaterializedView {
+        /// The views.
+        names: Vec<String>,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// `CASCADE`.
+        cascade: bool,
+    },
     /// `DROP CHANGEFEED [IF EXISTS] name, …`.
     DropChangefeed {
         /// The feeds.

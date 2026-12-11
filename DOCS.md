@@ -10224,6 +10224,81 @@ Partitions made as rows arrive and retention are §8.16's (`EVERY`,
 Tests: `crates/testkit/slt/100_time_series.slt` (both executors); the
 module's unit tests check the buckets against a walk from the origin.
 
+### 8.50 Materialized views and continuous aggregates (`matview`, §M17 TS5)
+
+A materialized view is a table holding its query's rows, computed when
+it is made and again at `REFRESH`; a continuous one is a `time_bucket`
+aggregate of one table that its table's writes keep current.
+
+```sql
+CREATE MATERIALIZED VIEW hourly WITH (continuous) AS
+  SELECT time_bucket(interval '1 hour', at) AS hour, device, avg(temp), count(*)
+  FROM readings GROUP BY hour, device;
+SELECT * FROM hourly WHERE hour >= now() - interval '1 day';  -- current
+REFRESH MATERIALIZED VIEW hourly;                              -- the changed hours
+```
+
+- **Made:** `CREATE MATERIALIZED VIEW [IF NOT EXISTS] v [(columns)]
+  [WITH (…)] AS query [WITH [NO] DATA]`, as `CREATE TABLE … AS` makes a
+  table (`Table::materialized` keeps the query as written), owned by its
+  maker; `WITH NO DATA` leaves it empty until refreshed.  Its rows are
+  its query's: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` and `COPY` into
+  it are refused (`42809`).  An index on it is a table's.  `DROP
+  MATERIALIZED VIEW v [CASCADE]` (`DROP TABLE` drops one too);
+  `nc_catalog.definitions` gives it after the tables it reads, and a
+  replay computes it.
+- **Refreshed:** `REFRESH MATERIALIZED VIEW [CONCURRENTLY] v` (its
+  owner's) deletes its rows and writes the query's, in one transaction:
+  readers see the old rows or the new, never none, so `CONCURRENTLY`
+  changes nothing.
+- **Continuous:** `WITH (continuous)` (also TimescaleDB's
+  `timescaledb.continuous`) takes a query of one table or partitioned
+  table — no join, `WITH`, `DISTINCT`, window, grouping sets, `ORDER BY`
+  or `LIMIT` — whose select list has `time_bucket(width, column [,
+  origin | offset])`, the width constant, that its `GROUP BY` has
+  (written again, by name or by position); other `0A000`.  Its maker
+  owns the table: the table's writes do the view's work.
+  - The table and each of its partitions list the view
+    (`Table::aggregates`: its id, the time column, the width).  Every
+    write of a row — insert, update (the old row's bucket and the
+    new's), delete, `TRUNCATE`, a `COPY` — notes the row's bucket in the
+    view's log once a statement (`matview::wrap`, around the storage the
+    writer uses, beside changefeeds' wrapping): an append under the
+    view's prefix (`CHANGED_INDEX`), which conflicts with nothing, so
+    writers of the same hour do not wait on one another.  A partition
+    made later, attached or made as time goes on (§8.16) lists the views
+    too.  Dropping partitions (retention) changes no bucket: the view
+    keeps the hours whose rows are gone, as TimescaleDB's do.
+  - `REFRESH` reads the log, deletes the view's rows of those buckets,
+    writes the query's rows of them — the table read from the earliest
+    on (`at >= first bucket`: its partitions pruned, its index used),
+    the query's buckets filtered to those — and deletes the entries it
+    read.  An entry a writer appends meanwhile is another key: the next
+    refresh has it.  The whole bucket is computed again, so any
+    aggregate is right (no partial states to combine).
+  - The server's maintenance thread refreshes every continuous view
+    with entries each round.
+  - **Real time** (the default; `realtime = false` or
+    `timescaledb.materialized_only = true` turns it off): a read of the
+    view binds to its rows of the buckets not in the log `UNION ALL` the
+    query's rows of those in it, in the reader's snapshot — the query's
+    answer, however long since a refresh.  The log is read as the
+    statement binds, so a plan that read a real-time view is not kept
+    for the next run (`Planned::once`).  The reader needs `SELECT` on
+    the view; the table is read as the view's owner reads it.
+  - Dropping the table is refused while a view reads it (`2BP01`); with
+    `CASCADE` the views go first.
+
+Tests: `slt/100_time_series.slt` (refresh, refusals, real-time reads
+after inserts, deletes and updates moving rows between buckets,
+materialized only, the query forms refused, drops),
+`crates/sql/tests/matview.rs` (four writers inserting, updating, moving
+and deleting rows of a table partitioned by day while a reader checks,
+in one snapshot, that the real-time view is its query and refreshes
+both views — row, column and LSM storage, three seeds each; refreshed,
+the materialized-only view is its query), `tests/definitions.rs`
+(replayed).
+
 ## 9. Server (`nucleus-server`)
 
 ```

@@ -389,3 +389,174 @@ DROP TABLE ev
 
 statement ok
 DROP TABLE ev2
+
+# Materialized views (§M17 TS5)
+statement ok
+CREATE TABLE sales (region TEXT, amount INT)
+
+statement ok
+INSERT INTO sales VALUES ('n', 10), ('s', 5), ('n', 7)
+
+statement ok
+CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total FROM sales GROUP BY region
+
+query TI
+SELECT * FROM by_region ORDER BY region
+----
+n 17
+s 5
+
+statement ok
+INSERT INTO sales VALUES ('s', 1)
+
+query I
+SELECT total FROM by_region WHERE region = 's'
+----
+5
+
+statement ok
+REFRESH MATERIALIZED VIEW by_region
+
+query I
+SELECT total FROM by_region WHERE region = 's'
+----
+6
+
+statement error 42809
+INSERT INTO by_region VALUES ('x', 1)
+
+statement error 42809
+DELETE FROM by_region
+
+statement error 42809
+REFRESH MATERIALIZED VIEW sales
+
+statement error 42809
+DROP MATERIALIZED VIEW sales
+
+statement ok
+CREATE MATERIALIZED VIEW later (r, n) AS SELECT region, count(*) FROM sales GROUP BY region WITH NO DATA
+
+query I
+SELECT count(*) FROM later
+----
+0
+
+statement ok
+REFRESH MATERIALIZED VIEW CONCURRENTLY later
+
+query TI
+SELECT r, n FROM later ORDER BY r
+----
+n 2
+s 2
+
+statement ok
+DROP MATERIALIZED VIEW later, by_region
+
+statement ok
+DROP TABLE sales
+
+# Continuous: buckets changed computed again; reads real-time
+statement ok
+CREATE TABLE readings (at TIMESTAMP NOT NULL, dev INT, temp FLOAT) PARTITION BY RANGE (at) EVERY (interval '1 day')
+
+statement ok
+INSERT INTO readings VALUES ('2026-12-10 09:10', 1, 20), ('2026-12-10 09:50', 1, 22), ('2026-12-10 10:05', 1, 30), ('2026-12-10 09:30', 2, 10)
+
+statement ok
+CREATE MATERIALIZED VIEW hourly WITH (continuous) AS SELECT time_bucket(interval '1 hour', at) AS hour, dev, avg(temp) AS mean, count(*) AS n FROM readings GROUP BY hour, dev
+
+query TIRI
+SELECT * FROM hourly ORDER BY hour, dev
+----
+2026-12-10 09:00:00 1 21.000 2
+2026-12-10 09:00:00 2 10.000 1
+2026-12-10 10:00:00 1 30.000 1
+
+# A write: its bucket read from the table until refreshed
+statement ok
+INSERT INTO readings VALUES ('2026-12-10 10:45', 1, 40), ('2026-12-11 00:15', 3, 5)
+
+query TIRI
+SELECT * FROM hourly ORDER BY hour, dev
+----
+2026-12-10 09:00:00 1 21.000 2
+2026-12-10 09:00:00 2 10.000 1
+2026-12-10 10:00:00 1 35.000 2
+2026-12-11 00:00:00 3 5.000 1
+
+statement ok
+DELETE FROM readings WHERE dev = 2
+
+statement ok
+UPDATE readings SET at = '2026-12-10 11:00' WHERE temp = 30
+
+query TIRI
+SELECT * FROM hourly ORDER BY hour, dev
+----
+2026-12-10 09:00:00 1 21.000 2
+2026-12-10 10:00:00 1 40.000 1
+2026-12-10 11:00:00 1 30.000 1
+2026-12-11 00:00:00 3 5.000 1
+
+statement ok
+REFRESH MATERIALIZED VIEW hourly
+
+query I
+SELECT count(*) FROM nc_catalog.tables WHERE name = 'hourly'
+----
+1
+
+query TIRI
+SELECT * FROM hourly ORDER BY hour, dev
+----
+2026-12-10 09:00:00 1 21.000 2
+2026-12-10 10:00:00 1 40.000 1
+2026-12-10 11:00:00 1 30.000 1
+2026-12-11 00:00:00 3 5.000 1
+
+# Materialized only: the rows as of the last refresh
+statement ok
+CREATE MATERIALIZED VIEW daily WITH (continuous, realtime = false) AS SELECT time_bucket(interval '1 day', at) AS day, max(temp) AS top FROM readings GROUP BY 1
+
+statement ok
+INSERT INTO readings VALUES ('2026-12-11 08:00', 3, 50)
+
+query TR
+SELECT * FROM daily ORDER BY day
+----
+2026-12-10 00:00:00 40.000
+2026-12-11 00:00:00 5.000
+
+statement ok
+REFRESH MATERIALIZED VIEW daily
+
+query TR
+SELECT * FROM daily ORDER BY day
+----
+2026-12-10 00:00:00 40.000
+2026-12-11 00:00:00 50.000
+
+statement error 0A000
+CREATE MATERIALIZED VIEW bad WITH (continuous) AS SELECT dev, count(*) FROM readings GROUP BY dev
+
+statement error 0A000
+CREATE MATERIALIZED VIEW bad WITH (continuous) AS SELECT time_bucket(interval '1 hour', at) AS h, count(*) FROM readings GROUP BY h ORDER BY h
+
+statement error 0A000
+CREATE MATERIALIZED VIEW bad WITH (continuous) AS SELECT time_bucket(interval '1 hour', at) AS h, count(*) FROM readings GROUP BY h WITH NO DATA
+
+statement error 2BP01
+DROP TABLE readings
+
+statement ok
+DROP MATERIALIZED VIEW hourly
+
+statement ok
+DROP TABLE readings CASCADE
+
+query I
+SELECT count(*) FROM nc_catalog.tables WHERE name IN ('daily', 'hourly', 'readings')
+----
+0

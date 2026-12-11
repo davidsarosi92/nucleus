@@ -112,8 +112,10 @@ pub const INDEX_PREFIX_LEN: usize = 1 + 4 + 4;
 /// sync rule ([`Table::sync_conflict`]) and whether a device's writes
 /// are sent ([`Table::synced`]); version 35 the width of a table's
 /// partitions made as rows arrive ([`Table::every`]) and its retention
-/// ([`Table::retention`]); older versions still read.
-const TABLE_VERSION: u8 = 35;
+/// ([`Table::retention`]); version 36 a materialized view's query
+/// ([`Table::materialized`]) and the continuous ones a table's writes
+/// keep current ([`Table::aggregates`]); older versions still read.
+const TABLE_VERSION: u8 = 36;
 
 /// The version of the keyspace layout above (PLAN.md principle 6).
 pub const KEYSPACE_VERSION: u16 = 1;
@@ -584,6 +586,47 @@ pub struct Table {
     /// are dropped by the maintenance thread (§M17 TS4,
     /// [`crate::partition::apply_retention`]).
     pub retention: Option<crate::datetime::Interval>,
+    /// A materialized view: the table of its query's rows (§M17 TS5,
+    /// [`crate::matview`]).
+    pub materialized: Option<Materialized>,
+    /// The continuous materialized views of this table (a partition: of
+    /// its table): each write records the buckets it changed for them
+    /// (§M17 TS5).
+    pub aggregates: Vec<Watched>,
+}
+
+/// A materialized view's definition ([`Table::materialized`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Materialized {
+    /// Its query, as written.
+    pub query: String,
+    /// Kept current as its source changes, by bucket.
+    pub continuous: Option<Continuous>,
+}
+
+/// A continuous materialized view: a `time_bucket` aggregate of one table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Continuous {
+    /// The table aggregated.
+    pub source: String,
+    /// The view's column holding the bucket.
+    pub bucket: usize,
+    /// Reads answer the buckets changed since the last refresh from the
+    /// source (`realtime`, the default).
+    pub realtime: bool,
+}
+
+/// A continuous view as its source's writes see it ([`Table::aggregates`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Watched {
+    /// The view's table id (its changed buckets are kept under it).
+    pub view: u32,
+    /// The source's time column.
+    pub time: usize,
+    /// The buckets' width.
+    pub width: Value,
+    /// `time_bucket`'s third argument, if given (an origin or an offset).
+    pub third: Option<Value>,
 }
 
 /// The engine holding a table's keys — its rows and its indexes (PLAN.md
@@ -1061,6 +1104,14 @@ impl Table {
             .chain(&self.building)
             .map(|i| i.id)
             .chain(self.dropped.iter().copied())
+            // A continuous view's changed buckets (§M17 TS5).
+            .chain(
+                self.materialized
+                    .as_ref()
+                    .and_then(|m| m.continuous.as_ref())
+                    .into_iter()
+                    .flat_map(|_| [crate::matview::CHANGED_INDEX, crate::matview::CHANGED_HEAD]),
+            )
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -1349,6 +1400,33 @@ impl Table {
             None => w.u8(0),
             Some(i) => w.u8(1).value(&Value::Interval(*i)),
         };
+        match &self.materialized {
+            None => {
+                w.u8(0);
+            }
+            Some(m) => {
+                w.u8(1).str(&m.query);
+                match &m.continuous {
+                    None => {
+                        w.u8(0);
+                    }
+                    Some(c) => {
+                        w.u8(1)
+                            .str(&c.source)
+                            .u32(c.bucket as u32)
+                            .u8(u8::from(c.realtime));
+                    }
+                }
+            }
+        }
+        w.u32(self.aggregates.len() as u32);
+        for a in &self.aggregates {
+            w.u32(a.view).u32(a.time as u32).value(&a.width);
+            match &a.third {
+                None => w.u8(0),
+                Some(v) => w.u8(1).value(v),
+            };
+        }
         w.0
     }
 
@@ -1733,6 +1811,34 @@ impl Table {
                 retention = Some(i);
             }
         }
+        let (mut materialized, mut aggregates) = (None, Vec::new());
+        if version >= 36 {
+            if r.u8()? == 1 {
+                let query = r.str()?;
+                let continuous = if r.u8()? == 1 {
+                    Some(Continuous {
+                        source: r.str()?,
+                        bucket: r.u32()? as usize,
+                        realtime: r.u8()? == 1,
+                    })
+                } else {
+                    None
+                };
+                materialized = Some(Materialized { query, continuous });
+            }
+            for _ in 0..r.u32()? {
+                let view = r.u32()?;
+                let time = r.u32()? as usize;
+                let width = r.value()?;
+                let third = if r.u8()? == 1 { Some(r.value()?) } else { None };
+                aggregates.push(Watched {
+                    view,
+                    time,
+                    width,
+                    third,
+                });
+            }
+        }
         let building = if version >= 24 {
             let n = building_n;
             if n > indexes.len() {
@@ -1784,6 +1890,8 @@ impl Table {
             synced,
             every,
             retention,
+            materialized,
+            aggregates,
         })
     }
 
@@ -2689,6 +2797,24 @@ mod tests {
                 days: 0,
                 micros: 0,
             }),
+            materialized: Some(Materialized {
+                query: "SELECT 1".into(),
+                continuous: Some(Continuous {
+                    source: "events".into(),
+                    bucket: 0,
+                    realtime: true,
+                }),
+            }),
+            aggregates: vec![Watched {
+                view: 9,
+                time: 2,
+                width: Value::Interval(crate::datetime::Interval {
+                    months: 0,
+                    days: 0,
+                    micros: 3_600_000_000,
+                }),
+                third: Some(Value::Timestamp(30)),
+            }],
             columns: vec![
                 Column {
                     name: "id".into(),

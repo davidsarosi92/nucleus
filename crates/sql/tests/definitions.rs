@@ -122,6 +122,10 @@ CREATE TABLE metrics (at timestamp NOT NULL, v float) PARTITION BY RANGE (at) EV
 CREATE TABLE metrics_p20261211 PARTITION OF metrics FOR VALUES FROM ('2026-12-11') TO ('2026-12-12');
 ALTER TABLE metrics SET RETENTION (interval '90 days');
 CREATE TABLE counters (n bigint NOT NULL) PARTITION BY RANGE (n) EVERY 1000;
+CREATE MATERIALIZED VIEW metrics_hourly WITH (continuous) AS SELECT time_bucket(interval '1 hour', at) AS hour, avg(v) AS mean FROM metrics GROUP BY hour;
+CREATE MATERIALIZED VIEW metrics_daily (day, top) WITH (continuous, realtime = false) AS SELECT time_bucket(interval '1 day', at), max(v) FROM metrics GROUP BY 1;
+CREATE MATERIALIZED VIEW top_counters AS SELECT max(n) AS top FROM counters;
+CREATE INDEX metrics_hourly_hour ON metrics_hourly (hour);
 CREATE TABLE tenants (tenant text NOT NULL, id int NOT NULL, PRIMARY KEY (tenant, id)) PARTITION BY LIST (tenant);
 CREATE TABLE tenants_a PARTITION OF tenants FOR VALUES IN ('a', 'b');
 CREATE TABLE facts (id int PRIMARY KEY, x float, y float) WITH (storage = column);

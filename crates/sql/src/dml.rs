@@ -983,7 +983,10 @@ impl Writer {
             )?,
         };
         let keys = Arc::clone(&parts.keys);
-        let storage = crate::changefeed::wrap(&table, crate::storage::of(&table)?);
+        let storage = crate::matview::wrap(
+            &table,
+            crate::changefeed::wrap(&table, crate::storage::of(&table)?),
+        );
         catalog::validate_table(txn, &table.name)?;
         let chunked = if table.referenced_by.is_empty() {
             Vec::new()
@@ -1713,6 +1716,7 @@ pub fn insert(
 ) -> Result<Written> {
     let t = catalog::table(&*txn, table)?;
     crate::chunk_tables::refuse(&t, "insert into")?;
+    crate::matview::refuse(&t, "insert into")?;
     let targets = if crate::stream::is_stream(&t) {
         // Without a column list, a stream's own columns (seq, time) are
         // left to the commit.
@@ -2352,6 +2356,7 @@ pub fn update(
     given: &[GivenCte],
 ) -> Result<Written> {
     let t = catalog::table(&*txn, table)?;
+    crate::matview::refuse(&t, "update")?;
     for (name, _) in assignments {
         if let Some(c) = t.column(name)
             && crate::chunk_tables::derives(&t, c)
@@ -2817,7 +2822,7 @@ pub fn delete_rows(
         (None, Some(b)) => IndexKeys::new(&*txn, reg, b)?,
         (None, None) => IndexKeys::new(&*txn, reg, t)?,
     };
-    let storage = crate::changefeed::wrap(t, crate::storage::of(t)?);
+    let storage = crate::matview::wrap(t, crate::changefeed::wrap(t, crate::storage::of(t)?));
     catalog::validate_table(&*txn, &t.name)?;
     let embedded: Vec<usize> = crate::embedding::columns_of(t).collect();
     // A column's type being changed: the rows with their hidden values,
@@ -2878,6 +2883,7 @@ pub fn delete(
 ) -> Result<Written> {
     let t = catalog::table(&*txn, table)?;
     crate::chunk_tables::refuse(&t, "delete from")?;
+    crate::matview::refuse(&t, "delete from")?;
     let rows = {
         let ro: &dyn KvTxn = &*txn;
         let mut binder = Binder::new(ro, reg).checked();
@@ -3001,6 +3007,7 @@ fn deletes_by_key(txn: &dyn KvTxn, t: &Table) -> Result<bool> {
         || !t.building.is_empty()
         || !t.referenced_by.is_empty()
         || !t.changefeeds.is_empty()
+        || !t.aggregates.is_empty()
         || crate::sync::follows_writes(t)
         || crate::embedding::columns_of(t).next().is_some()
     {

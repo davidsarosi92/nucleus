@@ -86,6 +86,7 @@ pub mod laws;
 pub mod lexer;
 pub mod lint;
 pub mod live;
+pub mod matview;
 pub mod memory;
 pub mod metrics;
 pub mod migrations;

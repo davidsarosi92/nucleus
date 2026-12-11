@@ -255,6 +255,7 @@ checked against.
 - **TimescaleDB's `time_bucket_gapfill`, `locf` and `interpolate`** — gap filling's forms and meanings (the range from the `WHERE`, `NULL` aggregates in a filled row, an own row's `NULL` kept), from its documentation. §M17 TS2.
 - **DuckDB's `ASOF JOIN` (its syntax, its four comparisons, `USING`'s last column as the time); kdb+'s `aj`** — the as-of join's form and meaning, from their documentation. §M17 TS3.
 - **Oracle's interval partitioning (`INTERVAL (…)`); TimescaleDB's hypertable chunks and retention policies** — partitions made for each bucket a row arrives in, and old ones dropped whole, from their documentation. §M17 TS4.
+- **TimescaleDB's continuous aggregates** — the invalidation log, refreshing the invalidated buckets only, real-time aggregation (materialized buckets united with the rest computed live), from its documentation; **PostgreSQL's materialized views** — the statements' forms. §M17 TS5.
 - **SQL:2011's null treatment (`IGNORE NULLS`), as Oracle, DuckDB and Snowflake take it** — the value window functions counting only rows with a value. §M17 TS1.
 
 ## Embeddings and ML kernels (§M14.22)
