@@ -741,6 +741,20 @@ impl Tables {
         Ok(true)
     }
 
+    /// [`BTree::seek_few`] where no route is; false where there are
+    /// (`each` not called): a caller reads a range.
+    pub fn seek_few(
+        &self,
+        key: &[u8],
+        buf: &mut Vec<u8>,
+        each: &mut dyn FnMut(&[u8], Option<&[u8]>) -> Result<bool>,
+    ) -> Result<bool> {
+        if !self.routes.is_empty() {
+            return Ok(false);
+        }
+        self.tree.seek_few(key, buf, each)
+    }
+
     /// The entries with keys in `(start, end)`, ascending.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Scan<'_>> {
         if self.routes.is_empty() {

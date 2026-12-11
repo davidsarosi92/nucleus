@@ -4098,6 +4098,134 @@ impl Transaction {
         }
     }
 
+    /// The entries of `[start, end)` into `out` (emptied first) as
+    /// [`scan`](Self::scan) reads them, by one descent of the store's tree
+    /// and the entries of the leaf it ends in read in place
+    /// ([`Tables::seek_few`]), `max` at most: true where that is all of
+    /// them.  False where it is not, or where they cannot be read so:
+    /// `out` then holds the first of them — perhaps none — and the caller
+    /// scans on past the last (from `start` where there is none).  Not
+    /// read so: past `max`, past that leaf, past many versions too new to
+    /// pass over, a value kept out of its cell; nor at all where this
+    /// transaction's own writes or a side area (a committed transaction's
+    /// writes not yet resolved) lie in the range, or where its reads are
+    /// recorded (serializable).  A scan without its buffers, its refills
+    /// and its cursor (gh #20: an index nested loop's lookup reads a range
+    /// of one or two entries, and a scan's making and filling were a third
+    /// of it).
+    pub fn scan_few(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max: usize,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<bool> {
+        /// Versions too new passed over before the range is left to a
+        /// scan.
+        const PASS: usize = 64;
+        out.clear();
+        if self.isolation == Isolation::Serializable || self.spilled.is_some() || start >= end {
+            return Ok(false);
+        }
+        let range = (Bound::Included(start), Bound::Excluded(end));
+        if self.writes.range(range.0, range.1).next().is_some() {
+            return Ok(false);
+        }
+        self.flush_unlogged()?;
+        if self
+            .engine
+            .unresolved_over(range.0, range.1)
+            .iter()
+            .any(|&(_, ts)| ts <= self.start)
+        {
+            return Ok(false);
+        }
+        thread_local! {
+            static BUFS: std::cell::RefCell<[Vec<u8>; 4]> = const {
+                std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()])
+            };
+        }
+        BUFS.with(|bufs| {
+            let mut fresh = Default::default();
+            let mut held = bufs.try_borrow_mut();
+            let [seek, stop, key, prev] = match held.as_deref_mut() {
+                Ok(b) => b,
+                Err(_) => &mut fresh,
+            };
+            seek.clear();
+            mvcc::escape_onto(start, seek);
+            seek.extend_from_slice(&[0, 0]);
+            stop.clear();
+            mvcc::escape_onto(end, stop);
+            stop.extend_from_slice(&[0, 0]);
+            // The reserved area (side areas, the store's own keys) lies
+            // between some user keys: a range reaching into it is scanned.
+            if !(seek.as_slice() >= &RESERVED_END[..] || stop.as_slice() <= &SIDE[..]) {
+                return Ok(false);
+            }
+            prev.clear();
+            let (mut taken, mut passed, mut settled) = (false, 0, true);
+            let mut failed = None;
+            let tree = self.engine.store.read()?;
+            let mut each = |k: &[u8], value: Option<&[u8]>| -> nucleus_storage::Result<bool> {
+                if k >= stop.as_slice() {
+                    return Ok(false); // the range's end
+                }
+                let n = k.len();
+                if n < 10 || k[n - 10] != 0 || k[n - 9] != 0 {
+                    failed = Some(Error::Corrupt("undecodable version key"));
+                    return Ok(false);
+                }
+                let ts = u64::MAX - u64::from_be_bytes(k[n - 8..].try_into().expect("eight bytes"));
+                let escaped = &k[..n - 10];
+                if !same_from_end(prev, escaped) {
+                    taken = false;
+                    prev.clear();
+                    prev.extend_from_slice(escaped);
+                }
+                if taken {
+                    return Ok(true); // an older version of a key taken
+                }
+                if ts > self.start {
+                    // Too new: another's intent, a later commit.
+                    passed += 1;
+                    settled = passed < PASS;
+                    return Ok(settled);
+                }
+                let Some(stored) = value else {
+                    settled = false; // a value not in its cell
+                    return Ok(false);
+                };
+                let Some(value) = decode_value(stored) else {
+                    failed = Some(Error::Corrupt("bad version value"));
+                    return Ok(false);
+                };
+                taken = true;
+                if let Some(v) = value {
+                    if out.len() == max {
+                        settled = false;
+                        return Ok(false);
+                    }
+                    let mut user = Vec::with_capacity(escaped.len());
+                    if mvcc::unescape_onto(escaped, &mut user).is_none() {
+                        failed = Some(Error::Corrupt("undecodable escaped key"));
+                        return Ok(false);
+                    }
+                    out.push((user, v.to_vec()));
+                }
+                Ok(true)
+            };
+            let stopped = tree.seek_few(seek, key, &mut each)?;
+            if let Some(e) = failed {
+                out.clear();
+                return Err(e);
+            }
+            // Not all: what was read is the range's start, the rest the
+            // caller's to scan.
+            Ok(stopped && settled)
+        })
+    }
+
     /// [`scan`](Self::scan), validated as [`get_validated`](Self::get_validated):
     /// the commit fails if a later commit wrote inside the part of the range
     /// that was consumed.

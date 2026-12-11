@@ -2418,8 +2418,8 @@ fn a_primary_killed_under_synchronous_load_loses_no_answered_commit() {
     let mut members: Vec<Option<Kill>> = (0..3).map(|i| Some(start(i))).collect();
     let health = |i: usize, path: &str| {
         let addr = at(3 + i);
-        std::net::TcpStream::connect(&addr).is_ok()
-            && http_get(&addr, path, None).0 == "HTTP/1.1 200 OK"
+        // (A member killed or starting may reset the connection.)
+        try_http_get(&addr, path).is_some_and(|(status, _)| status == "HTTP/1.1 200 OK")
     };
     let until = |what: &str, f: &dyn Fn() -> bool| {
         let started = std::time::Instant::now();

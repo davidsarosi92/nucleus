@@ -828,6 +828,18 @@ pub trait KvRead: Sync {
         }
         Ok(())
     }
+    /// [`KvTxn::scan_few`].  By default false.
+    fn scan_few(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max: usize,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<bool> {
+        let _ = (start, end, max);
+        out.clear();
+        Ok(false)
+    }
     /// [`KvTxn::scan_many`].  By default a [`scan`](Self::scan) each.
     fn scan_many(
         &self,
@@ -910,6 +922,16 @@ impl KvRead for Locked<'_> {
         self.lock().scan_many(spans, out)
     }
 
+    fn scan_few(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max: usize,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<bool> {
+        self.lock().scan_few(start, end, max, out)
+    }
+
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let all: Vec<_> = self.lock().scan(start, end)?.collect();
         Ok(Box::new(all.into_iter()))
@@ -981,6 +1003,25 @@ pub trait KvTxn: Send {
     ) -> Result<Option<KvIter<'a>>> {
         let _ = (start, end);
         Ok(None)
+    }
+
+    /// The pairs of `[start, end)` into `out` (emptied first), `max` at
+    /// most, read at once where this store can, cheaper than a
+    /// [`scan`](Self::scan): true where that is all of them.  False where
+    /// not: `out` holds the first of them — perhaps none — and the caller
+    /// scans on past the last (gh #20: an index nested loop's lookup
+    /// reads a range of one or two entries).  By default false, none
+    /// read.
+    fn scan_few(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max: usize,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<bool> {
+        let _ = (start, end, max);
+        out.clear();
+        Ok(false)
     }
 
     /// The pairs of each of `spans` (`[start, end)`), ascending, into
@@ -2063,6 +2104,16 @@ impl KvRead for LocalTxn {
         Ok(self.0.get_many(keys, out)?)
     }
 
+    fn scan_few(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max: usize,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<bool> {
+        Ok(self.0.scan_few(start, end, max, out)?)
+    }
+
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {
         KvTxn::scan(self, start, end)
     }
@@ -2108,6 +2159,16 @@ impl KvTxn for LocalTxn {
 
     fn get_many(&self, keys: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<()> {
         Ok(self.0.get_many(keys, out)?)
+    }
+
+    fn scan_few(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max: usize,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<bool> {
+        Ok(self.0.scan_few(start, end, max, out)?)
     }
 
     fn scan<'a>(&'a self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<KvIter<'a>> {

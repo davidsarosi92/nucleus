@@ -666,6 +666,67 @@ impl BTree {
         }
     }
 
+    /// The entries from the first at or after `key` on, each handed to
+    /// `each` — its key (read into `buf`), its value where it lies in its
+    /// cell as stored (`None` where not: compressed, or in overflow pages)
+    /// — until `each` says stop (false): true then; false where the leaf
+    /// `key`'s descent ends in ran out first (a caller then reads a
+    /// range).  A short range read as [`seek_one`](Self::seek_one) reads
+    /// a key: a descent without a cursor, nothing allocated once `buf`
+    /// has grown (gh #20: an index nested loop's lookup is a range of one
+    /// or two entries).  `each` runs with the leaf latched: it reads
+    /// nothing else from the tree.
+    pub fn seek_few(
+        &self,
+        key: &[u8],
+        buf: &mut Vec<u8>,
+        each: &mut dyn FnMut(&[u8], Option<&[u8]>) -> Result<bool>,
+    ) -> Result<bool> {
+        let mut id = self.root;
+        loop {
+            let corrupt = |reason| Error::Corrupt { page: id, reason };
+            let step = |page: &Page| -> Result<Option<PageId>> {
+                let v = View::new(page).map_err(corrupt)?;
+                if v.is_leaf() {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    v.child(v.child_index(key).map_err(corrupt)?)
+                        .map_err(corrupt)?,
+                ))
+            };
+            if let Some(Some(child)) = self.pool.read_copy(id, step).transpose()? {
+                id = child;
+                continue;
+            }
+            let r = self.pool.fetch(id)?;
+            let page = r.read();
+            let v = View::new(&page).map_err(corrupt)?;
+            if !v.is_leaf() {
+                let child = v
+                    .child(v.child_index(key).map_err(corrupt)?)
+                    .map_err(corrupt)?;
+                if id == self.root {
+                    self.pool.remember(&r, &page);
+                }
+                id = child;
+                continue;
+            }
+            for i in v.search(key, false).map_err(corrupt)?..v.len() {
+                buf.clear();
+                v.key(i).map_err(corrupt)?.append_to(buf);
+                let value = match v.value(i).map_err(corrupt)? {
+                    ValRef::Inline(b) => Some(b),
+                    _ => None,
+                };
+                if !each(buf, value)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+    }
+
     /// Up to `parts - 1` keys inside `(start, end)` (`end` `None`: no
     /// upper bound) that cut the range into parts of about as many leaves
     /// each — none smaller than `min_leaves` leaves; ascending.  Read from

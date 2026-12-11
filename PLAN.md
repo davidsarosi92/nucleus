@@ -21978,3 +21978,27 @@ fails part-way left recoverable.
   `cluster_nodes` prints the watcher's directory while a lost node's
   replicas are not replaced (gh #46).  Idea taken: CockroachDB's
   `txnwait.Queue` (its documentation).
+- **2026-12-11** — **gh #20**, the light read of a short range (the
+  issue's first direction): a lookup by a secondary index reads its
+  range by one descent of the store's tree, the entries of the leaf it
+  ends in handed over in place under the leaf's latch
+  (`BTree::seek_few`, `Tables::seek_few`), each user key's newest
+  version at the snapshot taken as a scan takes it
+  (`Transaction::scan_few`, `KvTxn::scan_few`; `exec::scan_range_where`,
+  64 entries at most).  No `Scan`, no cursor, no refill.  Where it cannot
+  give the whole range — past 64 entries or the leaf, past 64 versions
+  too new, a value out of its cell — what it read is the range's start
+  and a scan reads on past its last key; not at all where the
+  transaction's own writes, a committed side area not yet resolved, or
+  serializable reads are in the way.  A first version that gave nothing
+  where the range went past 16 entries cost a lookup of 30 entries 15 %
+  (6.15 → 7.05 ms) and was changed so.  Measured, release, alternating
+  against the same commit without it, best of 11–15: `probe JOIN big ON
+  b.g = p.h` (20,000 lookups of one entry) one worker 29.8–31.2 → 24.0–
+  25.3 ms, ten 10.0–10.3 → 9.1–9.3 ms; 500 lookups of 8 entries 1.90 →
+  1.69 ms, of 30 entries 6.15 → 5.06 ms; a sequential scan unchanged.
+  PostgreSQL 18 (Homebrew, same machine, `VACUUM ANALYZE`, forced index
+  nested loop): 23.9–24.6 ms — even.  Tests: `txn/tests/scan_few.rs`
+  (whatever the transaction writes, others commit, hold or spill, and
+  whichever snapshot reads, what it gives plus the scan past it is the
+  scan's; a mutant passing versions too new fails it).

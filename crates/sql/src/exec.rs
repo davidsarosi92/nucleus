@@ -1926,6 +1926,10 @@ fn scan_range_back<'a>(
     })))
 }
 
+/// The most entries of a secondary index's range read at once
+/// ([`nucleus_kv::KvTxn::scan_few`]); the rest scanned.
+const FEW_ENTRIES: usize = 64;
+
 /// [`scan_some`]'s rows of the key range `[start, end)` of the primary
 /// index (`index` `None`) or a secondary one.
 fn scan_range<'a>(
@@ -1969,8 +1973,22 @@ fn scan_range_where<'a>(
     }
     // A secondary index: its entries hold the rows' primary key suffixes.
     let end_bound = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-    let entries = if ctx.validated {
+    let entries: nucleus_kv::KvIter<'a> = if ctx.validated {
         ctx.txn.scan_validated(Bound::Included(&start), end_bound)?
+    } else if let Some(e) = end.as_deref() {
+        // A short range (a lookup's: one value's entries) read at once
+        // where the store can (gh #20); what it did not read, scanned.
+        let mut few = Vec::new();
+        if ctx.txn.scan_few(&start, e, FEW_ENTRIES, &mut few)? {
+            Box::new(few.into_iter().map(Ok))
+        } else {
+            let from = match few.last() {
+                Some((k, _)) => Bound::Excluded(k.as_slice()),
+                None => Bound::Included(start.as_slice()),
+            };
+            let rest = ctx.txn.scan(from, end_bound)?;
+            Box::new(few.into_iter().map(Ok).chain(rest))
+        }
     } else {
         ctx.txn.scan(Bound::Included(&start), end_bound)?
     };

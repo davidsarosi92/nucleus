@@ -4968,7 +4968,12 @@ reads them from the entries too, where their key encoding gives them
 back as they were: integers, booleans, text, bytes, dates and times, not
 a `real`, a `numeric`'s scale, a `char`'s padding or an enum's label
 (`exec::FromEntries`; no visibility map needed: the entries are
-versioned as the rows are).  An adaptive join's
+versioned as the rows are).  A lookup's range of a secondary index is
+read by one descent of the store's tree, the entries of the leaf it ends
+in taken in place, each user key's newest version at the snapshot
+(`Transaction::scan_few`, 64 at most; the rest, where there is more, a
+scan's from past the last) — none of a scan's buffers, cursor or
+refills (gh #20).  An adaptive join's
 lookups want the left columns read above the join and by their own
 condition, not its hash keys (`prune`).
 

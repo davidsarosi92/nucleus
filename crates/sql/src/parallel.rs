@@ -46,6 +46,16 @@ impl KvTxn for SharedTxn<'_> {
         self.0.scan_many(spans, out)
     }
 
+    fn scan_few(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max: usize,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> nucleus_kv::Result<bool> {
+        self.0.scan_few(start, end, max, out)
+    }
+
     fn scan<'a>(
         &'a self,
         start: Bound<&[u8]>,
