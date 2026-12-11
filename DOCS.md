@@ -2937,9 +2937,33 @@ most 1 s — not pushed and polled (gh #36); the waiter resolves
 nothing itself: an intent resolved before its record says committed
 would read, to another recovering the record, as a write never made.  A
 committed transaction's timestamp is passed by the source before its
-answer (the oracle asked until past it; a hybrid clock's timestamps
-never run ahead of the highest wall clock, so a later reader's
-uncertainty limit is above it).  Every wait is bounded: past its
+answer (the oracle asked until past it; with hybrid clocks the
+coordinator's own clock waits past it — a write pushed above a new
+lease's floor commits ahead of the clocks, and a later reader, its
+clock within the bound of this one, must find it within its
+uncertainty: CockroachDB's commit wait for future timestamps).
+
+With hybrid clocks a transaction's reads — reads, scans, refreshes —
+take no round of consensus (gh #37, CockroachDB's timestamp cache on a
+lease): the range's leader holding its Raft lease, having applied its
+whole log (nothing in flight a read could miss) and the read's
+timestamp not past its wall clock, answers from its store at once and
+keeps the read's mark in memory (each key's, at most 65 536 of them,
+folded into one mark past that; a range's scans' as one).  A write it
+is to propose is pushed above those marks first — an intent's
+timestamp raised; a one-phase commit carries the floor in the command
+(`above`), so its apply answers *pushed*, one answer for every copy of
+the command.  A mark in memory is lost with the node or the lease, so
+a lease taken (a new term, a split or merge — a new generation) starts
+with a floor above any read another node's lease could have served:
+its wall clock plus the clocks' bound plus 1 ms (reads above their
+server's wall go by the log for this).  A write the node cannot push —
+restarted, its clocks' bound not yet told by the driver — is refused,
+to be sent again; a write whose keys its range does not (yet) hold — a
+merge's or split's entry ahead of it in the log — is pushed above every
+floor on the node.  Reads with the oracle, and the stored marks the
+log's reads leave, are as before.  `tests/txn_bench.rs`: a transaction
+reading one key 0.48 → 0.022 ms (hybrid clocks).  Every wait is bounded: past its
 deadline (10 s) a transaction gives up, unavailable.  With hybrid
 clocks a node measures the others' clocks from their frames' stamps
 (the highest offset of each second, a late frame being only further
@@ -2951,7 +2975,10 @@ scans — Elle's workload, 32 appends a key) through crashes,
 partitions, lost and late messages, and ranges split and merged; then
 checks that every one ended, the replicas agree, and the history
 replays one transaction at a time in timestamp order with every read
-seeing what the replay holds — a scan's keys exactly the replay's —
+seeing what the replay holds — a scan's keys exactly the replay's;
+transactions of one timestamp in the order their reads of each other's
+appends give, or, where a filtered scan hides that, in any order that
+replays —
 strictly in real time's order with the oracle, and with no stale read
 with hybrid clocks (no append to a key acknowledged before a
 transaction touching it began is above it).  With `NUCLEUS_ELLE_OUT`

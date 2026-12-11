@@ -21833,3 +21833,38 @@ fails part-way left recoverable.
   Still open: another node's transaction meeting such an intent still
   pushes and polls (CockroachDB's `txnwait.Queue` at the record's
   leaseholder would answer it on the record's change).
+- **2026-12-11** — **gh #37** (a read-only transaction pays a round of
+  consensus for its read marks): with hybrid clocks a range's
+  leaseholder answers a transaction's reads, scans and refreshes from
+  its store at once — its lease held, its whole log applied, the read's
+  timestamp not past its wall — and keeps their marks in memory
+  (`ReadCache`: a key's, 64 Ki at most then folded into one; a range's
+  scans'); writes it proposes are pushed above them first (an intent's
+  timestamp raised; a one-phase commit carries the floor as `above`, so
+  the log answers every copy of the command alike).  A lease taken — a
+  new term, a new generation after a split or merge — starts at its
+  wall + the clocks' bound + 1 ms, above any read another lease served;
+  a write pushed there commits ahead of the clocks, so a hybrid-clock
+  commit now waits for its coordinator's clock to pass it.  Taken from
+  CockroachDB's timestamp cache and lease-start low-water mark
+  (documentation and design notes; no code read).  The simulator found,
+  one after another (each fixed before the next seed run): answering a
+  pushed one-phase commit from the leader while an earlier copy of the
+  command could still commit (now the log answers); reads at timestamps
+  above the leaseholder's wall — the next lease's floor did not cover
+  them (they go by the log); a write proposed into a range whose keys
+  arrive with a merge entry ahead of it in the log skipped the push
+  (now pushed above every floor on the node); a restarted node, its
+  source not yet told by the driver, proposing writes unpushed (now
+  refused, to be sent again).  Two simulator faults too: a sleep inside
+  a transaction while draining was taken for the pause between
+  transactions and parked forever (`Want::Pause` apart now); and the
+  checker ordered transactions of one timestamp wrongly when a filtered
+  scan hid a read of the other's append (ties now replayed in any order
+  that fits).  Checks: `transactions_under_faults` 5000 seeds and
+  `raft_under_faults` 1000 seeds green, the server suite green.
+  `tests/txn_bench.rs`, three servers on one Mac: a transaction reading
+  one key 479–506 → 21.9–22.5 µs with hybrid clocks (oracle unchanged,
+  424–451 µs: no lease reads there); one-phase writes 413–434 µs, within
+  noise.  The cost: just after a lease moves, writes on its range are
+  pushed up to the clocks' bound ahead and wait it out at commit.

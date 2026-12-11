@@ -665,6 +665,27 @@ pub fn refresh(
     to: Hybrid,
     txn: TxnId,
 ) -> Result<bool> {
+    if !refreshes(t, start, end, from, to, txn)? {
+        return Ok(false);
+    }
+    match end {
+        None => raise_mark(t, start, to, txn)?,
+        Some(_) => {
+            floor.raise(to, txn);
+        }
+    }
+    Ok(true)
+}
+
+/// [`refresh`]'s test, no mark left.
+fn refreshes(
+    t: &dyn KvTxn,
+    start: &[u8],
+    end: Option<Option<&[u8]>>,
+    from: Hybrid,
+    to: Hybrid,
+    txn: TxnId,
+) -> Result<bool> {
     let clean = |t: &dyn KvTxn, k: &[u8]| -> Result<bool> {
         if let Some(i) = intent(t, k)?
             && i.txn != txn
@@ -675,11 +696,7 @@ pub fn refresh(
         Ok(version_at(t, k, to)?.is_none_or(|(at, _)| at <= from))
     };
     let Some(end) = end else {
-        if !clean(t, start)? {
-            return Ok(false);
-        }
-        raise_mark(t, start, to, txn)?;
-        return Ok(true);
+        return clean(t, start);
     };
     let (mut s, e) = span(start, end);
     while let Some(k) = next_key(t, &s, &e)? {
@@ -688,8 +705,95 @@ pub fn refresh(
         }
         s = after(&k);
     }
-    floor.raise(to, txn);
     Ok(true)
+}
+
+/// A read-only command — a read, reads, a scan or scans, a refresh —
+/// answered as [`apply`] answers it, but from a node's lease rather than
+/// its log (gh #37): nothing written, the marks it leaves given to
+/// `mark` (a key's) and `floor` (the range's, for a span) instead.
+/// `None`: not a read-only command.
+pub fn evaluate_read(
+    t: &mut dyn KvTxn,
+    floor: &mut Mark,
+    op: &TxnOp,
+    mark: &mut dyn FnMut(&[u8], Hybrid, TxnId),
+) -> Result<Option<TxnOut>> {
+    let mut one = |t: &dyn KvTxn, k: &[u8], ts: Hybrid, limit: Hybrid, txn: Option<TxnId>| {
+        let r = look(t, k, ts, limit.max(ts), txn)?;
+        if let Read::Value(..) = &r {
+            mark(k, ts, txn.unwrap_or(0));
+        }
+        Ok::<_, nucleus_kv::Error>(r)
+    };
+    Ok(Some(match op {
+        TxnOp::Read {
+            key,
+            ts,
+            limit,
+            txn,
+        } => TxnOut::Read(one(t, key, *ts, *limit, *txn)?),
+        TxnOp::Reads {
+            keys,
+            ts,
+            limit,
+            txn,
+        } => TxnOut::Reads(
+            keys.iter()
+                .map(|k| one(t, k, *ts, *limit, *txn))
+                .collect::<Result<_>>()?,
+        ),
+        // (A scan writes nothing but the floor it is given.)
+        TxnOp::Scans {
+            spans,
+            ts,
+            limit,
+            txn,
+            max,
+        } => TxnOut::Scans(
+            spans
+                .iter()
+                .map(|(a, b)| scan(t, floor, a, Some(b), *ts, *limit, *txn, *max))
+                .collect::<Result<_>>()?,
+        ),
+        TxnOp::Scan {
+            start,
+            end,
+            ts,
+            limit,
+            txn,
+            max,
+        } => TxnOut::Scanned(scan(
+            t,
+            floor,
+            start,
+            end.as_deref(),
+            *ts,
+            *limit,
+            *txn,
+            *max,
+        )?),
+        TxnOp::Refresh {
+            start,
+            end,
+            from,
+            to,
+            txn,
+        } => {
+            let end = end.as_ref().map(|e| e.as_deref());
+            let ok = refreshes(t, start, end, *from, *to, *txn)?;
+            if ok {
+                match end {
+                    None => mark(start, *to, *txn),
+                    Some(_) => {
+                        floor.raise(*to, *txn);
+                    }
+                }
+            }
+            TxnOut::Refreshed(ok)
+        }
+        _ => return Ok(None),
+    }))
 }
 
 /// What an intent's write came to.
@@ -772,15 +876,17 @@ pub enum OnePhase {
 }
 
 /// Transaction `txn`'s writes, all on this range, committed at `ts` in
-/// one step if nothing is in the way (§M21 T3: no intent, no record).
+/// one step if nothing is in the way (§M21 T3: no intent, no record) —
+/// pushed, not committed, if `above` is past `ts`.
 pub fn one_phase(
     t: &mut dyn KvTxn,
     floor: &Mark,
     txn: TxnId,
     ts: Hybrid,
     writes: &[Put],
+    above: Hybrid,
 ) -> Result<OnePhase> {
-    let mut push = ts;
+    let mut push = ts.max(above);
     for (k, _) in writes {
         if let Some(i) = intent(t, k)?
             && i.txn != txn
@@ -997,6 +1103,11 @@ pub enum TxnOp {
         ts: Hybrid,
         #[allow(missing_docs)]
         writes: Vec<Put>,
+        /// Not committed below this (a lease's read marks, met by the
+        /// leader before it proposed the command, gh #37): pushed here
+        /// instead — the answer the log gives, so a client's command sent
+        /// twice is answered one way.  `Hybrid::ZERO`: none.
+        above: Hybrid,
     },
     /// Whether `txn`'s intent is on `key` at or below `ts` (a staging
     /// record's recovery, §M21 T6); if not, the key marked read at `ts`
@@ -1303,14 +1414,23 @@ impl TxnOp {
                 w.u64(ts.raw());
                 id(w, *by);
             }
-            TxnOp::OnePhase { txn, ts, writes } => {
-                w.u8(7);
+            TxnOp::OnePhase {
+                txn,
+                ts,
+                writes,
+                above,
+            } => {
+                // (11: with a floor; 7, as before it had one, without.)
+                w.u8(if *above == Hybrid::ZERO { 7 } else { 11 });
                 id(w, *txn);
                 w.u64(ts.raw());
                 w.u32(u32::try_from(writes.len()).expect("fewer"));
                 for (k, v) in writes {
                     w.bytes(k);
                     value(w, v.as_deref());
+                }
+                if *above != Hybrid::ZERO {
+                    w.u64(above.raw());
                 }
             }
         }
@@ -1410,12 +1530,13 @@ impl TxnOp {
                 to: ts(r)?,
                 txn: read_id(r)?,
             },
-            7 => TxnOp::OnePhase {
+            tag @ (7 | 11) => TxnOp::OnePhase {
                 txn: read_id(r)?,
                 ts: ts(r)?,
                 writes: (0..r.u32()?)
                     .map(|_| Some((r.bytes()?.to_vec(), read_value(r)?)))
                     .collect::<Option<_>>()?,
+                above: if tag == 11 { ts(r)? } else { Hybrid::ZERO },
             },
             8 => TxnOp::Query {
                 key: r.bytes()?.to_vec(),
@@ -1700,9 +1821,12 @@ pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> 
             *txn,
         )?),
         TxnOp::Resolve { key, txn, outcome } => TxnOut::Resolved(resolve(t, key, *txn, *outcome)?),
-        TxnOp::OnePhase { txn, ts, writes } => {
-            TxnOut::OnePhase(one_phase(t, floor, *txn, *ts, writes)?)
-        }
+        TxnOp::OnePhase {
+            txn,
+            ts,
+            writes,
+            above,
+        } => TxnOut::OnePhase(one_phase(t, floor, *txn, *ts, writes, *above)?),
         TxnOp::Query { key, txn, ts, by } => TxnOut::Found(query(t, key, *txn, *ts, *by)?),
         TxnOp::Record { anchor, txn, op } => {
             let now = record(t, anchor, *txn)?;
@@ -2115,15 +2239,15 @@ mod tests {
         // One phase: refused while a push is needed, done when not.
         let ws = vec![(b"q".to_vec(), Some(b"1".to_vec()))];
         assert_eq!(
-            one_phase(t, &floor, 3, at(39), &ws).unwrap(),
+            one_phase(t, &floor, 3, at(39), &ws, Hybrid::ZERO).unwrap(),
             OnePhase::Pushed(at(40).next())
         );
         assert_eq!(
-            one_phase(t, &floor, 3, at(41), &ws).unwrap(),
+            one_phase(t, &floor, 3, at(41), &ws, Hybrid::ZERO).unwrap(),
             OnePhase::Done
         );
         assert_eq!(
-            one_phase(t, &floor, 4, at(41), &ws).unwrap(),
+            one_phase(t, &floor, 4, at(41), &ws, Hybrid::ZERO).unwrap(),
             OnePhase::TooOld(at(41))
         );
         assert_eq!(
@@ -2422,6 +2546,13 @@ mod tests {
                 txn: 3,
                 ts: at(5),
                 writes: vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(b"1".to_vec()))],
+                above: Hybrid::ZERO,
+            },
+            TxnOp::OnePhase {
+                txn: 3,
+                ts: at(5),
+                writes: vec![(b"a".to_vec(), None)],
+                above: at(9),
             },
             rec(RecordOp::Begin {
                 ts: at(1),

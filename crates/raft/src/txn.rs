@@ -1050,12 +1050,13 @@ impl<T: Transport> Txn<T> {
                 txn: self.id,
                 ts: self.ts,
                 writes: writes.to_vec(),
+                above: Hybrid::ZERO,
             };
             match self.call(op).await {
                 Err(Fault::Moved) => return Ok(None),
                 Err(f) => return Err(fault(f)),
                 Ok(TxnOut::OnePhase(OnePhase::Done)) => {
-                    self.t.wait_past(self.ts).await.map_err(fault)?;
+                    self.commit_wait(self.ts).await?;
                     return Ok(Some(self.ts));
                 }
                 // Pushed: its reads refreshed, then committed in parallel —
@@ -1196,6 +1197,30 @@ impl<T: Transport> Txn<T> {
         }
     }
 
+    /// Returns once a transaction committed at `at` may be answered: the
+    /// source past it (the oracle asked until it is); with hybrid clocks,
+    /// this clock past it — a write pushed above a new lease's floor
+    /// commits ahead of the clocks (gh #37), and a later reader, whose
+    /// clock is within the bound of this one, must find it within its
+    /// uncertainty (CockroachDB's commit wait for future timestamps).
+    /// Committed already: bounded, never failing.
+    async fn commit_wait(&mut self, at: Hybrid) -> Result<(), Error> {
+        self.t.wait_past(at).await.map_err(fault)?;
+        let offset = self.t.max_offset();
+        if offset == 0 {
+            return Ok(());
+        }
+        // (At most the floor's lead: the bound and a little.)
+        for _ in 0..64 {
+            let now = self.t.now().micros();
+            if now > at.micros() {
+                break;
+            }
+            self.t.sleep((at.micros() - now + 1).min(offset)).await;
+        }
+        Ok(())
+    }
+
     /// Committed at `at` in parallel: once the source is past it.
     async fn done(
         &mut self,
@@ -1203,7 +1228,7 @@ impl<T: Transport> Txn<T> {
         keys: Vec<Vec<u8>>,
         at: Hybrid,
     ) -> Result<Committed, Error> {
-        self.t.wait_past(at).await.map_err(fault)?;
+        self.commit_wait(at).await?;
         Ok(Committed {
             ts: at,
             rest: Some(Rest {

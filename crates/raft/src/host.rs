@@ -28,7 +28,7 @@ use nucleus_platform::FileSystem;
 use crate::driver::{Control, Directory, Request};
 use crate::kv::{Command, Op, Out};
 use crate::multi::{GroupId, MultiNode};
-use crate::node::{Engine, Event, Fallible, Node, Setup};
+use crate::node::{Engine, Event, Fallible, Leased, Node, Setup};
 use crate::store::LogStore;
 use crate::time::{Hybrid, Source};
 use crate::wire::Frame;
@@ -669,12 +669,37 @@ impl Run {
                     .send(Answer::Elsewhere(hint.or_else(|| self.elsewhere_for(key))));
                 continue;
             }
+            // A transactional read answered by the lease, a write pushed
+            // above the reads it served (gh #37).
+            let mut op = w.op.clone();
+            if let Op::Txn(t) = &w.op {
+                let leased = self.node.lease_txn(g, t.clone());
+                match self.fail(leased) {
+                    Some(Leased::Answered(out)) => {
+                        let _ = w.reply.send(Answer::Done(Some(out.encode())));
+                        continue;
+                    }
+                    Some(Leased::Propose(t)) => op = Op::Txn(t),
+                    // (Restarted, its clocks' bound not yet told: asked
+                    // again later.)
+                    Some(Leased::Later) => {
+                        let _ = w.reply.send(Answer::Elsewhere(None));
+                        continue;
+                    }
+                    // (The store failed: the node stops at its round.)
+                    None => {
+                        let _ = w.reply.send(Answer::Unknown);
+                        continue;
+                    }
+                }
+            }
+            let raft = self.node.raft_mut(g).expect("held");
             let (seq, _) = &mut self.lanes.lanes[lane];
             *seq += 1;
             let cmd = Command {
                 client: self.lanes.base + lane as u64,
                 seq: *seq,
-                op: w.op.clone(),
+                op,
             };
             match raft.propose(cmd.encode()) {
                 Ok(_) => self.lanes.lanes[lane].1 = Some((g, w)),

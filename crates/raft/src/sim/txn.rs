@@ -160,7 +160,11 @@ enum Want {
     /// Commands at once, each on its own lane.
     Calls(Vec<TxnOp>),
     Time,
+    /// A wait inside a transaction (a conflict's, a commit's): kept while
+    /// draining too.
     Sleep(Micros),
+    /// The pause between transactions: parked while draining.
+    Pause(Micros),
 }
 
 /// The simulation's answer.
@@ -468,7 +472,8 @@ async fn run(txn: &mut Txn<&SimTransport>, plan: &[Plan]) -> Result<Vec<Mop>, Er
 async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micros) {
     let mut next = 0u64;
     loop {
-        t.sleep(1 + t.below(2 * gap)).await;
+        let until = t.0.borrow().now + 1 + t.below(2 * gap);
+        t.ask(Want::Pause(until)).await;
         let id = t.0.borrow().id;
         let plan: Vec<Plan> = (0..1 + t.below(4))
             .map(|_| {
@@ -750,7 +755,8 @@ impl Cluster {
             let want = c.port.borrow_mut().want.take();
             match want {
                 None => {}
-                Some(Want::Sleep(until)) => {
+                Some(Want::Sleep(until)) => c.sleep = Some(until),
+                Some(Want::Pause(until)) => {
                     if self.txns.draining {
                         // Between transactions while draining: parked.
                         c.sleep = Some(Micros::MAX);
@@ -918,6 +924,37 @@ impl Cluster {
             return;
         }
         o.sent_to.push(target);
+        // A read answered by the lease, a write pushed above the reads it
+        // served (gh #37) — as a host does before it proposes, its wall
+        // told first.
+        let t = self.now as i64;
+        n.node.set_wall(
+            (crate::sim::EPOCH as i64 + t + n.wall_offset + t / 1_000_000 * n.wall_drift) as u64,
+        );
+        let mut cmd = cmd;
+        let leased = match &cmd.op {
+            Op::Txn(t) => n.node.lease_txn(g, t.clone()),
+            _ => unreachable!("a transactional command"),
+        };
+        match leased {
+            Ok(crate::node::Leased::Answered(out)) => {
+                let (client, seq) = (cmd.client, cmd.seq);
+                self.txn_answer(i, client, target, seq, Some(out.encode()));
+                return;
+            }
+            Ok(crate::node::Leased::Propose(t)) => cmd.op = Op::Txn(t),
+            // Not yet: sent again in a tick.
+            Ok(crate::node::Leased::Later) => {
+                let c = &mut self.txns.clients[i];
+                if let Some(o) = c.outs[lane].as_mut() {
+                    o.sent_to.retain(|&s| s != target);
+                    o.retry_at = self.now + TICK;
+                }
+                return;
+            }
+            // (The store failed: as a crash, the node's round finds it.)
+            Err(_) => return,
+        }
         let refused = n
             .node
             .raft_mut(g)
@@ -1171,7 +1208,11 @@ pub fn check(history: &[Done], source: Source) -> Result<String, String> {
     // its appends, writers before readers.
     let mut order: Vec<usize> = (0..committed.len()).collect();
     order.sort_by_key(|&i| (committed[i].0, !writes(committed[i].1)));
-    let mut sorted = Vec::with_capacity(order.len());
+    // Replayed — a tie's transactions in the order found from what they
+    // read of each other's appends, or, that not replaying (a filtered
+    // scan leaves a row out: who came first unseen), in any other order
+    // that does (a few at most share a timestamp).
+    let mut state: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut at = 0;
     while at < order.len() {
         let ts = committed[order[at]].0;
@@ -1180,76 +1221,36 @@ pub fn check(history: &[Done], source: Source) -> Result<String, String> {
             end += 1;
         }
         let group: Vec<usize> = order[at..end].to_vec();
-        if group.len() == 1 {
-            sorted.push(group[0]);
-        } else {
-            sorted.extend(tie_order(&committed, &appender, &group)?);
-        }
         at = end;
-    }
-    // Replayed.
-    let mut state: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for &i in &sorted {
-        let (ts, d) = committed[i];
-        let mut mine: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        for m in &d.mops {
-            match m {
-                Mop::Append(k, x) => mine
-                    .entry(*k)
-                    .or_insert_with(|| state.get(k).cloned().unwrap_or_default())
-                    .push(*x),
-                Mop::Read(k, got) => {
-                    let want = mine
-                        .get(k)
-                        .or_else(|| state.get(k))
-                        .cloned()
-                        .unwrap_or_default();
-                    if *got != want {
-                        return Err(unlike(
-                            &committed,
-                            &appender,
-                            ts,
-                            d,
-                            &format!("key {k:#x}"),
-                            got,
-                            &want,
-                        ));
-                    }
+        if group.len() == 1 {
+            replay_one(&committed, &appender, group[0], &mut state)?;
+            continue;
+        }
+        let first = tie_order(&committed, &appender, &group)?;
+        let run = |o: &[usize], state: &BTreeMap<u64, Vec<u64>>| {
+            let mut s = state.clone();
+            for &i in o {
+                replay_one(&committed, &appender, i, &mut s)?;
+            }
+            Ok::<_, String>(s)
+        };
+        match run(&first, &state) {
+            Ok(s) => state = s,
+            Err(e) => {
+                let mut found = None;
+                if group.len() <= 6 {
+                    let mut o = group.clone();
+                    permutations(&mut o, 0, &mut |o| {
+                        if found.is_none()
+                            && let Ok(s) = run(o, &state)
+                        {
+                            found = Some(s);
+                        }
+                    });
                 }
-                Mop::Scan(a, b, got) | Mop::ScanWhere(a, b, got) => {
-                    let mut want: BTreeMap<u64, Vec<u64>> = state
-                        .range(a << 32..b << 32)
-                        .map(|(k, l)| (*k, l.clone()))
-                        .collect();
-                    for (k, l) in mine.range(a << 32..b << 32) {
-                        want.insert(*k, l.clone());
-                    }
-                    let narrowed = matches!(m, Mop::ScanWhere(..));
-                    let want: Vec<(u64, Vec<u64>)> = want
-                        .into_iter()
-                        .filter(|(_, l)| !narrowed || odd(l))
-                        .collect();
-                    if *got != want {
-                        let flat = |v: &[(u64, Vec<u64>)]| -> Vec<u64> {
-                            v.iter().flat_map(|(_, l)| l.iter().copied()).collect()
-                        };
-                        return Err(format!(
-                            "{}\n  scanned: {got:?}\n  replayed: {want:?}",
-                            unlike(
-                                &committed,
-                                &appender,
-                                ts,
-                                d,
-                                &format!("slots [{a}, {b})"),
-                                &flat(got),
-                                &flat(&want)
-                            )
-                        ));
-                    }
-                }
+                state = found.ok_or(e)?;
             }
         }
-        state.extend(mine);
     }
     // Real time.
     match source {
@@ -1341,6 +1342,90 @@ pub fn check(history: &[Done], source: Source) -> Result<String, String> {
         "{} committed, {failed} given up; retried or given up: {why:?}",
         committed.len()
     ))
+}
+
+/// Transaction `i` replayed on `state`: its reads as the state then holds
+/// them (its own appends seen), its appends then added.
+fn replay_one(
+    committed: &[(Hybrid, &Done)],
+    appender: &BTreeMap<u64, usize>,
+    i: usize,
+    state: &mut BTreeMap<u64, Vec<u64>>,
+) -> Result<(), String> {
+    let (ts, d) = committed[i];
+    let mut mine: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for m in &d.mops {
+        match m {
+            Mop::Append(k, x) => mine
+                .entry(*k)
+                .or_insert_with(|| state.get(k).cloned().unwrap_or_default())
+                .push(*x),
+            Mop::Read(k, got) => {
+                let want = mine
+                    .get(k)
+                    .or_else(|| state.get(k))
+                    .cloned()
+                    .unwrap_or_default();
+                if *got != want {
+                    return Err(unlike(
+                        committed,
+                        appender,
+                        ts,
+                        d,
+                        &format!("key {k:#x}"),
+                        got,
+                        &want,
+                    ));
+                }
+            }
+            Mop::Scan(a, b, got) | Mop::ScanWhere(a, b, got) => {
+                let mut want: BTreeMap<u64, Vec<u64>> = state
+                    .range(a << 32..b << 32)
+                    .map(|(k, l)| (*k, l.clone()))
+                    .collect();
+                for (k, l) in mine.range(a << 32..b << 32) {
+                    want.insert(*k, l.clone());
+                }
+                let narrowed = matches!(m, Mop::ScanWhere(..));
+                let want: Vec<(u64, Vec<u64>)> = want
+                    .into_iter()
+                    .filter(|(_, l)| !narrowed || odd(l))
+                    .collect();
+                if *got != want {
+                    let flat = |v: &[(u64, Vec<u64>)]| -> Vec<u64> {
+                        v.iter().flat_map(|(_, l)| l.iter().copied()).collect()
+                    };
+                    return Err(format!(
+                        "{}\n  scanned: {got:?}\n  replayed: {want:?}",
+                        unlike(
+                            committed,
+                            appender,
+                            ts,
+                            d,
+                            &format!("slots [{a}, {b})"),
+                            &flat(got),
+                            &flat(&want)
+                        )
+                    ));
+                }
+            }
+        }
+    }
+    state.extend(mine);
+    Ok(())
+}
+
+/// `f` called with every order of `o[k..]` (`o[..k]` kept).
+fn permutations(o: &mut [usize], k: usize, f: &mut dyn FnMut(&[usize])) {
+    if k == o.len() {
+        f(o);
+        return;
+    }
+    for j in k..o.len() {
+        o.swap(k, j);
+        permutations(o, k + 1, f);
+        o.swap(k, j);
+    }
 }
 
 /// What is wrong with a read that is not what the replay holds: the

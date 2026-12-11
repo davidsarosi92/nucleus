@@ -99,6 +99,16 @@ impl Engine {
         self.0.sync_log()
     }
 
+    /// `f` run on the latest snapshot, given it as a transaction that
+    /// is never committed (a read that takes `&mut`).
+    pub fn read_mut<T>(
+        &self,
+        f: impl FnOnce(&mut dyn KvTxn) -> nucleus_kv::Result<T>,
+    ) -> nucleus_kv::Result<T> {
+        let mut t = self.0.begin(TxnOptions::read_only())?;
+        f(t.as_mut())
+    }
+
     /// `f` run on the latest snapshot.
     pub fn read<T>(
         &self,
@@ -232,6 +242,123 @@ pub struct Counts {
     pub subsumed: u64,
     /// Members dropped, the driver finding their node no member.
     pub collected: u64,
+    /// Transactional reads served by the lease, off the log (gh #37).
+    pub lease_reads: u64,
+    /// Transactional writes pushed above a lease read's mark here before
+    /// they were proposed.
+    pub lease_pushes: u64,
+}
+
+/// What [`Node::lease_txn`] made of a transactional command.
+#[derive(Debug)]
+pub enum Leased {
+    /// Answered by the lease, off the log.
+    Answered(crate::mvcc::TxnOut),
+    /// To be proposed — as given, or a write's timestamp pushed above the
+    /// reads served here.
+    Propose(crate::mvcc::TxnOp),
+    /// Not taken: a write this node cannot yet push above the reads its
+    /// leases may have served (restarted, its marks lost, its clocks'
+    /// bound not yet told) — to be asked again.
+    Later,
+}
+
+/// The read marks of the reads a node served by its lease (gh #37:
+/// CockroachDB's timestamp cache) — in memory alone: a write it is to
+/// propose is pushed above them first; a lease taken over starts above
+/// every read another node may have served ([`ReadCache::lease`]).
+#[derive(Debug, Default)]
+struct ReadCache {
+    /// Each key read's mark.
+    points: std::collections::HashMap<Vec<u8>, crate::mvcc::Mark>,
+    /// Marks folded together when `points` grew past [`READ_MARKS`]: their
+    /// highest, every key's.
+    folded: crate::mvcc::Mark,
+    /// Each range's scans' mark: the whole range's, as its stored floor.
+    scans: BTreeMap<GroupId, crate::mvcc::Mark>,
+    /// Each range's floor since its lease here began, with the term and
+    /// the range's generation it began in.
+    leases: BTreeMap<GroupId, (u64, u64, crate::mvcc::Mark)>,
+}
+
+/// Keys whose marks a node keeps apart, at most ([`ReadCache`]).
+const READ_MARKS: usize = 1 << 16;
+
+impl ReadCache {
+    fn mark(&mut self, k: &[u8], ts: crate::time::Hybrid, txn: crate::mvcc::TxnId) {
+        if let Some(m) = self.points.get_mut(k) {
+            m.raise(ts, txn);
+            return;
+        }
+        if self.points.len() >= READ_MARKS {
+            for m in std::mem::take(&mut self.points).into_values() {
+                // (Several transactions' marks: by none of them.)
+                self.folded.raise(m.ts, 0);
+            }
+            self.folded.raise(ts, 0);
+            return;
+        }
+        let mut m = crate::mvcc::Mark::default();
+        m.raise(ts, txn);
+        self.points.insert(k.to_vec(), m);
+    }
+
+    /// Where a write at `ts` by `txn` on `k` of range `g` must go, past
+    /// every mark here (`lease`: the range's lease floor).
+    fn push(
+        &self,
+        g: GroupId,
+        k: &[u8],
+        ts: crate::time::Hybrid,
+        txn: crate::mvcc::TxnId,
+        lease: crate::mvcc::Mark,
+    ) -> crate::time::Hybrid {
+        let point = self.points.get(k).copied().unwrap_or_default();
+        let scan = self.scans.get(&g).copied().unwrap_or_default();
+        [point, scan, self.folded, lease]
+            .iter()
+            .map(|m| m.push(ts, txn))
+            .max()
+            .unwrap_or(ts)
+    }
+
+    /// The highest floor here: every range's lease's and scans'.
+    fn highest(&self) -> crate::mvcc::Mark {
+        let mut m = crate::mvcc::Mark::default();
+        for x in self
+            .leases
+            .values()
+            .map(|l| l.2)
+            .chain(self.scans.values().copied())
+        {
+            m.raise(x.ts, 0);
+        }
+        m
+    }
+
+    /// Range `g`'s lease floor: set when its lease here began in `term`
+    /// at `generation` (a split or merge since, a lease taken anew) —
+    /// `floor`, above any timestamp a read served by another node's lease
+    /// before could have had.
+    fn lease(
+        &mut self,
+        g: GroupId,
+        term: u64,
+        generation: u64,
+        floor: impl FnOnce() -> crate::time::Hybrid,
+    ) -> crate::mvcc::Mark {
+        match self.leases.get(&g) {
+            Some(&(t, gen_, m)) if t == term && gen_ == generation => m,
+            _ => {
+                let m = crate::mvcc::Mark {
+                    ts: floor(),
+                    txn: 0,
+                };
+                self.leases.insert(g, (term, generation, m));
+                m
+            }
+        }
+    }
 }
 
 /// A group's state machine on a node: its range.
@@ -588,6 +715,8 @@ pub struct Node {
     /// Its hybrid logical clock: stamps every frame it sends, moves past
     /// every stamp it takes.
     hlc: Hlc,
+    /// The marks of the reads served by its leases (gh #37).
+    read_cache: ReadCache,
     /// Its wall clock, microseconds since the Unix epoch
     /// ([`Node::set_wall`]).
     wall: u64,
@@ -650,6 +779,7 @@ impl Node {
             left: false,
             source: None,
             hlc: Hlc::new(Source::DEFAULT_MAX_OFFSET),
+            read_cache: ReadCache::default(),
             wall: 0,
         };
         n.recover(&setup.initial, &setup.system_records)?;
@@ -950,6 +1080,8 @@ impl Node {
     /// to serve.  The groups removed, whose waiting clients the caller
     /// sends elsewhere.  Its packets are the caller's to send.
     pub fn take(&mut self, round: &Round) -> Fallible<Vec<GroupId>> {
+        let led: Vec<GroupId> = round.groups.iter().map(|(g, _)| *g).collect();
+        self.note_leases(&led);
         let mut removed = Vec::new();
         for (g, rd) in &round.groups {
             if let Some(s) = &rd.snapshot {
@@ -1083,8 +1215,187 @@ impl Node {
                 Effect::Frozen | Effect::None => {}
             }
         }
+        // (A split or merge: the range's lease floor anew.)
+        self.note_leases(&[g]);
         self.serve_reads(g)?;
         self.compact(g, false)
+    }
+
+    /// A transactional command for group `g`, looked at before it is
+    /// proposed (gh #37): a read-only one answered at once by the lease —
+    /// this node leading `g`, holding its lease and having applied its
+    /// whole log (nothing in flight a read could miss), with hybrid
+    /// clocks — its marks kept here, in memory; a write pushed above
+    /// those marks and above the lease's floor (a one-phase commit told
+    /// it is pushed; an intent's timestamp raised, as its apply would
+    /// raise it for a stored mark).  Anything else proposed as it is.
+    /// The log's apply still pushes writes above the stored marks.
+    pub fn lease_txn(&mut self, g: GroupId, op: crate::mvcc::TxnOp) -> Fallible<Leased> {
+        use crate::mvcc::TxnOp;
+        use crate::time::Hybrid;
+        let write = matches!(op, TxnOp::Write { .. } | TxnOp::OnePhase { .. });
+        // (Its source or its wall not yet told — restarted: a read goes by
+        // the log; a write waits, the floor above what its leases served
+        // before not known.)
+        let max_offset = match self.source {
+            Some(Source::Hlc { max_offset }) if self.wall > 0 => max_offset,
+            Some(Source::Oracle) => return Ok(Leased::Propose(op)),
+            _ if write => return Ok(Leased::Later),
+            _ => return Ok(Leased::Propose(op)),
+        };
+        // Served here: this node leading `g`, its range applied, holding
+        // the keys.  (Else a read goes by the log, whose apply tells the
+        // coordinator if the keys moved; a write is pushed above every
+        // floor here — its keys may come to `g` before it applies, a
+        // merge's or a split's entry ahead of it in the log.)
+        let applied = self.apps.get(&g).filter(|a| a.ready).and_then(|app| {
+            let range = app.range();
+            let past = |end: Option<&[u8]>| match (end, range.desc.end.as_deref()) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(e), Some(mine)) => e > mine,
+            };
+            (!range.frozen
+                && op.keys().iter().all(|k| range.serves(k))
+                && !op.end().is_some_and(past))
+            .then_some(app.index)
+        });
+        let (served, settled) = match (applied, self.groups.raft_mut(g)) {
+            (Some(applied), Some(r)) if r.role() == Role::Leader => (
+                true,
+                r.lease_read().is_some_and(|at| applied >= at) && applied == r.log().last_index(),
+            ),
+            _ => (false, false),
+        };
+        let lease = if served {
+            self.note_lease(g, max_offset)
+        } else {
+            self.read_cache.highest()
+        };
+        let read = matches!(
+            op,
+            TxnOp::Read { .. }
+                | TxnOp::Reads { .. }
+                | TxnOp::Scan { .. }
+                | TxnOp::Scans { .. }
+                | TxnOp::Refresh { .. }
+        );
+        if read && !served {
+            return Ok(Leased::Propose(op));
+        }
+        if read {
+            // (A read above its wall — a transaction pushed ahead of the
+            // clocks — goes by the log: the next lease's floor, set from
+            // the walls, would not cover its mark.)
+            let at = match &op {
+                TxnOp::Read { ts, .. }
+                | TxnOp::Reads { ts, .. }
+                | TxnOp::Scan { ts, .. }
+                | TxnOp::Scans { ts, .. } => *ts,
+                TxnOp::Refresh { to, .. } => *to,
+                _ => Hybrid::ZERO,
+            };
+            if !settled || at.micros() >= self.wall {
+                return Ok(Leased::Propose(op));
+            }
+            let mut floor = self.read_cache.scans.get(&g).copied().unwrap_or_default();
+            let mut marks = Vec::new();
+            let out = self.db.read_mut(|t| {
+                crate::mvcc::evaluate_read(t, &mut floor, &op, &mut |k, ts, txn| {
+                    marks.push((k.to_vec(), ts, txn));
+                })
+            })?;
+            let Some(out) = out else {
+                return Ok(Leased::Propose(op));
+            };
+            for (k, ts, txn) in marks {
+                self.read_cache.mark(&k, ts, txn);
+            }
+            self.read_cache.scans.insert(g, floor);
+            self.counts.lease_reads += 1;
+            return Ok(Leased::Answered(out));
+        }
+        Ok(match op {
+            TxnOp::Write { key, mut intent } => {
+                let at = self.read_cache.push(g, &key, intent.ts, intent.txn, lease);
+                if at > intent.ts {
+                    intent.ts = at;
+                    self.counts.lease_pushes += 1;
+                }
+                Leased::Propose(TxnOp::Write { key, intent })
+            }
+            // Proposed even when pushed — not answered here: a copy of the
+            // command sent before may be in the log, and may commit (the
+            // simulator's clients send a command again, under one
+            // number); the log answers both one way.
+            TxnOp::OnePhase {
+                txn,
+                ts,
+                writes,
+                above,
+            } => {
+                let at = writes
+                    .iter()
+                    .map(|(k, _)| self.read_cache.push(g, k, ts, txn, lease))
+                    .fold(above, Hybrid::max);
+                if at > ts && at > above {
+                    self.counts.lease_pushes += 1;
+                }
+                Leased::Propose(TxnOp::OnePhase {
+                    txn,
+                    ts,
+                    writes,
+                    above: at.max(above),
+                })
+            }
+            op => Leased::Propose(op),
+        })
+    }
+
+    /// Group `g`'s lease floor here (gh #37), set as its lease began —
+    /// this node leading it in a new term, or its range split or merged
+    /// since: above every timestamp a read another node's lease served
+    /// before could have had.  Such a timestamp's micros are at most some
+    /// node's clock then, within `max_offset` of this one's (and the
+    /// wall is read at every input: a millisecond more).  The floor is
+    /// ahead of the clocks, so a write pushed to it commits ahead of them:
+    /// its coordinator waits for its clock to pass it before it answers
+    /// (`Txn`'s commit wait).
+    fn note_lease(&mut self, g: GroupId, max_offset: u64) -> crate::mvcc::Mark {
+        let (Some(r), Some(app)) = (self.groups.raft(g), self.apps.get(&g)) else {
+            return crate::mvcc::Mark::default();
+        };
+        let (term, generation) = (
+            r.term(),
+            app.range.as_ref().map_or(0, |r| r.desc.generation),
+        );
+        let top = self.wall.max(self.hlc.last().micros());
+        self.read_cache.lease(g, term, generation, || {
+            crate::time::Hybrid::at(top.saturating_add(max_offset + 1_000))
+        })
+    }
+
+    /// Every group this node leads given its lease floor now if its lease
+    /// is new — at its election's round, not its first write's (a floor
+    /// taken late would push that write far ahead).
+    fn note_leases(&mut self, groups: &[GroupId]) {
+        let Some(Source::Hlc { max_offset }) = self.source else {
+            return;
+        };
+        // (Restarted, its wall not yet told: set at its first command.)
+        if self.wall == 0 {
+            return;
+        }
+        for &g in groups {
+            if self
+                .groups
+                .raft(g)
+                .is_some_and(|r| r.role() == Role::Leader)
+                && self.apps.get(&g).is_some_and(|a| a.ready)
+            {
+                self.note_lease(g, max_offset);
+            }
+        }
     }
 
     /// A client's read of `key` (its `seq`-th command) asked as context
