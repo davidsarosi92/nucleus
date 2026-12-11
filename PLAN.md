@@ -21669,3 +21669,13 @@ fails part-way left recoverable.
   transaction block always read).  A point query (`posts_by_pk`, a
   Python keep-alive client, a password checked, 3,000 requests):
   139 → 107 µs, the same client against a build without the cache.
+- **2026-12-11** — **gh #30**: every transaction took two process-wide
+  mutexes on begin and on end (`active`, the snapshots; `began`, the
+  start times for a metric).  Both now live in 32 stripes, a cache line
+  each, a thread's transactions in its stripe (`Running`); the
+  watermark, the conflict window's pruning, the oldest start and the
+  count lock every stripe in order, as an older snapshot's begin does.
+  `crates/range/tests/cost.rs` (one point read a transaction, the local
+  `Kv`): 8 threads, 400,000 transactions 607 → 140 ms (−77 %; the total
+  rate now 3.3× one thread's, was 0.8×); one thread unchanged (61 → 58
+  ms).

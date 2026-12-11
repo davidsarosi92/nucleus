@@ -1420,7 +1420,14 @@ every entry, so it copies none: keys compared escaped, the few it writes
 built from the escaped bytes, a value read only for an intent it
 rewrites or to tell a tombstone (its one byte).
 Snapshots register under the same lock the watermark is read under, so GC
-never removes a version a snapshot can see.  `begin_with(at)` reads an older
+never removes a version a snapshot can see: the running transactions are
+kept in 32 stripes (`Running`, gh #30), a transaction counted in its
+thread's stripe under that stripe's lock alone (with its start time, for
+the oldest's age), the visible snapshot read under it; the watermark,
+the oldest start and the count take every stripe's lock in order, as an
+older snapshot's begin does (PostgreSQL's ProcArray keeps a slot a
+backend for the same reason).  Eight threads of one-read transactions:
+607 → 140 ms for 400,000 (one thread's 50,000: 58 ms).  `begin_with(at)` reads an older
 snapshot within the history window (read-only), else `SnapshotTooOld`.
 
 **Time travel's engine** (§M14.14 TT1).  `EngineOptions::history_time`

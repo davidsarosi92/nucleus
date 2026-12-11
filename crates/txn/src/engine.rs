@@ -186,14 +186,9 @@ pub(crate) struct Inner {
     commit: Mutex<u64>,
     /// Every commit up to here is durable and applied: new snapshots start here.
     visible: AtomicU64,
-    /// Start timestamps of running transactions (with counts), guarding
-    /// their versions from garbage collection.
-    active: Mutex<BTreeMap<u64, usize>>,
-    /// When each running transaction began (µs since the epoch) and a
-    /// number telling it apart: the oldest's age is a metric (PLAN.md
-    /// §M14.18).
-    began: Mutex<std::collections::BTreeSet<(u64, u64)>>,
-    began_seq: AtomicU64,
+    /// The running transactions: their snapshots, guarding their versions
+    /// from garbage collection, and when each began ([`Running`]).
+    active: Running,
     /// What recent commits wrote (keys, and the spans of those that
     /// spilled), with their timestamps: what writes check conflicts and
     /// serializable transactions validate their reads against.  Commits
@@ -973,6 +968,93 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+/// The running transactions, in stripes (gh #30): a transaction is
+/// counted in its thread's stripe when it begins and taken out of it when
+/// it ends, under that stripe's lock alone — not, as before, two locks
+/// every transaction of the process took (8 threads of one-read
+/// transactions ran slower than one).  What needs them all — the oldest
+/// snapshot (the versions' horizon), the oldest start (a metric), the
+/// count — takes every stripe's lock, in order.  PostgreSQL's ProcArray
+/// keeps a slot a backend for the same reason.
+struct Running {
+    stripes: Box<[Stripe]>,
+}
+
+/// A stripe, on a cache line of its own.
+#[repr(align(128))]
+struct Stripe(Mutex<Snapshots>);
+
+/// A stripe's transactions.
+#[derive(Default)]
+struct Snapshots {
+    /// Their snapshots (with counts).
+    starts: BTreeMap<u64, usize>,
+    /// When each began (µs since the epoch) and a number telling it
+    /// apart within the stripe.
+    began: BTreeSet<(u64, u64)>,
+    seq: u64,
+}
+
+impl Snapshots {
+    fn enter(&mut self, start: u64) {
+        *self.starts.entry(start).or_insert(0) += 1;
+    }
+
+    fn began(&mut self, micros: u64) -> (u64, u64) {
+        self.seq += 1;
+        let b = (micros, self.seq);
+        self.began.insert(b);
+        b
+    }
+
+    fn leave(&mut self, start: u64, began: (u64, u64)) {
+        if let Some(n) = self.starts.get_mut(&start) {
+            *n -= 1;
+            if *n == 0 {
+                self.starts.remove(&start);
+            }
+        }
+        self.began.remove(&began);
+    }
+}
+
+/// Stripes: a few more than a machine's threads that begin transactions
+/// at once are likely to be.
+const STRIPES: usize = 32;
+
+impl Running {
+    fn new() -> Self {
+        Self {
+            stripes: (0..STRIPES).map(|_| Stripe(Mutex::default())).collect(),
+        }
+    }
+
+    /// This thread's stripe: threads given stripes in turn, once each.
+    fn mine() -> usize {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static MINE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES;
+        }
+        MINE.with(|m| *m)
+    }
+
+    fn stripe(&self, i: usize) -> MutexGuard<'_, Snapshots> {
+        lock(&self.stripes[i].0)
+    }
+
+    /// Every stripe, locked in order.
+    fn all(&self) -> Vec<MutexGuard<'_, Snapshots>> {
+        self.stripes.iter().map(|s| lock(&s.0)).collect()
+    }
+
+    /// The oldest snapshot among `all`.
+    fn oldest(all: &[MutexGuard<'_, Snapshots>]) -> Option<u64> {
+        all.iter()
+            .filter_map(|s| s.starts.keys().next().copied())
+            .min()
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1064,9 +1146,7 @@ impl Engine {
                 branches,
                 commit: Mutex::new(recovery.meta),
                 visible: AtomicU64::new(recovery.meta),
-                active: Mutex::new(BTreeMap::new()),
-                began: Mutex::new(std::collections::BTreeSet::new()),
-                began_seq: AtomicU64::new(0),
+                active: Running::new(),
                 recent: Mutex::new(Recent::default()),
                 next_id: AtomicU64::new(1),
                 spilling: RwLock::new(BTreeMap::new()),
@@ -1457,13 +1537,24 @@ impl Engine {
 
     /// How many transactions are running.
     pub fn running(&self) -> usize {
-        lock(&self.inner.active).values().sum()
+        self.inner
+            .active
+            .all()
+            .iter()
+            .map(|s| s.starts.values().sum::<usize>())
+            .sum()
     }
 
     /// How long the oldest running transaction has run (`None`: none
     /// runs) — by the platform's wall clock.
     pub fn oldest_running(&self) -> Option<std::time::Duration> {
-        let oldest = lock(&self.inner.began).first()?.0;
+        let oldest = self
+            .inner
+            .active
+            .all()
+            .iter()
+            .filter_map(|s| s.began.first().map(|b| b.0))
+            .min()?;
         Some(std::time::Duration::from_micros(
             self.inner.wall_micros().saturating_sub(oldest),
         ))
@@ -1706,8 +1797,9 @@ impl Engine {
             });
         }
         // Registered as any snapshot is, so nothing it needs is vacuumed.
-        *lock(&self.inner.active).entry(at.0).or_insert(0) += 1;
-        let mut t = self.begin_registered(at.0);
+        let stripe = Running::mine();
+        self.inner.active.stripe(stripe).enter(at.0);
+        let mut t = self.begin_registered(at.0, stripe);
         t.read_only = true;
         Ok(t)
     }
@@ -1725,21 +1817,22 @@ impl Engine {
     /// them it would conflict with them until they are seen.  What it
     /// reads is visible before it is, and lost with it.
     pub fn begin_local(&self) -> Transaction {
+        let stripe = Running::mine();
         let start = if self.inner.sync_required.load(Ordering::Acquire) {
             let last = *lock(&self.inner.commit);
-            let mut active = lock(&self.inner.active);
+            let mut active = self.inner.active.stripe(stripe);
             // (Registered at or past the visible snapshot: nothing it
             // reads can have been collected.)
             let start = last.max(self.inner.visible.load(Ordering::Acquire));
-            *active.entry(start).or_insert(0) += 1;
+            active.enter(start);
             start
         } else {
-            let mut active = lock(&self.inner.active);
+            let mut active = self.inner.active.stripe(stripe);
             let start = self.inner.visible.load(Ordering::Acquire);
-            *active.entry(start).or_insert(0) += 1;
+            active.enter(start);
             start
         };
-        let mut t = self.begin_registered(start);
+        let mut t = self.begin_registered(start, stripe);
         t.local = true;
         t
     }
@@ -1888,43 +1981,51 @@ impl Engine {
         if opts.at.is_some() {
             self.inner.refresh_time_floor()?;
         }
-        let start = {
-            // Registered under the same lock the GC watermark is computed
-            // under, so no version this snapshot needs can be collected.
-            let mut active = lock(&self.inner.active);
-            let visible = self.inner.visible.load(Ordering::Acquire);
-            let start = match opts.at {
-                None => visible,
-                Some(Timestamp(at)) => {
-                    if at > visible {
-                        return Err(Error::SnapshotTooOld); // a future snapshot is not a snapshot
-                    }
-                    if at < self.inner.watermark(&active, visible) {
-                        return Err(Error::SnapshotTooOld);
-                    }
-                    at
+        let stripe = Running::mine();
+        let start = match opts.at {
+            // Registered under its stripe's lock, which the GC watermark
+            // is computed under (with every other's), the visible snapshot
+            // read under it: no version this snapshot needs can be
+            // collected.
+            None => {
+                let mut active = self.inner.active.stripe(stripe);
+                let start = self.inner.visible.load(Ordering::Acquire);
+                active.enter(start);
+                start
+            }
+            // An older snapshot: checked against the watermark with every
+            // stripe held.
+            Some(Timestamp(at)) => {
+                let mut all = self.inner.active.all();
+                let visible = self.inner.visible.load(Ordering::Acquire);
+                if at > visible {
+                    return Err(Error::SnapshotTooOld); // a future snapshot is not a snapshot
                 }
-            };
-            *active.entry(start).or_insert(0) += 1;
-            start
+                if at < self.inner.watermark(Running::oldest(&all), visible) {
+                    return Err(Error::SnapshotTooOld);
+                }
+                all[stripe].enter(at);
+                at
+            }
         };
-        let mut t = self.begin_registered(start);
+        let mut t = self.begin_registered(start, stripe);
         t.read_only |= opts.read_only || opts.at.is_some();
         t.isolation = opts.isolation;
         Ok(t)
     }
 
-    /// A transaction at `start`, already counted in `active`.
-    fn begin_registered(&self, start: u64) -> Transaction {
+    /// A transaction at `start`, already counted in `active`'s `stripe`.
+    fn begin_registered(&self, start: u64, stripe: usize) -> Transaction {
         self.inner.begun.fetch_add(1, Ordering::Relaxed);
-        let began = (
-            self.inner.wall_micros(),
-            self.inner.began_seq.fetch_add(1, Ordering::Relaxed),
-        );
-        lock(&self.inner.began).insert(began);
+        let began = self
+            .inner
+            .active
+            .stripe(stripe)
+            .began(self.inner.wall_micros());
         Transaction {
             engine: Arc::clone(&self.inner),
             start,
+            stripe,
             began,
             writes: WriteSet::default(),
             write_bytes: 0,
@@ -2222,16 +2323,9 @@ impl Engine {
     /// with none running): versions older than what it sees are garbage
     /// but for the history kept.
     pub fn oldest_snapshot(&self) -> Timestamp {
-        let active = lock(&self.inner.active);
+        let all = self.inner.active.all();
         let visible = self.inner.visible.load(Ordering::Acquire);
-        Timestamp(
-            active
-                .keys()
-                .next()
-                .copied()
-                .unwrap_or(visible)
-                .min(visible),
-        )
+        Timestamp(Running::oldest(&all).unwrap_or(visible).min(visible))
     }
 
     /// [`vacuum_range`](Self::vacuum_range) past the history kept
@@ -2446,13 +2540,8 @@ impl Engine {
 impl Inner {
     /// The oldest timestamp any snapshot may read: versions older than the
     /// newest one at or below it are garbage.
-    fn watermark(&self, active: &BTreeMap<u64, usize>, visible: u64) -> u64 {
-        let oldest = active
-            .keys()
-            .next()
-            .copied()
-            .unwrap_or(visible)
-            .min(visible);
+    fn watermark(&self, oldest: Option<u64>, visible: u64) -> u64 {
+        let oldest = oldest.unwrap_or(visible).min(visible);
         let by_count = oldest.saturating_sub(self.opts.history);
         let start = self.history_start.load(Ordering::Acquire).min(oldest);
         if self.opts.history_time == 0 {
@@ -2698,8 +2787,8 @@ impl Inner {
     }
 
     fn current_watermark(&self) -> u64 {
-        let active = lock(&self.active);
-        self.watermark(&active, self.visible.load(Ordering::Acquire))
+        let all = self.active.all();
+        self.watermark(Running::oldest(&all), self.visible.load(Ordering::Acquire))
     }
 
     /// The committed transactions whose writes are still in the side area,
@@ -3469,7 +3558,9 @@ pub struct Transaction {
     read_only: bool,
     isolation: Isolation,
     done: bool,
-    /// When it began, in [`Inner::began`].
+    /// The stripe of [`Inner::active`] it is counted in.
+    stripe: usize,
+    /// When it began, in its stripe.
     began: (u64, u64),
     /// What was read, for validation at commit: every read of a
     /// serializable transaction, and the validated reads
@@ -3652,15 +3743,10 @@ impl Drop for Transaction {
                 let _ = self.engine.drop_intents(id, &lo, &hi);
             }
         }
-        let mut active = lock(&self.engine.active);
-        if let Some(n) = active.get_mut(&self.start) {
-            *n -= 1;
-            if *n == 0 {
-                active.remove(&self.start);
-            }
-        }
-        drop(active);
-        lock(&self.engine.began).remove(&self.began);
+        self.engine
+            .active
+            .stripe(self.stripe)
+            .leave(self.start, self.began);
     }
 }
 
@@ -4749,10 +4835,7 @@ impl Transaction {
                 // nor can a transaction begin before the visible snapshot
                 // (which lags the commits until they are durable).
                 let visible = engine.visible.load(Ordering::Acquire);
-                let oldest = lock(&engine.active)
-                    .keys()
-                    .next()
-                    .copied()
+                let oldest = Running::oldest(&engine.active.all())
                     .unwrap_or(visible)
                     .min(visible);
                 recent.prune(oldest);
