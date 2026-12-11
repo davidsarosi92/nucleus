@@ -2230,39 +2230,46 @@ impl<'a> Binder<'a> {
         let g = crate::graphs::get(self.txn, &call.graph)?.ok_or_else(|| {
             Error::undefined_object(format!("property graph \"{}\" does not exist", call.graph))
         })?;
-        let (mut vertices, mut edges) = (None, None);
+        use crate::graph_algo::{Col, Opt};
+        let (mut vertices, mut edges, mut weight) = (None, None, None);
+        let mut keyed: Vec<(String, &ast::Expr)> = Vec::new();
         let mut options: Vec<(String, Expr)> = Vec::new();
+        let mut given: Vec<&str> = Vec::new();
+        // A label's or property's name, a string: folded to lower case
+        // unless in double quotes (as PostgreSQL reads a regclass).
+        let name_of = |opt: &str, e: &ast::Expr| -> Result<String> {
+            let ast::Expr::Literal(Value::Text(l)) = e else {
+                return Err(Error::invalid_parameter(format!(
+                    "{}'s {opt} is a name, a string",
+                    call.function
+                )));
+            };
+            Ok(
+                match l.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                    Some(q) => q.replace("\"\"", "\""),
+                    None => l.to_lowercase(),
+                },
+            )
+        };
         for (name, e) in &call.args {
-            if options.iter().any(|(n, _)| n == name)
-                || (name == "vertices" && vertices.is_some())
-                || (name == "edges" && edges.is_some())
-            {
+            if given.contains(&name.as_str()) {
                 return Err(Error::syntax(format!(
                     "{}'s option \"{name}\" is given twice",
                     call.function
                 )));
             }
-            match name.as_str() {
-                "vertices" | "edges" => {
-                    let ast::Expr::Literal(Value::Text(l)) = e else {
-                        return Err(Error::invalid_parameter(format!(
-                            "{}'s {name} is a label's name, a string",
-                            call.function
-                        )));
-                    };
-                    // Read as a name is: folded to lower case, unless
-                    // in double quotes (as PostgreSQL reads a regclass).
-                    let l = match l.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
-                        Some(q) => q.replace("\"\"", "\""),
-                        None => l.to_lowercase(),
-                    };
-                    if name == "vertices" {
-                        vertices = Some(l);
-                    } else {
-                        edges = Some(l);
-                    }
-                }
-                n if algorithm.options().iter().any(|(o, _)| *o == n) => {
+            given.push(name);
+            let kind = algorithm
+                .options()
+                .iter()
+                .find(|(o, _)| o == name)
+                .map(|o| o.1);
+            match (name.as_str(), kind) {
+                ("vertices", _) => vertices = Some(name_of(name, e)?),
+                ("edges", _) => edges = Some(name_of(name, e)?),
+                (_, Some(Opt::Property)) => weight = Some(name_of(name, e)?),
+                (_, Some(Opt::Key)) => keyed.push((name.clone(), e)),
+                (_, Some(Opt::Number(_))) => {
                     let (x, t) = self.expr(e, &Scope::default())?;
                     if !matches!(
                         t,
@@ -2282,7 +2289,7 @@ impl<'a> Binder<'a> {
                     }
                     options.push((name.clone(), x));
                 }
-                _ => {
+                (_, None) => {
                     return Err(Error::invalid_parameter(format!(
                         "{} takes no option \"{name}\"",
                         call.function
@@ -2290,8 +2297,18 @@ impl<'a> Binder<'a> {
                 }
             }
         }
-        let (vin, ein) =
-            crate::graphs::algorithm_inputs(&g, vertices.as_deref(), edges.as_deref())?;
+        if let Some(r) = algorithm.required().iter().find(|r| !given.contains(r)) {
+            return Err(Error::invalid_parameter(format!(
+                "{} needs its {r} (`{r} => …`)",
+                call.function
+            )));
+        }
+        let (vin, ein) = crate::graphs::algorithm_inputs(
+            &g,
+            vertices.as_deref(),
+            edges.as_deref(),
+            weight.as_deref(),
+        )?;
         let mut inputs = Vec::new();
         let mut key_types = Vec::new();
         let mut vs = Vec::new();
@@ -2310,6 +2327,17 @@ impl<'a> Binder<'a> {
             Some(Some(t)) if key_types.iter().all(|k| *k == Some(*t)) => Some(*t),
             _ => None,
         };
+        // A vertex named by its key's value: of a vertex table's one key
+        // column, converted to it.
+        let one_key = key_types.iter().flatten().next().copied();
+        for (name, e) in keyed {
+            let (x, t) = self.expr(e, &Scope::default())?;
+            let x = match one_key {
+                Some(k) if t != Some(k) => Expr::Cast(Box::new(x), k),
+                _ => x,
+            };
+            options.push((name, x));
+        }
         let alias = call.alias.clone().unwrap_or_else(|| call.function.clone());
         let col = |name: &str, ty| ScopeCol {
             table: Some(alias.clone()),
@@ -2319,11 +2347,21 @@ impl<'a> Binder<'a> {
             origin: None,
             not_null: false,
         };
-        let mut cols = vec![
-            col("element", DataType::Text),
-            col("id", key_ty.unwrap_or(DataType::Text)),
-        ];
-        cols.extend(algorithm.columns().into_iter().map(|(n, t)| col(n, t)));
+        let cols = algorithm
+            .columns()
+            .into_iter()
+            .map(|(n, c)| {
+                col(
+                    n,
+                    match c {
+                        Col::Element => DataType::Text,
+                        Col::Key => key_ty.unwrap_or(DataType::Text),
+                        Col::Float => DataType::Float,
+                        Col::BigInt => DataType::BigInt,
+                    },
+                )
+            })
+            .collect();
         let mut scope = Scope { cols };
         rename_columns(&mut scope, &alias, &call.columns)?;
         Ok(Bound {

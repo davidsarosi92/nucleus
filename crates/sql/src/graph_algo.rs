@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use crate::error::{Error, Result};
 use crate::exec::{Rows, env};
 use crate::expr::{Ctx, Env, Expr};
-use crate::types::{DataType, Row, Value};
+use crate::types::{Row, Value};
 
 /// A graph algorithm a [`GraphRun`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,17 +40,57 @@ pub enum Algorithm {
     Components,
     /// `graph_degrees`.
     Degrees,
+    /// `graph_shortest_paths`: from one vertex (§M17 GR2).
+    ShortestPaths,
+    /// `graph_communities`: Leiden.
+    Communities,
+    /// `graph_triangles`.
+    Triangles,
+    /// `graph_betweenness`: Brandes.
+    Betweenness,
+    /// `graph_similarity`: Jaccard of the neighbours.
+    Similarity,
+}
+
+/// An option of a graph algorithm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Opt {
+    /// A number, with its default.
+    Number(f64),
+    /// A value of the vertices' key (`source`, `target`).
+    Key,
+    /// An edge property's name, a string (`weight`).
+    Property,
+}
+
+/// A column of a graph algorithm's rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Col {
+    /// Text: a vertex table's name in the graph.
+    Element,
+    /// A vertex's key (typed when the vertex tables' keys agree).
+    Key,
+    /// A double.
+    Float,
+    /// A `bigint`.
+    BigInt,
 }
 
 impl Algorithm {
+    const ALL: [Algorithm; 8] = [
+        Self::PageRank,
+        Self::Components,
+        Self::Degrees,
+        Self::ShortestPaths,
+        Self::Communities,
+        Self::Triangles,
+        Self::Betweenness,
+        Self::Similarity,
+    ];
+
     /// By its function's name.
     pub fn named(name: &str) -> Option<Self> {
-        Some(match name {
-            "graph_pagerank" => Self::PageRank,
-            "graph_components" => Self::Components,
-            "graph_degrees" => Self::Degrees,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|a| a.name() == name)
     }
 
     /// Its function's name.
@@ -59,31 +99,64 @@ impl Algorithm {
             Self::PageRank => "graph_pagerank",
             Self::Components => "graph_components",
             Self::Degrees => "graph_degrees",
+            Self::ShortestPaths => "graph_shortest_paths",
+            Self::Communities => "graph_communities",
+            Self::Triangles => "graph_triangles",
+            Self::Betweenness => "graph_betweenness",
+            Self::Similarity => "graph_similarity",
         }
     }
 
-    /// Its options (besides `vertices` and `edges`), each with its default.
-    pub fn options(self) -> &'static [(&'static str, f64)] {
+    /// Its options (besides `vertices` and `edges`).
+    pub fn options(self) -> &'static [(&'static str, Opt)] {
         match self {
             Self::PageRank => &[
-                ("damping", 0.85),
-                ("iterations", 100.0),
-                ("tolerance", 1e-6),
+                ("damping", Opt::Number(0.85)),
+                ("iterations", Opt::Number(100.0)),
+                ("tolerance", Opt::Number(1e-6)),
             ],
-            Self::Components | Self::Degrees => &[],
+            Self::ShortestPaths => &[
+                ("source", Opt::Key),
+                ("target", Opt::Key),
+                ("weight", Opt::Property),
+            ],
+            Self::Communities => &[("resolution", Opt::Number(1.0)), ("seed", Opt::Number(1.0))],
+            Self::Betweenness => &[("samples", Opt::Number(0.0)), ("seed", Opt::Number(1.0))],
+            Self::Similarity => &[("top", Opt::Number(10.0))],
+            Self::Components | Self::Degrees | Self::Triangles => &[],
         }
     }
 
-    /// Its columns after the vertex's table and key.
-    pub fn columns(self) -> Vec<(&'static str, DataType)> {
+    /// The options it cannot run without.
+    pub fn required(self) -> &'static [&'static str] {
         match self {
-            Self::PageRank => vec![("rank", DataType::Float)],
-            Self::Components => vec![("component", DataType::BigInt)],
-            Self::Degrees => vec![
-                ("in_degree", DataType::BigInt),
-                ("out_degree", DataType::BigInt),
-            ],
+            Self::ShortestPaths => &["source"],
+            _ => &[],
         }
+    }
+
+    /// Its columns.
+    pub fn columns(self) -> Vec<(&'static str, Col)> {
+        let mut out = vec![("element", Col::Element), ("id", Col::Key)];
+        out.extend(match self {
+            Self::PageRank => vec![("rank", Col::Float)],
+            Self::Components => vec![("component", Col::BigInt)],
+            Self::Degrees => vec![("in_degree", Col::BigInt), ("out_degree", Col::BigInt)],
+            Self::ShortestPaths => vec![
+                ("distance", Col::Float),
+                ("previous_element", Col::Element),
+                ("previous", Col::Key),
+            ],
+            Self::Communities => vec![("community", Col::BigInt)],
+            Self::Triangles => vec![("triangles", Col::BigInt)],
+            Self::Betweenness => vec![("betweenness", Col::Float)],
+            Self::Similarity => vec![
+                ("other_element", Col::Element),
+                ("other", Col::Key),
+                ("similarity", Col::Float),
+            ],
+        });
+        out
     }
 }
 
@@ -110,6 +183,8 @@ pub struct EdgeInput {
     /// The source's columns (the first of the row; the destination's
     /// follow).
     pub width: usize,
+    /// The row ends with the edge's weight.
+    pub weight: bool,
 }
 
 /// A [`Plan::Graph`](crate::plan::Plan::Graph)'s call: its inputs are the
@@ -133,7 +208,7 @@ pub struct GraphRun {
 impl GraphRun {
     /// Its row's width.
     pub fn width(&self) -> usize {
-        2 + self.algorithm.columns().len()
+        self.algorithm.columns().len()
     }
 
     /// `EXPLAIN`'s line.
@@ -376,6 +451,343 @@ pub fn components(g: &Csr) -> Result<Vec<u64>> {
     Ok(out)
 }
 
+/// No vertex (a path's start has no previous).
+const NONE: u32 = u32::MAX;
+
+/// Each vertex's neighbours either way round, without itself, each once,
+/// in order: the graph as an undirected simple one.
+fn neighbours(g: &Csr) -> Vec<Vec<u32>> {
+    parts(g.n, |r| {
+        r.map(|v| {
+            let mut ns: Vec<u32> = g
+                .out(v)
+                .iter()
+                .chain(g.inn(v))
+                .copied()
+                .filter(|&u| u as usize != v)
+                .collect();
+            ns.sort_unstable();
+            ns.dedup();
+            ns
+        })
+        .collect::<Vec<_>>()
+    })
+    .concat()
+}
+
+/// Each vertex's out-neighbours, each once (a simple directed graph).
+fn simple_out(g: &Csr) -> Vec<Vec<u32>> {
+    parts(g.n, |r| {
+        r.map(|v| {
+            let mut ns = g.out(v).to_vec();
+            ns.sort_unstable();
+            ns.dedup();
+            ns
+        })
+        .collect::<Vec<_>>()
+    })
+    .concat()
+}
+
+/// Hops from `s` along out-edges, and each vertex's previous on a
+/// shortest path — breadth first, direction-optimizing (Beamer, Asanović
+/// & Patterson, SC 2012): a large frontier looks the other way, each
+/// unreached vertex asking its in-neighbours whether one is in it.  Stops
+/// once `target` is reached.
+pub fn bfs(g: &Csr, s: u32, target: Option<u32>) -> Result<(Vec<f64>, Vec<u32>)> {
+    let n = g.n;
+    let mut dist = vec![f64::INFINITY; n];
+    let mut prev = vec![NONE; n];
+    dist[s as usize] = 0.0;
+    let mut frontier = vec![s];
+    let mut level = 0.0;
+    // Edges not yet looked at from the unreached side, roughly.
+    let mut unexplored = g.edges();
+    const ALPHA: usize = 14;
+    const BETA: usize = 24;
+    while !frontier.is_empty() {
+        crate::budget::charge_work(frontier.len() as u64)?;
+        if target.is_some_and(|t| dist[t as usize].is_finite()) {
+            break;
+        }
+        level += 1.0;
+        let scout: usize = frontier.iter().map(|&v| g.out(v as usize).len()).sum();
+        let mut next = Vec::new();
+        if scout > unexplored / ALPHA && frontier.len() > n / BETA {
+            // Bottom up: each unreached vertex finds a parent in the frontier.
+            let mut in_frontier = vec![false; n];
+            for &v in &frontier {
+                in_frontier[v as usize] = true;
+            }
+            for v in 0..n {
+                if dist[v].is_finite() {
+                    continue;
+                }
+                if let Some(&p) = g.inn(v).iter().find(|&&p| in_frontier[p as usize]) {
+                    dist[v] = level;
+                    prev[v] = p;
+                    next.push(v as u32);
+                }
+            }
+        } else {
+            for &v in &frontier {
+                for &u in g.out(v as usize) {
+                    if !dist[u as usize].is_finite() {
+                        dist[u as usize] = level;
+                        prev[u as usize] = v;
+                        next.push(u);
+                    }
+                }
+            }
+        }
+        unexplored = unexplored.saturating_sub(scout);
+        frontier = next;
+    }
+    Ok((dist, prev))
+}
+
+/// Least total weight from `s` along out-edges (weights 0 or more), and
+/// each vertex's previous — Dijkstra's, by a binary heap.  Stops once
+/// `target` is settled.
+pub fn dijkstra(
+    g: &Csr,
+    edges: &[(u32, u32)],
+    weights: &[f64],
+    s: u32,
+    target: Option<u32>,
+) -> Result<(Vec<f64>, Vec<u32>)> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let n = g.n;
+    // The out-edges with their weights, by source.
+    let mut at = vec![0usize; n + 1];
+    for &(a, _) in edges {
+        at[a as usize + 1] += 1;
+    }
+    for v in 0..n {
+        at[v + 1] += at[v];
+    }
+    let mut next = at.clone();
+    let mut to = vec![(0u32, 0f64); edges.len()];
+    for (&(a, b), &w) in edges.iter().zip(weights) {
+        to[next[a as usize]] = (b, w);
+        next[a as usize] += 1;
+    }
+    let mut dist = vec![f64::INFINITY; n];
+    let mut prev = vec![NONE; n];
+    let mut done = vec![false; n];
+    dist[s as usize] = 0.0;
+    // Distances are never negative: their bits order as they do.
+    let mut heap = BinaryHeap::new();
+    heap.push(Reverse((0f64.to_bits(), s)));
+    while let Some(Reverse((d, v))) = heap.pop() {
+        let v = v as usize;
+        if done[v] {
+            continue;
+        }
+        done[v] = true;
+        if target.is_some_and(|t| t as usize == v) {
+            break;
+        }
+        let d = f64::from_bits(d);
+        crate::budget::charge_work((at[v + 1] - at[v]) as u64 + 1)?;
+        for &(u, w) in &to[at[v]..at[v + 1]] {
+            let nd = d + w;
+            if nd < dist[u as usize] {
+                dist[u as usize] = nd;
+                prev[u as usize] = v as u32;
+                heap.push(Reverse((nd.to_bits(), u)));
+            }
+        }
+    }
+    Ok((dist, prev))
+}
+
+/// Each vertex's triangles, the graph read as undirected and simple
+/// (NetworkX's `triangles`): each triangle found once, from its vertex of
+/// least degree, by merging sorted neighbour lists — then counted at all
+/// three.
+pub fn triangles(g: &Csr) -> Result<Vec<u64>> {
+    let ns = neighbours(g);
+    let n = g.n;
+    let rank = |v: u32| (ns[v as usize].len(), v);
+    // Each vertex's neighbours ranked after it, in id order.
+    let up: Vec<Vec<u32>> = (0..n)
+        .map(|v| {
+            ns[v]
+                .iter()
+                .copied()
+                .filter(|&u| rank(u) > rank(v as u32))
+                .collect()
+        })
+        .collect();
+    crate::budget::charge_work(up.iter().map(|u| u.len() as u64).sum())?;
+    let counts = parts(n, |r| {
+        let mut c = vec![0u64; n];
+        for v in r {
+            for &u in &up[v] {
+                let (a, b) = (&up[v], &up[u as usize]);
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            c[v] += 1;
+                            c[u as usize] += 1;
+                            c[a[i] as usize] += 1;
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+            }
+        }
+        c
+    });
+    let mut out = vec![0u64; n];
+    for c in counts {
+        for (o, x) in out.iter_mut().zip(c) {
+            *o += x;
+        }
+    }
+    Ok(out)
+}
+
+/// Betweenness centrality by Brandes' algorithm (*A faster algorithm for
+/// betweenness centrality*, 2001) over the directed simple graph, edges
+/// unweighted, normalized as NetworkX's `betweenness_centrality` is (by
+/// `1 / ((n − 1)(n − 2))`); with `samples` > 0 from that many sources
+/// chosen at random (seeded), scaled by `n / samples`.
+pub fn betweenness(g: &Csr, samples: usize, seed: u64) -> Result<Vec<f64>> {
+    let n = g.n;
+    let out = simple_out(g);
+    let sources: Vec<u32> = if samples == 0 || samples >= n {
+        (0..n as u32).collect()
+    } else {
+        // A partial shuffle: the first `samples` of a random order.
+        let mut all: Vec<u32> = (0..n as u32).collect();
+        let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+        for i in 0..samples {
+            x = crate::kernels::mix(x);
+            let j = i + (x % (n - i) as u64) as usize;
+            all.swap(i, j);
+        }
+        all.truncate(samples);
+        all
+    };
+    let total = parts(sources.len(), |r| -> Result<Vec<f64>> {
+        let mut bc = vec![0f64; n];
+        let mut sigma = vec![0f64; n];
+        let mut dist = vec![-1i64; n];
+        let mut delta = vec![0f64; n];
+        let mut order: Vec<u32> = Vec::with_capacity(n);
+        let mut queue = std::collections::VecDeque::new();
+        for &s in &sources[r] {
+            for &v in &order {
+                sigma[v as usize] = 0.0;
+                dist[v as usize] = -1;
+                delta[v as usize] = 0.0;
+            }
+            order.clear();
+            sigma[s as usize] = 1.0;
+            dist[s as usize] = 0;
+            queue.push_back(s);
+            while let Some(v) = queue.pop_front() {
+                order.push(v);
+                for &w in &out[v as usize] {
+                    let w = w as usize;
+                    if dist[w] < 0 {
+                        dist[w] = dist[v as usize] + 1;
+                        queue.push_back(w as u32);
+                    }
+                    if dist[w] == dist[v as usize] + 1 {
+                        sigma[w] += sigma[v as usize];
+                    }
+                }
+            }
+            // Dependencies back from the farthest: a vertex's successors
+            // (out-neighbours one hop farther) are done before it.
+            for &v in order.iter().rev() {
+                let v = v as usize;
+                for &w in &out[v] {
+                    let w = w as usize;
+                    if dist[w] == dist[v] + 1 {
+                        delta[v] += sigma[v] / sigma[w] * (1.0 + delta[w]);
+                    }
+                }
+                if v != s as usize {
+                    bc[v] += delta[v];
+                }
+            }
+        }
+        Ok(bc)
+    });
+    let mut bc = vec![0f64; n];
+    for part in total {
+        for (b, x) in bc.iter_mut().zip(part?) {
+            *b += x;
+        }
+    }
+    crate::budget::charge_work((sources.len() as u64).saturating_mul(g.edges() as u64 + 1))?;
+    if n > 2 {
+        let mut scale = 1.0 / ((n - 1) * (n - 2)) as f64;
+        if samples > 0 && samples < n {
+            scale *= n as f64 / samples as f64;
+        }
+        for b in &mut bc {
+            *b *= scale;
+        }
+    }
+    Ok(bc)
+}
+
+/// The Jaccard similarity of vertices' neighbourhoods (the graph read as
+/// undirected and simple): for each vertex the `top` others sharing a
+/// neighbour with it, most similar first (ties by vertex), as `(vertex,
+/// other, |N(u) ∩ N(v)| / |N(u) ∪ N(v)|)`.
+pub fn similarity(g: &Csr, top: usize) -> Result<Vec<(u32, u32, f64)>> {
+    let ns = neighbours(g);
+    let n = g.n;
+    crate::budget::charge_work(ns.iter().map(|x| (x.len() * x.len()) as u64).sum())?;
+    Ok(parts(n, |r| {
+        let mut common = vec![0u32; n];
+        let mut touched: Vec<u32> = Vec::new();
+        let mut out = Vec::new();
+        for u in r {
+            for &w in &ns[u] {
+                for &v in &ns[w as usize] {
+                    if v as usize != u {
+                        if common[v as usize] == 0 {
+                            touched.push(v);
+                        }
+                        common[v as usize] += 1;
+                    }
+                }
+            }
+            let mut found: Vec<(f64, u32)> = touched
+                .iter()
+                .map(|&v| {
+                    let c = common[v as usize] as f64;
+                    (
+                        c / (ns[u].len() as f64 + ns[v as usize].len() as f64 - c),
+                        v,
+                    )
+                })
+                .collect();
+            for &v in &touched {
+                common[v as usize] = 0;
+            }
+            touched.clear();
+            found.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            found.truncate(top);
+            out.extend(found.into_iter().map(|(j, v)| (u as u32, v, j)));
+        }
+        out
+    })
+    .concat())
+}
+
 /// The vertices read: each one's input and key, and per input and list
 /// of referenced columns, the vertices by their encoded values.
 struct Vertices {
@@ -423,39 +835,65 @@ pub fn run<'a>(
         vs.by.push(by);
     }
     let mut edges: Vec<(u32, u32)> = Vec::new();
+    let mut weights: Vec<f64> = Vec::new();
     for ei in &run.edges {
         let w = ei.width;
         for row in inputs
             .next()
             .ok_or_else(|| Error::internal("a graph's input"))?
         {
-            let row = row?;
+            let mut row = row?;
+            let weight = if ei.weight {
+                match row.pop() {
+                    Some(Value::Null) | None => continue, // no weight: no edge
+                    Some(v) => Some(number(&v).ok_or_else(|| {
+                        Error::type_mismatch("an edge's weight must be a number")
+                    })?),
+                }
+            } else {
+                None
+            };
             let end = |(v, j): (usize, usize), vals: &[Value]| {
                 encoded(vals).and_then(|k| vs.by[v][j].get(&k).copied())
             };
             if let (Some(s), Some(d)) = (end(ei.source, &row[..w]), end(ei.destination, &row[w..]))
             {
                 edges.push((s, d));
+                if let Some(x) = weight {
+                    if x.is_nan() || x < 0.0 {
+                        return Err(Error::invalid_parameter(format!(
+                            "{}'s weights must be 0 or more, not {x}",
+                            run.algorithm.name()
+                        )));
+                    }
+                    weights.push(x);
+                }
             }
         }
     }
-    let mut opt = HashMap::new();
+    let mut opt: HashMap<&str, f64> = HashMap::new();
+    let mut keys: HashMap<&str, Value> = HashMap::new();
     for (name, e) in &run.options {
         let v = e.eval(&env(&Vec::new(), ctx, outer))?;
-        let x = match v {
-            Value::Int(i) => i as f64,
-            Value::Float(f) => f,
-            Value::Null => continue,
-            other => match other.render().parse::<f64>() {
-                Ok(f) => f,
-                Err(_) => {
-                    return Err(Error::invalid_parameter(format!(
-                        "{}'s {name} must be a number",
-                        run.algorithm.name()
-                    )));
-                }
-            },
-        };
+        let kind = run
+            .algorithm
+            .options()
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|o| o.1);
+        if kind == Some(Opt::Key) {
+            keys.insert(name.as_str(), v);
+            continue;
+        }
+        if v.is_null() {
+            continue;
+        }
+        let x = number(&v).ok_or_else(|| {
+            Error::invalid_parameter(format!(
+                "{}'s {name} must be a number",
+                run.algorithm.name()
+            ))
+        })?;
         opt.insert(name.as_str(), x);
     }
     let option = |name: &str| -> f64 {
@@ -463,58 +901,150 @@ pub fn run<'a>(
             run.algorithm
                 .options()
                 .iter()
-                .find(|(n, _)| *n == name)
-                .map_or(0.0, |&(_, d)| d)
+                .find_map(|(n, o)| match o {
+                    Opt::Number(d) if *n == name => Some(*d),
+                    _ => None,
+                })
+                .unwrap_or(0.0)
         })
     };
+    let count = |name: &str| -> Result<usize> {
+        let x = option(name);
+        if !(0.0..=1e12).contains(&x) || x.fract() != 0.0 {
+            return Err(Error::invalid_parameter(format!(
+                "{}'s {name} must be a whole number of 0 or more",
+                run.algorithm.name()
+            )));
+        }
+        Ok(x as usize)
+    };
     let g = Csr::new(vs.keys.len(), &edges);
-    drop(edges);
-    let values: Vec<Vec<Value>> = match run.algorithm {
+    // The vertex `v` as a row's two columns.
+    let key_text = run.key_text;
+    let vertex = |v: u32| -> [Value; 2] {
+        let (i, key) = &vs.keys[v as usize];
+        let id = if key_text {
+            Value::Text(key.iter().map(Value::render).collect::<Vec<_>>().join(", "))
+        } else {
+            key.first().cloned().unwrap_or(Value::Null)
+        };
+        [Value::Text(run.vertices[*i].element.clone()), id]
+    };
+    let per_vertex = |vals: Vec<Value>| -> Vec<Row> {
+        vals.into_iter()
+            .enumerate()
+            .map(|(v, x)| {
+                let mut row: Row = vertex(v as u32).into();
+                row.push(x);
+                row
+            })
+            .collect()
+    };
+    let rows: Vec<Row> = match run.algorithm {
         Algorithm::PageRank => {
             let damping = option("damping");
-            let iterations = option("iterations");
             let tolerance = option("tolerance");
-            if !(0.0..=1.0).contains(&damping) || iterations < 0.0 || tolerance < 0.0 {
+            if !(0.0..=1.0).contains(&damping) || tolerance < 0.0 {
                 return Err(Error::invalid_parameter(
-                    "graph_pagerank takes a damping in [0, 1], iterations and a tolerance of 0 or more",
+                    "graph_pagerank takes a damping in [0, 1] and a tolerance of 0 or more",
                 ));
             }
-            pagerank(&g, damping, iterations as usize, tolerance)?
-                .into_iter()
-                .map(|r| vec![Value::Float(r)])
-                .collect()
+            let r = pagerank(&g, damping, count("iterations")?, tolerance)?;
+            per_vertex(r.into_iter().map(Value::Float).collect())
         }
-        Algorithm::Components => components(&g)?
-            .into_iter()
-            .map(|c| vec![Value::Int(c as i64)])
-            .collect(),
+        Algorithm::Components => per_vertex(
+            components(&g)?
+                .into_iter()
+                .map(|c| Value::Int(c as i64))
+                .collect(),
+        ),
         Algorithm::Degrees => (0..g.n)
             .map(|v| {
-                vec![
-                    Value::Int(g.inn(v).len() as i64),
-                    Value::Int(g.out(v).len() as i64),
-                ]
+                let mut row: Row = vertex(v as u32).into();
+                row.push(Value::Int(g.inn(v).len() as i64));
+                row.push(Value::Int(g.out(v).len() as i64));
+                row
             })
             .collect(),
-    };
-    let key_text = run.key_text;
-    let out = vs
-        .keys
-        .into_iter()
-        .zip(values)
-        .map(move |((i, key), vals)| {
-            let id = if key_text {
-                Value::Text(key.iter().map(Value::render).collect::<Vec<_>>().join(", "))
-            } else {
-                key.into_iter().next().unwrap_or(Value::Null)
+        Algorithm::Triangles => per_vertex(
+            triangles(&g)?
+                .into_iter()
+                .map(|c| Value::Int(c as i64))
+                .collect(),
+        ),
+        Algorithm::Betweenness => {
+            let b = betweenness(&g, count("samples")?, option("seed").to_bits())?;
+            per_vertex(b.into_iter().map(Value::Float).collect())
+        }
+        Algorithm::Communities => {
+            let resolution = option("resolution");
+            if resolution.is_nan() || resolution <= 0.0 {
+                return Err(Error::invalid_parameter(
+                    "graph_communities' resolution must be more than 0",
+                ));
+            }
+            let c = crate::leiden::communities(&g, resolution, option("seed").to_bits())?;
+            per_vertex(c.into_iter().map(|c| Value::Int(c as i64)).collect())
+        }
+        Algorithm::Similarity => {
+            let mut out = Vec::new();
+            for (u, v, j) in similarity(&g, count("top")?)? {
+                let mut row: Row = vertex(u).into();
+                row.extend(vertex(v));
+                row.push(Value::Float(j));
+                out.push(row);
+            }
+            out
+        }
+        Algorithm::ShortestPaths => {
+            // A vertex by its key's value, in any vertex table of one key
+            // column.
+            let find = |name: &str| -> Option<u32> {
+                let v = keys.get(name)?;
+                let k = encoded(std::slice::from_ref(v))?;
+                run.vertices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, vi)| vi.key == 1)
+                    .find_map(|(i, _)| vs.by[i][0].get(&k).copied())
             };
-            let mut row: Row = Vec::with_capacity(2 + vals.len());
-            row.push(Value::Text(run.vertices[i].element.clone()));
-            row.push(id);
-            row.extend(vals);
-            Ok(row)
-        });
-    Ok(Box::new(out.collect::<Vec<_>>().into_iter()))
+            let target = keys.get("target").map(|_| find("target"));
+            match (find("source"), target) {
+                (None, _) | (_, Some(None)) => Vec::new(),
+                (Some(s), t) => {
+                    let t = t.flatten();
+                    let (dist, prev) = if run.edges.iter().any(|e| e.weight) {
+                        dijkstra(&g, &edges, &weights, s, t)?
+                    } else {
+                        bfs(&g, s, t)?
+                    };
+                    let wanted = |v: usize| t.is_none_or(|t| t as usize == v);
+                    (0..g.n)
+                        .filter(|&v| dist[v].is_finite() && wanted(v))
+                        .map(|v| {
+                            let mut row: Row = vertex(v as u32).into();
+                            row.push(Value::Float(dist[v]));
+                            match prev[v] {
+                                NONE => row.extend([Value::Null, Value::Null]),
+                                p => row.extend(vertex(p)),
+                            }
+                            row
+                        })
+                        .collect()
+                }
+            }
+        }
+    };
+    Ok(Box::new(rows.into_iter().map(Ok)))
+}
+
+/// A value as a number, if it is one.
+fn number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(i) => Some(*i as f64),
+        Value::Float(f) => Some(*f),
+        other => other.render().parse::<f64>().ok(),
+    }
 }
 
 #[cfg(test)]
@@ -596,6 +1126,174 @@ mod tests {
         let edges: Vec<(u32, u32)> = (1..n as u32).rev().map(|v| (v, v - 1)).collect();
         let g = Csr::new(n, &edges);
         assert!(components(&g).unwrap().iter().all(|&c| c == 0));
+    }
+
+    fn random_graph(n: usize, m: usize, seed: u64) -> Vec<(u32, u32)> {
+        let mut x = seed;
+        (0..m)
+            .map(|_| {
+                x = crate::kernels::mix(x);
+                ((x % n as u64) as u32, ((x >> 32) % n as u64) as u32)
+            })
+            .collect()
+    }
+
+    /// All shortest-path lengths by Floyd–Warshall (hops or weights).
+    fn floyd(n: usize, edges: &[(u32, u32)], w: &[f64]) -> Vec<Vec<f64>> {
+        let mut d = vec![vec![f64::INFINITY; n]; n];
+        for (v, row) in d.iter_mut().enumerate() {
+            row[v] = 0.0;
+        }
+        for (i, &(a, b)) in edges.iter().enumerate() {
+            let x = w.get(i).copied().unwrap_or(1.0);
+            let slot = &mut d[a as usize][b as usize];
+            *slot = slot.min(x);
+        }
+        for k in 0..n {
+            for i in 0..n {
+                for j in 0..n {
+                    let via = d[i][k] + d[k][j];
+                    if via < d[i][j] {
+                        d[i][j] = via;
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn paths_are_shortest() {
+        for trial in 0..30u64 {
+            let n = 2 + (trial as usize * 7) % 60;
+            let e = random_graph(n, n * (1 + trial as usize % 3), trial + 1);
+            let w: Vec<f64> = (0..e.len())
+                .map(|i| ((i as u64 * 2654435761 + trial) % 10) as f64)
+                .collect();
+            let g = Csr::new(n, &e);
+            let hops = floyd(n, &e, &[]);
+            let least = floyd(n, &e, &w);
+            for s in 0..n.min(5) as u32 {
+                let (d, prev) = bfs(&g, s, None).unwrap();
+                let (dw, prevw) = dijkstra(&g, &e, &w, s, None).unwrap();
+                for v in 0..n {
+                    assert_eq!(d[v], hops[s as usize][v], "trial {trial} {s}->{v}");
+                    assert_eq!(dw[v], least[s as usize][v], "trial {trial} {s}->{v}");
+                    // The previous vertex is one step nearer.
+                    if prev[v] != NONE {
+                        assert_eq!(d[prev[v] as usize] + 1.0, d[v]);
+                    }
+                    if prevw[v] != NONE {
+                        assert!(dw[prevw[v] as usize] <= dw[v]);
+                    }
+                }
+                // A target stops early but is right.
+                let t = (s as usize + 1) % n;
+                assert_eq!(
+                    bfs(&g, s, Some(t as u32)).unwrap().0[t],
+                    hops[s as usize][t]
+                );
+            }
+        }
+        // A wide graph takes the bottom-up steps.
+        let n = 20_000;
+        let e = random_graph(n, n * 8, 99);
+        let g = Csr::new(n, &e);
+        let (d, _) = bfs(&g, 0, None).unwrap();
+        let (dw, _) = dijkstra(&g, &e, &vec![1.0; e.len()], 0, None).unwrap();
+        assert_eq!(d, dw);
+    }
+
+    #[test]
+    fn triangles_betweenness_and_similarity_as_brute_force() {
+        for trial in 0..20u64 {
+            let n = 3 + (trial as usize * 5) % 40;
+            let e = random_graph(n, n * 2, trial + 7);
+            let g = Csr::new(n, &e);
+            let mut adj = vec![vec![false; n]; n];
+            for &(a, b) in &e {
+                if a != b {
+                    adj[a as usize][b as usize] = true;
+                    adj[b as usize][a as usize] = true;
+                }
+            }
+            // Triangles: every triple.
+            let t = triangles(&g).unwrap();
+            for v in 0..n {
+                let mut c = 0;
+                for a in 0..n {
+                    for b in a + 1..n {
+                        if adj[v][a] && adj[v][b] && adj[a][b] {
+                            c += 1;
+                        }
+                    }
+                }
+                assert_eq!(t[v], c, "trial {trial} vertex {v}");
+            }
+            // Jaccard: every pair sharing a neighbour.
+            let sim = similarity(&g, usize::MAX).unwrap();
+            for &(u, v, j) in &sim {
+                let (u, v) = (u as usize, v as usize);
+                let both = (0..n).filter(|&w| adj[u][w] && adj[v][w]).count() as f64;
+                let any = (0..n).filter(|&w| adj[u][w] || adj[v][w]).count() as f64;
+                assert!((j - both / any).abs() < 1e-12);
+            }
+            let pairs = (0..n)
+                .flat_map(|u| (0..n).map(move |v| (u, v)))
+                .filter(|&(u, v)| u != v && (0..n).any(|w| adj[u][w] && adj[v][w]))
+                .count();
+            assert_eq!(sim.len(), pairs);
+            // Betweenness: shortest paths through each vertex, counted.
+            let mut simple: Vec<(u32, u32)> = e.clone();
+            simple.sort_unstable();
+            simple.dedup();
+            let d = floyd(n, &simple, &[]);
+            // The number of shortest paths from s to t, by dynamic programming.
+            let mut sigma = vec![vec![0f64; n]; n];
+            for s in 0..n {
+                let mut order: Vec<usize> = (0..n).filter(|&v| d[s][v].is_finite()).collect();
+                order.sort_by(|&a, &b| d[s][a].total_cmp(&d[s][b]));
+                sigma[s][s] = 1.0;
+                for &v in &order {
+                    for &(a, b) in &simple {
+                        if b as usize == v && a != b && d[s][a as usize] + 1.0 == d[s][v] {
+                            sigma[s][v] += sigma[s][a as usize];
+                        }
+                    }
+                }
+            }
+            let bc = betweenness(&g, 0, 1).unwrap();
+            for v in 0..n {
+                let mut x = 0.0;
+                for s in 0..n {
+                    for t in 0..n {
+                        if s == v || t == v || s == t || !d[s][t].is_finite() {
+                            continue;
+                        }
+                        if d[s][v] + d[v][t] == d[s][t] {
+                            x += sigma[s][v] * sigma[v][t] / sigma[s][t];
+                        }
+                    }
+                }
+                if n > 2 {
+                    x /= ((n - 1) * (n - 2)) as f64;
+                }
+                assert!(
+                    (bc[v] - x).abs() < 1e-9,
+                    "trial {trial} vertex {v}: {} {x}",
+                    bc[v]
+                );
+            }
+        }
+        // Sampled: every source sampled is the whole.
+        let e = random_graph(30, 90, 3);
+        let g = Csr::new(30, &e);
+        assert_eq!(
+            betweenness(&g, 30, 5).unwrap(),
+            betweenness(&g, 0, 5).unwrap()
+        );
+        let half = betweenness(&g, 15, 5).unwrap();
+        assert!(half.iter().all(|x| x.is_finite() && *x >= 0.0));
     }
 
     #[test]

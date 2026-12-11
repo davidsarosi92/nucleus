@@ -1,6 +1,6 @@
-# Graph algorithms over a property graph (PLAN.md §M17 GR1): the CSR made
-# from the edge tables when the call runs.  nucleus-only.  PageRank's
-# values checked against the definition iterated independently.
+# Graph algorithms over a property graph (PLAN.md §M17 GR1–GR2): the CSR
+# made from the edge tables when the call runs.  nucleus-only.  Values
+# checked against the definitions computed independently (Python loops).
 
 statement ok
 CREATE TABLE person (id INT PRIMARY KEY, name TEXT)
@@ -122,3 +122,150 @@ DROP TABLE lives, knows, person, city
 
 statement ok
 DROP ROLE reader
+
+# §M17 GR2: paths, triangles, betweenness, similarity, communities.
+
+statement ok
+CREATE TABLE town (name TEXT PRIMARY KEY)
+
+statement ok
+CREATE TABLE road (a TEXT, b TEXT, km FLOAT, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO town VALUES ('a'), ('b'), ('c'), ('d'), ('e'), ('f')
+
+statement ok
+INSERT INTO road VALUES ('a', 'b', 4), ('a', 'c', 1), ('c', 'b', 2), ('b', 'd', 5), ('c', 'd', 8), ('d', 'e', 3), ('e', 'a', 1), ('f', 'f', 1)
+
+statement ok
+CREATE PROPERTY GRAPH roads VERTEX TABLES (town KEY (name)) EDGE TABLES (road KEY (a, b) SOURCE KEY (a) REFERENCES town (name) DESTINATION KEY (b) REFERENCES town (name))
+
+# Hops (breadth first), each vertex's previous on a shortest path.
+query TRT
+SELECT id, distance, previous FROM graph_shortest_paths(roads, source => 'a') ORDER BY id
+----
+a 0.000 NULL
+b 1.000 a
+c 1.000 a
+d 2.000 b
+e 3.000 d
+
+# By an edge property (Dijkstra): a-c-b is shorter than a-b.
+query TRT
+SELECT id, distance, previous FROM graph_shortest_paths(roads, source => 'a', weight => 'km') ORDER BY id
+----
+a 0.000 NULL
+b 3.000 c
+c 1.000 a
+d 8.000 b
+e 11.000 d
+
+query TR
+SELECT id, distance FROM graph_shortest_paths(roads, source => 'a', target => 'e', weight => 'km')
+----
+e 11.000
+
+query I
+SELECT count(*) FROM graph_shortest_paths(roads, source => 'zz')
+----
+0
+
+query I
+SELECT count(*) FROM graph_shortest_paths(roads, source => 'f', target => 'a')
+----
+0
+
+# Undirected and simple: (a, b, c) and (b, c, d); f's loop is none.
+query TI
+SELECT id, triangles FROM graph_triangles(roads) ORDER BY id
+----
+a 1
+b 2
+c 2
+d 1
+e 0
+f 0
+
+query TT
+SELECT id, round(betweenness::numeric, 4)::text FROM graph_betweenness(roads) ORDER BY id
+----
+a 0.3000
+b 0.0750
+c 0.0750
+d 0.3000
+e 0.3000
+f 0.0000
+
+query TTT
+SELECT id, other, round(similarity::numeric, 4)::text FROM graph_similarity(roads, top => 2) ORDER BY id, similarity DESC, other
+----
+a d 1.0000
+a b 0.2000
+b e 0.6667
+b c 0.5000
+c e 0.6667
+c b 0.5000
+d a 1.0000
+d b 0.2000
+e b 0.6667
+e c 0.6667
+
+statement error 22023
+SELECT * FROM graph_shortest_paths(roads)
+
+statement error 42703
+SELECT * FROM graph_shortest_paths(roads, source => 'a', weight => 'nope')
+
+statement error 22023
+SELECT * FROM graph_similarity(roads, top => -1)
+
+statement error 22023
+SELECT * FROM graph_communities(roads, resolution => 0)
+
+# Two cliques of four, one edge between: two communities.
+statement ok
+CREATE TABLE n (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE e (s INT, d INT, PRIMARY KEY (s, d))
+
+statement ok
+INSERT INTO n SELECT x FROM generate_series(1, 8) x
+
+statement ok
+INSERT INTO e SELECT a, b FROM generate_series(1, 4) a, generate_series(1, 4) b WHERE a < b
+
+statement ok
+INSERT INTO e SELECT a, b FROM generate_series(5, 8) a, generate_series(5, 8) b WHERE a < b
+
+statement ok
+INSERT INTO e VALUES (4, 5)
+
+statement ok
+CREATE PROPERTY GRAPH two VERTEX TABLES (n) EDGE TABLES (e KEY (s, d) SOURCE KEY (s) REFERENCES n (id) DESTINATION KEY (d) REFERENCES n (id))
+
+query II
+SELECT id, community FROM graph_communities(two) ORDER BY id
+----
+1 0
+2 0
+3 0
+4 0
+5 1
+6 1
+7 1
+8 1
+
+query I
+SELECT count(DISTINCT community) FROM graph_communities(two, resolution => 0.01)
+----
+1
+
+statement ok
+DROP PROPERTY GRAPH two
+
+statement ok
+DROP PROPERTY GRAPH roads
+
+statement ok
+DROP TABLE e, n, road, town

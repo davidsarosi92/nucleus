@@ -697,11 +697,13 @@ fn hidden(c: &str) -> String {
 /// A graph algorithm's inputs (§M17 GR1): for each vertex table (those
 /// with label `vertices`, or all), the query of its key and the columns
 /// its edges reference; for each edge table (those with label `edges`, or
-/// all) whose ends are both among them, the query of its ends' columns.
+/// all) whose ends are both among them, the query of its ends' columns —
+/// and its property `weight`'s value, if one is named (GR2).
 pub fn algorithm_inputs(
     g: &Graph,
     vertices: Option<&str>,
     edges: Option<&str>,
+    weight: Option<&str>,
 ) -> Result<(
     Vec<(String, crate::graph_algo::VertexInput)>,
     Vec<(String, crate::graph_algo::EdgeInput)>,
@@ -761,18 +763,28 @@ pub fn algorithm_inputs(
         let (Some(source), Some(destination)) = (end(src), end(dst)) else {
             continue; // an end outside the vertices chosen
         };
-        let read: Vec<String> = src
+        let mut read: Vec<String> = src
             .columns
             .iter()
             .chain(&dst.columns)
             .map(|c| ident(c))
             .collect();
+        if let Some(w) = weight {
+            let Some((_, sql)) = e.properties().into_iter().find(|(n, _)| n == w) else {
+                return Err(Error::undefined_column(format!(
+                    "edge table \"{}\" of property graph \"{}\" has no property \"{w}\"",
+                    e.alias, g.name
+                )));
+            };
+            read.push(format!("({sql})"));
+        }
         edge_inputs.push((
             format!("SELECT {} FROM {}", read.join(", "), ident(&e.table)),
             EdgeInput {
                 source,
                 destination,
                 width: src.columns.len(),
+                weight: weight.is_some(),
             },
         ));
     }

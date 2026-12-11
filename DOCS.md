@@ -10324,7 +10324,7 @@ the materialized-only view is its query), `tests/definitions.rs`
 (replayed).
 
 
-### 8.51 Graph algorithms (`graph_algo`, §M17 GR1)
+### 8.51 Graph algorithms (`graph_algo`, `leiden`, §M17 GR1–GR2)
 
 Algorithms over a property graph (§8 `CREATE PROPERTY GRAPH`), as `FROM`
 items:
@@ -10335,6 +10335,12 @@ SELECT * FROM graph_pagerank(g [, damping => 0.85] [, iterations => 100]
                                [, edges => 'label']);
 SELECT * FROM graph_components(g [, vertices => …] [, edges => …]);
 SELECT * FROM graph_degrees(g [, vertices => …] [, edges => …]);
+SELECT * FROM graph_shortest_paths(g, source => key [, target => key]
+                                     [, weight => 'property'] …);
+SELECT * FROM graph_communities(g [, resolution => 1.0] [, seed => 1] …);
+SELECT * FROM graph_triangles(g …);
+SELECT * FROM graph_betweenness(g [, samples => 0] [, seed => 1] …);
+SELECT * FROM graph_similarity(g [, top => 10] …);
 ```
 
 The graph is named bare or as a string; options are `name => value`
@@ -10356,6 +10362,34 @@ by `, `), then the algorithm's columns:
   (direction ignored) by Afforest, numbered from 0 in the order of each
   one's first vertex.
 - `graph_degrees` → `in_degree`, `out_degree`.
+- `graph_shortest_paths` → `distance`, `previous_element`, `previous`:
+  the vertices reachable from `source` along out-edges (each a row; with
+  `target`, that one), the distance and the vertex before it on a
+  shortest path (`NULL` at the source; follow `previous` back for the
+  path).  `source` / `target` are a key's value, converted to the key's
+  type, found in the vertex tables of one key column; none such, no rows;
+  `source` is required (`22023`).  Without `weight`, hops, by a
+  direction-optimizing breadth-first search (a large frontier looks the
+  other way: each unreached vertex asks its in-neighbours); with `weight
+  => 'p'`, the least sum of the edges' property `p` (every edge table
+  kept must have it, `42703`; an edge whose weight is `NULL` is left out;
+  a negative one is `22023`) by Dijkstra's algorithm.  Both stop once the
+  target is reached.
+- `graph_communities` → `community`: Leiden (modularity with `resolution`
+  γ, the graph read as undirected with parallel edges adding weight; each
+  community found is connected), numbered from 0 in the order of each
+  one's first vertex.  Seeded: the same graph and `seed` give the same
+  communities.  A larger γ gives smaller communities.
+- `graph_triangles` → `triangles`: the triangles each vertex is in, the
+  graph read as undirected and simple (NetworkX's `triangles`).
+- `graph_betweenness` → `betweenness`: Brandes' algorithm over the
+  directed simple graph, unweighted, normalized by `1 / ((n − 1)(n − 2))`
+  as NetworkX's `betweenness_centrality`; `samples => k` estimates it from
+  `k` sources chosen at random (seeded), scaled by `n / k`.
+- `graph_similarity` → `other_element`, `other`, `similarity`: for each
+  vertex the `top` others sharing a neighbour with it, by the Jaccard
+  similarity of their neighbourhoods (undirected, simple), most similar
+  first — one row a pair.
 
 How it runs: the binder reads each vertex table's key (and the columns
 edges reference) and each edge table's ends as ordinary queries — the
@@ -10370,8 +10404,11 @@ statement's threads (`parallel_workers`) and under its deadline.  Nothing
 is stored: each call reads the graph as of its snapshot.
 
 Tests: `crates/testkit/slt/101_graph_algorithms.slt` (values against the
-definition iterated independently); the module's unit tests (Afforest
-against a union–find on 60 random graphs and a long chain).
+definitions computed independently); the modules' unit tests — Afforest
+against a union–find, paths against Floyd–Warshall, triangles,
+similarity and betweenness against brute force on random graphs, Leiden
+on cliques, planted groups (found exactly) and random graphs (each
+community connected, the same for the same seed).
 
 ## 9. Server (`nucleus-server`)
 

@@ -16793,6 +16793,33 @@ backwards, the slt in every executor and on changing ranges, a reader
 without rights on an edge table refused.  NetworkX and igraph were not
 installed here, so the cross-check is by definition; GR4 measures.
 
+**GR2 — paths and communities ✅ (2026-12-11).**  In `graph_algo.rs`
+and `leiden.rs`: `graph_shortest_paths(g, source => …, [target => …,
+weight => 'property'])` — unweighted by direction-optimizing BFS (Beamer,
+Asanović & Patterson, SC 2012: bottom-up when the frontier's edges pass
+1/14 of those unexplored and it holds 1/24 of the vertices), weighted by
+Dijkstra (binary heap; weights from the edge tables' property, read in
+their queries), each row a reached vertex with its distance and previous
+vertex; `graph_communities` by Leiden (Traag, Waltman & van Eck 2019,
+from the paper: fast local moving from a queue, refinement merging
+singletons into well-connected subcommunities chosen by `exp(gain/θ)`,
+θ = 0.01, aggregation on the refined partition — the moved one where
+refinement merged nothing, so each level shrinks); `graph_triangles`
+(degree-ordered merging of sorted neighbour lists); `graph_betweenness`
+(Brandes 2001, parallel over sources, NetworkX's normalization, sampled
+sources scaled by n/k); `graph_similarity` (Jaccard, top k per vertex,
+by counting common neighbours through two hops).  The options are now
+typed (a number, a key's value converted to the key's type, a property's
+name).  Checked: paths against Floyd–Warshall on 30 random graphs (both
+searches, the previous vertex one step nearer, targets) and a 20,000-
+vertex graph that takes bottom-up steps; triangles, Jaccard and
+betweenness against brute force on 20 random graphs; Leiden on cliques
+(two, a ring of six), four planted groups found exactly (modularity at
+least the planted partition's), 20 random graphs each community
+connected and the same for the same seed; the slt's values against
+independent Python.  Not taken: delta-stepping (Dijkstra first; GR4
+measures whether it is needed), weighted betweenness and communities.
+
 ### §M17.5 — Read replicas, failover, management ✅
 
 Several servers on one database before the distributed layer: one writes,
