@@ -270,15 +270,18 @@ impl Transport for NodeTransport {
         self.node.range_end(key)
     }
 
+    /// Its node in the high half (whose answer [`Transport::gone`]
+    /// asks), random below.
     fn txn_id(&self) -> TxnId {
-        loop {
-            let mut b = [0u8; 16];
-            self.platform.rng().fill_unpredictable(&mut b);
-            let id = u128::from_be_bytes(b);
-            if id != 0 {
-                return id;
-            }
-        }
+        let mut b = [0u8; 8];
+        self.platform.rng().fill_unpredictable(&mut b);
+        (u128::from(self.node.id()) << 64) | u128::from(u64::from_be_bytes(b).max(1))
+    }
+
+    async fn gone(&self, txn: TxnId) -> bool {
+        // (`as`: the high half.)
+        let n = (txn >> 64) as u64;
+        n != 0 && !self.node.answers(n)
     }
 
     fn max_offset(&self) -> u64 {

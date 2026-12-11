@@ -2446,17 +2446,21 @@ client's operation succeeded, from the fault to 10 s past its healing:
 
 | fault | faults | median | longest |
 |---|---:|---:|---:|
-| a link slow (20–200 ms a chunk) | 15 | 0.14 s | 0.34 s |
-| cut off from what comes in | 20 | 0.33 s | 3.7 s |
-| paused (`SIGSTOP`) | 17 | 0.80 s | 3.5 s |
-| killed, started again | 16 | 0.47 s | 5.1 s |
+| a link slow (20–200 ms a chunk) | 15 | 0.18 s | 0.72 s |
+| cut off from what comes in | 20 | 0.23 s | 1.4 s |
+| paused (`SIGSTOP`) | 17 | 0.38 s | 3.8 s |
+| killed, started again | 16 | 0.27 s | 5.1 s |
 
-Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS 27.2.1 — nucleus cbced32c+changes — 2026-12-10
+Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS 27.2.1 — nucleus cd2a6e83+changes — 2026-12-11
 
-An election takes 100–200 ms; the longer pauses are the faulted node's
-transactions: their intents on the hot keys hold every other client
-until their records are taken for abandoned (2 s), and a kill's run
-longer still (issue #41).  A node killed and started again replays at
+An election takes 100–200 ms.  A faulted node's transactions no longer
+hold the hot keys until their records expire (2 s): a waiter asks the
+coordinator's node and takes them for abandoned if it does not answer,
+and a staging one whose writes are all there is found committed
+(issue #41).  The longest pauses vary from run to run (paused: 2.4–3.8
+s over three runs of the same seed; killed 1.4–5.1 s): what still holds
+is a write forwarded to a paused leader (its answer may yet come, so it
+is not sent again) and a killed node's restart.  A node killed and started again replays at
 most 64 MiB of its range store's log (379 MiB at the peak, from 2 GiB
 before; issue #40).
 

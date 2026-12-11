@@ -985,6 +985,9 @@ pub struct Client {
     /// It failed inside a transaction block: the next statement is
     /// refused (`08007`), not run alone on another server.
     lost: bool,
+    /// The socket under `conn`, when it is TCP: for a wait on an answer
+    /// given up ([`Client::kv_while`]).
+    socket: Option<TcpStream>,
 }
 
 /// Whether `sql` is a `ROLLBACK` (or `ABORT`): what a lost transaction
@@ -1167,6 +1170,7 @@ impl Client {
         };
         stream.set_nodelay(true)?;
         stream.set_read_timeout(config.read_timeout)?;
+        let socket = stream.try_clone().ok();
         let (stream, binding): (Box<dyn Stream>, _) = match &config.tls {
             Some(tls) => {
                 let s = tls.connect(stream, &config.host)?;
@@ -1174,7 +1178,9 @@ impl Client {
             }
             None => (Box::new(stream), None),
         };
-        Self::hello(stream, binding, config)
+        let mut c = Self::hello(stream, binding, config)?;
+        c.socket = socket;
+        Ok(c)
     }
 
     /// Says Hello over `stream`, a connection already made — to a
@@ -1202,6 +1208,7 @@ impl Client {
             last_commit: 0,
             broken: false,
             lost: false,
+            socket: None,
         };
         // Version 4: no password in Hello; the server asks for a proof.
         let mut hello = PROTOCOL_VERSION.to_le_bytes().to_vec();
@@ -2099,6 +2106,63 @@ impl Client {
             )));
         }
         self.send(nucleus_wire::kind::KV, &nucleus_wire::kv::encode(op, hops))?;
+        let (kind, body) = self.read()?;
+        match kind {
+            b'E' => Err(Error::Server(Input::new(&body).server_error()?)),
+            nucleus_wire::kind::KV_REPLY => Ok(nucleus_wire::kv::read_reply(&body)?),
+            k => Err(Error::Protocol(format!(
+                "unexpected message {:?} for a key-value call",
+                k as char
+            ))),
+        }
+    }
+
+    /// [`kv`](Self::kv), its answer waited for only while `wait()` says
+    /// so — asked every `every` until the answer begins to come (a node
+    /// forwarding a call that may run twice, its peer fallen silent
+    /// meanwhile: nucleus gh #41).  Given up: an error of kind
+    /// `TimedOut`, and the connection is not to be used again (the
+    /// answer may yet come).  Not over TCP: waited for as `kv` does.
+    pub fn kv_while(
+        &mut self,
+        op: &nucleus_wire::kv::Op,
+        hops: u8,
+        every: Duration,
+        mut wait: impl FnMut() -> bool,
+    ) -> Result<nucleus_wire::kv::Reply, Error> {
+        if self.version < 16 || self.socket.is_none() {
+            return self.kv(op, hops);
+        }
+        self.send(nucleus_wire::kind::KV, &nucleus_wire::kv::encode(op, hops))?;
+        if self.conn.buffer().is_empty()
+            && let Some(socket) = &self.socket
+        {
+            let long = self.config.read_timeout;
+            socket.set_read_timeout(Some(every.max(Duration::from_millis(1))))?;
+            let came = loop {
+                match socket.peek(&mut [0u8; 1]) {
+                    Ok(_) => break Ok(()),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        if !wait() {
+                            self.broken = true;
+                            break Err(Error::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "the answer was given up",
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => break Err(Error::Io(e)),
+                }
+            };
+            socket.set_read_timeout(long)?;
+            came?;
+        }
         let (kind, body) = self.read()?;
         match kind {
             b'E' => Err(Error::Server(Input::new(&body).server_error()?)),

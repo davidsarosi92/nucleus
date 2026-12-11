@@ -293,6 +293,8 @@ pub struct KvNode {
     /// tried again for [`UNREACHED_FOR`] (a node just killed stays the
     /// leader its peers know until they elect another).
     unreached: Mutex<BTreeMap<String, Instant>>,
+    /// Each node's answer to [`KvNode::answers`] lately, and when.
+    answered: Mutex<BTreeMap<NodeId, (Instant, bool)>>,
     call_timeout: Duration,
     /// A tick of its clock.
     tick: Duration,
@@ -350,6 +352,7 @@ impl KvNode {
             pool: Mutex::new(BTreeMap::new()),
             freed: Condvar::new(),
             unreached: Mutex::new(BTreeMap::new()),
+            answered: Mutex::new(BTreeMap::new()),
             call_timeout,
             tick: config.tick,
         });
@@ -405,6 +408,32 @@ impl KvNode {
         self.host.source()
     }
 
+    /// Whether node `n` answers (gh #41): asked at most every
+    /// [`ANSWERS_FOR`], its answer waited for [`PING_WAIT`] — killed,
+    /// paused, cut off, it does not.  Not a node it knows the address of:
+    /// taken to.
+    pub fn answers(&self, n: NodeId) -> bool {
+        if n == self.id {
+            return true;
+        }
+        if let Some(&(at, yes)) = lock(&self.answered).get(&n)
+            && at.elapsed() < ANSWERS_FOR
+        {
+            return yes;
+        }
+        let Some(address) = self.host.address_of(n) else {
+            return true;
+        };
+        let address = String::from_utf8_lossy(&address).into_owned();
+        let until = Instant::now() + PING_WAIT;
+        let waiting = || Instant::now() < until;
+        let yes = self
+            .forward(&address, &WireOp::Ping, 0, until, Some(&waiting))
+            .is_ok();
+        lock(&self.answered).insert(n, (Instant::now(), yes));
+        yes
+    }
+
     /// A key-value call served: run here if this node leads the key's
     /// range, else forwarded (`hops` taken so far) where it is led —
     /// asked again while no leader is known, for a while.
@@ -428,6 +457,7 @@ impl KvNode {
                 }
                 _ => return Reply::Unavailable,
             },
+            WireOp::Ping => return Reply::Done(None),
         };
         // A transaction's command over a span: told so when the span is
         // no longer one range's here (the coordinator cuts it again).
@@ -437,6 +467,10 @@ impl KvNode {
         };
         let until = Instant::now() + 2 * self.call_timeout;
         let mut wait = Duration::from_millis(10);
+        // A forward given up on a node fallen silent (gh #41): asked of
+        // it again only on the same terms.
+        let mut gave_up: Option<NodeId> = None;
+        let again = repeatable(&raft);
         loop {
             match self.host.call(raft.clone()) {
                 Answer::Done(out) => {
@@ -454,8 +488,20 @@ impl KvNode {
                     if n != self.id && !address.is_empty() && hops < MAX_HOPS =>
                 {
                     let address = String::from_utf8_lossy(&address).into_owned();
-                    match self.forward(&address, op, hops + 1, until) {
+                    // Given up if `n` falls silent while it is waited on
+                    // (a peer heard of late: alive when asked), or if it
+                    // was given up on already — a call that may run twice
+                    // only.
+                    let heard = |t: Option<u64>| t.is_some_and(|t| t < SILENT_TICKS);
+                    let watch = (again
+                        && (heard(self.host.silent_ticks(n)) || gave_up == Some(n)))
+                    .then_some(n);
+                    let heard_n = || self.host.silent_ticks(n).is_none_or(|t| t < SILENT_TICKS);
+                    let wait: Option<&dyn Fn() -> bool> = watch.map(|_| &heard_n as _);
+                    let fw = self.forward(&address, op, hops + 1, until, wait);
+                    match fw {
                         Ok(Reply::Unavailable) | Err(Sent::No) => {}
+                        Err(Sent::GaveUp) => gave_up = Some(n),
                         Ok(r) => return r,
                         // Sent, its answer lost: it may have run.
                         Err(Sent::Maybe) => return Reply::Unknown,
@@ -483,7 +529,14 @@ impl KvNode {
     /// `until` — so a statement's many calls neither open a connection
     /// each (sockets, a thread at the other node, ports left in TIME_WAIT
     /// on close: CI's runners failed so) nor fail for want of one.
-    fn forward(&self, address: &str, op: &WireOp, hops: u8, until: Instant) -> Result<Reply, Sent> {
+    fn forward(
+        &self,
+        address: &str,
+        op: &WireOp,
+        hops: u8,
+        until: Instant,
+        wait: Option<&dyn Fn() -> bool>,
+    ) -> Result<Reply, Sent> {
         let pooled = {
             let mut pool = lock(&self.pool);
             loop {
@@ -551,7 +604,11 @@ impl KvNode {
                 }
             }
         };
-        match client.kv(op, hops) {
+        let answer = match wait {
+            Some(wait) => client.kv_while(op, hops, SILENT_POLL, wait),
+            None => client.kv(op, hops),
+        };
+        match answer {
             Ok(r) => {
                 // Kept for the next forward.
                 lock(&self.pool)
@@ -561,6 +618,14 @@ impl KvNode {
                     .push(client);
                 self.freed.notify_one();
                 Ok(r)
+            }
+            // Given up waiting (its node fell silent): tried again (it may
+            // run twice — `wait` is only for calls that may).
+            Err(nucleus_client::Error::Io(e))
+                if wait.is_some() && e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                closed();
+                Err(Sent::GaveUp)
             }
             // (A Get run twice is harmless: tried again.)
             Err(_) if matches!(op, WireOp::Get { .. }) => {
@@ -910,6 +975,51 @@ impl nucleus_sql::ext::ScalarFunction for Decommission {
 enum Sent {
     No,
     Maybe,
+    /// Its node fell silent while it was waited on: it may have run (a
+    /// call that may run twice only, [`repeatable`]).
+    GaveUp,
+}
+
+/// How long a node's answer to [`KvNode::answers`] stands.
+const ANSWERS_FOR: Duration = Duration::from_millis(100);
+
+/// How long [`KvNode::answers`] waits for a node's answer: a node
+/// answers a ping at once, however busy (a thread a connection).
+const PING_WAIT: Duration = Duration::from_millis(200);
+
+/// A forward's node silent this many ticks (of 10 ms, as a server ticks;
+/// its peers hear it every tick) is given up on (gh #41): a range it led
+/// elects another in about one election timeout.
+const SILENT_TICKS: u64 = 25;
+
+/// How often a forward waiting on its answer looks whether its node is
+/// still heard.
+const SILENT_POLL: Duration = Duration::from_millis(50);
+
+/// Whether a call may run twice, the second the same as the first to
+/// whoever asks: a read, a refresh (its read marks raised again), an
+/// intent resolved, a write looked for (a staging record's recovery), a
+/// record pushed or kept alive.  (A write, a record staged, ended or
+/// begun may not: its answer lost, its outcome is unknown.)
+fn repeatable(op: &Op) -> bool {
+    use nucleus_raft::mvcc::RecordOp;
+    match op {
+        Op::Get { .. } => true,
+        Op::Txn(t) => match t {
+            TxnOp::Read { .. }
+            | TxnOp::Reads { .. }
+            | TxnOp::Scan { .. }
+            | TxnOp::Scans { .. }
+            | TxnOp::Refresh { .. }
+            | TxnOp::Resolve { .. }
+            | TxnOp::Query { .. } => true,
+            TxnOp::Record { op, .. } => {
+                matches!(op, RecordOp::Push { .. } | RecordOp::Heartbeat { .. })
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn split_address(a: &str) -> Option<(String, u16)> {

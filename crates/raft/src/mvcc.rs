@@ -1110,8 +1110,10 @@ pub enum TxnOp {
         above: Hybrid,
     },
     /// Whether `txn`'s intent is on `key` at or below `ts` (a staging
-    /// record's recovery, §M21 T6); if not, the key marked read at `ts`
-    /// by `by`, so it never will be — a late write of it is pushed above.
+    /// record's recovery, §M21 T6); if not, and `prevent`, the key marked
+    /// read at `ts` by `by`, so it never will be — a late write of it is
+    /// pushed above.  (Not `prevent`: a look only, changing nothing — a
+    /// pusher's before the record expires, gh #41.)
     Query {
         #[allow(missing_docs)]
         key: Vec<u8>,
@@ -1121,6 +1123,8 @@ pub enum TxnOp {
         ts: Hybrid,
         #[allow(missing_docs)]
         by: TxnId,
+        #[allow(missing_docs)]
+        prevent: bool,
     },
     /// `txn`'s record beside `anchor` changed.
     Record {
@@ -1407,8 +1411,14 @@ impl TxnOp {
                 w.u64(to.raw());
                 id(w, *txn);
             }
-            TxnOp::Query { key, txn, ts, by } => {
-                w.u8(8);
+            TxnOp::Query {
+                key,
+                txn,
+                ts,
+                by,
+                prevent,
+            } => {
+                w.u8(if *prevent { 8 } else { 12 });
                 w.bytes(key);
                 id(w, *txn);
                 w.u64(ts.raw());
@@ -1538,11 +1548,12 @@ impl TxnOp {
                     .collect::<Option<_>>()?,
                 above: if tag == 11 { ts(r)? } else { Hybrid::ZERO },
             },
-            8 => TxnOp::Query {
+            tag @ (8 | 12) => TxnOp::Query {
                 key: r.bytes()?.to_vec(),
                 txn: read_id(r)?,
                 ts: ts(r)?,
                 by: read_id(r)?,
+                prevent: tag == 8,
             },
             _ => return None,
         })
@@ -1827,7 +1838,13 @@ pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> 
             writes,
             above,
         } => TxnOut::OnePhase(one_phase(t, floor, *txn, *ts, writes, *above)?),
-        TxnOp::Query { key, txn, ts, by } => TxnOut::Found(query(t, key, *txn, *ts, *by)?),
+        TxnOp::Query {
+            key,
+            txn,
+            ts,
+            by,
+            prevent,
+        } => TxnOut::Found(query(t, key, *txn, *ts, (*prevent).then_some(*by))?),
         TxnOp::Record { anchor, txn, op } => {
             let now = record(t, anchor, *txn)?;
             let next = record_change(now.as_ref(), *txn, op);
@@ -1846,13 +1863,15 @@ pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> 
 /// afterwards is pushed above it, so a staging record recovered as
 /// aborted can never have committed (CockroachDB's prevention of an
 /// in-flight write).
-pub fn query(t: &mut dyn KvTxn, k: &[u8], txn: TxnId, ts: Hybrid, by: TxnId) -> Result<bool> {
+pub fn query(t: &mut dyn KvTxn, k: &[u8], txn: TxnId, ts: Hybrid, by: Option<TxnId>) -> Result<bool> {
     if intent(t, k)?.is_some_and(|i| i.txn == txn && i.ts <= ts) {
         return Ok(true);
     }
     // (Marked as another's read even if `by` is `txn`: its own late
     // write must be pushed too.)
-    raise_mark(t, k, ts, if by == txn { 0 } else { by })?;
+    if let Some(by) = by {
+        raise_mark(t, k, ts, if by == txn { 0 } else { by })?;
+    }
     Ok(false)
 }
 
@@ -2426,19 +2445,26 @@ mod tests {
         let t = tx.as_mut();
         let floor = Mark::default();
         write(t, &floor, b"a", &intent_of(5, 10, Some(b"x"))).unwrap();
-        assert!(query(t, b"a", 5, at(10), 9).unwrap());
-        assert!(query(t, b"a", 5, at(12), 9).unwrap());
+        assert!(query(t, b"a", 5, at(10), Some(9)).unwrap());
+        assert!(query(t, b"a", 5, at(12), Some(9)).unwrap());
         // Above the staged timestamp: not there.
-        assert!(!query(t, b"a", 5, at(9), 9).unwrap());
+        assert!(!query(t, b"a", 5, at(9), Some(9)).unwrap());
+        // A look only: not there, and nothing changed — written later,
+        // it lands where it was meant to.
+        assert!(!query(t, b"d", 5, at(20), None).unwrap());
+        assert_eq!(
+            write(t, &floor, b"d", &intent_of(5, 15, Some(b"z"))).unwrap(),
+            Written::Done(at(15))
+        );
         // Not written yet: prevented — written later, it lands above.
-        assert!(!query(t, b"b", 5, at(20), 9).unwrap());
+        assert!(!query(t, b"b", 5, at(20), Some(9)).unwrap());
         assert_eq!(
             write(t, &floor, b"b", &intent_of(5, 15, Some(b"y"))).unwrap(),
             Written::Done(at(20).next())
         );
-        assert!(!query(t, b"b", 5, at(20), 9).unwrap());
+        assert!(!query(t, b"b", 5, at(20), Some(9)).unwrap());
         // Its own recovery prevents its own late write too.
-        assert!(!query(t, b"c", 5, at(20), 5).unwrap());
+        assert!(!query(t, b"c", 5, at(20), Some(5)).unwrap());
         assert_eq!(
             write(t, &floor, b"c", &intent_of(5, 15, None)).unwrap(),
             Written::Done(at(20).next())
@@ -2574,6 +2600,14 @@ mod tests {
                 txn: 3,
                 ts: at(2),
                 by: 4,
+                prevent: true,
+            },
+            TxnOp::Query {
+                key: b"k".to_vec(),
+                txn: 3,
+                ts: at(2),
+                by: 4,
+                prevent: false,
             },
             rec(RecordOp::End {
                 outcome: Outcome::Abort,

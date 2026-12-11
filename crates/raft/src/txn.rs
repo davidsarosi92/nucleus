@@ -63,6 +63,10 @@ pub const EXPIRY: u64 = 2_000_000;
 pub const WAIT: u64 = 1_000;
 #[allow(missing_docs)]
 pub const WAIT_MAX: u64 = 100_000;
+/// A younger pusher's wait on a staging record before it looks whether
+/// every write is there (gh #41): past a parallel commit's round, well
+/// short of the record's expiry.
+const LOOK_AFTER: u64 = 16 * WAIT;
 
 /// Times a commit given up asks for its own record at least, its deadline
 /// past or not, before its outcome is left unknown ([`Error::Ambiguous`]).
@@ -103,8 +107,18 @@ pub trait Transport {
     /// Where the range holding `key` ends, as the routing has it (`None`:
     /// the last range).
     fn bound(&self, key: &[u8]) -> Option<Vec<u8>>;
-    /// A new transaction's id: random, never 0.
+    /// A new transaction's id: random, never 0 (a cluster's: its
+    /// coordinator's node in the high half, for [`Transport::gone`]).
     fn txn_id(&self) -> TxnId;
+    /// Whether transaction `txn`'s coordinator is gone — its node, as
+    /// the id names it, does not answer (killed, paused, cut off): its
+    /// record is then taken for abandoned at once, not at its expiry
+    /// (gh #41).  A coordinator taken for gone wrongly only retries.
+    /// By default never.
+    fn gone(&self, txn: TxnId) -> impl Future<Output = bool> {
+        let _ = txn;
+        async { false }
+    }
     /// Returns once transaction `txn`'s [`Committed::finish`] is done, if
     /// a coordinator using this transport committed it and its finish is
     /// running (a client's next transaction meeting its last one's
@@ -843,6 +857,9 @@ impl<T: Transport> Txn<T> {
         if self.t.finished(i.txn).await {
             return Ok(());
         }
+        // Waited on a while: its coordinator looked at — gone, its record
+        // abandoned now (gh #41).
+        let gone = *wait >= LOOK_AFTER && self.t.gone(i.txn).await;
         let op = TxnOp::Record {
             anchor: i.anchor.clone(),
             txn: i.txn,
@@ -850,7 +867,7 @@ impl<T: Transport> Txn<T> {
                 pusher: self.id,
                 pusher_ts: self.rank,
                 now: self.t.now(),
-                expiry: EXPIRY,
+                expiry: if gone { 0 } else { EXPIRY },
                 since: i.ts,
             },
         };
@@ -870,11 +887,20 @@ impl<T: Transport> Txn<T> {
             }) => Some(Outcome::Abort),
             Some(r)
                 if r.staging()
-                    && (older(self.rank, self.id, r.rank, i.txn)
+                    && (gone
+                        || older(self.rank, self.id, r.rank, i.txn)
                         || self.t.now().micros() > r.heartbeat.micros().saturating_add(EXPIRY)) =>
             {
                 self.late()?;
-                self.recover(&i.anchor, i.txn, &r).await?
+                self.recover(&i.anchor, i.txn, &r, true).await?
+            }
+            // Staging, younger, waited on a while: looked at, changing
+            // nothing — every write there, it committed already (its
+            // coordinator paused, cut off or gone before it said so: not
+            // waited out to its expiry, gh #41).
+            Some(r) if r.staging() && *wait >= LOOK_AFTER => {
+                self.late()?;
+                self.recover(&i.anchor, i.txn, &r, false).await?
             }
             // Pending or staging, older; or none yet (its record on its
             // way, a parallel commit's): waited on.
@@ -900,12 +926,15 @@ impl<T: Transport> Txn<T> {
     /// queried — all there at or below its timestamp, it committed; one
     /// not, that one prevented, and it aborted.  `None`: staged again
     /// since, or not reached.  (No deadline: its own recovery runs after
-    /// its deadline too.)
+    /// its deadline too.)  Not `prevent`: a look only — every write
+    /// there, committed; one not, `None` (nothing prevented: its
+    /// coordinator may yet write it).
     async fn recover(
         &mut self,
         anchor: &[u8],
         txn: TxnId,
         r: &Record,
+        prevent: bool,
     ) -> Result<Option<Outcome>, Error> {
         let Status::Staging(keys) = &r.status else {
             return Ok(None);
@@ -917,6 +946,7 @@ impl<T: Transport> Txn<T> {
                 txn,
                 ts: r.ts,
                 by: self.id,
+                prevent,
             })
             .collect();
         self.calls += ops.len() as u64;
@@ -927,6 +957,9 @@ impl<T: Transport> Txn<T> {
                 Ok(_) => return Err(Error::Unavailable),
                 Err(f) => return Err(fault(f)),
             }
+        }
+        if !commit && !prevent {
+            return Ok(None);
         }
         let op = TxnOp::Record {
             anchor: anchor.to_vec(),
@@ -1281,7 +1314,7 @@ impl<T: Transport> Txn<T> {
         let outcome = match rec.status {
             Status::Committed => Outcome::Commit(rec.ts),
             Status::Aborted => Outcome::Abort,
-            Status::Staging(_) => match self.recover(anchor, self.id, &rec).await {
+            Status::Staging(_) => match self.recover(anchor, self.id, &rec, true).await {
                 Ok(Some(o)) => o,
                 _ => return Err(Error::Ambiguous),
             },

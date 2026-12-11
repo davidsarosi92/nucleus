@@ -296,6 +296,19 @@ impl Host {
         s.directory.as_ref()?.range_of(key)?.desc.end.clone()
     }
 
+    /// Node `n`'s address, as the directory says.
+    pub fn address_of(&self, n: NodeId) -> Option<Vec<u8>> {
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        s.directory.as_ref()?.address(n).map(<[u8]>::to_vec)
+    }
+
+    /// Ticks since it last heard from node `n` (`None`: never heard of,
+    /// not one it shares a range with).
+    pub fn silent_ticks(&self, n: NodeId) -> Option<u64> {
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        s.silent.iter().find(|(m, _)| *m == n).map(|&(_, t)| t)
+    }
+
     /// Where its cluster's timestamps come from, once told.
     pub fn source(&self) -> Option<Source> {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).source
@@ -626,6 +639,11 @@ impl Run {
                 (id, t.count)
             })
             .collect();
+        // Unanswered in time: the driver taken for silent, asked elsewhere
+        // (gh #41).
+        if !again.is_empty() {
+            self.node.time_unanswered();
+        }
         for (id, count) in again {
             self.ask_time(id, count);
         }

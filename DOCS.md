@@ -2811,7 +2811,13 @@ leads the key's range, else forwards it to the leader it knows or a
 voter from the directory (at most 3 hops), asking again while no leader
 is known; the answer is the value, *unknown* (no answer in time, or the
 member removed under it: it may have taken effect — never run twice by
-the server), or *unavailable* (not taken effect).  A host runs calls on
+the server), or *unavailable* (not taken effect).  A call that may run
+twice — a read, a refresh, an intent resolved, a write looked for, a
+record pushed — forwarded to a node that falls silent while it waits
+(its node no longer hears it for 250 ms) is given up and asked again
+where the routing then says (gh #41: a paused leader held every such
+call until it woke, though another was elected in 200 ms); a ping
+(`M` op 7) is answered by the node itself.  A host runs calls on
 16 client ids of its own, one command out on each — a range keeps one
 result a client to answer a command sent again — so a range keeps hosts
 × 16 sessions.  `nucleus cluster kv get|put|delete|cas …` calls it.
@@ -2843,7 +2849,10 @@ A cluster takes them from one of two sources, chosen at `nucleus cluster
 init … --timestamps oracle|hlc[:ms]` and kept in its record:
 - **The oracle** (the default; TiDB's PD keeps one so): the driver hands
   them out — `Control::Time` asks for a count, `Control::Timestamps`
-  answers with the first.  It never hands one out at or above a
+  answers with the first (a request unanswered for 200 ms is asked
+  next of the system range's leader, or of another node, which says
+  where the driver is — not of the driver taken for silent, gh #41).
+  It never hands one out at or above a
   **ceiling** the system range holds (`00 28 07`), raised 3 s of
   timestamps ahead, half a window early, and only once it is asked (an
   idle cluster writes none); a new driver starts at the ceiling it
@@ -2939,7 +2948,16 @@ wound-wait (a staging record is recovered rather than aborted): the
 older transaction (by the timestamp its first attempt
 began at, kept through retries) aborts the younger's pending record,
 the younger waits — waits are always on an older one, so they form no
-cycle; a record silent for 2 s is aborted by whoever meets it.  An
+cycle; a record silent for 2 s is aborted by whoever meets it.  A wait
+does not always run that long (gh #41): a younger waiter on a staging
+record looks, after 16 ms, whether every write is there — the same
+query as a recovery's, but preventing nothing — and if so the
+transaction committed already and is marked so; and a cluster's
+transaction id carries its coordinator's node in its high half, so a
+waiter asks that node (a ping, answered by the node itself, its answer
+kept 100 ms): not answering within 200 ms — killed, paused, cut off —
+its record is aborted (pending) or recovered (staging) at once.  A
+coordinator alive but taken for gone only retries.  An
 intent of a transaction committed through the same node, its marking
 and resolving still running (a client's next transaction on the keys
 of its last), is waited for there — woken when that finish ends, at
@@ -3274,9 +3292,10 @@ of simulated time.  A node leading two of eight ranges with 80 ms
 syncs: the clients' p99 91 ms while it leads, its leaderships shed
 0.2 s after it is judged slow, 12 ms after (20 ms healthy).  On real
 processes, the longest time no client succeeds after a fault: a slow
-link 0.34 s; a cut, a pause or a kill 0.3–0.8 s at the median, up to
-3.5–5.1 s — the faulted node's transactions holding hot keys until
-their records are taken for abandoned (2 s), a kill's longer (#41).
+link 0.18 s; a cut, a pause or a kill 0.23–0.38 s at the median (0.33–0.80
+before gh #41: the faulted node's transactions held hot keys until
+their records expired, 2 s), up to 1.4–5.1 s — a write forwarded to a
+paused leader, a killed node's restart.
 
 ## 7. d-os settings store (`integrations/d-os`, §M6.5)
 

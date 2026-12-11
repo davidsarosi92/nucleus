@@ -21889,3 +21889,37 @@ fails part-way left recoverable.
   none, little, all; fails without the filter — 600 versions — and with
   the history left out of the watermark).  No outside technique: the
   commit's own filter, applied where replay rewrites leaves.
+- **2026-12-11** — **gh #41** (one node's fault stalls every client
+  2–5 s on hot keys).  Traced on the Jepsen test (temporary
+  timing probes in the transport, since removed): the waits were (1) younger
+  pushers waiting out the 2 s expiry of *staging* records whose writes
+  were all there — the coordinator paused after its parallel commit's
+  round; (2) reads, refreshes and resolves forwarded to a leader just
+  paused, held in the socket until it woke though another was elected
+  in 200 ms; (3) pending records of a coordinator on the faulted node.
+  Done: (1) a younger waiter on a staging record looks after 16 ms —
+  `TxnOp::Query { prevent: false }` (op tag 12), the recovery's query
+  marking nothing — and, every write there, records the commit; (2) a
+  call that may run twice (`kvnode::repeatable`) forwarded to a node
+  its own node stops hearing for 250 ms is given up
+  (`Client::kv_while`: the answer's first byte waited for in 50 ms
+  steps) and asked again; timestamps unanswered for 200 ms are asked
+  next of the system range's leader or a node that says where the
+  driver is (`Node::time_unanswered`, `time_at`) — a first version
+  steered heartbeats too and left a restarted non-member node unable to
+  find the driver for good (the Jepsen run's final check: "no
+  connection" 120 s); (3) a cluster's `TxnId` carries its coordinator's
+  node in its high half; `Transport::gone` pings it (`M` op 7, answered
+  by the node itself, 200 ms, kept 100 ms) and a waiter pushes with
+  expiry 0 — aborting a pending record, recovering a staging one — when
+  it does not answer.  Taking a live coordinator for gone only makes it
+  retry.  Measured (seed 12, 300 s; medians / longest): paused 1.70 s /
+  4.0 s → 0.30–0.38 s / 2.4–3.8 s; cut off 0.25 / 2.0 → 0.16–0.38 /
+  1.4–2.1; killed 0.30 / 2.9 → 0.19–0.33 / 1.4–5.1; slow link ≈ same.
+  Left: a write (not repeatable) forwarded to a paused leader waits for
+  it — its answer may yet come — and a kill's restart; #41 stays open
+  for those.  Idea taken: CockroachDB's transaction metadata naming its
+  coordinator's node, whose liveness a pusher consults before waiting
+  out an expiry (its documentation of transaction records and node
+  liveness); the look-only query is our recovery's own query without
+  its prevention.

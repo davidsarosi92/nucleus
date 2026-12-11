@@ -986,6 +986,9 @@ pub mod kv {
             #[allow(missing_docs)]
             fragment: Vec<u8>,
         },
+        /// Answered by the node itself at once, `Done(None)`: that it runs
+        /// (a node's look at another's, nucleus gh #41).
+        Ping,
     }
 
     /// An answer.
@@ -1052,6 +1055,7 @@ pub mod kv {
                 put::bytes(&mut out, op);
                 put::bytes(&mut out, fragment);
             }
+            Op::Ping => out.push(7),
         }
         out
     }
@@ -1083,6 +1087,7 @@ pub mod kv {
                 op: r.bytes()?.to_vec(),
                 fragment: r.bytes()?.to_vec(),
             },
+            7 => Op::Ping,
             _ => return Err(Malformed("an unknown key-value op")),
         };
         if !r.is_empty() {
@@ -1152,6 +1157,7 @@ pub mod kv {
                     op: b"\x01op".to_vec(),
                     fragment: b"f".to_vec(),
                 },
+                Op::Ping,
             ] {
                 let b = encode(&op, 2);
                 assert_eq!(decode(&b).unwrap(), (op, 2));

@@ -413,6 +413,8 @@ fn kv_key(op: &nucleus_wire::kv::Op) -> std::borrow::Cow<'_, [u8]> {
             .map(|o| o.key().to_vec())
             .unwrap_or_default()
             .into(),
+        // (On no key: the node's own answer.)
+        Op::Ping => (&[1u8][..]).into(),
     }
 }
 
