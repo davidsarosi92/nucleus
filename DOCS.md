@@ -502,8 +502,12 @@ found good stays so while the reader holds the tree.  The store's lock
 is striped (`striped::Striped`, 16 stripes): a reader takes its thread's
 stripe's read lock, a writer every stripe's — tried, never waited for:
 the stripes taken kept while the others are tried again, and readers
-holding no read guard wait meanwhile, asleep on a condition variable
-(else readers coming back at once starved the writer: CI's Windows and
+holding no read guard wait meanwhile, asleep on a door the writer holds
+shut (an `RwLock<()>`) until it has let every stripe go, then woken
+together by one opening — not asleep on the stripes, each of which,
+let go, woke its readers, who took the processor from the writer while
+it held the others (gh #19, #21: 99 % of a write's time, 23 ms on two
+cores) — (else readers coming back at once starved the writer: CI's Windows and
 iOS runners hung; and readers waiting by spinning took the processor from
 those the writer waited for: Windows and Android stalled); the writer
 itself spins briefly, never yielding (on Windows a yield gave a busy

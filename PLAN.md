@@ -21774,3 +21774,24 @@ fails part-way left recoverable.
   `ORDER BY id DESC LIMIT 10` 27.8 → 0.098 ms; a sensor's latest ten
   by a secondary index `(sensor, at)` 8.8 → 0.107 ms; `LIMIT 1000` 53.7
   → 4.1 ms.  The issue is closed.
+- **2026-12-11** — **gh #19, #21** (the striped lock's slow writes under
+  busy readers): measured in a container held to one, two or four cores
+  (`--cpuset-cpus`, a Linux build), a write's time split into taking
+  the stripes and letting them go — 99 % went to letting go, as #21 had
+  found on Windows: readers that waited slept on the stripes, so each
+  stripe let go woke its readers, who took the processor from the
+  writer while it held the other fifteen.  Now the waiting readers
+  sleep on a **door** (an `RwLock<()>` the writer holds shut while
+  `pending` is set, through the write) and are woken together by one
+  opening after every stripe is let go; the stripes are let go with no
+  one asleep on them.  (The variant #21 tried — readers on the one
+  condition variable until the write's end — woke them through one
+  mutex, a herd; the door's readers pass it shared.)  Median of five,
+  1,000 / 2,000 writes: 8 busy readers on four cores 344 → 6.1 ms (on
+  two 3.9 → 1.0 ms); ten cores (macOS) 48 readers 94–118 → 2.3–39 µs a
+  write, 8 readers 10–12 → 1.0–1.6 µs.  48 readers on two or four cores
+  stay within noise (13.3 / 9.3 → 13.3 / 8.0 s): there the writer is one
+  of 49 threads wanting the processor, and the readers it wakes run
+  ahead of it — the scheduler's share, not the lock's; `std`'s
+  `RwLock` under the same load did not finish 1,000 writes in 60 s.
+  Windows not measured here (CI's runner, after the push).

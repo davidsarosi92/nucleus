@@ -59,16 +59,21 @@ pub struct Striped<T> {
     stripes: Box<[Stripe<T>]>,
     /// Writers one at a time (a writer waiting holds no stripe).
     writer: Mutex<()>,
-    /// A writer is taking the stripes: a reader holding none waits for it
-    /// — asleep on `readers` (a reader spinning took the processor from
-    /// the readers the writer waits for: on a few cores, CI's Windows and
-    /// Android runners, writes stalled).
+    /// A writer is taking the stripes or holds them: a reader holding none
+    /// waits for it — asleep on `door` (a reader spinning took the
+    /// processor from the readers the writer waits for: on a few cores,
+    /// CI's Windows and Android runners, writes stalled).
     pending: AtomicBool,
-    /// Guards `pending`'s changes and the sleeps on it: readers on
-    /// `readers` wait for it cleared, the writer on `writer_wait` for a
-    /// stripe let go (a reader letting go while it is set wakes it).
+    /// Held for writing by the writer while `pending` is set: the readers
+    /// that wait for it sleep here, not on the stripes, and are woken
+    /// together — one wake-up, once every stripe is let go (gh #19, #21).
+    /// Asleep on the stripes, each stripe let go woke its readers, who
+    /// took the processor from the writer while it held the others: a
+    /// write's 23 ms on two cores, 99 % of it letting go.
+    door: RwLock<()>,
+    /// Guards the writer's sleep on `writer_wait` for a stripe let go (a
+    /// reader letting go while `pending` is set wakes it).
     gate: Mutex<()>,
-    readers: Condvar,
     writer_wait: Condvar,
     /// The shortest sleep: zero, but for a test making the system's timer
     /// coarse (as Windows's) everywhere.
@@ -112,8 +117,8 @@ impl<T> Striped<T> {
                 .collect(),
             writer: Mutex::new(()),
             pending: AtomicBool::new(false),
+            door: RwLock::new(()),
             gate: Mutex::new(()),
-            readers: Condvar::new(),
             writer_wait: Condvar::new(),
             timer_floor: Duration::ZERO,
             hold_window: HOLD_WINDOW,
@@ -136,26 +141,27 @@ impl<T> Striped<T> {
         self.gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `pending` set or cleared; readers waiting for it woken when cleared.
-    fn set_pending(&self, on: bool) {
-        if on {
-            self.pending.store(true, Ordering::Release);
-        } else {
-            let g = self.gate();
-            self.pending.store(false, Ordering::Release);
-            drop(g);
-            self.readers.notify_all();
-        }
+    /// The door closed and `pending` set: readers holding no guard wait.
+    fn close(&self) -> RwLockWriteGuard<'_, ()> {
+        let door = self.door.write().unwrap_or_else(|e| e.into_inner());
+        self.pending.store(true, Ordering::Release);
+        door
+    }
+
+    /// `pending` cleared and the door opened: the readers waiting woken.
+    fn open(&self, door: RwLockWriteGuard<'_, ()>) {
+        self.pending.store(false, Ordering::Release);
+        drop(door);
     }
 
     /// Locked for reading: this thread's stripe — once a writer taking
     /// the stripes is done, unless this thread holds a read guard already.
     pub fn read(&self) -> ReadGuard<'_, T> {
         if HOLDING.with(Cell::get) == 0 && self.pending.load(Ordering::Acquire) {
-            let mut g = self.gate();
-            while self.pending.load(Ordering::Acquire) {
-                g = self.readers.wait(g).unwrap_or_else(|e| e.into_inner());
-            }
+            // (Past the door at once if the writer is done; once only: a
+            // writer closing it again finds this reader on its stripe or
+            // waiting for it.)
+            drop(self.door.read().unwrap_or_else(|e| e.into_inner()));
         }
         let g = self.stripes[stripe()]
             .0
@@ -194,7 +200,7 @@ impl<T> Striped<T> {
             (0..n).map(|_| None).collect();
         let (mut tries, mut rounds) = (0u32, 0u32);
         let mut since: Option<Instant> = None;
-        self.set_pending(true);
+        let mut door = self.close();
         while self.try_stripes(&mut held) < n {
             // A stripe held by a reader: the stripes taken kept meanwhile,
             // and readers holding none wait (so readers that come back at
@@ -223,16 +229,15 @@ impl<T> Striped<T> {
                 }
                 continue;
             }
-            self.set_pending(false);
             held.iter_mut().for_each(|g| *g = None);
+            self.open(door);
             (tries, since) = (0, None);
             rounds += 1;
             let pause = Duration::from_micros(u64::from(rounds.min(20)) * 50);
             std::thread::sleep(pause.max(self.timer_floor));
-            self.set_pending(true);
+            door = self.close();
         }
-        // Every stripe held: readers wait on them now.
-        self.set_pending(false);
+        // Every stripe held; the door stays closed until they are let go.
         let mut guards: Vec<_> = held.into_iter().flatten().collect();
         // Every copy out: the last one is then the only one.
         let mut value = None;
@@ -242,6 +247,8 @@ impl<T> Striped<T> {
         WriteGuard {
             guards,
             value: Some(value.expect("a value in every stripe between writers")),
+            door: Some(door),
+            lock: self,
             _writer: writer,
         }
     }
@@ -282,6 +289,9 @@ impl<T> std::ops::Deref for ReadGuard<'_, T> {
 pub struct WriteGuard<'a, T> {
     guards: Vec<RwLockWriteGuard<'a, Option<Arc<T>>>>,
     value: Option<Arc<T>>,
+    /// Opened once the stripes are let go.
+    door: Option<RwLockWriteGuard<'a, ()>>,
+    lock: &'a Striped<T>,
     _writer: MutexGuard<'a, ()>,
 }
 
@@ -308,6 +318,12 @@ impl<T> Drop for WriteGuard<'_, T> {
         for g in &mut self.guards {
             **g = Some(Arc::clone(&value));
         }
+        // Every stripe let go — none of the readers waiting asleep on
+        // them, but for one that came between its look at `pending` and
+        // its stripe — then all woken at once.
+        self.guards.clear();
+        self.lock
+            .open(self.door.take().expect("held until dropped"));
     }
 }
 
