@@ -793,6 +793,10 @@ impl Node {
             wall: 0,
         };
         n.recover(&setup.initial, &setup.system_records)?;
+        n.addresses =
+            n.db.read(|t| t.get(&addresses_key()))?
+                .and_then(|v| decode_addresses(&v))
+                .unwrap_or_default();
         Ok(n)
     }
 
@@ -1971,6 +1975,25 @@ impl Node {
         }
         self.to_collect.extend(ack.collect);
         if let Some(d) = ack.directory {
+            // The nodes' addresses kept, for a restart: until the driver
+            // answers it again — seconds — a node knows a range's leader
+            // by its votes but not where it is, and every call it is
+            // asked waits (gh #51: a call held so 2.5 s ran after its
+            // caller had given up).
+            let known: BTreeMap<NodeId, Vec<u8>> = d
+                .nodes
+                .iter()
+                .filter(|(_, r)| !r.address.is_empty())
+                .map(|(n, r)| (*n, r.address.clone()))
+                .collect();
+            if known.iter().any(|(n, a)| self.addresses.get(n) != Some(a)) {
+                self.addresses.extend(known);
+                let v = encode_addresses(&self.addresses);
+                // (A hint only: a write failed costs a restart its head
+                // start, nothing more — the store's faults stop the node
+                // at its next round.)
+                let _ = self.db.write_unsynced(|t| t.put(&addresses_key(), &v));
+            }
             self.directory = Some(d);
         }
         let held = self.routing.history.len() as u64;
@@ -2376,6 +2399,32 @@ impl Node {
         }
         Ok(out)
     }
+}
+
+/// The key the nodes' addresses are kept under, beside the ranges' local
+/// keys (no range is numbered 0).
+fn addresses_key() -> Vec<u8> {
+    crate::range::local(0, 0x10)
+}
+
+fn encode_addresses(a: &BTreeMap<NodeId, Vec<u8>>) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(u32::try_from(a.len()).unwrap_or(u32::MAX));
+    for (n, address) in a {
+        w.u64(*n);
+        w.bytes(address);
+    }
+    w.0
+}
+
+fn decode_addresses(v: &[u8]) -> Option<BTreeMap<NodeId, Vec<u8>>> {
+    let mut r = Reader::new(v);
+    let mut a = BTreeMap::new();
+    for _ in 0..r.u32()? {
+        let n = r.u64()?;
+        a.insert(n, r.bytes()?.to_vec());
+    }
+    r.done().then_some(a)
 }
 
 #[cfg(test)]

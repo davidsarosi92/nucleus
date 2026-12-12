@@ -124,7 +124,7 @@ const SESSION: u8 = 3;
 const TOMBSTONE: u8 = 4;
 const VOTERS: u8 = 5;
 
-fn local(id: GroupId, kind: u8) -> Vec<u8> {
+pub(crate) fn local(id: GroupId, kind: u8) -> Vec<u8> {
     let mut k = Vec::with_capacity(11);
     k.extend_from_slice(LOCAL);
     k.extend_from_slice(&id.to_be_bytes());

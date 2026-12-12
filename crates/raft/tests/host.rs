@@ -374,6 +374,44 @@ fn a_decommission_answered_is_written() {
     });
 }
 
+/// A node restarted knows where the others are before the driver answers
+/// it (gh #51: it knew a range's leader by its votes, not where it was,
+/// and held every call it was asked for 2.5 s — one ran after its caller
+/// had given up).
+#[test]
+fn a_node_restarted_knows_the_others_addresses() {
+    let net: Net = Arc::default();
+    let mut hosts = BTreeMap::new();
+    hosts.insert(
+        71,
+        start(
+            &net,
+            fast(first_node(71, b"a71", b"zone=a", 3, Source::Oracle)),
+            &[],
+        ),
+    );
+    let fs = Arc::new(MemoryFs::new());
+    let db = Database::open_in_memory(Options::in_memory()).unwrap();
+    let setup = fast(joining_node(72, b"a72", b""));
+    let node = open_node(fs.clone(), Path::new("/raft"), db.clone(), &setup).unwrap();
+    let config = || HostConfig {
+        tick: Duration::from_millis(5),
+        heartbeat_ticks: 5,
+        join: vec![b"a71".to_vec()],
+        call_timeout: Duration::from_secs(5),
+    };
+    let h = Host::start(node, Channels(Arc::clone(&net), b"a72".to_vec()), config());
+    net.lock().unwrap().insert(b"a72".to_vec(), h.inlet());
+    wait("the directory names both", 30, || {
+        h.status().directory.is_some_and(|d| d.nodes.len() == 2)
+    });
+    // Stopped, cut off, opened again: no driver's answer comes.
+    net.lock().unwrap().remove(&b"a72"[..]);
+    h.stop();
+    let node = open_node(fs, Path::new("/raft"), db, &setup).unwrap();
+    assert_eq!(node.address_of(71).as_deref(), Some(&b"a71"[..]));
+}
+
 /// A command proposed by a leader cut off, and the entry there another's
 /// once it is back (a new leader elected meanwhile): its caller is told
 /// at once that it did not take effect — asked again where the range is
