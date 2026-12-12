@@ -2866,7 +2866,12 @@ forwarded its 3 hops and led elsewhere still is given back *unavailable*
 at once, for the first node to route again (held, its caller waited up
 to 10 s).  A forward's handshake waits at most 1 s
 (`Config::hello_timeout`): a paused node takes the connection, and held
-it for its pause.  A ping
+it for its pause.  The answers after it wait the read timeout, set
+again on the very handle the reads use (`SharedTcp`): a timeout set on
+a socket's clone is the clone's alone on Windows, where every forward
+longer than 1 s failed — its caller told *unknown* while the node it
+went to still ran it (gh #51; with TLS, whose layer holds the socket,
+the handshake waits as long as any answer there).  A ping
 (`M` op 7) is answered by the node itself.  A host runs calls on
 16 client ids of its own, one command out on each — a range keeps one
 result a client to answer a command sent again — so a range keeps hosts

@@ -22108,7 +22108,16 @@ fails part-way left recoverable.
   after 1.07 s (its caller told *unknown*), and the put ran 1.5 s later,
   after the writer's later puts.  The nodes' addresses are now kept in
   the node's store and read on opening (host test: none known before).
-  Why the forwarder gave up at 1.07 s is traced next.
+  Why the forwarder gave up at 1.07 s: the third traced run's forwards
+  failed with WSAETIMEDOUT ~1.05 s after they began.  The client set the
+  handshake's 1 s read timeout and put the long one back through a clone
+  of the socket — on Windows a socket option set on a clone is the
+  clone's alone, so every forward on a new connection kept the 1 s.
+  Without TLS the client now reads through a handle shared with the one
+  it sets timeouts on (`SharedTcp`); with TLS (the layer holds the
+  stream) Windows waits the long timeout from the start.  A client test
+  holds an answer 500 ms behind a proxy with a 200 ms handshake timeout
+  (it guards Windows; elsewhere a clone shares its options).
 - **2026-12-12** — **gh #51, step 2: ticks taken by the leases' clock.**
   The Windows job looped on a temporary branch (six runners, four runs
   each, every node tracing its roles, ranges and answers): 4 of 6

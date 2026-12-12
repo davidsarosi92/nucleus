@@ -992,8 +992,29 @@ pub struct Client {
     /// refused (`08007`), not run alone on another server.
     lost: bool,
     /// The socket under `conn`, when it is TCP: for a wait on an answer
-    /// given up ([`Client::kv_while`]).
-    socket: Option<TcpStream>,
+    /// given up ([`Client::kv_while`]).  Without TLS it is the very handle
+    /// `conn` reads: a read timeout set on a clone is the clone's alone on
+    /// Windows (gh #51).
+    socket: Option<std::sync::Arc<TcpStream>>,
+}
+
+/// A TCP stream read and written through a shared handle, so the client
+/// sets its read timeout on the handle its reads use.
+struct SharedTcp(std::sync::Arc<TcpStream>);
+
+impl Read for SharedTcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for SharedTcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
 }
 
 /// Whether `sql` is a `ROLLBACK` (or `ABORT`): what a lost transaction
@@ -1178,25 +1199,40 @@ impl Client {
         // The handshake waited for no longer than `hello_timeout`, if set
         // (the read timeout put back after).
         let long = config.read_timeout;
-        let socket = stream.try_clone().ok();
-        stream.set_read_timeout(match (&socket, config.hello_timeout) {
-            (Some(_), Some(h)) => Some(long.map_or(h, |l| l.min(h)).max(Duration::from_millis(1))),
-            // (Not to be put back after: the long one from the start.)
-            _ => long,
-        })?;
-        let (stream, binding): (Box<dyn Stream>, _) = match &config.tls {
-            Some(tls) => {
-                let s = tls.connect(stream, &config.host)?;
-                (s.stream, s.channel_binding)
+        let hello = config
+            .hello_timeout
+            .map(|h| long.map_or(h, |l| l.min(h)).max(Duration::from_millis(1)));
+        match &config.tls {
+            None => {
+                // One handle for the reads and their timeout: a timeout set
+                // on a clone does not reach the original on Windows, where
+                // every forward between nodes then failed after the
+                // handshake's 1 s (gh #51: a put given up so ran later,
+                // after its writer's next ones).
+                let shared = std::sync::Arc::new(stream);
+                shared.set_read_timeout(hello.or(long))?;
+                let mut c = Self::hello(Box::new(SharedTcp(shared.clone())), None, config)?;
+                shared.set_read_timeout(long)?;
+                c.socket = Some(shared);
+                Ok(c)
             }
-            None => (Box::new(stream), None),
-        };
-        let mut c = Self::hello(stream, binding, config)?;
-        if let Some(socket) = &socket {
-            socket.set_read_timeout(long)?;
+            Some(tls) => {
+                // The TLS layer holds the stream: its timeout is set once,
+                // here.  Elsewhere a clone's timeout is the stream's, and
+                // the handshake's is put back through it after; on Windows
+                // it is not, so the handshake waits as long as any answer.
+                let socket = stream.try_clone().ok().map(std::sync::Arc::new);
+                let shared_options = !cfg!(windows) && socket.is_some();
+                stream.set_read_timeout(if shared_options { hello.or(long) } else { long })?;
+                let s = tls.connect(stream, &config.host)?;
+                let mut c = Self::hello(s.stream, s.channel_binding, config)?;
+                if shared_options && let Some(socket) = &socket {
+                    socket.set_read_timeout(long)?;
+                }
+                c.socket = socket;
+                Ok(c)
+            }
         }
-        c.socket = socket;
-        Ok(c)
     }
 
     /// Says Hello over `stream`, a connection already made — to a

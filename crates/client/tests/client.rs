@@ -2504,3 +2504,56 @@ fn a_subscription_keeps_its_result_as_commits_change_it() {
     };
     assert_eq!(e.code, "42704");
 }
+
+/// An answer slower than the handshake's timeout still comes: the read
+/// timeout is put back on the handle the reads use (gh #51: on Windows a
+/// timeout set on a clone stays the clone's, and every call longer than
+/// the handshake's 1 s failed — forwards between nodes among them).
+#[test]
+fn an_answer_slower_than_the_handshakes_timeout_comes() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let server = start(None);
+    // A proxy holding each of the server's answers 500 ms once the
+    // connection is 300 ms old (its handshake long done).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let mut upstream = std::net::TcpStream::connect(server).unwrap();
+            let born = Instant::now();
+            let (mut c2, mut u2) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n @ 1..) = u2.read(&mut buf) {
+                    if born.elapsed() > Duration::from_millis(300) {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    if c2.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = c2.shutdown(std::net::Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut client, &mut upstream);
+                let _ = upstream.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    let mut c = Client::connect(Config {
+        hello_timeout: Some(Duration::from_millis(200)),
+        read_timeout: Some(Duration::from_secs(10)),
+        ..config(addr)
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    let t = Instant::now();
+    c.execute("SELECT 1", &[]).unwrap();
+    assert!(
+        t.elapsed() >= Duration::from_millis(400),
+        "{:?}",
+        t.elapsed()
+    );
+}
