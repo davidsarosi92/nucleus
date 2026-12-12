@@ -2432,8 +2432,13 @@ before each input of a batch and each round of calls served
 (`host::Run::lease_clock`): a batch of up to 256 frames and calls, a
 snapshot installed among them, or a round's log write may outlast the
 lease's margin over an election (30 ms of 100), and a read late in it
-was weighed by the ticks of its start (a Windows CI run's writer read
-back an older value than it had been answered for).
+would be weighed by the ticks of its start.  The leases' clock and the
+timers' are kept apart (`host::Clock`: when the next tick is due, and
+the time the leases' clocks counted to): moving the leases' clocks
+takes no tick from the timers — it once did, and a node busy without a
+pause hardly ticked: no heartbeat, its followers standing for election
+every second, the driver (run at a tick) never ending a decommission
+(gh #51, found on Windows CI by a traced run).
 
 **Many groups on a node** (`nucleus_raft::multi::MultiNode`, multi-raft):
 a node holds a member of each of its ranges' groups, and shares what is

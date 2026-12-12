@@ -22092,6 +22092,22 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #51, step 2: ticks taken by the leases' clock.**
+  The Windows job looped on a temporary branch (six runners, four runs
+  each, every node tracing its roles, ranges and answers): 4 of 6
+  failed — `decommission --wait` without end three times, a stale read
+  once.  The trace showed a decommissioning node's follower standing
+  for election every 0.3–1 s in one term: its leader sent no
+  heartbeats.  The cause was 3258e2f0's `lease_clock`: moving the
+  leases' clocks before each input, it advanced the timers' next tick
+  too, so a node busy without a pause ran almost no tick — no
+  heartbeat, no CheckQuorum, no driver's turn (the driver runs at a
+  tick: the decommission never ended).  The two clocks are apart now
+  (`host::Clock`); a unit test runs batches across every tick's time:
+  100 ticks of 100, the leases counting the time once (0 before).  The
+  stale read: the writer's put of 9 was answered *unknown* and
+  proposed 3 s later, after its puts up to 14 — legal for an
+  indeterminate write, but where it waited is not yet traced.
 - **2026-12-12** — **gh #51, step 1** (the Windows CI job red in most
   runs, the owner: "bug ne legyen"): a call whose leader was deposed —
   a leadership transfer, a replica moved off the node — waited out its

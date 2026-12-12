@@ -238,6 +238,7 @@ impl Host {
         let thread = std::thread::Builder::new()
             .name(format!("raft node {:x}", node.id()))
             .spawn(move || {
+                let clock = Clock::new(config.tick, Instant::now());
                 let mut run = Run {
                     node,
                     outbox: Box::new(outbox),
@@ -249,7 +250,7 @@ impl Host {
                     times: BTreeMap::new(),
                     parked: Vec::new(),
                     asks: Vec::new(),
-                    next_tick: Instant::now(),
+                    clock,
                     next_time: 0,
                 };
                 run.run(&rx);
@@ -428,7 +429,7 @@ struct Run {
     /// Requests to the driver taken, answered once written.
     asks: Vec<DriverAsk>,
     /// When the clock's next tick is due.
-    next_tick: Instant,
+    clock: Clock,
 }
 
 /// A request to the driver taken here: answered once the driver of
@@ -487,7 +488,7 @@ fn wall() -> u64 {
 
 impl Run {
     fn run(&mut self, rx: &Receiver<Input>) {
-        self.next_tick = Instant::now() + self.config.tick;
+        self.clock = Clock::new(self.config.tick, Instant::now());
         loop {
             match self.due() {
                 Due::Stop => break,
@@ -502,7 +503,7 @@ impl Run {
                 .parked
                 .iter()
                 .map(|p| p.until)
-                .fold(self.next_tick, Instant::min);
+                .fold(self.clock.next_tick, Instant::min);
             match rx.recv_timeout(until.saturating_duration_since(now)) {
                 Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(input) => {
@@ -546,24 +547,14 @@ impl Run {
         }
     }
 
-    /// The clock's tick, if one is due (`next`): far behind — a pause —
-    /// one tick, not a burst of timers, the leases' clocks moved by the
-    /// ticks missed first (a lease must not outlive the time that passed:
-    /// a leader paused through another's election would serve reads from
-    /// what it held, gh #47).
+    /// The clock's tick, if one is due ([`Clock::due`]), the leases'
+    /// clocks moved first by the ticks they missed (gh #47).
     fn due(&mut self) -> Due {
-        let now = Instant::now();
-        if now < self.next_tick {
+        let Some(missed) = self.clock.due(Instant::now()) else {
             return Due::Not;
-        }
-        let tick = self.config.tick;
-        let missed = (now - self.next_tick).as_nanos() / tick.as_nanos().max(1);
+        };
         if missed > 0 {
-            self.node
-                .lease_ticks(u64::try_from(missed).unwrap_or(u64::MAX));
-            self.next_tick = now + tick;
-        } else {
-            self.next_tick += tick;
+            self.node.lease_ticks(missed);
         }
         if !self.tick() || self.node.clock_off() {
             Due::Stop
@@ -572,24 +563,13 @@ impl Run {
         }
     }
 
-    /// The leases' clocks moved by the ticks due and not yet run, before
-    /// anything is served: a batch of input (up to [`BATCH`] frames and
-    /// calls — a snapshot installed among them) or a round's log write
-    /// may outlast a lease's margin over an election (30 ms of 100), and
-    /// a lease read then served from the ticks of its start would be
-    /// served past the lease (gh: a Windows CI run's writer read back an
-    /// older value than it had been answered for).  The timers wait for
-    /// the next tick, as through any long batch.
+    /// The leases' clocks moved by the ticks of real time they did not
+    /// count ([`Clock::lease`]), before anything is served.
     fn lease_clock(&mut self) {
-        let now = Instant::now();
-        if now < self.next_tick {
-            return;
+        let behind = self.clock.lease(Instant::now());
+        if behind > 0 {
+            self.node.lease_ticks(behind);
         }
-        let tick = self.config.tick;
-        let passed = (now - self.next_tick).as_nanos() / tick.as_nanos().max(1) + 1;
-        let passed = u32::try_from(passed).unwrap_or(u32::MAX);
-        self.node.lease_ticks(u64::from(passed));
-        self.next_tick += tick * passed;
     }
 
     /// The watches parked on group `g` (`None`: on any) looked at: each
@@ -1146,5 +1126,110 @@ impl Run {
             .collect();
         s.left = self.node.left();
         s.source = self.node.source();
+    }
+}
+
+/// A host's clock: when its timers tick next, and how far its leases'
+/// clocks counted.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    tick: Duration,
+    /// When the timers' next tick is due.
+    next_tick: Instant,
+    /// The time the leases' clocks counted up to: a tick each, run or
+    /// moved by.
+    lease_at: Instant,
+}
+
+impl Clock {
+    fn new(tick: Duration, now: Instant) -> Self {
+        Self {
+            tick,
+            next_tick: now + tick,
+            lease_at: now,
+        }
+    }
+
+    /// At `now`, whether a tick is due — far behind, a pause, one tick,
+    /// not a burst of timers — and the ticks of real time the leases'
+    /// clocks must be moved by first (a lease must not outlive the time
+    /// that passed: a leader paused through another's election would
+    /// serve reads from what it held, gh #47), the tick's own aside.
+    fn due(&mut self, now: Instant) -> Option<u64> {
+        if now < self.next_tick {
+            return None;
+        }
+        let tick = self.tick;
+        self.next_tick = if now - self.next_tick >= tick {
+            now + tick
+        } else {
+            self.next_tick + tick
+        };
+        let missed =
+            whole_ticks(now.saturating_duration_since(self.lease_at), tick).saturating_sub(1);
+        self.lease_at += tick * u32::try_from(missed + 1).unwrap_or(u32::MAX);
+        Some(missed)
+    }
+
+    /// At `now`, the whole ticks of real time the leases' clocks did not
+    /// count, taken as counted: a batch of input (up to [`BATCH`] frames
+    /// and calls — a snapshot installed among them) or a round's log
+    /// write may outlast a lease's margin over an election (30 ms of
+    /// 100), and a lease read served then from the ticks of its start
+    /// would be served past the lease.  The timers' ticks are left to
+    /// [`due`](Self::due): taken here, a node busy without a pause never
+    /// ticked — no heartbeat, no driver's turn (gh #51: followers stood
+    /// for election every second, a decommission never ended).
+    fn lease(&mut self, now: Instant) -> u64 {
+        let behind = whole_ticks(now.saturating_duration_since(self.lease_at), self.tick);
+        self.lease_at += self.tick * u32::try_from(behind).unwrap_or(u32::MAX);
+        behind
+    }
+}
+
+/// The whole ticks of `tick` in `d`.
+fn whole_ticks(d: Duration, tick: Duration) -> u64 {
+    u64::try_from(d.as_nanos() / tick.as_nanos().max(1)).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The leases' clock moved before each batch takes no tick from the
+    /// timers (gh #51): batches crossing every tick's time, the timers
+    /// tick each, and the leases' clocks count the time that passed
+    /// once — neither behind it nor more than a tick ahead.
+    #[test]
+    fn the_leases_clock_takes_no_tick_from_the_timers() {
+        let tick = Duration::from_millis(10);
+        let t0 = Instant::now();
+        let mut c = Clock::new(tick, t0);
+        let (mut ticks, mut counted) = (0u64, 0u64);
+        for i in 1..=100u32 {
+            // A batch begun just past the tick's time: the leases first.
+            counted += c.lease(t0 + tick * i + Duration::from_millis(1));
+            // Back at the loop's top, later in the same tick.
+            if let Some(missed) = c.due(t0 + tick * i + Duration::from_millis(3)) {
+                ticks += 1;
+                counted += missed + 1;
+            }
+            assert!(counted <= u64::from(i) + 1, "{counted} counted by tick {i}");
+            assert!(counted >= u64::from(i), "{counted} counted by tick {i}");
+        }
+        assert_eq!(ticks, 100);
+    }
+
+    /// A pause: one tick of the timers, the leases' clocks moved by all.
+    #[test]
+    fn a_pause_is_one_tick_and_counted_whole() {
+        let tick = Duration::from_millis(10);
+        let t0 = Instant::now();
+        let mut c = Clock::new(tick, t0);
+        let missed = c.due(t0 + Duration::from_millis(505)).expect("due");
+        assert_eq!(missed + 1, 50);
+        assert_eq!(c.due(t0 + Duration::from_millis(507)), None);
+        assert_eq!(c.lease(t0 + Duration::from_millis(507)), 0);
+        assert_eq!(c.due(t0 + Duration::from_millis(516)), Some(0));
     }
 }

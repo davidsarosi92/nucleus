@@ -143,6 +143,7 @@ impl Drop for LogsOnFailure {
 fn rows(address: &str, q: &str) -> Vec<Vec<String>> {
     let (ok, out) = nucleus(&["sql", "-h", address, "-c", q]);
     if !ok {
+        eprintln!("{address} {q}: {}", out.trim());
         return Vec::new();
     }
     out.lines()
