@@ -56,6 +56,21 @@ RUBY
     bin.install "bin/nucleus", "bin/ncsql"
   end
 
+  # `brew services start nucleus`: the user's own server on loopback (the
+  # machine's service, run by its own account: `sudo nucleus service
+  # install`, PLAN.md §M14.35).
+  service do
+    run [opt_bin/"nucleus", "server", var/"nucleus/data"]
+    keep_alive successful_exit: false
+    working_dir var/"nucleus"
+    log_path var/"log/nucleus.log"
+    error_log_path var/"log/nucleus.log"
+  end
+
+  def post_install
+    (var/"nucleus").mkpath
+  end
+
   test do
     assert_match "hello", shell_output("#{bin}/nucleus sql :memory: -c \"SELECT 'hello'\"")
   end

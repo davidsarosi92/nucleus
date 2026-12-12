@@ -13769,8 +13769,9 @@ repositories) stay §M28's and register what this milestone makes.
   log or a file.
 - **SV3 — Windows, the Service Control Manager.**  The server as a
   Windows service: `StartServiceCtrlDispatcherW`, a control handler,
-  `SetServiceStatus` through nucleus's own `advapi32` bindings (the core
-  stays free of dependencies); stop and shutdown the same clean stop
+  `SetServiceStatus` through the `windows-service` crate in
+  `modules/service` (modules forbid `unsafe`; the core stays free of
+  dependencies); stop and shutdown the same clean stop
   as `SIGTERM`; `nucleus service install | uninstall` (account, data
   directory, start type); the account a virtual one (`NT SERVICE\nucleus`,
   the least rights), the data under `%ProgramData%\nucleus` readable by
@@ -13827,10 +13828,75 @@ repositories) stay §M28's and register what this milestone makes.
     `nucleus-<name>`, its own port, directory and configuration),
     optional.
 
-Prior art to read: PostgreSQL's packages (`Type=notify`, `pg_ctl
-register` on Windows), CockroachDB's and etcd's systemd guides, the
-`sd_notify` protocol's documentation, Microsoft's service programs
-documentation.
+**Study (2026-12-12): what others do, what nucleus takes.**
+- *Debian's `postgresql-common`* (its documentation: `pg_createcluster`,
+  `pg_ctlcluster`): many clusters on one machine, each its own port,
+  directory and configuration, the port *the next free one from 5432*
+  when none is given — taken: the default port taken means the next free
+  one, said aloud; a port given and taken is an error naming the next
+  free one.  Instances (`nucleus-<name>`) as its clusters.
+- *systemd* (`systemd.service(5)`, `sd_notify(3)`, `systemd.exec(5)`):
+  `Type=notify` — ready when the service says `READY=1` on the datagram
+  socket `NOTIFY_SOCKET` names (a path, or `@` for Linux's abstract
+  namespace), `STOPPING=1` when it stops; `RestartPreventExitStatus=`
+  so a configuration error is not restarted; `ProtectSystem=strict`,
+  `ReadWritePaths=`, `NoNewPrivileges=`, `PrivateTmp=`; CockroachDB's
+  and etcd's units are `Type=notify` too.  The datagram is written by
+  nucleus with `std` (`UnixDatagram`, `SocketAddrExt`), no library.
+- *launchd* (`launchd.plist(5)`): a LaunchDaemon in
+  `/Library/LaunchDaemons`, `UserName`, `RunAtLoad`, `KeepAlive` with
+  `SuccessfulExit = false` (restarted when it fails, not when it ends
+  cleanly), `ThrottleInterval`; there is no "do not restart on this
+  code", so under launchd a configuration error ends with 0 after it is
+  logged.
+- *Windows* (Microsoft's "Service programs", "Service user accounts",
+  `ChangeServiceConfig2` failure actions): a virtual account
+  `NT SERVICE\<service>` — no password, the least rights, its own SID
+  for the data directory's ACL; failure actions restart a service that
+  crashed, and only that (`FailureActionsOnNonCrashFailures` off): one
+  that reports `SERVICE_STOPPED` with an error — a port taken — is not
+  restarted.  The SCM's calls need `unsafe`, which modules forbid: as
+  `ctrlc` (signals) and `cryptoki` (PKCS#11) do, a safe wrapper's
+  crate carries it — `windows-service` (Mullvad, MIT or Apache-2.0, on
+  `windows-sys` 0.61, already in the lock) in a module of its own,
+  `modules/service`, built on Windows only.  (So not "nucleus's own
+  bindings" as first written above.)
+- *A first password made at install*: Elasticsearch 8's security
+  auto-configuration (the `elastic` user's password generated and
+  shown once at install), Jenkins's `initialAdminPassword` file
+  readable by administrators — taken: `nucleus init`'s random password
+  (116 bits) written to `<service>.initial-password`, administrators
+  only.
+- Not taken: a template unit (`nucleus@.service`, Debian's
+  `postgresql@.service`) — one unit file per instance is written by
+  `nucleus service install` and needs no instance-name parsing in the
+  server; the Event Log (it needs a message DLL registered) — a log
+  file with one rotation instead on Windows and macOS, journald on
+  Linux.
+
+**The design.**  One command does it on every platform, the packages'
+scripts call it: `nucleus service install | uninstall | check | status`
+(`--instance <name>`, `--listen`, `--data`, `--start auto|manual|disabled`,
+`--no-start`, `--user`, the password from `NUCLEUS_PASSWORD` or
+`--password-file`).  The server reads `--config <file>` (`key = value`
+lines, a server flag's name without `--`; `data` its directory; the
+command line's flags after it) and runs under the service manager with
+`--service` (Windows: the SCM's dispatcher; Linux: `sd_notify`; macOS:
+the exit code above), `--log-file` where the system keeps no log.
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| registered | `/etc/systemd/system/<s>.service` | `/Library/LaunchDaemons/org.nucleus.<s>.plist` | the SCM |
+| account | system user `nucleus` | `_nucleus` | `NT SERVICE\<s>` |
+| home (the database in `data/`) | `/var/lib/<s>` | `/usr/local/var/<s>` | `%ProgramData%\nucleus\<s>` |
+| configuration | `/etc/nucleus/<s>.conf` | `/etc/nucleus/<s>.conf` | `%ProgramData%\nucleus\<s>.conf` |
+| log | journald | `<home>/nucleus.log` | `<home>\nucleus.log` |
+
+(`<s>` is `nucleus`, or `nucleus-<name>` for an instance.)  The start
+type is the service manager's: given at install, changed by installing
+again with another `--start` (an install over one is an upgrade in
+place) or by the system's own tools.  Exit code 78 (`EX_CONFIG`) for a
+configuration error: a port taken, a directory held.
 
 **Done when:** on Linux, macOS and Windows a package installs nucleus
 as a service that starts at boot, answers its first query, comes back

@@ -2938,3 +2938,113 @@ fn nodes_of_ranges_joined_seen_and_decommissioned() {
     drop(servers);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A command's exit code and output, given a minute at most.
+fn nucleus_code(args: &[&str]) -> (Option<i32>, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nucleus {args:?} did not end"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let out = child.wait_with_output().unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (status.code(), text)
+}
+
+/// A service's server (PLAN.md §M14.35): its settings from a file, its
+/// log to a file with each line's time; a port taken and a directory held
+/// are configuration errors (exit 78, which systemd does not restart),
+/// the port's holder named.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "no processes")]
+fn a_server_from_its_settings_file_and_its_conflicts() {
+    let dir = temp_dir("settings");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (data, log, conf) = (dir.join("data"), dir.join("n.log"), dir.join("n.conf"));
+    std::fs::write(
+        &conf,
+        format!(
+            "# a service's settings\ndata = {}\nlisten = 127.0.0.1:0\nlog-file = \"{}\"\n",
+            data.display(),
+            log.display()
+        ),
+    )
+    .unwrap();
+    /// The server stopped however the test ends.
+    struct Stopped(std::process::Child);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let server = Stopped(
+        Command::new(env!("CARGO_BIN_EXE_nucleus"))
+            .args(["server", "--config", conf.to_str().unwrap()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let line = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if let Some(l) = text.lines().find(|l| l.contains(" listening on ")) {
+            break l.to_string();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no listening line: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // `2026-12-13T09:00:00.000Z nucleus … listening on 127.0.0.1:…`
+    assert!(
+        line.as_bytes()[10] == b'T' && line.contains("Z nucleus "),
+        "{line}"
+    );
+    let addr = line
+        .split_whitespace()
+        .find(|w| w.starts_with("127.0.0.1:"))
+        .unwrap()
+        .to_string();
+    let (ok, out) = ncsql(&["-h", &addr, "-c", "SELECT 'from the file' AS x"], "");
+    assert!(ok && out.contains("from the file"), "{out}");
+
+    let other = dir.join("other");
+    let (code, out) = nucleus_code(&["server", other.to_str().unwrap(), "--listen", &addr]);
+    assert_eq!(code, Some(78), "{out}");
+    assert!(out.contains("cannot listen on"), "{out}");
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    assert!(
+        out.contains(&format!("pid {}", server.0.id())),
+        "the holder named: {out}"
+    );
+    let (code, out) = nucleus_code(&[
+        "server",
+        "--config",
+        conf.to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+        "--log-file",
+        dir.join("second.log").to_str().unwrap(),
+    ]);
+    let second = std::fs::read_to_string(dir.join("second.log")).unwrap_or_default();
+    assert_eq!(code, Some(78), "{out}{second}");
+    assert!(second.contains("in use by another process"), "{second}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

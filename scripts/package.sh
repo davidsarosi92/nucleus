@@ -45,6 +45,30 @@ case "$target" in
 esac
 bin="$tdir/$target/release/$exe"
 
+# The packages' scripts for the service (PLAN.md §M14.35): `nucleus service
+# install` at install and upgrade (NUCLEUS_SERVICE=no skips it;
+# NUCLEUS_SERVICE_OPTIONS adds its options, --listen, --start …;
+# NUCLEUS_PASSWORD gives the first password), `uninstall` at removal (the
+# settings and data kept).  A service that cannot be installed does not
+# fail the package: why is said, and how to try again.
+service_scripts() { # deb <DEBIAN dir> | rpm
+  local install='if [ "${NUCLEUS_SERVICE:-yes}" != no ]; then
+  /usr/bin/nucleus service install ${NUCLEUS_SERVICE_OPTIONS:-} ||
+    echo "nucleus: the service was not installed (above); to try again: sudo nucleus service install" >&2
+fi'
+  local remove='/usr/bin/nucleus service uninstall || true'
+  case $1 in
+    deb)
+      printf '#!/bin/sh\nset -e\nif [ "$1" = configure ]; then\n%s\nfi\nexit 0\n' "$install" >"$2/postinst"
+      printf '#!/bin/sh\nset -e\ncase "$1" in remove|deconfigure) %s ;; esac\nexit 0\n' "$remove" >"$2/prerm"
+      printf '#!/bin/sh\nset -e\nif [ "$1" = purge ]; then\n  rm -f /etc/nucleus/nucleus.conf /etc/nucleus/nucleus.initial-password\n  rmdir /etc/nucleus 2>/dev/null || true\n  echo "nucleus: its data in /var/lib/nucleus is kept: remove it when it is not needed" >&2\nfi\nexit 0\n' >"$2/postrm"
+      chmod 755 "$2/postinst" "$2/prerm" "$2/postrm" ;;
+    rpm)
+      # %post at install (1) and upgrade (2); %preun at the last removal (0).
+      printf '%%post\n%s\n%%preun\nif [ "$1" -eq 0 ]; then %s; fi\n' "$install" "$remove" ;;
+  esac
+}
+
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 summary="A database: SQL, documents, vectors and text search in one engine"
@@ -70,6 +94,10 @@ Description: $summary
  The nucleus command (server, SQL shell, tools) and ncsql, statically
  linked.
 CONTROL
+      # The machine's service (PLAN.md §M14.35): installed, or upgraded
+      # in place, by `nucleus service install` — its settings and data
+      # kept by an upgrade and by a removal.
+      service_scripts deb "$pkg/DEBIAN"
       dpkg-deb --root-owner-group -Zgzip --build "$pkg" "$out/$file" >/dev/null
       rm -rf "$stage"; echo "$out/$file"; continue ;;
     rpm)
@@ -93,6 +121,7 @@ The nucleus command (server, SQL shell, tools) and ncsql, statically linked.
 mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/licenses/nucleus
 install -m 755 $stage/files/nucleus $stage/files/ncsql %{buildroot}/usr/bin/
 install -m 644 $stage/files/LICENSE $stage/files/COPYRIGHT $stage/files/THIRD_PARTY.md %{buildroot}/usr/share/licenses/nucleus/
+$(service_scripts rpm)
 %files
 /usr/bin/nucleus
 /usr/bin/ncsql

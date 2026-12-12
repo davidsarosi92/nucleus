@@ -47,9 +47,106 @@ pub use rng::SplitMix64;
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => {{
-        use ::std::io::Write as _;
-        let _ = ::std::writeln!(::std::io::stderr().lock(), $($arg)*);
+        $crate::log_line(::std::format_args!($($arg)*));
     }};
+}
+
+/// A log file, once [`log_to_file`] names one: where a service runs with
+/// no standard error a system keeps (Windows, launchd; PLAN.md §M14.35).
+struct LogFile {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    written: u64,
+    rotate: u64,
+}
+
+static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<LogFile>> = std::sync::OnceLock::new();
+
+/// A log file grown past this is moved to `<file>.1` (the one before it
+/// dropped) and a new one begun: a service's log never fills its disk.
+pub const LOG_ROTATE_BYTES: u64 = 64 << 20;
+
+/// The log's lines appended to `path` from now on, each with its time
+/// (UTC), instead of standard error; moved aside past
+/// [`LOG_ROTATE_BYTES`].  Once per process.
+pub fn log_to_file(path: &Path) -> io::Result<()> {
+    log_to_file_rotating(path, LOG_ROTATE_BYTES)
+}
+
+/// [`log_to_file`], moved aside past `rotate` bytes.
+pub fn log_to_file_rotating(path: &Path, rotate: u64) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let written = file.metadata()?.len();
+    LOG_FILE
+        .set(std::sync::Mutex::new(LogFile {
+            path: path.to_path_buf(),
+            file,
+            written,
+            rotate,
+        }))
+        .map_err(|_| io::Error::other("the log file is named once"))
+}
+
+/// [`log!`]'s line: to the log file if one is named, else to standard
+/// error; never failing.
+#[doc(hidden)]
+pub fn log_line(args: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let Some(f) = LOG_FILE.get() else {
+        let _ = writeln!(io::stderr().lock(), "{args}");
+        return;
+    };
+    let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let line = format!("{} {args}\n", utc(now));
+    if f.written + line.len() as u64 > f.rotate && f.written > 0 {
+        let old = f.path.with_extension(match f.path.extension() {
+            Some(e) => format!("{}.1", e.to_string_lossy()),
+            None => "1".into(),
+        });
+        let _ = std::fs::rename(&f.path, &old);
+        if let Ok(new) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&f.path)
+        {
+            f.file = new;
+            f.written = 0;
+        }
+    }
+    if f.file.write_all(line.as_bytes()).is_ok() {
+        f.written += line.len() as u64;
+    }
+}
+
+/// A time since the epoch as `2026-12-12T18:04:05.123Z`.
+#[doc(hidden)]
+pub fn utc(d: Duration) -> String {
+    let secs = d.as_secs() as i64;
+    // Days to a civil date (Howard Hinnant's algorithm, as
+    // nucleus_sql::datetime has it).
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let s = secs.rem_euclid(86_400);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        d.subsec_millis()
+    )
 }
 
 /// The stack of a thread that runs statements — a session's, a parallel

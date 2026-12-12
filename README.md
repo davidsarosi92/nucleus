@@ -95,6 +95,7 @@ nucleus server ./mydb                               # the server, 127.0.0.1:2003
 ncsql                                               # the SQL shell, connected
 nucleus server ./mydb --pg-compat --console         # + PostgreSQL's protocol and a web console
 nucleus mcp ./mydb                                  # an MCP server for AI assistants
+sudo nucleus service install                        # this machine's service, started at boot
 ```
 
 In a program, no server needed.  The same code talks to a server when

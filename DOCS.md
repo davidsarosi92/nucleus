@@ -1974,6 +1974,82 @@ image: a query in memory, then the server reached from the host.
 installing and running them on d-os needs the d-os harness and has not been
 done yet.
 
+**Running as a service** (PLAN.md §M14.35; `editions/nucleus/src/service.rs`,
+`supervise.rs`, `modules/service`).  `nucleus service install` makes
+nucleus the machine's service — systemd on Linux, launchd on macOS, the
+Service Control Manager on Windows — run by its own account, started now
+and at boot; `uninstall`, `check` (what install would find in its way,
+changing nothing; exit 78 if something blocks it) and `status` (exit 0
+running, 3 not, 4 not installed) go with it.  The `.deb` and `.rpm` call
+it from their scripts (`NUCLEUS_SERVICE=no` skips it,
+`NUCLEUS_SERVICE_OPTIONS` adds options, `NUCLEUS_PASSWORD` gives the first
+password; a service that cannot be installed is said, and does not fail
+the package; a removal keeps the settings and the data, a purge the data).
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| registered | `/etc/systemd/system/<s>.service` (`Type=notify`) | `/Library/LaunchDaemons/org.nucleus.<s>.plist` | the SCM |
+| account | system user `nucleus` | hidden `_nucleus` | virtual `NT SERVICE\<s>` |
+| home (the database in `data`) | `/var/lib/<s>` | `/usr/local/var/<s>` | `%ProgramData%\nucleus\<s>` |
+| settings | `/etc/nucleus/<s>.conf` | `/etc/nucleus/<s>.conf` | `%ProgramData%\nucleus\<s>.conf` |
+| log | `journalctl -u <s>` | `<home>/nucleus.log` | `<home>\nucleus.log` |
+
+`<s>` is `nucleus`, or `nucleus-<name>` with `--instance <name>` (its own
+port, home and settings).  The options: `--listen` (default
+`127.0.0.1:20035`), `--dir` (the home), `--start auto|manual|disabled`
+(default auto: at boot, and now unless `--no-start`), `--user` (the
+first administrator, default `admin`), `--password-file`.  The database
+is claimed at install with the password given or a random one (20
+letters and digits, `nucleus init`'s) written to
+`<settings dir>/<s>.initial-password`, which only administrators can
+read (as Elasticsearch's install makes its `elastic` password); a
+database claimed before keeps its users.  What is there already:
+- the default port taken: the next free one (not another front end's
+  default, 20036–20040), said aloud — Debian's `pg_createcluster` picks
+  ports so; a port given and taken: refused, naming whoever holds it and
+  the next free port, nothing changed;
+- nucleus installed before: an upgrade in place — the service stopped
+  cleanly, its definition written again, its settings (the options given
+  change them) and data kept, started again;
+- a service of that name that is not nucleus's (its files lack
+  nucleus's mark): left alone, another `--instance` asked for;
+- the home's database held by a running server (its `LOCK`): refused.
+
+The program the service runs is this one, or — run from a user's
+directory, which a service's account may not reach — a copy:
+`/usr/local/lib/nucleus/nucleus`, or `%ProgramFiles%\nucleus\bin`.  The
+home is the account's alone (`0750`; on Windows ACLs for the system,
+administrators and the virtual account), the settings readable by it,
+the first password by administrators.
+
+The server under a service manager: **`nucleus server --config <file>`**
+reads `key = value` lines — a server flag's name without `--` (`listen`,
+`pg-compat`, `log-file`, …), a value in double quotes if it likes, a
+flag alone or `= true`; `data` is the directory; `#` lines are comments;
+the command line's flags come after the file's.  **`--service`**: run
+by the manager — on Windows under the SCM's dispatcher (running once it
+listens, stop and shutdown as `SIGTERM`, stopped told before it exits,
+so a clean stop is never taken for a crash); on Linux it tells systemd
+`READY=1` once it listens and `STOPPING=1` when it stops (always, when
+`NOTIFY_SOCKET` is set: the `sd_notify` datagram written with `std`).
+**`--log-file <file>`**: the log there instead of standard error, each
+line with its UTC time, moved to `<file>.1` past 64 MiB (Windows and
+macOS; journald keeps Linux's).  **Exit code 78** (`EX_CONFIG`) for a
+configuration error — a port taken (its holder named where the system
+says: `/proc`, `lsof`, `netstat`), not ours to take, or the directory in
+use by another server: systemd's `RestartPreventExitStatus=78` and the
+SCM's failure actions (for crashes only) do not restart it; launchd
+restarts whatever does not exit 0, so under `--service` on macOS such an
+error is logged and exits 0.  A crash or a kill is restarted: systemd
+`Restart=on-failure` after 5 s, launchd's `KeepAlive` after 5 s, the SCM
+after 5, 10 and 30 s (the count reset after a day).  `brew services
+start nucleus` runs a user's own server on loopback (the formula's
+`service` block); per-user installs (`install.sh`, `install.ps1`,
+winget) install no service.  CI installs, queries, kills, upgrades,
+doubles (a second instance on the next port), conflicts (a port given
+and taken: 78) and removes the service on Linux (from the `.deb`),
+macOS and Windows (`scripts/service-test.sh`).
+
 ### 6.4 Benchmark baseline
 
 `cargo run --release -p nucleus-kv --example bench` (real files).  First

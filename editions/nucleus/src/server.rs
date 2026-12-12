@@ -10,7 +10,6 @@
 //! (the `tls` module) for clients that ask, given a
 //! certificate and its key.
 
-use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,6 +26,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let Some(dir) = args.first() else {
         return Err("server: missing <dir>".into());
     };
+    // The log file first, so what goes wrong next is in it; the last one
+    // given (the command line's after the settings file's).
+    if let Some(f) = args
+        .windows(2)
+        .rev()
+        .find(|w| w[0] == "--log-file")
+        .map(|w| &w[1])
+    {
+        nucleus_platform::log_to_file(Path::new(f)).map_err(|e| format!("--log-file {f}: {e}"))?;
+    }
     let mut fronts = FrontEnds::builtin();
     fronts.add(Arc::new(nucleus_pg_compat::Pg))?;
     fronts.add(Arc::new(nucleus_mongo_compat::Mongo))?;
@@ -246,6 +255,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
             }
             "--insecure" => insecure = true,
+            // Under a service manager (PLAN.md §M14.35): read by
+            // `supervise::serve` before this.
+            "--service" => {}
+            // Taken before the rest (below).
+            "--log-file" => {
+                rest.next().ok_or("--log-file needs a file")?;
+            }
             "--replication" => replication = true,
             "--cluster" => {
                 cluster = Some(
@@ -613,8 +629,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     nucleus_sql::metrics::register();
     let metrics_addr = match metrics {
         Some(addr) => {
-            let l = TcpListener::bind(&addr)
-                .map_err(|e| format!("cannot listen on {addr} (metrics): {e}"))?;
+            let l = crate::supervise::bind(&addr, " (metrics)")?;
             let a = l.local_addr().map_err(|e| e.to_string())?;
             if !a.ip().is_loopback() && config.tls.is_none() && !insecure {
                 return Err(format!(
@@ -645,7 +660,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     // Under its data key when it is encrypted (PLAN.md §M14.30 K2e).
     let opening = std::time::Instant::now();
-    let db = crate::keys::open_database(dir, &key_options.settings(dir), opts)?;
+    let db =
+        crate::keys::open_database(dir, &key_options.settings(dir), opts).inspect_err(|e| {
+            // Another server has the directory: a configuration error, not
+            // one a restart mends (PLAN.md §M14.35).
+            if e.contains("in use by another process") {
+                crate::supervise::config_error();
+            }
+        })?;
     if db.replayed() > 0 {
         nucleus_platform::log!(
             "nucleus: recovered: {} batch(es) of the WAL replayed in {:.2} s (the last stop \
@@ -872,7 +894,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // nodes' traffic never waits for the cluster it carries.
     let cluster_sql = match (&cluster_sql, &kvnode) {
         (Some(addr), Some(n)) => {
-            let l = TcpListener::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+            let l = crate::supervise::bind(addr, "")?;
             let ckv = nucleus_server::clusterkv::ClusterKv::new(Arc::clone(n))
                 .map_err(|e| format!("cluster SQL: {e}"))?;
             nucleus_platform::log!("nucleus: SQL on the cluster's ranges at {addr}");
@@ -942,7 +964,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             )
         })?;
         let addr = addr.unwrap_or_else(|| front.default_addr());
-        let l = TcpListener::bind(&addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+        let l = crate::supervise::bind(&addr, "")?;
         listeners.push((Arc::clone(front), l));
     }
     // The nucleus protocol on a Unix socket too (PLAN.md §M14.33 R2): a
@@ -1024,9 +1046,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // `nucleus_ready`) — before the line saying so, which whoever started
     // the server may act on at once.
     nucleus_platform::metrics::set_ready(true);
+    // And the service manager told (systemd's READY=1, the SCM's running).
+    crate::supervise::ready(&format!("listening on {}", shown.join(" and ")));
     // A stop request (SIGTERM, Ctrl-C) ends the sessions and checkpoints.
     {
         let kv = Arc::clone(&kv);
+        // The service manager's stop too (Windows's SCM).
+        let (kv2, to_stop2) = (Arc::clone(&kv), to_stop.clone());
+        crate::supervise::on_stop(move || shut_down(&to_stop2, kv2.as_ref()));
         nucleus_signals::on_stop(move || shut_down(&to_stop, kv.as_ref()))?;
     }
     nucleus_platform::log!(
@@ -1173,8 +1200,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
 /// slower.
 fn shut_down(db: &nucleus_kv::Database, kv: &dyn Kv) {
     use std::time::{Duration, Instant};
+    // Asked by two (a signal and the SCM's stop at a Windows shutdown):
+    // stopped once, by the first.
+    static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STOPPING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let started = Instant::now();
     nucleus_platform::metrics::set_ready(false);
+    crate::supervise::stopping();
     nucleus_sql::budget::stop_all();
     nucleus_platform::log!(
         "nucleus: asked to stop: statements refused, a checkpoint next (ask again to stop at once)"
@@ -1196,13 +1230,13 @@ fn shut_down(db: &nucleus_kv::Database, kv: &dyn Kv) {
                 "nucleus: stopped: checkpoint taken in {} ms",
                 started.elapsed().as_millis()
             );
-            std::process::exit(0)
+            crate::supervise::exit(0)
         }
         Err(e) => {
             nucleus_platform::log!(
                 "nucleus: stopped without a checkpoint ({e}): the next start replays the WAL"
             );
-            std::process::exit(1)
+            crate::supervise::exit(1)
         }
     }
 }
@@ -1268,7 +1302,7 @@ fn watch_replaced(
                     "nucleus: cluster: replaced by epoch {epoch}: exiting (75) to rejoin as a \
                      replica (--rejoin)"
                 );
-                std::process::exit(75);
+                crate::supervise::exit(75);
             }
             Err(e) => {
                 nucleus_platform::log!("nucleus: cluster: replaced by epoch {epoch}: {dir}: {e}");

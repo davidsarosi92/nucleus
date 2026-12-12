@@ -37,6 +37,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
             line.trim_end_matches(['\r', '\n']).to_string()
         }
     };
+    let (password, made) = claim(dir, &user, (!password.is_empty()).then_some(password))?
+        .ok_or_else(|| {
+            format!("{dir} already has an administrator; log in as one to add others")
+        })?;
+    println!("created the administrator {user}");
+    if made {
+        println!("its password, shown this once: {password}");
+    }
+    println!("start the server:  nucleus server {dir}");
+    println!("then connect:      nucleus sql -U {user} --password <its password>");
+    Ok(())
+}
+
+/// Claims the database in `dir`: its first administrator `user`, with
+/// `password` or, given none, one made from the system's randomness (20
+/// letters and digits, 116 bits).  The password, and whether it was made;
+/// `None` if the database has an administrator already (left as it is).
+pub fn claim(
+    dir: &str,
+    user: &str,
+    password: Option<String>,
+) -> Result<Option<(String, bool)>, String> {
     let db = crate::keys::open_database(
         dir,
         &crate::keys::KeyOptions::default().settings(dir),
@@ -45,8 +67,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let kv: Arc<dyn Kv> = Arc::new(db);
     // None given: 20 letters and digits from the system's randomness
     // (116 bits).
-    let made = password.is_empty();
-    let password = if made {
+    let made = password.is_none();
+    let password = if let Some(p) = password {
+        p
+    } else {
         const ALPHABET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         let mut out = String::new();
         while out.len() < 20 {
@@ -62,32 +86,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         out.truncate(20);
         out
-    } else {
-        password
     };
     {
         let txn = kv
             .begin(TxnOptions::read_only())
             .map_err(|e| e.to_string())?;
         if !nucleus_sql::roles::unclaimed(&*txn).map_err(|e| e.to_string())? {
-            return Err(format!(
-                "{dir} already has an administrator; log in as one to add others"
-            ));
+            return Ok(None);
         }
     }
     let quote = |s: &str| s.replace('"', "\"\"");
     let mut s = Session::new(kv);
     s.execute(&format!(
         "CREATE USER \"{}\" SUPERUSER PASSWORD '{}'",
-        quote(&user),
+        quote(user),
         password.replace('\'', "''")
     ))
     .map_err(|e| e.to_string())?;
-    println!("created the administrator {user}");
-    if made {
-        println!("its password, shown this once: {password}");
-    }
-    println!("start the server:  nucleus server {dir}");
-    println!("then connect:      nucleus sql -U {user} --password <its password>");
-    Ok(())
+    Ok(Some((password, made)))
 }

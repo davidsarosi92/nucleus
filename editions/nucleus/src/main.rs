@@ -15,8 +15,10 @@ mod migrate;
 mod promote;
 mod restore;
 mod server;
+mod service;
 mod sql;
 mod status;
+mod supervise;
 
 use std::process::ExitCode;
 
@@ -84,7 +86,12 @@ usage:
                                     sample and query (read-only unless
                                     --allow-writes); --memory: remember, recall,
                                     forget
-  nucleus server <dir> [--listen <addr:port>] [--socket <path>] [--pg-compat [<addr:port>]] [--mongo-compat [<addr:port>]]
+  nucleus service install | uninstall | check | status [--instance <name>] …
+                                    nucleus as this machine's service (systemd,
+                                    launchd, Windows's Service Control Manager),
+                                    started at boot (nucleus service --help)
+  nucleus server [<dir>] [--config <file>] [--service] [--log-file <file>]
+                     [--listen <addr:port>] [--socket <path>] [--pg-compat [<addr:port>]] [--mongo-compat [<addr:port>]]
                      [--console [<addr:port>]] [--web [<addr:port>]] [--grpc [<addr:port>]]
                      [--mcp-allow-writes] [--mcp-memory] [--mcp-allow-erasure] [--mcp-origin <origin> …]
                      [--front-end <name> [<addr:port>]] [--metrics [<addr:port>]] [--otlp <url>]
@@ -118,7 +125,16 @@ usage:
                       NUCLEUS_REPLICA_PASSWORD)]]
                      [--join <host:port>,…] [--locality k=v,…] [--advertise <host:port>]
                      [--node-dead-after <s>] [--cluster-sql <host:port>]
-                                    the server: the nucleus protocol (default
+                                    the server: --config reads its settings
+                                    from a file (key = value lines, a flag's
+                                    name without --; data = the directory;
+                                    the command line's flags after them);
+                                    --service: run by a service manager
+                                    (systemd told when it is ready, Windows's
+                                    SCM its status); --log-file: the log
+                                    there with each line's time, not on
+                                    stderr; a port taken or the directory in
+                                    use exits 78; the nucleus protocol (default
                                     127.0.0.1:20035), and with --pg-compat (the
                                     front end `pg`) also PostgreSQL's (default
                                     127.0.0.1:5432), with --mongo-compat (the
@@ -370,7 +386,8 @@ fn main() -> ExitCode {
         Some("kv") => kv::run(&args[1..]),
         Some("sql") => sql::run(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
-        Some("server") => server::run(&args[1..]),
+        // Its configuration file read in; under a service manager.
+        Some("server") => return supervise::serve(&args[1..]),
         Some("restore") => restore::run(&args[1..]),
         Some("keys") => keys::run(&args[1..]),
         Some("branch") => branch::run(&args[1..]),
@@ -380,6 +397,7 @@ fn main() -> ExitCode {
         Some("status") => status::run(&args[1..]),
         Some("promote") => promote::run(&args[1..]),
         Some("cluster") => cluster::run(&args[1..]),
+        Some("service") => service::run(&args[1..]),
         Some("witness") => {
             // A server whose cluster membership is all it does.
             let mut a: Vec<String> = args[1..].to_vec();
@@ -399,7 +417,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nucleus: {e}");
-            ExitCode::FAILURE
+            if supervise::is_config_error() {
+                ExitCode::from(supervise::EX_CONFIG)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

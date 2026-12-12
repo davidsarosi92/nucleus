@@ -1,0 +1,22 @@
+[package]
+name = "nucleus-service"
+description = "nucleus as a Windows service: the Service Control Manager's dispatcher, its status, and services installed, queried and removed"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/davidsarosi92/nucleus"
+readme = "README.md"
+include = ["src/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+
+# The Service Control Manager's calls behind a safe API: the unsafe code
+# is windows-service's (Mullvad's, MIT or Apache-2.0), not ours.  On
+# Windows only; elsewhere the module answers that there is no SCM.
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

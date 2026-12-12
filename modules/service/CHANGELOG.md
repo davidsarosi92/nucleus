@@ -1,0 +1,9 @@
+# Changelog
+
+## Unreleased
+
+- nucleus as a Windows service (PLAN.md §M14.35 SV3): `run` under the
+  Service Control Manager's dispatcher, its status reported (running,
+  stopping, stopped with an exit code); services installed (a virtual
+  account, failure actions for crashes only), queried, started, stopped
+  and removed.

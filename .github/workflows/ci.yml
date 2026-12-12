@@ -577,9 +577,10 @@ jobs:
           esac
           case "${{ matrix.target }}" in
             *-linux-musl)
-              sudo dpkg -i dist/nucleus_*.deb
-              /usr/bin/nucleus sql :memory: -c "$first" | grep -q installed
-              sudo dpkg -r nucleus
+              # The .deb installs nucleus as the machine's service (§M14.35):
+              # its first query, a kill, an upgrade, a second instance, a
+              # port taken, a removal.
+              scripts/service-test.sh "$RUNNER_TEMP/nucleus/bin/nucleus" "$(ls dist/nucleus_*.deb)"
               docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest \
                 sh -c "dnf install -y -q /dist/nucleus-*.rpm && nucleus sql :memory: -c \"$first\"" | grep -q installed
               scripts/image-context.sh dist ctx
@@ -589,4 +590,7 @@ jobs:
               for i in $(seq 50); do docker logs nucleus-ci 2>&1 | grep -q '^connect' && break; sleep 0.2; done
               "$RUNNER_TEMP/nucleus/bin/nucleus" sql --password ci -c "$first" | grep -q installed
               docker rm -f nucleus-ci ;;
+            # launchd and the Service Control Manager (§M14.35).
+            *-apple-darwin) scripts/service-test.sh "$RUNNER_TEMP/nucleus/bin/nucleus" ;;
+            *-windows-*) scripts/service-test.sh "$RUNNER_TEMP/nucleus/bin/nucleus.exe" ;;
           esac
