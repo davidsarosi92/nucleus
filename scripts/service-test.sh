@@ -119,24 +119,38 @@ grep -q "the next free port" <<<"$out"
 if "$cli" service status --instance three; then echo "service-test: three was installed" >&2; exit 1; fi
 
 echo "== stopped cleanly: a checkpoint, nothing to replay"
+# The service's log, as its manager keeps it.
+service_log() {
+  case $os in
+    linux)   sudo journalctl -u nucleus --no-pager -o cat ;;
+    macos)   sudo cat /usr/local/var/nucleus/nucleus.log ;;
+    windows) cat "$conf_dir/nucleus/nucleus.log" ;;
+  esac
+}
+checkpoints=$(service_log | grep -c "checkpoint taken" || true)
 case $os in
-  linux)
-    sudo systemctl stop nucleus
-    sudo journalctl -u nucleus --no-pager | grep -q "checkpoint taken"
-    sudo systemctl start nucleus ;;
-  macos)
-    sudo launchctl kill TERM system/org.nucleus.nucleus
-    for _ in $(seq 60); do sudo grep -q "checkpoint taken" /usr/local/var/nucleus/nucleus.log && break; sleep 0.5; done
-    sudo grep -q "checkpoint taken" /usr/local/var/nucleus/nucleus.log
-    # Ended cleanly (0): launchd leaves it stopped until asked.
-    sudo launchctl kickstart system/org.nucleus.nucleus ;;
-  windows)
-    sc.exe stop nucleus
-    for _ in $(seq 60); do grep -q "checkpoint taken" "$conf_dir/nucleus/nucleus.log" && break; sleep 0.5; done
-    grep -q "checkpoint taken" "$conf_dir/nucleus/nucleus.log"
-    sc.exe start nucleus ;;
+  linux)   sudo systemctl stop nucleus ;;
+  macos)   sudo launchctl kill TERM system/org.nucleus.nucleus ;;
+  windows) sc.exe stop nucleus >/dev/null ;;
+esac
+# Stopped (its manager answers before it is): a checkpoint more, no process.
+for _ in $(seq 120); do
+  [ -z "$(service_pid nucleus)" ] && [ "$(service_log | grep -c "checkpoint taken" || true)" -gt "$checkpoints" ] && break
+  sleep 0.5
+done
+if [ -n "$(service_pid nucleus)" ]; then echo "service-test: not stopped" >&2; exit 1; fi
+[ "$(service_log | grep -c "checkpoint taken" || true)" -gt "$checkpoints" ]
+lines=$(service_log | wc -l)
+case $os in
+  linux)   sudo systemctl start nucleus ;;
+  # Ended cleanly (0): launchd leaves it stopped until asked.
+  macos)   sudo launchctl kickstart system/org.nucleus.nucleus ;;
+  windows) sc.exe start nucleus >/dev/null ;;
 esac
 query 20035 admin "$pw" "SELECT x FROM kept" 42
+if service_log | tail -n +$((lines + 1)) | grep "recovered:"; then
+  echo "service-test: the WAL replayed after a clean stop" >&2; exit 1
+fi
 
 echo "== removed"
 as_root "$bin" service uninstall --instance two --remove-data
