@@ -249,6 +249,7 @@ impl Host {
                     times: BTreeMap::new(),
                     parked: Vec::new(),
                     asks: Vec::new(),
+                    next_tick: Instant::now(),
                     next_time: 0,
                 };
                 run.run(&rx);
@@ -424,6 +425,8 @@ struct Run {
     parked: Vec<Parked>,
     /// Requests to the driver taken, answered once written.
     asks: Vec<DriverAsk>,
+    /// When the clock's next tick is due.
+    next_tick: Instant,
 }
 
 /// A request to the driver taken here: answered once the driver of
@@ -482,9 +485,9 @@ fn wall() -> u64 {
 
 impl Run {
     fn run(&mut self, rx: &Receiver<Input>) {
-        let mut next = Instant::now() + self.config.tick;
+        self.next_tick = Instant::now() + self.config.tick;
         loop {
-            match self.due(&mut next) {
+            match self.due() {
                 Due::Stop => break,
                 Due::Ticked => continue,
                 Due::Not => {}
@@ -493,14 +496,18 @@ impl Run {
             if !self.parked.is_empty() {
                 self.watched(None, now);
             }
-            let until = self.parked.iter().map(|p| p.until).fold(next, Instant::min);
+            let until = self
+                .parked
+                .iter()
+                .map(|p| p.until)
+                .fold(self.next_tick, Instant::min);
             match rx.recv_timeout(until.saturating_duration_since(now)) {
                 Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(input) => {
                     // Stopped while it waited (the wait is where a pause
                     // finds it): the time that passed counted before the
                     // input is served — a lease read among it (gh #47).
-                    if matches!(self.due(&mut next), Due::Stop) {
+                    if matches!(self.due(), Due::Stop) {
                         break;
                     }
                     // What is waiting taken with it, then one round for all
@@ -542,25 +549,45 @@ impl Run {
     /// ticks missed first (a lease must not outlive the time that passed:
     /// a leader paused through another's election would serve reads from
     /// what it held, gh #47).
-    fn due(&mut self, next: &mut Instant) -> Due {
+    fn due(&mut self) -> Due {
         let now = Instant::now();
-        if now < *next {
+        if now < self.next_tick {
             return Due::Not;
         }
         let tick = self.config.tick;
-        let missed = (now - *next).as_nanos() / tick.as_nanos().max(1);
+        let missed = (now - self.next_tick).as_nanos() / tick.as_nanos().max(1);
         if missed > 0 {
             self.node
                 .lease_ticks(u64::try_from(missed).unwrap_or(u64::MAX));
-            *next = now + tick;
+            self.next_tick = now + tick;
         } else {
-            *next += tick;
+            self.next_tick += tick;
         }
         if !self.tick() || self.node.clock_off() {
             Due::Stop
         } else {
             Due::Ticked
         }
+    }
+
+    /// The leases' clocks moved by the ticks due and not yet run, before
+    /// anything is served: a batch of input (up to [`BATCH`] frames and
+    /// calls — a snapshot installed among them) or a round's log write
+    /// may outlast a lease's margin over an election (30 ms of 100), and
+    /// a lease read then served from the ticks of its start would be
+    /// served past the lease (gh: a Windows CI run's writer read back an
+    /// older value than it had been answered for).  The timers wait for
+    /// the next tick, as through any long batch.
+    fn lease_clock(&mut self) {
+        let now = Instant::now();
+        if now < self.next_tick {
+            return;
+        }
+        let tick = self.config.tick;
+        let passed = (now - self.next_tick).as_nanos() / tick.as_nanos().max(1) + 1;
+        let passed = u32::try_from(passed).unwrap_or(u32::MAX);
+        self.node.lease_ticks(u64::from(passed));
+        self.next_tick += tick * passed;
     }
 
     /// The watches parked on group `g` (`None`: on any) looked at: each
@@ -612,6 +639,7 @@ impl Run {
     /// One input taken (its round runs after: [`Run::drain`]); `false`:
     /// stop.
     fn take(&mut self, input: Input) -> bool {
+        self.lease_clock();
         self.node.set_wall(wall());
         match input {
             Input::Frame(bytes) => match Frame::decode_at(&bytes) {
@@ -814,6 +842,9 @@ impl Run {
 
     /// Calls waiting started on the lanes free.
     fn dispatch(&mut self) {
+        if !self.lanes.queue.is_empty() {
+            self.lease_clock();
+        }
         while !self.lanes.queue.is_empty() {
             let Some(lane) = self.lanes.lanes.iter().position(|(_, o)| o.is_none()) else {
                 return;

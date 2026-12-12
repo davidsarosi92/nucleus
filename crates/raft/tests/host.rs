@@ -278,8 +278,10 @@ fn timestamps_soon_after_the_driver_is_cut(only_in: bool, base: u64) {
     CUT_IN.lock().unwrap().retain(|c| *c != at);
     eprintln!("timestamps again after {took:?} ({asked} asks failed; only in: {only_in})");
     // An election (10–20 ticks of 5 ms), the lease the old leader held,
-    // the ceiling written: well under a second.
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    // the ceiling written: 0.1–0.4 s here, up to 1.13 s on CI's slower
+    // runners (macOS, Windows) — and 5 s, the call's timeout, before gh
+    // #41's step 4.
+    assert!(took < Duration::from_millis(2500), "{took:?}");
 }
 
 #[test]

@@ -22092,6 +22092,23 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **CI after ce918040**: (1) Windows, `cluster_nodes`:
+  a writer read back 9 after its put of 11 was answered — a stale read,
+  first seen in CI (none in the nine red runs before).  Not reproduced
+  (macOS debug: the lease clock lagged ≥ 20 ms never, ≥ 10 ms 44 times
+  a run; the simulator, 1500 seeds, clean — it has no batches).  A
+  window found and closed: the host moved the leases' clocks only at a
+  tick, and served a batch of up to 256 inputs (a snapshot among them)
+  and the calls after a round's log write by the ticks of its start; a
+  lease has 30 ms of margin over an election.  Now `Run::lease_clock`
+  moves them by the ticks due before each input and round of calls.
+  Watched in CI.  (2) `sql_parse` fuzzer timeout: nested
+  `GROUP BY cube((((SELECT …` parsed each level twice (a parenthesized
+  key list tried, then the expression from the same place) — 2^n; the
+  failed expression is now remembered by position (`Parser::failed`):
+  the fuzzed input 300 ms → 0.5 ms, 40 levels at once.  (3) The new
+  timestamp host test took 1.05–1.13 s on macOS and Windows runners:
+  its bound is 2.5 s (5 s before the fix).
 - **2026-12-12** — **gh #41 closed** (the owner's decision): the typical
   stall after one node's fault is fixed (medians 0.33–0.80 s → ~0.2–0.3
   s, steps 1–4); the rare 2–4.5 s tails, several causes each needing a

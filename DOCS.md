@@ -2427,7 +2427,13 @@ of timers would start elections at once — but first moves every
 group's lease clock by the ticks it missed (`MultiNode::lease_ticks`,
 `Raft::quiet_ticks`), also when it wakes inside its wait for input,
 before the input that waited is served (gh #47: a leader paused
-through another's election served a read from what it held).
+through another's election served a read from what it held) — and
+before each input of a batch and each round of calls served
+(`host::Run::lease_clock`): a batch of up to 256 frames and calls, a
+snapshot installed among them, or a round's log write may outlast the
+lease's margin over an election (30 ms of 100), and a read late in it
+was weighed by the ticks of its start (a Windows CI run's writer read
+back an older value than it had been answered for).
 
 **Many groups on a node** (`nucleus_raft::multi::MultiNode`, multi-raft):
 a node holds a member of each of its ranges' groups, and shares what is
