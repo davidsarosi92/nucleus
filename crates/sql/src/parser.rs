@@ -187,6 +187,14 @@ struct Parser<'a> {
     queries: usize,
     /// `SELECT … INTO name`'s table: the statement is a `CREATE TABLE AS`.
     into: Option<String>,
+    /// Where an expression was found not to parse, and its error, when a
+    /// form that may be another is tried again from before it
+    /// ([`group_element`](Self::group_element)): read again at once, not
+    /// parsed again — nested, each try doubled the parse (a fuzzed
+    /// `GROUP BY cube((((SELECT … GROUP BY cube((((SELECT …` took
+    /// seconds).  An expression at a position fails or not whatever the
+    /// frames around it (deeper ones only fail sooner).
+    failed: Vec<(usize, Error)>,
 }
 
 /// What a frame saves of the one around it.
@@ -255,6 +263,7 @@ impl<'a> Parser<'a> {
             inner: 0,
             queries: 0,
             into: None,
+            failed: Vec::new(),
         })
     }
 
@@ -3968,6 +3977,7 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let mut keys = Vec::new();
         if !self.eat_op(")") {
+            let first = self.pos;
             let listed = (|| -> Result<()> {
                 keys.push(self.expr()?);
                 while self.eat_op(",") {
@@ -3975,7 +3985,12 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_op(")")
             })();
-            if listed.is_err() {
+            if let Err(e) = listed {
+                // Its first key not an expression: the expression in
+                // parentheses tried next fails there too, read again.
+                if keys.is_empty() {
+                    self.failed.push((first, e));
+                }
                 self.pos = save;
                 return Ok(None);
             }
@@ -5230,6 +5245,9 @@ impl<'a> Parser<'a> {
     // ----------------------------------------------------------- expressions
 
     fn expr(&mut self) -> Result<Expr> {
+        if let Some((_, e)) = self.failed.iter().find(|(at, _)| *at == self.pos) {
+            return Err(e.clone());
+        }
         self.expr_prec(0)
     }
 
@@ -7062,6 +7080,27 @@ mod tests {
 
     fn ok(sql: &str) -> Statement {
         parse_one(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    /// `CUBE`'s and `ROLLUP`'s parenthesized elements, nested in
+    /// subqueries and not parsing, read once each (found by the
+    /// `sql_parse` fuzzer: each level parsed the next twice — 2^n; 40
+    /// levels would not end).  The same text closed still parses.
+    #[test]
+    fn grouping_elements_nested_parse_in_linear_time() {
+        let t = std::time::Instant::now();
+        for kw in ["cube", "rollup"] {
+            let open = format!("{kw}((((SELECT x GROUP BY ");
+            let sql = format!("SELECT 1 GROUP BY {}", open.repeat(40));
+            assert!(parse_one(&sql).is_err());
+            let closed = format!("SELECT 1 GROUP BY {}y{}", open.repeat(6), "))))".repeat(6));
+            ok(&closed);
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     /// Calls with a special form nested in themselves parse in time linear
