@@ -1118,7 +1118,20 @@ fn a_failover_under_load_loses_no_answered_commit() {
     // following it, has it.
     sql(c.db(new), "INSERT INTO t VALUES (400, 'new')").unwrap();
     let last = u64::from(c.db(new).engine().last_commit());
-    assert!(c.r(other).state().applied >= last);
+    // (gh #48: seen failing twice in CI, never here — what the replica,
+    // the slots and the waiting commits were then, and a moment after.)
+    if c.r(other).state().applied < last {
+        let state = c.r(other).state();
+        let slots = c.nodes[new].p.as_ref().map(|p| p.slots());
+        let waiting = c.db(new).engine().waiting_for_replicas();
+        std::thread::sleep(Duration::from_millis(100));
+        panic!(
+            "answered before the other replica had it: last {last}, the replica \
+             {state:?}, the new primary's slots {slots:?}, waiting {waiting:?}; \
+             100 ms later {:?}",
+            c.r(other).state()
+        );
+    }
     wait("the other replica's snapshot", || {
         ids(c.db(other)) == ids(c.db(new))
     });
