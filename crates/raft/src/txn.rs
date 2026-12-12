@@ -1453,16 +1453,28 @@ impl Committed {
                 commit: true,
             },
         };
-        if t.call(op).await.is_err() {
-            return;
-        }
+        // Resolved as its record says, never as committed where it is not
+        // (gh #47 found a record aborted after the answer: its intents
+        // resolved as committed would have made an aborted write seen).
+        let outcome = match t.call(op).await {
+            Ok(TxnOut::Record(Some(Record {
+                status: Status::Committed,
+                ts,
+                ..
+            }))) => Outcome::Commit(ts),
+            Ok(TxnOut::Record(Some(Record {
+                status: Status::Aborted,
+                ..
+            }))) => Outcome::Abort,
+            _ => return,
+        };
         let ops = r
             .keys
             .into_iter()
             .map(|key| TxnOp::Resolve {
                 key,
                 txn: r.txn,
-                outcome: Outcome::Commit(self.ts),
+                outcome,
             })
             .collect();
         let _ = t.call_all(ops).await;

@@ -22066,3 +22066,29 @@ fails part-way left recoverable.
   write — seed 210: three of its four appends stored, the fourth (a
   list's first) in no store and no Raft log of any node; every row count
   and the commit's tag as expected.
+- **2026-12-12** — **gh #47**, a write lost after a committed answer.
+  A local trace (each coordinator call and each transactional command
+  applied, by client and sequence) caught it at seed 318: a lost update
+  on one list, two read-modify-write transactions both answered
+  committed.  The parallel commit of one (`…7530d4…`) had its intent at
+  the staged timestamp, so it was implicitly committed and answered;
+  then a twin of that intent's write — a repeatable call given up on a
+  silent node and asked elsewhere (gh #41), the first still in the log —
+  applied again, found a read mark above the intent and **moved it**
+  above the staged timestamp.  The other transaction's recovery queried
+  the key, found no intent at the staged timestamp, and aborted the
+  record; the answered transaction's write was gone, and the second's
+  read missed it.  Fix: `mvcc::write` answers its own intent with the
+  same value at or above the write's timestamp as it stands (a write at
+  a later timestamp, a moved transaction's, still moves it), and
+  `Committed::finish` resolves the intents as the record stands after
+  marking it, not as committed regardless (the record aborted, it would
+  have made an aborted write seen).  Seeds 95 and 210 (untraced) fit
+  the same path: a write in no store and no log is an intent resolved
+  as aborted.  New test `a_write_asked_again_leaves_its_intent_where_it_is`
+  (fails without the fix).  Jepsen, 300 s a seed, with the lease fix:
+  before, 2 failures in 33 runs (hunts 5–6); after, none in 30 (seeds
+  400–429).  CockroachDB makes an intent's write idempotent by the
+  transaction's sequence numbers (a replayed write answered as it
+  stands); here a write's value and timestamp stand in for the
+  sequence — taken from their design documentation, not their code.

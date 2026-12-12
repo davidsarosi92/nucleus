@@ -2943,7 +2943,13 @@ answered; the record is marked committed and the intents resolved
 after.  A staging record met by an older transaction, or silent, is
 recovered: each listed key queried — all intents there, committed;
 one missing, that key marked so it never can be written below the
-timestamp, and aborted.  A write pushed above the transaction's
+timestamp, and aborted.  An intent's write asked again (a call given
+up and asked elsewhere, or a round's come late) leaves the intent where
+it stands — same value, at or above the write's timestamp — so an
+intent counted at the staged timestamp stays there after the answer;
+the record marked after the answer is resolved as it then stands
+(gh #47: an intent moved above a read by its write's late twin made a
+recovery abort a transaction already answered committed).  A write pushed above the transaction's
 timestamp, or a version within its read's uncertainty interval (hybrid
 clocks: `ts + max_offset`), moves the transaction there: every read is
 refreshed — unchanged up to the new timestamp, and marked there — or

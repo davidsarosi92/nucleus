@@ -822,6 +822,19 @@ pub fn write(t: &mut dyn KvTxn, floor: &Mark, k: &[u8], i: &Intent) -> Result<Wr
     {
         return Ok(Written::Locked(o.clone()));
     }
+    // Its own intent there, the same value at or above this write's
+    // timestamp: this write again — a call given up and asked elsewhere
+    // while the first still ran (gh #41's forwards), or an earlier
+    // round's, late — answered as the intent stands.  Moved above a read
+    // since, an intent a staging record counts as written would leave
+    // the staged timestamp after the commit was answered, and a recovery,
+    // finding it missing, abort a transaction told committed (gh #47).
+    if let Some(o) = &old
+        && i.ts <= o.ts
+        && i.value == o.value
+    {
+        return Ok(Written::Done(o.ts));
+    }
     if let Some(n) = newest(t, k)?
         && n >= i.ts
     {
@@ -2510,6 +2523,35 @@ mod tests {
             write(t, &floor, b"c", &intent_of(5, 15, None)).unwrap(),
             Written::Done(at(20).next())
         );
+    }
+
+    /// A write asked again leaves its own intent where it stands (gh
+    /// #47): moved above a read since, an intent a staging record counts
+    /// as written would leave the staged timestamp after the commit was
+    /// answered, and a recovery find it missing and abort a transaction
+    /// told committed.  A write at a later timestamp — a later round's,
+    /// its transaction moved — moves it.
+    #[test]
+    fn a_write_asked_again_leaves_its_intent_where_it_is() {
+        let db = db();
+        let mut tx = db.begin(TxnOptions::default()).unwrap();
+        let t = tx.as_mut();
+        let floor = Mark::default();
+        let i = intent_of(5, 10, Some(b"x"));
+        assert_eq!(write(t, &floor, b"a", &i).unwrap(), Written::Done(at(10)));
+        // Read since by another, above it.
+        raise_mark(t, b"a", at(30), 9).unwrap();
+        assert_eq!(write(t, &floor, b"a", &i).unwrap(), Written::Done(at(10)));
+        assert_eq!(intent(t, b"a").unwrap().map(|i| i.ts), Some(at(10)));
+        assert!(
+            query(t, b"a", 5, at(10), Some(9)).unwrap(),
+            "where its staged record counts it"
+        );
+        assert_eq!(
+            write(t, &floor, b"a", &intent_of(5, 40, Some(b"x"))).unwrap(),
+            Written::Done(at(40))
+        );
+        assert_eq!(write(t, &floor, b"a", &i).unwrap(), Written::Done(at(40)));
     }
 
     #[test]
