@@ -844,6 +844,10 @@ mod sys {
             conf = l.config.display(),
             home = l.home.display(),
         );
+        // (A container without systemd may not have its directory.)
+        if let Some(d) = unit(l).parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
         std::fs::write(unit(l), text).map_err(|e| format!("{}: {e}", unit(l).display()))?;
         if !systemd() {
             println!(
@@ -1171,48 +1175,54 @@ mod sys {
     }
 
     /// The ACLs (by `icacls`): the base for the system and administrators;
-    /// the home changed by the service's account too; the settings read
-    /// by it; the first password for administrators alone.
+    /// the home changed by the service's account too, and what is in it
+    /// (the database the install made among it) reset to inherit that;
+    /// the settings read by the account; the first password for
+    /// administrators alone.
     pub fn secure(l: &Layout, _: ()) -> Result<(), String> {
-        let icacls = |args: &[&str]| tool("icacls", args, Duration::from_secs(120)).map(|_| ());
-        let admins = ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"];
-        let account = format!("{}:(OI)(CI)M", l.account);
+        // icacls answers 0 even when it failed on some files: its count
+        // of them is read.
+        let icacls = |args: &[&str]| {
+            let out = tool("icacls", args, Duration::from_secs(120))?;
+            let failed = out
+                .split("Failed processing ")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            if failed > 0 {
+                return Err(format!("icacls {}: {}", args.join(" "), out.trim()));
+            }
+            Ok(())
+        };
+        let (system, admins) = ("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F");
         if let Some(base) = l.config.parent() {
             let b = base.to_string_lossy();
-            icacls(&[&b, "/inheritance:r", "/grant:r", admins[0], admins[1], "/Q"])?;
+            icacls(&[&b, "/inheritance:r", "/grant:r", system, admins])?;
         }
         let home = l.home.to_string_lossy();
+        let account = format!("{}:(OI)(CI)M", l.account);
         icacls(&[
             &home,
             "/inheritance:r",
             "/grant:r",
-            admins[0],
-            admins[1],
+            system,
+            admins,
             &account,
-            "/T",
-            "/Q",
         ])?;
+        let inside =
+            std::fs::read_dir(&l.home).map_err(|e| format!("{}: {e}", l.home.display()))?;
+        for e in inside {
+            let p = e.map_err(|e| e.to_string())?.path();
+            icacls(&[&p.to_string_lossy(), "/reset", "/T"])?;
+        }
+        let (system, admins) = ("*S-1-5-18:F", "*S-1-5-32-544:F");
         let conf = l.config.to_string_lossy();
         let read = format!("{}:R", l.account);
-        icacls(&[
-            &conf,
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:F",
-            "*S-1-5-32-544:F",
-            &read,
-            "/Q",
-        ])?;
+        icacls(&[&conf, "/inheritance:r", "/grant:r", system, admins, &read])?;
         if l.password.exists() {
             let pw = l.password.to_string_lossy();
-            icacls(&[
-                &pw,
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:F",
-                "*S-1-5-32-544:F",
-                "/Q",
-            ])?;
+            icacls(&[&pw, "/inheritance:r", "/grant:r", system, admins])?;
         }
         Ok(())
     }
