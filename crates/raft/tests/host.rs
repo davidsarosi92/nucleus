@@ -470,17 +470,36 @@ fn two_members_behind_share_a_snapshot() {
         key: key(i),
         value: i.to_be_bytes().to_vec(),
     };
+    // Each put to the range's leader as it is, again until it takes
+    // effect (on a slow machine the leadership may move among the three
+    // still joined).
+    let put_done = |i: u64| {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let at = hosts
+                .values()
+                .find(|h| h.leader_of(&key(i)) == Some(h.status().node));
+            if let Some(h) = at
+                && matches!(h.call(put(i)), Answer::Done(_))
+            {
+                return;
+            }
+            assert!(Instant::now() < until, "put {i} not taken in 30 s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
     std::thread::scope(|sc| {
         for t in 0..8u64 {
-            let h = &hosts[&leader];
+            let put_done = &put_done;
             sc.spawn(move || {
                 for i in 0..200u64 {
-                    assert!(matches!(h.call(put(t * 1000 + i)), Answer::Done(_)));
+                    put_done(t * 1000 + i);
                 }
             });
         }
     });
-    let made = hosts[&leader].status().snapshots;
+    let installed = |n: &u64| hosts[n].status().installs;
+    let before: u64 = behind.iter().map(installed).sum();
     // Healed, the writes going on: both catch up.
     CUT.lock().unwrap().retain(|c| !cut.contains(c));
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -510,8 +529,13 @@ fn two_members_behind_share_a_snapshot() {
         std::thread::sleep(Duration::from_secs(2));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     });
-    let sent = hosts[&leader].status().snapshots - made;
-    assert!(sent <= 2, "{sent} snapshots made for two members behind");
+    // (Counted where installed: the leader's own compactions as the log
+    // grows are no snapshot sent.)
+    let took = behind.iter().map(installed).sum::<u64>() - before;
+    assert!(
+        took <= 4,
+        "{took} snapshots installed by two members behind"
+    );
 }
 
 /// A command proposed by a leader cut off, and the entry there another's

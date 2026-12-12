@@ -120,6 +120,8 @@ pub struct Status {
     pub failed: Option<String>,
     /// Snapshots its ranges' members made, since it started.
     pub snapshots: u64,
+    /// Snapshots its ranges' members installed, since it started.
+    pub installs: u64,
 }
 
 /// Where frames for a host go in: cloneable, for a transport's threads.
@@ -1035,11 +1037,10 @@ impl Run {
 
     fn events(&mut self) {
         let counts = self.node.take_counts();
-        if counts.snapshots > 0 {
-            self.status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshots += counts.snapshots;
+        if counts.snapshots > 0 || counts.installs > 0 {
+            let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            s.snapshots += counts.snapshots;
+            s.installs += counts.installs;
         }
         for e in self.node.take_events() {
             match e {

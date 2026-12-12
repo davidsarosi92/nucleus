@@ -1494,6 +1494,17 @@ impl Node {
         if !app.ready || index.saturating_sub(held) < due {
             return Ok(());
         }
+        // Not past a member still catching up by entries, while the log
+        // is under four times its due: compacted past, it needed a
+        // snapshot (gh #51: two members behind, each compaction while
+        // they caught up cost them another).  CockroachDB's log
+        // truncation spares followers recently active so, within a size.
+        if !now
+            && r.catching_up_from().is_some_and(|m| m < index)
+            && index.saturating_sub(held) < 4 * due
+        {
+            return Ok(());
+        }
         // Not before the log since the last snapshot holds a quarter of
         // that snapshot's bytes: snapshots written stay within four times
         // the log's bytes however large the state grows (by entries

@@ -1488,6 +1488,26 @@ impl Raft {
         self.snapshot = Some(snapshot);
     }
 
+    /// A leader's: the lowest index a member heard from lately still
+    /// catches up from by entries — those after it in the log, not all
+    /// sent yet — if one does.  Compacting past it would cost it a
+    /// snapshot (gh #51).
+    pub fn catching_up_from(&self) -> Option<Index> {
+        if self.role != Role::Leader {
+            return None;
+        }
+        self.progress
+            .iter()
+            .filter(|&(&p, pr)| {
+                p != self.cfg.id
+                    && pr.active
+                    && pr.next <= self.log.last_index()
+                    && self.log.term(pr.next.saturating_sub(1)).is_some()
+            })
+            .map(|(_, pr)| pr.next.saturating_sub(1))
+            .min()
+    }
+
     /// A leader's: whether a member needs entries compacted away — a
     /// snapshot.  The caller may take a fresh one first ([`compact`](Self::compact)
     /// at what it applied), so the member gets the state as it is, not as

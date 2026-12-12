@@ -2591,7 +2591,12 @@ the range neither split nor merged since (its generation the same;
 turns, each snapshot compacting the log past what the other had just
 installed: hundreds a second, neither caught up, a decommission
 waiting on them never ended (gh #51; a host's `Status::snapshots`
-counts them).  The
+counts them, `Status::installs` those installed).  Nor does a leader's
+own compaction pass a member heard from lately that still catches up by
+entries (`Raft::catching_up_from`), while the log is under four times
+its due: on a slow machine each compaction during the catch-up cost the
+two another snapshot (as CockroachDB's log truncation spares followers
+recently active, within a size).  The
 members a snapshot replaces go when it is installed, in the same
 transaction of the store — not when it arrives: a member whose log
 holds what the snapshot carries already ignores it.  A node restarted applies

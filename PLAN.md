@@ -22116,7 +22116,16 @@ fails part-way left recoverable.
   CheckQuorum window; never shortens one, so leases stay safe.  A
   MultiNode test, three nodes each stalling in turn for four election
   timeouts every twelve: 22 elections in the second half without, none
-  with.
+  with.  The pushed step 3's host test failed in CI's Linux debug job:
+  16 snapshots made.  It counted the leader's own compactions (every
+  1000 entries) with those sent, and on a slow machine each compaction
+  during the catch-up passed the two members and cost them another.
+  A leader's routine compaction now waits for a member heard from
+  lately that still catches up by entries, while the log is under four
+  times its due (CockroachDB's log truncation spares followers recently
+  active, within a size: from its documentation); the test counts the
+  snapshots the two installed — 2 in debug runs, 211 with step 3's
+  reuse taken out.
 - **2026-12-12** — **gh #51, step 3: two members behind, a snapshot
   storm; a restarted node lost.**  The second traced run (the clock
   fixed) still failed 6 of 6.  (1) The decommissions that never ended:
