@@ -630,6 +630,23 @@ fn copy_program(bin: &Path, place: &Path) -> Result<PathBuf, String> {
     if let Some(parent) = place.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
+    println!(
+        "note: {} is in a user's directory: the service runs a copy, {}",
+        bin.display(),
+        place.display()
+    );
+    // The same program there already (another instance's): left as it is
+    // (Windows does not let a running program be written over).
+    let same = |a: &Path, b: &Path| -> bool {
+        let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+            return false;
+        };
+        x.len() == y.len()
+            && matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+    };
+    if same(bin, place) {
+        return Ok(place.to_path_buf());
+    }
     // Beside it, then over it: a program running from it is not cut short.
     let new = place.with_extension("new");
     std::fs::copy(bin, &new).map_err(|e| format!("{} to {}: {e}", bin.display(), new.display()))?;
@@ -639,12 +656,25 @@ fn copy_program(bin: &Path, place: &Path) -> Result<PathBuf, String> {
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("{}: {e}", new.display()))?;
     }
+    // Windows: a program running is not replaced, but it may be renamed —
+    // moved aside (removed at a later install, once nothing runs it).
+    #[cfg(windows)]
+    if place.exists() {
+        if let Some(dir) = place.parent() {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().contains(".old-") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let aside = place.with_extension(format!("exe.old-{stamp}"));
+        std::fs::rename(place, &aside).map_err(|e| format!("{}: {e}", place.display()))?;
+    }
     std::fs::rename(&new, place).map_err(|e| format!("{}: {e}", place.display()))?;
-    println!(
-        "note: {} is in a user's directory: the service runs a copy, {}",
-        bin.display(),
-        place.display()
-    );
     Ok(place.to_path_buf())
 }
 
