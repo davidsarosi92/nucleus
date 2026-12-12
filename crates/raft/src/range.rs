@@ -193,7 +193,7 @@ fn decode_session(v: &[u8]) -> Option<(u64, Out)> {
 
 /// Client `client`'s session with range `id`: its last command applied,
 /// and its result.
-fn session(t: &dyn KvTxn, id: GroupId, client: u64) -> Result<Option<(u64, Out)>> {
+pub(crate) fn session(t: &dyn KvTxn, id: GroupId, client: u64) -> Result<Option<(u64, Out)>> {
     t.get(&session_key(id, client))?
         .map(|v| decode_session(&v).ok_or_else(|| corrupt("session")))
         .transpose()

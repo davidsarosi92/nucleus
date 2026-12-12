@@ -374,6 +374,85 @@ fn a_decommission_answered_is_written() {
     });
 }
 
+/// A command proposed by a leader cut off, and the entry there another's
+/// once it is back (a new leader elected meanwhile): its caller is told
+/// at once that it did not take effect — asked again where the range is
+/// led — not "unknown" at the call's deadline (gh #51: a replica moved
+/// off a node, or its leadership, made a `cluster kv put` fail so).
+#[test]
+fn a_command_overwritten_is_answered_not_taken_effect() {
+    let base = 41;
+    let net: Net = Arc::default();
+    let mut hosts = BTreeMap::new();
+    let first = format!("t{base}");
+    hosts.insert(
+        base,
+        start(
+            &net,
+            fast(first_node(
+                base,
+                first.as_bytes(),
+                b"zone=a",
+                3,
+                Source::Oracle,
+            )),
+            &[],
+        ),
+    );
+    for id in [base + 1, base + 2] {
+        let address = format!("t{id}");
+        let setup = fast(joining_node(id, address.as_bytes(), b""));
+        hosts.insert(id, start(&net, setup, &[first.as_bytes()]));
+    }
+    wait("every range on three voters", 60, || {
+        hosts.values().all(|h| {
+            h.status().directory.is_some_and(|d| {
+                !d.ranges.is_empty() && d.ranges.iter().all(|r| r.voters.len() == 3)
+            })
+        })
+    });
+    let key = vec![0x01, 7];
+    let put = |v: &[u8]| Op::Put {
+        key: key.clone(),
+        value: v.to_vec(),
+    };
+    assert_eq!(call(&hosts, base, put(b"before")), None);
+    let leader = *hosts
+        .iter()
+        .find(|(_, h)| h.leader_of(&key) == Some(h.status().node))
+        .expect("the range's leader")
+        .0;
+    let at = format!("t{leader}").into_bytes();
+    CUT.lock().unwrap().push(at.clone());
+    // Proposed there, cut off: it cannot commit.
+    let (answer, took) = std::thread::scope(|sc| {
+        let asked = sc.spawn(|| {
+            let t = Instant::now();
+            let a = hosts[&leader].call(put(b"lost"));
+            (a, t.elapsed())
+        });
+        wait("another leader of the range", 30, || {
+            hosts
+                .iter()
+                .any(|(&n, h)| n != leader && h.leader_of(&key) == Some(n))
+        });
+        let other = *hosts.keys().find(|&&n| n != leader).unwrap();
+        assert_eq!(call(&hosts, other, put(b"after")), None);
+        CUT.lock().unwrap().retain(|c| *c != at);
+        asked.join().unwrap()
+    });
+    let other = *hosts.keys().find(|&&n| n != leader).unwrap();
+    assert!(
+        matches!(answer, Answer::Elsewhere(_)),
+        "{answer:?} after {took:?}"
+    );
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert_eq!(
+        call(&hosts, other, Op::Get { key: key.clone() }),
+        Some(b"after".to_vec())
+    );
+}
+
 #[test]
 fn timestamps_from_the_oracle_rise_through_every_node() {
     timestamps_rise(Source::Oracle);

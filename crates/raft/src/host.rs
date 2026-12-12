@@ -378,6 +378,8 @@ struct Waiting {
     op: Op,
     reply: Sender<Answer>,
     deadline: Instant,
+    /// The index its command was proposed at, once it is.
+    proposed: Option<crate::Index>,
 }
 
 /// The host's client ids, each one command out at a time.
@@ -666,6 +668,7 @@ impl Run {
                     op,
                     reply,
                     deadline: Instant::now() + self.config.call_timeout,
+                    proposed: None,
                 };
                 self.lanes.queue.push_back(w);
                 self.dispatch();
@@ -939,7 +942,11 @@ impl Run {
                 op,
             };
             match raft.propose(cmd.encode()) {
-                Ok(_) => self.lanes.lanes[lane].1 = Some((g, w)),
+                Ok(index) => {
+                    let mut w = w;
+                    w.proposed = Some(index);
+                    self.lanes.lanes[lane].1 = Some((g, w));
+                }
                 Err(e) => {
                     let hint = e
                         .leader
@@ -1071,6 +1078,40 @@ impl Run {
                         "this node's clock is off from the others' by {offset} µs, more than the cluster's bound allows (§M21): stopped"
                     ));
                 }
+            }
+        }
+        self.settle();
+    }
+
+    /// The calls whose group applied past the index their command was
+    /// proposed at and that were not answered (gh #51): the command was
+    /// taken in without its answer — by a snapshot — and its session
+    /// says what it returned, or the entry there is another's (a leader
+    /// deposed before it committed) and the command was not applied and
+    /// never will be: asked again where the range is led now, not
+    /// answered "unknown" at its deadline — a replica moved off a node,
+    /// or its leadership, made a `cluster kv put` fail so on CI.
+    fn settle(&mut self) {
+        for lane in 0..self.lanes.lanes.len() {
+            let Some((g, w)) = &self.lanes.lanes[lane].1 else {
+                continue;
+            };
+            let (g, Some(at)) = (*g, w.proposed) else {
+                continue;
+            };
+            if self.node.applied_index(g).is_none_or(|i| i < at) {
+                continue;
+            }
+            let client = self.lanes.base + lane as u64;
+            let seq = self.lanes.lanes[lane].0;
+            let answer = match self.node.applied_session(g, client) {
+                Ok(Some((_, Some((last, out))))) if last == seq => Answer::Done(out),
+                Ok(Some((_, Some((last, _))))) if last > seq => continue,
+                Ok(Some(_)) => Answer::Elsewhere(None),
+                Ok(None) | Err(_) => continue,
+            };
+            if let Some((_, w)) = self.lanes.lanes[lane].1.take() {
+                let _ = w.reply.send(answer);
             }
         }
     }

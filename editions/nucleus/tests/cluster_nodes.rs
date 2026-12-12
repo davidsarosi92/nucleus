@@ -416,7 +416,14 @@ fn a_cluster_of_servers_through_failures() {
 
     // 2. The driver's node — the ranges' leader too, as it started —
     // killed, started again before it is dead.
-    let n = nodes(1);
+    // (Looked at until a node is told to run it: just after the
+    // follower's restart the catalog may name none a moment, or not
+    // answer — Windows CI.)
+    let mut n = Vec::new();
+    until("a driver named", Duration::from_secs(30), &mut || {
+        n = nodes(1);
+        n.iter().any(|r| r.4)
+    });
     let d = index_of(&n.iter().find(|r| r.4).expect("a driver").1);
     let leads = n.iter().find(|r| r.4).unwrap().3;
     let t = Instant::now();

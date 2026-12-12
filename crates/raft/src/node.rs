@@ -1927,6 +1927,30 @@ impl Node {
         Ok(())
     }
 
+    /// Group `g`'s index applied here, and client `client`'s session with
+    /// its range — its last command applied and what it returned — when
+    /// the group's range is here (the host's look at a command it
+    /// proposed and was not answered for, gh #51: applied past it, the
+    /// command is in the session if it was taken in — by a snapshot, say
+    /// — and else was not, and will not be).
+    pub fn applied_session(
+        &self,
+        g: GroupId,
+        client: u64,
+    ) -> Fallible<Option<(Index, Option<(u64, crate::kv::Out)>)>> {
+        let Some(app) = self.apps.get(&g).filter(|a| a.ready) else {
+            return Ok(None);
+        };
+        let index = app.index;
+        let session = self.db.read(|t| crate::range::session(t, g, client))?;
+        Ok(Some((index, session)))
+    }
+
+    /// Group `g`'s index applied here (`None`: no range of it here).
+    pub fn applied_index(&self, g: GroupId) -> Option<Index> {
+        self.apps.get(&g).filter(|a| a.ready).map(|a| a.index)
+    }
+
     /// The driver's answer taken in: the history it did not hold.
     fn take_ack(&mut self, from: NodeId, ack: Ack) {
         self.driver_hint = Some(from);

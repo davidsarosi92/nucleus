@@ -22092,6 +22092,20 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #51, step 1** (the Windows CI job red in most
+  runs, the owner: "bug ne legyen"): a call whose leader was deposed —
+  a leadership transfer, a replica moved off the node — waited out its
+  deadline and was answered *unknown* even when the entry at its index
+  was another's (`cluster kv put` on Windows CI).  The host keeps each
+  proposal's index; once its group applied past it, unanswered, the
+  client's session says whether the command was taken in (a snapshot)
+  and what it returned, or that it was not applied and never will be
+  (Raft's log matching: an index committed holds one entry) — asked
+  again elsewhere.  The thesis's client sessions (§6.3), already kept
+  for at-most-once, give the answer.  A host test forces the order
+  (leader cut off with a proposal, another elected and written, healed):
+  *unknown* after 5 s before, asked again at once after.  Also
+  `cluster_nodes` step 2 waits for the catalog to name a driver.
 - **2026-12-12** — **CI after ce918040**: (1) Windows, `cluster_nodes`:
   a writer read back 9 after its put of 11 was answered — a stale read,
   first seen in CI (none in the nine red runs before).  Not reproduced

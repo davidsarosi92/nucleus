@@ -2836,7 +2836,15 @@ longer takes for the key's leader, is given up and asked again where
 the routing then says; a host's lane holding such a call answers it
 *unknown* at once when its range's Raft group here stops leading (gh
 #41: a paused or deposed leader held every such call until it woke or
-5 s passed, though another was elected in 200 ms).  A node not heard for
+5 s passed, though another was elected in 200 ms).  Any other call
+whose group here applied past the index its command was proposed at,
+unanswered, is settled then (`host::Run::settle`, gh #51): the client's
+session in the range says whether it was taken in — by a snapshot — and
+what it returned; else the entry at its index is another's, the command
+was not applied and never will be, and it is asked again where the
+range is led now, not answered *unknown* at its deadline (a replica or
+leadership moved off a node made `cluster kv put` fail so on Windows
+CI).  A node not heard for
 250 ms is not sent to at all, and routing by the directory passes it
 over for a voter of the range heard, in turn, which serves the call or
 names the leader it follows (CockroachDB's DistSender tries a range's
