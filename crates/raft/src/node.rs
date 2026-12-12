@@ -689,10 +689,14 @@ pub struct Node {
     driver_hint: Option<NodeId>,
     /// Heartbeats sent since the driver last answered (mod 8).
     unanswered: u8,
-    /// Timestamps asked of where the driver was last heard of and not
-    /// answered in time (gh #41): asked next elsewhere — of the system
-    /// range's leader, or a node that says where the driver is.
-    driver_silent: bool,
+    /// The node timestamps were asked of — where the driver was last
+    /// heard of — and that did not answer in time (gh #41): asked next
+    /// elsewhere — of the system range's leader, or a node that says where
+    /// the driver is — unless the driver is heard of elsewhere since.
+    driver_silent: Option<NodeId>,
+    /// Whose turn it is to be asked for timestamps when the driver is
+    /// taken for silent ([`time_at`](Self::time_at)).
+    time_turn: usize,
     /// Who is where, as the driver last told it.
     directory: Option<Directory>,
     /// Addresses heard of otherwise: from heartbeats, from hints.
@@ -770,7 +774,8 @@ impl Node {
             clock0: None,
             driver_hint: None,
             unanswered: 0,
-            driver_silent: false,
+            driver_silent: None,
+            time_turn: 0,
             directory: None,
             addresses: BTreeMap::new(),
             ticks: 0,
@@ -1707,20 +1712,28 @@ impl Node {
     /// on a server).  (Its own driver is asked here, as ever.)
     pub fn time_unanswered(&mut self) {
         if self.driver.is_none() {
-            self.driver_silent = true;
+            self.driver_silent = self.driver_silent.or_else(|| self.driver_at());
         }
     }
 
     /// Where timestamps are asked: [`driver_at`](Self::driver_at); the
-    /// driver taken for silent, the system range's leader if another,
-    /// else another node it knows — which answers where the driver is
-    /// (its answer, [`Control::NotDriver`], ends the silence: asked there
+    /// driver taken for silent, the driver heard of since if another
+    /// (gh #41: the new one was passed over, as the hint had moved to
+    /// it, and the old one asked on — cut off from what comes in, it
+    /// never answered), else the system range's leader if another, else
+    /// another node it knows — which answers where the driver is (its
+    /// answer, [`Control::NotDriver`], ends the silence: asked there
     /// next, even the same).
-    fn time_at(&self) -> Option<NodeId> {
-        if !self.driver_silent {
+    fn time_at(&mut self) -> Option<NodeId> {
+        let Some(silent) = self.driver_silent else {
             return self.driver_at();
+        };
+        if let Some(d) = self.driver_at()
+            && d != silent
+        {
+            return Some(d);
         }
-        let silent = self.driver_hint;
+        let silent = Some(silent);
         let me = self.id();
         if let Some(l) = self.groups.raft(SYSTEM).and_then(Raft::leader)
             && l != me
@@ -1728,16 +1741,35 @@ impl Node {
         {
             return Some(l);
         }
-        let others: Vec<NodeId> = self
+        // Every other node heard lately in turn, the one taken for silent
+        // among them: it may be the driver still, slow to answer as it
+        // starts (gh #41: passed over for good, the asks went to a node
+        // cut off instead).  A node not heard (killed, paused) is not
+        // asked while another is.
+        let heard = |n: NodeId| {
+            self.heard
+                .get(&n)
+                .is_some_and(|&at| self.ticks - at < crate::host::SILENT_TICKS)
+        };
+        let mut others: Vec<NodeId> = self
             .addresses
             .keys()
             .copied()
-            .filter(|&n| n != me && Some(n) != silent)
+            .filter(|&n| n != me && heard(n))
             .collect();
+        if others.is_empty() {
+            others = self
+                .addresses
+                .keys()
+                .copied()
+                .filter(|&n| n != me)
+                .collect();
+        }
         if others.is_empty() {
             return self.driver_at();
         }
-        Some(others[(self.ticks as usize) % others.len()])
+        self.time_turn = self.time_turn.wrapping_add(1);
+        Some(others[self.time_turn % others.len()])
     }
 
     /// Its heartbeat to the driver ([`Heartbeat`]): alive, the ranges it
@@ -1899,7 +1931,7 @@ impl Node {
     fn take_ack(&mut self, from: NodeId, ack: Ack) {
         self.driver_hint = Some(from);
         self.unanswered = 0;
-        self.driver_silent = false;
+        self.driver_silent = None;
         if ack.refused {
             self.refused = true;
             // No range holds it, none will (it is never placed again):
@@ -2224,7 +2256,7 @@ impl Node {
             Control::Timestamps { id, first, count } => {
                 // (The driver, answering.)
                 self.driver_hint = Some(from);
-                self.driver_silent = false;
+                self.driver_silent = None;
                 self.events.push(Event::Timestamps { id, first, count });
                 Vec::new()
             }
@@ -2235,7 +2267,7 @@ impl Node {
                     self.addresses.insert(*h, address.clone());
                 }
                 self.driver_hint = hint.map(|h| h.0);
-                self.driver_silent = false;
+                self.driver_silent = None;
                 Vec::new()
             }
         }

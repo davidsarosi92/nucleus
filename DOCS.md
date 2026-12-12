@@ -2874,8 +2874,12 @@ init … --timestamps oracle|hlc[:ms]` and kept in its record:
 - **The oracle** (the default; TiDB's PD keeps one so): the driver hands
   them out — `Control::Time` asks for a count, `Control::Timestamps`
   answers with the first (a request unanswered for 200 ms is asked
-  next of the system range's leader, or of another node, which says
-  where the driver is — not of the driver taken for silent, gh #41).
+  next of the driver heard of since, if another, else of the system
+  range's leader, else of every other node heard lately in turn — the
+  one taken for silent among them, as it may be a driver slow to
+  start —, which says
+  where the driver is, gh #41: a node whose driver's node was cut off
+  from what comes in once asked only it, for the call's 5 s).
   It never hands one out at or above a
   **ceiling** the system range holds (`00 28 07`), raised 3 s of
   timestamps ahead, half a window early, and only once it is asked (an

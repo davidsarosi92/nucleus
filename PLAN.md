@@ -22092,6 +22092,24 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #41, step 4**: the oracle after its driver's
+  node is cut off.  A host test (`timestamps_come_soon_after_the_
+  drivers_node_hears_nothing`, three nodes in memory, the driver's node
+  cut off from what comes in only) took 5 s — the call's timeout — for
+  a timestamp, where a whole cut took 0.2 s: the first ask, to the new
+  driver still starting, went unanswered; the node then took the *new*
+  driver for silent (the hint had moved to it) and asked only the
+  others — the old driver, which never heard it.  Now the silence names
+  the node asked, a driver heard of since is asked, and else every other
+  node heard lately in turn (250 ms, `host::SILENT_TICKS`), the silent
+  one too if heard.  5.0 s → 0.40 s (3 runs each); the test fails with
+  the round's change undone.  Jepsen, interleaved, seeds 15–17 (205
+  faults each, the longest time no client's operation succeeded, mean /
+  p90): cbc8eac8 0.49 / 1.48 s, this 0.52 / 1.53 s — no change seen at
+  that scale (the timestamp waits are a small part of its stalls; runs
+  of one seed differ up to 2×).  The issue's first numbers, against
+  now: medians paused 0.80 → ~0.26 s, killed 0.47 → ~0.25 s, cut off
+  0.33 → ~0.2 s; the longest still 2–4.5 s.
 - **2026-12-12** — **gh #48**, found: a primary seeding a replica took
   the seed's timestamp for the slot's place (`slot.applied`) as the
   seed began, so the next look at the slots (another replica's answer,

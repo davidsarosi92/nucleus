@@ -24,10 +24,25 @@ use nucleus_raft::time::Source;
 /// Hosts by address.
 type Net = Arc<Mutex<BTreeMap<Vec<u8>, Inlet>>>;
 
-struct Channels(Net);
+/// The addresses cut off from every other: what they send and what is
+/// sent them lost.
+static CUT: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// The addresses cut off from what comes in only: what is sent them lost.
+static CUT_IN: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+struct Channels(Net, Vec<u8>);
 
 impl Outbox for Channels {
     fn send(&mut self, _to: u64, address: &[u8], frame: Vec<u8>) {
+        {
+            let cut = CUT.lock().unwrap();
+            if cut.iter().any(|c| c == address || *c == self.1)
+                || CUT_IN.lock().unwrap().iter().any(|c| c == address)
+            {
+                return;
+            }
+        }
         if let Some(inlet) = self.0.lock().unwrap().get(address) {
             inlet.deliver(frame);
         }
@@ -49,7 +64,7 @@ fn start(net: &Net, setup: nucleus_raft::node::Setup, join: &[&[u8]]) -> Host {
     let node = open_node(fs, Path::new("/raft"), db, &setup).unwrap();
     let host = Host::start(
         node,
-        Channels(Arc::clone(net)),
+        Channels(Arc::clone(net), setup.address.clone()),
         HostConfig {
             tick: Duration::from_millis(5),
             heartbeat_ticks: 5,
@@ -193,6 +208,89 @@ fn timestamps_rise(source: Source) {
         .as_micros() as u64;
     let got = last.unwrap().micros();
     assert!(got.abs_diff(now) < 60_000_000, "{got} vs {now}");
+}
+
+/// The driver's node cut off (as a paused process is): timestamps come
+/// from another node's driver within about an election and a lease, not
+/// after seconds (gh #41).
+fn timestamps_soon_after_the_driver_is_cut(only_in: bool, base: u64) {
+    let net: Net = Arc::default();
+    let mut hosts = BTreeMap::new();
+    let source = Source::Oracle;
+    let first = format!("t{base}");
+    hosts.insert(
+        base,
+        start(
+            &net,
+            fast(first_node(base, first.as_bytes(), b"zone=a", 3, source)),
+            &[],
+        ),
+    );
+    for id in [base + 1, base + 2] {
+        let address = format!("t{id}");
+        let setup = fast(joining_node(id, address.as_bytes(), b""));
+        hosts.insert(id, start(&net, setup, &[first.as_bytes()]));
+    }
+    wait("every node told the source", 30, || {
+        hosts.values().all(|h| h.status().source == Some(source))
+    });
+    for h in hosts.values() {
+        h.timestamps(1).expect("a timestamp");
+    }
+    wait("every range on three voters", 60, || {
+        hosts.values().all(|h| {
+            h.status().directory.is_some_and(|d| {
+                !d.ranges.is_empty() && d.ranges.iter().all(|r| r.voters.len() == 3)
+            })
+        })
+    });
+    let driver = *hosts
+        .iter()
+        .find(|(_, h)| h.status().driver)
+        .expect("a driver")
+        .0;
+    let at = format!("t{driver}").into_bytes();
+    if only_in {
+        CUT_IN.lock().unwrap().push(at.clone());
+    } else {
+        CUT.lock().unwrap().push(at.clone());
+    }
+    let other = *hosts.keys().find(|&&n| n != driver).unwrap();
+    let cut = Instant::now();
+    let mut asked = 0;
+    while hosts[&other].timestamps(1).is_none() {
+        asked += 1;
+        assert!(
+            cut.elapsed() < Duration::from_secs(10),
+            "no timestamps: {:?}",
+            hosts
+                .iter()
+                .filter(|&(&n, _)| n != driver)
+                .map(|(n, h)| {
+                    let s = h.status();
+                    (*n, s.groups, s.driver, s.driver_hint, s.silent)
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    let took = cut.elapsed();
+    CUT.lock().unwrap().retain(|c| *c != at);
+    CUT_IN.lock().unwrap().retain(|c| *c != at);
+    eprintln!("timestamps again after {took:?} ({asked} asks failed; only in: {only_in})");
+    // An election (10–20 ticks of 5 ms), the lease the old leader held,
+    // the ceiling written: well under a second.
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
+#[test]
+fn timestamps_come_soon_after_the_drivers_node_is_cut_off() {
+    timestamps_soon_after_the_driver_is_cut(false, 11);
+}
+
+/// As above, its node cut off from what comes in only: it still sends.
+#[test]
+fn timestamps_come_soon_after_the_drivers_node_hears_nothing() {
+    timestamps_soon_after_the_driver_is_cut(true, 21);
 }
 
 #[test]
