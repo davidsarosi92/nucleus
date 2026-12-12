@@ -22092,6 +22092,17 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #21 closed, measured on Windows** (a temporary
+  branch whose workflow ran only the measurement on `windows-latest`):
+  the striped lock's 36–55 ms a write was its unit test's `yield_now`
+  under the lock — the readers fall asleep at the door, and Windows'
+  wake-up boost preempts the writer as it lets go (taking it: 0.04–0.07
+  ms; letting go: the rest; no `yield_now`: 17–50 µs).  In the store,
+  `Store::write` under 8 threads reading points: a write's median
+  46 µs and p99 63–73 µs with the striped lock as with a plain
+  `RwLock`, reads 8.2–8.6 M/s against 7.8–7.9 M/s; a tail in 2 runs of
+  3 (2,000 writes in 412–538 ms against 222), the longest write ~64 ms
+  either way.  Nothing changed.
 - **2026-12-12** — **gh #48** (found reading the replication code for a
   flaky CI failover test): a promoted replica took writes
   (`Engine::set_replica(false)`) before it required its replicas
