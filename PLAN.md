@@ -22092,6 +22092,10 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #41 closed** (the owner's decision): the typical
+  stall after one node's fault is fixed (medians 0.33–0.80 s → ~0.2–0.3
+  s, steps 1–4); the rare 2–4.5 s tails, several causes each needing a
+  trace, go on as gh #49 (performance).
 - **2026-12-12** — **gh #46 found: the test's**.  Seen locally at last
   (the server and CLI suites at once): every range was on the three
   nodes left, the lost node holding none — but the load had split a
