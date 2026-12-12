@@ -306,6 +306,7 @@ are marked ✅.
 | | M14.31 | Reliable measurement: a method every number nucleus publishes follows (environment recorded, repeated runs, spread and intervals, fair baselines, answers checked, one script to reproduce) | ✅ 2026-11-17 (P1a–P1d: the method, every section on it, one script, a second run reproducing) |
 | | M14.33 | Row tables and reads by key against a tuned PostgreSQL: the gaps the native baseline showed, profiled and closed | ✅ (2026-11-18) R1 the measurement fair (`\timing`, plans kept); R2 a read by key's plan kept by its shape, a Unix socket, the session's floor (1,000 reads 58.6 → 24.5 ms, PostgreSQL 24.0); R3 a row scan a leaf at a time, `VACUUM ANALYZE` after a load; R4 the joins (index nested loops within pipelines), rows decoded in their pages, the load's vacuum and checkpoint — row tables' geometric means TPC-H 1.27× → 0.65×, ClickBench 1.10× → 0.57× |
 | | M14.34 | Recursive queries and graphs: per-round adaptive joins over tables built once, `SEARCH` / `CYCLE`, `USING KEY`, SQL/PGQ graph patterns | ✅ 2026-11-23 (G1–G4) |
+| | M14.35 | Running as a service: systemd, launchd, the Windows Service Control Manager; packages register it, CI starts and stops it (split from §M28 D5, 2026-12-12) | ⬜ |
 | **F2 — NoSQL** | M15 | Document model | ✅ (2026-11-27) study written (2026-11-20), steps D1–D5 (re-split 2026-11-25): D1 the form, D2 upsert, D3 collections, D4 path indexes, D5 multi-valued indexes; the bug hunt after them (upserts under concurrent writers, documents differentially and killed mid-write). Next: §M16, starting with the query language's decision |
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
@@ -13745,6 +13746,53 @@ The planner chooses among them where they overlap (a fixed-depth pattern
 as joins, a variable one as rounds, by key when a key is given), so a
 query states what it wants, not how it is walked.
 
+### §M14.35 — Running as a service ⬜ (numbered 2026-12-12, at the owner's word)
+
+A server is run by the system, not by a terminal: started at boot,
+restarted when it fails, stopped cleanly at shutdown, its logs where
+the system keeps them.  Today the server stops cleanly on `SIGTERM` and
+Ctrl-C (issue #17) and is packaged as archives, `.deb`, `.rpm`, an
+image, a Homebrew formula and winget manifests (§M14.17 E1), but no
+package registers it as a service, and on Windows it cannot run as one.
+Split from §M28 D5 (2026-12-12): a service is a feature, used now and
+not stale by the release; the native installers (MSI, `.pkg`, apt / dnf
+repositories) stay §M28's and register what this milestone makes.
+
+- **SV1 — Linux, systemd.**  A unit in the `.deb` and `.rpm`: its own
+  system user, the data under `/var/lib/nucleus`, the configuration in
+  `/etc/nucleus`, hardening (`ProtectSystem`, `NoNewPrivileges`, …),
+  `Restart=on-failure`; ready when it listens (`Type=notify`, the
+  `sd_notify` datagram written by nucleus itself, no library);
+  journald's levels on its log lines.
+- **SV2 — macOS, launchd.**  A plist for `brew services` (the formula's
+  `service` block) and one for a system daemon; logs to the unified
+  log or a file.
+- **SV3 — Windows, the Service Control Manager.**  The server as a
+  Windows service: `StartServiceCtrlDispatcherW`, a control handler,
+  `SetServiceStatus` through nucleus's own `advapi32` bindings (the core
+  stays free of dependencies); stop and shutdown the same clean stop
+  as `SIGTERM`; `nucleus service install | uninstall` (account, data
+  directory, start type); logs to the Event Log or a file.
+- **SV4 — the first password.**  A server refuses to start without
+  `NUCLEUS_PASSWORD` or a claimed database; a service has no terminal
+  to give it one — a step that claims the data directory before the
+  first start (`nucleus service install` asking, or a file only the
+  service's account reads), decided at the step.
+- **SV5 — tested in CI.**  On each platform's runner: installed from
+  the package, started, a query answered, restarted after it is killed,
+  stopped with no recovery needed at its next start, removed.
+
+Open decisions (the owner's): a machine's service or a user's; started
+by default or only when asked; how the first password is given (SV4).
+Prior art to read: PostgreSQL's packages (`Type=notify`, `pg_ctl
+register` on Windows), CockroachDB's and etcd's systemd guides, the
+`sd_notify` protocol's documentation, Microsoft's service programs
+documentation.
+
+**Done when:** on Linux, macOS and Windows a package installs nucleus
+as a service that starts at boot, answers its first query, comes back
+after it is killed and stops cleanly — each checked in CI.
+
 ### Perf phase — reads by key (started 2026-11-25)
 
 Chosen with the user after issue #18 (no GitHub issue open): reads by
@@ -20695,8 +20743,9 @@ module and driver versions work with which server.
   Hub too (an official-style `nucleus` repository: tags per version,
   `latest`, the README with `docker run` lines), its SBOM and
   provenance attached.
-- **D5 — native installers built in CI.**  Windows: an MSI (WiX), with
-  the service registered optionally and the PATH set; macOS: a signed
+- **D5 — native installers built in CI.**  Windows: an MSI (WiX v5 —
+  v6 and later fall under FireGiant's Open Source Maintenance Fee), with
+  the service (§M14.35 SV3) registered optionally and the PATH set; macOS: a signed
   and notarized `.pkg` (and the Homebrew formula as now); Linux: the
   `.deb` and `.rpm` (as now) and their repositories (apt, dnf) so
   updates arrive with the system's; each installer installed and
