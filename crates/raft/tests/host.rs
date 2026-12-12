@@ -412,6 +412,108 @@ fn a_node_restarted_knows_the_others_addresses() {
     assert_eq!(node.address_of(71).as_deref(), Some(&b"a71"[..]));
 }
 
+/// Two members behind at once, writes going on: each is sent the one
+/// snapshot made (gh #51: made anew for each, every snapshot compacted the
+/// log past what the other had just installed, and they took turns — a
+/// thousand a minute, neither caught up, a decommission never ended).
+#[test]
+fn two_members_behind_share_a_snapshot() {
+    let net: Net = Arc::default();
+    let mut hosts = BTreeMap::new();
+    let first = "s81";
+    hosts.insert(
+        81,
+        start(
+            &net,
+            fast(first_node(
+                81,
+                first.as_bytes(),
+                b"zone=a",
+                5,
+                Source::Oracle,
+            )),
+            &[],
+        ),
+    );
+    for id in 82..=85u64 {
+        let address = format!("s{id}");
+        let zone = format!("zone={id}");
+        let setup = fast(joining_node(id, address.as_bytes(), zone.as_bytes()));
+        hosts.insert(id, start(&net, setup, &[first.as_bytes()]));
+    }
+    wait("every range on five voters", 60, || {
+        hosts.values().all(|h| {
+            h.status().directory.is_some_and(|d| {
+                !d.ranges.is_empty() && d.ranges.iter().all(|r| r.voters.len() == 5)
+            })
+        })
+    });
+    let key = |i: u64| vec![0x01, (i % 200) as u8];
+    let leader = *hosts
+        .iter()
+        .find(|(_, h)| h.leader_of(&key(0)) == Some(h.status().node))
+        .expect("the range's leader")
+        .0;
+    // Two followers cut off while the log grows past a snapshot's due.
+    let behind: Vec<u64> = hosts
+        .keys()
+        .copied()
+        .filter(|&n| n != leader)
+        .take(2)
+        .collect();
+    let cut: Vec<Vec<u8>> = behind
+        .iter()
+        .map(|n| format!("s{n}").into_bytes())
+        .collect();
+    CUT.lock().unwrap().extend(cut.iter().cloned());
+    let put = |i: u64| Op::Put {
+        key: key(i),
+        value: i.to_be_bytes().to_vec(),
+    };
+    std::thread::scope(|sc| {
+        for t in 0..8u64 {
+            let h = &hosts[&leader];
+            sc.spawn(move || {
+                for i in 0..200u64 {
+                    assert!(matches!(h.call(put(t * 1000 + i)), Answer::Done(_)));
+                }
+            });
+        }
+    });
+    let made = hosts[&leader].status().snapshots;
+    // Healed, the writes going on: both catch up.
+    CUT.lock().unwrap().retain(|c| !cut.contains(c));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        for t in 0..4u64 {
+            let (h, stop) = (&hosts[&leader], &stop);
+            sc.spawn(move || {
+                let mut i = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    i += 1;
+                    let _ = h.call(put(10_000 + t * 100_000 + i));
+                }
+            });
+        }
+        let caught = |n: u64| {
+            let lead = hosts[&leader].status();
+            let s = hosts[&n].status();
+            s.directory.is_some()
+                && s.groups
+                    .iter()
+                    .any(|&(g, r)| g == 2 && r == nucleus_raft::Role::Follower)
+                && lead.groups.iter().any(|&(g, _)| g == 2)
+        };
+        wait("both followers back", 30, || {
+            behind.iter().all(|&n| caught(n))
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let sent = hosts[&leader].status().snapshots - made;
+    assert!(sent <= 2, "{sent} snapshots made for two members behind");
+}
+
 /// A command proposed by a leader cut off, and the entry there another's
 /// once it is back (a new leader elected meanwhile): its caller is told
 /// at once that it did not take effect — asked again where the range is

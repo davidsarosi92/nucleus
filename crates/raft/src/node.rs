@@ -646,6 +646,9 @@ pub struct Node {
     compact_every: u64,
     /// Each group's last snapshot's size, bytes (made here since start).
     snapshot_bytes: BTreeMap<GroupId, usize>,
+    /// Per group, its last snapshot made here: its index and its range's
+    /// generation then.
+    snapshot_made: BTreeMap<GroupId, (Index, u64)>,
     /// Each node's clock's offset from this one's (µs; hybrid clocks
     /// only): the highest its frames' stamps showed in a window of
     /// [`OFFSET_WINDOW`], and when the window began (this node's wall).
@@ -752,6 +755,7 @@ impl Node {
             cfg: setup.config.clone(),
             compact_every: setup.compact_every,
             snapshot_bytes: BTreeMap::new(),
+            snapshot_made: BTreeMap::new(),
             offsets: BTreeMap::new(),
             off_since: None,
             clock_off: false,
@@ -1515,6 +1519,8 @@ impl Node {
         let image = self.db.read(|t| Image::read(t, g))?.expect("a range held");
         let snap = r.snapshot(index, Arc::new(encode_state(&image, &app.applied)));
         self.snapshot_bytes.insert(g, snap.data.len());
+        self.snapshot_made
+            .insert(g, (snap.index, image.range.desc.generation));
         let before = self.groups.store().rewrites();
         let done = self.groups.compact(g, snap);
         self.counts.rewrites += self.groups.store().rewrites() - before;
@@ -1523,13 +1529,33 @@ impl Node {
         Ok(())
     }
 
-    /// Group `g`'s members that need a snapshot sent one, made now, of
-    /// the range as it is (an old one may name keys that moved since).
+    /// Group `g`'s members that need a snapshot sent one: the last made
+    /// here, if the range neither split nor merged since (its generation
+    /// the same), else one made now of the range as it is (an old one may
+    /// name keys that moved since, or predate a merge its member could not
+    /// then apply).  Made anew for each, two members behind took turns:
+    /// each snapshot compacted the log past what the other then held, and
+    /// it needed one too — a thousand snapshots a minute, neither caught
+    /// up, a decommission waiting on them never ended (gh #51).
     pub fn send_snapshots(&mut self, g: GroupId) -> Fallible<()> {
         if !self.groups.raft(g).is_some_and(|r| r.needs_snapshot()) {
             return Ok(());
         }
-        self.compact(g, true)?;
+        let current = match (
+            self.groups.raft(g),
+            self.apps.get(&g),
+            self.snapshot_made.get(&g),
+        ) {
+            (Some(r), Some(app), Some(&(at, generation))) => {
+                app.ready
+                    && r.log().snapshot_point().0 == at
+                    && app.range().desc.generation == generation
+            }
+            _ => false,
+        };
+        if !current {
+            self.compact(g, true)?;
+        }
         if let Some(r) = self.groups.raft_mut(g) {
             r.send_snapshots();
         }

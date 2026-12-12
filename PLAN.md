@@ -22092,6 +22092,23 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #51, step 3: two members behind, a snapshot
+  storm; a restarted node lost.**  The second traced run (the clock
+  fixed) still failed 6 of 6.  (1) The decommissions that never ended:
+  two members behind (a new one, one restarted) installed a range's
+  snapshot every 40 ms for a minute (1071 and 608 of them) — the leader
+  made a fresh snapshot for each, compacting its log past what the other
+  had just installed, so each needed another.  The last snapshot is now
+  sent again while the range's generation is the one it was made at;
+  a host test cuts two of five voters off while the log passes a
+  snapshot's due and heals them under writes: 202–296 snapshots in 2 s
+  before, 1 after.  (2) The stale reads: a node restarted knew a range's
+  leader by its votes but not where it was until the driver answered it
+  (2.5 s), holding every call it was asked; a forwarder gave up on one
+  after 1.07 s (its caller told *unknown*), and the put ran 1.5 s later,
+  after the writer's later puts.  The nodes' addresses are now kept in
+  the node's store and read on opening (host test: none known before).
+  Why the forwarder gave up at 1.07 s is traced next.
 - **2026-12-12** — **gh #51, step 2: ticks taken by the leases' clock.**
   The Windows job looped on a temporary branch (six runners, four runs
   each, every node tracing its roles, ranges and answers): 4 of 6

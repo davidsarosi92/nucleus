@@ -118,6 +118,8 @@ pub struct Status {
     pub clock_refused: (u64, u64),
     /// Why it stopped, if it did.
     pub failed: Option<String>,
+    /// Snapshots its ranges' members made, since it started.
+    pub snapshots: u64,
 }
 
 /// Where frames for a host go in: cloneable, for a transport's threads.
@@ -1032,7 +1034,13 @@ impl Run {
     }
 
     fn events(&mut self) {
-        let _ = self.node.take_counts();
+        let counts = self.node.take_counts();
+        if counts.snapshots > 0 {
+            self.status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshots += counts.snapshots;
+        }
         for e in self.node.take_events() {
             match e {
                 Event::Answer { client, seq, out } => {

@@ -2584,7 +2584,14 @@ member needs a snapshot first takes a fresh one (`Raft::needs_snapshot`)
 and sends only that (`Config::fresh_snapshots`, `Raft::send_snapshots`)
 — CockroachDB sends snapshots made at the moment; an old one may name
 keys that moved since and be refused for ever, or predate a merge its
-member could not then apply (its right-hand member long gone).  The
+member could not then apply (its right-hand member long gone).  "Fresh"
+means of the range as it is: the last snapshot made is sent again while
+the range neither split nor merged since (its generation the same;
+`Node::send_snapshots`) — taken anew for each, two members behind took
+turns, each snapshot compacting the log past what the other had just
+installed: hundreds a second, neither caught up, a decommission
+waiting on them never ended (gh #51; a host's `Status::snapshots`
+counts them).  The
 members a snapshot replaces go when it is installed, in the same
 transaction of the store — not when it arrives: a member whose log
 holds what the snapshot carries already ignores it.  A node restarted applies
