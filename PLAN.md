@@ -22092,6 +22092,31 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #51, step 4: an election timeout that waits
+  on a slow node.**  The fourth traced run (steps 1–3 in) had no stale
+  read, no stuck decommission; 3 of 6 failed on writers paused 9.6–15 s,
+  their range electing again and again among three live voters.  The
+  fifth and sixth timed the host loop: a round's write and sync took
+  150 ms–1.3 s (p50 379 ms, 159 times in one run) on the two nodes
+  left leading after a node was lost, each leader sending no heartbeat
+  while it synced — against an election timeout of 100–200 ms.  (Once
+  all five nodes stood 4.7 s at once: the runner itself.)  §M23 B4
+  sheds leaderships off a slow node, but both voters left were slow.
+  Options weighed with the user: a longer default timeout (etcd's
+  1 s; slower failover everywhere), asynchronous log writes (CockroachDB
+  since 23.1, etcd's `AsyncStorageWrites`: a heartbeat never waits on a
+  sync — the larger change, kept for later), or a timeout that adapts
+  to the node waited on — chosen.  Each node measures in its own ticks
+  the longest gap each peer was heard with (pings every tick), and
+  waits on a node twice that, capped at 30 election timeouts, halving
+  every 50 — the φ accrual failure detector's idea (Hayashibara et al.,
+  2004: judge a node by its heartbeats' inter-arrival times; Cassandra,
+  Akka), from its paper.  It stretches a follower's timeout (past its
+  random one), its vote's hold after a leader, and a leader's
+  CheckQuorum window; never shortens one, so leases stay safe.  A
+  MultiNode test, three nodes each stalling in turn for four election
+  timeouts every twelve: 22 elections in the second half without, none
+  with.
 - **2026-12-12** — **gh #51, step 3: two members behind, a snapshot
   storm; a restarted node lost.**  The second traced run (the clock
   fixed) still failed 6 of 6.  (1) The decommissions that never ended:

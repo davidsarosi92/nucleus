@@ -79,6 +79,15 @@ struct Group {
     quiet_since: u64,
 }
 
+/// The most a node's patience is, in election timeouts
+/// ([`MultiNode::patience`]): a node slow lately that dies is taken for
+/// gone within this many.
+pub const PATIENCE_MAX: u64 = 30;
+
+/// Election timeouts after which the gap a node was heard with counts
+/// half ([`MultiNode::patience`]).
+pub const PATIENCE_HALF_LIFE: u64 = 50;
+
 /// A node's groups.
 #[derive(Debug)]
 pub struct MultiNode {
@@ -89,6 +98,9 @@ pub struct MultiNode {
     ticks: u64,
     /// When each node was last heard, in this node's ticks.
     heard: BTreeMap<NodeId, u64>,
+    /// The longest gap each node was heard with lately, in this node's
+    /// ticks, and when it was seen ([`MultiNode::patience`]).
+    gaps: BTreeMap<NodeId, (u64, u64)>,
     /// Nodes silent for an election timeout (their quiesced groups woken).
     silent: BTreeSet<NodeId>,
     election_ticks: u32,
@@ -117,6 +129,7 @@ impl MultiNode {
             store,
             ticks: 0,
             heard: BTreeMap::new(),
+            gaps: BTreeMap::new(),
             silent: BTreeSet::new(),
             election_ticks,
             quiescence,
@@ -131,6 +144,48 @@ impl MultiNode {
     /// The node.
     pub fn id(&self) -> NodeId {
         self.id
+    }
+
+    /// The ticks to wait on node `n` before taking it for gone: twice the
+    /// longest gap it was heard with lately (a node pings its peers every
+    /// tick), at most [`PATIENCE_MAX`] election timeouts; the gap halves
+    /// every [`PATIENCE_HALF_LIFE`] election timeouts it is not seen
+    /// again (gh #51).  Measured in this node's ticks, which a pause of
+    /// its own does not move (a stall ticks once): a node heard late
+    /// because this one stalled is not judged slow.
+    pub fn patience(&self, n: NodeId) -> u32 {
+        let e = u64::from(self.election_ticks);
+        let gap = self.gap(n);
+        u32::try_from((2 * gap).min(PATIENCE_MAX * e)).unwrap_or(u32::MAX)
+    }
+
+    /// The longest gap node `n` was heard with lately, halved for every
+    /// half-life since.
+    fn gap(&self, n: NodeId) -> u64 {
+        let Some(&(gap, at)) = self.gaps.get(&n) else {
+            return 0;
+        };
+        let half_life = (PATIENCE_HALF_LIFE * u64::from(self.election_ticks)).max(1);
+        let halvings = (self.ticks - at) / half_life;
+        gap.checked_shr(u32::try_from(halvings).unwrap_or(u32::MAX))
+            .unwrap_or(0)
+    }
+
+    /// A group's patience: its leader's node's, if a follower; the
+    /// slowest of its voters', if the leader.
+    fn patience_of(&self, r: &Raft) -> u32 {
+        match r.role() {
+            Role::Leader => {
+                let m = r.membership();
+                m.members()
+                    .into_iter()
+                    .filter(|&v| v != self.id && m.votes(v))
+                    .map(|v| self.patience(v))
+                    .max()
+                    .unwrap_or(0)
+            }
+            _ => r.leader().map_or(0, |l| self.patience(l)),
+        }
     }
 
     /// Its store.
@@ -355,6 +410,9 @@ impl MultiNode {
                 }
                 continue;
             }
+            let p = self.patience_of(&self.groups[&g].raft);
+            let r = &mut self.groups.get_mut(&g).expect("awake: held").raft;
+            r.set_patience(p);
             r.tick();
             self.touched.insert(g);
         }
@@ -399,12 +457,20 @@ impl MultiNode {
         if p.to != self.id {
             return;
         }
-        self.heard.insert(p.from, self.ticks);
+        if let Some(at) = self.heard.insert(p.from, self.ticks) {
+            let gap = self.ticks - at;
+            if gap > self.gap(p.from) {
+                self.gaps.insert(p.from, (gap, self.ticks));
+            }
+        }
         self.silent.remove(&p.from);
         for (g, m) in p.msgs {
             if self.groups.contains_key(&g) {
                 self.wake(g);
-                self.groups.get_mut(&g).expect("held").raft.step(m);
+                let patience = self.patience_of(&self.groups[&g].raft);
+                let r = &mut self.groups.get_mut(&g).expect("held").raft;
+                r.set_patience(patience);
+                r.step(m);
             }
         }
         for q in p.quiet {
@@ -487,5 +553,96 @@ impl MultiNode {
             groups,
             packets: out.into_values().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use nucleus_platform::sim::SimFs;
+
+    use super::*;
+    use crate::{Config, Log};
+
+    /// Three nodes on a disk whose syncs stall: each stops, in turn, for
+    /// four election timeouts (its loop held by a sync — no tick, no
+    /// packet).  The first stalls cost elections; once each node was
+    /// heard so far apart, waited on that long (gh #51): no more.
+    /// Without, every stall of a leader's node elected another.
+    #[test]
+    fn nodes_heard_with_long_gaps_are_waited_on() {
+        let ids = [1, 2, 3];
+        let mut nodes: Vec<MultiNode> = ids
+            .iter()
+            .map(|&id| {
+                let fs = SimFs::new(id);
+                let store =
+                    LogStore::open(Arc::new(fs), Path::new("/raft"), 1 << 20).expect("opens");
+                let mut cfg = Config::new(id, &ids);
+                cfg.check_quorum = true;
+                let e = cfg.election_ticks;
+                let mut m = MultiNode::new(id, store, e, false);
+                m.add(
+                    1,
+                    Raft::new(
+                        cfg,
+                        HardState::default(),
+                        Log::restore((0, 0), Vec::new(), 0, 0),
+                        None,
+                    ),
+                );
+                m
+            })
+            .collect();
+        let e = u64::from(Config::new(1, &ids).election_ticks);
+        let mut queued: Vec<Packet> = Vec::new();
+        let terms = |nodes: &[MultiNode]| {
+            nodes
+                .iter()
+                .map(|m| m.raft(1).expect("held").term())
+                .max()
+                .expect("nodes")
+        };
+        let mut term_at_half = 0;
+        let period = 12 * e;
+        let rounds = 20;
+        for t in 0..rounds * period {
+            if t == rounds / 2 * period {
+                term_at_half = terms(&nodes);
+            }
+            // Node i stalls for 4 election timeouts in each period, the
+            // three apart.
+            let stalled = |i: usize| {
+                let at = (t % period) as i64 - (i as i64) * 4 * e as i64;
+                (0..(4 * e) as i64).contains(&at)
+            };
+            for (i, m) in nodes.iter_mut().enumerate() {
+                if stalled(i) {
+                    continue;
+                }
+                let mine: Vec<Packet> = queued.extract_if(.., |p| p.to == ids[i]).collect();
+                for p in mine {
+                    m.step(p);
+                }
+                m.tick();
+                if m.has_ready() {
+                    let round = m.round().expect("round");
+                    queued.extend(round.packets);
+                }
+            }
+        }
+        let leaders = nodes
+            .iter()
+            .filter(|m| m.raft(1).expect("held").role() == Role::Leader)
+            .count();
+        assert!(term_at_half > 0, "a leader elected at all");
+        assert_eq!(
+            terms(&nodes),
+            term_at_half,
+            "elections in the second half (a leader's stalls learned by then)"
+        );
+        assert!(leaders <= 1);
     }
 }

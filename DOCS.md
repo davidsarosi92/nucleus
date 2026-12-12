@@ -2744,7 +2744,24 @@ even counts out or spread a range.  A slow follower costs a majority
 quorum nothing; a slow leader slows every write of its ranges.  (A node
 a quorum needs whose syncs take longer than an election timeout elects
 no one, in any Raft: the election timeout must stay well past a sync
-and a round trip, as etcd's tuning guide asks.)
+and a round trip, as etcd's tuning guide asks.)  So the timeout adapts:
+every node measures, in its own ticks, the longest gap each peer's
+packets came with lately (a node pings its peers every tick; a sync
+holds its loop, and its pings, for as long as it takes), and waits on a
+node twice that — at most 30 election timeouts, the gap halving every
+50 it is not seen again (`MultiNode::patience`).  A follower stands
+only after its leader's node's patience (on top of its random timeout,
+so members waiting on the same node still spread), votes for no one
+for so long after hearing it, and a leader checks its quorum only
+every slowest-voter's patience (`Raft::set_patience`).  On a fast disk
+nothing changes (gaps of a tick or two); on a disk whose syncs stall a
+second — as a CI runner's under Windows did, five nodes on one disk —
+the elections that followed every stall of a leader's node stop once
+the first stalls were seen.  A pause of its own ticks a node once, so
+a peer heard late because this node stalled is not judged slow.  The
+same as the φ accrual failure detector (Hayashibara et al., 2004),
+which judges a node by the gaps it was heard with; holding a vote back
+longer only makes a lease safer.
 
 Each step is sent to the range's leader as a membership change *from*
 the members it was decided on: stale, it is ignored.  A step is not

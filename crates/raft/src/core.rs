@@ -225,6 +225,10 @@ pub struct Raft {
     elapsed: u32,
     /// This round's random election timeout.
     timeout: u32,
+    /// Ticks the nodes it waits on were heard apart lately, as its caller
+    /// measured ([`Raft::set_patience`]): an election timeout stretched
+    /// to it.
+    patience: u32,
     heartbeat_elapsed: u32,
     rng: SplitMix64,
     msgs: Vec<Message>,
@@ -299,6 +303,7 @@ impl Raft {
             progress: BTreeMap::new(),
             elapsed: 0,
             timeout: 0,
+            patience: 0,
             heartbeat_elapsed: 0,
             rng,
             msgs: Vec::new(),
@@ -493,7 +498,27 @@ impl Raft {
     /// raised meanwhile: a promise made to the leader stands.
     fn in_lease(&self) -> bool {
         self.cfg.check_quorum
-            && (self.role == Role::Leader || self.since_leader < self.cfg.election_ticks)
+            && (self.role == Role::Leader || self.since_leader < self.election_timeout())
+    }
+
+    /// The election timeout, at least: stretched to the patience its
+    /// caller set.
+    fn election_timeout(&self) -> u32 {
+        self.cfg.election_ticks.max(self.patience)
+    }
+
+    /// The nodes it waits on — a follower its leader's, a leader its
+    /// voters' — heard `ticks` apart lately (gh #51): it stands, and as
+    /// a leader steps down for want of a quorum, only after so long at
+    /// least, and votes for no one for so long after hearing its leader.
+    /// A leader whose log's sync stalls a second sends no heartbeat in
+    /// it: a timeout of 100 ms then had its followers elect another
+    /// every second, and its range answer nothing.  As the phi accrual
+    /// failure detector (Hayashibara et al., 2004) judges a node by the
+    /// gaps it was heard with; a vote held back longer only makes a
+    /// lease safer.
+    pub fn set_patience(&mut self, ticks: u32) {
+        self.patience = ticks;
     }
 
     fn send(&mut self, to: NodeId, term: Term, body: Body) {
@@ -565,7 +590,7 @@ impl Raft {
                     self.heartbeat_elapsed = 0;
                     self.broadcast_heartbeat();
                 }
-                if self.elapsed >= self.cfg.election_ticks {
+                if self.elapsed >= self.election_timeout() {
                     self.elapsed = 0;
                     if self.cfg.check_quorum && !self.quorum_active() {
                         self.become_follower(self.term, None);
@@ -575,7 +600,10 @@ impl Raft {
             _ => {
                 // A learner, a member removed or not yet added never
                 // stands (and keeps counting: the lease it heard ends).
-                if self.elapsed >= self.timeout && self.promotable() {
+                // (Patience past an election timeout added to the random
+                // one: members waiting on the same node still spread.)
+                let stretch = self.patience.saturating_sub(self.cfg.election_ticks);
+                if self.elapsed >= self.timeout.saturating_add(stretch) && self.promotable() {
                     self.campaign(self.cfg.pre_vote);
                 }
             }
