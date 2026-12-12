@@ -2842,7 +2842,12 @@ files are under `<dir>/cluster-node`: its id, its Raft log, its ranges'
 store, and `peers` — the other nodes' addresses as its directory last
 named them, asked besides `--join`'s when it knows no driver (after a
 restart its directory is gone, and the nodes it joined by may be too;
-CockroachDB keeps its gossip's addresses so).  `nucleus cluster init <dir> --address host:port` makes a new
+CockroachDB keeps its gossip's addresses so).  The addresses are kept
+in its ranges' store too (unsynced, a hint), read when it opens: a node
+restarted learns a range's leader from its votes, and with these it
+knows at once where that leader is; without them it knew only when the
+driver answered — seconds, while every call it was asked waited (gh
+#51).  `nucleus cluster init <dir> --address host:port` makes a new
 cluster's first node (the system range and one range of every key from
 `01`, 3 voters wanted); `nucleus server <dir> --join host:port
 --locality region=…,zone=…` makes a node that joins — it asks the
