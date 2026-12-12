@@ -22092,6 +22092,11 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #46 found: the test's**.  Seen locally at last
+  (the server and CLI suites at once): every range was on the three
+  nodes left, the lost node holding none — but the load had split a
+  range, and the test's check wanted exactly two ranges.  It now wants
+  two or more.
 - **2026-12-12** — **gh #48 again: a new primary's first commit not
   waiting** (CI, cbc8eac8, aarch64 musl, the failover test: the commit
   answered, the other replica a commit behind, the slot not yet sent

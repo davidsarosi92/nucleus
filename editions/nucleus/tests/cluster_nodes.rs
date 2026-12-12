@@ -351,7 +351,10 @@ fn a_cluster_of_servers_through_failures() {
     // Every range on three voters, none on `without`.
     let placed = |i: usize, without: &[String]| {
         let r = rows(&at(i), "SELECT voters FROM nc_catalog.cluster_ranges");
-        r.len() == 2
+        // The system range and the data's — more once the load split one
+        // (gh #46: three ranges, each on the three nodes left, read as
+        // "not replaced" for 120 s).
+        r.len() >= 2
             && r.iter().all(|r| {
                 let v: Vec<&str> = r[0].split(',').collect();
                 v.len() == 3 && !v.iter().any(|n| without.iter().any(|w| w == n))
