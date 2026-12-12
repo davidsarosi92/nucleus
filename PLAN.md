@@ -22092,6 +22092,17 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #48**, found: a primary seeding a replica took
+  the seed's timestamp for the slot's place (`slot.applied`) as the
+  seed began, so the next look at the slots (another replica's answer,
+  the count of replicas set again) made a synchronous commit in the seed
+  visible and answered while its only replica held nothing yet — the
+  failover test's flake (the other replica seeded from the new primary).
+  The place now stays where it was until the replica says it has the
+  seed.  Test `a_commit_waits_for_its_replicas_seed_to_be_installed`
+  (failed 3 of 3 before: commit 4 answered, the replica at 0).  Not
+  seen locally in the failover test itself (44 runs): its window is the
+  time between the seed's start and another look at the slots.
 - **2026-12-12** — **gh #22**, a multi-valued scan's entries lent and
   its rows' keys kept without allocating (the issue stays open):
   - past a range's first few entries (`scan_few`), `IndexRows` reads them

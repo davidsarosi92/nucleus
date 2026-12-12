@@ -917,6 +917,84 @@ fn refused(r: &Arc<Replica>) -> String {
 /// follows it; a replica of the old primary past the fork is told to be
 /// seeded again; and the old primary, reached by a replica of the new
 /// epoch, steps down.
+/// A replica being seeded has nothing yet (gh #48): a synchronous commit
+/// waiting, in the seed it is sent, is let go only once the replica has
+/// installed it — not when the seed starts, though the slot's place is
+/// looked at again meanwhile (another replica's answer, the count of
+/// replicas set again).
+#[test]
+fn a_commit_waits_for_its_replicas_seed_to_be_installed() {
+    let d = dir("seeding");
+    let (addr, pdb, p) = primary(&d.join("p"));
+    let mut s = session(&pdb);
+    s.execute("CREATE TABLE t (id bigint PRIMARY KEY, v text)")
+        .unwrap();
+    // A seed that takes a while.
+    s.execute("INSERT INTO t SELECT i, repeat('x', 200) FROM generate_series(1, 200000) i")
+        .unwrap();
+    p.set_sync_replicas(1);
+    let writer = {
+        let pdb = pdb.clone();
+        std::thread::spawn(move || {
+            let mut s = session(&pdb);
+            s.execute("INSERT INTO t VALUES (0, 'waits')").unwrap();
+            token(&mut s)
+        })
+    };
+    let waiting = Instant::now();
+    while pdb.engine().waiting_for_replicas().0 == 0 {
+        assert!(
+            waiting.elapsed() < Duration::from_secs(10),
+            "no commit waiting"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let rdb = open(&rd, false);
+    // (The seed is taken as the replica starts.)
+    let starting = {
+        let rdb = rdb.clone();
+        std::thread::spawn(move || {
+            let r = Replica::start(
+                rdb,
+                ReplicaConfig {
+                    primary: client(addr),
+                    slot: "r1".into(),
+                    alternates: Vec::new(),
+                },
+            )
+            .unwrap();
+            let follower = {
+                let r = Arc::clone(&r);
+                std::thread::spawn(move || r.follow())
+            };
+            (r, follower)
+        })
+    };
+    let started = Instant::now();
+    while !writer.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            p.slots()
+        );
+        // The slot's place looked at again while the seed goes on.
+        p.set_sync_replicas(1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let installed = u64::from(rdb.engine().last_commit());
+    let first = writer.join().unwrap() as u64;
+    assert!(
+        installed >= first,
+        "commit {first} answered, its only replica at {installed} ({:?})",
+        p.slots()
+    );
+    let (r, follower) = starting.join().unwrap();
+    r.stop();
+    let _ = follower.join();
+}
+
 #[test]
 fn a_promoted_replica_is_the_primary_of_a_new_epoch() {
     let d = dir("promote");

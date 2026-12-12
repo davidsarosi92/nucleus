@@ -11933,7 +11933,11 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   any client read can be missing from a replica promoted later. With
   fewer than `k` replicas, commits wait, as on PostgreSQL. A replica
   seeded meanwhile gets the waiting commits in its snapshot (it reads
-  past the visible one, `Engine::begin_seed`). The primary reads a
+  past the visible one, `Engine::begin_seed`), and lets them go once it
+  says it has installed it: its slot's place stays where it was while
+  the seed is sent (gh #48: taken for the seed's own as it began, a
+  waiting commit was answered with the only replica holding nothing
+  yet). The primary reads a
   replica's answers at once when its log goes quiet, so a commit waits
   about one round trip and the replica's sync. The server's own records
   — a login's audit record — do not wait (`Engine::begin_local`, as

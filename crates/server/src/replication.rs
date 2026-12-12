@@ -977,9 +977,12 @@ impl Primary {
                     let mut slots = lock(&self.slots);
                     // Seeded again: no longer lost.
                     slots.lost.remove(name);
+                    // Its place where it was until it says it has the
+                    // seed (gh #48: taken for the seed's own as it began, a
+                    // synchronous commit in the seed was answered while
+                    // the only replica had nothing yet).
                     if let Some(slot) = slots.by_name.get_mut(name) {
                         slot.restart = l;
-                        slot.applied = s.into();
                         slot.sent = s.into();
                     }
                     self.save(&mut slots)?;
