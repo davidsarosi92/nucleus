@@ -12067,7 +12067,9 @@ with `--peer-tls-ca`, see "Members over TLS"):
     unseen there (`Engine::set_replica` lets them go) — they had waited
     for good. Read back on the primary what such a commit wrote.
   - `--sync-replicas` holds on a replica only once it is promoted: until
-    then its commits are its primary's, and wait for nobody.
+    then its commits are its primary's, and wait for nobody.  It holds
+    before the promoted replica takes its first write (turned on after,
+    a commit in between was answered with no replica holding it).
   - A failover under load (`crates/server/tests/cluster.rs`): four
     writers on a synchronous primary with two replicas, the primary cut
     off; one replica elected within about two and a half leases, every

@@ -2189,10 +2189,19 @@ impl Replica {
                         crate::log!("nucleus: promoting branch of slot {}: {e}", f.config.slot);
                     }
                 }
+                // Synchronous before it takes a write, if it was asked to
+                // be: turned on after, a commit made in between was
+                // answered with no replica holding it (found by CI: the
+                // failover test's first commit on the new primary).
+                let mirror = lock(&self.mirror).clone();
+                if let Some(p) = &mirror
+                    && p.sync_replicas.load(std::sync::atomic::Ordering::Acquire) > 0
+                {
+                    engine.require_replicas(true);
+                }
                 engine.set_replica(false);
                 lock(&self.state).promoted = Some(epoch);
-                // Synchronous from now on, if it was asked to be.
-                if let Some(p) = lock(&self.mirror).clone() {
+                if let Some(p) = mirror {
                     p.set_sync_replicas(p.sync_replicas.load(std::sync::atomic::Ordering::Acquire));
                 }
                 crate::log!(

@@ -22092,6 +22092,14 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #48** (found reading the replication code for a
+  flaky CI failover test): a promoted replica took writes
+  (`Engine::set_replica(false)`) before it required its replicas
+  (`require_replicas`, set by `set_sync_replicas` just after): a commit
+  in between was answered with no replica holding it.  Now required
+  first.  Not the test's failure (widened by 300 ms, the window did not
+  fail it: the test writes later); #48 stays open, the seed path's
+  `slot.applied` set before the replica installs its snapshot next.
 - **2026-12-12** — **gh #41, step 3**: calls routed past nodes not
   heard.  A trace of every call slower than 500 ms (its route, hop by
   hop), every timestamp request slower than 300 ms, every conflict
