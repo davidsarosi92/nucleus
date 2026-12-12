@@ -995,6 +995,48 @@ fn a_commit_waits_for_its_replicas_seed_to_be_installed() {
     let _ = follower.join();
 }
 
+/// Synchronous replication asked again while the primary holds no lease
+/// (its writes stopped as a replica's are: what a cluster's member does
+/// until its lease is granted, a promoted replica's first moments) stays
+/// on: its commits, once the lease is held, wait for a replica.  Turned
+/// off so, a new primary answered its first commit with no replica
+/// holding it (CI, the cluster failover test: its member had stopped
+/// writes as the promotion asked for synchronous commits again).
+#[test]
+fn synchronous_commits_stay_so_through_a_primarys_lease_lapse() {
+    let d = dir("lapse");
+    let (_addr, pdb, p) = primary(&d.join("p"));
+    let mut s = session(&pdb);
+    s.execute("CREATE TABLE t (id bigint PRIMARY KEY)").unwrap();
+    p.set_sync_replicas(1);
+    // No lease: writes stopped, as on a replica.
+    pdb.engine().set_replica(true);
+    p.set_sync_replicas(1);
+    // The lease held again.
+    pdb.engine().set_replica(false);
+    let writer = {
+        let pdb = pdb.clone();
+        std::thread::spawn(move || {
+            session(&pdb)
+                .execute("INSERT INTO t VALUES (1)")
+                .map(|_| ())
+        })
+    };
+    let t = Instant::now();
+    while pdb.engine().waiting_for_replicas().0 == 0 {
+        assert!(
+            !writer.is_finished(),
+            "the commit was answered with no replica holding it"
+        );
+        assert!(t.elapsed() < Duration::from_secs(10), "no commit waiting");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Let go: no replica will come.
+    p.set_sync_replicas(0);
+    writer.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_promoted_replica_is_the_primary_of_a_new_epoch() {
     let d = dir("promote");

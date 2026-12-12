@@ -22092,6 +22092,32 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #48 again: a new primary's first commit not
+  waiting** (CI, cbc8eac8, aarch64 musl, the failover test: the commit
+  answered, the other replica a commit behind, the slot not yet sent
+  it, nothing waiting).  Its replica's promotion turned synchronous
+  commits on, let writes in, and then asked for them again
+  (`set_sync_replicas`), which turns them off on a replica — and the
+  member, its lease not yet granted, had stopped the writes again as a
+  replica's: off, they stayed off once the lease came.  Asked again,
+  synchronous commits are no longer turned off by a primary's stopped
+  writes (only by `k` = 0), and the promotion turns them on without
+  asking again (`Primary::promoted`).  A test forces the order (asked
+  again with writes stopped, then let in): the commit answered with no
+  replica before, waiting after.  40 runs of the failover test on two
+  cores had passed: the window is the member's lease round.
+- **2026-12-12** — **A decommission answered and lost** (CI, 5639d507,
+  aarch64: `cluster_nodes`' `decommission --wait` saw the node
+  decommissioning, then active, its voters placed back, until its 30 s
+  ran out).  The driver took the request in memory and answered at once;
+  its node's record went to the system range later — and a driver that
+  moved first left it unwritten, the next one loading the node active.
+  Now the host answers a request to the driver once the driver applied
+  the writes queued up to it (the driver counts both, under its term),
+  and refuses it if the driver moved (or the call's time ran out): the
+  CLI asks the driver now again.  A host test forces the order (the
+  driver's node cut off, then asked): answered and lost 3 of 3 before,
+  refused and then written after.
 - **2026-12-12** — **gh #41, step 4**: the oracle after its driver's
   node is cut off.  A host test (`timestamps_come_soon_after_the_
   drivers_node_hears_nothing`, three nodes in memory, the driver's node

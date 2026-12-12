@@ -386,7 +386,8 @@ impl KvNode {
         self.host.stop_shared();
     }
 
-    /// A request to the driver, if it runs here: whether it was taken.
+    /// A request to the driver, if it runs here: whether it was taken and
+    /// written ([`Host::ask`](nucleus_raft::host::Host::ask)).
     pub fn ask(&self, r: Request) -> bool {
         self.host.ask(r)
     }
@@ -924,7 +925,9 @@ impl nucleus_sql::ext::CatalogView for RangesView {
 
 /// `nc_decommission(node)`: every replica moved off the node, then it is
 /// let go (gone for good: it may not come back).  Run on the server
-/// whose node runs the driver — elsewhere refused, naming that server.
+/// whose node runs the driver — elsewhere refused, naming that server;
+/// answered once the node's record is written (the driver moving first,
+/// refused so too).
 /// A superuser's.
 pub struct Decommission;
 
@@ -991,8 +994,11 @@ impl nucleus_sql::ext::ScalarFunction for Decommission {
                 String::from_utf8_lossy(d.address(h)?)
             ))
         });
+        // (Not taken, or the driver moved before writing it: asked again
+        // of the driver now, as the CLI does.)
         Err(pre(&format!(
-            "this server's node does not run the driver: ask the one that does{}",
+            "this server's node does not run the driver (or no longer, the \
+             change not written): ask the one that does{}",
             at.unwrap_or_default()
         )))
     }

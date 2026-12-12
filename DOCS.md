@@ -2861,7 +2861,12 @@ them — its node's directory, not asked of the driver:
   ranges, §6.6.)
 - **`nc_decommission(node)`** (a superuser): asked of the server whose
   node runs the driver — elsewhere refused, naming it; a node not in the
-  cluster, or gone, refused.  **`nucleus cluster nodes`** prints the
+  cluster, or gone, refused.  It is answered once the node's record is
+  written in the system range (`Host::ask`: the driver counts the writes
+  it queued and those applied); the driver moving first, it is refused
+  as elsewhere — answered at once, a decommission was lost when the
+  driver moved before writing it, the next driver holding the node
+  active.  **`nucleus cluster nodes`** prints the
   first; **`nucleus cluster decommission <node> [--wait]`** finds the
   driver's server through the one it connects to and asks it there
   (again, if the driver moved), and with `--wait` follows the node's
@@ -11941,7 +11946,11 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
   says it has installed it: its slot's place stays where it was while
   the seed is sent (gh #48: taken for the seed's own as it began, a
   waiting commit was answered with the only replica holding nothing
-  yet). The primary reads a
+  yet). A promoted replica is synchronous before it takes a write, and
+  stays so while its member stops its writes until its lease comes (a
+  primary's writes stopped as a replica's; `--sync-replicas` asked again
+  then once turned it off, and the new primary's first commit was
+  answered with no replica holding it). The primary reads a
   replica's answers at once when its log goes quiet, so a commit waits
   about one round trip and the replica's sync. The server's own records
   — a login's audit record — do not wait (`Engine::begin_local`, as

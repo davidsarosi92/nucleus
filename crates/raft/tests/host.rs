@@ -293,6 +293,85 @@ fn timestamps_come_soon_after_the_drivers_node_hears_nothing() {
     timestamps_soon_after_the_driver_is_cut(true, 21);
 }
 
+/// A decommission asked of the driver is answered once its node's record
+/// is written: asked as the driver's node is cut off, it is refused (the
+/// driver moves before writing it) — not answered and then lost, the
+/// next driver holding the node active (a CI run of the `cluster_nodes`
+/// test: `decommission --wait` saw the node active again, its voters
+/// placed back); asked again of the next driver, it is written.
+#[test]
+fn a_decommission_answered_is_written() {
+    use nucleus_raft::driver::{NodeState, Request};
+    let base = 31;
+    let net: Net = Arc::default();
+    let mut hosts = BTreeMap::new();
+    let first = format!("t{base}");
+    hosts.insert(
+        base,
+        start(
+            &net,
+            fast(first_node(
+                base,
+                first.as_bytes(),
+                b"zone=a",
+                3,
+                Source::Oracle,
+            )),
+            &[],
+        ),
+    );
+    for id in [base + 1, base + 2] {
+        let address = format!("t{id}");
+        let setup = fast(joining_node(id, address.as_bytes(), b""));
+        hosts.insert(id, start(&net, setup, &[first.as_bytes()]));
+    }
+    wait("every range on three voters", 60, || {
+        hosts.values().all(|h| {
+            h.status().directory.is_some_and(|d| {
+                !d.ranges.is_empty() && d.ranges.iter().all(|r| r.voters.len() == 3)
+            })
+        })
+    });
+    let driver = *hosts
+        .iter()
+        .find(|(_, h)| h.status().driver)
+        .expect("a driver")
+        .0;
+    let leaving = *hosts.keys().find(|&&n| n != driver).unwrap();
+    let state = |h: &Host| {
+        h.status().directory.and_then(|d| {
+            d.nodes
+                .iter()
+                .find(|(n, _)| *n == leaving)
+                .map(|(_, r)| r.state)
+        })
+    };
+    let at = format!("t{driver}").into_bytes();
+    CUT.lock().unwrap().push(at.clone());
+    let taken = hosts[&driver].ask(Request::Decommission(leaving));
+    wait("a driver elsewhere", 30, || {
+        hosts.iter().any(|(&n, h)| n != driver && h.status().driver)
+    });
+    CUT.lock().unwrap().retain(|c| *c != at);
+    let next = *hosts
+        .iter()
+        .find(|&(&n, h)| n != driver && h.status().driver)
+        .expect("the next driver")
+        .0;
+    assert!(
+        !taken || state(&hosts[&next]) == Some(NodeState::Decommissioning),
+        "answered, and the next driver holds the node {:?}",
+        state(&hosts[&next])
+    );
+    assert!(!taken, "answered with its node cut off");
+    // Asked again of the driver now: written, and so held (its status
+    // published a tick later).
+    assert!(hosts[&next].ask(Request::Decommission(leaving)));
+    wait("the node decommissioning", 5, || {
+        state(&hosts[&next]) == Some(NodeState::Decommissioning)
+    });
+}
+
 #[test]
 fn timestamps_from_the_oracle_rise_through_every_node() {
     timestamps_rise(Source::Oracle);

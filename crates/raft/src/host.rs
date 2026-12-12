@@ -248,6 +248,7 @@ impl Host {
                     join_at: 0,
                     times: BTreeMap::new(),
                     parked: Vec::new(),
+                    asks: Vec::new(),
                     next_time: 0,
                 };
                 run.run(&rx);
@@ -279,7 +280,11 @@ impl Host {
         rx.recv().unwrap_or(Answer::Stopped)
     }
 
-    /// A request to the driver: whether this node runs it (and took it).
+    /// A request to the driver: whether this node runs it and wrote it —
+    /// answered once the write it queued is applied in the system range,
+    /// `false` if the driver moved first or the call's time ran out (ask
+    /// again, of the driver now; answered at once, a decommission was
+    /// lost when the driver moved before writing it).
     pub fn ask(&self, r: Request) -> bool {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Input::Ask(r, tx)).is_err() {
@@ -417,6 +422,17 @@ struct Run {
     next_time: u64,
     /// Watches of transactions' records held until they change (gh #36).
     parked: Vec<Parked>,
+    /// Requests to the driver taken, answered once written.
+    asks: Vec<DriverAsk>,
+}
+
+/// A request to the driver taken here: answered once the driver of
+/// `term` applied `count` of its writes ([`Driver::queued`]).
+struct DriverAsk {
+    term: crate::Term,
+    count: u64,
+    reply: Sender<bool>,
+    deadline: Instant,
 }
 
 /// A watch of a transaction's record ([`RecordOp::Watch`]) held by the
@@ -626,16 +642,25 @@ impl Run {
                 self.lanes.queue.push_back(w);
                 self.dispatch();
             }
-            Input::Ask(r, reply) => {
-                let taken = match self.node.driver_mut() {
-                    Some(d) => {
-                        d.request(r);
-                        true
+            Input::Ask(r, reply) => match self.node.driver_mut() {
+                Some(d) => {
+                    d.request(r);
+                    let (term, count) = d.queued();
+                    if d.written() >= count {
+                        let _ = reply.send(true);
+                    } else {
+                        self.asks.push(DriverAsk {
+                            term,
+                            count,
+                            reply,
+                            deadline: Instant::now() + self.config.call_timeout,
+                        });
                     }
-                    None => false,
-                };
-                let _ = reply.send(taken);
-            }
+                }
+                None => {
+                    let _ = reply.send(false);
+                }
+            },
             Input::Time(count, reply) => {
                 self.next_time += 1;
                 let id = self.next_time;
@@ -738,6 +763,21 @@ impl Run {
                 let _ = w.reply.send(Answer::Unknown);
             }
         }
+        // Requests to the driver: answered once written; not, if the
+        // driver moved (or it took too long).
+        let driver = self.node.driver().map(|d| (d.queued().0, d.written()));
+        self.asks.retain(|a| {
+            let answer = match driver {
+                Some((term, written)) if term == a.term => (written >= a.count)
+                    .then_some(true)
+                    .or((a.deadline <= now).then_some(false)),
+                _ => Some(false),
+            };
+            if let Some(yes) = answer {
+                let _ = a.reply.send(yes);
+            }
+            answer.is_none()
+        });
         // Requests for timestamps: out of time answered so, the others
         // unanswered a while sent again.
         self.times.retain(|_, t| {

@@ -846,6 +846,13 @@ pub struct Driver {
     waiting: Option<Index>,
     /// A write to propose once nothing is waiting.
     pending: VecDeque<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
+    /// The writes of `pending` queued so far, and applied so far (in the
+    /// order queued): a change asked is in once the second reaches what
+    /// the first was when it was asked ([`Driver::written`]).
+    queued: u64,
+    applied_writes: u64,
+    /// The write waiting is one of `pending`'s.
+    waiting_pending: bool,
     /// When the change's admin command goes again.
     retry_at: u64,
     requests: VecDeque<Request>,
@@ -971,6 +978,9 @@ impl Driver {
             now: 0,
             waiting: None,
             pending: VecDeque::new(),
+            queued: 0,
+            applied_writes: 0,
+            waiting_pending: false,
             retry_at: 0,
             requests: VecDeque::new(),
             seq: 0,
@@ -1192,8 +1202,7 @@ impl Driver {
                     self.changes += 1;
                     rec.state = NodeState::Decommissioning;
                     let v = rec.encode();
-                    self.pending
-                        .push_back(vec![(record(NODE, Some(n)), Some(v))]);
+                    self.queue(vec![(record(NODE, Some(n)), Some(v))]);
                 }
             }
             Request::Rule(rule) => {
@@ -1230,7 +1239,7 @@ impl Driver {
                 // last write wins.)
                 writes.push((rule.key(), Some(rule.encode())));
                 self.rules.insert(rule.start.clone(), rule);
-                self.pending.push_back(writes);
+                self.queue(writes);
             }
             r => self.requests.push_back(r),
         }
@@ -1274,8 +1283,7 @@ impl Driver {
                 locality: hb.locality.clone(),
                 state: NodeState::Active,
             };
-            self.pending
-                .push_back(vec![(record(NODE, Some(hb.node)), Some(rec.encode()))]);
+            self.queue(vec![(record(NODE, Some(hb.node)), Some(rec.encode()))]);
             self.nodes.insert(hb.node, rec);
             self.changes += 1;
         }
@@ -1365,6 +1373,27 @@ impl Driver {
         }
     }
 
+    /// A write queued, after those before it.
+    fn queue(&mut self, writes: Vec<(Vec<u8>, Option<Vec<u8>>)>) {
+        self.queued += 1;
+        self.pending.push_back(writes);
+    }
+
+    /// Where the writes queued so far stand: this driver's term, and how
+    /// many it queued — a change asked now ([`request`](Self::request))
+    /// is written once [`written`](Self::written) reaches that count
+    /// under the same term (a decommission answered before then was lost
+    /// when the driver moved: its node's record never written, gh #46's
+    /// CI run).
+    pub fn queued(&self) -> (Term, u64) {
+        (self.term, self.queued)
+    }
+
+    /// How many of the writes queued are applied in the system range.
+    pub fn written(&self) -> u64 {
+        self.applied_writes
+    }
+
     /// Its write proposed at `index`: nothing more is written, nor any
     /// change acted on, until it is applied.
     pub fn proposed(&mut self, index: Index) {
@@ -1379,6 +1408,9 @@ impl Driver {
         self.place(&mut out);
         if self.waiting.is_some_and(|i| applied >= i) {
             self.waiting = None;
+            if std::mem::take(&mut self.waiting_pending) {
+                self.applied_writes += 1;
+            }
             if let (Some(c), Some(o)) = (self.ceiling_write.take(), self.oracle.as_mut()) {
                 o.raised(c);
             }
@@ -1395,6 +1427,7 @@ impl Driver {
         }
         self.retire();
         if let Some(writes) = self.pending.pop_front() {
+            self.waiting_pending = true;
             out.push(self.write(writes));
             return out;
         }
@@ -2360,8 +2393,7 @@ impl Driver {
             let rec = self.nodes.get_mut(&n).expect("a node");
             rec.state = NodeState::Gone;
             let v = rec.encode();
-            self.pending
-                .push_back(vec![(record(NODE, Some(n)), Some(v))]);
+            self.queue(vec![(record(NODE, Some(n)), Some(v))]);
         }
     }
 

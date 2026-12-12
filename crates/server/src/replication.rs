@@ -644,13 +644,35 @@ impl Primary {
     pub fn set_sync_replicas(&self, k: usize) {
         self.sync_replicas
             .store(k, std::sync::atomic::Ordering::Release);
-        // A replica's commits are its primary's: they wait for nobody
-        // (a promotion turns it on, [`Replica::promote`]).
+        // A replica's commits are its primary's: they wait for nobody (a
+        // promotion turns it on, [`Replica::promote`]).  Not turned off
+        // for a primary's writes stopped as a replica's, though — its
+        // lease lapsed, or not yet granted after a promotion: its
+        // commits once it holds it would be answered with no replica
+        // holding them (CI, the cluster failover test).
         let engine = self.db.engine();
-        engine.require_replicas(k > 0 && !engine.is_replica());
+        if k == 0 || !engine.is_replica() {
+            engine.require_replicas(k > 0);
+        }
         self.note_replicated(&lock(&self.slots));
         for p in self.branch_primaries() {
             p.set_sync_replicas(k);
+        }
+    }
+
+    /// Its replica promoted ([`Replica::promote`]): synchronous from now
+    /// if asked to be — before it takes a write, and whatever its member
+    /// does with its writes meanwhile — the slots it kept counted.
+    fn promoted(&self) {
+        let k = self
+            .sync_replicas
+            .load(std::sync::atomic::Ordering::Acquire);
+        if k > 0 {
+            self.db.engine().require_replicas(true);
+        }
+        self.note_replicated(&lock(&self.slots));
+        for p in self.branch_primaries() {
+            p.promoted();
         }
     }
 
@@ -2195,18 +2217,14 @@ impl Replica {
                 // Synchronous before it takes a write, if it was asked to
                 // be: turned on after, a commit made in between was
                 // answered with no replica holding it (found by CI: the
-                // failover test's first commit on the new primary).
-                let mirror = lock(&self.mirror).clone();
-                if let Some(p) = &mirror
-                    && p.sync_replicas.load(std::sync::atomic::Ordering::Acquire) > 0
-                {
-                    engine.require_replicas(true);
+                // failover test's first commit on the new primary) — and
+                // not asked again after (that turned it off when the
+                // member had stopped its writes until its lease came).
+                if let Some(p) = lock(&self.mirror).clone() {
+                    p.promoted();
                 }
                 engine.set_replica(false);
                 lock(&self.state).promoted = Some(epoch);
-                if let Some(p) = mirror {
-                    p.set_sync_replicas(p.sync_replicas.load(std::sync::atomic::Ordering::Acquire));
-                }
                 crate::log!(
                     "nucleus: promoted: the primary of epoch {epoch} (slot {} left)",
                     self.config.slot
