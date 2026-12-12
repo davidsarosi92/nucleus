@@ -9322,7 +9322,9 @@ only after json elements (`42804`).  Bound, the part is a call of
 as a list (one per value), every writer keeps them — an update matches
 its old and new entries by key —, and an index build, an online one and
 the integrity check take them as they come.  A scan of such an index
-reads each row once (`IndexRows` remembers the row keys it read), and a
+reads each row once (`IndexRows` remembers the row keys it read — their
+bytes in one buffer, found by their hash: no allocation a key, gh #22),
+its entries lent from the store's chunks past the first few, and a
 lookup join reads it through the plan.  The optimizer (`multikey::probe`)
 finds a bound on the part in a condition on its array and keeps the
 condition as the filter (an entry says a row may match; no condition is

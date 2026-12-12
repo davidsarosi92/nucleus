@@ -22092,6 +22092,24 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #22**, a multi-valued scan's entries lent and
+  its rows' keys kept without allocating (the issue stays open):
+  - past a range's first few entries (`scan_few`), `IndexRows` reads them
+    from the store's chunks (`Entries`), each lent, where it took each
+    as two vectors (`KvIter`);
+  - the row keys seen (`SeenKeys`): their bytes in one buffer, found by
+    their hash, a key of the same hash and other bytes in a set of its
+    own — where a set held a copy of each key (an allocation an entry,
+    and its table's growth moving them).
+  Measured (`sample` before: allocation and the set's growth ~30 % of a
+  range's scan), `bench/multikey.py`, 200,000 documents, 100 lookups,
+  median of five, ms, against 0124be03 the same hour: tag 24.9 → 17.4,
+  sku 11.1 → 7.3, qty range 243 → 179 (PostgreSQL 41.3 / 17.7 / 2,897;
+  MongoDB 47.0 / 42.0 / 130 — the range 1.4× MongoDB's, was 2.3×); the
+  filter-document forms (lax parts, unmarked) 1,428 → 1,335.  Tried, not
+  kept (no measurable change, ±5 %): the MVCC key decoded eight bytes at
+  a time (SWAR) — still a sixth of the range's time, with its many zeros
+  (escaped ids) every few bytes.
 - **2026-12-12** — **gh #21 closed, measured on Windows** (a temporary
   branch whose workflow ran only the measurement on `windows-latest`):
   the striped lock's 36–55 ms a write was its unit test's `yield_now`

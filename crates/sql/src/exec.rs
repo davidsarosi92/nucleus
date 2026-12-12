@@ -1933,7 +1933,12 @@ fn scan_range_back<'a>(
     };
     if index.is_some() {
         return Ok(Box::new(index_rows(
-            table, index, entries, ctx, wanted, marked,
+            table,
+            index,
+            IndexEntries::Owned(entries),
+            ctx,
+            wanted,
+            marked,
         )?));
     }
     // The primary index of a row table: each entry its row.
@@ -1997,24 +2002,29 @@ fn scan_range_where<'a>(
     }
     // A secondary index: its entries hold the rows' primary key suffixes.
     let end_bound = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-    let entries: nucleus_kv::KvIter<'a> = if ctx.validated {
-        ctx.txn.scan_validated(Bound::Included(&start), end_bound)?
+    let entries = if ctx.validated {
+        IndexEntries::Owned(ctx.txn.scan_validated(Bound::Included(&start), end_bound)?)
     } else if let Some(e) = end.as_deref() {
         // A short range (a lookup's: one value's entries) read at once
-        // where the store can (gh #20); what it did not read, scanned.
+        // where the store can (gh #20); what it did not read, scanned a
+        // chunk at a time, each entry lent (gh #22: two allocations an
+        // entry fewer).
         let mut few = Vec::new();
         if ctx.txn.scan_few(&start, e, FEW_ENTRIES, &mut few)? {
-            Box::new(few.into_iter().map(Ok))
+            IndexEntries::Owned(Box::new(few.into_iter().map(Ok)))
         } else {
             let from = match few.last() {
                 Some((k, _)) => Bound::Excluded(k.as_slice()),
                 None => Bound::Included(start.as_slice()),
             };
-            let rest = ctx.txn.scan(from, end_bound)?;
-            Box::new(few.into_iter().map(Ok).chain(rest))
+            let rest = Entries::over(ctx.txn, false, from, end_bound)?;
+            IndexEntries::Lent(few.into_iter(), rest)
         }
     } else {
-        ctx.txn.scan(Bound::Included(&start), end_bound)?
+        IndexEntries::Lent(
+            Vec::new().into_iter(),
+            Entries::over(ctx.txn, false, Bound::Included(&start), end_bound)?,
+        )
     };
     Ok(Box::new(index_rows(
         table, index, entries, ctx, wanted, marked,
@@ -2025,7 +2035,7 @@ fn scan_range_where<'a>(
 fn index_rows<'a>(
     table: &'a Table,
     index: Option<usize>,
-    entries: nucleus_kv::KvIter<'a>,
+    entries: IndexEntries<'a>,
     ctx: &'a Ctx<'a>,
     wanted: Option<&'a [bool]>,
     marked: Option<&'a (Expr, bool)>,
@@ -2055,7 +2065,7 @@ fn index_rows<'a>(
         from_entries,
         seen: index
             .filter(|&i| table.indexes[i].multi())
-            .map(|_| std::collections::HashSet::default()),
+            .map(|_| SeenKeys::default()),
         marked,
         pending: Vec::new(),
         keys: Vec::new(),
@@ -2184,7 +2194,7 @@ const INDEX_GROUP_FIRST: usize = 1;
 /// `lineitem` lookup's ~7 rows, TPC-H Q20), handed on in the entries'
 /// order.
 struct IndexRows<'a> {
-    entries: nucleus_kv::KvIter<'a>,
+    entries: IndexEntries<'a>,
     storage: std::sync::Arc<dyn crate::storage::TableStorage>,
     table: &'a Table,
     ctx: &'a Ctx<'a>,
@@ -2197,7 +2207,7 @@ struct IndexRows<'a> {
     from_entries: Option<FromEntries<'a>>,
     /// A multi-valued index's (PLAN.md §M15 D5): the rows' keys read,
     /// each row read once however many of its entries the range holds.
-    seen: Option<std::collections::HashSet<Vec<u8>, crate::fasthash::FastBuild>>,
+    seen: Option<SeenKeys>,
     /// The multi-valued condition out of the scan's filter (gh #22,
     /// [`Access::marked`]): a row of an entry that does not answer it
     /// is read whole and checked.
@@ -2214,55 +2224,148 @@ struct IndexRows<'a> {
     done: bool,
 }
 
-impl IndexRows<'_> {
-    /// Whether entry `entry` (its row's primary key `pk`) answers the
-    /// marked condition, if there is one: marked, and — a range's —
-    /// its value an integer.
-    fn answers(&self, entry: &[u8], pk: &[u8]) -> Result<bool> {
-        let Some((_, range)) = self.marked else {
-            return Ok(true);
-        };
-        if !crate::multikey::is_marked(entry, pk) {
-            return Ok(false);
-        }
-        if !range {
-            return Ok(true);
-        }
-        // A marked value is a string, an integer or a boolean: a number's
-        // key is an integer's.
-        Ok(entry
-            .get(crate::catalog::INDEX_PREFIX_LEN..)
-            .is_some_and(|at| at.starts_with(number_head())))
-    }
+/// The primary keys of the rows a multi-valued index's scan has read
+/// ([`IndexRows`]): their bytes one after another, found by their hash
+/// (a key of the same hash and other bytes, rare, in a set of its own) —
+/// no allocation a key, and only the hashes' table moved as it grows
+/// (gh #22: a set of the keys themselves cost a ninth of a range's scan).
+#[derive(Default)]
+struct SeenKeys {
+    build: crate::fasthash::FastBuild,
+    at: crate::fasthash::FastMap<u64, u32>,
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+    other: std::collections::HashSet<Vec<u8>, crate::fasthash::FastBuild>,
+}
 
+impl SeenKeys {
+    /// Whether `key` was not seen before (now it is).
+    fn insert(&mut self, key: &[u8]) -> bool {
+        use std::hash::BuildHasher;
+        let h = self.build.hash_one(key);
+        match self.at.entry(h) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(u32::try_from(self.ends.len()).unwrap_or(u32::MAX));
+                self.bytes.extend_from_slice(key);
+                self.ends
+                    .push(u32::try_from(self.bytes.len()).unwrap_or(u32::MAX));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(o) => {
+                let i = *o.get() as usize;
+                let start = i.checked_sub(1).map_or(0, |j| self.ends[j] as usize);
+                if self.bytes.get(start..self.ends[i] as usize) == Some(key) {
+                    false
+                } else {
+                    self.other.insert(key.to_vec())
+                }
+            }
+        }
+    }
+}
+
+/// A secondary index's entries for [`IndexRows`]: owned, or those read
+/// first owned and the rest lent from the store's chunks.
+enum IndexEntries<'a> {
+    Owned(nucleus_kv::KvIter<'a>),
+    Lent(std::vec::IntoIter<(Vec<u8>, Vec<u8>)>, Entries<'a>),
+}
+
+/// An entry of [`IndexEntries`]: its key and value (the row's primary
+/// key), owned or lent.
+enum IndexEntry<'e> {
+    Owned(Vec<u8>, Vec<u8>),
+    Lent(&'e [u8], &'e [u8]),
+}
+
+impl IndexEntry<'_> {
+    fn parts(&self) -> (&[u8], &[u8]) {
+        match self {
+            Self::Owned(k, v) => (k, v),
+            Self::Lent(k, v) => (k, v),
+        }
+    }
+}
+
+impl IndexEntries<'_> {
+    fn next(&mut self) -> Result<Option<IndexEntry<'_>>> {
+        match self {
+            Self::Owned(it) => match it.next() {
+                None => Ok(None),
+                Some(e) => {
+                    let (k, v) = e?;
+                    Ok(Some(IndexEntry::Owned(k, v)))
+                }
+            },
+            Self::Lent(first, rest) => match first.next() {
+                Some((k, v)) => Ok(Some(IndexEntry::Owned(k, v))),
+                None => Ok(rest.next()?.map(|(k, v)| IndexEntry::Lent(k, v))),
+            },
+        }
+    }
+}
+
+/// Whether entry `entry` (its row's primary key `pk`) answers `marked`,
+/// the multi-valued condition, if there is one: marked, and — a range's —
+/// its value an integer.
+fn answers_marked(marked: Option<&(Expr, bool)>, entry: &[u8], pk: &[u8]) -> bool {
+    let Some((_, range)) = marked else {
+        return true;
+    };
+    if !crate::multikey::is_marked(entry, pk) {
+        return false;
+    }
+    if !range {
+        return true;
+    }
+    // A marked value is a string, an integer or a boolean: a number's
+    // key is an integer's.
+    entry
+        .get(crate::catalog::INDEX_PREFIX_LEN..)
+        .is_some_and(|at| at.starts_with(number_head()))
+}
+
+impl IndexRows<'_> {
     /// The next group's rows into `ready`.
     fn fill(&mut self) -> Result<()> {
         self.pending.clear();
-        for _ in 0..self.group {
-            let Some(e) = self.entries.next() else {
-                self.done = true;
+        let Self {
+            entries,
+            seen,
+            pending,
+            base,
+            marked,
+            from_entries,
+            table,
+            group,
+            done,
+            ..
+        } = self;
+        for _ in 0..*group {
+            let Some(e) = entries.next()? else {
+                *done = true;
                 break;
             };
             crate::budget::charge_scan()?;
-            let (entry, pk) = e?;
-            let mut k = Vec::with_capacity(self.base.len() + pk.len());
-            k.extend_from_slice(&self.base);
-            k.extend_from_slice(&pk);
-            if let Some(seen) = &mut self.seen
-                && !seen.insert(k.clone())
+            let (entry, pk) = e.parts();
+            if let Some(seen) = seen
+                && !seen.insert(pk)
             {
                 continue;
             }
-            if !self.answers(&entry, &pk)? {
-                self.pending.push((k, None, true));
+            let mut k = Vec::with_capacity(base.len() + pk.len());
+            k.extend_from_slice(base);
+            k.extend_from_slice(pk);
+            if !answers_marked(*marked, entry, pk) {
+                pending.push((k, None, true));
                 continue;
             }
-            match &self.from_entries {
+            match from_entries {
                 Some(f) => {
-                    let row = f.row(self.table, &entry, &pk)?;
-                    self.pending.push((k, Some(row), false));
+                    let row = f.row(table, entry, pk)?;
+                    pending.push((k, Some(row), false));
                 }
-                None => self.pending.push((k, None, false)),
+                None => pending.push((k, None, false)),
             }
         }
         self.group = nucleus_kv::GET_MANY;
@@ -5034,6 +5137,33 @@ pub fn index_key(table: &Table, i: usize, vals: Vec<Value>, pk_bytes: &[u8]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The row keys a multi-valued scan has seen: each new once, as a
+    /// set of the keys says — a key whose hash another holds too told
+    /// apart from it.
+    #[test]
+    fn seen_keys_as_a_set() {
+        use std::hash::BuildHasher;
+        let mut seen = SeenKeys::default();
+        let mut set = std::collections::HashSet::new();
+        let mut x = 7u64;
+        for _ in 0..20_000 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let n = (x >> 40) % 3000;
+            let key: Vec<u8> = n.to_be_bytes()[..(1 + n % 8) as usize].to_vec();
+            assert_eq!(seen.insert(&key), set.insert(key.clone()), "{key:?}");
+        }
+        // Two keys of one hash (made so): both seen, each once.
+        let mut seen = SeenKeys::default();
+        assert!(seen.insert(b"a"));
+        let h = seen.build.hash_one(&b"b"[..]);
+        seen.at.insert(h, 0);
+        assert!(seen.insert(b"b"), "b is not a");
+        assert!(!seen.insert(b"b"));
+        assert!(!seen.insert(b"a"));
+    }
 
     #[test]
     fn threads_started_by_the_rows_they_share() {
