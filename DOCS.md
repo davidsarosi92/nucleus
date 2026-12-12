@@ -2446,7 +2446,12 @@ whose log ends at the leader's commit with an entry of the leader's term
 stops too (`Raft::quiesce`: its log is then the leader's, so it may take
 that commit).  Any message for the group, a proposal or a read wakes it;
 the quiesced followers of a node silent for an election timeout wake and
-elect another leader.  A quiesced group's timers stand (a follower keeps
+elect another leader, and a quiesced leader one of whose voters' nodes
+falls silent wakes to look (CheckQuorum).  A leader quiesces only while
+it hears a majority of its voters' nodes (itself among them): a leader
+cut off from what comes in — its packets still out, so the others hear
+its node — once led its quiesced groups on, never ticked, while every
+call to them failed (gh #41).  A quiesced group's timers stand (a follower keeps
 its promise, a leader its CheckQuorum window) but its lease clock is
 caught up when it wakes (`Raft::quiet_ticks`), before it serves
 anything.  A round looks only at the groups touched since the last, a
@@ -2825,7 +2830,17 @@ longer takes for the key's leader, is given up and asked again where
 the routing then says; a host's lane holding such a call answers it
 *unknown* at once when its range's Raft group here stops leading (gh
 #41: a paused or deposed leader held every such call until it woke or
-5 s passed, though another was elected in 200 ms); a ping
+5 s passed, though another was elected in 200 ms).  A node not heard for
+250 ms is not sent to at all, and routing by the directory passes it
+over for a voter of the range heard, in turn, which serves the call or
+names the leader it follows (CockroachDB's DistSender tries a range's
+next replica so): the directory names a range's leader as the driver
+last heard it, seconds late after a node is killed or paused.  A call
+forwarded its 3 hops and led elsewhere still is given back *unavailable*
+at once, for the first node to route again (held, its caller waited up
+to 10 s).  A forward's handshake waits at most 1 s
+(`Config::hello_timeout`): a paused node takes the connection, and held
+it for its pause.  A ping
 (`M` op 7) is answered by the node itself.  A host runs calls on
 16 client ids of its own, one command out on each — a range keeps one
 result a client to answer a command sent again — so a range keeps hosts

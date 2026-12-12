@@ -121,6 +121,35 @@ fn idle_groups_quiesce_and_wake() {
     assert!(c.nodes[&new].raft(1).term() > term);
 }
 
+/// A quiesced group's leader cut off from what comes in only — its
+/// packets still reach the others, so its node is heard — steps down
+/// (woken, a voter's node silent to it: CheckQuorum), and the others
+/// elect another (gh #41: it led on while every call to it failed).
+#[test]
+fn a_quiesced_leader_cut_off_from_what_comes_in_steps_down() {
+    let mut c = Cluster::with_groups(5, 3, 10, Faults::CALM, |c| c);
+    c.set_quiescence(true);
+    c.settle(5_000);
+    c.run_until(c.now + 30 * TICK);
+    assert_eq!(c.quiet_groups(), 3 * 11, "every group quiet on every node");
+    let old = leader(&c).expect("a leader");
+    let term = c.nodes[&old].raft(1).term();
+    for &b in &[1, 2, 3] {
+        if b != old {
+            c.net.cut(b, old);
+        }
+    }
+    c.run_until(c.now + 80 * TICK);
+    assert_ne!(
+        c.nodes[&old].raft(1).role(),
+        Role::Leader,
+        "still leads, hearing no one"
+    );
+    let new = leader(&c).expect("the others elect one");
+    assert_ne!(new, old);
+    assert!(c.nodes[&new].raft(1).term() > term);
+}
+
 /// A node cut off and back does not depose a working leader: with
 /// pre-vote it never raised its term; without, it does.  (The leader
 /// commits while the node is away: pre-vote alone, without CheckQuorum,

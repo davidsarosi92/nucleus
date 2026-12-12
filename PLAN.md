@@ -22092,3 +22092,42 @@ fails part-way left recoverable.
   transaction's sequence numbers (a replayed write answered as it
   stands); here a write's value and timestamp stand in for the
   sequence — taken from their design documentation, not their code.
+- **2026-12-12** — **gh #41, step 3**: calls routed past nodes not
+  heard.  A trace of every call slower than 500 ms (its route, hop by
+  hop), every timestamp request slower than 300 ms, every conflict
+  slower than 150 ms and the Raft state of every group led by a silent
+  node — local, removed — found the clients' stalls after a node's fault
+  were mostly not elections (a range's new leader came within 0.5 s) but
+  routing:
+  - a node holding no replica of a range routes by the directory, whose
+    leader the driver heard last — seconds stale after a kill or pause;
+    calls went to the node gone, were given up after 250 ms, and were
+    routed there again, for 2–5 s.  Now `host::elsewhere_for` passes over
+    a node not heard for 250 ms (`host::SILENT_TICKS`) for a voter heard,
+    in turn — it serves or names its leader (CockroachDB's DistSender
+    tries a range's next replica so; from its documentation);
+  - a forward to a paused node, connection new, waited out the pause in
+    the handshake (the long read timeout): now a node not heard is not
+    sent to, and a forward's handshake waits at most 1 s
+    (`nucleus_client::Config::hello_timeout`, unset by default — a
+    login may take its time);
+  - a call forwarded its 3 hops and routed on still spun where it was
+    for up to 10 s: now given back *unavailable* at once;
+  - a leader cut off from what comes in (its packets still out: its node
+    heard) led its quiesced groups on, never ticked, never seeing it had
+    lost its quorum: a quiesced leader now wakes when a voter's node
+    falls silent, and quiesces only while it hears a majority of its
+    voters' nodes (sim test `a_quiesced_leader_cut_off_from_what_comes_in_steps_down`,
+    each half's removal fails it).
+  Measured A/B, Jepsen 300 s, seeds 12–14, 202 faults each, the longest
+  time no client's operation succeeded per fault (174bb73c → this):
+  mean 0.61 → 0.46 s, p90 1.69 → 1.29 s, median 0.24 → 0.21 s; paused
+  mean 0.89 → 0.49 s, p90 2.43 → 1.28 s; killed mean 0.63 → 0.52 s, p90
+  2.02 → 1.65 s (one kill held 5.3 s, not seen again in a traced rerun);
+  cut off p90 1.43 → 1.65 s (noise: runs of one seed differ up to 2×).
+  Left in #41: timestamps after the driver's node fails (a new driver
+  answered in up to 2–4 s some times — not yet traced to a cause), and
+  a non-repeatable write forwarded to a node paused before it was taken
+  for silent.  Also found: the `cli` tests' command helper had no time
+  limit (CI waited 2.5 h on a `cluster decommission --wait` that never
+  ended, gh #46): commands are killed after 300 s.

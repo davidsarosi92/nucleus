@@ -99,6 +99,11 @@ pub struct Config {
     /// is seen so (PLAN.md §M17.5 R6c: a replica's stream, a cluster
     /// member's requests).
     pub read_timeout: Option<Duration>,
+    /// How long the handshake (Hello, the login) may take, if not as long
+    /// as any read (`None`: [`read_timeout`](Self::read_timeout)) — a
+    /// cluster's node bounds it so, as a peer that took the connection
+    /// but does not run (a process paused) holds the handshake.
+    pub hello_timeout: Option<Duration>,
 }
 
 /// Which server a connection settles on (libpq's `target_session_attrs`).
@@ -172,6 +177,7 @@ impl Default for Config {
             load_balance: false,
             failover_timeout: Duration::from_secs(30),
             read_timeout: None,
+            hello_timeout: None,
         }
     }
 }
@@ -1169,8 +1175,15 @@ impl Client {
             }
         };
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(config.read_timeout)?;
+        // The handshake waited for no longer than `hello_timeout`, if set
+        // (the read timeout put back after).
+        let long = config.read_timeout;
         let socket = stream.try_clone().ok();
+        stream.set_read_timeout(match (&socket, config.hello_timeout) {
+            (Some(_), Some(h)) => Some(long.map_or(h, |l| l.min(h)).max(Duration::from_millis(1))),
+            // (Not to be put back after: the long one from the start.)
+            _ => long,
+        })?;
         let (stream, binding): (Box<dyn Stream>, _) = match &config.tls {
             Some(tls) => {
                 let s = tls.connect(stream, &config.host)?;
@@ -1179,6 +1192,9 @@ impl Client {
             None => (Box::new(stream), None),
         };
         let mut c = Self::hello(stream, binding, config)?;
+        if let Some(socket) = &socket {
+            socket.set_read_timeout(long)?;
+        }
         c.socket = socket;
         Ok(c)
     }

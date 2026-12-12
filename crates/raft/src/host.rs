@@ -46,6 +46,10 @@ pub trait Outbox: Send + 'static {
     fn send(&mut self, to: NodeId, address: &[u8], frame: Vec<u8>);
 }
 
+/// Ticks a node is not heard for before calls are not sent its way
+/// (250 ms of 10 ms ticks; the server's forwards wait as long).
+pub const SILENT_TICKS: u64 = 25;
+
 /// How a host runs.
 #[derive(Debug, Clone)]
 pub struct HostConfig {
@@ -881,10 +885,29 @@ impl Run {
         let d = self.node.directory()?;
         let r = d.range_of(key)?;
         let me = self.node.id();
+        // A node not heard for a while is passed over: the directory's
+        // leader may be one killed or paused seconds ago (it is told
+        // late); a voter heard, in turn, answers or names the leader it
+        // follows now (gh #41; CockroachDB's DistSender tries a range's
+        // next replica so).
+        let silent = self.node.silent();
+        let live = |n: &NodeId| {
+            *n != me
+                && silent
+                    .iter()
+                    .find(|(m, _)| m == n)
+                    .is_none_or(|&(_, t)| t < SILENT_TICKS)
+        };
+        let voters: Vec<NodeId> = r.voters.iter().copied().filter(live).collect();
         let v = r
             .leader
-            .filter(|&l| l != me)
-            .or_else(|| r.voters.iter().copied().find(|&v| v != me))?;
+            .filter(live)
+            .or_else(|| (!voters.is_empty()).then(|| voters[(self.ticks as usize) % voters.len()]));
+        let v = v.or_else(|| {
+            r.leader
+                .filter(|&l| l != me)
+                .or_else(|| r.voters.iter().copied().find(|&v| v != me))
+        })?;
         Some((v, d.address(v)?.to_vec()))
     }
 

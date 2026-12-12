@@ -506,7 +506,17 @@ impl KvNode {
                             && self.host.leader_of(&key).is_none_or(|l| l == n)
                     };
                     let wait: Option<&dyn Fn() -> bool> = again.then_some(&keep as _);
-                    let fw = self.forward(&address, op, hops + 1, until, wait);
+                    // A node this one has not heard for a while (paused,
+                    // cut off, gone) is not sent to — nothing sent, any
+                    // call may be asked again — the range's leader looked
+                    // for again in a moment (gh #41: a connection opened
+                    // to a paused node waited out its pause in the
+                    // handshake).
+                    let fw = if self.host.silent_ticks(n).is_some_and(|t| t >= SILENT_TICKS) {
+                        Err(Sent::GaveUp)
+                    } else {
+                        self.forward(&address, op, hops + 1, until, wait)
+                    };
                     match fw {
                         Ok(Reply::Unavailable) | Err(Sent::No) => {}
                         // (One that may run twice: asked again.)
@@ -517,6 +527,11 @@ impl KvNode {
                         Err(Sent::Maybe) => return Reply::Unknown,
                     }
                 }
+                // Forwarded as far as it may go and led elsewhere still:
+                // given back at once, the first node routing it again as
+                // it then knows (gh #41: held here, its caller waited up
+                // to 10 s on a leader this node knew of late).
+                Answer::Elsewhere(Some(_)) if hops >= MAX_HOPS => return Reply::Unavailable,
                 Answer::Elsewhere(_) => {
                     if let (Some(end), Op::Txn(t)) = (span_end, &raft)
                         && !fits(self.host.range_end(t.key()).as_deref(), end)
@@ -599,6 +614,8 @@ impl KvNode {
                     // Windows: found by CI, a writer paused 5 s).
                     connect_timeout: FORWARD_CONNECT,
                     read_timeout: Some(4 * self.call_timeout),
+                    // (A peer paused holds the handshake: gh #41.)
+                    hello_timeout: Some(FORWARD_CONNECT),
                     ..self.peer.clone()
                 };
                 match nucleus_client::Client::connect(config) {
@@ -1000,7 +1017,7 @@ const PING_WAIT: Duration = Duration::from_millis(200);
 /// A forward's node silent this many ticks (of 10 ms, as a server ticks;
 /// its peers hear it every tick) is given up on (gh #41): a range it led
 /// elects another in about one election timeout.
-const SILENT_TICKS: u64 = 25;
+const SILENT_TICKS: u64 = nucleus_raft::host::SILENT_TICKS;
 
 /// How often a forward waiting on its answer looks whether its node is
 /// still heard.

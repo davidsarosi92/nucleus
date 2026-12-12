@@ -322,7 +322,22 @@ impl MultiNode {
         let awake: Vec<GroupId> = self.awake.iter().copied().collect();
         for g in awake {
             let r = &mut self.groups.get_mut(&g).expect("awake: held").raft;
-            if self.quiescence && r.is_idle() {
+            // Quiesced only while a majority of its voters' nodes are heard
+            // (itself among them): a leader that hears too few would
+            // quiesce again at once, never ticked to see it lost its
+            // quorum (gh #41).
+            let heard_by_most = || {
+                let m = r.membership();
+                let (mut voters, mut heard) = (0, 0);
+                for v in m.members() {
+                    if m.votes(v) {
+                        voters += 1;
+                        heard += usize::from(!self.silent.contains(&v));
+                    }
+                }
+                2 * heard > voters
+            };
+            if self.quiescence && r.is_idle() && heard_by_most() {
                 let q = Quiesce {
                     group: g,
                     term: r.term(),
@@ -356,7 +371,19 @@ impl MultiNode {
                 .groups
                 .iter()
                 .filter(|(_, g)| {
-                    g.quiet && g.raft.role() != Role::Leader && g.raft.leader() == Some(n)
+                    g.quiet
+                        && if g.raft.role() == Role::Leader {
+                            // A leader quiesced with a voter's node silent:
+                            // woken to look (CheckQuorum) — a leader cut
+                            // off from what comes in hears no one, and its
+                            // quiesced groups, never ticked, kept it
+                            // leading them while every call to them failed
+                            // (gh #41).  Heard by a majority, it quiesces
+                            // again.
+                            g.raft.membership().votes(n)
+                        } else {
+                            g.raft.leader() == Some(n)
+                        }
                 })
                 .map(|(&g, _)| g)
                 .collect();

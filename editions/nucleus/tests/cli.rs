@@ -26,11 +26,40 @@ fn nucleus_with(args: &[&str], stdin: &str, env: &[(String, String)]) -> (bool, 
         .unwrap()
         .write_all(stdin.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
+    // Read as it comes (a full pipe would stop the child), and waited for
+    // a bounded time: a command that never ends fails the test, not
+    // hangs it (CI waited 2.5 h on a `cluster decommission --wait`).
+    let drain = |mut r: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = r.read_to_end(&mut v);
+            v
+        })
+    };
+    let stdout = drain(Box::new(child.stdout.take().unwrap()));
+    let stderr = drain(Box::new(child.stderr.take().unwrap()));
+    let deadline = std::time::Instant::now() + COMMAND_LIMIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let mut text = String::from_utf8_lossy(&stdout.join().unwrap()).into_owned()
+        + &String::from_utf8_lossy(&stderr.join().unwrap());
+    if status.is_none() {
+        text += &format!("\n(killed: not done in {COMMAND_LIMIT:?}: nucleus {args:?})");
+    }
+    (status.is_some_and(|s| s.success()), text)
 }
+
+/// The longest a `nucleus` command of these tests may run.
+const COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The server's line saying where it listens (`… listening on …`): the
 /// lines before it (a key made at first use, §M14.30 K1) passed over.
