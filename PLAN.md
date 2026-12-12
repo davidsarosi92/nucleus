@@ -22043,3 +22043,26 @@ fails part-way left recoverable.
   parts: 87 / 24 / 1,405 ms) are not marked yet.  Ideas taken: MongoDB's
   counts from a multikey index's keys (`COUNT_SCAN`), PostgreSQL GIN's
   lossy entries rechecked (their documentation).
+- **2026-12-12** — **gh #47**, a lease past a pause.  Hunting the issue's
+  register anomaly (300 s Jepsen runs, three at a time; 1 failure in
+  ~16), seed 111 showed a stale read: one client wrote 4319, read it
+  twice, then read 4313 — 435 ms, answered just as n3 woke from a
+  1.3 s `SIGSTOP` — then 4319 again.  The host's loop ticks once after a
+  pause ("one tick, not a burst"), so a lease measured in ticks outlived
+  the pause, and the read waiting in its socket was served from the
+  deposed leader's state.  DOCS said the ticks must count the time that
+  passed; the host did not.  Now `Run::due` moves every group's lease
+  clock by the ticks missed (`MultiNode::lease_ticks` →
+  `Raft::quiet_ticks`, the quiesced groups' catch-up), its timers still
+  one tick, and runs before the input that woke the wait as well (the
+  wait is where a pause finds the loop).  Test:
+  `core::a_pause_counted_ends_the_lease_not_the_term`.  The simulator
+  pauses differently (packets to a paused node lost, every tick replayed
+  on waking), so it could not show this.  The Jepsen test also counts
+  rows now: an append or a register write that changes no row, a read
+  that finds none, a `COMMIT` answered other than `COMMIT` fail it.
+  Still open in #47: twice (seeds 95, 210) a transaction answered
+  committed under a one-way cut (`cut off from what comes in`) lost a
+  write — seed 210: three of its four appends stored, the fourth (a
+  list's first) in no store and no Raft log of any node; every row count
+  and the commit's tag as expected.

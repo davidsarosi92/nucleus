@@ -2422,7 +2422,12 @@ reads at its commit without a round trip while fewer than
 election timeout less one tick (the first may come at once), cut by the
 ticks' possible drift (`clock_drift_percent`, 10 % by default).  The
 ticks must count the time that passed: after a pause, every tick
-missed.
+missed.  A host (`host::Run::due`) ticks once after a pause — a burst
+of timers would start elections at once — but first moves every
+group's lease clock by the ticks it missed (`MultiNode::lease_ticks`,
+`Raft::quiet_ticks`), also when it wakes inside its wait for input,
+before the input that waited is served (gh #47: a leader paused
+through another's election served a read from what it held).
 
 **Many groups on a node** (`nucleus_raft::multi::MultiNode`, multi-raft):
 a node holds a member of each of its ranges' groups, and shares what is

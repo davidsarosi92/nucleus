@@ -61,6 +61,17 @@ fn succeeded() {
     SUCCEEDED.lock().unwrap().push(Instant::now());
 }
 
+/// Statements that met another row count than their rows': every list
+/// and register is made before the run, so a lookup of one finds its row
+/// and an update of it changes one (an anomaly of its own — a statement
+/// answered as if its row were not there, gh #47).
+static WRONG_COUNTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn wrong_count(what: String) {
+    eprintln!("wrong row count: {what}");
+    WRONG_COUNTS.lock().unwrap().push(what);
+}
+
 /// A fault the nemesis did: what, to which node, when it began and when
 /// it was healed.
 struct Fault {
@@ -423,6 +434,7 @@ fn lister(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, h: Arc<History>) {
         }
         h.record("invoke", process, &mops);
         let mut out = mops.clone();
+        let port = ports[at];
         let run =
             |c: &mut nucleus_client::Client, out: &mut Vec<Mop>| -> Result<(), (bool, String)> {
                 let sure = |e: nucleus_client::Error| {
@@ -433,16 +445,30 @@ fn lister(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, h: Arc<History>) {
                 for m in out.iter_mut() {
                     match m {
                         Mop::Append(k, x) => {
-                            c.execute(
-                                &format!("UPDATE lists SET v = v || ' {x}' WHERE k = {k}"),
-                                &[],
-                            )
-                            .map_err(sure)?;
+                            let r = c
+                                .execute(
+                                    &format!("UPDATE lists SET v = v || ' {x}' WHERE k = {k}"),
+                                    &[],
+                                )
+                                .map_err(sure)?;
+                            if r.count != 1 {
+                                wrong_count(format!(
+                                    "p{process} through {port}: list {k}'s append of {x} \
+                                     updated {} rows",
+                                    r.count
+                                ));
+                            }
                         }
                         Mop::Read(k, r) => {
                             let rows = c
                                 .rows(&format!("SELECT v FROM lists WHERE k = {k}"), &[])
                                 .map_err(sure)?;
+                            if rows.len() != 1 {
+                                wrong_count(format!(
+                                    "p{process} through {port}: list {k} read as {} rows",
+                                    rows.len()
+                                ));
+                            }
                             let l = match rows.first().and_then(|row| row.first()) {
                                 Some(Value::Text(t)) => t
                                     .split_whitespace()
@@ -455,8 +481,15 @@ fn lister(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, h: Arc<History>) {
                     }
                 }
                 // The commit: an error here may or may not have committed it.
-                c.execute("COMMIT", &[])
+                let r = c
+                    .execute("COMMIT", &[])
                     .map_err(|e| (false, e.to_string()))?;
+                if r.command != "COMMIT" {
+                    wrong_count(format!(
+                        "p{process} through {port}: a commit answered {:?}",
+                        r.command
+                    ));
+                }
                 Ok(())
             };
         match run(c, &mut out) {
@@ -653,13 +686,30 @@ fn registrar(w: u64, ports: Vec<u16>, stop: Arc<AtomicBool>, regs: Arc<Registers
             RegOp::Read(_) => c
                 .rows(&format!("SELECT v FROM regs WHERE k = {k}"), &[])
                 .map(|rows| {
+                    if rows.len() != 1 {
+                        wrong_count(format!(
+                            "p{process} through {}: register {k} read as {} rows",
+                            ports[at],
+                            rows.len()
+                        ));
+                        return None;
+                    }
                     let v = int(&rows[0][0]);
                     seen = v;
                     Some(RegOp::Read(Some(v)))
                 }),
             RegOp::Write(x) => c
                 .execute(&format!("UPDATE regs SET v = {x} WHERE k = {k}"), &[])
-                .map(|_| Some(op)),
+                .map(|r| {
+                    if r.count != 1 {
+                        wrong_count(format!(
+                            "p{process} through {}: register {k}'s write of {x} updated {} \
+                             rows",
+                            ports[at], r.count
+                        ));
+                    }
+                    Some(op)
+                }),
             RegOp::Cas(old, new) => c
                 .execute(
                     &format!("UPDATE regs SET v = {new} WHERE k = {k} AND v = {old}"),
@@ -1117,6 +1167,10 @@ fn a_cluster_through_a_nemesis() {
     // Every check run, what each finds reported at the end — a test that
     // stopped at the first would not say whether the others see it.
     let mut failures: Vec<String> = Vec::new();
+    let counts = WRONG_COUNTS.lock().unwrap().clone();
+    if !counts.is_empty() {
+        failures.push(format!("wrong row counts: {counts:?}"));
+    }
     // The bank: every total read the whole; the end's too, through every
     // server.
     let wrong = wrong.lock().unwrap();

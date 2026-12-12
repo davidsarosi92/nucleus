@@ -443,6 +443,16 @@ const TIME_RETRY_TICKS: u64 = 20;
 /// wait behind others').
 const BATCH: usize = 256;
 
+/// What [`Run::due`] did.
+enum Due {
+    /// No tick due yet.
+    Not,
+    /// Ticked.
+    Ticked,
+    /// Ticked, and the node stops.
+    Stop,
+}
+
 /// The wall clock, microseconds since the Unix epoch.
 fn wall() -> u64 {
     std::time::SystemTime::now()
@@ -454,18 +464,12 @@ impl Run {
     fn run(&mut self, rx: &Receiver<Input>) {
         let mut next = Instant::now() + self.config.tick;
         loop {
-            let now = Instant::now();
-            if now >= next {
-                next += self.config.tick;
-                if next < now {
-                    // Far behind (a pause): one tick, not a burst.
-                    next = now + self.config.tick;
-                }
-                if !self.tick() || self.node.clock_off() {
-                    break;
-                }
-                continue;
+            match self.due(&mut next) {
+                Due::Stop => break,
+                Due::Ticked => continue,
+                Due::Not => {}
             }
+            let now = Instant::now();
             if !self.parked.is_empty() {
                 self.watched(None, now);
             }
@@ -473,6 +477,12 @@ impl Run {
             match rx.recv_timeout(until.saturating_duration_since(now)) {
                 Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(input) => {
+                    // Stopped while it waited (the wait is where a pause
+                    // finds it): the time that passed counted before the
+                    // input is served — a lease read among it (gh #47).
+                    if matches!(self.due(&mut next), Due::Stop) {
+                        break;
+                    }
                     // What is waiting taken with it, then one round for all
                     // (group commit: one write of the log, one message a
                     // peer, for every call that came meanwhile — §M21 T8
@@ -504,6 +514,32 @@ impl Run {
         }
         for p in self.parked.drain(..) {
             let _ = p.reply.send(Answer::Stopped);
+        }
+    }
+
+    /// The clock's tick, if one is due (`next`): far behind — a pause —
+    /// one tick, not a burst of timers, the leases' clocks moved by the
+    /// ticks missed first (a lease must not outlive the time that passed:
+    /// a leader paused through another's election would serve reads from
+    /// what it held, gh #47).
+    fn due(&mut self, next: &mut Instant) -> Due {
+        let now = Instant::now();
+        if now < *next {
+            return Due::Not;
+        }
+        let tick = self.config.tick;
+        let missed = (now - *next).as_nanos() / tick.as_nanos().max(1);
+        if missed > 0 {
+            self.node
+                .lease_ticks(u64::try_from(missed).unwrap_or(u64::MAX));
+            *next = now + tick;
+        } else {
+            *next += tick;
+        }
+        if !self.tick() || self.node.clock_off() {
+            Due::Stop
+        } else {
+            Due::Ticked
         }
     }
 

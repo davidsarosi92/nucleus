@@ -1041,6 +1041,12 @@ impl Node {
         self.groups.tick();
     }
 
+    /// `n` ticks of real time its clock did not count (a pause): its
+    /// leases' clocks moved by them ([`MultiNode::lease_ticks`]).
+    pub fn lease_ticks(&mut self, n: u64) {
+        self.groups.lease_ticks(n);
+    }
+
     /// A packet, [admitted](Self::admit), stepped.
     pub fn step(&mut self, p: Packet) {
         if self.left {

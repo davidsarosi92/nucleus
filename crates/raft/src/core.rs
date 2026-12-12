@@ -1686,6 +1686,34 @@ mod tests {
         assert_ne!(rs[1].role(), Role::Leader);
     }
 
+    /// Ticks a pause kept from the clock, counted for the lease alone
+    /// (`quiet_ticks`, as a host counts them on waking, gh #47): the
+    /// lease ends with them — another may have been elected meanwhile —
+    /// while the leader's timers stand (it leads on, in its term, and its
+    /// next round answered gives it a lease again).
+    #[test]
+    fn a_pause_counted_ends_the_lease_not_the_term() {
+        let mut rs = led_by_one();
+        let term = rs[0].term();
+        rs[0].tick();
+        pump(&mut rs, |_| false);
+        assert!(rs[0].holds_lease());
+        let lease = u64::from(rs[0].cfg.lease_ticks());
+        rs[0].quiet_ticks(lease - 1);
+        assert!(rs[0].holds_lease(), "within its lease still");
+        rs[0].quiet_ticks(1);
+        assert!(
+            !rs[0].holds_lease(),
+            "the time that passed is past its lease"
+        );
+        assert_eq!(rs[0].lease_read(), None);
+        assert_eq!((rs[0].role(), rs[0].term()), (Role::Leader, term));
+        rs[0].tick();
+        pump(&mut rs, |_| false);
+        assert!(rs[0].holds_lease(), "a round answered since");
+        assert_eq!(rs[0].term(), term);
+    }
+
     /// A target behind is brought up to the log's end before it is told
     /// to stand; a transfer not done within an election timeout is given
     /// up — the leader leads on, takes proposals again, and serves no

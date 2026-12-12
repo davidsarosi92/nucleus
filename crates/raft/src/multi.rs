@@ -301,6 +301,18 @@ impl MultiNode {
         }
     }
 
+    /// `n` ticks of real time that passed uncounted — the node paused
+    /// (`SIGSTOP`, a virtual machine's pause, a stall) and ticked once on
+    /// waking, not a burst: every group's lease clock moved by them, its
+    /// timers not ([`Raft::quiet_ticks`]).  A lease measured in ticks
+    /// would outlive the time that passed otherwise, and a leader deposed
+    /// meanwhile serve a read from what it held (gh #47).
+    pub fn lease_ticks(&mut self, n: u64) {
+        for grp in self.groups.values_mut() {
+            grp.raft.quiet_ticks(n);
+        }
+    }
+
     /// One tick of the node's clock: every group awake ticked, or, if it
     /// leads and is idle, quiesced (its followers told); the quiesced
     /// followers of a node newly silent for an election timeout woken.
