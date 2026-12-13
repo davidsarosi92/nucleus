@@ -2017,8 +2017,10 @@ database claimed before keeps its users.  What is there already:
 
 The program the service runs is this one, or — run from a user's
 directory, which a service's account may not reach — a copy:
-`/usr/local/lib/nucleus/nucleus`, or `%ProgramFiles%\nucleus\bin`.  The
-home is the account's alone (`0750`; on Windows ACLs for the system,
+`/usr/local/lib/nucleus/nucleus`, or `%ProgramFiles%\nucleus\bin` (left
+as it is when it is the same program; on Windows one that runs —
+another instance's — moved aside, since Windows does not write over a
+running program).  The home is the account's alone (`0750`; on Windows ACLs for the system,
 administrators and the virtual account), the settings readable by it,
 the first password by administrators.
 

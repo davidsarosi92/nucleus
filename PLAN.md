@@ -306,7 +306,7 @@ are marked ✅.
 | | M14.31 | Reliable measurement: a method every number nucleus publishes follows (environment recorded, repeated runs, spread and intervals, fair baselines, answers checked, one script to reproduce) | ✅ 2026-11-17 (P1a–P1d: the method, every section on it, one script, a second run reproducing) |
 | | M14.33 | Row tables and reads by key against a tuned PostgreSQL: the gaps the native baseline showed, profiled and closed | ✅ (2026-11-18) R1 the measurement fair (`\timing`, plans kept); R2 a read by key's plan kept by its shape, a Unix socket, the session's floor (1,000 reads 58.6 → 24.5 ms, PostgreSQL 24.0); R3 a row scan a leaf at a time, `VACUUM ANALYZE` after a load; R4 the joins (index nested loops within pipelines), rows decoded in their pages, the load's vacuum and checkpoint — row tables' geometric means TPC-H 1.27× → 0.65×, ClickBench 1.10× → 0.57× |
 | | M14.34 | Recursive queries and graphs: per-round adaptive joins over tables built once, `SEARCH` / `CYCLE`, `USING KEY`, SQL/PGQ graph patterns | ✅ 2026-11-23 (G1–G4) |
-| | M14.35 | Running as a service: systemd, launchd, the Windows Service Control Manager; packages register it, CI starts and stops it (split from §M28 D5, 2026-12-12) | ⬜ decided 2026-12-12: a machine's service, started by default and configurable in the installer, a random first password unless one is given, conflicts (port, earlier install, same name, second instance) handled |
+| | M14.35 | Running as a service: systemd, launchd, the Windows Service Control Manager; packages register it, CI starts and stops it (split from §M28 D5, 2026-12-12) | ✅ 2026-12-13: `nucleus service install` on Linux, macOS and Windows, a machine's service started by default, a random first password unless one is given, conflicts handled; CI's service-test on all three |
 | **F2 — NoSQL** | M15 | Document model | ✅ (2026-11-27) study written (2026-11-20), steps D1–D5 (re-split 2026-11-25): D1 the form, D2 upsert, D3 collections, D4 path indexes, D5 multi-valued indexes; the bug hunt after them (upserts under concurrent writers, documents differentially and killed mid-write). Next: §M16, starting with the query language's decision |
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
@@ -13746,7 +13746,7 @@ The planner chooses among them where they overlap (a fixed-depth pattern
 as joins, a variable one as rounds, by key when a key is given), so a
 query states what it wants, not how it is walked.
 
-### §M14.35 — Running as a service ⬜ (numbered 2026-12-12, at the owner's word)
+### §M14.35 — Running as a service ✅ (numbered 2026-12-12, at the owner's word; done 2026-12-13)
 
 A server is run by the system, not by a terminal: started at boot,
 restarted when it fails, stopped cleanly at shutdown, its logs where
@@ -13876,7 +13876,7 @@ repositories) stay §M28's and register what this milestone makes.
 
 **The design.**  One command does it on every platform, the packages'
 scripts call it: `nucleus service install | uninstall | check | status`
-(`--instance <name>`, `--listen`, `--data`, `--start auto|manual|disabled`,
+(`--instance <name>`, `--listen`, `--dir`, `--start auto|manual|disabled`,
 `--no-start`, `--user`, the password from `NUCLEUS_PASSWORD` or
 `--password-file`).  The server reads `--config <file>` (`key = value`
 lines, a server flag's name without `--`; `data` its directory; the
@@ -13901,6 +13901,38 @@ configuration error: a port taken, a directory held.
 **Done when:** on Linux, macOS and Windows a package installs nucleus
 as a service that starts at boot, answers its first query, comes back
 after it is killed and stops cleanly — each checked in CI.
+
+**Outcome (2026-12-13).**  Built as designed above: `modules/service`
+(the SCM through `windows-service`), `nucleus service …`
+(`editions/nucleus/src/service.rs`), the server's `--config`,
+`--service`, `--log-file` and exit 78 (`supervise.rs`, the platform's
+`log_to_file` with one rotation at 64 MiB), the `.deb`'s and `.rpm`'s
+scripts, the formula's `service` block.  `scripts/service-test.sh` runs
+in CI on Linux (the `.deb`, systemd), macOS (launchd) and Windows (the
+SCM): installed, a query, killed and restarted by the manager, upgraded
+in place with its data and logins, a second instance on the next free
+port, a port given and taken refused with nothing changed, stopped
+cleanly (a checkpoint more, no WAL replayed at the next start), removed.
+The `.rpm` in a container without systemd: registered, the way to start
+it said.  Verified first on a temporary `debug/service` branch, four
+runs; what they found:
+- Windows: the database made by the install under the home before its
+  ACL was set kept the installing administrator's ACL — the service's
+  account was refused (`os error 5`).  The home's ACL is set once and
+  what is in it reset to inherit it; `icacls`'s "Failed processing"
+  count is read (it answers 0 when files failed).
+- Windows: a second instance's install wrote over the program the first
+  one runs (refused).  The same program there is left as it is; another
+  one moves the running file aside (Windows allows a rename) and is put
+  in its place.
+- The test asked the service to start while the SCM still had it
+  stopping (`STOP_PENDING`): it now waits for the process to be gone.
+- A container without systemd may lack `/etc/systemd/system`: made.
+Left for §M28 D5, as decided: the installers' dialogs (the MSI's
+properties, the `.pkg`'s choices, a debconf question) — the `.deb` and
+`.rpm` take `NUCLEUS_SERVICE=no` and `NUCLEUS_SERVICE_OPTIONS` until
+then.  Not done: journald's levels on log lines (`<3>`… prefixes) —
+the lines carry no level yet.
 
 ### Perf phase — reads by key (started 2026-11-25)
 
