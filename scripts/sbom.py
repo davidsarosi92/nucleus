@@ -54,10 +54,12 @@ def metadata():
     return json.loads(cargo("metadata", "--format-version", "1", "--locked"))
 
 
-def shipped_ids():
+def shipped_ids(registry):
     """The (name, version) of every crate from a registry compiled into
     what is shipped, on any target (procedural macros and build-only
-    dependencies run at build time and are not shipped)."""
+    dependencies run at build time and are not shipped).  nucleus's own
+    are left out by `registry` (`cargo tree` prints their paths, `/…` or
+    `D:\…`)."""
     args = ["tree", "--locked", "--target", "all", "-e", "normal,no-proc-macro",
             "--prefix", "none", "--format", "{p}"]
     for p in SHIPPED:
@@ -65,8 +67,8 @@ def shipped_ids():
     out = cargo(*args)
     ids = set()
     for line in out.splitlines():
-        m = re.match(r"^(\S+) v(\S+)( \(.*\))?", line.strip())
-        if m and not (m.group(3) or "").startswith(" (/"):
+        m = re.match(r"^(\S+) v(\S+)", line.strip())
+        if m and (m.group(1), m.group(2)) in registry:
             ids.add((m.group(1), m.group(2)))
     return ids
 
@@ -133,7 +135,7 @@ def notice_files(p):
 def cmd_notices(out):
     meta = metadata()
     reg = registry_packages(meta)
-    ids = sorted(shipped_ids())
+    ids = sorted(shipped_ids(reg))
     lines = [
         "# Third-party crates in nucleus's programs and libraries",
         "",
@@ -189,7 +191,7 @@ def cmd_cyclonedx(out, version=None):
     if version is None:
         version = next(p["version"] for p in meta["packages"] if p["name"] == "nucleus-cli")
     comps = []
-    for n, v in sorted(shipped_ids()):
+    for n, v in sorted(shipped_ids(reg)):
         p = reg[(n, v)]
         c = {
             "type": "library",
