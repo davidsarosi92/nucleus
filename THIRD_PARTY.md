@@ -15,7 +15,11 @@ texts are in `LICENSES/`, and CI checks it all (`reuse lint`,
 
 Runtime and build dependencies (Rust crates, driver packages) are not
 listed here: each is fetched with its own licence by its package manager
-(`Cargo.lock`, the drivers' lock files).
+(`Cargo.lock`, the drivers' lock files).  The crates compiled into
+nucleus's programs and libraries travel with them: every package carries
+`THIRD_PARTY_CRATES.md`, their licences' texts and notices, made by
+`scripts/sbom.py notices`; a release carries their bill of materials
+(CycloneDX, `scripts/sbom.py cyclonedx`).
 
 ## Code and data in the tree
 

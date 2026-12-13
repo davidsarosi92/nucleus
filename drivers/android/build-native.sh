@@ -30,6 +30,7 @@ notices="$out/notices/META-INF/nucleus"
 mkdir -p "$notices"
 cp LICENSE COPYRIGHT THIRD_PARTY.md "$notices/"
 cp drivers/android/LICENSE "$notices/LICENSE-MIT"
+python3 scripts/sbom.py notices "$notices/THIRD_PARTY_CRATES.md"
 exports="$out/exports.map"
 printf '{ global: Java_*; local: *; };\n' > "$exports"
 for abi in ${ABIS:-arm64-v8a x86_64}; do

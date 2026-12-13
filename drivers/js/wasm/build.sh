@@ -34,4 +34,5 @@ fi
 # The third-party notices the engine carries (BSD-3 and Unicode: their
 # texts go with every copy), beside its LICENSE in the npm package.
 cp "$root/THIRD_PARTY.md" "$root/COPYRIGHT" "$here/"
+python3 "$root/scripts/sbom.py" notices "$here/THIRD_PARTY_CRATES.md"
 ls -l "$out"

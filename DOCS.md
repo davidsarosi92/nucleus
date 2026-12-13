@@ -1934,7 +1934,7 @@ PLAN.md "Packaging and install": `nucleus-<v>-linux-<arch>.tar.gz` (gnu),
 `…-windows-<arch>.zip`, and for musl targets `nucleus-<v>-d-os-<arch>.tar.gz`
 (`<arch>` `x86_64`, `aarch64`, `i386`).  Every archive has one top directory
 `nucleus-<v>/` with `bin/` (`nucleus` and `ncsql`), `LICENSE`, `COPYRIGHT`,
-`THIRD_PARTY.md`, `AUTHORS`, `README.md`;
+`THIRD_PARTY.md`, `THIRD_PARTY_CRATES.md`, `AUTHORS`, `README.md`;
 the d-os one adds the `.dos-app` manifest from `integrations/d-os/` (linking
 `/bin/nucleus`, `/bin/ncsql`, `/bin/nucleus-settings`).  CI packages every
 tested target, unpacks it and runs `nucleus --version` and `ncsql --help`.  `.github/workflows/
@@ -1944,8 +1944,14 @@ release has been tagged yet.
 
 **Licence notices in every package (§M28).**  What carries the database
 carries its licence's text (`LICENSE`, AGPL-3.0-only), `COPYRIGHT` (with
-its section 7(b) term, which must travel with every copy) and
-`THIRD_PARTY.md`; what carries a driver carries the MIT licence's text.
+its section 7(b) term, which must travel with every copy),
+`THIRD_PARTY.md` and `THIRD_PARTY_CRATES.md` — the licences' texts and
+notices (Apache-2.0's `NOTICE` files among them) of the 51 third-party
+crates compiled into the programs and libraries on any platform, made
+by `scripts/sbom.py notices` from `Cargo.lock` and the crates as cargo
+fetched them (a crate that ships no licence file: its authors and the
+licence's standard text from `LICENSES/`); what carries a driver
+carries the MIT licence's text.
 Where: the archives' top directory; the `.deb`'s
 `/usr/share/doc/nucleus/copyright` (the three in one), the `.rpm`'s
 `/usr/share/licenses/nucleus/`; the image's `/usr/share/doc/nucleus/`;
@@ -1960,6 +1966,22 @@ package's `wasm/` and its `LICENSE`; the Java driver's jar's
 `docker:<image>` — and looks for each notice by its text; CI runs it on
 every package it builds, and the release workflow on every package it
 publishes.
+
+**The bill of materials (§M28).**  `scripts/sbom.py cyclonedx <out>`
+writes a CycloneDX 1.6 SBOM of the crates compiled into what is shipped
+(`nucleus-cli`'s `nucleus` and `ncsql`, `nucleus-embedded`, d-os's
+`nucleus-settings`; `cargo tree --target all -e normal,no-proc-macro`:
+procedural macros and build-only dependencies are not shipped): each
+crate's name, version, package URL, licence expression and the SHA-256
+`Cargo.lock` holds.  The release attaches it
+(`nucleus-<v>.cdx.json`, in `SHA256SUMS`).  `scripts/sbom.py check`
+fails when a crate anywhere in `Cargo.lock` (development ones too) is
+under a licence off the allowed list — MIT, MIT-0, Apache-2.0 (with the
+LLVM exception too), BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0,
+Unicode-DFS-2016, BSL-1.0, the Unlicense, CDLA-Permissive-2.0, CC0-1.0;
+an `OR` needs one of its terms allowed, an `AND` all; CI runs it.  The
+drivers have no runtime dependencies (the JavaScript package's are for
+its build), so nothing of theirs is listed.
 
 **Installing (§M14.17 E1).**  Where `dpkg-deb` / `rpmbuild` are
 installed, the musl targets also give `nucleus_<v>_<amd64|arm64|i386>.deb`

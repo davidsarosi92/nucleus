@@ -69,6 +69,13 @@ jobs:
           merge-multiple: true
       # The sums scripts/install.sh and install.ps1 check, then the
       # Homebrew formula and winget manifests made from them (§M14.17 E1).
+      # The bill of materials (CycloneDX) of what the packages ship, beside
+      # them and in the sums (PLAN.md §M28); every dependency's licence
+      # checked against the allowed list first.
+      - name: Bill of materials
+        run: |
+          python3 scripts/sbom.py check
+          python3 scripts/sbom.py cyclonedx "dist/nucleus-${GITHUB_REF_NAME#v}.cdx.json" "${GITHUB_REF_NAME#v}"
       - name: Sums and manifests
         run: |
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)

@@ -23,7 +23,8 @@
     "wasm/nucleus.wasm",
     "wasm/LICENSE",
     "wasm/COPYRIGHT",
-    "wasm/THIRD_PARTY.md"
+    "wasm/THIRD_PARTY.md",
+    "wasm/THIRD_PARTY_CRATES.md"
   ],
   "engines": {
     "node": ">=20"

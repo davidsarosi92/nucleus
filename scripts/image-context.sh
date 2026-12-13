@@ -27,6 +27,7 @@ for f in "$dist"/nucleus-*-linux-*-musl.tar.gz; do
   mkdir -p "$ctx/$platform" "$ctx/unpacked"
   tar -C "$ctx/unpacked" -xzf "$f"
   mv "$ctx"/unpacked/nucleus-*/bin/* "$ctx/$platform/"
+  cp "$ctx"/unpacked/nucleus-*/THIRD_PARTY_CRATES.md "$ctx/notices/"
   rm -rf "$ctx/unpacked"
   echo "$ctx/$platform: $(ls "$ctx/$platform" | tr '\n' ' ')"
   found=1

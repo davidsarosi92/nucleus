@@ -71,6 +71,13 @@ fi'
 
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+# The third-party crates compiled into the programs: their licences' texts
+# and notices, in every package (PLAN.md §M28; scripts/sbom.py).
+py=
+for c in python3 python; do "$c" -c 'import sys' 2>/dev/null && { py=$c; break; }; done
+[ -n "$py" ] || { echo "package.sh: no Python for scripts/sbom.py" >&2; exit 1; }
+crates=$(mktemp)
+"$py" "$root/scripts/sbom.py" notices "$crates"
 summary="A database: SQL, documents, vectors and text search in one engine"
 for kind in $kinds; do
   stage=$(mktemp -d)
@@ -82,6 +89,7 @@ for kind in $kinds; do
       mkdir -p "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/share/doc/nucleus"
       cp "$bin" "$tdir/$target/release/$shell" "$pkg/usr/bin/"
       cat "$root/COPYRIGHT" "$root/LICENSE" "$root/THIRD_PARTY.md" >"$pkg/usr/share/doc/nucleus/copyright"
+      cp "$crates" "$pkg/usr/share/doc/nucleus/THIRD_PARTY_CRATES.md"
       cat > "$pkg/DEBIAN/control" <<CONTROL
 Package: nucleus
 Version: $version
@@ -105,6 +113,7 @@ CONTROL
       mkdir -p "$stage/files"
       cp "$bin" "$tdir/$target/release/$shell" "$stage/files/"
       cp "$root/LICENSE" "$root/COPYRIGHT" "$root/THIRD_PARTY.md" "$stage/files/"
+      cp "$crates" "$stage/files/THIRD_PARTY_CRATES.md"
       cat > "$stage/nucleus.spec" <<SPEC
 Name: nucleus
 Version: $version
@@ -120,7 +129,7 @@ The nucleus command (server, SQL shell, tools) and ncsql, statically linked.
 %install
 mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/licenses/nucleus
 install -m 755 $stage/files/nucleus $stage/files/ncsql %{buildroot}/usr/bin/
-install -m 644 $stage/files/LICENSE $stage/files/COPYRIGHT $stage/files/THIRD_PARTY.md %{buildroot}/usr/share/licenses/nucleus/
+install -m 644 $stage/files/LICENSE $stage/files/COPYRIGHT $stage/files/THIRD_PARTY.md $stage/files/THIRD_PARTY_CRATES.md %{buildroot}/usr/share/licenses/nucleus/
 $(service_scripts rpm)
 %files
 /usr/bin/nucleus
@@ -128,6 +137,7 @@ $(service_scripts rpm)
 %license /usr/share/licenses/nucleus/LICENSE
 %license /usr/share/licenses/nucleus/COPYRIGHT
 %license /usr/share/licenses/nucleus/THIRD_PARTY.md
+%license /usr/share/licenses/nucleus/THIRD_PARTY_CRATES.md
 SPEC
       rpmbuild -bb --quiet --target "$arch" --define "_topdir $stage/rpm" "$stage/nucleus.spec" >/dev/null
       mv "$stage/rpm/RPMS/$arch/$file" "$out/"
@@ -136,6 +146,7 @@ SPEC
   mkdir -p "$stage/$name/bin"
   cp "$bin" "$tdir/$target/release/$shell" "$stage/$name/bin/"
   cp "$root/LICENSE" "$root/COPYRIGHT" "$root/THIRD_PARTY.md" "$root/AUTHORS" "$root/README.md" "$stage/$name/"
+  cp "$crates" "$stage/$name/THIRD_PARTY_CRATES.md"
   case $kind in
     linux)      file="$name-linux-$arch.tar.gz" ;;
     linux-musl) file="$name-linux-$arch-musl.tar.gz" ;;

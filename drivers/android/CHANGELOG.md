@@ -4,7 +4,8 @@
 
 - The AAR carries the licence notices, `META-INF/nucleus/`: the
   database's (`LICENSE`, AGPL-3.0-only, `COPYRIGHT`, `THIRD_PARTY.md`)
-  and the driver's (`LICENSE-MIT`) — Java resources, so an app built with
+  and the driver's (`LICENSE-MIT`), `THIRD_PARTY_CRATES.md` (the crates
+  compiled into the engine) — Java resources, so an app built with
   it carries them too (nucleus PLAN.md §M28).
 - The size budget is 13 MiB on arm64-v8a (was 12 MiB, 11 MiB before
   sync): the engine, 12,602,352 bytes, passed 12 MiB by 19 KB with

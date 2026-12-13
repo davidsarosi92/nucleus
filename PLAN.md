@@ -20878,6 +20878,25 @@ module and driver versions work with which server.
   annotations — published beside `SHA256SUMS` and signed with it; a CI
   step fails a release whose dependencies carry a licence not on the
   allowed list (`cargo-deny`'s licence check, the drivers' equivalents).
+  ✅ 2026-12-13, as `scripts/sbom.py` (one stdlib script on `cargo
+  metadata` and `cargo tree`, not `cargo-cyclonedx` and `cargo-deny`:
+  no tool to install in CI and on the release runner, and the licence
+  rule and the shipped set in one place): `cyclonedx` (CycloneDX 1.6, the
+  51 crates compiled into `nucleus`, `ncsql`, the embedded library and
+  `nucleus-settings` on any target — procedural macros and build-only
+  dependencies left out —, their package URLs, licences and `Cargo.lock`
+  checksums), attached to the release and in its `SHA256SUMS`; `check`
+  (every crate of `Cargo.lock`, 202, against the allowed list; in CI and
+  before a release).  Found with it: the binary packages did not carry
+  those crates' licence texts and notices, which their licences (MIT,
+  Apache-2.0 with `NOTICE`, ISC, BSD, CDLA) ask of a binary copy —
+  `scripts/sbom.py notices` makes `THIRD_PARTY_CRATES.md` (160 KB,
+  identical texts once), now in every package beside `THIRD_PARTY.md`
+  and checked by `package-notices.py`.  Five crates ship no licence file
+  (`objc2`, `objc2-encode`, `block2`, `dispatch2`, `r-efi`): their
+  authors and the standard text from `LICENSES/`.  The drivers have no
+  runtime dependencies, so no driver lock file is read.  Left: the
+  signature over `SHA256SUMS` (with the maintainer's keys, D3).
 - **D2 — drivers in their own repositories.**  Each language's driver
   in a repository of its own (what each registry's tooling and each
   language's users expect), mirrored from this one so its tests keep

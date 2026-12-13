@@ -19,7 +19,9 @@ import hashlib
 import os
 import platform
 import re
+import subprocess
 import sys
+import tempfile
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -91,6 +93,13 @@ def main():
     for name in ("COPYING", "COPYRIGHT", "THIRD_PARTY.md"):
         src = "LICENSE" if name == "COPYING" else name
         files[f"{info}/{name}"] = open(os.path.join(HERE, "..", "..", src), "rb").read()
+    # The third-party crates compiled into the library: their licences'
+    # texts and notices (scripts/sbom.py, PLAN.md §M28).
+    with tempfile.TemporaryDirectory() as tmp:
+        crates = os.path.join(tmp, "THIRD_PARTY_CRATES.md")
+        subprocess.run([sys.executable, os.path.join(HERE, "..", "..", "scripts", "sbom.py"),
+                        "notices", crates], check=True, timeout=600)
+        files[f"{info}/THIRD_PARTY_CRATES.md"] = open(crates, "rb").read()
     record = [record_line(n, d) for n, d in files.items()] + [f"{info}/RECORD,,"]
     files[f"{info}/RECORD"] = ("\n".join(record) + "\n").encode()
 

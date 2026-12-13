@@ -37,6 +37,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: python3 scripts/provenance.py check
+      # Every dependency in Cargo.lock under a licence on the allowed list,
+      # and the bill of materials of what is shipped made (PLAN.md §M28).
+      - name: Dependencies' licences and the bill of materials
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          python3 scripts/sbom.py check
+          python3 scripts/sbom.py cyclonedx "$RUNNER_TEMP/sbom.cdx.json"
+          python3 scripts/sbom.py notices "$RUNNER_TEMP/THIRD_PARTY_CRATES.md"
       - name: reuse lint
         run: |
           python3 -m venv /tmp/reuse

@@ -3,7 +3,8 @@
 ## Unreleased
 
 - The XCFramework carries the database's licence notices (`LICENSE`,
-  AGPL-3.0-only, `COPYRIGHT`, `THIRD_PARTY.md`) in its top directory
+  AGPL-3.0-only, `COPYRIGHT`, `THIRD_PARTY.md`, `THIRD_PARTY_CRATES.md`)
+  in its top directory
   (nucleus PLAN.md §M28).
 - The size budget is 12 MiB on arm64 (was 11 MiB), as Android's: an app's
   engine, 11,922,736 bytes, passed 11 MiB by 388 KB with nucleus's time

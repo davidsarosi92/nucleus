@@ -13,7 +13,8 @@ exported) — and its files are searched by their text, not their names
 (the .deb puts all three in one `copyright`):
 
 - database (the AGPL-3.0-only code inside): the AGPL's text, COPYRIGHT
-  (its section 7(b) term must travel with every copy) and THIRD_PARTY.md;
+  (its section 7(b) term must travel with every copy), THIRD_PARTY.md and
+  THIRD_PARTY_CRATES.md (the licences of the crates compiled in);
 - driver (MIT code alone): the MIT licence's text;
 - both: all of these (a driver with the database inside: the wheel, the
   npm package, the AAR).
@@ -33,6 +34,7 @@ MARKS = {
     "the AGPL's text (LICENSE)": b"GNU AFFERO GENERAL PUBLIC LICENSE",
     "COPYRIGHT (its section 7(b) term)": b"Additional term (GNU AGPL version 3, section 7(b))",
     "THIRD_PARTY.md": b"# Third-party material",
+    "THIRD_PARTY_CRATES.md (scripts/sbom.py)": b"# Third-party crates in nucleus's programs and libraries",
     # (In two pieces: this file is not a copy of the licence.)
     "the MIT licence's text": b"Permission is hereby " + b"granted, free of charge",
 }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The wheel carries `THIRD_PARTY_CRATES.md` in its `.dist-info`: the
+  licences of the crates compiled into the embedded library (nucleus
+  PLAN.md §M28).
 - Clients of a cluster (nucleus PLAN.md §M17.5 R5d, protocol version
   12): several servers in the URL (`nucleus://u:p@a:1,b:2/db`,
   `?target=`, `load_balance=random`, `failover_timeout=`) or `hosts=`,

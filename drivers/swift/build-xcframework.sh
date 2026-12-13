@@ -69,6 +69,7 @@ xcodebuild -create-xcframework \
 # The licence notices of the database inside (PLAN.md §M28): AGPL-3.0-only,
 # its COPYRIGHT and the third-party notices.
 cp LICENSE COPYRIGHT THIRD_PARTY.md "$xc/"
+python3 scripts/sbom.py notices "$xc/THIRD_PARTY_CRATES.md"
 du -sh "$xc"/*/libnucleus_embedded.a
 # The size budget (PLAN.md §M14.23 step 3): what the engine adds to an
 # iOS app — a program using its C API, linked as an app is (dead code
