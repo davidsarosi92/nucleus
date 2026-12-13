@@ -23,6 +23,13 @@ bin=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/bin | head -1)
 api=26 # the library's minSdk
 out=target/android
 mkdir -p "$out"
+# The licence notices the library carries (PLAN.md §M28): the database
+# inside (AGPL-3.0-only, its COPYRIGHT and third-party notices) and the
+# driver (MIT) — Java resources, in the AAR's classes.jar and so in an app.
+notices="$out/notices/META-INF/nucleus"
+mkdir -p "$notices"
+cp LICENSE COPYRIGHT THIRD_PARTY.md "$notices/"
+cp drivers/android/LICENSE "$notices/LICENSE-MIT"
 exports="$out/exports.map"
 printf '{ global: Java_*; local: *; };\n' > "$exports"
 for abi in ${ABIS:-arm64-v8a x86_64}; do

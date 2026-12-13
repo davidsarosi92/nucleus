@@ -22,6 +22,7 @@ __pycache__/
 /drivers/js/native/*/
 /drivers/js/wasm/*.wasm
 /drivers/js/wasm/THIRD_PARTY.md
+/drivers/js/wasm/COPYRIGHT
 # The mobile editions' builds (PLAN.md §M14.23 step 3).
 /drivers/swift/NucleusEmbedded.xcframework/
 /drivers/swift/.build/

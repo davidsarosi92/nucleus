@@ -24,6 +24,8 @@ android {
             // The Java driver, as it is.
             java.srcDir("../../java/src/main/java")
             jniLibs.srcDir("../../../target/android/jniLibs")
+            // The licence notices (build-native.sh puts them there).
+            resources.srcDir("../../../target/android/notices")
         }
         getByName("androidTest") {
             // The Java driver's conformance cases, run on the database inside.

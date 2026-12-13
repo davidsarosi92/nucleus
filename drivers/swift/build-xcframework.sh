@@ -66,6 +66,9 @@ xcodebuild -create-xcframework \
   -library "$out/apple/ios-simulator/libnucleus_embedded.a" -headers "$headers" \
   -library "$out/apple/macos/libnucleus_embedded.a" -headers "$headers" \
   -output "$xc"
+# The licence notices of the database inside (PLAN.md §M28): AGPL-3.0-only,
+# its COPYRIGHT and the third-party notices.
+cp LICENSE COPYRIGHT THIRD_PARTY.md "$xc/"
 du -sh "$xc"/*/libnucleus_embedded.a
 # The size budget (PLAN.md §M14.23 step 3): what the engine adds to an
 # iOS app — a program using its C API, linked as an app is (dead code

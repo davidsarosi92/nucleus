@@ -20855,6 +20855,19 @@ module and driver versions work with which server.
   BSD-3 and Unicode's notices) with only the drivers' MIT `LICENSE` —
   each to carry `COPYRIGHT` and `THIRD_PARTY.md` too, checked by a test
   that opens every built package and looks for them.
+  ✅ 2026-12-13.  Found missing besides those two: the container image
+  (nothing), the npm package (`COPYRIGHT` — the section 7(b) term must
+  travel with every copy), the Java driver's jar (the MIT text).  Each
+  now carries them (DOCS §6.3 says where);
+  `scripts/package-notices.py database|driver|both <package>…` opens a
+  package of any kind built here (directory, tar, zip, wheel, jar, AAR
+  with its `classes.jar`, `.deb`, `.rpm`, `docker:<image>`) and finds
+  each notice by its text; CI runs it on every package it builds (the
+  wheel, the npm package and the jar now built in the drivers job for
+  it), `release.yml` on every package it publishes.  Left for D3: the
+  crates for crates.io carry only the files in their own directory, so
+  the AGPL crates' `LICENSE` and `COPYRIGHT` go in at D3 (`include` or a
+  copy per crate) — no crate is published before.
 - **A bill of materials with every release** (the owner's word,
   2026-12-08, beside the provenance work in `PROVENANCE.md`).  Each
   release's archives, packages and image carry an SBOM — CycloneDX or

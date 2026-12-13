@@ -48,6 +48,11 @@ jobs:
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Cargo.toml says $v, tag is $GITHUB_REF_NAME"; exit 1; }
       - run: scripts/package.sh ${{ matrix.target }} dist
+      # The licence notices in each package (PLAN.md §M28).
+      - name: Licence notices
+        run: |
+          case "${{ matrix.target }}" in *-windows-*) py=python ;; *) py=python3 ;; esac
+          "$py" scripts/package-notices.py database dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The jar carries the MIT licence's text, `META-INF/LICENSE` (nucleus
+  PLAN.md §M28).
 - Clients of a cluster (nucleus PLAN.md §M17.5 R5c, protocol version
   12): `Config.hosts(...)`, `target(...)`, `loadBalance(...)`,
   `failoverTimeoutMillis(...)`; `role()`, `serverHost()`,

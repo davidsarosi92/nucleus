@@ -235,6 +235,16 @@ jobs:
             echo "::error title=driver tests failed::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' failures.txt)"
             exit 1
           fi
+      # The drivers' packages built and opened: the licence notices each
+      # carries (PLAN.md §M28) — the wheel and the npm package carry the
+      # database inside, the jar the Java driver alone.
+      - name: The drivers' packages and their licence notices
+        run: |
+          python3 drivers/python/build_wheel.py target/release/libnucleus_embedded.so --out dist-drivers
+          (cd drivers/js && npm pack --silent --pack-destination ../../dist-drivers)
+          (cd drivers/java && mvn -q -B package -Dmaven.test.skip=true)
+          python3 scripts/package-notices.py both dist-drivers/*.whl dist-drivers/*.tgz
+          python3 scripts/package-notices.py driver drivers/java/target/nucleus-client-*.jar
       # Each driver against a primary and two replicas, the primary killed
       # (PLAN.md §M17.5 R5).
       - name: Cluster tests
@@ -273,6 +283,7 @@ jobs:
             fi
           }
           run env ARCHS=arm64 drivers/swift/build-xcframework.sh
+          run python3 scripts/package-notices.py database drivers/swift/NucleusEmbedded.xcframework
           run swift test --package-path drivers/swift
           device=$(xcrun simctl list devices available | sed -n 's/^ *iPhone[^(]*(\([0-9A-F-]*\)).*/\1/p' | head -1)
           cd drivers/swift
@@ -313,11 +324,14 @@ jobs:
         run: |
           cd drivers/android
           for i in 1 2 3; do
-            ./gradlew --no-daemon :nucleus:assembleDebug :nucleus:assembleDebugAndroidTest :notes:assembleDebug && exit 0
+            ./gradlew --no-daemon :nucleus:assembleDebug :nucleus:assembleDebugAndroidTest :notes:assembleDebug && break
+            [ "$i" = 3 ] && exit 1
             echo "attempt $i failed; again in 30 s"
             sleep 30
           done
-          exit 1
+          # The licence notices in the AAR (PLAN.md §M28).
+          cd ../..
+          python3 scripts/package-notices.py both drivers/android/nucleus/build/outputs/aar/nucleus-debug.aar
       - name: The engine's suites for the emulator (built, run below)
         run: |
           echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang" >> "$GITHUB_ENV"
@@ -539,6 +553,9 @@ jobs:
         if: matrix.test
         run: |
           scripts/package.sh ${{ matrix.target }} dist
+          # The licence notices in each (PLAN.md §M28).
+          case "${{ matrix.target }}" in *-windows-*) py=python ;; *) py=python3 ;; esac
+          "$py" scripts/package-notices.py database dist/*
           for f in dist/*; do
             # The .deb and the .rpm: installed in the next step.
             case $f in *.deb|*.rpm) continue ;; esac
@@ -585,6 +602,7 @@ jobs:
                 sh -c "dnf install -y -q /dist/nucleus-*.rpm && nucleus sql :memory: -c \"$first\"" | grep -q installed
               scripts/image-context.sh dist ctx
               docker build -f packaging/Dockerfile -t nucleus:ci ctx
+              python3 scripts/package-notices.py database docker:nucleus:ci
               docker run --rm nucleus:ci sql :memory: -c "$first" | grep -q installed
               docker run -d --name nucleus-ci -e NUCLEUS_PASSWORD=ci -p 127.0.0.1:20035:20035 nucleus:ci
               for i in $(seq 50); do docker logs nucleus-ci 2>&1 | grep -q '^connect' && break; sleep 0.2; done

@@ -1933,13 +1933,33 @@ PLAN.md "Packaging and install": `nucleus-<v>-linux-<arch>.tar.gz` (gnu),
 `…-linux-<arch>-musl.tar.gz`, `…-macos-<arch>.tar.gz`,
 `…-windows-<arch>.zip`, and for musl targets `nucleus-<v>-d-os-<arch>.tar.gz`
 (`<arch>` `x86_64`, `aarch64`, `i386`).  Every archive has one top directory
-`nucleus-<v>/` with `bin/` (`nucleus` and `ncsql`), `LICENSE`, `README.md`;
+`nucleus-<v>/` with `bin/` (`nucleus` and `ncsql`), `LICENSE`, `COPYRIGHT`,
+`THIRD_PARTY.md`, `AUTHORS`, `README.md`;
 the d-os one adds the `.dos-app` manifest from `integrations/d-os/` (linking
 `/bin/nucleus`, `/bin/ncsql`, `/bin/nucleus-settings`).  CI packages every
 tested target, unpacks it and runs `nucleus --version` and `ncsql --help`.  `.github/workflows/
 release.yml` does the same for every target on a `v<version>` tag (the tag
 must match `Cargo.toml`) and attaches the archives to a GitHub release.  No
 release has been tagged yet.
+
+**Licence notices in every package (§M28).**  What carries the database
+carries its licence's text (`LICENSE`, AGPL-3.0-only), `COPYRIGHT` (with
+its section 7(b) term, which must travel with every copy) and
+`THIRD_PARTY.md`; what carries a driver carries the MIT licence's text.
+Where: the archives' top directory; the `.deb`'s
+`/usr/share/doc/nucleus/copyright` (the three in one), the `.rpm`'s
+`/usr/share/licenses/nucleus/`; the image's `/usr/share/doc/nucleus/`;
+the XCFramework's top directory; the AAR's `META-INF/nucleus/` (Java
+resources, so an app built with it carries them too; the driver's MIT
+text as `LICENSE-MIT`); the wheel's `.dist-info/` (`COPYING`,
+`COPYRIGHT`, `THIRD_PARTY.md`, the driver's `LICENSE`); the npm
+package's `wasm/` and its `LICENSE`; the Java driver's jar's
+`META-INF/LICENSE`.  `scripts/package-notices.py database|driver|both
+<package>…` opens a package — a directory, `.tar.gz`, `.tgz`, `.zip`,
+`.whl`, `.jar`, `.aar` (its `classes.jar` too), `.deb`, `.rpm`, or
+`docker:<image>` — and looks for each notice by its text; CI runs it on
+every package it builds, and the release workflow on every package it
+publishes.
 
 **Installing (§M14.17 E1).**  Where `dpkg-deb` / `rpmbuild` are
 installed, the musl targets also give `nucleus_<v>_<amd64|arm64|i386>.deb`

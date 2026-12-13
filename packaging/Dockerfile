@@ -13,6 +13,8 @@ FROM gcr.io/distroless/static-debian12:nonroot
 ARG TARGETPLATFORM
 # nucleus alone: ncsql is `nucleus sql`.
 COPY --chmod=755 ${TARGETPLATFORM}/nucleus /usr/local/bin/
+# Its licence (AGPL-3.0-only), COPYRIGHT and the third-party notices.
+COPY notices/ /usr/share/doc/nucleus/
 # The database's directory, the image's user's (a volume mounted there
 # starts with that owner).
 COPY --chown=65532:65532 data/ /data/

@@ -12,7 +12,10 @@ set -euo pipefail
 dist=${1:?usage: scripts/image-context.sh <dist> <ctx>}
 ctx=${2:?usage: scripts/image-context.sh <dist> <ctx>}
 rm -rf "$ctx"
-mkdir -p "$ctx/data"
+mkdir -p "$ctx/data" "$ctx/notices"
+# The licence notices the image carries (PLAN.md §M28).
+root=$(cd "$(dirname "$0")/.." && pwd)
+cp "$root/LICENSE" "$root/COPYRIGHT" "$root/THIRD_PARTY.md" "$ctx/notices/"
 found=0
 for f in "$dist"/nucleus-*-linux-*-musl.tar.gz; do
   [ -e "$f" ] || continue

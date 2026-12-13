@@ -22,6 +22,7 @@
     "src",
     "wasm/nucleus.wasm",
     "wasm/LICENSE",
+    "wasm/COPYRIGHT",
     "wasm/THIRD_PARTY.md"
   ],
   "engines": {
