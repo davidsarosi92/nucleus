@@ -258,7 +258,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch -q --depth=1 origin 'refs/tags/v*:refs/tags/v*'
+          # (A refspec matching no tag fails, so only when there is one.)
+          if [ -n "$(git ls-remote --tags origin 'v*')" ]; then
+            git fetch -q --depth=1 origin 'refs/tags/v*:refs/tags/v*'
+          fi
           tag=$(python3 scripts/compat.py oldest-server)
           here=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ -z "$tag" ] || [ "$tag" = "$here" ]; then
