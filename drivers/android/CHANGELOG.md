@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The library's own version, `version` in `gradle.properties` (0.1.0;
+  nucleus PLAN.md §M28 D1, `docs/compatibility.md`).
 - The AAR carries the licence notices, `META-INF/nucleus/`: the
   database's (`LICENSE`, AGPL-3.0-only, `COPYRIGHT`, `THIRD_PARTY.md`)
   and the driver's (`LICENSE-MIT`), `THIRD_PARTY_CRATES.md` (the crates

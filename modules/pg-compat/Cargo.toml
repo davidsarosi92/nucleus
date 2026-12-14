@@ -7,6 +7,11 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
 readme = "README.md"
 
+# The extension API this module is written for (nucleus_sql::ext::API_VERSION;
+# PLAN.md §M28 D1, docs/compatibility.md).
+[package.metadata.nucleus]
+extension-api = 1
+
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]

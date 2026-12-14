@@ -84,7 +84,11 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 fn version() {
     let (ok, out) = nucleus(&["--version"], "");
     assert!(
-        ok && out.starts_with("nucleus ") && out.contains("Original author: Dávid Sárosi."),
+        ok && out.starts_with("nucleus ")
+            && out.contains("Original author: Dávid Sárosi.")
+            // The versions docs/compatibility.md matches against (§M28 D1).
+            && out.contains(&format!("protocol 1–{}", nucleus_wire::VERSION))
+            && out.contains("extension API "),
         "{out}"
     );
 }

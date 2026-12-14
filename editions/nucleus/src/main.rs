@@ -372,13 +372,22 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
             // The Appropriate Legal Notices (AGPL-3.0 section 0; COPYRIGHT).
+            // Then the versions docs/compatibility.md matches against
+            // (PLAN.md §M28 D1).
             println!(
                 "nucleus {}\n\
+                 protocol {}–{}, store format {} (reads {}–{}), extension API {}\n\
                  Copyright (C) 2026 Dávid Sárosi. Original author: Dávid Sárosi.\n\
                  License AGPL-3.0-only <https://www.gnu.org/licenses/agpl-3.0.html>.\n\
                  This is free software: you are free to change and redistribute it.\n\
                  There is NO WARRANTY, to the extent permitted by law.",
-                env!("CARGO_PKG_VERSION")
+                env!("CARGO_PKG_VERSION"),
+                nucleus_wire::MIN_VERSION,
+                nucleus_wire::VERSION,
+                nucleus_storage::pager::FORMAT_VERSION,
+                nucleus_storage::pager::OLDEST_FORMAT_VERSION,
+                nucleus_storage::pager::FORMAT_VERSION,
+                nucleus_sql::ext::API_VERSION,
             );
             Ok(())
         }

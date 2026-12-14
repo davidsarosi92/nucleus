@@ -785,6 +785,7 @@ dependencies = [
  "nucleus-service",
  "nucleus-signals",
  "nucleus-sql",
+ "nucleus-storage",
  "nucleus-tls",
  "nucleus-vault-transit",
  "nucleus-web",

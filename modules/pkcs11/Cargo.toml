@@ -8,6 +8,11 @@ repository = "https://github.com/davidsarosi92/nucleus"
 readme = "README.md"
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
 
+# The extension API this module is written for (nucleus_sql::ext::API_VERSION;
+# PLAN.md §M28 D1, docs/compatibility.md).
+[package.metadata.nucleus]
+extension-api = 1
+
 [dependencies]
 # PKCS#11's C interface behind a safe API (the module's library loaded at
 # run time): the unsafe code is cryptoki's, not ours.

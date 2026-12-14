@@ -8,6 +8,11 @@ repository = "https://github.com/davidsarosi92/nucleus"
 readme = "README.md"
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
 
+# The extension API this module is written for (nucleus_sql::ext::API_VERSION;
+# PLAN.md §M28 D1, docs/compatibility.md).
+[package.metadata.nucleus]
+extension-api = 1
+
 [dependencies]
 nucleus-aws = { version = "0.1.0", path = "../aws" }
 nucleus-http = { version = "0.1.0", path = "../http" }

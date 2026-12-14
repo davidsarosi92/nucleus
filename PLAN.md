@@ -20847,6 +20847,38 @@ module and driver versions work with which server.
   each driver's tests against the oldest and the newest server it
   claims, and published in DOCS and with each release.  Semantic
   versioning's rules for each, a changelog per component.
+  ✅ 2026-12-14, as `scripts/compat.py` (DOCS §6.3): it reads each
+  part's version from its manifest — the server's from `Cargo.toml`,
+  each module's from its own with `[package.metadata.nucleus]
+  extension-api` (new), each driver's from its `package.json`,
+  `pyproject.toml`, `pom.xml`, `gradle.properties` (Android's version is
+  new there), `nucleus.h`, `nucleus.hpp`, `Connection.swift` — and the
+  protocol, store, extension API and 31 format versions from the
+  constants the code checks; `FORMATS` names where each format's is
+  read, and `check` fails on a version constant in neither it nor
+  `NOT_FORMATS` (50-odd `*VERSION*` constants: a key tag, protocol
+  thresholds and re-exports among them, so no name pattern alone would
+  do).  `docs/compatibility.md` is generated and checked current in CI;
+  `release <tag>` is `release.yml`'s first job — each part changed since
+  the release before raised as far as its changes need (semver, 0.y.z as
+  Cargo reads it) and its changelog naming the version with nothing left
+  under `Unreleased` — and writes the release notes' part on versions
+  and formats; `matrix` attaches `compatibility.md` / `.json` (every
+  release × every driver version: the protocol they agree on) to each
+  release; CI's drivers job runs the network drivers against the
+  oldest server release they still work with (`oldest-server`) besides
+  this build.  Tried on a copy of the repository with a tag on the
+  commit before protocol 16: a release with the server at 0.2.0 and the
+  others raised passed and listed protocol 15 → 16, tables 34 → 36,
+  statistics 2 → 3, query fragments new; with the oldest protocol raised
+  and the server at 0.1.1 it was refused (a breaking change).  The
+  server's `CHANGELOG.md` is new (the modules and drivers had theirs);
+  `nucleus --version` prints the protocol range, store format and
+  extension API.  Found: the drivers' changelogs name a `0.1.0 —
+  2026-10-18` that was never released — at the first release those
+  entries and `Unreleased` become its, which `release` enforces (nothing
+  left under `Unreleased`).  The download of an older release in the
+  drivers job runs only once a release exists: not yet exercised.
 - **Licence notices in every package** (found 2026-11-23, with
   `THIRD_PARTY.md`).  The archives, `.deb`, `.rpm`, the Python wheel and
   the npm package carry `COPYRIGHT` (or the AGPL text) and

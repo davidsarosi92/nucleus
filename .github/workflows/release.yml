@@ -17,8 +17,22 @@ defaults:
     shell: bash
 
 jobs:
+  # Before anything is built: each part changed since the last release has
+  # raised its version enough and its changelog names it (PLAN.md §M28 D1,
+  # docs/compatibility.md).
+  versions:
+    name: versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/compat.py check
+      - run: python3 scripts/compat.py release "$GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+
   package:
     name: ${{ matrix.target }}
+    needs: versions
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -63,6 +77,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -76,6 +92,12 @@ jobs:
         run: |
           python3 scripts/sbom.py check
           python3 scripts/sbom.py cyclonedx "dist/nucleus-${GITHUB_REF_NAME#v}.cdx.json" "${GITHUB_REF_NAME#v}"
+      # What works with what, every release so far, beside the packages and
+      # in the sums; the notes' part on versions and formats (§M28 D1).
+      - name: Compatibility
+        run: |
+          python3 scripts/compat.py matrix dist/compatibility.md dist/compatibility.json
+          python3 scripts/compat.py release "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
       - name: Sums and manifests
         run: |
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
@@ -85,7 +107,7 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "nucleus $GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "nucleus $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
 
   # The container image, amd64 and arm64, from the static binaries
   # (packaging/Dockerfile): ghcr.io/<owner>/nucleus:<version> and :latest.

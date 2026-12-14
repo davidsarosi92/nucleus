@@ -1983,6 +1983,52 @@ an `OR` needs one of its terms allowed, an `AND` all; CI runs it.  The
 drivers have no runtime dependencies (the JavaScript package's are for
 its build), so nothing of theirs is listed.
 
+**Versions and what works with what (§M28 D1).**  The server, the CLI,
+the Rust crates and the embedded library share one version (`Cargo.toml`,
+D15); each module has its own (`modules/*/Cargo.toml`, with the
+extension API it is written for in `[package.metadata.nucleus]
+extension-api`), and so does each driver (its own manifest:
+`package.json`, `pyproject.toml`, `pom.xml`, `gradle.properties`,
+`nucleus.h`, `nucleus.hpp`, `Connection.swift`), speaking a protocol
+version of its own (C++ and Swift the C driver's, Android the Java one's).
+Each has a changelog (`CHANGELOG.md` for the server, beside each module
+and driver).  `scripts/compat.py` reads all of them, and the constants the
+code checks — the protocol's range (`nucleus_wire::MIN_VERSION` to
+`VERSION`), the store's (`OLDEST_FORMAT_VERSION` to `FORMAT_VERSION`), the
+extension API's, and the version of each of 31 formats a database, its
+WAL or a cluster's nodes keep (`FORMATS` names where each is read; `check`
+fails on a version constant in neither it nor `NOT_FORMATS`, so a new
+format is not left out):
+
+- `docs/compatibility.md` — this tree's versions; `docs --check` in CI
+  fails when it is not what the manifests give;
+- `check` (CI) — every module on the server's extension API, every
+  driver's protocol inside the server's range, every version semantic,
+  every changelog with a heading for its version or `Unreleased`;
+- `release <tag>` — `release.yml`'s first job, before anything is built:
+  against the release before, the server's version raised as far as its
+  changes need (breaking when a protocol version or a store format stops
+  being read, or the extension API changes; a minor at least for a new
+  protocol version or a new format, which an older release does not
+  read), each module and driver changed since raised too (a module
+  breaking on another extension API, a driver a minor for a new protocol
+  version), and each of their changelogs with its version's heading and
+  nothing left under `Unreleased`; it writes the release notes' part on
+  versions and formats (what changed, from what to what);
+- `matrix <md> <json>` — every release tag's versions and, per driver
+  version, the protocol it agrees on with each server release (the lower
+  of the two, if the server still speaks it): `compatibility.md` and
+  `compatibility.json`, attached to each release and in its sums;
+- `oldest-server` — the first release every network driver still works
+  with: CI's drivers job runs the network drivers' tests against that
+  release's server as well as this build's (none released yet: this
+  build is both).
+
+Versions are semantic, read as Cargo reads 0.y.z (y the breaking digit);
+the rules are at the end of `docs/compatibility.md`.  `nucleus --version`
+prints the protocol range, the store format and the extension API beside
+the version.
+
 **Installing (§M14.17 E1).**  Where `dpkg-deb` / `rpmbuild` are
 installed, the musl targets also give `nucleus_<v>_<amd64|arm64|i386>.deb`
 and `nucleus-<v>-1.<arch>.rpm`: the static binaries in `/usr/bin`, any

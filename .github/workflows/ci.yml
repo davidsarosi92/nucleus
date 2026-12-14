@@ -45,6 +45,13 @@ jobs:
           python3 scripts/sbom.py check
           python3 scripts/sbom.py cyclonedx "$RUNNER_TEMP/sbom.cdx.json"
           python3 scripts/sbom.py notices "$RUNNER_TEMP/THIRD_PARTY_CRATES.md"
+      # The versions of the server, the modules and the drivers agreeing,
+      # each format's version accounted for, docs/compatibility.md current
+      # (PLAN.md §M28 D1).
+      - name: Versions and the compatibility matrix
+        run: |
+          python3 scripts/compat.py check
+          python3 scripts/compat.py docs --check docs/compatibility.md
       - name: reuse lint
         run: |
           python3 -m venv /tmp/reuse
@@ -243,6 +250,27 @@ jobs:
             echo "::error title=driver tests failed::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' failures.txt)"
             exit 1
           fi
+      # The newest server the drivers claim is this build (above); the
+      # oldest, the first release whose protocol each still speaks, from
+      # its release (PLAN.md §M28 D1) — the network drivers, the embedded
+      # ones carrying their own engine.
+      - name: Drivers against the oldest server they claim
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch -q --depth=1 origin 'refs/tags/v*:refs/tags/v*'
+          tag=$(python3 scripts/compat.py oldest-server)
+          here=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ -z "$tag" ] || [ "$tag" = "$here" ]; then
+            echo "the oldest server the drivers claim is this build's version ($here; no earlier release): tested above"
+            exit 0
+          fi
+          old=$(mktemp -d)
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "nucleus-${tag#v}-linux-x86_64.tar.gz" --dir "$old"
+          tar -xzf "$old"/*.tar.gz -C "$old"
+          bin=$(find "$old" -type f -path '*/bin/nucleus' | head -1)
+          echo "drivers against $tag ($bin)"
+          scripts/driver-tests.sh "$bin" rust python js java c cpp
       # The drivers' packages built and opened: the licence notices each
       # carries (PLAN.md §M28) — the wheel and the npm package carry the
       # database inside, the jar the Java driver alone.

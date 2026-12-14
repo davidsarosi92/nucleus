@@ -7,6 +7,11 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
 readme = "README.md"
 
+# The extension API this module is written for (nucleus_sql::ext::API_VERSION;
+# PLAN.md §M28 D1, docs/compatibility.md).
+[package.metadata.nucleus]
+extension-api = 1
+
 # The protocol: the database is behind a trait (`Database`), which the
 # edition implements for a local directory and for a server.  With `http`,
 # MCP's Streamable HTTP transport as a service of the `web` front end, the
