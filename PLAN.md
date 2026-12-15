@@ -254,7 +254,7 @@ are marked ✅.
 | D30 | How queries run on the cluster (§M22) | **Range fragments — scan, filter, projection, partial aggregation, top-N, limit — run by each range's leader inside its scan command at the transaction's timestamp, the whole span marked read; a versioned wire form of the pushable expressions, carried by the range layer as bytes and evaluated by the server's registered evaluator; gateway-centric execution first (every range of a span at once, partial results merged); joins by lookups batched per range and runtime filters pushed into fragments; the catalog cached on the gateway behind one version read a statement; flows between nodes (hash repartitioning) only if measurement shows the gateway as the bottleneck** (2026-12-09, proposed with §M22's study) | rows carried to the gateway and evaluated there (now: 226–906× one server on the bench); a dataflow runtime across nodes from the start (CockroachDB's DistSQL, MPP exchanges): its cost before the measurement that would justify it; SQL inside the range layer: `nucleus_raft` stays free of it |
 | D31 | How the cluster heals and balances itself, and how it is tested (§M23) | **Raft's leadership transfer (TimeoutNow); the driver balancing replicas and leaderships by count toward the mean (a band, a cap of moves per node), splitting ranges by size and by load (a key sampled from requests), moving leaderships off nodes scored slow; Jepsen-style tests on real processes — partitions, kills, pauses, clock skew — checked by Elle, a bank's sum and linearizability** (2026-12-10, proposed with §M23's study) | Rebalancing by load alone (CockroachDB's store rebalancer): needs the counts' balance first and load measures nucleus does not report yet; an external chaos framework (Chaos Mesh, Jepsen's Clojure harness) for §M23: Kubernetes or Clojure in the loop — Jepsen's own analysis is §M23.5 |
 | D32 | Time series, graphs and wide-column (§M17) | **Time series as functions and table forms over the column storage — TimescaleDB's names (`time_bucket`, `time_bucket_gapfill`, `locf`, `interpolate`, `first` / `last`, continuous aggregates), DuckDB's `ASOF JOIN`, partitions made as time goes on and dropped by retention, ALP for doubles; graph algorithms as table functions over a property graph, on a CSR built per call (DuckPGQ's way); PGQ's path modes and searches; wide-column as a table keyed by (partition, clustering)** (2026-12-11, proposed with §M17's study) | A time-series store of its own (InfluxDB TSM, Prometheus blocks): the column storage and partitions are one; a disk CSR (Kùzu): measured first; Cypher / GQL: SQL/PGQ is the standard; Gorilla / Chimp: ALP smaller and vectorizes; a CQL module: compatibility, not asked for |
-| D33 | Upgrading in place (§M29; study 2026-12-15, steps waiting) | **Each database keeps the release that last opened it and its active version; every new format, command and message behind a gate, read one release before it is written (wire, persisted, external gates); an automatic backup before an upgrade, on by default and configurable (the owner's word); catalog rewritten at once, data lazily; finalization raises the active version (cluster: pushed to every node and acknowledged); an unreadable Raft entry stops its replica; nodes one release apart; each release's corpus opened by every later build** | rewrite everything at open (hours of downtime on a large database); write new formats at once (no downgrade window: today's behaviour); FoundationDB's all-at-once restart (downtime); no backup (Realm's unrecoverable failed upgrades) |
+| D33 | Upgrading in place (§M29; study 2026-12-15, steps agreed the same day) | **Each database keeps the release that last opened it and its active version; every new format, command and message behind a gate, read one release before it is written (wire, persisted, external gates); an automatic backup before an upgrade, on by default and configurable (the owner's word); catalog rewritten at once, data lazily; finalization raises the active version (cluster: pushed to every node and acknowledged); an unreadable Raft entry stops its replica; nodes one release apart; each release's corpus opened by every later build** | rewrite everything at open (hours of downtime on a large database); write new formats at once (no downgrade window: today's behaviour); FoundationDB's all-at-once restart (downtime); no backup (Realm's unrecoverable failed upgrades) |
 
 ---
 
@@ -328,7 +328,7 @@ are marked ✅.
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⬜ |
-| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; steps U1–U7 proposed, waiting for the owner |
+| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates) |
 
 ---
 
@@ -21193,6 +21193,25 @@ design documents and papers read, no other project's source.
     - **U1 — versions and gates.**  The persisted pair (1), gates by kind
       (2), the refusal naming the release, read-only opening; `compat.py`
       checking every raised format names its gate.
+      ✅ 2026-12-15 (DOCS §6.3).  `nucleus_storage::compat`: the level (an
+      integer: the newest formats a database may be written in — simpler
+      to compare and gate than a release, mapped to releases by
+      `compat.py`), the release that raised it and the last that opened
+      it, in the header's meta slots 4–6 (older builds ignore them; a file
+      from before reads as level 1); `Store::open` refuses a newer level
+      before replaying anything, naming the release; `Gate` with its kind
+      and formats, `GATES` empty (level 1 = the first release's formats).
+      `compat.py` reads them: a raised format without a gate above the
+      release before's level fails the release (tried on a copy: rows
+      4 → 5 refused, then passed with a `rows-v5` gate at level 2 and
+      noted in the release notes).  Changed from the study: *read-only
+      opening of a newer level* (SQLite's read and write versions) left
+      out — opening replays the WAL first, whose batches a newer level may
+      have written in a format the older build cannot read; and *read one
+      release before writing* is kept by finalization instead: a build
+      carries a gate's reader and writer together, the writer off until
+      the level is raised, so the release before opens the database until
+      then.
     - **U2 — one node and embedded.**  The automatic backup (on,
       configurable), the catalog at once and the data lazily,
       finalization automatic or held, `nucleus upgrade check |
@@ -21210,7 +21229,8 @@ design documents and papers read, no other project's source.
     - **U7 — the documents**: the upgrade guide per deployment (embedded,
       single, replicas, cluster), what may run together, the release
       notes' upgrade part from `compat.py release`.
-  - *Open for the owner.*  Finalization automatic or held by default
+  - *Agreed* (the owner, 2026-12-15: "Mehet, U1-U7" — the proposals
+    below taken).  *Formerly open:*  Finalization automatic or held by default
     (proposed: automatic for one node after its backup, automatic for a
     cluster once every node runs the release, either held by a
     setting); how long the automatic backup is kept (proposed: until the

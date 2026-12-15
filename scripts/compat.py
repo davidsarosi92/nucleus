@@ -189,6 +189,23 @@ def unlisted_constants():
     return left
 
 
+GATE = re.compile(r'Gate\s*\{\s*name:\s*"([^"]+)",\s*level:\s*(\d+),\s*kind:\s*GateKind::(\w+),'
+                  r'\s*formats:\s*&\[([^\]]*)\],?\s*\}')
+
+
+def levels(ref):
+    """The levels a build opens and writes, and its gates (PLAN.md §M29 U1;
+    crates/storage/src/compat.rs).  None at a tag from before levels."""
+    text = read(ref, "crates/storage/src/compat.rs")
+    if text is None:
+        return None
+    c = constants(text)
+    body = text.split("pub const GATES: &[Gate] = &[", 1)[1].split("];", 1)[0]
+    gates = [{"name": m[1], "level": int(m[2]), "kind": m[3].lower(),
+              "formats": re.findall(r'"([^"]+)"', m[4])} for m in GATE.finditer(body)]
+    return {"oldest": c.get("OLDEST_LEVEL"), "writes": c.get("LEVEL"), "gates": gates}
+
+
 def snapshot(ref=None):
     """Every part's version and every format's, in the tree or at a tag."""
     cargo = tomllib.loads(read(ref, "Cargo.toml"))
@@ -204,6 +221,7 @@ def snapshot(ref=None):
                   "writes": find(pager, r"pub const FORMAT_VERSION: u32 = (\d+);", int)},
         "extension_api": find(ext, r"pub const API_VERSION: u32 = (\d+);", int),
         "formats": formats(ref),
+        "level": levels(ref),
     }
     modules = {}
     for m in subdirs(ref, "modules"):
@@ -287,6 +305,17 @@ def cmd_check():
         bad.append("the store's format versions not found (crates/storage/src/pager.rs)")
     if srv["extension_api"] is None:
         bad.append("the extension API's version not found (crates/sql/src/ext.rs)")
+    lv = srv["level"]
+    if lv is None or None in (lv["oldest"], lv["writes"]):
+        bad.append("the levels not found (crates/storage/src/compat.rs: LEVEL, OLDEST_LEVEL)")
+    else:
+        known = set(srv["formats"]) | {"protocol", "store"}
+        for g in lv["gates"]:
+            for f in g["formats"]:
+                if f not in known:
+                    bad.append(f"gate {g['name']}: no format {f!r} (scripts/compat.py FORMATS)")
+            if not 2 <= g["level"] <= lv["writes"]:
+                bad.append(f"gate {g['name']}: level {g['level']} outside 2–{lv['writes']}")
     for c in unlisted_constants():
         bad.append(f"{c}: a version constant neither in FORMATS nor in NOT_FORMATS (scripts/compat.py)")
     if parse(srv["version"]) is None:
@@ -392,7 +421,19 @@ def docs_text():
             ["The store (pager and WAL; `crates/storage`)",
              f"reads formats {st['oldest']}–{st['writes']}, writes {st['writes']}"],
             ["The extension API (modules; `nucleus_sql::ext`)", srv["extension_api"]],
+            ["A database's level (`crates/storage/src/compat.rs`; PLAN.md §M29)",
+             f"opens {srv['level']['oldest']}–{srv['level']['writes']}, a new one at {srv['level']['writes']}"],
         ]),
+        "",
+        "A database keeps its level: the newest formats it may be written in.  Each",
+        "new version of a format, a Raft command or a message between nodes is",
+        "behind a gate, written only once the level reaches it — raised by",
+        "finalization, until when the release before still opens the database:",
+        "",
+        (table(["gate", "level", "kind", "formats"],
+               [[f"`{g['name']}`", g["level"], g["kind"], ", ".join(g["formats"])]
+                for g in srv["level"]["gates"]])
+         if srv["level"]["gates"] else "No gate yet: level 1 is the first release's formats."),
         "",
         "Each format a database or its WAL keeps (`disk`) or a cluster's nodes",
         "send one another (`wire`) carries its own version; a newer one is",
@@ -466,11 +507,12 @@ def cmd_matrix(md, js):
         "",
         "## Servers",
         "",
-        table(["server", "protocol", "store reads", "store writes", "extension API"],
+        table(["server", "protocol", "store reads", "store writes", "extension API", "level"],
               [[x["server"]["version"],
                 f"{x['server']['protocol']['min']}–{x['server']['protocol']['max']}",
                 f"{x['server']['store']['oldest']}–{x['server']['store']['writes']}",
-                x["server"]["store"]["writes"], x["server"]["extension_api"]] for x in snaps]),
+                x["server"]["store"]["writes"], x["server"]["extension_api"],
+                (x["server"].get("level") or {}).get("writes", "—")] for x in snaps]),
         "",
         "## Drivers × servers",
         "",
@@ -565,15 +607,35 @@ def cmd_release(tag):
         if ns["store"]["writes"] != os_["store"]["writes"]:
             raise_("minor", f"store format {os_['store']['writes']} → {ns['store']['writes']}"
                             " (no downgrade: an older release does not open it)")
+        ol, nl = os_.get("level"), ns.get("level")
+        if ol and nl:
+            if nl["oldest"] != ol["oldest"]:
+                raise_("major", f"oldest level opened {ol['oldest']} → {nl['oldest']}"
+                                " (older databases need an older release's upgrade first)")
+            if nl["writes"] != ol["writes"]:
+                raise_("minor", f"level {ol['writes']} → {nl['writes']}: "
+                       + ", ".join(g["name"] for g in nl["gates"] if g["level"] > ol["writes"]))
         if ns["extension_api"] != os_["extension_api"]:
             raise_("major", f"extension API {os_['extension_api']} → {ns['extension_api']}")
         for r in sorted(set(ns["formats"]) | set(os_.get("formats", {}))):
             a = os_.get("formats", {}).get(r, {}).get("version")
             b = ns["formats"].get(r, {}).get("version")
+            if a != b and a is not None and ol and nl:
+                gated = any(r in g["formats"] and g["level"] > ol["writes"] for g in nl["gates"])
+                if not gated:
+                    errors.append(f"the {r} format {a} → {b} has no gate above level {ol['writes']} "
+                                  "(crates/storage/src/compat.rs GATES): an older build of this "
+                                  "level would meet it")
             if a != b:
                 kind = ns["formats"].get(r, os_.get("formats", {}).get(r, {})).get("kind")
-                after = (" (no downgrade: an older release does not read it)" if kind == "disk"
-                         else " (a cluster's nodes upgraded together, or the newest held back)")
+                gate = next((g for g in (nl or {}).get("gates", []) if r in g["formats"]
+                             and g["level"] > (ol or {}).get("writes", 0)), None)
+                if gate:
+                    after = f" (gate `{gate['name']}`: written from level {gate['level']}, after finalization)"
+                elif kind == "disk":
+                    after = " (no downgrade: an older release does not read it)"
+                else:
+                    after = " (a cluster's nodes upgraded together, or the newest held back)"
                 raise_("minor", f"{r} format {a or 'new'} → {b or 'gone'}{after}")
         need(errors, "the server", os_["version"], ns["version"], req)
         notes.append(f"Server {os_['version']} → {ns['version']}.")

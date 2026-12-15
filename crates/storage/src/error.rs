@@ -49,6 +49,9 @@ pub enum Error {
     /// An encrypted file opened without its key or with another, or a
     /// key given for a file in the clear (PLAN.md §M14.30 K2b).
     Key(String),
+    /// The database is at a level this build does not know: a newer
+    /// release raised it (PLAN.md §M29, [`crate::compat`]).
+    Newer(String),
 }
 
 /// The result type of the storage layer.
@@ -73,6 +76,7 @@ impl fmt::Display for Error {
             Error::Branch(why) => f.write_str(why),
             Error::Engine(why) => f.write_str(why),
             Error::Key(why) => f.write_str(why),
+            Error::Newer(why) => f.write_str(why),
         }
     }
 }

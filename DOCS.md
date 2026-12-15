@@ -2029,6 +2029,25 @@ the rules are at the end of `docs/compatibility.md`.  `nucleus --version`
 prints the protocol range, the store format and the extension API beside
 the version.
 
+**A database's level (§M29 U1).**  `nucleus_storage::compat`: a
+database keeps its *level* — the newest formats it may be written in — in
+the data file header's meta slots 4–6 with the release that raised it and
+the last release that opened it (21 bits each of major, minor and patch).
+A new database starts at the build's `LEVEL`; a file from before levels
+(slot 4 zero) reads as level 1 and is given it.  `Store::open` reads the
+level before anything is replayed or written and refuses one above
+`LEVEL` (`Error::Newer`, naming the release that raised it and this
+build's), or below `OLDEST_LEVEL`.  Each new version of a format, a Raft
+command or a message between nodes is behind a `Gate` (name, level, kind
+— `Wire`, `Persisted`, `External` —, the formats it changes); its writer
+checks `compat::open(level, gate)`.  None yet: level 1 is the first
+release's formats.  `scripts/compat.py` reads `LEVEL`, `OLDEST_LEVEL` and
+`GATES`: `check` fails on a gate naming no known format or outside
+2…`LEVEL`; `release` fails on a format whose version rose since the
+release before without a gate above that release's level, and asks a
+minor version for a raised level, a major one for a raised oldest level.
+`docs/compatibility.md` and `nucleus --version` show the level.
+
 **Installing (§M14.17 E1).**  Where `dpkg-deb` / `rpmbuild` are
 installed, the musl targets also give `nucleus_<v>_<amd64|arm64|i386>.deb`
 and `nucleus-<v>-1.<arch>.rpm`: the static binaries in `/usr/bin`, any

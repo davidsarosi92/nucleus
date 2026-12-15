@@ -1251,8 +1251,22 @@ impl Store {
                 opts.previous_page_key.clone(),
             )?
         } else {
-            Pager::create_with(fs, &data, opts.page_key.clone())?
+            let p = Pager::create_with(fs, &data, opts.page_key.clone())?;
+            let v = crate::compat::Versions::new_database();
+            p.set_meta(crate::compat::META_LEVEL, u64::from(v.level))?;
+            p.set_meta(crate::compat::META_RAISED_BY, v.raised_by)?;
+            p
         };
+        // Its level first, before anything is replayed or written: one a
+        // newer release raised is refused, naming it (PLAN.md §M29 U1).
+        // This build's release is recorded as the last to open it, the
+        // level given explicitly to a file from before levels (1).
+        {
+            let v = crate::compat::Versions::read(|i| pager.meta(i));
+            v.check()?;
+            pager.set_meta(crate::compat::META_LEVEL, u64::from(v.level))?;
+            pager.set_meta(crate::compat::META_OPENED_BY, crate::compat::this_release())?;
+        }
         // A batch sealed again in place cut short by a crash: its torn
         // pages put back (K3f).
         let journal = dir.join(RESEAL_JOURNAL);
@@ -1928,6 +1942,12 @@ impl Store {
     /// The log's end known durable: a reader reads up to it.
     pub fn log_durable(&self) -> Lsn {
         self.b.wal.durable()
+    }
+
+    /// The database's level and the releases that raised it and last
+    /// opened it (PLAN.md §M29 U1).
+    pub fn versions(&self) -> crate::compat::Versions {
+        crate::compat::Versions::read(|i| self.shared.pool.pager().meta(i))
     }
 
     /// Where the last checkpoint left the log: recovery replays from it.

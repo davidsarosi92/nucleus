@@ -376,7 +376,7 @@ fn main() -> ExitCode {
             // (PLAN.md §M28 D1).
             println!(
                 "nucleus {}\n\
-                 protocol {}–{}, store format {} (reads {}–{}), extension API {}\n\
+                 protocol {}–{}, store format {} (reads {}–{}), extension API {}, level {} (opens {}–{})\n\
                  Copyright (C) 2026 Dávid Sárosi. Original author: Dávid Sárosi.\n\
                  License AGPL-3.0-only <https://www.gnu.org/licenses/agpl-3.0.html>.\n\
                  This is free software: you are free to change and redistribute it.\n\
@@ -388,6 +388,9 @@ fn main() -> ExitCode {
                 nucleus_storage::pager::OLDEST_FORMAT_VERSION,
                 nucleus_storage::pager::FORMAT_VERSION,
                 nucleus_sql::ext::API_VERSION,
+                nucleus_storage::compat::LEVEL,
+                nucleus_storage::compat::OLDEST_LEVEL,
+                nucleus_storage::compat::LEVEL,
             );
             Ok(())
         }

@@ -10,6 +10,7 @@
 pub mod btree;
 pub mod buffer;
 pub mod cipher;
+pub mod compat;
 pub mod crc32c;
 pub mod engines;
 mod error;
