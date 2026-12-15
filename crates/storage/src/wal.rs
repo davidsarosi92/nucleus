@@ -68,9 +68,14 @@
 //! [`Wal::open`] reads every segment.  The first record that fails its
 //! checksum, is cut short, or carries the wrong LSN ends the log: in the last
 //! segment that is a torn tail of writes that were never reported durable,
-//! and it is cut off (or, in a preallocated segment, written over by
-//! zeros); a segment before the last must end where the next begins, or
-//! it is corruption.  A failed `fsync` poisons the log.
+//! and it is cut off — or, in a preallocated segment holding anything but
+//! zeros past it, the log goes on in a new segment from there, so that
+//! end stays one (a crash writing in place may lose a record and keep
+//! one after it; a record of the same length written over the lost one
+//! would make the kept one read as the next: PLAN.md §M29 U5, as RocksDB
+//! starts a new log after recovery).  A segment before the last must end
+//! where the next begins, or it is corruption.  A failed `fsync` poisons
+//! the log.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -303,6 +308,7 @@ impl Wal {
         }
 
         let mut segments = Vec::new();
+        let mut roll = None;
         // No segment left: the log starts at the reader's start (a crash
         // lost the entry of a segment created there — before anything in
         // it was durable, as a sync makes its entry durable too).
@@ -328,11 +334,17 @@ impl Wal {
                     file.set_len(valid)?;
                     file.sync()?;
                     len = valid;
-                } else if !zeros_or_older(file.as_ref(), start, valid, form)? {
-                    // A torn record of this log's own: zeros over the
-                    // rest, so nothing of it is read past a later record.
-                    zero(file.as_ref(), valid, len)?;
-                    file.sync()?;
+                } else if !zeros(file.as_ref(), valid, len)? {
+                    // Anything but zeros past the last record — a record
+                    // torn, an older log's, or one of this log's that a
+                    // crash kept while losing one before it: the log goes
+                    // on in a new segment, so the record lost stays its
+                    // end.  (Written over, a record of the same length
+                    // there would make a later one kept from before the
+                    // crash read as the next — a commit back without the
+                    // ones before it: found by the simulator, PLAN.md §M29
+                    // U5.  RocksDB starts a new log after recovery so.)
+                    roll = Some(start + valid);
                 }
             }
             end = start + valid;
@@ -351,7 +363,12 @@ impl Wal {
             state: Mutex::new(State {
                 segments,
                 end,
-                dir_dirty: false,
+                // The entries found may not be durable (a crash can keep
+                // one it never synced): the first sync makes them so —
+                // else a record acknowledged could go with its segment's
+                // entry at the next crash (found by the store's torn
+                // crashes one after another, PLAN.md §M29 U5).
+                dir_dirty: true,
                 poisoned: false,
                 spares,
             }),
@@ -360,6 +377,22 @@ impl Wal {
             hold: Mutex::new((held, held)),
             cipher: std::sync::RwLock::new(cipher.map(Arc::new)),
         };
+        if let Some(at) = roll {
+            let mut s = wal.lock();
+            let last = s.segments.last().expect("the segment rolled from");
+            // What it holds is durable before the next exists (a crash
+            // must not keep the new segment and lose this one's tail).
+            last.file.sync()?;
+            let fs = wal.platform.fs();
+            if last.start == at {
+                // Nothing in it: it goes, the new one in its place.
+                let last = s.segments.pop().expect("the segment rolled from");
+                drop(last.file);
+                fs.remove_file(&last.path)?;
+            }
+            fs.sync_dir(&wal.dir)?;
+            wal.new_segment(&mut s, at)?;
+        }
         if wal.lock().segments.is_empty() {
             let mut s = wal.lock();
             wal.new_segment(&mut s, end)?;
@@ -377,6 +410,12 @@ impl Wal {
         let file: Arc<dyn File> = match s.spares.pop() {
             Some(spare) => {
                 fs.rename(&spare, &path)?;
+                // Durable before anything is written in it: a crash must
+                // not keep both names of the file (where a rename's two
+                // halves survive apart), the spare's then taken again and
+                // written over this segment's records — found by the
+                // store's torn crashes one after another, PLAN.md §M29 U5.
+                fs.sync_dir(&self.dir)?;
                 Arc::from(fs.open(&path, OpenMode::ReadWrite)?)
             }
             None => Arc::from(fs.open(&path, OpenMode::CreateNew)?),
@@ -791,18 +830,23 @@ impl Wal {
     }
 }
 
-/// Whether what follows the records of the segment starting at `start`,
-/// at `at`, is zeros (or nothing) or a record older than the segment (a
-/// recycled file's) — not a torn record of its own.
-fn zeros_or_older(file: &dyn File, start: Lsn, at: u64, form: Form) -> Result<bool> {
-    let mut header = [0u8; SEALED_HEADER as usize];
-    let header = &mut header[..form.header() as usize];
-    let n = file.read_at(header, at)?;
-    if header[..n].iter().all(|&b| b == 0) {
-        return Ok(true);
+/// Whether `from..to` of `file` is zeros alone (read up to the first
+/// byte that is not).
+fn zeros(file: &dyn File, from: u64, to: u64) -> Result<bool> {
+    let mut buf = vec![0u8; (to - from).min(64 << 10) as usize];
+    let mut at = from;
+    while at < to {
+        let want = (to - at).min(buf.len() as u64) as usize;
+        let n = file.read_at(&mut buf[..want], at)?;
+        if n == 0 {
+            break;
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        at += n as u64;
     }
-    let l = form.lsn_at();
-    Ok(n == header.len() && u64::from_le_bytes(header[l..l + 8].try_into().unwrap()) < start)
+    Ok(true)
 }
 
 /// Writes zeros over `from..to`.

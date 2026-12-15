@@ -1530,3 +1530,142 @@ fn a_hold_outlives_a_restart() {
     let (store, _) = open(&p).unwrap();
     assert!(store.log_start() > from);
 }
+
+/// A crash where files are written in place can lose a record and keep
+/// one after it.  The log reopened ends at the record lost; were it to
+/// go on there, a record of the same length would make the one kept
+/// read as the next — a commit back without the one before it (found by
+/// the Raft simulator, PLAN.md §M29 U5).  It goes on in a new segment
+/// instead, and a log whose last segment holds nothing is begun anew.
+#[test]
+fn a_record_kept_past_one_lost_never_comes_back() {
+    for lost_first in [false, true] {
+        let p = sim(5);
+        p.sim_fs().set_writes_in_place(true);
+        let dyn_p = || Arc::clone(&p) as Arc<dyn Platform>;
+        let fs = p.fs();
+        fs.create_dir_all(Path::new("/w")).unwrap();
+        let dir = Path::new("/w");
+        let wal = Wal::open(dyn_p(), dir, 1 << 20).unwrap();
+        let mut at = Vec::new();
+        if !lost_first {
+            at.push(wal.append(b"first").unwrap());
+        }
+        let lost = wal.append(b"lost!").unwrap();
+        let kept = wal.append(b"kept").unwrap();
+        wal.sync_to(kept).unwrap();
+        drop(wal);
+        // The crash's mix: the record ending at `lost` gone (zeros), the
+        // one after it kept.
+        let from = at.last().copied().unwrap_or(0);
+        let seg = dir.join(format!("{:020}.wal", 0));
+        let f = fs.open(&seg, OpenMode::ReadWrite).unwrap();
+        f.write_all_at(&vec![0; (lost - from) as usize], from)
+            .unwrap();
+        f.sync().unwrap();
+        drop(f);
+        let read = |wal: &Wal| {
+            let mut v = Vec::new();
+            wal.replay(0, |_, r| {
+                v.push(r.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            v
+        };
+        let wal = Wal::open(dyn_p(), dir, 1 << 20).unwrap();
+        let mut want: Vec<Vec<u8>> = if lost_first {
+            Vec::new()
+        } else {
+            vec![b"first".to_vec()]
+        };
+        assert_eq!(read(&wal), want);
+        // A record as long as the one lost, where it was.
+        let end = wal.append(b"again").unwrap();
+        wal.sync_to(end).unwrap();
+        want.push(b"again".to_vec());
+        assert_eq!(read(&wal), want);
+        drop(wal);
+        let wal = Wal::open(dyn_p(), dir, 1 << 20).unwrap();
+        assert_eq!(read(&wal), want, "lost first: {lost_first}");
+        let end = wal.append(b"more").unwrap();
+        wal.sync_to(end).unwrap();
+        want.push(b"more".to_vec());
+        drop(wal);
+        let wal = Wal::open(dyn_p(), dir, 1 << 20).unwrap();
+        assert_eq!(read(&wal), want);
+    }
+}
+
+/// Crashes one after another, each torn, mostly where files are
+/// written in place — a store reopened after each, written and checkpointed, then
+/// crashed again: every reopening holds a state of the history so far,
+/// past every batch acknowledged, never one back without one before it
+/// (the log goes on in a new segment past a torn tail, PLAN.md §M29 U5).
+#[test]
+fn torn_crashes_one_after_another_where_files_are_written_in_place() {
+    let seeds: Vec<u64> = match std::env::var("NUCLEUS_SEED") {
+        Ok(s) => vec![s.parse().expect("a seed")],
+        Err(_) => (0..1000).collect(),
+    };
+    for seed in seeds {
+        let _clear = encrypt_if_odd(seed);
+        let p = sim(seed);
+        // (A seed in four appending instead: its torn tail cut off.)
+        p.sim_fs().set_writes_in_place(seed % 4 != 0);
+        p.sim_fs().set_faults(Faults {
+            crash_mode: CrashMode::Torn,
+            ..Faults::default()
+        });
+        let rng = SplitMix64::new(seed ^ 0x5eed);
+        let mut models = vec![Model::new()];
+        let mut acked = 0usize;
+        for life in 0..10 {
+            p.sim_fs().crash_after_ops(5 + rng.below(120));
+            let ctx = format!("seed {seed} life {life}");
+            let r = (|| -> Result<(), Error> {
+                let (store, rec) = open(&p)?;
+                let k = rec.meta as usize;
+                assert!(
+                    k >= acked && k < models.len(),
+                    "{ctx}: recovered batch {k}, acked {acked}, {} written",
+                    models.len() - 1
+                );
+                let got: Model = store
+                    .read()?
+                    .range(Bound::Unbounded, Bound::Unbounded)?
+                    .collect::<Result<_, _>>()?;
+                assert!(got == models[k], "{ctx}: not the state after batch {k}");
+                models.truncate(k + 1);
+                for _ in 0..1 + rng.below(12) {
+                    let i = models.len() as u64;
+                    let b = random_batch(&rng, i);
+                    let mut m = models.last().expect("a state").clone();
+                    apply(&mut m, &b);
+                    models.push(m);
+                    let lsn = store.write(&b)?;
+                    if rng.below(3) == 0 {
+                        store.wait_durable(lsn)?;
+                        acked = acked.max(i as usize);
+                    }
+                    if rng.below(5) == 0 {
+                        store.checkpoint()?;
+                        acked = acked.max(i as usize);
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = r {
+                // Only the crash it was given.
+                let e = format!("{e:?}");
+                assert!(
+                    e.contains("Crash") || e.contains("StaleHandle"),
+                    "{ctx}: {e}"
+                );
+            }
+            if p.sim_fs().crash_count() <= life {
+                p.sim_fs().crash();
+            }
+        }
+    }
+}
