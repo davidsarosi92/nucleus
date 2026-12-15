@@ -254,6 +254,7 @@ are marked ✅.
 | D30 | How queries run on the cluster (§M22) | **Range fragments — scan, filter, projection, partial aggregation, top-N, limit — run by each range's leader inside its scan command at the transaction's timestamp, the whole span marked read; a versioned wire form of the pushable expressions, carried by the range layer as bytes and evaluated by the server's registered evaluator; gateway-centric execution first (every range of a span at once, partial results merged); joins by lookups batched per range and runtime filters pushed into fragments; the catalog cached on the gateway behind one version read a statement; flows between nodes (hash repartitioning) only if measurement shows the gateway as the bottleneck** (2026-12-09, proposed with §M22's study) | rows carried to the gateway and evaluated there (now: 226–906× one server on the bench); a dataflow runtime across nodes from the start (CockroachDB's DistSQL, MPP exchanges): its cost before the measurement that would justify it; SQL inside the range layer: `nucleus_raft` stays free of it |
 | D31 | How the cluster heals and balances itself, and how it is tested (§M23) | **Raft's leadership transfer (TimeoutNow); the driver balancing replicas and leaderships by count toward the mean (a band, a cap of moves per node), splitting ranges by size and by load (a key sampled from requests), moving leaderships off nodes scored slow; Jepsen-style tests on real processes — partitions, kills, pauses, clock skew — checked by Elle, a bank's sum and linearizability** (2026-12-10, proposed with §M23's study) | Rebalancing by load alone (CockroachDB's store rebalancer): needs the counts' balance first and load measures nucleus does not report yet; an external chaos framework (Chaos Mesh, Jepsen's Clojure harness) for §M23: Kubernetes or Clojure in the loop — Jepsen's own analysis is §M23.5 |
 | D32 | Time series, graphs and wide-column (§M17) | **Time series as functions and table forms over the column storage — TimescaleDB's names (`time_bucket`, `time_bucket_gapfill`, `locf`, `interpolate`, `first` / `last`, continuous aggregates), DuckDB's `ASOF JOIN`, partitions made as time goes on and dropped by retention, ALP for doubles; graph algorithms as table functions over a property graph, on a CSR built per call (DuckPGQ's way); PGQ's path modes and searches; wide-column as a table keyed by (partition, clustering)** (2026-12-11, proposed with §M17's study) | A time-series store of its own (InfluxDB TSM, Prometheus blocks): the column storage and partitions are one; a disk CSR (Kùzu): measured first; Cypher / GQL: SQL/PGQ is the standard; Gorilla / Chimp: ALP smaller and vectorizes; a CQL module: compatibility, not asked for |
+| D33 | Upgrading in place (§M29; study 2026-12-15, steps waiting) | **Each database keeps the release that last opened it and its active version; every new format, command and message behind a gate, read one release before it is written (wire, persisted, external gates); an automatic backup before an upgrade, on by default and configurable (the owner's word); catalog rewritten at once, data lazily; finalization raises the active version (cluster: pushed to every node and acknowledged); an unreadable Raft entry stops its replica; nodes one release apart; each release's corpus opened by every later build** | rewrite everything at open (hours of downtime on a large database); write new formats at once (no downgrade window: today's behaviour); FoundationDB's all-at-once restart (downtime); no backup (Realm's unrecoverable failed upgrades) |
 
 ---
 
@@ -327,7 +328,7 @@ are marked ✅.
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⬜ |
-| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ⬜ |
+| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; steps U1–U7 proposed, waiting for the owner |
 
 ---
 
@@ -21005,6 +21006,218 @@ the embedded edition's (an app update opens an older file); and the
 tests that prove it (every released version's databases kept as
 fixtures and opened by each later build, as the type-encoding and
 format-version tests already do in part).
+
+**Study (2026-12-15, D33).**  Begun on the owner's word (2026-12-15:
+"legyen a §M29, kezdjük a kutatással", then stop).  Documentation,
+design documents and papers read, no other project's source.
+  - *What exists* (read in the code, 2026-12-15).
+    - Each format's version, read from the code by `scripts/compat.py`
+      (§M28 D1): the protocol 1–16, the store 1–4 (5 encrypted), the
+      extension API 1, 31 formats; a build reads every older one and
+      refuses a newer one, naming both.  Registered types upgrade
+      lazily or by `ALTER TYPE … UPGRADE` (§M14.19, `crates/sql/tests/
+      upgrade.rs`: one process playing successive builds).
+    - **No downgrade window.**  A newer build marks a file's header
+      with its own format version at the next commit (pager), and new
+      row, catalog and record versions are written as soon as the build
+      has them: from the first write, the release before cannot open
+      the database.  The same for an embedded app whose update is rolled
+      back.
+    - **An older cluster node skips what it does not know.**  A Raft
+      entry whose command neither `Command::decode` nor `Admin::decode`
+      reads is applied as nothing (`Range::apply` → `Effect::None`): in
+      a cluster of mixed builds, a newer leader's new command would
+      leave an older follower's replica silently different.  The Raft
+      log's entries and snapshots (`crates/raft/src/codec.rs`) carry no
+      version of their own; the range commands' tags are not in
+      `compat.py`'s formats.
+    - **Replicas get the primary's encodings.**  A replica applies the
+      primary's decoded commits (§M17.5, DOCS §5.4): rows and catalog
+      records in the primary's encodings, so a newer primary's new row
+      version is unreadable to an older replica.  Replicas and cluster
+      nodes negotiate the protocol, but do not tell each other their
+      builds or the formats they read.
+    - **Old formats are tested on files of today's build** with their
+      version number rewritten (`older_format_versions_open_and_newer_
+      are_refused`), not on files an older build wrote; no release
+      exists yet to take them from.
+  - *Others.*
+    - **One node and embedded.**  PostgreSQL's `pg_upgrade` rebuilds the
+      catalog (dumped and restored) and reuses the data files (page
+      layout version 4 since 8.3), `--check` first, the old cluster
+      startable again until the new one runs (link mode); MySQL 8
+      upgrades its data dictionary at startup, atomically, `--upgrade=
+      NONE|MINIMAL|AUTO|FORCE`, and keeps formats unchanged within an
+      LTS series (downgrade inside it); SQLite keeps a read version and a
+      write version apart in the header (bytes 18–19: an older build
+      may open read-only a file it may not write) and makes a new
+      format opt-in or for new files only; DuckDB writes the oldest
+      storage version that holds the data by default
+      (`storage_compatibility_version`: the oldest release that must
+      read the file), new encodings opt-in until later releases; RocksDB
+      reads a `format_version` releases before it writes it by default,
+      rewrites old files as compaction reaches them, and tests both
+      directions with real old release binaries
+      (`check_format_compatible.sh`); Realm upgrades a file on open,
+      irreversibly, after an automatic backup beside it, restored by an
+      older library or deleted after three months; Couchbase Lite 4
+      rewrites documents to the new form when next saved.
+    - **Clusters.**  CockroachDB: a binary version and a persisted
+      *cluster version*; code emits a new form only when its gate is
+      active (`IsActive`), every node accepts it before; finalization
+      (automatic once every node runs the new binary, `cluster.
+      auto_upgrade.enabled` to hold it) runs idempotent migrations as
+      jobs, each version pushed to every node and acknowledged ("fence"
+      versions), a ranged `AdminMigrate` applied by every replica;
+      binaries swapped back before it, a backup after.  MongoDB's
+      featureCompatibilityVersion (secondaries first, the primary
+      stepped down; downgrade one version, refused while incompatible
+      data persists).  YugabyteDB's AutoFlags: wire-only flags may turn
+      on before finalization and off again, persisted and external ones
+      (backups, cross-cluster) only at it; never removed.  etcd: the
+      lowest member's protocol while mixed, a storage version in the
+      file, `downgrade enable` rewriting storage down one minor.
+      Kafka's `metadata.version` raised once every node runs it, a
+      broker that cannot read the finalized level fenced.  Cassandra's
+      `storage_compatibility_mode` (write nothing the previous major
+      cannot read, then upgrading, then none: three rolling restarts),
+      streaming, repair and schema changes refused while mixed.
+      Elasticsearch: two versions at most, a newer node's primaries not
+      replicated to older nodes, "do not start an upgrade unless you can
+      finish".  TiDB pauses DDL during an upgrade and moves leaders off a
+      node before stopping it; FoundationDB avoids mixed versions
+      (minor versions restart together) and lets clients load several
+      libraries.  Kubernetes' skew policy: peers one minor version apart,
+      no minor skipped.
+    - **What fails, and how it is tested.**  Zhang et al. (SOSP 2021,
+      123 upgrade failures in 8 systems): blockers four times as often
+      as other bugs, 63 % unnoticed before release; two thirds from two
+      versions misreading each other's data (60 % persisted, 40 %
+      messages; most in hand-written formats: a reader missing or
+      wrong), a third from the upgrade's own operation (a restart longer
+      than a peer's timeout); every one reproduced with three nodes or
+      fewer, over 80 % between consecutive versions, 90 % deterministic;
+      their advice: a version in every persisted and sent datum, checked
+      when read, features rather than one number, nothing removed from
+      an enum or a message set.  UpFuzz (NSDI 2026) and Jepsen's
+      TigerBeetle 0.16.11 analysis (2025: a checkpoint format sent to
+      older nodes losing data, removed message types read as corrupt,
+      quick successive upgrades, a node reformatted mid-upgrade) found
+      more.  FoundationDB's restarting tests (an old binary's simulation,
+      then the new binary over its files, the same faults), CockroachDB's
+      seeded `mixedversion` plans (random releases, order and timing,
+      rollbacks before finalization, hooks in the mixed state and after),
+      PostgreSQL's buildfarm (every saved older branch upgraded, dumps
+      compared, `pg_amcheck`), Elasticsearch's `bwcTest`; Ajmani et al.
+      (HotOS 2003) on a version simulating its neighbour's calls; F1's
+      schema change (Rae et al., VLDB 2013): at most two versions in use,
+      leases bounding them.
+  - *Chosen* (proposed; the owner's word on the open points below).
+    1. **Two versions, persisted.**  Each database keeps the release
+       that last opened it and its *active version*: the release whose
+       formats it may write.  A build opens a database whose active
+       version it reads (every older one, principle 6) and refuses one
+       newer, naming the release needed; a newer feature only a writer
+       must know (SQLite's split) lets an older build open it read-only.
+    2. **Read one release before writing** (RocksDB, DuckDB, CockroachDB,
+       Cassandra).  Every new version of a format, a Raft command, a
+       message between nodes or to replicas is behind a *gate*: the
+       release that may first write it.  A build reads it from the
+       release before that gate; it writes it only while the active
+       version reaches the gate.  Gates by kind (YugabyteDB): *wire*
+       (between nodes; on when every node runs it, off again on a
+       rollback), *persisted* (in a database; on at finalization only),
+       *external* (backups, sync, replicas outside a cluster, what a
+       driver sees; on at finalization, after the others).  Gates are
+       never removed or renamed; a new database starts with all on.
+       `compat.py` learns them: a format whose version rises names its
+       gate, CI fails without one (DUPChecker's static check, here on
+       our own formats).
+    3. **One node and the embedded edition.**  Opening a database whose
+       active version is older: (a) the **automatic backup**, on by
+       default and configurable (the owner's word, 2026-12-15; the
+       server's configuration and flag, the embedded edition's open
+       options) — a clone where the file system has one (APFS
+       `clonefile`, Btrfs / XFS reflink, ReFS block cloning), a copy
+       elsewhere, the free space checked first and the upgrade refused
+       (not done without its backup) when it is short; its path and size
+       reported; (b) the catalog, types and headers rewritten at once in
+       one commit (PostgreSQL, MySQL); (c) rows, index pages and records
+       rewritten lazily — on their next write, by the vacuum, or by
+       `nucleus upgrade data` (RocksDB, Couchbase Lite, §M14.19's types);
+       (d) *finalization* — the active version raised — automatic by
+       default once the backup is made, or held (`upgrade = manual`:
+       the database runs at its old version, the older build can still
+       open it, `nucleus upgrade finalize` raises it).  `nucleus upgrade
+       check` says beforehand what would be done (`pg_upgrade --check`).
+    4. **Replica sets** (§M17.5).  A replica tells its primary its build
+       and the active versions it reads; the primary raises its active
+       version only when every replica in its set reads it (replicas
+       upgraded first, the primary last — MongoDB's order), and refuses
+       a replica that cannot read what it already writes.
+    5. **Clusters.**  The cluster version in the system range, raised
+       by a finalization that pushes each version to every node and
+       waits for each to persist it (CockroachDB's fences); a node
+       joining gets it, one too old to read it is refused (Kafka's
+       fencing); a dead node not decommissioned holds finalization
+       back; migrations as idempotent jobs, a range's through a command
+       every replica applies.  While mixed: leaders moved off a node
+       before it stops (§M23's transfer), schema changes and range moves
+       held until finalization (TiDB, Cassandra), a newer node's
+       snapshot not sent to an older one (Elasticsearch).  **An entry a
+       replica cannot read stops that replica with an error, never
+       skipped**; the Raft log's entries and snapshots carry a version.
+       Rollback before finalization: the older binaries back, node by
+       node; after it: the backup.
+    6. **What may run together.**  Nodes of a cluster or a replica set
+       one release apart at most, no release skipped while mixed
+       (Kubernetes, Elasticsearch); a single database or an embedded
+       file from any older release to the newest in one step (every old
+       format is read).
+    7. **Tests.**  From the first release, each release's *corpus* —
+       databases its own binary wrote with every feature used (store,
+       WAL, backups, Raft log and snapshots, sync state, encrypted and
+       not), kept with the release — opened by every later build in CI,
+       its contents compared and checked (PostgreSQL's buildfarm,
+       RocksDB); two-process restart tests (FoundationDB: the old
+       build's run, then the new build over its files, the same faults);
+       mixed-version runs of three nodes at most, seeded (CockroachDB):
+       a rolling upgrade under load, a new node joining an old cluster,
+       the leader on either side, two upgrades in quick succession, a
+       node down during one, a rollback before finalization, a node
+       reformatted mid-way (TigerBeetle's findings); consecutive release
+       pairs and pairs two apart (SOSP 2021: over 80 % there).  Before
+       the first release: the gates and the refusal tested with builds
+       played by switches, as `upgrade.rs` does.
+  - *Steps* (proposed).
+    - **U1 — versions and gates.**  The persisted pair (1), gates by kind
+      (2), the refusal naming the release, read-only opening; `compat.py`
+      checking every raised format names its gate.
+    - **U2 — one node and embedded.**  The automatic backup (on,
+      configurable), the catalog at once and the data lazily,
+      finalization automatic or held, `nucleus upgrade check |
+      finalize | data | status`, the backup's keeping and removal.
+    - **U3 — the cluster's safety.**  An unreadable entry stops its
+      replica (never skipped); the Raft log's entries and snapshots
+      versioned; nodes and replicas telling each other their builds and
+      what they read; a node too old refused.
+    - **U4 — replica sets**: (4).
+    - **U5 — the cluster version and finalization**: (5), with the
+      mixed-version restrictions and leaders moved before a stop.
+    - **U6 — the tests** (7): the corpus machinery, the restart and
+      mixed-version runs (with switches before the first release, real
+      releases after).
+    - **U7 — the documents**: the upgrade guide per deployment (embedded,
+      single, replicas, cluster), what may run together, the release
+      notes' upgrade part from `compat.py release`.
+  - *Open for the owner.*  Finalization automatic or held by default
+    (proposed: automatic for one node after its backup, automatic for a
+    cluster once every node runs the release, either held by a
+    setting); how long the automatic backup is kept (proposed: until the
+    next upgrade or a set time, 30 days, whichever first, `nucleus
+    upgrade forget-backup` before); a downgrade after finalization
+    (proposed: none — the backup; etcd's rewrite down later if asked);
+    nodes one release apart (proposed) or two.
 
 **Done when** (to be set with the study): a database of every
 released version, embedded or served, single-node, replicated or
