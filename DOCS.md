@@ -2152,6 +2152,14 @@ hands its ranges' leaderships to the other voters first (2 s at most;
 `KvNode::leave`), so none waits out an election while it is upgraded —
 node by node, as CockroachDB drains one.
 
+**The upgrade guide (§M29 U7)** is `docs/upgrading.md`: what an open
+by a newer release does, the settings, and the steps for an embedded
+database, one server, a primary and its replicas, and a cluster; what
+may run together.  The release notes' "Upgrading" part comes from
+`compat.py release` (`upgrade_notes`): the level a release raises a
+database to and its gates, or none, and what that asks of replicas and
+clusters.
+
 **Upgrades tested (§M29 U6).**  Three ways, each with faults:
 - *Every release's corpus* (`scripts/corpus.py`): databases a release's
   own binary wrote, every feature used — tables of every kind of value,
@@ -3249,7 +3257,7 @@ them — its node's directory, not asked of the driver:
   as elsewhere — answered at once, a decommission was lost when the
   driver moved before writing it, the next driver holding the node
   active.  **`nucleus cluster nodes`** prints the
-  first; **`nucleus cluster decommission <node> [--wait]`** finds the
+  first (with each node's release, §M29); **`nucleus cluster decommission <node> [--wait]`** finds the
   driver's server through the one it connects to and asks it there
   (again, if the driver moved), and with `--wait` follows the node's
   voters down to gone.  The leaving node may be the driver's own: the

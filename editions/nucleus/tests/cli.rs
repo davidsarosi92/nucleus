@@ -2955,6 +2955,8 @@ fn nodes_of_ranges_joined_seen_and_decommissioned() {
     until("the driver known at the third node", &|| {
         let (ok, nodes) = nucleus(&["cluster", "nodes", "-h", &at(2)], "");
         ok && nodes.contains("(driver)")
+            && nodes.contains(" release ")
+            && nodes.matches(env!("CARGO_PKG_VERSION")).count() >= 4
     });
     let (ok, nodes) = nucleus(&["cluster", "nodes", "-h", &at(2)], "");
     assert!(ok && nodes.lines().count() == 5, "{nodes}");

@@ -45,8 +45,10 @@ inside a program, a browser page or a phone app.
   and copy-on-write branches made in constant time.
 - **Operations**: online schema changes, migrations, incremental and
   encrypted backups with point-in-time restore, and encryption at rest
-  with KMS or HSM keys.  Also Prometheus metrics, SCRAM, TLS, OIDC and
-  LDAP logins, and a hash-chained audit log.
+  with KMS or HSM keys.  Upgrades in place, backed up first and node by
+  node for replicas and clusters ([`docs/upgrading.md`](docs/upgrading.md)).
+  Also Prometheus metrics, SCRAM, TLS, OIDC and LDAP logins, and a
+  hash-chained audit log.
 - **Replicas and failover**: read replicas, synchronous or not, that
   follow every branch; automatic failover by election (a witness may
   vote) without losing a confirmed commit; drivers that find the new

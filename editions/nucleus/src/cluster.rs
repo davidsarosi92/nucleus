@@ -39,8 +39,9 @@ usage: nucleus cluster kv get|put|delete|cas <key> [<value>...]
 
 usage: nucleus cluster nodes [connection options of nucleus sql]
   the cluster's nodes of ranges as the server connected to knows them
-  (nc_catalog.nodes): address, locality, state, the voters each holds
-  and the ranges it leads, how long since that server heard from it.
+  (nc_catalog.nodes): address, locality, state, the release it runs,
+  the voters each holds and the ranges it leads, how long since that
+  server heard from it.
 
 usage: nucleus cluster decommission <node> [--wait]
                                     [connection options of nucleus sql]
@@ -173,8 +174,8 @@ fn nodes(args: &[String]) -> Result<()> {
     let mut b = target(args, None)?.open()?;
     let all = rows(
         &mut b,
-        "SELECT node_id, address, locality, state, self, driver, voters, leaders, silent_ms \
-         FROM nc_catalog.nodes ORDER BY address, node_id",
+        "SELECT node_id, address, locality, state, self, driver, voters, leaders, silent_ms, \
+         release FROM nc_catalog.nodes ORDER BY address, node_id",
     )?;
     b.close()?;
     if all.is_empty() {
@@ -182,7 +183,7 @@ fn nodes(args: &[String]) -> Result<()> {
     }
     let mut table = vec![
         [
-            "node", "address", "locality", "state", "voters", "leads", "silent",
+            "node", "address", "locality", "state", "release", "voters", "leads", "silent",
         ]
         .map(String::from),
     ];
@@ -199,9 +200,11 @@ fn nodes(args: &[String]) -> Result<()> {
             None => "never heard".to_string(),
             Some(ms) => format!("{ms} ms"),
         };
-        table.push([node, c(1), c(2), c(3), c(6), c(7), silent]);
+        // Its release, as it said (§M29: the nodes of a rolling upgrade).
+        let release = r.get(9).cloned().flatten().unwrap_or_else(|| "?".into());
+        table.push([node, c(1), c(2), c(3), release, c(6), c(7), silent]);
     }
-    let widths: Vec<usize> = (0..7)
+    let widths: Vec<usize> = (0..8)
         .map(|i| {
             table
                 .iter()

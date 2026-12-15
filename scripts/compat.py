@@ -695,7 +695,43 @@ def cmd_release(tag):
     print("## Versions and formats\n")
     print("\n".join(notes))
     print("\nWhich drivers and modules work with which server: `compatibility.md`.")
+    print("\n## Upgrading\n")
+    print("\n".join(upgrade_notes(old, tree, prev)))
     return 0
+
+
+def upgrade_notes(old, tree, prev):
+    """The release notes' upgrade part (PLAN.md §M29 U7): what the
+    release does to a database and to a deployment, from the levels."""
+    nl = tree["server"].get("level") or {}
+    out = []
+    if old is None:
+        out.append(f"The first release: databases are made at level {nl.get('writes', 1)}.")
+    else:
+        ol = old["server"].get("level") or {"writes": 1, "oldest": 1}
+        if nl.get("writes", 1) > ol["writes"]:
+            gates = ", ".join(f"`{g['name']}`" for g in nl.get("gates", []) if g["level"] > ol["writes"])
+            out.append(f"This release raises a database's level from {ol['writes']} to {nl['writes']}"
+                       + (f" ({gates})" if gates else "") + ".  At its first open each database is "
+                       "backed up beside itself, then finalized; until it is (`--upgrade hold`), "
+                       f"{prev} still opens it, and after it the way back is the backup.")
+            out.append("")
+            out.append("- Replicas first, then the primary: a primary holds its level while a "
+                       "replica does not read it.")
+            out.append("- A cluster node by node: its level is raised once every node runs this "
+                       "release; meanwhile ranges are not reshaped and schema changes wait.")
+        else:
+            out.append(f"No level change (level {nl.get('writes', 1)}): {prev} still opens what "
+                       "this release writes.  Replicas and clusters are upgraded node by node, "
+                       "nothing to finalize.")
+        if nl.get("oldest", 1) > ol.get("oldest", 1):
+            out.append("")
+            out.append(f"Databases below level {nl['oldest']} are not opened: upgrade them with "
+                       "an earlier release first.")
+    out.append("")
+    out.append("How, for an embedded database, one server, replicas and a cluster: "
+               "`docs/upgrading.md`.")
+    return out
 
 
 def main():

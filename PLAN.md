@@ -328,7 +328,7 @@ are marked ✅.
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⬜ |
-| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults) |
+| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ✅ (2026-12-15) study written (D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults), U7 ✅ (docs/upgrading.md, the release notes' upgrade part); from the first release on, its corpus checked by every later build |
 
 ---
 
@@ -20968,7 +20968,7 @@ compatibility matrix is generated, tested and published with the
 release; and the drivers live where their languages' users look for
 them.
 
-### §M29 — Upgrading a database in place ⬜
+### §M29 — Upgrading a database in place ✅
 
 Asked by the owner, 2026-12-09: there must be a way to upgrade a
 database — to move one written by an older nucleus to a newer one —
@@ -21351,6 +21351,13 @@ design documents and papers read, no other project's source.
     - **U7 — the documents**: the upgrade guide per deployment (embedded,
       single, replicas, cluster), what may run together, the release
       notes' upgrade part from `compat.py release`.
+      ✅ 2026-12-15 (DOCS §6.3).  `docs/upgrading.md`; the release notes'
+      "Upgrading" part (`compat.py` `upgrade_notes`: the level raised and
+      its gates, or none; replicas first, a cluster node by node);
+      `nucleus cluster nodes` shows each node's release (tested by the
+      four-node CLI test); README's operations line.  "One release
+      apart" is documented as supported, not refused: a node's build is
+      refused only below the cluster's level.
   - *Agreed* (the owner, 2026-12-15: "Mehet, U1-U7" — the proposals
     below taken).  *Formerly open:*  Finalization automatic or held by default
     (proposed: automatic for one node after its backup, automatic for a
