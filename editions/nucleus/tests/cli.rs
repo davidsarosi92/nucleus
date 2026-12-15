@@ -2926,6 +2926,18 @@ fn nodes_of_ranges_joined_seen_and_decommissioned() {
         ) == "2"
             && one(1, "SELECT count(*) FROM nc_catalog.nodes") == "4"
     });
+    // Each node's release and the level its build reads, and the
+    // cluster's level, as every node says (§M29 U5).
+    until("the cluster's level told", &|| {
+        one(
+            1,
+            &format!(
+                "SELECT count(*) FROM nc_catalog.nodes WHERE release = '{}' \
+                 AND reads_level >= cluster_level AND cluster_level >= 1",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ) == "4"
+    });
     for i in 0..4 {
         let key = format!("\\x01k{i}");
         let (ok, out) = nucleus(

@@ -138,6 +138,8 @@ FORMATS = [
     ("text index", "disk", "crates/sql/src/text/index/store.rs", r"ROOT_VERSION"),
     ("text index segments", "disk", "crates/sql/src/text/index/segment.rs", r"VERSION"),
     ("range descriptors", "disk", "crates/range/src/desc.rs", r"VERSION"),
+    ("cluster record", "disk", "crates/raft/src/driver.rs", r"CLUSTER_RECORD_VERSION"),
+    ("cluster node records", "disk", "crates/raft/src/driver.rs", r"NODE_RECORD_VERSION"),
     ("PKCS #11 key blobs", "disk", "modules/pkcs11/src/lib.rs", r"BLOB_VERSION"),
     ("query fragments", "wire", "crates/sql/src/fragment.rs", r"VERSION|AGGREGATING"),
 ]

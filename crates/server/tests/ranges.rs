@@ -222,3 +222,52 @@ fn a_node_decommissioned_leaves() {
     });
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A node stopping hands its leaderships to the others first (PLAN.md
+/// §M29 U5: none of its ranges waits out an election while it is down,
+/// as for an upgrade, node by node); the store goes on serving, and
+/// every node says its build and the cluster's level.
+#[test]
+fn a_node_stopping_hands_its_leaderships_over() {
+    use nucleus_raft::Role;
+    let root = temp("leave");
+    let (nodes, ports) = servers(&root, &["a", "b", "c"]);
+    let leads = |n: &Arc<KvNode>| {
+        n.status()
+            .groups
+            .iter()
+            .filter(|(_, r)| *r == Role::Leader)
+            .count()
+    };
+    wait("every range on three, the first node leading one", || {
+        nodes[0]
+            .status()
+            .directory
+            .is_some_and(|d| d.ranges.iter().all(|r| r.voters.len() == 3))
+            && leads(&nodes[0]) > 0
+    });
+    // Every node's build said, the cluster's level told.
+    wait("the builds said and the level told", || {
+        nodes.iter().all(|n| {
+            let s = n.status();
+            s.level == nucleus_storage::compat::LEVEL
+                && s.directory.is_some_and(|d| {
+                    d.nodes.iter().all(|(_, r)| {
+                        r.build.release == nucleus_storage::compat::this_release()
+                            && r.build.reads == nucleus_storage::compat::LEVEL
+                    })
+                })
+        })
+    });
+    let started = Instant::now();
+    assert_eq!(nodes[0].leave(Duration::from_secs(10)), 0);
+    eprintln!("leaderships handed over in {:?}", started.elapsed());
+    nodes[0].stop();
+    let mut c = client(ports[1]);
+    let op = Op::Put {
+        key: vec![0x01, 7],
+        value: vec![7],
+    };
+    assert_eq!(c.kv(&op, 0).unwrap(), Reply::Done(None));
+    let _ = std::fs::remove_dir_all(&root);
+}

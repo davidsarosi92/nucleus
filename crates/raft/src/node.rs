@@ -217,6 +217,12 @@ pub enum Event {
         /// positive: they are ahead).
         offset: i64,
     },
+    /// Refused by the driver: its build does not read the cluster's
+    /// level (§M29 U5) — it stops, saying why.
+    TooOld {
+        #[allow(missing_docs)]
+        why: String,
+    },
 }
 
 /// The window over which a node keeps the highest offset each other
@@ -530,6 +536,9 @@ pub struct Setup {
     /// Its log's syncs taking longer than this on average (µs; `0`:
     /// never) make it slow (PLAN.md §M23 B4).
     pub slow_sync: u64,
+    /// Its build — its release, the newest level it reads — and whether
+    /// it holds the cluster's level where it is (PLAN.md §M29 U5).
+    pub build: crate::driver::NodeBuild,
 }
 
 /// Its log's syncs timed (PLAN.md §M23 B4), a window a heartbeat: slow
@@ -733,6 +742,15 @@ pub struct Node {
     cluster: u64,
     /// Refused by the driver: of another cluster, or its id another's.
     pub refused: bool,
+    /// Its build, with the fence it persisted (§M29 U5).
+    build: crate::driver::NodeBuild,
+    /// The cluster's level, as the driver last told it (0: not yet).
+    cluster_level: u32,
+    /// Refused because its build does not read the cluster's level: why.
+    too_old: Option<String>,
+    /// A write to its store failed where no fault could be returned (an
+    /// ack's addresses): the next round returns it, and the node stops.
+    store_fault: Option<nucleus_kv::Error>,
     /// Told by the driver it is gone (decommissioned): it lets every
     /// member go, takes no more messages, sends no more heartbeats.
     left: bool,
@@ -805,6 +823,10 @@ impl Node {
             locality: setup.locality.clone(),
             cluster: 0,
             refused: false,
+            build: setup.build,
+            cluster_level: 0,
+            too_old: None,
+            store_fault: None,
             left: false,
             source: None,
             hlc: Hlc::new(Source::DEFAULT_MAX_OFFSET),
@@ -1103,6 +1125,9 @@ impl Node {
     /// `None`: nothing to do.  An error: nothing of it may be taken as
     /// durable — no packet goes, the node stops.
     pub fn persist(&mut self) -> Fallible<Option<Round>> {
+        if let Some(e) = self.store_fault.take() {
+            return Err(Fault::Store(e));
+        }
         if !self.groups.has_ready() {
             return Ok(None);
         }
@@ -1910,6 +1935,7 @@ impl Node {
                 .map(|(g, r)| (g, r.membership_index()))
                 .collect(),
             slow: self.syncs.slow,
+            build: self.build,
         };
         if let Some(d) = self.driver.as_mut() {
             let ack = d.heartbeat(hb);
@@ -2012,6 +2038,22 @@ impl Node {
         self.driver_hint = Some(from);
         self.unanswered = 0;
         self.driver_silent = None;
+        if ack.refused && self.build.reads < ack.level {
+            // Too old for the cluster (§M29 U5): it stops, saying why.
+            if self.too_old.is_none() {
+                let why = format!(
+                    "this node's build (nucleus {}) reads levels up to {}; the cluster is at \
+                     level {}: run its release, or a later one",
+                    nucleus_storage::compat::unpack(self.build.release),
+                    self.build.reads,
+                    ack.level
+                );
+                self.too_old = Some(why.clone());
+                self.events.push(Event::TooOld { why });
+            }
+            self.refused = true;
+            return;
+        }
         if ack.refused {
             self.refused = true;
             // No range holds it, none will (it is never placed again):
@@ -2022,6 +2064,14 @@ impl Node {
         }
         self.cluster = ack.cluster;
         self.source = Some(ack.source);
+        self.cluster_level = ack.level;
+        // The fence heard, said in its heartbeats (§M29 U5).  Kept in
+        // memory alone: the cluster's level and fence are the system
+        // range's, and a node restarted hears the fence again at its next
+        // ack — a raise waits a heartbeat for it, no more.  (Written to
+        // its store, a write failed there poisons the store unseen until
+        // the node's next round: found by the simulator.)
+        self.build.knows = self.build.knows.max(ack.fence);
         if let Source::Hlc { max_offset } = ack.source {
             self.hlc.set_max_offset(max_offset);
         }
@@ -2041,10 +2091,13 @@ impl Node {
             if known.iter().any(|(n, a)| self.addresses.get(n) != Some(a)) {
                 self.addresses.extend(known);
                 let v = encode_addresses(&self.addresses);
-                // (A hint only: a write failed costs a restart its head
-                // start, nothing more — the store's faults stop the node
-                // at its next round.)
-                let _ = self.db.write_unsynced(|t| t.put(&addresses_key(), &v));
+                // (A hint only — but a write failed leaves the store
+                // refusing everything after: the node stops at its next
+                // round, not at whatever of its store it touches next,
+                // maybe long after — found by the simulator, §M29 U5.)
+                if let Err(e) = self.db.write_unsynced(|t| t.put(&addresses_key(), &v)) {
+                    self.store_fault = Some(e);
+                }
             }
             self.directory = Some(d);
         }
@@ -2224,6 +2277,80 @@ impl Node {
     /// Whether its clock was found off ([`Event::ClockOff`]).
     pub fn clock_off(&self) -> bool {
         self.clock_off
+    }
+
+    /// Its ranges' leaderships handed to other voters, before it stops
+    /// (PLAN.md §M29 U5: a node stopped for an upgrade leaves no range
+    /// without a leader for an election timeout — CockroachDB drains a
+    /// node so): each to a voter that keeps up, else to any other.  How
+    /// many it still leads (asked again until none, or the caller's
+    /// time is up).
+    pub fn lead_away(&mut self) -> usize {
+        let me = self.id();
+        let led: Vec<GroupId> = self
+            .groups
+            .rafts()
+            .filter(|(_, r)| r.role() == Role::Leader)
+            .map(|(g, _)| g)
+            .collect();
+        for &g in &led {
+            if let Some(r) = self.groups.raft_mut(g)
+                && r.transferring_to().is_none()
+            {
+                let others: Vec<NodeId> = r
+                    .membership()
+                    .voters
+                    .iter()
+                    .copied()
+                    .filter(|&v| v != me)
+                    .collect();
+                if let Some(to) = others
+                    .iter()
+                    .copied()
+                    .find(|&v| r.caught_up(v))
+                    .or_else(|| others.first().copied())
+                {
+                    let _ = r.transfer_leadership(to);
+                }
+            }
+        }
+        led.len()
+    }
+
+    /// Why it was refused as too old for the cluster ([`Event::TooOld`]).
+    pub fn too_old(&self) -> Option<&str> {
+        self.too_old.as_deref()
+    }
+
+    /// The cluster's level as the driver last told it (0: not yet) —
+    /// what a gate's writer checks (§M29 U5).
+    pub fn cluster_level(&self) -> u32 {
+        self.cluster_level
+    }
+
+    /// Whether an upgrade is under way, as this node knows (§M29 U5): its
+    /// directory's nodes (not gone) run different releases, or the level
+    /// is being raised.  Schema changes wait meanwhile.
+    pub fn mixed(&self) -> bool {
+        let mut releases = self.directory.iter().flat_map(|d| {
+            d.nodes
+                .iter()
+                .filter(|(_, r)| r.state != crate::driver::NodeState::Gone)
+                .map(|(_, r)| r.build.release)
+                // (0: not said yet.)
+                .filter(|&r| r != 0)
+        });
+        let first = releases.next();
+        releases.any(|r| Some(r) != first) || self.build.knows > self.cluster_level.max(1)
+    }
+
+    /// The driver's view, if this node runs it: the cluster's level and
+    /// fence, and whether its nodes run mixed releases.
+    pub fn driver_level(&self) -> Option<(u32, u32, bool)> {
+        self.driver.as_ref().map(|d| {
+            let (l, f) = d.level();
+            (l, f, d.mixed())
+        })
     }
 
     /// `count` timestamps (at least one) asked, for request `id`; they
@@ -2507,6 +2634,70 @@ mod tests {
         }
     }
 
+    /// A node says the fence it heard, and the level; refused by a
+    /// cluster at a level above what its build reads, it stops, saying
+    /// why (PLAN.md §M29 U5).
+    #[test]
+    fn a_node_says_the_fence_and_one_too_old_stops() {
+        let fs = SimFs::new(1);
+        let store =
+            LogStore::open(Arc::new(fs.clone()), Path::new("/raft"), 1 << 20).expect("opens");
+        let platform = Arc::new(SimPlatform::with_fs(1, fs.clone()));
+        let db = Database::open_on(platform, Path::new("/db"), nucleus_kv::Options::default())
+            .expect("opens");
+        let mut cfg = Config::new(1, &[]);
+        let groups = MultiNode::new(1, store, cfg.election_ticks, false);
+        cfg.voters = Vec::new();
+        let setup = Setup {
+            config: cfg,
+            initial: Vec::new(),
+            compact_every: u64::MAX,
+            quiescence: false,
+            keep_history: false,
+            system_records: Vec::new(),
+            timing: Timing::default(),
+            address: Vec::new(),
+            locality: Vec::new(),
+            shape: Shape::OFF,
+            slow_sync: 0,
+            build: crate::driver::NodeBuild {
+                release: 1 << 21,
+                reads: 2,
+                knows: 0,
+                hold: false,
+            },
+        };
+        let mut n = Node::open(groups, Engine::new(db), &setup).expect("opens");
+        let ack = |level: u32, fence: u32, refused: bool| Ack {
+            cluster: 9,
+            source: Source::Oracle,
+            history_from: 0,
+            history: Vec::new(),
+            refused,
+            gone: false,
+            directory: None,
+            collect: Vec::new(),
+            level,
+            fence,
+        };
+        n.take_ack(5, ack(1, 2, false));
+        assert_eq!((n.build.knows, n.cluster_level()), (2, 1));
+        n.take_ack(5, ack(1, 1, false));
+        assert_eq!(n.build.knows, 2, "a fence heard is not taken back");
+        assert!(n.too_old().is_none());
+        n.take_ack(5, ack(3, 3, true));
+        let why = n.too_old().expect("too old").to_owned();
+        assert!(
+            why.contains("reads levels up to 2") && why.contains("level 3"),
+            "{why}"
+        );
+        assert!(
+            n.events
+                .iter()
+                .any(|e| matches!(e, Event::TooOld { why: w } if *w == why))
+        );
+    }
+
     /// A split applied where a message made the new group's member before:
     /// it keeps the term and vote it persisted (else it could vote twice
     /// in a term); a member of a term before the range's start votes
@@ -2536,6 +2727,7 @@ mod tests {
                 locality: Vec::new(),
                 shape: Shape::OFF,
                 slow_sync: 0,
+                build: crate::driver::NodeBuild::default(),
             };
             let mut node = Node::open(groups, Engine::new(db), &setup).expect("opens");
             let hard = HardState {

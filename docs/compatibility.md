@@ -61,6 +61,8 @@ refused, naming both, and older ones still read:
 | text index | disk | 1 | `crates/sql/src/text/index/store.rs` |
 | text index segments | disk | 2 | `crates/sql/src/text/index/segment.rs` |
 | range descriptors | disk | 1 | `crates/range/src/desc.rs` |
+| cluster record | disk | 3 | `crates/raft/src/driver.rs` |
+| cluster node records | disk | 2 | `crates/raft/src/driver.rs` |
 | PKCS #11 key blobs | disk | 1 | `modules/pkcs11/src/lib.rs` |
 | query fragments | wire | 2 | `crates/sql/src/fragment.rs` |
 

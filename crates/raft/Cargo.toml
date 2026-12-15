@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 nucleus-kernels.workspace = true
 nucleus-kv.workspace = true
+nucleus-storage.workspace = true
 nucleus-platform.workspace = true
 nucleus-range.workspace = true
 

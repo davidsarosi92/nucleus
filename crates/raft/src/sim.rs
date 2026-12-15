@@ -993,6 +993,12 @@ impl Cluster {
                 .into_bytes(),
             shape: self.shape,
             slow_sync: SIM_SLOW_SYNC,
+            build: crate::driver::NodeBuild {
+                release: 1,
+                reads: nucleus_storage::compat::LEVEL,
+                knows: 0,
+                hold: false,
+            },
         };
         let node = boot(&fs, &setup, self.disk.segment_limit, self.trace);
         self.nodes.insert(
@@ -1077,6 +1083,7 @@ impl Cluster {
                 // (Counted where the frame was refused.)
                 Event::ClockAhead { .. } => {}
                 Event::ClockOff { .. } => self.clock_off(id),
+                Event::TooOld { .. } => self.clock_off(id),
             }
         }
     }
@@ -1399,7 +1406,10 @@ impl Cluster {
                     .node
                     .apps
                     .iter()
-                    .filter(|(_, a)| !a.unapplied.is_empty())
+                    // (Reads confirmed at an index applied already are
+                    // served too: with nothing more to apply they waited
+                    // forever — found by §M29 U5's timing.)
+                    .filter(|(_, a)| !a.unapplied.is_empty() || !a.reads.is_empty())
                     .map(|(&g, _)| g)
                     .collect();
                 for g in lagging {

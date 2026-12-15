@@ -15,7 +15,8 @@
 
 use crate::codec::{Reader, Writer};
 use crate::driver::{
-    Ack, Control, DirRange, Directory, Heartbeat, NodeRecord, Report, decode_change, encode_change,
+    Ack, Control, DirRange, Directory, Heartbeat, NodeBuild, NodeRecord, Report, decode_change,
+    encode_change,
 };
 use crate::multi::{Packet, Quiesce};
 use crate::range::Descriptor;
@@ -364,6 +365,7 @@ fn control(w: &mut Writer, m: &Control) {
                 w.u64(at);
             }
             w.u8(u8::from(hb.slow));
+            hb.build.write(w);
         }
         Control::Ack(a) => {
             w.u8(2);
@@ -400,6 +402,8 @@ fn control(w: &mut Writer, m: &Control) {
                 w.u64(g);
                 w.u64(at);
             }
+            w.u32(a.level);
+            w.u32(a.fence);
         }
         Control::Admin { range, command } => {
             w.u8(3);
@@ -484,6 +488,7 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
                     orphans
                 },
                 slow: bool(r)?,
+                build: NodeBuild::read(r)?,
             })
         }
         2 => {
@@ -538,6 +543,8 @@ fn read_control(r: &mut Reader<'_>) -> Option<Control> {
                     }
                     collect
                 },
+                level: r.u32()?,
+                fence: r.u32()?,
             })
         }
         3 => Control::Admin {
@@ -729,6 +736,12 @@ mod tests {
                 silent: vec![(2, 0), (3, 500)],
                 orphans: vec![(5, 0), (6, 40)],
                 slow: true,
+                build: NodeBuild {
+                    release: 1 << 21,
+                    reads: 2,
+                    knows: 1,
+                    hold: false,
+                },
             }),
             Control::Ack(Ack {
                 cluster: 77,
@@ -751,6 +764,8 @@ mod tests {
                 gone: false,
                 directory: None,
                 collect: Vec::new(),
+                level: 1,
+                fence: 2,
             }),
             Control::Ack(Ack {
                 cluster: 77,
@@ -769,6 +784,7 @@ mod tests {
                             address: b"10.0.0.2:20035".to_vec(),
                             locality: b"zone=b".to_vec(),
                             state: crate::driver::NodeState::Decommissioning,
+                            build: NodeBuild::default(),
                         },
                     )],
                     ranges: vec![
@@ -785,6 +801,8 @@ mod tests {
                     ],
                 }),
                 collect: vec![(7, 12)],
+                level: 3,
+                fence: 3,
             }),
             Control::Admin {
                 range: 4,

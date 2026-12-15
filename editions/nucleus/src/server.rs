@@ -639,6 +639,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .join(", ")
         ));
     }
+    // `--upgrade hold` holds the cluster's level too (§M29 U5).
+    let hold_level = !upgrade.finalize;
     let opts = Options {
         upgrade,
         sync,
@@ -886,6 +888,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut c = nucleus_server::kvnode::KvConfig::new(node_dir, address.clone(), peer);
         c.locality = locality.clone();
         c.join = join.clone();
+        c.hold = hold_level;
         if let Some(s) = node_dead_after {
             c.set_dead_after(std::time::Duration::from_secs(s));
         }
@@ -1238,6 +1241,20 @@ fn shut_down(db: &nucleus_kv::Database, kv: &dyn Kv) {
     nucleus_platform::log!(
         "nucleus: asked to stop: statements refused, a checkpoint next (ask again to stop at once)"
     );
+    // A node of a cluster's ranges hands its leaderships to the others
+    // first (PLAN.md §M29 U5: none of its ranges waits out an election
+    // while it is down — for an upgrade, node by node).
+    if let Some(n) = nucleus_server::kvnode::published() {
+        let still = n.leave(Duration::from_secs(2));
+        nucleus_platform::log!(
+            "nucleus: the node's leaderships handed over{}",
+            if still == 0 {
+                String::new()
+            } else {
+                format!(" but {still} (2 s up)")
+            }
+        );
+    }
     let (mut left, mut since) = (kv.running(), Instant::now());
     while left > 0
         && started.elapsed() < Duration::from_secs(2)

@@ -687,10 +687,20 @@ place.  Elsewhere (APFS) segments grow as written and dropped ones are
 deleted, as before; spares found there are deleted.
 
 **Crash rules.**  `open` cuts a torn tail of the last segment — in a
-preallocated one, writes zeros over the rest of it if what follows the
-records is not zeros or a record older than the segment (a torn record of
-its own, whose bytes a later record must not leave behind); a segment
-before the last must end where the next begins, or it is corruption.  Before a new segment is created, the previous
+preallocated one holding anything but zeros past its last whole record
+(a torn record, a recycled file's older ones, or a record of its own that
+a crash kept while losing one before it), the log goes on in a new
+segment from there (synced first, the directory too), so that end stays
+the log's end: written over, a record of the same length as the one lost
+would make the kept one read as the next — a commit back without those
+before it (found by the store's torn crashes one after another, §M29 U5;
+RocksDB starts a new log after recovery so).  The first sync after an
+open also syncs the directory (the entries found may not be durable),
+and a spare renamed into a segment is made durable before it is written
+(where a rename's two halves can survive apart, a crash could keep both
+names and the spare be taken again over live records) — both found by
+that test.  A segment before the last must end where the next begins, or
+it is corruption.  Before a new segment is created, the previous
 one is synced — an ordering sync (`sync_order`): the sync that makes a
 record of the new segment durable flushes it too, and a barrier orders it
 before the new segment's directory entry, so a non-last segment is never
@@ -2112,6 +2122,31 @@ restarted, and finds them reading its level.  A primary's level is
 raised at its open only; the replicas reconnecting do not raise a
 running one (§M29 U5 raises a cluster's while it runs).
 
+**A cluster's level (§M29 U5).**  Each node says its build in its
+heartbeat — its release, the newest level it reads, the highest fence it
+heard, and whether it holds the level (`--upgrade hold`) — kept in its
+node record (`nc_catalog.nodes`: `release`, `reads_level`,
+`cluster_level`).  The cluster record carries the cluster's level and a
+fence (CockroachDB's cluster version and its fences).  The driver
+finalizes: once every node not gone reads a higher level and none holds,
+that level becomes the fence, told in each node's answer; once each says
+it heard it, the level is raised, and told once the record raising it is
+applied.  A node joining or restarting that reads less than the
+cluster's level is refused, and stops with the reason ("run its release,
+or a later one" — Kafka's fencing of old binaries); a node down, not
+decommissioned, holds finalization back (its build stays as last said).
+While the nodes run different releases or a level is being raised, the
+cluster is *mixed* (the driver's view, and each node's from its
+directory): ranges are not reshaped (split, merged, evened out) — a
+range under-replicated is still placed —, a schema change (a commit
+writing the catalog) is refused, "waits until the cluster's upgrade is
+done" (TiDB's and Cassandra's rule), and a new replica goes to a node at
+least as new as the range's others where one fits (Elasticsearch's: a
+newer node's copy not sent to an older one).  A server asked to stop
+hands its ranges' leaderships to the other voters first (2 s at most;
+`KvNode::leave`), so none waits out an election while it is upgraded —
+node by node, as CockroachDB drains one.
+
 **Installing (§M14.17 E1).**  Where `dpkg-deb` / `rpmbuild` are
 installed, the musl targets also give `nucleus_<v>_<amd64|arm64|i386>.deb`
 and `nucleus-<v>-1.<arch>.rpm`: the static binaries in `/usr/bin`, any
@@ -3160,7 +3195,9 @@ them — its node's directory, not asked of the driver:
   driver, as last heard), `voters` (the ranges it is a voter of),
   `leaders` (those it leads), `silent_ms` (since this node last had a
   packet from it; null: never — nodes that share no range need not
-  talk).
+  talk), `release` (its build's, as it said; null: not yet),
+  `reads_level` (the newest level its build reads), `cluster_level` (the
+  cluster's, as this node was told; null: not yet) — §M29 U5.
 - **`nc_catalog.cluster_ranges`**: `range_id`, `start_key`, `end_key`
   (null: the last), `voters` (ids, comma-separated), `leader` (the node
   that last reported it), `role` (this node's member: `leader`,

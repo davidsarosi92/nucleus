@@ -792,6 +792,17 @@ impl KvTxn for ClusterTxn {
             .take()
             .ok_or_else(|| Error::Storage("the transaction has ended".into()))?;
         if self.wrote_watched {
+            // A schema change waits while the cluster is upgraded (PLAN.md
+            // §M29 U5, TiDB's and Cassandra's rule): nodes of two
+            // releases would read a catalog one of them wrote.  (Nothing
+            // was written: the writes are kept here until the commit.)
+            if self.t.node.status().mixed {
+                return Err(Error::Storage(
+                    "a schema change waits until the cluster's upgrade is done: its nodes \
+                     run different releases, or its level is being raised"
+                        .into(),
+                ));
+            }
             // A value no other commit writes: its id.
             txn.put(EPOCH, Some(txn.id().to_be_bytes().to_vec()));
         }

@@ -113,6 +113,13 @@ fn corrupt(what: &str) -> nucleus_kv::Error {
     nucleus_kv::Error::Storage(format!("the cluster's {what} record unreadable").into())
 }
 
+/// The cluster's record's form: 2 its timestamps' source (§M21), 3 its
+/// level and fence (§M29 U5).  Older ones are read.
+const CLUSTER_RECORD_VERSION: u8 = 3;
+
+/// A node's record's form: 2 its build (§M29 U5).  Older ones are read.
+const NODE_RECORD_VERSION: u8 = 2;
+
 /// The cluster's record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterRecord {
@@ -122,33 +129,103 @@ pub struct ClusterRecord {
     pub next_range: GroupId,
     /// Where its transactions' timestamps come from (PLAN.md D29).
     pub source: Source,
+    /// The cluster's level (PLAN.md §M29 U5): the newest formats its
+    /// nodes may write — what every gate is checked against.
+    pub level: u32,
+    /// The level being raised to: every active node says it heard it
+    /// before the level is raised (CockroachDB's fence); `level` when
+    /// none is.
+    pub fence: u32,
 }
 
 impl ClusterRecord {
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u8(2);
+        w.u8(CLUSTER_RECORD_VERSION);
         w.u64(self.id);
         w.u64(self.next_range);
         self.source.encode(&mut w);
+        w.u32(self.level);
+        w.u32(self.fence);
         w.0
     }
 
     fn decode(v: &[u8]) -> Option<Self> {
         let mut r = Reader::new(v);
         let version = r.u8()?;
-        (1..=2).contains(&version).then_some(())?;
+        (1..=CLUSTER_RECORD_VERSION)
+            .contains(&version)
+            .then_some(())?;
+        let id = r.u64()?;
+        let next_range = r.u64()?;
+        // (Before §M21: the oracle, the default.)
+        let source = if version >= 2 {
+            Source::decode(&mut r)?
+        } else {
+            Source::Oracle
+        };
+        // (Before §M29: level 1, the first release's formats.)
+        let (level, fence) = if version >= 3 {
+            (r.u32()?, r.u32()?)
+        } else {
+            (1, 1)
+        };
         let c = Self {
-            id: r.u64()?,
-            next_range: r.u64()?,
-            // (Before §M21: the oracle, the default.)
-            source: if version == 2 {
-                Source::decode(&mut r)?
-            } else {
-                Source::Oracle
-            },
+            id,
+            next_range,
+            source,
+            level,
+            fence,
         };
         r.done().then_some(c)
+    }
+}
+
+/// What a node's build reads and what it was told (PLAN.md §M29 U5):
+/// in its heartbeats, kept in its record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeBuild {
+    /// Its release (`nucleus_storage::compat::pack`; 0: not said).
+    pub release: u64,
+    /// The newest level it reads.
+    pub reads: u32,
+    /// The newest fence it heard (0: none yet).
+    pub knows: u32,
+    /// It holds the cluster's level where it is (`--upgrade hold`).
+    pub hold: bool,
+}
+
+impl Default for NodeBuild {
+    /// A node of a release before builds were said: level 1.
+    fn default() -> Self {
+        Self {
+            release: 0,
+            reads: 1,
+            knows: 1,
+            hold: false,
+        }
+    }
+}
+
+impl NodeBuild {
+    pub(crate) fn write(&self, w: &mut Writer) {
+        w.u64(self.release);
+        w.u32(self.reads);
+        w.u32(self.knows);
+        w.u8(u8::from(self.hold));
+    }
+
+    pub(crate) fn read(r: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            release: r.u64()?,
+            reads: r.u32()?,
+            knows: r.u32()?,
+            hold: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+        })
     }
 }
 
@@ -172,12 +249,14 @@ pub struct NodeRecord {
     pub locality: Vec<u8>,
     /// What it is to the cluster.
     pub state: NodeState,
+    /// Its build, as it last said (§M29 U5).
+    pub build: NodeBuild,
 }
 
 impl NodeRecord {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u8(1);
+        w.u8(NODE_RECORD_VERSION);
         w.bytes(&self.address);
         w.bytes(&self.locality);
         w.u8(match self.state {
@@ -185,12 +264,14 @@ impl NodeRecord {
             NodeState::Decommissioning => 1,
             NodeState::Gone => 2,
         });
+        self.build.write(&mut w);
         w.0
     }
 
     pub(crate) fn decode(v: &[u8]) -> Option<Self> {
         let mut r = Reader::new(v);
-        (r.u8()? == 1).then_some(())?;
+        let version = r.u8()?;
+        (1..=NODE_RECORD_VERSION).contains(&version).then_some(())?;
         let n = Self {
             address: r.bytes()?.to_vec(),
             locality: r.bytes()?.to_vec(),
@@ -199,6 +280,11 @@ impl NodeRecord {
                 1 => NodeState::Decommissioning,
                 2 => NodeState::Gone,
                 _ => return None,
+            },
+            build: if version >= 2 {
+                NodeBuild::read(&mut r)?
+            } else {
+                NodeBuild::default()
             },
         };
         r.done().then_some(n)
@@ -513,6 +599,9 @@ pub fn initial_records(
             id: cluster,
             next_range,
             source,
+            // The first node's build's: a new cluster at its level.
+            level: nucleus_storage::compat::LEVEL,
+            fence: nucleus_storage::compat::LEVEL,
         }
         .encode(),
     )];
@@ -608,6 +697,8 @@ pub struct Heartbeat {
     /// Its log's syncs slow lately (PLAN.md §M23 B4): no leader, no new
     /// replica, while it is.
     pub slow: bool,
+    /// Its build and the fence it heard (PLAN.md §M29 U5).
+    pub build: NodeBuild,
 }
 
 /// Who is where: the nodes and the ranges with their voters, as the
@@ -670,6 +761,12 @@ pub struct Ack {
     /// Its members to drop: the ranges' leaders reported it no member,
     /// as of the index it knew its members as of (none learned since).
     pub collect: Vec<(GroupId, Index)>,
+    /// The cluster's level and the fence being raised to (§M29 U5): a
+    /// node says the fence it heard; it is refused if it does
+    /// not read the level.
+    pub level: u32,
+    #[allow(missing_docs)]
+    pub fence: u32,
 }
 
 /// A message between a node and the driver.
@@ -851,6 +948,12 @@ pub struct Driver {
     /// the first was when it was asked ([`Driver::written`]).
     queued: u64,
     applied_writes: u64,
+    /// The cluster's level as the nodes are told it: raised once the
+    /// record raising it is applied (the record's in memory is raised as
+    /// it is queued, so every write of it after carries it).
+    told_level: u32,
+    /// The level being raised to, and the write count that makes it so.
+    raising: Option<(u64, u32)>,
     /// The write waiting is one of `pending`'s.
     waiting_pending: bool,
     /// When the change's admin command goes again.
@@ -952,6 +1055,7 @@ impl Driver {
             .unwrap_or(Hybrid::ZERO);
         let oracle =
             (cluster.source == Source::Oracle).then(|| Oracle::start(ceiling, Oracle::WINDOW));
+        let cluster_level = cluster.level;
         Ok(Self {
             node,
             term,
@@ -980,6 +1084,8 @@ impl Driver {
             pending: VecDeque::new(),
             queued: 0,
             applied_writes: 0,
+            told_level: cluster_level,
+            raising: None,
             waiting_pending: false,
             retry_at: 0,
             requests: VecDeque::new(),
@@ -1259,7 +1365,12 @@ impl Driver {
                 .nodes
                 .get(&hb.node)
                 .is_some_and(|n| n.state == NodeState::Gone);
+        // A node whose build does not read the cluster's level — what
+        // the others may write — is refused, joining or back (§M29 U5:
+        // Kafka's and CockroachDB's fencing of an old binary).
+        let too_old = hb.build.reads < self.cluster.level.max(self.told_level);
         let refused = gone
+            || too_old
             || (hb.cluster != 0 && hb.cluster != self.cluster.id)
             || self
                 .nodes
@@ -1275,17 +1386,31 @@ impl Driver {
                 gone,
                 directory: None,
                 collect: Vec::new(),
+                level: self.cluster.level.max(self.told_level),
+                fence: self.cluster.fence,
             };
         }
-        if !self.nodes.contains_key(&hb.node) {
-            let rec = NodeRecord {
-                address: hb.address.clone(),
-                locality: hb.locality.clone(),
-                state: NodeState::Active,
-            };
-            self.queue(vec![(record(NODE, Some(hb.node)), Some(rec.encode()))]);
-            self.nodes.insert(hb.node, rec);
-            self.changes += 1;
+        match self.nodes.get_mut(&hb.node) {
+            None => {
+                let rec = NodeRecord {
+                    address: hb.address.clone(),
+                    locality: hb.locality.clone(),
+                    state: NodeState::Active,
+                    build: hb.build,
+                };
+                self.queue(vec![(record(NODE, Some(hb.node)), Some(rec.encode()))]);
+                self.nodes.insert(hb.node, rec);
+                self.changes += 1;
+            }
+            // Its build or the fence it holds changed: kept (what holds
+            // the level back is read from the records).
+            Some(n) if n.build != hb.build && n.state != NodeState::Gone => {
+                n.build = hb.build;
+                let v = n.encode();
+                self.queue(vec![(record(NODE, Some(hb.node)), Some(v))]);
+                self.changes += 1;
+            }
+            Some(_) => {}
         }
         self.heard.insert(hb.node, self.now);
         if hb.slow {
@@ -1344,6 +1469,8 @@ impl Driver {
             gone: false,
             directory: (hb.directory != self.version()).then(|| self.directory()),
             collect,
+            level: self.told_level,
+            fence: self.cluster.fence,
         }
     }
 
@@ -1426,13 +1553,16 @@ impl Driver {
             return out;
         }
         self.retire();
+        self.finalize();
         if let Some(writes) = self.pending.pop_front() {
             self.waiting_pending = true;
             out.push(self.write(writes));
             return out;
         }
         if self.intent.is_none() {
-            if self.requests.is_empty() {
+            // Mixed releases (§M29 U5): no split or merge of its own
+            // until the upgrade is done (TiDB's and Cassandra's rule).
+            if self.requests.is_empty() && !self.mixed() {
                 self.reshape();
             }
             self.begin(&mut out);
@@ -1928,7 +2058,14 @@ impl Driver {
                 !members.contains(n) && self.fit(*n, rule) && self.liveness(*n) == Liveness::Live
             })
             .min_by_key(|&n| {
+                let release = |n: NodeId| self.nodes.get(&n).map_or(0, |r| r.build.release);
                 (
+                    // While releases are mixed, a node older than one of
+                    // the range's last (§M29 U5, Elasticsearch's rule: a
+                    // newer node's copy not sent to an older one) — a
+                    // replica there rather than none: before the level
+                    // is raised, every node reads what the others write.
+                    keep.iter().any(|&k| release(k) > release(n)),
                     // A slow node last (§M23 B4): a replica there rather
                     // than none.
                     self.slow.contains(&n),
@@ -2224,10 +2361,69 @@ impl Driver {
         {
             return;
         }
-        if out.is_empty() {
+        // Mixed releases: no replica moved to even the load out (a
+        // newer node's snapshot to an older one, Elasticsearch's rule) —
+        // a range short of its replicas is still placed, above.
+        if out.is_empty() && !self.mixed() {
             self.even_replicas(out);
         }
         self.even_leaders(out);
+    }
+
+    /// The active nodes (in service, or leaving): those the cluster's
+    /// level waits for — one not heard from lately too (a dead node not
+    /// decommissioned holds the level back, CockroachDB's rule).
+    fn active_builds(&self) -> impl Iterator<Item = &NodeBuild> {
+        self.nodes
+            .values()
+            .filter(|n| n.state != NodeState::Gone)
+            .map(|n| &n.build)
+    }
+
+    /// Whether the nodes run different releases, or a level is being
+    /// raised (§M29 U5).
+    pub fn mixed(&self) -> bool {
+        // (Release 0: not said yet — a node not heard since its record
+        // was written.)
+        let mut releases = self.active_builds().map(|b| b.release).filter(|&r| r != 0);
+        let first = releases.next();
+        releases.any(|r| Some(r) != first) || self.cluster.fence > self.told_level
+    }
+
+    /// The cluster's level as told to the nodes, and the fence.
+    pub fn level(&self) -> (u32, u32) {
+        (self.told_level, self.cluster.fence)
+    }
+
+    /// Finalization (§M29 U5, CockroachDB's cluster version): once every
+    /// active node reads a higher level and none holds it, that level is
+    /// the fence — each node says it heard it —; once each has, it
+    /// is the cluster's level, told to the nodes when the record raising
+    /// it is applied.
+    fn finalize(&mut self) {
+        if let Some((count, level)) = self.raising
+            && self.applied_writes >= count
+        {
+            self.told_level = level;
+            self.raising = None;
+            self.changes += 1;
+        }
+        if self.raising.is_some() || self.nodes.is_empty() {
+            return;
+        }
+        let reads = self.active_builds().map(|b| b.reads).min().unwrap_or(0);
+        let held = self.active_builds().any(|b| b.hold);
+        if self.cluster.fence == self.cluster.level && reads > self.cluster.level && !held {
+            self.cluster.fence = reads;
+            self.queue(vec![(record(CLUSTER, None), Some(self.cluster.encode()))]);
+            return;
+        }
+        let fence = self.cluster.fence;
+        if fence > self.cluster.level && self.active_builds().all(|b| b.knows >= fence) {
+            self.cluster.level = fence;
+            self.queue(vec![(record(CLUSTER, None), Some(self.cluster.encode()))]);
+            self.raising = Some((self.queued, fence));
+        }
     }
 
     /// One replica moved to even the nodes' loads out, once every range is
@@ -2493,6 +2689,10 @@ mod tests {
             silent: Vec::new(),
             orphans: Vec::new(),
             slow: false,
+            build: NodeBuild {
+                release: 1,
+                ..NodeBuild::default()
+            },
         }
     }
 
@@ -2520,6 +2720,71 @@ mod tests {
         apply(db, &out[0]);
         d.proposed(index);
         assert!(d.tick(index - 1).is_empty(), "nothing before it applies");
+    }
+
+    /// The cluster's level (PLAN.md §M29 U5): raised to a fence once
+    /// every active node reads it and none holds it, then to the level
+    /// once every one has said it heard the fence — told to the nodes when
+    /// the record is applied; a node that does not read it refused; a
+    /// node held back, or one not heard from that said less, holds it.
+    #[test]
+    fn the_level_is_fenced_then_raised() {
+        let db = store();
+        let mut d = load(&db);
+        let hb = |n: NodeId, release: u64, reads: u32, knows: u32, hold: bool| Heartbeat {
+            build: NodeBuild {
+                release,
+                reads,
+                knows,
+                hold,
+            },
+            ..heartbeat(n, Vec::new(), Vec::new())
+        };
+        let mut at = 1;
+        let mut run = |d: &mut Driver| {
+            for _ in 0..20 {
+                let out = d.tick(at);
+                if let Some(w) = out.iter().find(|a| matches!(a, Action::Write(_))) {
+                    apply(&db, w);
+                    at += 1;
+                    d.proposed(at);
+                }
+            }
+        };
+        for n in 1..=3 {
+            d.heartbeat(hb(n, 7, 1, 1, false));
+        }
+        run(&mut d);
+        assert_eq!(d.level(), (1, 1), "every node reads level 1 only");
+        // Two upgraded, one not: mixed, nothing raised.
+        d.heartbeat(hb(1, 8, 2, 1, false));
+        d.heartbeat(hb(2, 8, 2, 1, false));
+        run(&mut d);
+        assert_eq!(d.level(), (1, 1));
+        assert!(d.mixed());
+        // All three, one holding: nothing raised.
+        d.heartbeat(hb(3, 8, 2, 1, true));
+        run(&mut d);
+        assert_eq!(d.level(), (1, 1));
+        // None holding: the fence, told in the acks; the level waits for
+        // each node to persist it.
+        d.heartbeat(hb(3, 8, 2, 1, false));
+        run(&mut d);
+        assert_eq!(d.level(), (1, 2));
+        let ack = d.heartbeat(hb(1, 8, 2, 2, false));
+        assert_eq!((ack.level, ack.fence), (1, 2));
+        d.heartbeat(hb(2, 8, 2, 2, false));
+        run(&mut d);
+        assert_eq!(d.level(), (1, 2), "node 3 has not persisted it");
+        d.heartbeat(hb(3, 8, 2, 2, false));
+        run(&mut d);
+        assert_eq!(d.level(), (2, 2));
+        assert!(!d.mixed());
+        // A node that reads less is refused, told the level; a driver
+        // after this one loads it.
+        let ack = d.heartbeat(hb(4, 7, 1, 0, false));
+        assert!(ack.refused && !ack.gone && ack.level == 2, "{ack:?}");
+        assert_eq!(load(&db).level(), (2, 2));
     }
 
     /// Timestamps from the oracle: a ceiling persisted before the first,
@@ -2605,9 +2870,21 @@ mod tests {
                 id: 5,
                 next_range: 9,
                 source,
+                level: 3,
+                fence: 4,
             };
             assert_eq!(ClusterRecord::decode(&c.encode()), Some(c));
         }
+        // A record from before §M29: level 1.
+        let mut w = Writer::default();
+        w.u8(2);
+        w.u64(5);
+        w.u64(9);
+        Source::Oracle.encode(&mut w);
+        assert_eq!(
+            ClusterRecord::decode(&w.0).map(|c| (c.level, c.fence)),
+            Some((1, 1))
+        );
         // A record from before §M21: the oracle.
         let mut w = Writer::default();
         w.u8(1);
@@ -2621,8 +2898,24 @@ mod tests {
             address: b"10.0.0.1:20035".to_vec(),
             locality: b"region=eu".to_vec(),
             state: NodeState::Decommissioning,
+            build: NodeBuild {
+                release: 77,
+                reads: 3,
+                knows: 2,
+                hold: true,
+            },
         };
-        assert_eq!(NodeRecord::decode(&n.encode()), Some(n));
+        assert_eq!(NodeRecord::decode(&n.encode()), Some(n.clone()));
+        // A record from before §M29: level 1, its release not said.
+        let mut w = Writer::default();
+        w.u8(1);
+        w.bytes(&n.address);
+        w.bytes(&n.locality);
+        w.u8(1);
+        assert_eq!(
+            NodeRecord::decode(&w.0).map(|r| r.build),
+            Some(NodeBuild::default())
+        );
         for c in [
             Change::Split {
                 left: 2,
@@ -3301,6 +3594,29 @@ mod tests {
         // Too many: the most crowded goes (1 and 3 share a zone).
         let d = placing(&at, &[1, 2, 3, 4], &[], &[]);
         assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 4], vec![]));
+        // Releases mixed (§M29 U5): the range's nodes upgraded, the us
+        // node not — the new replica on an upgraded node, though less
+        // diverse; on the older one if no other fits.
+        let mut d = placing(&at, &[1, 2], &[], &[]);
+        for (n, loc) in [(1, at[0].1), (2, at[1].1), (5, at[4].1)] {
+            let mut hb = heartbeat(n, Vec::new(), Vec::new());
+            hb.locality = loc.as_bytes().to_vec();
+            hb.build.release = 2;
+            d.heartbeat(hb);
+        }
+        assert!(d.mixed());
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2], vec![5]));
+        let mut d = placing(&at[..2], &[1, 2], &[], &[]);
+        for (n, loc) in [(1, at[0].1), (2, at[1].1)] {
+            let mut hb = heartbeat(n, Vec::new(), Vec::new());
+            hb.locality = loc.as_bytes().to_vec();
+            hb.build.release = 2;
+            d.heartbeat(hb);
+        }
+        let mut hb = heartbeat(4, Vec::new(), Vec::new());
+        hb.locality = at[3].1.as_bytes().to_vec();
+        d.heartbeat(hb);
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2], vec![4]));
     }
 
     /// A voter's node dead is replaced — a learner added elsewhere, then

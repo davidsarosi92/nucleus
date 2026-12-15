@@ -328,7 +328,7 @@ are marked ✅.
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⬜ |
-| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last) |
+| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed) |
 
 ---
 
@@ -21274,6 +21274,48 @@ design documents and papers read, no other project's source.
       next restart (raising a running one is U5's, for clusters).
     - **U5 — the cluster version and finalization**: (5), with the
       mixed-version restrictions and leaders moved before a stop.
+      ✅ 2026-12-15 (DOCS §6.3, §4.5).  Each node says its build in its
+      heartbeat (`NodeBuild`: release, the newest level it reads, the
+      highest fence heard, held), kept in its node record (v2; v1 reads
+      as release 0, level 1) and shown in `nc_catalog.nodes`; the
+      cluster record (v3) carries the level and a fence.  The driver's
+      `finalize`: every node not gone reads more and none holds → the
+      fence raised, told in each answer; every node heard it → the level
+      raised, told once its record is applied (CockroachDB's cluster
+      version and fences, from its documentation).  A node reading less
+      than the cluster's level is refused at its join and stops with the
+      reason (Kafka's fencing).  While mixed (releases differ, or a level
+      being raised): no reshaping (an under-replicated range still
+      placed), schema changes refused on the cluster (TiDB, Cassandra),
+      a new replica on a node at least as new as the range's others
+      where one fits (Elasticsearch); a server asked to stop hands its
+      leaderships to the other voters first (2 s at most; CockroachDB's
+      drain).  The fence a node heard is kept in memory, not written: a
+      write of it in the answer's path, tried, poisoned the store unseen
+      when it failed — and so did the addresses' write already there
+      (seed 2362): a failed write there now stops the node, which
+      restarts (`store_fault`).  `compat.py` tracks both record forms.
+      Tested: the level fenced then raised, held by a node, a node too
+      old refused and stopping (driver and node units); a node stopping
+      hands its leaderships over (2.6 s, three nodes); a schema change
+      refused while a node plays another release; the four-node CLI
+      test reads every node's release and level.
+      *Found on the way — three WAL durability bugs*, by the simulator's
+      fault runs (`raft_under_faults`, seed 547: a session lost on one
+      node) and a new store test (`torn_crashes_one_after_another_where_
+      files_are_written_in_place`: ten crashes in a row a seed, torn
+      writes, 1000 seeds in CI, 20 000 run once): (1) on a file system
+      written in place, a crash could lose a record and keep a later
+      one; the next record of the same length over the lost one made the
+      kept one read as the next — now the log goes on in a new segment
+      past a tail that is not zeros (RocksDB starts a new log after
+      recovery; the test without it fails); (2) a spare renamed into a
+      segment, its directory entry not synced, could survive under both
+      names and be taken again over live records — the directory is
+      synced after the rename; (3) segment entries found at open were
+      taken as durable — the first sync after an open syncs the
+      directory.  And a simulator bug: a node applying late served no
+      confirmed read (its reads waited for nothing to apply).
     - **U6 — the tests** (7): the corpus machinery, the restart and
       mixed-version runs (with switches before the first release, real
       releases after).

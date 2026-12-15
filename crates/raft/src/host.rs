@@ -122,6 +122,11 @@ pub struct Status {
     pub snapshots: u64,
     /// Snapshots its ranges' members installed, since it started.
     pub installs: u64,
+    /// The cluster's level, as the driver last told it (0: not yet;
+    /// PLAN.md §M29 U5).
+    pub level: u32,
+    /// An upgrade under way, as it knows ([`Node::mixed`]).
+    pub mixed: bool,
 }
 
 /// Where frames for a host go in: cloneable, for a transport's threads.
@@ -190,11 +195,19 @@ pub fn joining_node(id: NodeId, address: &[u8], locality: &[u8]) -> Setup {
         // (A log's sync averaging 100 ms: something is wrong with its
         // disk.)
         slow_sync: 100_000,
+        build: crate::driver::NodeBuild {
+            release: nucleus_storage::compat::this_release(),
+            reads: nucleus_storage::compat::LEVEL,
+            knows: 0,
+            hold: false,
+        },
     }
 }
 
 enum Input {
     Frame(Vec<u8>),
+    /// Its leaderships handed away; how many it still leads.
+    Leave(Sender<usize>),
     Call(Op, Sender<Answer>),
     Ask(Request, Sender<bool>),
     Time(u32, Sender<Option<Hybrid>>),
@@ -352,6 +365,26 @@ impl Host {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Its ranges' leaderships handed to other voters, before it stops
+    /// ([`Node::lead_away`], PLAN.md §M29 U5): asked until it leads none
+    /// or `within` is up.  How many it still leads.
+    pub fn leave(&self, within: Duration) -> usize {
+        let end = Instant::now() + within;
+        loop {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if self.tx.send(Input::Leave(tx)).is_err() {
+                return 0;
+            }
+            let led = rx
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap_or(usize::MAX);
+            if led == 0 || Instant::now() >= end {
+                return led;
+            }
+            std::thread::sleep(Duration::from_millis(50).min(end - Instant::now()));
+        }
     }
 
     /// Stopped, its thread joined.
@@ -534,7 +567,11 @@ impl Run {
                         }
                         more += 1;
                     }
-                    if !go || !self.drain() || self.node.clock_off() {
+                    if !go
+                        || !self.drain()
+                        || self.node.clock_off()
+                        || self.node.too_old().is_some()
+                    {
                         break;
                     }
                 }
@@ -564,7 +601,7 @@ impl Run {
         if missed > 0 {
             self.node.lease_ticks(missed);
         }
-        if !self.tick() || self.node.clock_off() {
+        if !self.tick() || self.node.clock_off() || self.node.too_old().is_some() {
             Due::Stop
         } else {
             Due::Ticked
@@ -716,6 +753,9 @@ impl Run {
                     },
                 );
                 self.ask_time(id, count);
+            }
+            Input::Leave(reply) => {
+                let _ = reply.send(self.node.lead_away());
             }
             Input::Stop => return false,
         }
@@ -1088,6 +1128,11 @@ impl Run {
                     let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
                     s.clock_refused = (s.clock_refused.0 + 1, by);
                 }
+                Event::TooOld { why } => {
+                    // It stops (below), as for a clock off.
+                    self.status.lock().unwrap_or_else(|e| e.into_inner()).failed =
+                        Some(format!("refused by the cluster: {why}"));
+                }
                 Event::ClockOff { offset } => {
                     // It stops (below): its clock must be put right first.
                     self.status.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(format!(
@@ -1161,6 +1206,8 @@ impl Run {
             })
             .collect();
         s.left = self.node.left();
+        s.level = self.node.cluster_level();
+        s.mixed = self.node.mixed();
         s.source = self.node.source();
     }
 }

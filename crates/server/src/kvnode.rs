@@ -74,6 +74,15 @@ pub struct KvConfig {
     pub heartbeat_ticks: u64,
     /// The driver's timing, in ticks (when it runs here).
     pub timing: Timing,
+    /// It holds the cluster's level (`--upgrade hold`, PLAN.md §M29 U5):
+    /// no level above what the cluster is at is finalized while it is a
+    /// node.
+    pub hold: bool,
+    /// The build it says it is, if not this one's: a release and the
+    /// newest level it reads — for tests of clusters whose nodes run
+    /// different releases (PLAN.md §M29 U5, U6), a release before the
+    /// first played so.
+    pub played: Option<(u64, u32)>,
 }
 
 impl KvConfig {
@@ -101,6 +110,8 @@ impl KvConfig {
                 dead_after: 30_000,
                 retry: 300,
             },
+            hold: false,
+            played: None,
         }
     }
 }
@@ -327,6 +338,10 @@ impl KvNode {
         let mut setup =
             host::joining_node(id, config.address.as_bytes(), config.locality.as_bytes());
         setup.timing = config.timing;
+        setup.build.hold = config.hold;
+        if let Some((release, reads)) = config.played {
+            (setup.build.release, setup.build.reads) = (release, reads);
+        }
         let node = open(&config.dir, &setup)?;
         let call_timeout = Duration::from_secs(5);
         let mut join = config.join.clone();
@@ -377,6 +392,12 @@ impl KvNode {
     /// What it is now.
     pub fn status(&self) -> host::Status {
         self.host.status()
+    }
+
+    /// Its ranges' leaderships handed to other nodes, for a stop (PLAN.md
+    /// §M29 U5): within `within` at most.  How many it still leads.
+    pub fn leave(&self, within: Duration) -> usize {
+        self.host.leave(within)
     }
 
     /// Stopped: it runs Raft no more and its calls fail, while those who
@@ -769,7 +790,8 @@ fn text(b: &[u8]) -> nucleus_sql::Value {
 /// `nc_catalog.nodes`: the cluster's nodes of ranges, as this server's
 /// node was last told (empty if it runs none) — each one's address,
 /// locality and state, the voters it holds, whether it runs the driver,
-/// and how long since this node last heard from it.
+/// how long since this node last heard from it, its release and the
+/// newest level it reads, and the cluster's level (§M29 U5).
 #[derive(Debug)]
 pub struct NodesView;
 
@@ -794,6 +816,9 @@ impl nucleus_sql::ext::CatalogView for NodesView {
             ("voters", T::BigInt),
             ("leaders", T::BigInt),
             ("silent_ms", T::BigInt),
+            ("release", T::Text),
+            ("reads_level", T::BigInt),
+            ("cluster_level", T::BigInt),
         ]
         .into_iter()
         .map(|(n, t)| (n.to_string(), t))
@@ -847,6 +872,19 @@ impl nucleus_sql::ext::CatalogView for NodesView {
                         bigint(0)
                     } else {
                         silent.map_or(V::Null, |&(_, t)| bigint(t.saturating_mul(tick)))
+                    },
+                    // Its build as it last said (§M29 U5; none: a node
+                    // of a release before builds were said).
+                    if r.build.release == 0 {
+                        V::Null
+                    } else {
+                        V::Text(nucleus_storage::compat::unpack(r.build.release))
+                    },
+                    bigint(u64::from(r.build.reads)),
+                    if s.level == 0 {
+                        V::Null
+                    } else {
+                        bigint(u64::from(s.level))
                     },
                 ]
             })

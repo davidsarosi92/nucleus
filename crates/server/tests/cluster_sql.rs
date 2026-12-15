@@ -90,6 +90,15 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 /// SQL on the cluster's ranges on a port of its own (the ports given);
 /// every range on all three.
 fn servers(root: &std::path::Path, source: &str) -> (Nodes, Vec<u16>) {
+    servers_played(root, source, None)
+}
+
+/// [`servers`], the third node playing another release, if one is given.
+fn servers_played(
+    root: &std::path::Path,
+    source: &str,
+    played: Option<(u64, u32)>,
+) -> (Nodes, Vec<u16>) {
     let one = one_at_a_time();
     let listeners: Vec<TcpListener> = (0..3)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
@@ -118,6 +127,9 @@ fn servers(root: &std::path::Path, source: &str) -> (Nodes, Vec<u16>) {
         c.locality = format!("zone={}", ["a", "b", "c"][i]);
         if i > 0 {
             c.join = vec![address(0)];
+        }
+        if i == 2 {
+            c.played = played;
         }
         let node = KvNode::start(c).unwrap();
         nodes.push(Arc::clone(&node));
@@ -295,6 +307,29 @@ fn a_catalog_change_is_seen_through_every_server() {
     run(&mut b, "INSERT INTO t VALUES (1, 2, 3, 4)");
     let rows = a.rows("SELECT * FROM t", &[]).unwrap();
     assert_eq!((rows.len(), rows[0].len()), (1, 4), "the table made again");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// While its nodes run different releases, a cluster takes no schema
+/// change (PLAN.md §M29 U5: nodes of two releases would read a catalog
+/// one of them wrote); a statement that changes no schema runs.
+#[test]
+fn a_schema_change_waits_while_releases_are_mixed() {
+    let root = temp("mixed");
+    let release = nucleus_storage::compat::this_release();
+    let (nodes, ports) = servers_played(
+        &root,
+        "oracle",
+        Some((release + 1, nucleus_storage::compat::LEVEL)),
+    );
+    let mut a = client(ports[0]);
+    wait("the releases heard", || nodes[0].status().mixed);
+    let e = a
+        .execute("CREATE TABLE t (id INT PRIMARY KEY)", &[])
+        .unwrap_err();
+    assert!(e.to_string().contains("upgrade"), "{e}");
+    assert_eq!(int(&a.rows("SELECT 1 + 1", &[]).unwrap()[0][0]), 2);
+    drop(nodes);
     let _ = std::fs::remove_dir_all(&root);
 }
 
