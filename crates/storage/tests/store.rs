@@ -1669,3 +1669,129 @@ fn torn_crashes_one_after_another_where_files_are_written_in_place() {
         }
     }
 }
+
+/// Builds of different levels opening the same store one after another,
+/// crashes torn between and during them (PLAN.md §M29 U6: FoundationDB's
+/// restart tests — the old build's run, then the new build over its
+/// files, the same faults): each life a build one level up, the same, or
+/// one down (a rollback), raising at its open or holding, backing up or
+/// not.  A level is never lowered; a build below it is refused, naming
+/// the newer level, and nothing else; one at or above it opens the state
+/// after a batch past every one acknowledged, raised to its level if it
+/// finalizes (unless a crash cut the open short).
+#[test]
+fn builds_of_other_levels_one_after_another_through_crashes() {
+    use nucleus_storage::upgrade::Record;
+    let seeds: Vec<u64> = match std::env::var("NUCLEUS_SEED") {
+        Ok(s) => vec![s.parse().expect("a seed")],
+        Err(_) => (0..300).collect(),
+    };
+    let (mut raised, mut refused, mut held) = (0, 0, 0);
+    for seed in seeds {
+        let _clear = encrypt_if_odd(seed);
+        let p = sim(seed);
+        p.sim_fs().set_writes_in_place(seed % 4 != 0);
+        p.sim_fs().set_faults(Faults {
+            crash_mode: CrashMode::Torn,
+            ..Faults::default()
+        });
+        let rng = SplitMix64::new(seed ^ 0x1e7e1);
+        let mut models = vec![Model::new()];
+        let mut acked = 0usize;
+        // The level as last seen open, and the highest any build asked.
+        let (mut seen, mut highest) = (1u32, 1u32);
+        for life in 0..10 {
+            p.sim_fs().crash_after_ops(20 + rng.below(200));
+            let level = match rng.below(4) {
+                0 => seen.saturating_sub(1).max(1),
+                1 => seen,
+                _ => (seen + 1).min(4),
+            };
+            highest = highest.max(level);
+            let mut o = opts();
+            o.upgrade.target_level = Some(level);
+            o.upgrade.finalize = rng.below(3) != 0;
+            o.upgrade.backup = rng.below(2) == 0;
+            let finalize = o.upgrade.finalize;
+            let ctx = format!(
+                "seed {seed} life {life} (a build of level {level}, finalizing {finalize})"
+            );
+            let r = (|| -> Result<(), Error> {
+                let (store, rec) =
+                    Store::open(Arc::clone(&p) as Arc<dyn Platform>, Path::new(DIR), &o)?;
+                let now = store.versions().level;
+                assert!(
+                    now >= seen && now <= level && now <= highest,
+                    "{ctx}: open at level {now}, seen {seen} before"
+                );
+                if finalize && now < level {
+                    let held = Record::read(p.fs(), Path::new(DIR))?.and_then(|r| r.held);
+                    assert!(
+                        held.is_some(),
+                        "{ctx}: finalizing, left at {now} with no reason"
+                    );
+                }
+                if now == level && level > seen {
+                    raised += 1;
+                } else if now < level {
+                    held += 1;
+                }
+                seen = now;
+                let k = rec.meta as usize;
+                assert!(
+                    k >= acked && k < models.len(),
+                    "{ctx}: recovered batch {k}, acked {acked}, {} written",
+                    models.len() - 1
+                );
+                let got: Model = store
+                    .read()?
+                    .range(Bound::Unbounded, Bound::Unbounded)?
+                    .collect::<Result<_, _>>()?;
+                assert!(got == models[k], "{ctx}: not the state after batch {k}");
+                models.truncate(k + 1);
+                for _ in 0..1 + rng.below(12) {
+                    let i = models.len() as u64;
+                    let b = random_batch(&rng, i);
+                    let mut m = models.last().expect("a state").clone();
+                    apply(&mut m, &b);
+                    models.push(m);
+                    let lsn = store.write(&b)?;
+                    if rng.below(3) == 0 {
+                        store.wait_durable(lsn)?;
+                        acked = acked.max(i as usize);
+                    }
+                    if rng.below(5) == 0 {
+                        store.checkpoint()?;
+                        acked = acked.max(i as usize);
+                    }
+                }
+                Ok(())
+            })();
+            match r {
+                Ok(()) => {}
+                Err(Error::Newer(why)) => {
+                    // Refused: only a build below a level some build
+                    // raised it to.
+                    assert!(level < highest, "{ctx}: refused: {why}");
+                    assert!(
+                        why.contains(&format!("reads levels 1 to {level}")),
+                        "{ctx}: {why}"
+                    );
+                    refused += 1;
+                }
+                Err(e) => {
+                    // Else only the crash it was given.
+                    let e = format!("{e:?}");
+                    assert!(
+                        e.contains("Crash") || e.contains("StaleHandle"),
+                        "{ctx}: {e}"
+                    );
+                }
+            }
+            if p.sim_fs().crash_count() <= life {
+                p.sim_fs().crash();
+            }
+        }
+    }
+    eprintln!("{raised} raised, {held} held, {refused} refused as newer");
+}

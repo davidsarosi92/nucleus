@@ -392,7 +392,10 @@ fn files(fs: &dyn FileSystem, dir: &Path, rel: &Path) -> std::io::Result<Vec<Pat
         }
         match fs.list_dir(&dir.join(&r)) {
             Ok(_) => out.extend(files(fs, dir, &r)?),
-            Err(_) => out.push(r),
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => out.push(r),
+            // (Any other failure to list it is the error, as in
+            // `remove_tree`.)
+            Err(e) => return Err(e),
         }
     }
     Ok(out)
@@ -410,7 +413,13 @@ pub(crate) fn remove_tree(fs: &dyn FileSystem, path: &Path) -> std::io::Result<(
             }
             fs.remove_dir(path)
         }
-        Err(_) => fs.remove_file(path),
+        // Not a directory: a file, removed.
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => fs.remove_file(path),
+        // Any other failure to list it is the error — not taken for a
+        // file, the rest of the tree removed past it (found by builds of
+        // other levels through crashes, PLAN.md §M29 U6: an I/O error in
+        // the listing came back later as "not empty", or not at all).
+        Err(e) => Err(e),
     }
 }
 

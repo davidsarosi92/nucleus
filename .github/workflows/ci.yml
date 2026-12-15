@@ -274,6 +274,22 @@ jobs:
           bin=$(find "$old" -type f -path '*/bin/nucleus' | head -1)
           echo "drivers against $tag ($bin)"
           scripts/driver-tests.sh "$bin" rust python js java c cpp
+      # Every release's corpus — databases its own binary wrote, every
+      # feature used: embedded, under the owner's root key, a server
+      # killed, a cluster — opened (upgraded) by this build and answering
+      # as the writing build did; this build's own written and checked
+      # first (PLAN.md §M29 U6; PostgreSQL's buildfarm, RocksDB).
+      - name: Every release's corpus opened by this build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          corpora=$(mktemp -d)
+          python3 scripts/corpus.py write target/release/nucleus "$corpora/this-build.tar.gz"
+          for tag in $(git tag -l 'v*'); do
+            # (A release before corpora were kept has none.)
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'nucleus-*-corpus.tar.gz' --dir "$corpora" 2>/dev/null || echo "$tag: no corpus"
+          done
+          python3 scripts/corpus.py check target/release/nucleus "$corpora"/*.tar.gz
       # The drivers' packages built and opened: the licence notices each
       # carries (PLAN.md §M28) — the wheel and the npm package carry the
       # database inside, the jar the Java driver alone.

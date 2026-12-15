@@ -2070,7 +2070,12 @@ elsewhere and then only if the volume has the room (`free_space` —
 `statfs`, `statvfs`, `GetDiskFreeSpaceExW`; the files' size and a tenth
 more, at least 64 MiB), the `BACKUP-DONE` marker last (a backup without
 it, cut short by a crash, is removed and made again), and (3) raises the
-level, synced before a gated format can be written.  Short of room, with
+level, synced before a gated format can be written.  Walking a tree
+(the backup's files, a backup removed), only a listing that fails as
+`NotADirectory` is taken for a file — every file system says so of a
+file (`list_dir`; the OS's error mapped where it names it otherwise) —;
+any other failure to list is the error (found by U6's builds through
+crashes: an I/O error there came back as "not empty", or not at all).  Short of room, with
 `finalize` off (`upgrade = hold`), or a backup already at the path, the
 database opens at its own level — the release before still opens it —
 and the log and the record say why.  The record of the last upgrade is
@@ -2146,6 +2151,39 @@ newer node's copy not sent to an older one).  A server asked to stop
 hands its ranges' leaderships to the other voters first (2 s at most;
 `KvNode::leave`), so none waits out an election while it is upgraded —
 node by node, as CockroachDB drains one.
+
+**Upgrades tested (§M29 U6).**  Three ways, each with faults:
+- *Every release's corpus* (`scripts/corpus.py`): databases a release's
+  own binary wrote, every feature used — tables of every kind of value,
+  indexes (B-tree, unique, expression, text, HNSW), an enum, a sequence,
+  a continuous materialized view, a role, a policy, updates and deletes
+  — `embedded/` (through `nucleus sql <dir>`), `user-key/` (under a root
+  key the owner gives), `killed/` (a server killed, its last commits in
+  the WAL alone) and `cluster/` (three nodes, SQL on the cluster's
+  ranges, started again at the ports it was written at); with the
+  answers the writing build gave to its questions
+  (`scripts/corpus/checks.sql`, kept in the archive, so a later change
+  to them leaves older corpora their own).  The release workflow writes
+  `nucleus-<v>-corpus.tar.gz` beside the packages; CI writes this
+  build's, downloads every release's and opens each with this build,
+  every answer compared (PostgreSQL's buildfarm, RocksDB's format
+  tests).
+- *Builds of other levels one after another through crashes*
+  (`crates/storage/tests/store.rs`): ten lives a seed, each a build one
+  level up, the same or one down, finalizing or holding, backing up or
+  not, crashed torn between and during — a level never lowered, a build
+  below it refused naming the newer one and nothing else, the state the
+  one after a batch past every one acknowledged (FoundationDB's restart
+  tests: the old build's run, then the new build over its files).
+- *Rolling upgrades under faults* (`crates/raft/tests/sim.rs`, the
+  simulator; CockroachDB's mixed-version runs, TigerBeetle's findings):
+  three nodes, clients all the while, each node in turn started on a
+  release reading a level more — the level never raised while one runs
+  the older build (down or up); rolled back before the end; a new node
+  on the new release joining the old cluster; release 1 again after the
+  level is raised, refused and stopped; two upgrades in quick succession;
+  the history linearizable, the stores whole.  (A mutation raising the
+  level by the newest node's build instead of the oldest's is caught.)
 
 **Installing (§M14.17 E1).**  Where `dpkg-deb` / `rpmbuild` are
 installed, the musl targets also give `nucleus_<v>_<amd64|arm64|i386>.deb`

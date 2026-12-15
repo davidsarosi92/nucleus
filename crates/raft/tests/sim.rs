@@ -893,3 +893,251 @@ fn range_change_costs() {
         );
     }
 }
+
+/// Rolling upgrades under faults (PLAN.md §M29 U6; CockroachDB's mixed-
+/// version runs, TigerBeetle's findings): three nodes at release 1, its
+/// clients all the while; each node in turn stopped and started on
+/// release 2, which reads a level more — the cluster's level never
+/// raised while one runs release 1, a node rolled back to it before the
+/// end taken back; once all run release 2, the level raised on every
+/// node.  Then release 1 again on a node: refused, it stops; release 2
+/// again, it rejoins.  A seed in three, release 3 right after (two
+/// upgrades in quick succession); a seed in four, a node down a while
+/// before its turn; a seed in four, a node replaced by a new one on
+/// release 2 before the rest (a new node joining an old cluster, a fresh
+/// disk) — one replaced by a kill decommissioned, as a node dead and not
+/// decommissioned holds the level back.  Through it all the clients' history
+/// linearizable and the stores whole.  `NUCLEUS_SIM_CASES` sets how many
+/// seeds, `NUCLEUS_SEED` runs one.
+#[test]
+fn rolling_upgrades_under_faults() {
+    let cases: u64 = std::env::var("NUCLEUS_SIM_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let one: Option<u64> = std::env::var("NUCLEUS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let seeds: Vec<u64> = match one {
+        Some(s) => vec![s],
+        None => (0..cases).collect(),
+    };
+    let level = nucleus_storage::compat::LEVEL;
+    let (mut rollbacks, mut twice, mut refused) = (0, 0, 0);
+    let (mut downs, mut replaced) = (0, 0);
+    for seed in seeds {
+        let r = SplitMix64::new(seed);
+        let net = Faults {
+            loss_ppm: [0, 10_000, 100_000][r.below(3) as usize],
+            duplicate_ppm: [0, 10_000][r.below(2) as usize],
+            delay: (200, [2_000, 10_000][r.below(2) as usize]),
+            long_delay_ppm: [0, 1_000][r.below(2) as usize],
+            long_delay: 1_000_000,
+        };
+        let groups = [1, 3][r.below(2) as usize];
+        let faults_per_second = [0, 2, 10][r.below(3) as usize];
+        let rollback = r.below(3) == 0;
+        let again = r.below(3) == 0;
+        let down = r.below(4) == 0;
+        let replace = r.below(4) == 0;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut c = Cluster::with_groups(seed, 3, groups, net, |c| c);
+            c.kv_ops_per_second = 100;
+            c.settle(30_000);
+            // While a node not stopped (down or up) runs a build reading
+            // only `max`: every live node's level at most that (0: not
+            // told yet).
+            let at_most = |c: &Cluster, max: u32| {
+                let live = || c.nodes.iter().filter(|(_, n)| !n.stopped);
+                if !live().any(|(&id, _)| c.reads(id) <= max) {
+                    return;
+                }
+                for (&id, _) in live() {
+                    assert!(
+                        c.level(id) <= max,
+                        "n{id} told level {} while a node reads only {max}",
+                        c.level(id)
+                    );
+                }
+            };
+            // Until every node is told `want` (or 60 s of calm run out).
+            let told = |c: &mut Cluster, want: u32| {
+                for _ in 0..60 {
+                    if c.nodes
+                        .iter()
+                        .all(|(&id, n)| n.stopped || c.level(id) == want)
+                    {
+                        return;
+                    }
+                    c.chaos(1_000, 0, 50);
+                }
+                let levels: Vec<_> = c
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| !n.stopped)
+                    .map(|(&id, _)| (id, c.level(id)))
+                    .collect();
+                let records: Vec<String> = c
+                    .nodes
+                    .values()
+                    .filter(|n| !n.stopped)
+                    .filter_map(|n| n.node.directory())
+                    .take(1)
+                    .flat_map(|d| {
+                        d.nodes
+                            .iter()
+                            .map(|(id, r)| format!("n{id} {:?} {:?}", r.state, r.build))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                panic!(
+                    "level {want} not told to every node in 60 s: {levels:?}; the directory: {records:?}"
+                );
+            };
+            told(&mut c, level);
+            let mut order = [1u64, 2, 3];
+            for i in (1..order.len()).rev() {
+                order.swap(i, r.below(i as u64 + 1) as usize);
+            }
+            for (i, &id) in order.iter().enumerate() {
+                c.chaos(500, faults_per_second, 100);
+                at_most(&c, level);
+                if c.nodes[&id].stopped {
+                    // Replaced (below).
+                    continue;
+                }
+                if down && i == 2 {
+                    // Down a while before its turn: the level held.
+                    c.nodes.get_mut(&id).expect("a node").paused = true;
+                    c.chaos(2_000, 0, 100);
+                    at_most(&c, level);
+                    c.nodes.get_mut(&id).expect("a node").paused = false;
+                }
+                if replace && i == 0 {
+                    // A node replaced by a new one on release 2, before
+                    // any is upgraded: a new node joining an old cluster
+                    // (begun only while the cluster is even — not while
+                    // mixed, where it is not evened out).
+                    c.new_build = (2, level + 1);
+                    // (No disk faults from here: nodes crashing faster
+                    // than a dead one is found dead leave it never found,
+                    // as in every_voter_replaced_in_turn.)
+                    c.set_io_errors(0);
+                    c.settle(60_000);
+                    let before = c.stats.replaced;
+                    for _ in 0..100 {
+                        if c.stats.replaced > before {
+                            break;
+                        }
+                        c.start_replacement();
+                        c.chaos(100, 0, 100);
+                    }
+                    assert!(c.stats.replaced > before, "a replacement stalled for 10 s");
+                    at_most(&c, level);
+                    if c.nodes[&id].stopped {
+                        continue;
+                    }
+                }
+                c.run_build(id, 2, level + 1);
+                if rollback && i == 1 && !c.nodes[&order[0]].stopped {
+                    // The first upgraded rolled back, then on again.
+                    c.chaos(300, faults_per_second, 100);
+                    c.run_build(order[0], 1, level);
+                    c.chaos(300, faults_per_second, 100);
+                    at_most(&c, level);
+                    c.run_build(order[0], 2, level + 1);
+                }
+                if i + 1 < order.len() {
+                    c.chaos(300, faults_per_second, 100);
+                    at_most(&c, level);
+                }
+            }
+            // Every fault healed first (a partition left by the faults
+            // outlives `chaos` without them).
+            c.settle(60_000);
+            // A node killed in its replacement, never decommissioned,
+            // holds the level back: decommissioned now.
+            let dead: Vec<u64> = c
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.stopped && !n.too_old)
+                .map(|(&id, _)| id)
+                .collect();
+            for id in dead {
+                // Recorded so as a live node's directory says (a driver
+                // that took the request may lose it before writing it).
+                let recorded = |c: &Cluster| {
+                    c.nodes.values().filter(|n| !n.stopped).any(|n| {
+                        n.node.directory().is_some_and(|d| {
+                            d.nodes
+                                .iter()
+                                .any(|(m, r)| *m == id && r.state != NodeState::Active)
+                        })
+                    })
+                };
+                for _ in 0..30 {
+                    if recorded(&c) {
+                        break;
+                    }
+                    c.ask(Request::Decommission(id));
+                    c.chaos(1_000, 0, 50);
+                }
+                assert!(recorded(&c), "n{id} not decommissioned in 30 s");
+            }
+            c.settle(60_000);
+            told(&mut c, level + 1);
+            // Release 1 again: refused, stopped; release 2: back.
+            let live: Vec<u64> = c
+                .nodes
+                .iter()
+                .filter(|(_, n)| !n.stopped)
+                .map(|(&id, _)| id)
+                .collect();
+            let back = live[r.below(live.len() as u64) as usize];
+            c.run_build(back, 1, level);
+            for _ in 0..30 {
+                if c.nodes[&back].too_old {
+                    break;
+                }
+                c.chaos(1_000, 0, 50);
+            }
+            assert!(c.nodes[&back].too_old, "n{back} on release 1 not refused");
+            c.run_build(back, 2, level + 1);
+            c.settle(60_000);
+            if again {
+                for &id in &live {
+                    c.run_build(id, 3, level + 2);
+                    c.chaos(100, faults_per_second, 100);
+                }
+                c.settle(60_000);
+                told(&mut c, level + 2);
+            }
+            c.settle(60_000);
+            if let Err(e) = c.check_linearizable() {
+                panic!("{e}");
+            }
+            if let Err(e) = c.check_stores() {
+                panic!("{e}");
+            }
+            c.stats.too_old_stops
+        }));
+        match result {
+            Ok(stops) => {
+                rollbacks += u64::from(rollback);
+                twice += u64::from(again);
+                downs += u64::from(down);
+                replaced += u64::from(replace);
+                refused += stops;
+            }
+            Err(e) => {
+                eprintln!(
+                    "seed {seed} failed (NUCLEUS_SEED={seed} to replay): {groups} groups, {net:?}, {faults_per_second} faults a second, rollback {rollback}, release 3 after {again}, a node down {down}, one replaced {replace}"
+                );
+                std::panic::resume_unwind(e);
+            }
+        }
+    }
+    eprintln!(
+        "rolling upgrades: {rollbacks} with a rollback, {twice} upgraded twice, {downs} with a node down, {replaced} with a new node on the new release, {refused} nodes refused as too old; linearizable"
+    );
+}

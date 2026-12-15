@@ -186,6 +186,10 @@ fn directories() {
         let names = p.fs().list_dir(&root.join("x")).unwrap();
         let want: Vec<OsString> = ["a", "b", "c", "y"].iter().map(OsString::from).collect();
         assert_eq!(names, want);
+        // A file listed: not a directory, as the OS says (what tells a
+        // tree's files from its directories, `nucleus_storage::upgrade`).
+        let err = p.fs().list_dir(&root.join("x/a")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotADirectory);
 
         p.fs().remove_file(&root.join("x/b")).unwrap();
         assert!(!p.fs().exists(&root.join("x/b")).unwrap());

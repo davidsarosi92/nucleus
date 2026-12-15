@@ -67,6 +67,15 @@ jobs:
         run: |
           case "${{ matrix.target }}" in *-windows-*) py=python ;; *) py=python3 ;; esac
           "$py" scripts/package-notices.py database dist/*
+      # The release's corpus, kept with it: databases this binary wrote,
+      # every feature used, which every later build must open and answer
+      # the same (PLAN.md §M29 U6, scripts/corpus.py; CI checks them).
+      - name: Corpus
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          bin=target/x86_64-unknown-linux-gnu/release/nucleus
+          python3 scripts/corpus.py write "$bin" "dist/nucleus-${GITHUB_REF_NAME#v}-corpus.tar.gz"
+          python3 scripts/corpus.py check "$bin" "dist/nucleus-${GITHUB_REF_NAME#v}-corpus.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

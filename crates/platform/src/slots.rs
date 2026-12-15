@@ -485,6 +485,11 @@ impl FileSystem for SlotFs {
         let p = normalize(path)?;
         let s = self.state();
         if !s.dir_exists(&p) {
+            // A file: not a directory, as the OS says (what tells a tree's
+            // files from its directories, `nucleus_storage::upgrade`).
+            if s.files.contains_key(&p) {
+                return Err(err(io::ErrorKind::NotADirectory, path, "is a file"));
+            }
             return Err(err(io::ErrorKind::NotFound, path, "no such directory"));
         }
         let mut names = BTreeSet::new();

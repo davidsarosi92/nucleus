@@ -257,7 +257,18 @@ impl FileSystem for RealFs {
     }
 
     fn list_dir(&self, path: &Path) -> io::Result<Vec<OsString>> {
-        let mut names = fs::read_dir(path)?
+        let mut names = fs::read_dir(path)
+            .map_err(|e| {
+                // A file: not a directory, whatever the OS called it (the
+                // kind every file system here gives, PLAN.md §M29 U6).
+                if e.kind() != io::ErrorKind::NotADirectory
+                    && fs::metadata(path).is_ok_and(|m| m.is_file())
+                {
+                    io::Error::new(io::ErrorKind::NotADirectory, e)
+                } else {
+                    e
+                }
+            })?
             .map(|e| e.map(|e| e.file_name()))
             .collect::<io::Result<Vec<_>>>()?;
         names.sort();

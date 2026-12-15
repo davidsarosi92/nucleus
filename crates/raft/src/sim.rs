@@ -289,6 +289,9 @@ pub struct SimNode {
     /// How long each round's write and sync takes (its packets wait for
     /// it): a slow disk (§M23 B4).
     pub sync: Micros,
+    /// Stopped as too old for the cluster's level (§M29 U5): started
+    /// again by another build ([`Cluster::run_build`]).
+    pub too_old: bool,
 }
 
 impl SimNode {
@@ -572,6 +575,8 @@ pub struct Stats {
     pub txn_commands: u64,
     /// Nodes stopped for a clock off (§M21 T5).
     pub clock_stops: u64,
+    /// Nodes stopped as too old for the cluster's level (§M29 U5).
+    pub too_old_stops: u64,
     /// Frames refused for a clock ahead beyond the bound.
     pub clock_refused: u64,
 }
@@ -693,6 +698,9 @@ pub struct Cluster {
     replacing: Option<Replace>,
     /// Voters replaced a second, in [`chaos`](Self::chaos) (0: none).
     pub replacements_per_second: u64,
+    /// The build a node added from now on runs: its release and the
+    /// newest level it reads (§M29 U6; release 1 at first).
+    pub new_build: (u64, u32),
     /// Clients' operations a second, in [`chaos`](Self::chaos).
     pub kv_ops_per_second: u64,
     workload: Workload,
@@ -857,6 +865,7 @@ impl Cluster {
             replicas,
             replacing: None,
             replacements_per_second: 0,
+            new_build: (1, nucleus_storage::compat::LEVEL),
             kv_ops_per_second: 0,
             workload,
             groups,
@@ -994,8 +1003,8 @@ impl Cluster {
             shape: self.shape,
             slow_sync: SIM_SLOW_SYNC,
             build: crate::driver::NodeBuild {
-                release: 1,
-                reads: nucleus_storage::compat::LEVEL,
+                release: self.new_build.0,
+                reads: self.new_build.1,
                 knows: 0,
                 hold: false,
             },
@@ -1018,6 +1027,7 @@ impl Cluster {
                 segment_limit: self.disk.segment_limit,
                 apply_lag: self.disk.apply_lag,
                 sync: 0,
+                too_old: false,
             },
         );
     }
@@ -1083,7 +1093,7 @@ impl Cluster {
                 // (Counted where the frame was refused.)
                 Event::ClockAhead { .. } => {}
                 Event::ClockOff { .. } => self.clock_off(id),
-                Event::TooOld { .. } => self.clock_off(id),
+                Event::TooOld { .. } => self.stop_too_old(id),
             }
         }
     }
@@ -2010,6 +2020,48 @@ impl Cluster {
         if self.trace {
             eprintln!("{:>9} n{id} stops: its clock is off", self.now);
         }
+    }
+
+    /// Node `id` refused as too old for the cluster's level (§M29 U5): it
+    /// stops, as a server does, until another build runs it.
+    fn stop_too_old(&mut self, id: NodeId) {
+        let n = self.nodes.get_mut(&id).expect("a node");
+        n.stopped = true;
+        n.paused = true;
+        n.too_old = true;
+        self.stats.too_old_stops += 1;
+        if self.trace {
+            eprintln!("{:>9} n{id} stops: too old for the cluster", self.now);
+        }
+    }
+
+    /// Node `id` stopped and started again running another build (PLAN.md
+    /// §M29 U6): `release`, and the newest level it reads — an upgrade,
+    /// or a rollback, node by node.  One stopped as too old starts again.
+    pub fn run_build(&mut self, id: NodeId, release: u64, reads: u32) {
+        let n = self.nodes.get_mut(&id).expect("a node");
+        n.setup.build.release = release;
+        n.setup.build.reads = reads;
+        if n.too_old {
+            (n.too_old, n.stopped, n.paused) = (false, false, false);
+        }
+        if self.trace {
+            eprintln!(
+                "{:>9} n{id} runs release {release} (reads level {reads})",
+                self.now
+            );
+        }
+        self.restart(id);
+    }
+
+    /// The newest level node `id`'s build reads.
+    pub fn reads(&self, id: NodeId) -> u32 {
+        self.nodes[&id].setup.build.reads
+    }
+
+    /// The cluster's level as node `id` was last told it (0: not yet).
+    pub fn level(&self, id: NodeId) -> u32 {
+        self.nodes[&id].node.cluster_level()
     }
 
     /// Node `id` told its wall clock.

@@ -328,7 +328,7 @@ are marked ✅.
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⬜ |
-| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed) |
+| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults) |
 
 ---
 
@@ -21319,6 +21319,35 @@ design documents and papers read, no other project's source.
     - **U6 — the tests** (7): the corpus machinery, the restart and
       mixed-version runs (with switches before the first release, real
       releases after).
+      ✅ 2026-12-15 (DOCS §6.3).  *The corpus* (`scripts/corpus.py`,
+      `scripts/corpus/`): a release's own binary writes `embedded/`,
+      `user-key/`, `killed/` (a server SIGKILLed: the WAL replayed) and
+      `cluster/` (three nodes, SQL on the ranges; its ports kept — a
+      cluster's nodes know each other by address), every feature whose
+      data a later release must read, and the answers it gives (the
+      questions kept in the archive); the release workflow attaches
+      `nucleus-<v>-corpus.tar.gz`, CI checks this build's own and every
+      release's (none yet) with this build — 36 answers the same
+      (PostgreSQL's buildfarm, RocksDB's format compatibility tests).
+      *Builds of other levels through crashes* (store test, 300 seeds in
+      CI, 3 300 run once; FoundationDB's restart tests).  *Rolling
+      upgrades under faults* (simulator, 200 seeds in CI, 1 000 run
+      once; CockroachDB's mixed-version tests, TigerBeetle's Jepsen
+      findings): rollback before finalization, a node down, a new node
+      on the new release joining the old cluster, release 1 refused after
+      the level rose, two upgrades in quick succession; a mutation
+      (finalizing by the newest build's level) caught.  Played builds
+      before the first release: the store's `target_level`, the
+      simulator's `run_build` and `new_build`, a test node's
+      `KvConfig::played`.
+      *Found on the way*: walking a tree for a backup took any failure
+      to list a directory for "a file" — an I/O error came back as "not
+      empty" or was lost; now only `NotADirectory` is (the memory and
+      slot file systems said `NotFound` of a file: they say
+      `NotADirectory` now, as the OS, tested in `conformance.rs`).
+      Not run: a server process killed mid-upgrade by a real older
+      binary — no release yet; the corpus check covers it from the
+      first.
     - **U7 — the documents**: the upgrade guide per deployment (embedded,
       single, replicas, cluster), what may run together, the release
       notes' upgrade part from `compat.py release`.
