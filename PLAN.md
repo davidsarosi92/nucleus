@@ -328,7 +328,7 @@ are marked ✅.
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⬜ |
-| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open) |
+| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node) |
 
 ---
 
@@ -21241,6 +21241,24 @@ design documents and papers read, no other project's source.
       replica (never skipped); the Raft log's entries and snapshots
       versioned; nodes and replicas telling each other their builds and
       what they read; a node too old refused.
+      ✅ 2026-12-15 (DOCS §6.3), in part.  An unreadable Raft command —
+      unknown kind, more than the build knows, neither magic — is an
+      error of `Range::apply`: the entry stays unapplied and the node
+      stops with a message naming the range and the release (it was
+      skipped, `Effect::None`: the divergence the study found).  A
+      snapshot is decoded whole as it is let in; one the build cannot
+      read stops the node the same way (it panicked on `expect`).  A
+      peer's frame that does not decode is dropped (a lost message to
+      Raft) and logged, counted, at most every 10 s.  Versioning: the
+      commands', admin commands' and snapshots' decoders already read the
+      whole entry and refuse unknown kinds (checked, now tested), so a
+      new kind or field is unreadable to an older build — what is needed
+      of a version there; no byte added.  The simulator's opaque test
+      commands became reads through the log (a range reads them).
+      *Moved:* nodes telling each other their builds and a node too old
+      refused go with the cluster's level (U5: the node record carries
+      the levels it reads, the driver refuses a join below the cluster's);
+      replicas telling theirs, with U4's handshake.
     - **U4 — replica sets**: (4).
     - **U5 — the cluster version and finalization**: (5), with the
       mixed-version restrictions and leaders moved before a stop.

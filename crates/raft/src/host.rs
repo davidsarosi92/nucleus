@@ -256,6 +256,7 @@ impl Host {
                     asks: Vec::new(),
                     clock,
                     next_time: 0,
+                    unreadable: (0, None),
                 };
                 run.run(&rx);
             })
@@ -434,6 +435,9 @@ struct Run {
     asks: Vec<DriverAsk>,
     /// When the clock's next tick is due.
     clock: Clock,
+    /// Frames that did not decode since the last said so, and when it
+    /// was said (§M29 U3).
+    unreadable: (u64, Option<Instant>),
 }
 
 /// A request to the driver taken here: answered once the driver of
@@ -644,8 +648,31 @@ impl Run {
                         self.send_control(r, m);
                     }
                 }
-                // Not for this node, or not a frame: dropped.
-                _ => {}
+                Some(_) => {}
+                // Not a frame this build reads — a newer release's, or
+                // damage: dropped, as Raft takes a lost message, but said
+                // (at most every 10 s): a peer whose every frame is
+                // dropped looks cut off (PLAN.md §M29 U3).
+                None => {
+                    self.unreadable.0 += 1;
+                    let now = Instant::now();
+                    if self
+                        .unreadable
+                        .1
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10))
+                    {
+                        nucleus_platform::log!(
+                            "nucleus-raft: node {}: {} frame(s) this build (nucleus {}) cannot \
+                             read dropped — from a newer release's node? ({} bytes, starting {:02x?})",
+                            self.node.id(),
+                            self.unreadable.0,
+                            env!("CARGO_PKG_VERSION"),
+                            bytes.len(),
+                            &bytes[..bytes.len().min(4)]
+                        );
+                        self.unreadable = (0, Some(now));
+                    }
+                }
             },
             Input::Call(op, reply) => {
                 let w = Waiting {

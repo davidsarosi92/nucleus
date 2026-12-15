@@ -1454,7 +1454,16 @@ impl Cluster {
             .filter(|t| ids.contains(t))
             .unwrap_or_else(|| ids[self.rng.below(ids.len() as u64) as usize]);
         self.next_command += 1;
-        let command = self.next_command.to_be_bytes().to_vec();
+        // A command a range reads (an unreadable one stops the node,
+        // §M29 U3): a read through the log, of the simulator's own client.
+        let command = crate::kv::Command {
+            client: 1 << 62,
+            seq: self.next_command,
+            op: crate::kv::Op::Get {
+                key: b"\xffsim-probe".to_vec(),
+            },
+        }
+        .encode();
         let n = self.nodes.get_mut(&target).expect("a node");
         if n.paused || !n.node.has(g) {
             self.client_target.remove(&g);

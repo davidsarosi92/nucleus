@@ -413,21 +413,36 @@ fn encode_state(image: &Image, entries: &[Entry]) -> Vec<u8> {
 
 /// A snapshot's data: the range's state and the entries applied to it.
 pub fn decode_state(data: &[u8]) -> (Image, Vec<Entry>) {
-    let mut r = Reader::new(data);
-    let range = Image::decode(&mut r).expect("a snapshot's range");
-    let n = r.u32().expect("a snapshot");
-    let entries = (0..n)
-        .map(|_| r.entry().expect("a snapshot's entry"))
-        .collect();
-    (range, entries)
+    try_decode_state(data).expect("a snapshot admitted decodes")
 }
 
-/// The keys of the range a snapshot is of.
-fn snapshot_desc(data: &[u8]) -> Descriptor {
-    Image::decode(&mut Reader::new(data))
-        .expect("a snapshot's range")
-        .range
-        .desc
+/// [`decode_state`]; `None` where this build cannot read it.
+fn try_decode_state(data: &[u8]) -> Option<(Image, Vec<Entry>)> {
+    let mut r = Reader::new(data);
+    let range = Image::decode(&mut r)?;
+    let n = r.u32()?;
+    let entries = (0..n).map(|_| r.entry()).collect::<Option<Vec<_>>>()?;
+    r.done().then_some((range, entries))
+}
+
+/// The keys of the range a snapshot is of — checked whole first: one
+/// this build cannot read (a newer release's, or damage) stops the node,
+/// not let in and not skipped (PLAN.md §M29 U3).
+fn snapshot_desc(g: GroupId, data: &[u8]) -> Fallible<Descriptor> {
+    try_decode_state(data)
+        .map(|(i, _)| i.range.desc)
+        .ok_or_else(|| {
+            Fault::Store(nucleus_kv::Error::Storage(
+                format!(
+                    "range {g}: a snapshot this build (nucleus {}) cannot read — {} bytes; \
+                 sent by a newer release's node, or damaged: this node stops, and takes it \
+                 under a release that reads it",
+                    env!("CARGO_PKG_VERSION"),
+                    data.len()
+                )
+                .into(),
+            ))
+        })
 }
 
 /// Group `g`'s member's setup on a node set up by `cfg`: no voters of
@@ -1642,7 +1657,7 @@ impl Node {
                 self.apps.insert(g, App::default());
             }
             if let Body::Snapshot { snapshot } = &m.body {
-                let desc = snapshot_desc(&snapshot.data);
+                let desc = snapshot_desc(g, &snapshot.data)?;
                 let local: Vec<(GroupId, Descriptor)> = self
                     .apps
                     .iter()
@@ -2470,6 +2485,27 @@ mod tests {
     use crate::LogStore;
     use nucleus_platform::sim::{SimFs, SimPlatform};
     use std::path::Path;
+
+    /// A snapshot this build cannot read — more than it knows, cut
+    /// short, or none of it — stops the node, naming the range; one it
+    /// reads is let in (PLAN.md §M29 U3).
+    #[test]
+    fn an_unreadable_snapshot_stops_the_node() {
+        let image = Image {
+            range: Range::new(crate::range::desc(4, 0, None, 1)),
+            voters: vec![1, 2, 3],
+            pairs: vec![(b"k".to_vec(), b"v".to_vec())],
+            sessions: Vec::new(),
+        };
+        let data = encode_state(&image, &[]);
+        assert_eq!(snapshot_desc(4, &data).ok(), Some(image.range.desc.clone()));
+        let mut longer = data.clone();
+        longer.push(1);
+        for bad in [longer, data[..data.len() - 1].to_vec(), Vec::new()] {
+            let e = snapshot_desc(4, &bad).unwrap_err().to_string();
+            assert!(e.contains("range 4") && e.contains("cannot read"), "{e}");
+        }
+    }
 
     /// A split applied where a message made the new group's member before:
     /// it keeps the term and vote it persisted (else it could vote twice

@@ -502,8 +502,14 @@ impl Range {
                 out,
             });
         }
+        // Neither: a command this build cannot read — a newer release's,
+        // proposed before its gate opened, or damage.  Never skipped: the
+        // others apply it, so skipping parts this member from them (the
+        // silent divergence of a mixed-version cluster, PLAN.md §M29 U3).
+        // The error stops the node with the entry unapplied; a release
+        // that reads it goes on from there.
         let Some(a) = Admin::decode(bytes) else {
-            return Ok(Effect::None);
+            return Err(unreadable(id, bytes));
         };
         let d = self.desc.clone();
         match a {
@@ -610,6 +616,22 @@ impl Range {
             _ => Ok(Effect::None),
         }
     }
+}
+
+/// The error of a command range `id` cannot read: what stops the node.
+fn unreadable(id: u64, bytes: &[u8]) -> nucleus_kv::Error {
+    nucleus_kv::Error::Storage(
+        format!(
+            "range {id}: a command this build (nucleus {}) cannot read — {} bytes, \
+             starting {:02x?}; written by a newer release, or damaged: not skipped \
+             (the other members apply it) — this node stops, and goes on from it \
+             under a release that reads it",
+            env!("CARGO_PKG_VERSION"),
+            bytes.len(),
+            &bytes[..bytes.len().min(4)]
+        )
+        .into(),
+    )
 }
 
 /// A client's operation run on the store: its result.
@@ -1011,6 +1033,20 @@ mod tests {
         assert_eq!(read(&db, 1), Some(10));
         // An older command arriving late is not applied.
         assert_eq!(run(&db, &mut r, &put(7, 1, 1, 99)), Effect::None);
+        // One this build cannot read — a newer release's kind of command,
+        // a known kind with more than it knows, or neither magic — is an
+        // error, never skipped (§M29 U3).
+        let mut longer = put(7, 2, 1, 5);
+        longer.push(0);
+        for bytes in [vec![MAGIC, 99, 0, 0], longer, vec![0x42; 9], Vec::new()] {
+            let mut t = db.begin(TxnOptions::default()).unwrap();
+            let e = r.apply(t.as_mut(), &bytes).unwrap_err().to_string();
+            assert!(
+                e.contains("cannot read") && e.contains("not skipped"),
+                "{e}"
+            );
+        }
+        assert_eq!(read(&db, 1), Some(10));
         assert_eq!(read(&db, 1), Some(10));
         let c = Command {
             client: 7,

@@ -2079,6 +2079,22 @@ open would do; `finalize` opens it to upgrade now (the server stopped);
 `forget-backup` drops the backup.  Tests: `crates/storage/tests/upgrade.rs`
 (a level not yet released stands in: `UpgradeOptions::target_level`).
 
+**What a node cannot read stops it (§M29 U3).**  A Raft command a range
+cannot decode — neither a client's command (`0xB7`) nor an admin one
+(`0xB8`), or one of these with an unknown kind or more bytes than it
+knows (the decoders read the whole entry) — is an error of
+`Range::apply`: the batch's transaction is not committed, its entries
+stay unapplied, and the node stops (`Fault::Store`, the message naming
+the range, the bytes and this build's release).  It used to be skipped
+(`Effect::None`), which, the others applying it, would part this member
+from them for good.  A release that reads it goes on from that entry.
+A snapshot is decoded whole when it is let in (`Node::admit`): one this
+build cannot read stops the node the same way.  A frame from a peer that
+does not decode is dropped, as Raft takes a lost message, and the host
+says so in the log (at most every 10 s, with the count).  What keeps a
+newer release from sending what an older node cannot read is the gates
+and the cluster's level (U5).
+
 **Installing (§M14.17 E1).**  Where `dpkg-deb` / `rpmbuild` are
 installed, the musl targets also give `nucleus_<v>_<amd64|arm64|i386>.deb`
 and `nucleus-<v>-1.<arch>.rpm`: the static binaries in `/usr/bin`, any
