@@ -175,13 +175,15 @@ fn a_node_decommissioned_leaves() {
         };
         assert_eq!(c.kv(&op, 0).unwrap(), Reply::Done(None));
     }
-    // The first node goes: it holds the system range, and joined by no
-    // address — told it is gone only if it finds the driver moved off it
-    // through the directory (found so: it never did, at first).
+    // The first node goes: it joined by no address — told it is gone
+    // only if it finds the driver moved off it through the directory
+    // (found so: it never did, at first).  It holds a range's voter at
+    // least (every one, unless the replicas were evened out first — a
+    // slow runner: Windows CI).
     let d = nodes[0].status().directory.unwrap();
     let leaving = 0;
     let id = nodes[leaving].id();
-    assert!(d.ranges.iter().all(|r| r.voters.contains(&id)));
+    assert!(d.ranges.iter().any(|r| r.voters.contains(&id)));
     let started = Instant::now();
     // (Asked until a node runs the driver: on a slow runner it may be
     // moving just then — Windows CI.)

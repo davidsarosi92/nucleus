@@ -475,13 +475,24 @@ fn a_cluster_of_servers_through_failures() {
          {back:?}; longest pause {pause:?}"
     ));
 
-    // 3. A node holding voters decommissioned.
-    let n = nodes(1);
-    let (id, address) = n
-        .iter()
-        .find(|r| r.2 > 0 && !r.4)
-        .map(|r| (r.0.clone(), r.1.clone()))
-        .expect("a node with voters");
+    // 3. A node holding voters decommissioned — one found as the second
+    // server knows them (a moment after a restart its directory may not
+    // say them yet: aarch64 CI; asked again, 60 s at most).
+    let t = Instant::now();
+    let (id, address) = loop {
+        let found = nodes(1)
+            .iter()
+            .find(|r| r.2 > 0 && !r.4)
+            .map(|r| (r.0.clone(), r.1.clone()));
+        if let Some(f) = found {
+            break f;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "no node with voters in 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
     let leaving = index_of(&address);
     let asked = (leaving + 1) % 5;
     let t = Instant::now();
