@@ -2100,20 +2100,36 @@ impl Client {
     /// replica stopped, holding the primary's log for `slot`
     /// (nucleus PLAN.md §M17.5, DOCS §10).
     pub fn replicate(
-        mut self,
+        self,
         slot: &str,
         start: &nucleus_wire::replication::Start,
     ) -> Result<ReplicationStream, Error> {
+        self.replicate_body(nucleus_wire::replication::start_body(slot, start))
+    }
+
+    /// [`replicate`](Self::replicate), saying the replica's build — its
+    /// release and the newest database level it reads — so the primary
+    /// refuses it if it cannot read what the primary writes (nucleus
+    /// PLAN.md §M29 U4).
+    pub fn replicate_built(
+        self,
+        slot: &str,
+        start: &nucleus_wire::replication::Start,
+        build: &nucleus_wire::replication::Build,
+    ) -> Result<ReplicationStream, Error> {
+        self.replicate_body(nucleus_wire::replication::start_body_built(
+            slot, start, build,
+        ))
+    }
+
+    fn replicate_body(mut self, body: Vec<u8>) -> Result<ReplicationStream, Error> {
         if self.version < 11 {
             return Err(Error::Protocol(format!(
                 "the server speaks protocol version {}: replication needs 11",
                 self.version
             )));
         }
-        self.send(
-            nucleus_wire::kind::REPLICATE,
-            &nucleus_wire::replication::start_body(slot, start),
-        )?;
+        self.send(nucleus_wire::kind::REPLICATE, &body)?;
         Ok(ReplicationStream { client: self })
     }
 

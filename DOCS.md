@@ -2095,6 +2095,23 @@ says so in the log (at most every 10 s, with the count).  What keeps a
 newer release from sending what an older node cannot read is the gates
 and the cluster's level (U5).
 
+**Replicas first, the primary last (§M29 U4).**  A replica says its
+build as it asks to replicate: after the `L` message's start, `0xB1`,
+its release and the newest level it reads (`replication::Build`,
+`Client::replicate_built`; a primary that does not read them reads the
+start, and a replica that does not send them reads level 1).  The
+primary refuses (`55000`) a replica that reads less than its database's
+level — "upgrade the replica to this primary's release" — and keeps what
+each said in its slot (the slots file's lines carry the level and the
+release once said).  Before it opens the database, a server whose slots
+name a replica reading less than its build writes holds its own upgrade
+(`UpgradeOptions::held_by`, named in the log, the record and `nucleus
+upgrade check`): the replicas are upgraded first — each opens its own
+copy at the new build, backed up and raised —, then the primary is
+restarted, and finds them reading its level.  A primary's level is
+raised at its open only; the replicas reconnecting do not raise a
+running one (§M29 U5 raises a cluster's while it runs).
+
 **Installing (§M14.17 E1).**  Where `dpkg-deb` / `rpmbuild` are
 installed, the musl targets also give `nucleus_<v>_<amd64|arm64|i386>.deb`
 and `nucleus-<v>-1.<arch>.rpm`: the static binaries in `/usr/bin`, any

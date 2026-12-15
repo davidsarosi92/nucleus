@@ -257,6 +257,12 @@ pub struct Slot {
     pub sent: u64,
     /// When its replica last said what it applied.
     pub acked_at: Option<SystemTime>,
+    /// The newest database level its replica reads, as it last said
+    /// (PLAN.md §M29 U4); 0: never said — a replica of a release before
+    /// builds were said, which reads level 1.
+    pub reads: u32,
+    /// Its replica's release, as it last said (0: never said).
+    pub release: u64,
 }
 
 impl Slot {
@@ -422,6 +428,8 @@ impl Primary {
                         peer: None,
                         sent: c,
                         acked_at: None,
+                        reads: 0,
+                        release: 0,
                     },
                 );
                 cp.save(&mut slots).ok()?;
@@ -477,11 +485,18 @@ impl Primary {
                             format!("{}: line {}: not a slot", path.display(), i + 1),
                         )
                     };
-                    let mut f = line.split(' ');
-                    let (Some(name), Some(restart), Some(applied), None) =
-                        (f.next(), f.next(), f.next(), f.next())
-                    else {
-                        return Err(bad());
+                    // name, restart, applied — and, once its replica
+                    // said its build, the level it reads and its release.
+                    let f: Vec<&str> = line.split(' ').collect();
+                    let (name, restart, applied) = match f[..] {
+                        [n, r, a] | [n, r, a, _, _] => (n, r, a),
+                        _ => return Err(bad()),
+                    };
+                    let (reads, release) = match f[..] {
+                        [_, _, _, l, r] => {
+                            (l.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?)
+                        }
+                        _ => (0, 0),
                     };
                     if !valid_slot(name) {
                         return Err(bad());
@@ -499,6 +514,8 @@ impl Primary {
                             peer: None,
                             sent: applied,
                             acked_at: None,
+                            reads,
+                            release,
                         },
                     );
                 }
@@ -696,6 +713,28 @@ impl Primary {
         }
     }
 
+    /// The replicas of `dir`'s slots that read less than `level` (as each
+    /// last said; one that never said reads level 1): each slot's name,
+    /// the level it reads and its release — read before the database is
+    /// opened, so the primary holds its upgrade until they are upgraded
+    /// (PLAN.md §M29 U4: replicas first, the primary last).
+    pub fn replicas_below(dir: &Path, level: u32) -> Vec<(String, u32, u64)> {
+        let Ok(text) = std::fs::read_to_string(dir.join(SLOTS_FILE)) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|line| {
+                let f: Vec<&str> = line.split(' ').collect();
+                let (reads, release) = match f[..] {
+                    [_, _, _, l, r] => (l.parse().ok()?, r.parse().ok()?),
+                    [_, _, _] => (1, 0),
+                    _ => return None,
+                };
+                (reads < level).then(|| (f[0].to_string(), reads, release))
+            })
+            .collect()
+    }
+
     /// Whether `dir` has slots (a database with them must be opened for
     /// replication, or its replicas lose their place).
     pub fn has_slots(dir: &Path) -> bool {
@@ -746,7 +785,14 @@ impl Primary {
             if slots.lost.contains_key(&s.name) {
                 continue;
             }
-            text.push_str(&format!("{} {} {}\n", s.name, s.restart, s.applied));
+            if s.reads > 0 {
+                text.push_str(&format!(
+                    "{} {} {} {} {}\n",
+                    s.name, s.restart, s.applied, s.reads, s.release
+                ));
+            } else {
+                text.push_str(&format!("{} {} {}\n", s.name, s.restart, s.applied));
+            }
         }
         let tmp = self.path.with_extension("tmp");
         {
@@ -811,6 +857,8 @@ impl Primary {
                     peer: None,
                     sent: *applied,
                     acked_at: None,
+                    reads: 0,
+                    release: 0,
                 },
             );
             changed = true;
@@ -875,6 +923,8 @@ impl Primary {
                 peer: Some(peer.to_string()),
                 sent: 0,
                 acked_at: None,
+                reads: 0,
+                release: 0,
             },
         );
         Ok((id, true))
@@ -932,6 +982,27 @@ impl Primary {
             ))?;
             return out.flush();
         }
+        // A replica that cannot read what this database is written in
+        // is refused (PLAN.md §M29 U4): one of a release before builds
+        // were said reads level 1.
+        let build = wire::read_start_build(body).ok().flatten();
+        let reads = build.map_or(1, |b| b.reads);
+        let level = self.db.versions().level;
+        if reads < level {
+            out.write_all(&error_frame(
+                "55000",
+                &format!(
+                    "the replica ({}) reads databases up to level {reads}; this one is at level \
+                     {level}",
+                    build.map_or_else(
+                        || "a release before levels".to_string(),
+                        |b| format!("nucleus {}", nucleus_storage::compat::unpack(b.release))
+                    )
+                ),
+                "upgrade the replica to this primary's release (replicas first, the primary last)",
+            ))?;
+            return out.flush();
+        }
         let peer = peer.map_or_else(|| "local".to_string(), |p| p.to_string());
         let (id, new) = match self.take_slot(&name, &peer) {
             Ok(v) => v,
@@ -940,6 +1011,16 @@ impl Primary {
                 return out.flush();
             }
         };
+        if let Some(b) = build {
+            let mut slots = lock(&self.slots);
+            if let Some(s) = slots.by_name.get_mut(&name)
+                && (s.reads, s.release) != (b.reads, b.release)
+            {
+                (s.reads, s.release) = (b.reads, b.release);
+                slots.dirty = true;
+                let _ = self.save(&mut slots);
+            }
+        }
         let r = self.stream(&name, id, new, start, version, input, out);
         self.release(&name);
         r
@@ -1823,8 +1904,14 @@ impl Replica {
     }
 
     fn connect(&self, start: &Start) -> Result<nucleus_client::ReplicationStream, String> {
+        // Its build said: a primary refuses a replica that cannot read
+        // what it writes (§M29 U4).
+        let build = wire::Build {
+            release: nucleus_storage::compat::this_release(),
+            reads: nucleus_storage::compat::LEVEL,
+        };
         nucleus_client::Client::connect(self.source().clone())
-            .and_then(|c| c.replicate(&self.config.slot, start))
+            .and_then(|c| c.replicate_built(&self.config.slot, start, &build))
             .map_err(client_error)
     }
 

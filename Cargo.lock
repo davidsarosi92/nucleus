@@ -1124,6 +1124,7 @@ dependencies = [
  "nucleus-platform",
  "nucleus-raft",
  "nucleus-sql",
+ "nucleus-storage",
  "nucleus-txn",
  "nucleus-wire",
 ]

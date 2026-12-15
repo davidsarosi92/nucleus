@@ -328,7 +328,7 @@ are marked ✅.
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⬜ |
-| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node) |
+| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last) |
 
 ---
 
@@ -21260,6 +21260,18 @@ design documents and papers read, no other project's source.
       the levels it reads, the driver refuses a join below the cluster's);
       replicas telling theirs, with U4's handshake.
     - **U4 — replica sets**: (4).
+      ✅ 2026-12-15 (DOCS §6.3).  A replica says its build after the
+      replication start (`0xB1`, release, the newest level it reads —
+      after the start, so each side of a release before reads what it
+      knows); the primary refuses one that reads less than its level
+      and keeps what each said in its slot; a server whose slots name a
+      replica reading less than its build writes holds its own upgrade
+      at the open (`UpgradeOptions::held_by`), so replicas go first and
+      the primary last (MongoDB's order).  Tested: a slot keeps its
+      replica's build; a primary at a level not yet released refuses
+      this build's replica; a hold with its reason recorded.  A running
+      primary is not raised when its replicas catch up — it is at its
+      next restart (raising a running one is U5's, for clusters).
     - **U5 — the cluster version and finalization**: (5), with the
       mixed-version restrictions and leaders moved before a stop.
     - **U6 — the tests** (7): the corpus machinery, the restart and

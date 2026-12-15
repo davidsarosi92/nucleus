@@ -620,6 +620,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
         );
         replication = true;
     }
+    // A primary upgrades last (PLAN.md §M29 U4): while a replica of its
+    // slots reads less than this build writes, its level is held.
+    let below =
+        nucleus_server::replication::Primary::replicas_below(Path::new(dir), upgrade.level());
+    if !below.is_empty() {
+        upgrade.held_by = Some(format!(
+            "replicas read less than level {}: {} — upgrade them first, then restart this \
+             primary",
+            upgrade.level(),
+            below
+                .iter()
+                .map(|(name, reads, release)| format!(
+                    "{name} (level {reads}, nucleus {})",
+                    nucleus_storage::compat::unpack(*release)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     let opts = Options {
         upgrade,
         sync,

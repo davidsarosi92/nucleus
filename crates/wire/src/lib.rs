@@ -1191,7 +1191,10 @@ pub mod kv {
 ///
 /// - `L` (client): the slot's name, then `0` (seed me) or `1` and where to
 ///   read again from (the restart LSN, `u64`) and the last commit had
-///   (`u64`).
+///   (`u64`); then, from a replica that says its build (§M29 U4), `0xB1`,
+///   its release (`u64`) and the newest database level it reads (`u32`)
+///   — after the start, so a primary that does not read them reads the
+///   rest; a primary refuses a replica that cannot read its level.
 /// - A seed: `Y` the snapshot's commit (`u64` timestamp, its time, the
 ///   restart LSN the commits after it start from), `y` its keys and values
 ///   in key order (`u32` count, then each key and value as bytes), `Z`.
@@ -1403,9 +1406,38 @@ pub mod replication {
         out
     }
 
+    /// What a replica's build reads (nucleus PLAN.md §M29 U4): its
+    /// release (major, minor and patch, 21 bits each) and the newest
+    /// database level it reads.  Sent after the start, so a primary of a
+    /// release before reads the start and not this; a replica of a
+    /// release before sends none ([`read_start_build`]: `None`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Build {
+        /// Its release.
+        pub release: u64,
+        /// The newest level it reads.
+        pub reads: u32,
+    }
+
+    /// The tag before a [`Build`] in a replication start.
+    const BUILD: u8 = 0xB1;
+
+    /// [`start_body`] with the replica's build after the start.
+    pub fn start_body_built(slot: &str, start: &Start, build: &Build) -> Vec<u8> {
+        let mut out = start_body(slot, start);
+        out.push(BUILD);
+        put::u64(&mut out, build.release);
+        put::u32(&mut out, build.reads);
+        out
+    }
+
     /// A [`kind::REPLICATE`]'s slot and start.
     pub fn read_start(body: &[u8]) -> Result<(String, Start), Malformed> {
         let mut r = Reader::new(body);
+        read_start_from(&mut r)
+    }
+
+    fn read_start_from(r: &mut Reader<'_>) -> Result<(String, Start), Malformed> {
         let slot = r.str()?;
         let start = match r.u8()? {
             0 => Start::Seed,
@@ -1418,6 +1450,25 @@ pub mod replication {
             _ => return Err(Malformed("a replication start neither seed nor resume")),
         };
         Ok((slot, start))
+    }
+
+    /// The replica's build a [`kind::REPLICATE`] carries after its start;
+    /// `None` from a replica of a release before builds were said.
+    pub fn read_start_build(body: &[u8]) -> Result<Option<Build>, Malformed> {
+        let mut r = Reader::new(body);
+        read_start_from(&mut r)?;
+        if r.is_empty() {
+            return Ok(None);
+        }
+        if r.u8()? != BUILD {
+            return Err(Malformed(
+                "a replication start with something after it not a build",
+            ));
+        }
+        Ok(Some(Build {
+            release: r.u64()?,
+            reads: r.u32()?,
+        }))
     }
 
     /// A message's kind and body.
@@ -1716,7 +1767,20 @@ pub mod replication {
                     system: 9,
                 },
             ] {
-                assert_eq!(read_start(&start_body("r1", &s)).unwrap(), ("r1".into(), s));
+                assert_eq!(
+                    read_start(&start_body("r1", &s)).unwrap(),
+                    ("r1".into(), s.clone())
+                );
+                assert_eq!(read_start_build(&start_body("r1", &s)).unwrap(), None);
+                // With the build: the start read as before (a primary of
+                // a release before), the build after it.
+                let b = Build {
+                    release: 7 << 21,
+                    reads: 3,
+                };
+                let body = start_body_built("r1", &s, &b);
+                assert_eq!(read_start(&body).unwrap(), ("r1".into(), s));
+                assert_eq!(read_start_build(&body).unwrap(), Some(b));
             }
             assert_eq!(read_applied(&applied_body(3, 4)).unwrap(), (3, 4));
         }

@@ -1640,6 +1640,12 @@ pub fn encrypt(dir: impl AsRef<Path>, opts: &Options, key: &PageCipher) -> Resul
 }
 
 impl Database {
+    /// The database's level and the releases that raised it and last
+    /// opened it (PLAN.md §M29): the formats it may be written in.
+    pub fn versions(&self) -> nucleus_storage::compat::Versions {
+        self.engine.store().versions()
+    }
+
     /// Opens (or creates) the database in directory `path`.
     pub fn open(path: impl AsRef<Path>, opts: Options) -> Result<Self> {
         let platform =

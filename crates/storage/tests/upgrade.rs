@@ -98,6 +98,23 @@ fn held_when_finalization_is_off() {
     assert!(record(&p).held.is_none());
 }
 
+/// Held for a reason not the owner's (a primary whose replicas read
+/// less, §M29 U4): said in the record, and the level kept.
+#[test]
+fn held_for_a_reason_given() {
+    let p = level_1(9);
+    let s = open_at(
+        &p,
+        DIR,
+        &opts(2, |u| u.held_by = Some("replica r1 reads level 1".into())),
+    )
+    .unwrap();
+    assert_eq!(s.versions().level, 1);
+    s.close().unwrap();
+    assert_eq!(record(&p).held.as_deref(), Some("replica r1 reads level 1"));
+    assert!(!p.fs().exists(Path::new("/db.before-level-2")).unwrap());
+}
+
 #[test]
 fn no_backup_when_turned_off_and_one_where_asked() {
     let p = level_1(3);

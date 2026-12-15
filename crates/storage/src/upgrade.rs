@@ -54,6 +54,10 @@ pub struct UpgradeOptions {
     /// How long a backup is kept: removed at the first open after (and at
     /// the next upgrade, which makes its own).  30 days by default.
     pub backup_keep: Duration,
+    /// Why the level is held, when not by the owner's setting — a
+    /// primary whose replicas do not yet read it (§M29 U4): said in the
+    /// log and the record.
+    pub held_by: Option<String>,
     /// The level this build raises to; `None`: [`compat::LEVEL`].  For
     /// tests of a level not yet released.
     #[doc(hidden)]
@@ -67,6 +71,7 @@ impl Default for UpgradeOptions {
             backup: true,
             backup_dir: None,
             backup_keep: Duration::from_secs(30 * 24 * 3600),
+            held_by: None,
             target_level: None,
         }
     }
@@ -257,6 +262,9 @@ pub(crate) fn prepare(
         backup_made: last.backup_made,
         held: None,
     };
+    if let Some(why) = &opts.held_by {
+        return held(fs, dir, record, why.clone());
+    }
     if !opts.finalize {
         return held(
             fs,
@@ -495,6 +503,11 @@ impl Status {
             .map_err(|e| e.to_string())?;
         if have == build {
             return Ok(format!("at level {have}, this build's: nothing to upgrade"));
+        }
+        if let Some(why) = &opts.held_by {
+            return Err(format!(
+                "at level {have}, this build writes {build}: held — {why}"
+            ));
         }
         if !opts.finalize {
             return Err(format!(

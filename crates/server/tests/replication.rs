@@ -1648,3 +1648,76 @@ fn a_silent_peer_is_seen_by_a_timeout() {
     f.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A replica says its build (PLAN.md §M29 U4): its slot keeps the level
+/// it reads and its release, and a primary a release on reads it before
+/// it opens — to hold its own upgrade until the replicas read it.  A
+/// primary at a level its replica does not read refuses it.
+#[test]
+fn replicas_say_their_build_and_one_that_reads_less_is_refused() {
+    use nucleus_storage::compat;
+    let d = dir("builds");
+    let (addr, _pdb, p) = primary(&d.join("p"));
+    let config = ReplicaConfig {
+        primary: client(addr),
+        slot: "r1".into(),
+        alternates: Vec::new(),
+    };
+    let rd = d.join("r");
+    std::fs::create_dir_all(&rd).unwrap();
+    let r = Replica::start(open(&rd, false), config).unwrap();
+    until("the slot saved", &|| {
+        Primary::replicas_below(&d.join("p"), compat::LEVEL + 1).len() == 1
+    });
+    let s = &p.slots()[0];
+    assert_eq!(
+        (s.reads, s.release),
+        (compat::LEVEL, compat::this_release())
+    );
+    assert!(Primary::replicas_below(&d.join("p"), compat::LEVEL).is_empty());
+    let below = Primary::replicas_below(&d.join("p"), compat::LEVEL + 1);
+    assert_eq!(below[0].0, "r1");
+    r.stop();
+
+    // A primary at a level this build's replica does not read.
+    let d2 = dir("builds-newer");
+    let db = Database::open(
+        d2.join("p").join("db"),
+        Options {
+            replication: true,
+            upgrade: nucleus_kv::UpgradeOptions {
+                target_level: Some(compat::LEVEL + 1),
+                ..Default::default()
+            },
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(db.versions().level, compat::LEVEL + 1);
+    let p2 = Primary::open(db.clone(), &d2.join("p")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener.local_addr().unwrap();
+    let kv: Arc<dyn Kv> = Arc::new(db);
+    let cfg = nucleus_server::Config {
+        replication: Some(p2),
+        ..Default::default()
+    };
+    std::thread::spawn(move || nucleus_server::serve(listener, kv, cfg));
+    let rd2 = d2.join("r");
+    std::fs::create_dir_all(&rd2).unwrap();
+    let e = Replica::start(
+        open(&rd2, false),
+        ReplicaConfig {
+            primary: client(addr2),
+            slot: "r2".into(),
+            alternates: Vec::new(),
+        },
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert!(
+        e.contains(&format!("up to level {}", compat::LEVEL))
+            && e.contains(&format!("level {}", compat::LEVEL + 1)),
+        "{e}"
+    );
+}
