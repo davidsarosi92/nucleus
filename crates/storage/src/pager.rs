@@ -1689,6 +1689,15 @@ fn write_header(file: &dyn File, hdr: &Header, cipher: Option<&PageCipher>) -> R
 /// sequence number.  With `cipher`, an encrypted copy counts as valid
 /// only if its tag is the key's (a copy of a file in the clear, or under
 /// another key, is told apart afterwards by its fields).
+/// The meta slots of the data file at `path`, read without opening it —
+/// for showing what is there (`nucleus upgrade status`), not for deciding
+/// a write: the header is checksummed, but an encrypted file's is not
+/// authenticated without its key.  Nothing is written.
+pub fn peek_meta(fs: &dyn FileSystem, path: &Path) -> Result<[u64; META_SLOTS]> {
+    let file = fs.open(path, OpenMode::ReadOnly)?;
+    Ok(read_best_header(file.as_ref(), &[])?.meta)
+}
+
 fn read_best_header(file: &dyn File, cipher: &[&PageCipher]) -> Result<Header> {
     let mut best: Option<Header> = None;
     let mut not_ours = None;

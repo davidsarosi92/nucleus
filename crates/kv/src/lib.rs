@@ -43,6 +43,7 @@ pub use nucleus_storage::scan;
 /// Pages a background step of sealing again under a new key takes
 /// (PLAN.md §M14.30 K3f).
 pub use nucleus_storage::store::RESEAL_BATCH;
+pub use nucleus_storage::upgrade::UpgradeOptions;
 pub use nucleus_txn::mvcc::unescape_onto;
 pub use nucleus_txn::{
     Chunk, Fill, Isolation, Timestamp, WRITTEN_KEYS, WriteWatch, WrittenKeys, stream_key,
@@ -1408,6 +1409,9 @@ pub struct Options {
     /// whose files name it needs it, and one still under it is given
     /// `encryption_key` as it opens.  `None` (the default): none.
     pub previous_encryption_key: Option<PageCipher>,
+    /// How a database below this build's level is upgraded as it opens
+    /// (PLAN.md §M29 U2): backed up, then raised — by default — or held.
+    pub upgrade: UpgradeOptions,
 }
 
 impl Options {
@@ -1450,6 +1454,7 @@ impl Default for Options {
             replication: false,
             encryption_key: None,
             previous_encryption_key: None,
+            upgrade: UpgradeOptions::default(),
         }
     }
 }
@@ -1593,6 +1598,7 @@ fn store_options(opts: &Options) -> StoreOptions {
         redo_bytes: redo_bytes(),
         // (The engine's own.)
         redo_filter: None,
+        upgrade: opts.upgrade.clone(),
     }
 }
 

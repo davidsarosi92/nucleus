@@ -279,6 +279,14 @@ impl FileSystem for RealFs {
         dir.sync_all()
     }
 
+    fn clone_file(&self, from: &Path, to: &Path) -> io::Result<bool> {
+        clone_file(from, to)
+    }
+
+    fn free_space(&self, path: &Path) -> io::Result<Option<u64>> {
+        free_space(path)
+    }
+
     fn writes_in_place(&self) -> bool {
         // APFS writes a changed block elsewhere (copy-on-write): measured,
         // an overwrite synced costs it 16 KiB, an append 10–11 (§M14.28 L0).
@@ -314,6 +322,160 @@ fn sync_file(file: &fs::File, policy: SyncPolicy) -> io::Result<()> {
     }
     let _ = policy;
     file.sync_data()
+}
+
+/// `clonefile(2)`: a copy sharing the file's blocks (APFS); `Ok(false)`
+/// where the volume cannot (`ENOTSUP`) or `to` is on another (`EXDEV`).
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+fn clone_file(from: &Path, to: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32)
+        -> i32;
+    }
+    let src = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let dst = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: two NUL-terminated paths that live through the call.
+    if unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        // ENOTSUP, EXDEV.
+        Some(45 | 18) => Ok(false),
+        _ => Err(e),
+    }
+}
+
+/// `ioctl(FICLONE)`: a reflink (Btrfs, XFS); `Ok(false)` where the file
+/// system cannot (the new file removed again).
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn clone_file(from: &Path, to: &Path) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_env = "musl")]
+    type Request = i32;
+    #[cfg(not(target_env = "musl"))]
+    type Request = std::ffi::c_ulong;
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: Request, ...) -> i32;
+    }
+    /// `_IOW(0x94, 9, int)`, from `<linux/fs.h>`.
+    const FICLONE: Request = 0x4004_9409;
+    let src = fs::File::open(from)?;
+    let dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    // SAFETY: two descriptors the files own and keep open for the call;
+    // FICLONE takes the source's descriptor as its argument.
+    if unsafe { ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) } == 0 {
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    drop(dst);
+    fs::remove_file(to)?;
+    match e.raw_os_error() {
+        // EOPNOTSUPP, EXDEV, EINVAL, ENOTTY, EPERM: not here.
+        Some(95 | 18 | 22 | 25 | 1) => Ok(false),
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+fn clone_file(_from: &Path, _to: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// `statfs(2)` (the 64-bit form): the blocks free to this user times their
+/// size.
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+fn free_space(path: &Path) -> io::Result<Option<u64>> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        #[cfg_attr(target_arch = "x86_64", link_name = "statfs$INODE64")]
+        fn statfs(path: *const std::ffi::c_char, buf: *mut u64) -> i32;
+    }
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // `struct statfs` is 2,168 bytes: `f_bsize` (u32) at 0, `f_bavail`
+    // (u64) at 24.
+    let mut buf = [0u64; 512];
+    // SAFETY: a NUL-terminated path; `buf` is larger than the struct and
+    // aligned for it.
+    if unsafe { statfs(p.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let bsize = buf[0] & 0xFFFF_FFFF;
+    Ok(Some(bsize.saturating_mul(buf[3])))
+}
+
+/// `statvfs(3)`: the blocks free to this user times the fragment size —
+/// 64-bit Linux, and musl's 32-bit layout (`fsblkcnt_t` 64 bits there).
+#[cfg(all(
+    target_os = "linux",
+    any(target_pointer_width = "64", target_env = "musl")
+))]
+#[allow(unsafe_code)]
+fn free_space(path: &Path) -> io::Result<Option<u64>> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn statvfs(path: *const std::ffi::c_char, buf: *mut u64) -> i32;
+    }
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut buf = [0u64; 64];
+    // SAFETY: a NUL-terminated path; `buf` (512 bytes) is larger than
+    // `struct statvfs` and aligned for it.
+    if unsafe { statvfs(p.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // 64-bit: f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, 8 bytes each.
+    // 32-bit musl: f_bsize, f_frsize 4 bytes each, then the counts 8 each.
+    let (frsize, avail) = if cfg!(target_pointer_width = "64") {
+        (buf[1], buf[4])
+    } else {
+        (buf[0] >> 32, buf[3])
+    };
+    Ok(Some(frsize.saturating_mul(avail)))
+}
+
+/// `GetDiskFreeSpaceExW`: the bytes free to this caller.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn free_space(path: &Path) -> io::Result<Option<u64>> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: a NUL-terminated wide path and three u64s that live through
+    // the call.
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &raw mut avail, &raw mut total, &raw mut free) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(avail))
+}
+
+#[cfg(not(any(
+    target_vendor = "apple",
+    windows,
+    all(
+        target_os = "linux",
+        any(target_pointer_width = "64", target_env = "musl")
+    )
+)))]
+fn free_space(_path: &Path) -> io::Result<Option<u64>> {
+    Ok(None)
 }
 
 /// The memory this process may use, in bytes, where the operating system
@@ -488,5 +650,33 @@ mod tests {
         let m = super::physical_memory().expect("the OS says");
         // More than 64 MB, less than a petabyte.
         assert!(m > 64 << 20 && m < 1 << 50, "{m}");
+    }
+
+    #[test]
+    #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
+    fn the_volume_says_its_free_space() {
+        let free = super::free_space(&crate::temp_dir())
+            .unwrap()
+            .expect("the OS says");
+        // Some space, less than an exabyte.
+        assert!(free > 0 && free < 1 << 60, "{free}");
+    }
+
+    /// A clone, where the volume makes one, has the file's bytes; where it
+    /// cannot, nothing is left behind.
+    #[test]
+    // WASI: no process id, and nothing to clone with.
+    #[cfg(not(target_os = "wasi"))]
+    fn a_clone_has_the_bytes_or_is_not_made() {
+        let dir = crate::temp_dir().join(format!("nucleus-clone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&from, b"the bytes").unwrap();
+        if super::clone_file(&from, &to).unwrap() {
+            assert_eq!(std::fs::read(&to).unwrap(), b"the bytes");
+        } else {
+            assert!(!to.exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

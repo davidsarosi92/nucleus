@@ -287,6 +287,22 @@ pub trait FileSystem: Send + Sync {
         true
     }
 
+    /// Makes `to` (which must not exist) a copy of the file `from` that
+    /// shares its blocks until either is written, where the file system
+    /// can: APFS's `clonefile`, Btrfs's and XFS's reflinks (`FICLONE`).
+    /// `Ok(false)` where it cannot — nothing made, copy it instead.
+    fn clone_file(&self, from: &Path, to: &Path) -> io::Result<bool> {
+        let _ = (from, to);
+        Ok(false)
+    }
+
+    /// The bytes this process may still write on the volume of `path`,
+    /// where the system says (`None`: not known).
+    fn free_space(&self, path: &Path) -> io::Result<Option<u64>> {
+        let _ = path;
+        Ok(None)
+    }
+
     /// Takes an exclusive lock named by the file at `path` (created if
     /// missing; its contents are not used), held until the returned guard
     /// is dropped.  It excludes other processes and other locks of this

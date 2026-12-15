@@ -24,6 +24,7 @@ pub mod scan;
 pub mod sealed;
 pub mod store;
 pub mod striped;
+pub mod upgrade;
 pub mod wal;
 
 pub use btree::{BTree, Tails};
@@ -32,7 +33,7 @@ pub use cipher::PageCipher;
 pub use engines::{EngineKind, Route, Tables};
 pub use error::{Error, Result};
 pub use page::{PAGE_SIZE, PAYLOAD_SIZE, Page, PageId, PageType};
-pub use pager::{Pager, Rekey};
+pub use pager::{Pager, Rekey, peek_meta};
 pub use store::{
     Batch, BranchInfo, Checkpoint, DEFERRED_MAX, Deferred, Logged, MAIN, MAIN_NAME, Recovery,
     Rekeying, Scrubbed, Store, StoreOptions, WriteBatch, decode_logged, valid_branch_name,

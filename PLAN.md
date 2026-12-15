@@ -328,7 +328,7 @@ are marked ✅.
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⬜ |
-| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates) |
+| | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | study written (2026-12-15, D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open) |
 
 ---
 
@@ -21216,6 +21216,27 @@ design documents and papers read, no other project's source.
       configurable), the catalog at once and the data lazily,
       finalization automatic or held, `nucleus upgrade check |
       finalize | data | status`, the backup's keeping and removal.
+      ✅ 2026-12-15 (DOCS §6.3).  `nucleus_storage::upgrade`: at the open,
+      before replay, the last backup dropped, the directory backed up
+      (cloned where the volume can — `clonefile`, `FICLONE`; copied
+      where not, if the room is there, else held), the level raised and
+      synced; `upgrade = hold` keeps it (the release before still opens
+      it); the `UPGRADE` record says what was done or why not; the
+      backup kept 30 days or to the next upgrade.  Settings in the
+      server's flags and settings file, the embedded open options, kv's
+      `Options`; `nucleus upgrade <dir> status | check | finalize |
+      forget-backup`.  Platform: `FileSystem::clone_file`, `free_space`
+      (macOS, Linux, Windows; the simulator's settable).  Tested on the
+      simulator with a level not yet released standing in (backup opens
+      as it was, held when short of room or held, a cut-short backup made
+      again, keeping and expiry) and on this Mac's APFS (a clone).
+      *Not yet, and why:* the catalog-at-once / data-lazily rewrite and
+      `nucleus upgrade data` belong to the first gate that changes a
+      catalog or row format — level 1 has none, so there is nothing to
+      rewrite; the pattern is in DOCS (a gated writer checks the level).
+      Finalizing a running server (online) is U5's, for replicas and
+      clusters alike; one node finalizes at its open, or `nucleus upgrade
+      finalize` with it stopped.
     - **U3 — the cluster's safety.**  An unreadable entry stops its
       replica (never skipped); the Raft log's entries and snapshots
       versioned; nodes and replicas telling each other their builds and

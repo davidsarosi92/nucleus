@@ -74,7 +74,10 @@ pub fn registry() -> Arc<Registry> {
 /// (`cache=64MB; sync=full`).  Keys: `cache` (the page cache), `sync`
 /// (`ordered` or `full`, PLAN.md D17), `wal` (`minimal` or `full`),
 /// `history` (how long every snapshot stays readable, `1h` — `AS OF`,
-/// branches of the past; none by default, as the server's `--history`).
+/// branches of the past; none by default, as the server's `--history`);
+/// `upgrade` (`auto` or `hold`), `upgrade-backup` (`on`, `off` or a
+/// directory), `upgrade-backup-keep` (`30d`): a database a newer release
+/// opens is backed up, then upgraded (PLAN.md §M29 U2).
 pub fn options(text: &str, memory: bool) -> Result<Options, String> {
     let mut o = if memory {
         Options::in_memory()
@@ -115,9 +118,12 @@ pub fn options(text: &str, memory: bool) -> Result<Options, String> {
                 o.history_time = std::time::Duration::from_micros(us.max(0) as u64);
             }
             other => {
-                return Err(format!(
-                    "no option {other:?} (there are: cache, sync, wal, history)"
-                ));
+                if !o.upgrade.set(other, v)? {
+                    return Err(format!(
+                        "no option {other:?} (there are: cache, sync, wal, history, upgrade, \
+                         upgrade-backup, upgrade-backup-keep)"
+                    ));
+                }
             }
         }
     }

@@ -135,6 +135,8 @@ struct State {
     sync_delay: std::time::Duration,
     /// File syncs waiting out that delay now.
     syncs_waiting: usize,
+    /// What [`FileSystem::free_space`] answers ([`SimFs::set_free_space`]).
+    free_space: Option<u64>,
 }
 
 /// The simulated file system.  Cloning gives another handle to the same one.
@@ -166,6 +168,7 @@ impl SimFs {
                 in_place: seed & 1 == 0,
                 sync_delay: std::time::Duration::ZERO,
                 syncs_waiting: 0,
+                free_space: None,
             })),
         }
     }
@@ -186,6 +189,12 @@ impl SimFs {
     /// The faults currently injected.
     pub fn faults(&self) -> Faults {
         self.lock().faults
+    }
+
+    /// Sets what [`FileSystem::free_space`] answers (by default `None`:
+    /// not known).
+    pub fn set_free_space(&self, bytes: Option<u64>) {
+        self.lock().free_space = bytes;
     }
 
     /// Changes the faults injected from now on.
@@ -420,6 +429,10 @@ impl Drop for SimLock {
 impl FileSystem for SimFs {
     fn writes_in_place(&self) -> bool {
         self.lock().in_place
+    }
+
+    fn free_space(&self, _path: &Path) -> io::Result<Option<u64>> {
+        Ok(self.lock().free_space)
     }
 
     fn lock(&self, path: &Path) -> io::Result<Box<dyn crate::Lock>> {

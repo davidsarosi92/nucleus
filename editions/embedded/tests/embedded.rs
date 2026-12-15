@@ -130,6 +130,16 @@ fn options_are_checked() {
     assert!(Database::open(MEMORY, "colour=blue").is_err());
     assert!(Database::open(MEMORY, "sync").is_err());
     assert!(Database::open(MEMORY, "sync=full; wal=full, cache=8MB").is_ok());
+    // How a database a newer release opens is upgraded (PLAN.md §M29 U2).
+    assert!(
+        Database::open(
+            MEMORY,
+            "upgrade=hold; upgrade-backup=off; upgrade-backup-keep=7d"
+        )
+        .is_ok()
+    );
+    assert!(Database::open(MEMORY, "upgrade=later").is_err());
+    assert!(Database::open(MEMORY, "upgrade-backup-keep=soon").is_err());
     assert!(Database::open("", "").is_err());
 }
 

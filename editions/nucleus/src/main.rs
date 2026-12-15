@@ -19,6 +19,7 @@ mod service;
 mod sql;
 mod status;
 mod supervise;
+mod upgrade;
 
 use std::process::ExitCode;
 
@@ -90,6 +91,14 @@ usage:
                                     nucleus as this machine's service (systemd,
                                     launchd, Windows's Service Control Manager),
                                     started at boot (nucleus service --help)
+  nucleus upgrade <dir> status | check | finalize | forget-backup
+                  [--upgrade-backup on|off|<dir>] [--upgrade-backup-keep <duration>]
+                                    a database a newer release opens is backed
+                                    up, then upgraded (PLAN.md §M29): its level
+                                    and the last upgrade; what an open would do;
+                                    the upgrade now (the server stopped); the
+                                    backup dropped (kept 30 days, or until the
+                                    next upgrade)
   nucleus server [<dir>] [--config <file>] [--service] [--log-file <file>]
                      [--listen <addr:port>] [--socket <path>] [--pg-compat [<addr:port>]] [--mongo-compat [<addr:port>]]
                      [--console [<addr:port>]] [--web [<addr:port>]] [--grpc [<addr:port>]]
@@ -125,6 +134,8 @@ usage:
                       NUCLEUS_REPLICA_PASSWORD)]]
                      [--join <host:port>,…] [--locality k=v,…] [--advertise <host:port>]
                      [--node-dead-after <s>] [--cluster-sql <host:port>]
+                     [--upgrade auto|hold] [--upgrade-backup on|off|<dir>]
+                     [--upgrade-backup-keep <duration>]
                                     the server: --config reads its settings
                                     from a file (key = value lines, a flag's
                                     name without --; data = the directory;
@@ -363,7 +374,7 @@ fn main() -> ExitCode {
     // (not a database named `--help`).
     if matches!(
         args.first().map(String::as_str),
-        Some("init" | "kv" | "server" | "restore" | "keys" | "branch")
+        Some("init" | "kv" | "server" | "restore" | "keys" | "branch" | "upgrade")
     ) && matches!(args.get(1).map(String::as_str), Some("--help" | "-h"))
     {
         print!("{USAGE}");
@@ -410,6 +421,7 @@ fn main() -> ExitCode {
         Some("promote") => promote::run(&args[1..]),
         Some("cluster") => cluster::run(&args[1..]),
         Some("service") => service::run(&args[1..]),
+        Some("upgrade") => upgrade::run(&args[1..]),
         Some("witness") => {
             // A server whose cluster membership is all it does.
             let mut a: Vec<String> = args[1..].to_vec();

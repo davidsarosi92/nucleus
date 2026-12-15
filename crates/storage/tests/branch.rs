@@ -52,6 +52,7 @@ fn opts() -> StoreOptions {
         // Recovery gathers a few batches at a time: its passes tested.
         redo_bytes: 512,
         redo_filter: None,
+        upgrade: Default::default(),
     }
 }
 

@@ -88,18 +88,66 @@ fn version() {
             && out.contains("Original author: Dávid Sárosi.")
             // The versions docs/compatibility.md matches against (§M28 D1).
             && out.contains(&format!("protocol 1–{}", nucleus_wire::VERSION))
-            && out.contains("extension API "),
+            && out.contains("extension API ")
+            && out.contains(&format!("level {}", nucleus_storage::compat::LEVEL)),
         "{out}"
     );
 }
 
 #[test]
 fn help_is_not_a_directory() {
-    for cmd in ["server", "init", "kv", "restore", "keys", "branch"] {
+    for cmd in [
+        "server", "init", "kv", "restore", "keys", "branch", "upgrade",
+    ] {
         let (ok, out) = nucleus(&[cmd, "--help"], "");
         assert!(ok && out.contains("nucleus server"), "{cmd}: {out}");
         assert!(!std::path::Path::new("--help").exists(), "{cmd}");
     }
+}
+
+/// `nucleus upgrade` (PLAN.md §M29 U2) on a database at this build's
+/// level: its status, nothing to do, nothing kept; a database a newer
+/// release made refused by the check, naming that release.
+#[test]
+fn upgrade_status_and_check() {
+    let dir = temp_dir("upgrade");
+    let d = dir.to_str().unwrap();
+    assert!(nucleus(&["kv", d, "put", "k", "v"], "").0);
+    let (ok, out) = nucleus(&["upgrade", d, "status"], "");
+    assert!(
+        ok && out.contains("level            1") && out.contains("last upgrade     none"),
+        "{out}"
+    );
+    let (ok, out) = nucleus(&["upgrade", d, "check"], "");
+    assert!(ok && out.contains("nothing to upgrade"), "{out}");
+    let (ok, out) = nucleus(&["upgrade", d, "finalize"], "");
+    assert!(ok && out.contains("nothing to finalize"), "{out}");
+    let (ok, out) = nucleus(&["upgrade", d, "forget-backup"], "");
+    assert!(ok && out.contains("no backup kept"), "{out}");
+    // As a release with a higher level would leave it.
+    {
+        let fs = nucleus_platform::real::RealPlatform::new().unwrap();
+        let p =
+            nucleus_storage::Pager::open(nucleus_platform::Platform::fs(&fs), &dir.join("data"))
+                .unwrap();
+        p.set_meta(
+            nucleus_storage::compat::META_LEVEL,
+            u64::from(nucleus_storage::compat::LEVEL) + 1,
+        )
+        .unwrap();
+        p.set_meta(
+            nucleus_storage::compat::META_RAISED_BY,
+            nucleus_storage::compat::pack(9, 1, 0),
+        )
+        .unwrap();
+        p.sync().unwrap();
+        p.close().unwrap();
+    }
+    let (ok, out) = nucleus(&["upgrade", d, "check"], "");
+    assert!(!ok && out.contains("9.1.0"), "{out}");
+    let (ok, out) = nucleus(&["kv", d, "get", "k"], "");
+    assert!(!ok && out.contains("9.1.0"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

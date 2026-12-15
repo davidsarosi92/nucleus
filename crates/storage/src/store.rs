@@ -136,6 +136,9 @@ pub struct StoreOptions {
     /// last batch replayed.  `None`: nothing dropped — what commits
     /// dropped since the checkpoint comes back, for vacuum to sweep.
     pub redo_filter: Option<RedoFilter>,
+    /// How a database below this build's level is upgraded at the open
+    /// (PLAN.md §M29 U2): backed up, then raised — or held.
+    pub upgrade: crate::upgrade::UpgradeOptions,
 }
 
 /// Makes the filter a recovery's replay drops entries with
@@ -164,6 +167,7 @@ impl Default for StoreOptions {
             lsm_cache_bytes: crate::lsm::BLOCK_CACHE_BYTES,
             redo_bytes: REDO_BYTES,
             redo_filter: None,
+            upgrade: crate::upgrade::UpgradeOptions::default(),
         }
     }
 }
@@ -1253,7 +1257,7 @@ impl Store {
         } else {
             let p = Pager::create_with(fs, &data, opts.page_key.clone())?;
             let v = crate::compat::Versions::new_database();
-            p.set_meta(crate::compat::META_LEVEL, u64::from(v.level))?;
+            p.set_meta(crate::compat::META_LEVEL, u64::from(opts.upgrade.level()))?;
             p.set_meta(crate::compat::META_RAISED_BY, v.raised_by)?;
             p
         };
@@ -1263,7 +1267,7 @@ impl Store {
         // level given explicitly to a file from before levels (1).
         {
             let v = crate::compat::Versions::read(|i| pager.meta(i));
-            v.check()?;
+            v.check_up_to(opts.upgrade.level())?;
             pager.set_meta(crate::compat::META_LEVEL, u64::from(v.level))?;
             pager.set_meta(crate::compat::META_OPENED_BY, crate::compat::this_release())?;
         }
@@ -1278,6 +1282,39 @@ impl Store {
                     "nucleus-storage: {} page(s) torn while sealed again under a new key, put back",
                     restored
                 );
+            }
+        }
+        // Below the build's level: backed up and raised, or held (PLAN.md
+        // §M29 U2) — still before anything is replayed or written, and
+        // the level durable before a gated format can be.
+        crate::upgrade::expire(platform.as_ref(), dir, opts.upgrade.backup_keep)?;
+        {
+            let v = crate::compat::Versions::read(|i| pager.meta(i));
+            let to = opts.upgrade.level();
+            if v.level < to {
+                match crate::upgrade::prepare(platform.as_ref(), dir, v.level, to, &opts.upgrade)? {
+                    crate::upgrade::Outcome::Raised(to) => {
+                        pager.set_meta(crate::compat::META_LEVEL, u64::from(to))?;
+                        pager.set_meta(
+                            crate::compat::META_RAISED_BY,
+                            crate::compat::this_release(),
+                        )?;
+                        pager.sync()?;
+                        nucleus_platform::log!(
+                            "nucleus-storage: {} upgraded from level {} to {}",
+                            dir.display(),
+                            v.level,
+                            to
+                        );
+                    }
+                    crate::upgrade::Outcome::Held(why) => nucleus_platform::log!(
+                        "nucleus-storage: {} stays at level {} (this build writes {}): {}",
+                        dir.display(),
+                        v.level,
+                        to,
+                        why
+                    ),
+                }
             }
         }
         let pager = Arc::new(pager);

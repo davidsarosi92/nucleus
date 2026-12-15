@@ -132,10 +132,16 @@ impl Versions {
 
     /// Refuses a level this build does not open, naming what it needs.
     pub fn check(&self) -> crate::Result<()> {
-        if self.level > LEVEL {
+        self.check_up_to(LEVEL)
+    }
+
+    /// [`check`](Self::check) against `level` — the build's, or a test's
+    /// stand-in for one not yet released.
+    pub fn check_up_to(&self, level: u32) -> crate::Result<()> {
+        if self.level > level {
             return Err(crate::Error::Newer(format!(
                 "the database is at level {} (raised by nucleus {}); nucleus {} reads levels \
-                 {OLDEST_LEVEL} to {LEVEL}: open it with nucleus {} or newer",
+                 {OLDEST_LEVEL} to {level}: open it with nucleus {} or newer",
                 self.level,
                 unpack(self.raised_by),
                 env!("CARGO_PKG_VERSION"),

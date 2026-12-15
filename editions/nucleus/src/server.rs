@@ -60,6 +60,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut user = DEFAULT_USER.to_string();
     let mut log_queries = false;
     let mut insecure = false;
+    let mut upgrade = nucleus_kv::UpgradeOptions::default();
     let (mut tls_cert, mut tls_key, mut tls_client_ca) = (None, None, None::<String>);
     let (mut oidc_issuer, mut oidc_audience, mut oidc_jwks) = (None, None, None::<String>);
     let (mut oidc_user_claim, mut oidc_role_claim) = (None::<String>, None::<String>);
@@ -253,6 +254,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         .filter(|n| *n > 0)
                         .ok_or_else(|| format!("--backup-keep {n}: a number above 0"))?,
                 );
+            }
+            f @ ("--upgrade" | "--upgrade-backup" | "--upgrade-backup-keep") => {
+                let v = rest.next().ok_or_else(|| format!("{f} needs a value"))?;
+                upgrade.set(&f[2..], v)?;
             }
             "--insecure" => insecure = true,
             // Under a service manager (PLAN.md §M14.35): read by
@@ -616,6 +621,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         replication = true;
     }
     let opts = Options {
+        upgrade,
         sync,
         wal_minimal,
         replication,

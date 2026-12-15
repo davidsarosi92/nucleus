@@ -2048,6 +2048,37 @@ release before without a gate above that release's level, and asks a
 minor version for a raised level, a major one for a raised oldest level.
 `docs/compatibility.md` and `nucleus --version` show the level.
 
+**Upgrading a database in place (§M29 U2).**  `nucleus_storage::upgrade`:
+an open of a database below the build's level, before anything is
+replayed or written, (1) drops the last upgrade's backup — one is kept —,
+(2) backs the store's directory up (all but its lock) to
+`<dir>.before-level-<to>` beside it, or where `UpgradeOptions::backup_dir`
+says: each file cloned where the file system shares blocks
+(`FileSystem::clone_file` — APFS's `clonefile`, Btrfs's and XFS's
+`FICLONE`: at once, no room used until either side is written), copied
+elsewhere and then only if the volume has the room (`free_space` —
+`statfs`, `statvfs`, `GetDiskFreeSpaceExW`; the files' size and a tenth
+more, at least 64 MiB), the `BACKUP-DONE` marker last (a backup without
+it, cut short by a crash, is removed and made again), and (3) raises the
+level, synced before a gated format can be written.  Short of room, with
+`finalize` off (`upgrade = hold`), or a backup already at the path, the
+database opens at its own level — the release before still opens it —
+and the log and the record say why.  The record of the last upgrade is
+`UPGRADE` in the store's directory (`key=value`: from, to, release, when,
+the backup and when it was made, why held); a backup older than
+`backup_keep` (30 days) is removed at an open.  The backup is a database
+directory as the release before left it: that release opens it (the way
+back — none after finalization, D33).  The settings — `upgrade`
+`auto`/`hold`, `upgrade-backup` `on`/`off`/a directory,
+`upgrade-backup-keep` (`30d`) — are the server's `--upgrade…` flags and
+settings-file keys (a new service's file names them), the embedded
+library's open options, and `nucleus_kv::Options::upgrade`.
+`nucleus upgrade <dir> status` shows the level, the releases and the
+record (the header read without opening: `peek_meta`); `check` what an
+open would do; `finalize` opens it to upgrade now (the server stopped);
+`forget-backup` drops the backup.  Tests: `crates/storage/tests/upgrade.rs`
+(a level not yet released stands in: `UpgradeOptions::target_level`).
+
 **Installing (§M14.17 E1).**  Where `dpkg-deb` / `rpmbuild` are
 installed, the musl targets also give `nucleus_<v>_<amd64|arm64|i386>.deb`
 and `nucleus-<v>-1.<arch>.rpm`: the static binaries in `/usr/bin`, any
@@ -13120,7 +13151,8 @@ options)` opens a database in directory `path` (made if missing) or, for
 `"cache=64MB; sync=full; wal=minimal"` (`cache`, `sync` `ordered` /
 `full`, `wal` `minimal` / `full`, `history` — how long every snapshot
 stays readable for `AS OF` and branches of the past, `1h`, none by
-default, as the server's `--history`; in memory the page cache keeps the
+default, as the server's `--history`; `upgrade`, `upgrade-backup`,
+`upgrade-backup-keep` as the server's flags, §6.3; in memory the page cache keeps the
 file's default, 128 MiB, and checkpoints come after 16 MiB of WAL).  It
 runs what `nucleus server` runs beside the sessions — the maintenance
 thread (`nucleus_server::maintain_until`) and the embedding columns'

@@ -531,6 +531,15 @@ fn write_settings(l: &Layout, listen: &str, old: Option<&str>) -> Result<(), Str
             if let Some(log) = &l.log {
                 t.push_str(&format!("log-file = {}\n", log.display()));
             }
+            // A newer release opening the database backs it up, then
+            // upgrades it (PLAN.md §M29): the settings to change that.
+            t.push_str(
+                "# A newer nucleus backs the database up, then upgrades it as it\n\
+                 # opens (`nucleus upgrade --help`); to hold it at its level, or\n\
+                 # to put the backup elsewhere or go without:\n\
+                 # upgrade = hold\n\
+                 # upgrade-backup = off\n",
+            );
             t
         }
     };
