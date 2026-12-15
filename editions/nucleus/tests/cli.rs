@@ -2953,13 +2953,19 @@ fn nodes_of_ranges_joined_seen_and_decommissioned() {
         .and_then(|l| l.split_whitespace().next())
         .unwrap()
         .to_string();
-    // Not on the driver's server: refused, naming it.
+    // Not on the driver's server: refused, naming it — unless the
+    // driver moved there since the listing (it did, once, on Windows CI:
+    // the call then begins the decommission, which the one below waits
+    // out).
     let (_, out) = sql(2, &format!("SELECT nc_decommission({first})"));
     if !nodes
         .lines()
         .any(|l| l.contains(&at(2)) && l.contains("(driver)"))
     {
-        assert!(out.contains("does not run the driver"), "{out}");
+        assert!(
+            out.contains("does not run the driver") || out.contains("decommissioning"),
+            "{out}"
+        );
     }
     let (_, out) = sql(2, "SELECT nc_decommission(12345)");
     assert!(out.contains("not in the cluster"), "{out}");
