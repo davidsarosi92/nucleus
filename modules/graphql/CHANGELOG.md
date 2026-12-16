@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - A request's session is given back to the connection for its next
   request of the same login (gh #28).
 

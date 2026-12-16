@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The XCFramework carries the database's licence notices (`LICENSE`,
   AGPL-3.0-only, `COPYRIGHT`, `THIRD_PARTY.md`, `THIRD_PARTY_CRATES.md`)
   in its top directory

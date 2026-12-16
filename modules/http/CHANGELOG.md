@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - `Request::total`: how long a whole exchange may take (five minutes by
   default), so a server sending a byte within each read's timeout cannot
   hold a call; a read's timeout is an error that says so, not the OS's

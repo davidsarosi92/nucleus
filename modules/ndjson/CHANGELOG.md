@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - First version (nucleus PLAN.md §M16.5 S6): the `Ndjson` front end —
   newline-delimited JSON over TCP onto streams: a login, `append`
   (entries converted to the stream's column types), `subscribe` (entries

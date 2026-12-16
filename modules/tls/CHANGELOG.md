@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - Tested: a replica following its primary, and a cluster member asking
   another, over TLS with client certificates (PLAN.md §M17.5 R6c).
 - `accept_offering`: a handshake offering ALPN protocols (`h2` for

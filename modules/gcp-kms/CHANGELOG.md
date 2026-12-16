@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The root key of a database's keyring kept in Google Cloud KMS
   (`--root-kms gcp-kms:projects/…/cryptoKeys/<k>`): data keys encrypted
   and decrypted there with their purpose as additional authenticated

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - MCP over HTTP (nucleus PLAN.md §M16.6b, D19): the `http` feature's
   `http::Mcp`, MCP's Streamable HTTP transport as a service of the `web`
   front end at `/mcp` — JSON answers, `202` for notifications, no

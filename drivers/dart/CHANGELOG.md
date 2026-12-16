@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The Dart driver (nucleus PLAN.md §M14.36 DF1): nucleus's protocol
   (version 12) in Dart, over TCP, TLS (client certificates; the password
   proved by SCRAM-SHA-256, bound to the TLS session), a Unix socket or a

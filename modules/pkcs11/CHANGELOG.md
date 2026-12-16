@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The root key of a database's keyring kept in a PKCS#11 token
   (`--root-kms 'pkcs11:token=<t>;object=<k>?module-path=<lib>&pin-source=<file>'`):
   data keys encrypted in the token by an AES-256 key with AES-GCM, their

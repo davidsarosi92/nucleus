@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The issuer's metadata and keys are fetched within 20 seconds in all
   (`nucleus-http`'s `total`): a login waits for them (nucleus PLAN.md
   §M14.29 S2).

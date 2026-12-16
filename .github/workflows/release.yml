@@ -233,7 +233,18 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "nucleus $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+        # A 0.x version, or one with a suffix (v1.0.0-rc.1), is a preview:
+        # marked a pre-release, its notes saying so (PLAN.md §M28).
+        run: |
+          pre=()
+          case "$GITHUB_REF_NAME" in
+            v0.*|*-*)
+              pre=(--prerelease)
+              { printf '%s\n\n' "**A preview, not for production use.** Its formats and protocol can still change; \`docs/upgrading.md\` says what an upgrade keeps."
+                cat "$RUNNER_TEMP/notes.md"; } > "$RUNNER_TEMP/notes-pre.md"
+              mv "$RUNNER_TEMP/notes-pre.md" "$RUNNER_TEMP/notes.md" ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* "${pre[@]}" --repo "$GITHUB_REPOSITORY" --title "nucleus $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
       # The apt and dnf repositories on GitHub Pages
       # (davidsarosi92/nucleus-packages, its deploy key): the new packages
       # added, the indexes rebuilt and signed, the page's links updated.

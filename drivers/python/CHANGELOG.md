@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The wheel carries `THIRD_PARTY_CRATES.md` in its `.dist-info`: the
   licences of the crates compiled into the embedded library (nucleus
   PLAN.md §M28).
@@ -160,8 +162,6 @@
   `time` as `datetime.time`, `inet` and `cidr` as `ipaddress` interfaces
   and networks, `char(n)` and enums as `str` with their own column type
   names.
-
-## 0.1.0 — 2026-10-18
 
 - Protocol version 2: `uuid` as the language's native uuid (a string in
   JavaScript), other registered types as their name and binary form.

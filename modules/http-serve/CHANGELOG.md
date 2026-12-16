@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - `h2`: a stream answered is let go before its last frame is written, so
   a client that opens its next stream the moment it reads the end is not
   refused (`REFUSED_STREAM`) at the stream limit.

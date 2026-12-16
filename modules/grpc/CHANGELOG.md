@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - A call's session is given back to the connection (gh #28), its
   deadline's `statement_timeout` reset: the next call of the same login
   logs in on it again, every check made again.  A row by key 106.5 →

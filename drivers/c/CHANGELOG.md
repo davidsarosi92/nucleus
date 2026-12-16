@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - Clients of a cluster (nucleus PLAN.md §M17.5 R5b, protocol version
   12): `nc_config.hosts` (more servers, `"host:port,…"`), `target`
   (`"primary"`, `"any"`, `"replica"`, `"prefer-replica"`),
@@ -103,8 +105,6 @@
   `NC_INTEGER`, `NC_REAL`, `NC_BYTEA`, `NC_TIME`, `NC_INET`, `NC_CIDR`
   values (with constructors and `nc_inet_parse`), `NC_CHAR` and `NC_ENUM`
   columns.
-
-## 0.1.0 — 2026-10-18
 
 - Protocol version 2: `uuid` as the language's native uuid (a string in
   JavaScript), other registered types as their name and binary form.

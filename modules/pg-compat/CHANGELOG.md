@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The startup message's `database` names a branch (nucleus PLAN.md
   §M14.13 B3): a client connecting with `dbname=dev` works in branch
   `dev`; any other name (a PostgreSQL client's default is the user's)
@@ -83,8 +85,6 @@
 - `real` is its own type: sent as `float4` (oid 700), binary checked
   against PostgreSQL 18's `float4send`; a binary double parameter for a
   real column is narrowed and range-checked.
-
-## 0.1.0 — 2026-10-17
 
 - Moved out of `nucleus-sql` (`pgcatalog`) and `nucleus-server` (`pg`)
   into this module, built on the public API only (nucleus PLAN.md

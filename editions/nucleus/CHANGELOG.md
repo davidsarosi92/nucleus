@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - `nucleus server --ranges` cuts the database's keyspace into ranges,
   the distributed layer's unit (PLAN.md §M18): `ALTER TABLE t SPLIT AT
   VALUES (…)`, `UNSPLIT AT VALUES (…)`, `UNSPLIT ALL`, and
@@ -78,8 +80,6 @@
   parser and run read-only.
 - `ncsql`: `\lint`, `\statements`; errors with a `HINT:` line; comments
   in `\d`.
-
-## 0.1.0 — 2026-10-18
 
 - The full edition: `nucleus kv`, `nucleus sql` / `ncsql`, `nucleus server`
   with the `ncp` front end and pg-compat's (`--pg-compat`, `--front-end`).

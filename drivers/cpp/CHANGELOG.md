@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - Clients of a cluster (nucleus PLAN.md §M17.5 R5b): `Config::hosts`,
   `target`, `load_balance`, `failover_timeout_ms`; `role()`,
   `server_host()`, `server_port()`, `last_commit()`, `wait_commit()`,
@@ -68,8 +70,6 @@
   password is proved by SCRAM-SHA-256, never sent.
 - Protocol version 3 (nucleus PLAN.md §M14.26): `SmallInt`, `Integer`,
   `Real`, `Bytes`, `Time`, `Inet` and `Cidr` values.
-
-## 0.1.0 — 2026-10-18
 
 - Protocol version 2: `uuid` as the language's native uuid (a string in
   JavaScript), other registered types as their name and binary form.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The jar carries the MIT licence's text, `META-INF/LICENSE` (nucleus
   PLAN.md §M28).
 - Clients of a cluster (nucleus PLAN.md §M17.5 R5c, protocol version
@@ -108,8 +110,6 @@
   parameters), `bytea` as `byte[]`, `time` as `LocalTime`, `inet` and
   `cidr` as the new `Inet` and `Cidr` records, `char(n)` and enums as
   `String` with their own column type names.
-
-## 0.1.0 — 2026-10-18
 
 - Protocol version 2: `uuid` as the language's native uuid (a string in
   JavaScript), other registered types as their name and binary form.

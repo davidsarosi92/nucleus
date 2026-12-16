@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - Sync's device (nucleus PLAN.md §M16.7): `SYNC SHAPE`, `SYNC REQUEST`,
   `SYNC APPLY` and the server's `SYNC` are statements of the engine, so
   every edition holds shapes, writes offline and syncs through its

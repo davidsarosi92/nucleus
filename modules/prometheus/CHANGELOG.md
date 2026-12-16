@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - `/health/primary` and `/health/replica[?lag=<commits>][&lag_seconds=<s>]`:
   the checks a load balancer polls to send writes to a cluster's primary
   and reads to its replicas (PLAN.md §M17.5 R6).

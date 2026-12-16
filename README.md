@@ -127,17 +127,13 @@ WebAssembly in the page, with a guided tour.
   [sync](examples/sync).
 - [PLAN.md](PLAN.md): the roadmap and its principles.
 
-**Status:** the single-node database is built and tested.  Its
-transaction histories are checked by Jepsen's Elle, and it builds for
-Linux, macOS, Windows, WASI, iOS and Android, with devices kept in sync
-with a server, and runs as a primary with read replicas and automatic
-failover.  The distributed layer has begun: servers form a cluster of
-Raft-replicated ranges — nodes join, are decommissioned or fail and are
-replaced, replicas placed by locality rules — serving a replicated
-key-value store, checked for linearizability across thousands of
-simulated runs with faults and crashes and by real servers killed under
-writes; SQL across ranges (distributed transactions) is next.  It is not
-yet meant for production.
+**Status:** 0.1.0 is a preview, not yet meant for production: its
+formats and protocol can still change.  The single-node database is
+built and tested, its transaction histories checked by Jepsen's Elle; it
+builds for Linux, macOS, Windows, WASI, iOS and Android, keeps devices in
+sync with a server, and runs as a primary with read replicas and
+automatic failover, or as a cluster of Raft-replicated ranges with
+distributed transactions and queries.
 
 ## Building
 

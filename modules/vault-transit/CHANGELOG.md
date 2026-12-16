@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The root key of a database's keyring kept in Vault's (or OpenBao's)
   Transit engine (`--root-kms vault-transit:[<mount>/]<key>`): data keys
   encrypted and decrypted there with their purpose as associated data; a

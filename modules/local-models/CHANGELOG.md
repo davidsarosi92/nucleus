@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - A file may be at most a quarter of the machine's memory (and 8 GB);
   a model's download ends within the statement's time, and an hour
   (nucleus PLAN.md §M14.29 S2).

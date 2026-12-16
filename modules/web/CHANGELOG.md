@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - A connection's session kept between its requests (gh #28):
   `Call::done` and `Logins::done` give a request's session back, and the
   connection's next request of the same login logs in on it again

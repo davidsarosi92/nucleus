@@ -21200,6 +21200,13 @@ module and driver versions work with which server.
   uninstaller).  Unsigned (Gatekeeper's "Open Anyway"); signing and
   notarization wait for the Apple account.  CI: `scripts/pkg-test.sh`.
 
+  *0.1.0, a preview (2026-12-16, the owner's word):* every changelog's
+  entries under `## 0.1.0 — 2026-12-16 (preview)` (the never-released
+  `0.1.0 — 2026-10-18` sections merged into it); the release workflow
+  marks a 0.x or suffixed version a pre-release, its notes opening with
+  "a preview, not for production use".  The first production release
+  stays at the plan's end.
+
   *apt and dnf repositories (2026-12-16):* `scripts/package-repos.sh`,
   on GitHub Pages of a repository of their own
   (`davidsarosi92/nucleus-packages`, chosen by the owner: the packages

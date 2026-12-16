@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - A call ends within the time its statement has left
   (`Request::time_left`), at most five minutes, its retry's pause
   included (nucleus PLAN.md §M14.29 S2).

@@ -10,4 +10,6 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - The first release: what `DOCS.md` describes.

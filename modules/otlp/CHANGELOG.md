@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - Traces: a span per statement to `/v1/traces`, in the client's trace by
   `traceparent` (a setting or a sqlcommenter comment), sampled as the
   SDKs' variables say.

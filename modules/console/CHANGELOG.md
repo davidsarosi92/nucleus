@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-16 (preview)
+
 - Its HTTP request reader is `nucleus-http-serve`'s, shared with the other
   front-end modules.
 - The page takes a backend (`nucleusConsole.start(backend, {title, tour})`)
