@@ -56,12 +56,14 @@ docker run --rm --network host -e NUCLEUS_SERVICE=no fedora:latest sh -euc "
   rpm -q gpg-pubkey >/dev/null
   nucleus sql :memory: -c \"$first\"" | grep -q installed
 
-# The signatures themselves, as a user's gpg sees them.
-gpgv --keyring <(gpg --batch --export "$key") "$work/tree/apt/dists/stable/InRelease" 2>/dev/null ||
-  { echo "package-repos-test: InRelease's signature does not verify" >&2; exit 1; }
+# The signatures themselves, as a user's gpg sees them: the published
+# key (a file: gpgv seeks in its keyring, a pipe will not do).
+gpg --batch --yes --dearmor -o "$work/key.gpg" "$work/tree/nucleus.asc"
+gpgv --keyring "$work/key.gpg" "$work/tree/apt/dists/stable/InRelease" 2>"$work/gpgv.err" ||
+  { cat "$work/gpgv.err" >&2; echo "package-repos-test: InRelease's signature does not verify" >&2; exit 1; }
 for d in "$work"/tree/rpm/*/; do
-  gpgv --keyring <(gpg --batch --export "$key") "$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml" 2>/dev/null ||
-    { echo "package-repos-test: $d's repomd.xml signature does not verify" >&2; exit 1; }
+  gpgv --keyring "$work/key.gpg" "$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml" 2>"$work/gpgv.err" ||
+    { cat "$work/gpgv.err" >&2; echo "package-repos-test: $d's repomd.xml signature does not verify" >&2; exit 1; }
 done
 kill $server 2>/dev/null || true
 rm -r "$work"
