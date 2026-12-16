@@ -24,18 +24,23 @@ use nucleus_service::Start;
 
 const USAGE: &str = "\
 usage:
-  nucleus service install [--instance <name>] [--listen <addr:port>] [--dir <dir>]
+  nucleus service install [--instance <name>] [--listen <addr:port>]
+                          [--address <addr>] [--port <port>] [--dir <dir>]
                           [--start auto|manual|disabled] [--no-start]
                           [--user <name>] [--password-file <file>]
+                          [--password <text>]
                                     nucleus as this machine's service (systemd,
                                     launchd, Windows's Service Control Manager),
                                     run as its own account, started now and at
                                     boot (--start auto, the default); the
                                     database claimed by --user (default admin)
-                                    with NUCLEUS_PASSWORD, the file's first
-                                    line, or a random password written where
-                                    only administrators read it; the default
-                                    port taken: the next free one; installed
+                                    with --password (installers: it shows in
+                                    the process list), NUCLEUS_PASSWORD, the
+                                    file's first line, or a random password
+                                    written where only administrators read
+                                    it; --address and --port change one half
+                                    of the address; the default port taken:
+                                    the next free one; installed
                                     already: an upgrade in place, its settings
                                     and data kept (the options given change
                                     them)
@@ -112,11 +117,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
 struct Options {
     instance: Option<String>,
     listen: Option<String>,
+    address: Option<IpAddr>,
+    port: Option<u16>,
     dir: Option<PathBuf>,
     start: Option<Start>,
     no_start: bool,
     user: Option<String>,
     password_file: Option<String>,
+    password: Option<String>,
     remove_data: bool,
 }
 
@@ -148,7 +156,34 @@ impl Options {
                     })?;
                     o.listen = Some(l);
                 }
-                "--dir" => o.dir = Some(PathBuf::from(value()?)),
+                "--address" => {
+                    let a = value()?;
+                    o.address = Some(
+                        a.parse()
+                            .map_err(|_| format!("--address {a}: an IP address (0.0.0.0)"))?,
+                    );
+                }
+                "--port" => {
+                    let p = value()?;
+                    o.port = Some(
+                        p.parse()
+                            .ok()
+                            .filter(|&n: &u16| n > 0)
+                            .ok_or(format!("--port {p}: a port, 1 to 65535"))?,
+                    );
+                }
+                "--dir" => {
+                    // A trailing backslash before the closing quote (an
+                    // installer's `"C:\data\"`) escapes the quote: the
+                    // quote, never in a Windows path, dropped.
+                    let d = value()?;
+                    let d = if cfg!(windows) {
+                        d.trim_end_matches('"')
+                    } else {
+                        &d
+                    };
+                    o.dir = Some(PathBuf::from(d));
+                }
                 "--start" => {
                     let s = value()?;
                     o.start = Some(
@@ -158,6 +193,7 @@ impl Options {
                 "--no-start" => o.no_start = true,
                 "--user" => o.user = Some(value()?),
                 "--password-file" => o.password_file = Some(value()?),
+                "--password" => o.password = Some(value()?),
                 "--remove-data" => o.remove_data = true,
                 other => return Err(format!("service: unknown option {other}")),
             }
@@ -265,6 +301,19 @@ fn plan(o: &Options, l: &Layout) -> Result<Plan, String> {
         .clone()
         .or(old_listen.clone())
         .unwrap_or_else(|| DEFAULT_LISTEN.to_string());
+    // --address, --port: one half of it changed.
+    if o.listen.is_none() && (o.address.is_some() || o.port.is_some()) {
+        let base: SocketAddr = listen
+            .parse()
+            .unwrap_or_else(|_| DEFAULT_LISTEN.parse().expect("an address"));
+        listen = SocketAddr::new(
+            o.address.unwrap_or(base.ip()),
+            o.port.unwrap_or(base.port()),
+        )
+        .to_string();
+    }
+    // The port chosen by no one (the default): the next free one if taken.
+    let chosen = o.listen.is_some() || o.port.is_some() || old_listen.is_some();
     // The running service holds its own port: not a conflict.
     let ours = running && old_listen.as_deref() == Some(listen.as_str());
     if !ours {
@@ -279,7 +328,7 @@ fn plan(o: &Options, l: &Layout) -> Result<Plan, String> {
                 .map_or(String::new(), |o| format!(" (by {o})"));
             let next = crate::supervise::next_free_port(addr.ip(), addr.port());
             match next {
-                Some(p) if o.listen.is_none() && old_listen.is_none() => {
+                Some(p) if !chosen => {
                     let a = SocketAddr::new(addr.ip(), p).to_string();
                     notes.push(format!(
                         "port {} is taken{by}: the service listens on {a} (--listen to choose)",
@@ -351,9 +400,10 @@ fn install(o: &Options, l: &Layout) -> Result<(), String> {
     if let Some(parent) = l.config.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    write_settings(l, &plan.listen, plan.old_listen.as_deref())?;
+    write_settings(l, &plan.listen, plan.old_listen.as_deref(), o.dir.is_some())?;
     // The first administrator, unless the database has one.
     let password = match (&o.password_file, std::env::var("NUCLEUS_PASSWORD")) {
+        _ if o.password.as_deref().is_some_and(|p| !p.is_empty()) => o.password.clone(),
         (Some(f), _) => Some(
             std::fs::read_to_string(f)
                 .map_err(|e| format!("--password-file {f}: {e}"))?
@@ -500,14 +550,30 @@ fn setting(text: &str, key: &str) -> Option<String> {
 }
 
 /// The settings file: written new, or `listen` changed in the one there.
-fn write_settings(l: &Layout, listen: &str, old: Option<&str>) -> Result<(), String> {
+/// The settings file: written new, or the one there kept with its
+/// `listen` changed — and, with `--dir` given, its `data` and `log-file`
+/// (a settings file left from before naming another directory would
+/// otherwise serve that one, not the database just claimed).
+fn write_settings(
+    l: &Layout,
+    listen: &str,
+    old: Option<&str>,
+    dir_given: bool,
+) -> Result<(), String> {
     let text = match std::fs::read_to_string(&l.config) {
-        Ok(t) if old == Some(listen) => t,
+        Ok(t) if old == Some(listen) && !dir_given => t,
         Ok(t) => {
             let mut out: Vec<String> = t
                 .lines()
                 .map(|line| match line.trim_start().split_once('=') {
                     Some((k, _)) if k.trim() == "listen" => format!("listen = {listen}"),
+                    Some((k, _)) if dir_given && k.trim() == "data" => {
+                        format!("data = {}", l.data.display())
+                    }
+                    Some((k, _)) if dir_given && k.trim() == "log-file" => match &l.log {
+                        Some(log) => format!("log-file = {}", log.display()),
+                        None => line.to_string(),
+                    },
                     _ => line.to_string(),
                 })
                 .collect();
@@ -1395,7 +1461,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut l = Layout::new(None, Some(dir.join("home"))).unwrap();
         l.config = dir.join("nucleus.conf");
-        write_settings(&l, "127.0.0.1:20041", None).unwrap();
+        write_settings(&l, "127.0.0.1:20041", None, false).unwrap();
         let text = std::fs::read_to_string(&l.config).unwrap();
         assert!(text.contains(MARK));
         assert_eq!(setting(&text, "listen").as_deref(), Some("127.0.0.1:20041"));
@@ -1410,8 +1476,22 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("--service"));
         // An upgrade with another port: that line changed, the rest kept.
         std::fs::write(&l.config, format!("{text}pg-compat\n")).unwrap();
-        write_settings(&l, "127.0.0.1:20042", Some("127.0.0.1:20041")).unwrap();
+        write_settings(&l, "127.0.0.1:20042", Some("127.0.0.1:20041"), false).unwrap();
         let text = std::fs::read_to_string(&l.config).unwrap();
+        assert_eq!(setting(&text, "listen").as_deref(), Some("127.0.0.1:20042"));
+        assert!(text.contains("\npg-compat\n"));
+        // Installed again with another directory: the file left from before
+        // names the new one (its port kept), the rest kept.
+        let mut other = Layout::new(None, Some(dir.join("other"))).unwrap();
+        other.config = l.config.clone();
+        write_settings(&other, "127.0.0.1:20042", Some("127.0.0.1:20042"), true).unwrap();
+        let text = std::fs::read_to_string(&l.config).unwrap();
+        let data = other.data.to_string_lossy().into_owned();
+        assert_eq!(setting(&text, "data").as_deref(), Some(data.as_str()));
+        if let Some(log) = &other.log {
+            let log = log.to_string_lossy().into_owned();
+            assert_eq!(setting(&text, "log-file").as_deref(), Some(log.as_str()));
+        }
         assert_eq!(setting(&text, "listen").as_deref(), Some("127.0.0.1:20042"));
         assert!(text.contains("\npg-compat\n"));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1435,5 +1515,40 @@ mod tests {
         assert_eq!(p.blocks.len(), 1, "{:?}", p.blocks);
         assert!(p.blocks[0].contains("the next free port"), "{:?}", p.blocks);
         assert_eq!(p.listen, taken);
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "no listening sockets")]
+    fn address_and_port_change_one_half_each() {
+        let dir = std::env::temp_dir().join(format!("nucleus-half-{}", std::process::id()));
+        let mut l = Layout::new(Some("half-test"), Some(dir.join("home"))).unwrap();
+        l.config = dir.join("absent.conf");
+        // A free port, given: kept as given (no next-free search).
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let o = Options {
+            port: Some(free),
+            ..Options::default()
+        };
+        let Ok(p) = plan(&o, &l) else { return };
+        assert_eq!(p.listen, format!("127.0.0.1:{free}"));
+        let o = Options {
+            address: Some("::1".parse().unwrap()),
+            port: Some(free),
+            ..Options::default()
+        };
+        let p = plan(&o, &l).unwrap();
+        assert_eq!(p.listen, format!("[::1]:{free}"));
+        // A port given and taken: an error, as --listen's.
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let o = Options {
+            port: Some(held.local_addr().unwrap().port()),
+            ..Options::default()
+        };
+        let p = plan(&o, &l).unwrap();
+        assert_eq!(p.blocks.len(), 1, "{:?}", p.blocks);
     }
 }

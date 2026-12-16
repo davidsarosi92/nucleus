@@ -1,0 +1,10 @@
+<!-- SPDX-FileCopyrightText: 2026 Dávid Sárosi -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<html><body style="font-family: -apple-system, Helvetica; font-size: 13px">
+<p><b>nucleus is installed.</b></p>
+<p>If you installed the service: its first administrator (<code>admin</code>) and password are in <code>/etc/nucleus/nucleus.initial-password</code>, readable by administrators only:</p>
+<pre>sudo cat /etc/nucleus/nucleus.initial-password
+nucleus sql -h 127.0.0.1:20035 -U admin
+nucleus service status</pre>
+<p>To remove nucleus: <code>sudo /usr/local/share/nucleus/uninstall.sh</code> (the service's settings and data kept; <code>--remove-data</code> removes them too).</p>
+</body></html>

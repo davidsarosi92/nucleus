@@ -8,8 +8,10 @@ in every package").
 
 Each package is opened — a directory (an XCFramework), a .tar.gz / .tgz
 (the archives, npm's package), a .zip / .whl / .jar / .aar (an AAR's
-classes.jar too), a .deb, an .rpm, or `docker:<image>` (its file system,
-exported) — and its files are searched by their text, not their names
+classes.jar too), a .deb, an .rpm, an .msi (unpacked by msiexec's
+administrative install on Windows, msitools' msiextract elsewhere), a
+macOS .pkg (pkgutil --expand-full), or
+`docker:<image>` (its file system, exported) — and its files are searched by their text, not their names
 (the .deb puts all three in one `copyright`):
 
 - database (the AGPL-3.0-only code inside): the AGPL's text, COPYRIGHT
@@ -28,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 
 MARKS = {
@@ -121,6 +124,36 @@ def texts_of_image(image, found):
         subprocess.run(["docker", "rm", box], capture_output=True, timeout=120)
 
 
+def texts_of_msi(path, found):
+    with tempfile.TemporaryDirectory() as d:
+        if os.name == "nt":
+            subprocess.run(
+                ["msiexec", "/a", os.path.abspath(path), "/qn", "TARGETDIR=" + d],
+                check=True, timeout=600,
+            )
+        elif shutil.which("msiextract"):
+            subprocess.run(["msiextract", "-C", d, path], check=True, capture_output=True, timeout=600)
+        else:
+            raise RuntimeError("neither msiexec nor msiextract to open an .msi")
+        texts_of_dir(d, found)
+
+
+def texts_of_pkg(path, found):
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "x")
+        subprocess.run(["pkgutil", "--expand-full", path, out], check=True, capture_output=True, timeout=600)
+        texts_of_dir(out, found)
+
+
+def texts_of_dir(top, found):
+    for d, _, names in os.walk(top):
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.getsize(p) <= BIG:
+                with open(p, "rb") as f:
+                    scan(f.read(), found)
+
+
 def scan(data, found):
     for what, mark in MARKS.items():
         if mark in data:
@@ -132,12 +165,7 @@ def notices(package):
     if package.startswith("docker:"):
         texts_of_image(package[len("docker:") :], found)
     elif os.path.isdir(package):
-        for d, _, names in os.walk(package):
-            for n in names:
-                p = os.path.join(d, n)
-                if os.path.getsize(p) <= BIG:
-                    with open(p, "rb") as f:
-                        scan(f.read(), found)
+        texts_of_dir(package, found)
     elif package.endswith((".tar.gz", ".tgz", ".tar")):
         with open(package, "rb") as f:
             texts_of_tar(f, found)
@@ -149,6 +177,10 @@ def notices(package):
             texts_of_deb(f.read(), found)
     elif package.endswith(".rpm"):
         texts_of_rpm(package, found)
+    elif package.endswith(".msi"):
+        texts_of_msi(package, found)
+    elif package.endswith(".pkg"):
+        texts_of_pkg(package, found)
     else:
         raise ValueError(f"{package}: not a kind of package this opens")
     return found

@@ -91,6 +91,10 @@ irm https://raw.githubusercontent.com/davidsarosi92/nucleus/main/scripts/install
 docker run --rm -it ghcr.io/davidsarosi92/nucleus sql :memory:                                     # a container
 ```
 
+On Windows the release's `.msi`, on macOS its `.pkg`, installs nucleus
+for the machine as a service started at boot (on Windows the address,
+port, data directory and first password set in its dialog).
+
 ```sh
 nucleus sql :memory: -c "SELECT 'hello, nucleus'"   # a database in memory
 nucleus server ./mydb                               # the server, 127.0.0.1:20035 (user and password: nucleus)

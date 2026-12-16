@@ -8,7 +8,9 @@
 #   scripts/package.sh <rust-target> [<out-dir>]      (default out-dir: dist)
 #
 # Linux and macOS: nucleus-<version>-<os>-<arch>[-musl].tar.gz
-# Windows:         nucleus-<version>-windows-<arch>.zip
+# Windows:         nucleus-<version>-windows-<arch>.zip, and where WiX v5 is
+#                  installed the installer nucleus-<version>-windows-<arch>.msi
+# macOS:           also the installer nucleus-<version>-macos-<arch>.pkg
 # musl targets also produce the d-os app archive:
 #                  nucleus-<version>-d-os-<arch>.tar.gz (manifest included)
 # and, where dpkg-deb / rpmbuild are installed, Linux packages of the
@@ -162,8 +164,29 @@ SPEC
   if [ "$kind" = windows ]; then
     (cd "$stage" && powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$file'")
     mv "$stage/$file" "$out/"
+    # The installer (PLAN.md §M28 D5), where WiX v5 is installed: the same
+    # files, the service registered (packaging/windows/nucleus.wxs).
+    if command -v wix >/dev/null; then
+      msi="$name-windows-$arch.msi"
+      wix build -arch x64 -pdbtype none -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext \
+        -d "Version=${version%%-*}" -d "Stage=$(cygpath -w "$stage/$name")" \
+        "$(cygpath -w "$root/packaging/windows/nucleus.wxs")" -o "$(cygpath -w "$out/$msi")"
+      echo "$out/$msi"
+    else
+      echo "package.sh: no wix, no .msi" >&2
+    fi
   else
     tar -C "$stage" -czf "$out/$file" "$name"
+    # The installer (PLAN.md §M28 D5): the programs, and the service by
+    # default (packaging/macos, scripts/macos-pkg.sh).
+    if [ "$kind" = macos ]; then
+      if command -v pkgbuild >/dev/null; then
+        pkg_arch=$arch; [ "$arch" = aarch64 ] && pkg_arch=arm64
+        "$root/scripts/macos-pkg.sh" "$stage/$name" "$out/$name-macos-$arch.pkg" "$pkg_arch"
+      else
+        echo "package.sh: no pkgbuild, no .pkg" >&2
+      fi
+    fi
   fi
   rm -rf "$stage"
   echo "$out/$file"

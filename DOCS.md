@@ -66,7 +66,7 @@
 | `examples` | `nucleus-example` (Rust) | the quickstart in every driver's language | §M14.8 ✅ |
 | `playground` | — | the console's page on the browser edition, the tutorial as its tour; `build.sh` (a static site), `test.mjs` (headless Chrome) | §M14.17 |
 | `examples/extension` | `nucleus-example-extension` (binary `geo-demo`) | the sample module `geo`: a type, a function, a catalog view; the guide for writing a module (its README) | §M14.19 ✅ |
-| `scripts` | — | `package.sh` (archives, `.deb`, `.rpm`), `install.sh` / `install.ps1` (a release installed, its sums checked), `manifests.sh` (the Homebrew formula, the winget manifests), `image-context.sh` (the image's build context), `psql-smoke.sh`, `driver-tests.sh`, `ci-tools.sh` (CI's tools for running its scripts locally), `precheck.sh` (what CI would find on other platforms, before a push), `s3-test.sh`, `kms-test.sh`; `gen-word-breaks.py`, `gen-stop-words.py` (the text analyzers' tables, §8.19) | §M6, §M12, §M14.8, §M14.17, §M14.21 |
+| `scripts` | — | `package.sh` (archives, `.deb`, `.rpm`, the Windows `.msi`, the macOS `.pkg` by `macos-pkg.sh`), `msi-test.sh` / `pkg-test.sh` (the installers installed, upgraded, removed), `install.sh` / `install.ps1` (a release installed, its sums checked), `manifests.sh` (the Homebrew formula, the winget manifests), `image-context.sh` (the image's build context), `psql-smoke.sh`, `driver-tests.sh`, `ci-tools.sh` (CI's tools for running its scripts locally), `precheck.sh` (what CI would find on other platforms, before a push), `s3-test.sh`, `kms-test.sh`; `gen-word-breaks.py`, `gen-stop-words.py` (the text analyzers' tables, §8.19) | §M6, §M12, §M14.8, §M14.17, §M14.21 |
 | `packaging` | — | the container image's `Dockerfile` (§6.3) | §M14.17 |
 | `monitoring` | — | Prometheus alert rules and their `promtool` tests, a Grafana dashboard, `test.sh` (the real Prometheus and OpenTelemetry Collector against a server; MIT, to copy from) (§8.39) | §M14.18 |
 | `docs/llm.md` | — | the dialect for AI models: what there is, what is missing and what to use instead, the catalog, hints, the analyzer | §M14.10 ✅ |
@@ -2244,6 +2244,65 @@ packages it just built (Linux musl, macOS, Windows), installs the
 `.deb` and, in a Fedora container, the `.rpm`, and builds and runs the
 image: a query in memory, then the server reached from the host.
 
+**The Windows installer** (PLAN.md §M28 D5; `packaging/windows/nucleus.wxs`,
+built by `scripts/package.sh` where WiX v5 is installed — v5, MS-RL: v6
+and later carry FireGiant's Open Source Maintenance Fee):
+`nucleus-<v>-windows-x86_64.msi`, for the machine (UAC asked).  The
+programs go to `Program Files\nucleus\bin`, added to the system PATH, the
+notices beside them; the service is registered by `nucleus service
+install` itself, run by the installer as the machine (so its account,
+its directory's ACLs, the first password and the port's conflicts are
+the service command's, below).  Its dialog: install the service or not,
+the address (`127.0.0.1`; `0.0.0.0` for every network), the port
+(20035: taken, the next free one; another, taken: the install fails and
+is rolled back, the service command's error in the installer's log), the
+data directory (empty: `%ProgramData%\nucleus\nucleus`), the start (at
+boot, when asked, disabled) and admin's password (empty: a random one in
+`%ProgramData%\nucleus\nucleus.initial-password`, administrators only;
+no double quote in it and no backslash at its end: it is passed on a
+command line, kept out of the installer's log).  Silently the same as
+properties: `msiexec /i nucleus.msi /qn ADDRESS=0.0.0.0 PORT=5433
+DATADIR=D:\nucleus STARTMODE=manual ADMINPASSWORD=… SERVICE=0`.  A newer
+`.msi` over it is an upgrade in place (no dialog: the service stopped,
+the programs replaced, the service upgraded with its settings and data);
+removing it removes the service, the programs and the PATH entry and
+keeps the settings and the data (`nucleus service uninstall
+--remove-data` removes those, before).  Unsigned yet: Windows'
+SmartScreen asks before running a downloaded one ("More info", "Run
+anyway"); a signing certificate is the maintainer's to buy.  CI installs
+it on Windows (`scripts/msi-test.sh`): the defaults (a query with the
+password made, the PATH, the notices), the next version over it (built
+there from the same files; a table kept), its removal (the data kept),
+then the dialog's settings as properties (a port, a directory given with
+a trailing backslash, a password, started when asked).
+
+**The macOS installer** (§M28 D5; `packaging/macos`, built by
+`scripts/macos-pkg.sh` from `package.sh` where `pkgbuild` is):
+`nucleus-<v>-macos-<arch>.pkg`, a product archive of two packages — the
+programs (`nucleus`, `ncsql` in `/usr/local/bin`; the licence, notices
+and `uninstall.sh` in `/usr/local/share/nucleus`) and the service (no
+files: its `postinstall` runs `nucleus service install`, so launchd's
+daemon, the `_nucleus` account, the first password and the port's
+conflicts are §M14.35's), chosen by default — Customize unticks it, as
+`installer -applyChoiceChangesXML` does.  macOS's Installer asks no
+free text, so the service's options come from
+`/etc/nucleus/service-options` when it is there (one line of `nucleus
+service install`'s options: `--address 0.0.0.0 --port 5433 --start
+manual …`); otherwise the defaults (the default port taken: the next
+free one; a random first password in `/etc/nucleus/nucleus.initial-password`).
+A service that cannot be installed does not fail the install: its reason
+is in `/var/log/install.log`.  Installed again it is an upgrade in place;
+`sudo /usr/local/share/nucleus/uninstall.sh [--remove-data]` removes the
+service, the programs and the receipts (a `.pkg` has no uninstaller of
+its own).  Unsigned yet: Gatekeeper refuses a downloaded one on a double
+click (System Settings → Privacy & Security → Open Anyway, or `sudo
+installer -pkg …`); a Developer ID Installer signature and notarization
+come with the maintainer's Apple account.  On an Intel Mac Homebrew's
+`nucleus` uses `/usr/local/bin` too: one or the other.  CI installs it on
+macOS (`scripts/pkg-test.sh`): its payload (no `._` files), installed,
+again (a table kept), removed (the data kept), without the service, and
+with `service-options` (a port, a directory, a password).
+
 **d-os:** the archives are built and checked in CI (layout, manifest), but
 installing and running them on d-os needs the d-os harness and has not been
 done yet.
@@ -2270,9 +2329,15 @@ the package; a removal keeps the settings and the data, a purge the data).
 
 `<s>` is `nucleus`, or `nucleus-<name>` with `--instance <name>` (its own
 port, home and settings).  The options: `--listen` (default
-`127.0.0.1:20035`), `--dir` (the home), `--start auto|manual|disabled`
-(default auto: at boot, and now unless `--no-start`), `--user` (the
-first administrator, default `admin`), `--password-file`.  The database
+`127.0.0.1:20035`), or `--address` and `--port` (one half of it each,
+the other kept: the settings file's, or the default's), `--dir` (the
+home; written into a settings file left from an earlier install too —
+its `data` and `log-file` — or that file would serve the old directory,
+not the database just claimed: found by the installers' tests), `--start auto|manual|disabled` (default auto: at boot, and now
+unless `--no-start`), `--user` (the first administrator, default
+`admin`), `--password-file`, `--password <text>` (for installers: a
+command line shows in the process list; the MSI passes it, its log
+hiding it).  The database
 is claimed at install with the password given or a random one (20
 letters and digits, `nucleus init`'s) written to
 `<settings dir>/<s>.initial-password`, which only administrators can

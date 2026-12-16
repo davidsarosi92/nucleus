@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The service choice of the macOS installer (PLAN.md §M28 D5): nucleus as
+# this Mac's service, by `nucleus service install` (§M14.35) — an upgrade
+# in place when it is installed already.  Its options from
+# /etc/nucleus/service-options, when there.  A service that cannot be
+# installed does not fail the install: why is logged (/var/log/install.log)
+# and how to try again.
+opts=
+if [ -f /etc/nucleus/service-options ]; then
+  opts=$(sed -n '/^[^#]/p' /etc/nucleus/service-options | head -1)
+fi
+# shellcheck disable=SC2086 # the options' words, as written
+if ! /usr/local/bin/nucleus service install $opts; then
+  echo "nucleus: the service was not installed (above); to try again: sudo nucleus service install" >&2
+fi
+exit 0

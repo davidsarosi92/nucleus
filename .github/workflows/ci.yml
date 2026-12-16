@@ -728,6 +728,14 @@ jobs:
       - name: Build
         if: ${{ !matrix.test }}
         run: cargo build --workspace --all-targets --target ${{ matrix.target }}
+      # WiX v5 for the Windows installer (PLAN.md §M28 D5; v5, MS-RL: v6
+      # and later carry the Open Source Maintenance Fee).
+      - name: WiX v5
+        if: matrix.test && contains(matrix.target, 'windows')
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          printf '%s\n' "$USERPROFILE\\.dotnet\\tools" >> "$GITHUB_PATH"
+          "$USERPROFILE/.dotnet/tools/wix" extension add --global WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
       - name: Package, unpack, run
         if: matrix.test
         run: |
@@ -736,8 +744,8 @@ jobs:
           case "${{ matrix.target }}" in *-windows-*) py=python ;; *) py=python3 ;; esac
           "$py" scripts/package-notices.py database dist/*
           for f in dist/*; do
-            # The .deb and the .rpm: installed in the next step.
-            case $f in *.deb|*.rpm) continue ;; esac
+            # The .deb, the .rpm, the .msi and the .pkg: installed in the next step.
+            case $f in *.deb|*.rpm|*.msi|*.pkg) continue ;; esac
             echo "== $f"
             rm -rf unpacked && mkdir unpacked
             case $f in
@@ -788,6 +796,14 @@ jobs:
               "$RUNNER_TEMP/nucleus/bin/nucleus" sql --password ci -c "$first" | grep -q installed
               docker rm -f nucleus-ci ;;
             # launchd and the Service Control Manager (§M14.35).
-            *-apple-darwin) scripts/service-test.sh "$RUNNER_TEMP/nucleus/bin/nucleus" ;;
-            *-windows-*) scripts/service-test.sh "$RUNNER_TEMP/nucleus/bin/nucleus.exe" ;;
+            # Then the installer (§M28 D5): installed, again, removed,
+            # without the service, with service-options.
+            *-apple-darwin)
+              scripts/service-test.sh "$RUNNER_TEMP/nucleus/bin/nucleus"
+              scripts/pkg-test.sh "$(ls dist/*.pkg)" ;;
+            # Then the installer (§M28 D5): defaults, an upgrade, a
+            # removal, the dialog's settings.
+            *-windows-*)
+              scripts/service-test.sh "$RUNNER_TEMP/nucleus/bin/nucleus.exe"
+              scripts/msi-test.sh "$(ls dist/*.msi)" "$(ls dist/*-windows-*.zip)" ;;
           esac

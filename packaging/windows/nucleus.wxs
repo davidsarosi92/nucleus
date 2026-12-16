@@ -1,0 +1,218 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Dávid Sárosi
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  The Windows installer (PLAN.md §M28 D5), built with WiX v5 by
+  scripts/package.sh:
+
+    wix build -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext
+      -d Version=<x.y.z> -d Stage=<the staged nucleus-<version> directory>
+      packaging/windows/nucleus.wxs -o nucleus-<version>-windows-x86_64.msi
+
+  For the machine: the programs in Program Files\nucleus\bin, on the
+  system PATH; nucleus registered as the machine's service by
+  `nucleus service install` (§M14.35: its account, ACLs, the first
+  password, the port's conflicts), started by default.  The dialog sets
+  the address, the port, the data directory, the start mode and the
+  first password; silently the same as properties:
+
+    msiexec /i nucleus.msi /qn ADDRESS=0.0.0.0 PORT=5433 STARTMODE=manual
+            DATADIR=D:\nucleus ADMINPASSWORD=… SERVICE=0 (no service)
+
+  An upgrade replaces the programs and upgrades the service in place, its
+  settings and data kept (the dialog is not shown); an uninstall removes
+  the service and the programs, the settings and the data kept.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="nucleus" Manufacturer="nucleus" Version="$(Version)"
+           UpgradeCode="d00070c2-a47f-4935-954b-c30d5c30c847"
+           Scope="perMachine" Compressed="yes" InstallerVersion="500">
+    <SummaryInformation Description="nucleus $(Version): the database server, its shell and tools" />
+    <MajorUpgrade DowngradeErrorMessage="A newer nucleus is installed already." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/davidsarosi92/nucleus" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/davidsarosi92/nucleus/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- The dialog's settings (public, so they reach the execution). -->
+    <Property Id="SERVICE" Value="1" Secure="yes" />
+    <Property Id="ADDRESS" Value="127.0.0.1" Secure="yes" />
+    <Property Id="PORT" Value="20035" Secure="yes" />
+    <Property Id="DATADIR" Secure="yes" />
+    <Property Id="STARTMODE" Value="auto" Secure="yes" />
+    <Property Id="ADMINPASSWORD" Secure="yes" Hidden="yes" />
+    <!-- Never in a log: the password, and the command line with it. -->
+    <Property Id="ARGPASSWORD" Hidden="yes" />
+    <Property Id="NucleusServiceInstall" Hidden="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="nucleus">
+        <Directory Id="BINDIR" Name="bin" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="Programs" Directory="BINDIR">
+      <Component Id="NucleusProgram">
+        <File Id="NucleusExe" Source="$(Stage)\bin\nucleus.exe" KeyPath="yes" />
+        <Environment Id="SystemPath" Name="PATH" Value="[BINDIR]" Part="last"
+                     Action="set" System="yes" Permanent="no" />
+        <!-- The service stopped before its program is replaced or removed
+             (no service: nothing to stop). -->
+        <ServiceControl Id="StopNucleus" Name="nucleus" Stop="both" Wait="yes" />
+      </Component>
+      <Component Id="NcsqlProgram">
+        <File Id="NcsqlExe" Source="$(Stage)\bin\ncsql.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+    <ComponentGroup Id="Notices" Directory="INSTALLFOLDER">
+      <Component><File Source="$(Stage)\LICENSE" /></Component>
+      <Component><File Source="$(Stage)\COPYRIGHT" /></Component>
+      <Component><File Source="$(Stage)\THIRD_PARTY.md" /></Component>
+      <Component><File Source="$(Stage)\THIRD_PARTY_CRATES.md" /></Component>
+      <Component><File Source="$(Stage)\AUTHORS" /></Component>
+      <Component><File Source="$(Stage)\README.md" /></Component>
+    </ComponentGroup>
+    <Feature Id="Main" Title="nucleus">
+      <ComponentGroupRef Id="Programs" />
+      <ComponentGroupRef Id="Notices" />
+    </Feature>
+
+    <!-- `nucleus service install`'s options from the settings: none at an
+         upgrade or a repair (the service's own settings kept); the port
+         only when changed (the default one taken: the next free one). -->
+    <SetProperty Action="SetArgAddress" Id="ARGADDRESS" Value="--address [ADDRESS]"
+                 Before="SetNucleusServiceInstall" Sequence="execute"
+                 Condition="ADDRESS AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    <SetProperty Action="SetArgPort" Id="ARGPORT" Value="--port [PORT]"
+                 Before="SetNucleusServiceInstall" Sequence="execute"
+                 Condition="PORT AND PORT &lt;&gt; &quot;20035&quot; AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    <SetProperty Action="SetArgStart" Id="ARGSTART" Value="--start [STARTMODE]"
+                 Before="SetNucleusServiceInstall" Sequence="execute"
+                 Condition="STARTMODE AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    <SetProperty Action="SetArgPassword" Id="ARGPASSWORD" Value="--password &quot;[ADMINPASSWORD]&quot;"
+                 Before="SetNucleusServiceInstall" Sequence="execute"
+                 Condition="ADMINPASSWORD AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    <!-- Last: a trailing backslash escapes the closing quote, which the
+         service command drops. -->
+    <SetProperty Action="SetArgDir" Id="ARGDIR" Value="--dir &quot;[DATADIR]&quot;"
+                 Before="SetNucleusServiceInstall" Sequence="execute"
+                 Condition="DATADIR AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    <SetProperty Action="SetNucleusServiceInstall" Id="NucleusServiceInstall"
+                 Value="&quot;[#NucleusExe]&quot; service install [ARGADDRESS] [ARGPORT] [ARGSTART] [ARGPASSWORD] [ARGDIR]"
+                 Before="NucleusServiceInstall" Sequence="execute" />
+    <SetProperty Action="SetNucleusServiceUninstall" Id="NucleusServiceUninstall"
+                 Value="&quot;[#NucleusExe]&quot; service uninstall"
+                 Before="NucleusServiceUninstall" Sequence="execute" />
+    <SetProperty Action="SetNucleusServiceRollback" Id="NucleusServiceRollback"
+                 Value="&quot;[#NucleusExe]&quot; service uninstall"
+                 Before="NucleusServiceRollback" Sequence="execute" />
+
+    <!-- Run as the machine (deferred, not impersonated); their output in
+         the installer's log (msiexec /l*v). -->
+    <CustomAction Id="NucleusServiceInstall" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
+    <CustomAction Id="NucleusServiceRollback" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="NucleusServiceUninstall" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <!-- A new install that fails: its service removed again. -->
+      <Custom Action="NucleusServiceRollback" Before="NucleusServiceInstall"
+              Condition="SERVICE = &quot;1&quot; AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="NucleusServiceInstall" Before="InstallFinalize"
+              Condition="SERVICE = &quot;1&quot; AND NOT REMOVE ~= &quot;ALL&quot;" />
+      <Custom Action="NucleusServiceUninstall" Before="RemoveFiles"
+              Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <!-- The dialogs: welcome, the service's settings (not at an upgrade),
+         ready, progress, done. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="nucleus is installed. Unless you gave a password, the first administrator (admin) and its password are in %ProgramData%\nucleus\nucleus.initial-password, which only administrators can read. Connect with: nucleus sql -h 127.0.0.1:20035 -U admin (the port you chose, if you changed it). The service's status: nucleus service status" />
+    <UI Id="NucleusUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Dialog Id="ServiceDlg" Width="370" Height="270" Title="nucleus setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}The service" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="nucleus runs as this machine's service, under its own account." />
+
+        <Control Id="ServiceCheck" Type="CheckBox" X="20" Y="52" Width="330" Height="15" Property="SERVICE" CheckBoxValue="1" Text="Install nucleus as this machine's service" />
+
+        <Control Id="AddressLabel" Type="Text" X="20" Y="74" Width="120" Height="12" Text="Listen on address:" />
+        <Control Id="Address" Type="Edit" X="145" Y="72" Width="110" Height="16" Property="ADDRESS" Text="{64}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+        <Control Id="AddressHint" Type="Text" X="260" Y="74" Width="100" Height="24" Text="0.0.0.0: every network" />
+
+        <Control Id="PortLabel" Type="Text" X="20" Y="96" Width="120" Height="12" Text="Port:" />
+        <Control Id="Port" Type="Edit" X="145" Y="94" Width="50" Height="16" Property="PORT" Text="{5}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+        <Control Id="PortHint" Type="Text" X="200" Y="96" Width="160" Height="24" Text="20035 taken: the next free one is used" />
+
+        <Control Id="DirLabel" Type="Text" X="20" Y="118" Width="120" Height="12" Text="Data directory (optional):" />
+        <Control Id="Dir" Type="Edit" X="145" Y="116" Width="210" Height="16" Property="DATADIR" Text="{240}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+        <Control Id="DirHint" Type="Text" X="145" Y="133" Width="210" Height="12" Text="Empty: %ProgramData%\nucleus\nucleus" />
+
+        <Control Id="StartLabel" Type="Text" X="20" Y="152" Width="120" Height="12" Text="Start:" />
+        <Control Id="Start" Type="RadioButtonGroup" X="145" Y="150" Width="210" Height="16" Property="STARTMODE" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+
+        <Control Id="PasswordLabel" Type="Text" X="20" Y="176" Width="120" Height="12" Text="admin's password (optional):" />
+        <Control Id="Password" Type="Edit" X="145" Y="174" Width="140" Height="16" Property="ADMINPASSWORD" Password="yes" Text="{128}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+        <Control Id="PasswordHint" Type="Text" X="145" Y="192" Width="215" Height="36" Text="Empty: a random one, written where only administrators read it. No double quote, no backslash at its end. A database set up before keeps its own." />
+
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <RadioButtonGroup Property="STARTMODE">
+        <RadioButton Value="auto" X="0" Y="0" Width="70" Height="16" Text="At boot" />
+        <RadioButton Value="manual" X="70" Y="0" Width="70" Height="16" Text="When asked" />
+        <RadioButton Value="disabled" X="140" Y="0" Width="70" Height="16" Text="Disabled" />
+      </RadioButtonGroup>
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="ServiceDlg" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed OR WIX_UPGRADE_DETECTED" />
+
+      <Publish Dialog="ServiceDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="ServiceDlg" Control="Next" Event="SpawnDialog" Value="PasswordEndDlg" Order="1" Condition="ADMINPASSWORD &gt;&gt; &quot;\&quot;" />
+      <Publish Dialog="ServiceDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="NOT (ADMINPASSWORD &gt;&gt; &quot;\&quot;)" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ServiceDlg" Order="1" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition="Installed" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <Dialog Id="PasswordEndDlg" Width="260" Height="85" Title="nucleus setup" NoMinimize="yes">
+        <Control Id="Text" Type="Text" X="15" Y="15" Width="230" Height="35" Text="The password cannot end with a backslash (\). Please change it." />
+        <Control Id="Ok" Type="PushButton" X="102" Y="57" Width="56" Height="17" Default="yes" Cancel="yes" Text="OK">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Package>
+</Wix>

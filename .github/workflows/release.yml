@@ -61,6 +61,14 @@ jobs:
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Cargo.toml says $v, tag is $GITHUB_REF_NAME"; exit 1; }
+      # WiX v5 for the Windows installer (PLAN.md §M28 D5; v5, MS-RL: v6
+      # and later carry the Open Source Maintenance Fee).
+      - name: WiX v5
+        if: contains(matrix.target, 'windows')
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          printf '%s\n' "$USERPROFILE\\.dotnet\\tools" >> "$GITHUB_PATH"
+          "$USERPROFILE/.dotnet/tools/wix" extension add --global WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
       - run: scripts/package.sh ${{ matrix.target }} dist
       # The licence notices in each package (PLAN.md §M28).
       - name: Licence notices

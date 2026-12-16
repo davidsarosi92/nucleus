@@ -21168,6 +21168,46 @@ module and driver versions work with which server.
   published to grafana.com and the alert rules packaged (a Helm chart
   or `kube-prometheus` mixin) for Prometheus users.
 
+  *Windows MSI (2026-12-16):* `packaging/windows/nucleus.wxs`, built by
+  `package.sh` with WiX v5 (CI and the release install it as a .NET
+  tool), attached to the release beside the zip.  For the machine:
+  Program Files\nucleus\bin on the system PATH, the notices beside;
+  the service registered by running `nucleus service install` as the
+  machine (a deferred custom action, `WixQuietExec`) — so the account,
+  the ACLs, the first password and the port's conflicts are §M14.35's
+  one code, not the installer's; `ServiceControl` stops it before its
+  program is replaced or removed; a failed new install rolls the
+  service back.  The dialog: the service or not, address, port,
+  directory, start mode, admin's password; the same as properties
+  silently.  An upgrade (MajorUpgrade) shows no dialog and passes no
+  options: the service's own settings kept.  `service install` gained
+  `--address`, `--port` (one half of the address) and `--password`
+  (for installers; hidden from the MSI's log).  Left: a port given and
+  taken fails at install (the service command's error, in the log), not
+  in the dialog — checking it there needs the program before its files
+  are installed; signing (a certificate: the maintainer's); winget's
+  manifest still the zip's portable commands (the MSI later, once
+  signed).  CI: `scripts/msi-test.sh` on Windows (defaults, an upgrade
+  built from the same files, removal, the dialog's settings).
+
+  *macOS .pkg (2026-12-16):* `scripts/macos-pkg.sh` (from `package.sh`):
+  a product archive (`productbuild`, an outline in
+  `packaging/macos/distribution.xml`) of the programs' package and a
+  payload-free service package whose `postinstall` runs `nucleus service
+  install` — a choice, ticked by default.  The Installer has no text
+  fields: the service's options from `/etc/nucleus/service-options`.
+  `uninstall.sh` in `/usr/local/share/nucleus` (a `.pkg` has no
+  uninstaller).  Unsigned (Gatekeeper's "Open Anyway"); signing and
+  notarization wait for the Apple account.  CI: `scripts/pkg-test.sh`.
+
+  *The signing key (2026-12-16):* an OpenPGP key for the apt and dnf
+  repositories and Maven Central — "nucleus release signing" with the
+  owner's GitHub noreply address (not a personal one: its public half
+  is published), RSA-4096, sign only, three years; its passphrase
+  generated, kept in the owner's macOS Keychain; the key, passphrase and
+  id the `release` environment's secrets (`v*` tags only), written there
+  from the keyring without being shown.
+
 **Done when:** a release tag publishes every package, image and
 installer from CI without a manual step but the maintainer's signing
 keys; each installs and runs its first query on its platform in CI; the

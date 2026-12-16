@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Dávid Sárosi
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  The macOS installer's outline (PLAN.md §M28 D5), filled in and built by
+  scripts/macos-pkg.sh: the programs (always), and nucleus as this Mac's
+  service (chosen by default; Customize unticks it).
+-->
+<installer-gui-script minSpecVersion="2">
+  <title>nucleus @VERSION@</title>
+  <welcome file="welcome.html" mime-type="text/html" />
+  <conclusion file="conclusion.html" mime-type="text/html" />
+  <options customize="allow" require-scripts="false" hostArchitectures="@ARCH@" rootVolumeOnly="true" />
+  <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true" />
+  <choices-outline>
+    <line choice="programs" />
+    <line choice="service" />
+  </choices-outline>
+  <choice id="programs" title="nucleus" enabled="false" selected="true"
+          description="The nucleus command (server, SQL shell, tools) and ncsql, in /usr/local/bin.">
+    <pkg-ref id="org.nucleus.programs" />
+  </choice>
+  <choice id="service" title="Run nucleus as this Mac's service" start_selected="true"
+          description="Registered with launchd and started now and at boot, under its own account, listening on 127.0.0.1:20035 (taken: the next free port); the first password in /etc/nucleus/nucleus.initial-password, readable by administrators only.">
+    <pkg-ref id="org.nucleus.service" />
+  </choice>
+  <pkg-ref id="org.nucleus.programs" version="@VERSION@" onConclusion="none">programs.pkg</pkg-ref>
+  <pkg-ref id="org.nucleus.service" version="@VERSION@" onConclusion="none">service.pkg</pkg-ref>
+</installer-gui-script>
