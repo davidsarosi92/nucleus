@@ -12,7 +12,8 @@ nucleus is one system with many services rather than a stack of
 databases glued together.  A row, its embedding, its text index and the
 change feed that follows it all commit in the same transaction and obey
 the same roles and row-level security.  It speaks its own protocol, with
-drivers for Rust, Python, JavaScript/TypeScript, Java, C, C++ and Swift.
+drivers for Rust, Python, JavaScript/TypeScript, Java, C, C++, Swift and
+Dart/Flutter.
 PostgreSQL's and MongoDB's wire protocols are optional modules, so `psql`,
 pgvector's clients and `mongosh` work too.  The same engine also runs
 inside a program, a browser page or a phone app.
@@ -91,9 +92,12 @@ irm https://raw.githubusercontent.com/davidsarosi92/nucleus/main/scripts/install
 docker run --rm -it ghcr.io/davidsarosi92/nucleus sql :memory:                                     # a container
 ```
 
-On Windows the release's `.msi`, on macOS its `.pkg`, installs nucleus
-for the machine as a service started at boot (on Windows the address,
-port, data directory and first password set in its dialog).
+On Windows the release's `.msi`, on macOS its `.pkg`, on Linux its `.deb`
+or `.rpm` installs nucleus for the machine as a service started at boot
+(on Windows the address, port, data directory and first password set in
+its dialog).  Debian and Ubuntu, Fedora and RHEL can take it from
+nucleus's apt and dnf repositories instead, updates coming with the
+system's: [davidsarosi92.github.io/nucleus-packages](https://davidsarosi92.github.io/nucleus-packages/).
 
 ```sh
 nucleus sql :memory: -c "SELECT 'hello, nucleus'"   # a database in memory
