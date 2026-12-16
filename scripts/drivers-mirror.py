@@ -59,6 +59,7 @@ class Driver:
 DRIVERS = {
     "android": Driver("drivers/android", {"drivers/java/src": "java/src"}, embedded=True),
     "c": Driver("drivers/c", {VECTORS: "encrypted-columns.txt"}),
+    "dart": Driver("drivers/dart", {VECTORS: "encrypted-columns.txt"}, embedded=True),
     "cpp": Driver("drivers/cpp", {"drivers/c/nucleus.c": "c/nucleus.c", "drivers/c/nucleus.h": "c/nucleus.h"}),
     "java": Driver("drivers/java", {VECTORS: "encrypted-columns.txt"}),
     "js": Driver("drivers/js", {VECTORS: "encrypted-columns.txt"}, embedded=True),

@@ -156,6 +156,20 @@ for lang in "${langs[@]}"; do
       # The Dart and Flutter driver (PLAN.md §M14.36), no dependencies.
       (cd "$root/drivers/dart" && dart pub get --offline >/dev/null && dart analyze --fatal-infos . >/dev/null \
         && dart run test/nucleus_test.dart) ;;
+    dart-embedded)
+      # The Dart suite on a database in the process (PLAN.md §M14.36 DF2,
+      # DF3), the engine bundled by the package's build hook as an app's
+      # would be — a package of an app's shape, its hooks.user_defines
+      # naming this checkout's library — with the server beside it (sync).
+      cargo build -q --release --manifest-path "$root/Cargo.toml" -p nucleus-embedded
+      lib="$root/target/release/libnucleus_embedded.so"
+      [ -f "$lib" ] || lib="$root/target/release/libnucleus_embedded.dylib"
+      app="$work/dart-app"
+      mkdir -p "$app/bin"
+      printf 'name: dart_app\nenvironment:\n  sdk: ^3.10.0\ndependencies:\n  nucleus_db:\n    path: %s\nhooks:\n  user_defines:\n    nucleus_db:\n      library: %s\n' \
+        "$root/drivers/dart" "$lib" >"$app/pubspec.yaml"
+      printf "import '%s' as t;\nFuture<void> main() => t.main();\n" "$root/drivers/dart/test/nucleus_test.dart" >"$app/bin/main.dart"
+      (cd "$app" && dart pub get >/dev/null && NUCLEUS_URL="file:$work/dart-embedded" dart run bin/main.dart) ;;
     swift)
       # The driver over the C driver; NucleusEmbedded too when its
       # XCFramework is built (drivers/swift/build-xcframework.sh).
@@ -172,6 +186,7 @@ for lang in "${langs[@]}"; do
         case $lang in
           mirror-python) unittest python3 tests/test_nucleus.py -v ;;
           mirror-js) node --test test/nucleus.test.ts ;;
+          mirror-dart) dart pub get >/dev/null && dart analyze --fatal-infos && dart run test/nucleus_test.dart ;;
           mirror-java)
             javac -Xlint:all -Werror -d "$work/mirror-java" $(find src -name '*.java')
             java -cp "$work/mirror-java" io.github.davidsarosi92.nucleus.NucleusTest ;;
@@ -229,6 +244,24 @@ for lang in "${langs[@]}"; do
         node "$root/playground/test.mjs"
       else
         echo "no Chrome: the browser test is skipped"
+      fi ;;
+    dart-web)
+      # The Dart driver in a page (PLAN.md §M14.36 DF5): its tests compiled
+      # to JavaScript and to WebAssembly, the engine in the JavaScript
+      # driver's worker, then
+      # a server over the page's WebSocket; headless Chrome.
+      [ -f "$root/drivers/js/wasm/nucleus.wasm" ] || "$root/drivers/js/wasm/build.sh"
+      [ -f "$root/drivers/js/dist/worker.js" ] ||
+        (cd "$root/drivers/js" && npm install --no-package-lock --no-audit --no-fund --silent && npx tsc)
+      (cd "$root/drivers/dart" && dart pub get --offline >/dev/null 2>&1 || dart pub get >/dev/null)
+      (cd "$root/drivers/dart" && dart compile js -O1 -o test/web/main.dart.js test/web/main.dart >/dev/null &&
+        dart compile wasm -O1 -o test/web/wasm/main.wasm test/web/main.dart >/dev/null)
+      if [ -n "${CHROME:-}" ] || [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ] || command -v google-chrome >/dev/null; then
+        # Compiled to JavaScript, and to WebAssembly.
+        node "$root/drivers/js/test/browser.mjs" --page "drivers/dart/test/web/wasm.html?ws=$NUCLEUS_WS"
+        node "$root/drivers/js/test/browser.mjs" --page "drivers/dart/test/web/index.html?ws=$NUCLEUS_WS"
+      else
+        echo "no Chrome: the Dart page test is skipped"
       fi ;;
     codegen)
       # nucleus codegen (PLAN.md §M14.16 M5, M6): the types of a schema of

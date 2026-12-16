@@ -383,14 +383,14 @@ Object? extValue(String name, Uint8List data) {
   return Ext(name, data);
 }
 
-List<Column> readColumns(Reader r) {
+List<ResultColumn> readColumns(Reader r) {
   final n = r.u16();
   return [
     for (var i = 0; i < n; i++) _column(r),
   ];
 }
 
-Column _column(Reader r) {
+ResultColumn _column(Reader r) {
   final name = r.str();
   final tag = r.u8();
   final type = tag == 10
@@ -398,7 +398,7 @@ Column _column(Reader r) {
       : tag == ext || tag == enumTag
           ? r.str()
           : _typeName(tag);
-  return Column(name, type, tag);
+  return ResultColumn(name, type, tag);
 }
 
 String _typeName(int tag) => tag < typeNames.length && typeNames[tag].isNotEmpty ? typeNames[tag] : 'unknown';

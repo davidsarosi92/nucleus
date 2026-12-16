@@ -81,8 +81,77 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/*
 
+  # The embedded engine for the Dart package's build hook (PLAN.md §M14.36
+  # DF3): a shared library per target, nce_* exported, named as the hook
+  # downloads them; their sums go into dart-engines.json, the package's
+  # hook/engines.json when it is published (§M28 D3).
+  dart-engines:
+    name: dart engines (${{ matrix.os }})
+    needs: versions
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            rust: aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+            targets: ios-arm64 ios-arm64-simulator ios-x64-simulator macos-arm64 macos-x64
+          - os: ubuntu-latest
+            rust: aarch64-linux-android armv7-linux-androideabi x86_64-linux-android x86_64-unknown-linux-gnu
+            targets: android-arm64 android-arm android-x64 linux-x64
+          - os: ubuntu-24.04-arm
+            rust: aarch64-unknown-linux-gnu
+            targets: linux-arm64
+          - os: windows-latest
+            rust: x86_64-pc-windows-msvc
+            targets: windows-x64
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          for t in ${{ matrix.rust }}; do rustup target add "$t"; done
+      - name: Build
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: scripts/dart-engines.sh ${{ matrix.targets }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dart-engines-${{ matrix.os }}
+          path: target/dart-engines/nucleus_embedded-*
+
+  # The web engine for the Dart package's setup_web (§M14.36 DF5): the
+  # JavaScript driver's worker scripts and the engine compiled to
+  # WebAssembly, with their licences.
+  dart-web:
+    needs: versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustup target add wasm32-wasip1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: |
+          drivers/js/wasm/build.sh
+          (cd drivers/js && npm install --no-package-lock --no-audit --no-fund --silent && npx tsc)
+          v=$(sed -n 's/^version: *//p' drivers/dart/pubspec.yaml)
+          mkdir -p "$RUNNER_TEMP/web/dist" "$RUNNER_TEMP/web/wasm" dist
+          cp drivers/js/dist/*.js drivers/js/LICENSE "$RUNNER_TEMP/web/dist/"
+          cp drivers/js/wasm/nucleus.wasm drivers/js/wasm/LICENSE drivers/js/wasm/COPYRIGHT \
+            drivers/js/wasm/THIRD_PARTY.md drivers/js/wasm/THIRD_PARTY_CRATES.md "$RUNNER_TEMP/web/wasm/"
+          tar -czf "dist/nucleus_web-$v.tar.gz" --format=ustar -C "$RUNNER_TEMP/web" dist wasm
+          tar -tzf "dist/nucleus_web-$v.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dart-web
+          path: dist/*
+
   release:
-    needs: package
+    needs: [package, dart-engines, dart-web]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -107,6 +176,21 @@ jobs:
         run: |
           python3 scripts/compat.py matrix dist/compatibility.md dist/compatibility.json
           python3 scripts/compat.py release "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+      # The Dart package's hook/engines.json: where its build hook finds
+      # each target's engine, and setup_web the web's, and the sums they
+      # must have.
+      - name: Dart engines
+        run: |
+          python3 - "${GITHUB_REF_NAME#v}" "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" <<'PY'
+          import hashlib, json, pathlib, sys
+          version, url = sys.argv[1], sys.argv[2]
+          sums = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                  for p in sorted([*pathlib.Path("dist").glob("nucleus_embedded-*"),
+                                   *pathlib.Path("dist").glob("nucleus_web-*")])}
+          pathlib.Path("dist/dart-engines.json").write_text(
+              json.dumps({"version": version, "url": url, "sums": sums}, indent=2) + "\n")
+          PY
+          cat dist/dart-engines.json
       - name: Sums and manifests
         run: |
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)

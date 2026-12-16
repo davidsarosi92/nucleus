@@ -1,0 +1,13 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Dávid Sárosi -->
+<!-- SPDX-License-Identifier: MIT -->
+<!-- The tests in a page, compiled to WebAssembly (dart compile wasm -o
+     test/web/wasm/main.wasm test/web/main.dart). -->
+<meta charset="utf-8">
+<title>nucleus_db: the tests in a page (dart2wasm)</title>
+<script type="module">
+  import { compileStreaming } from "./wasm/main.mjs";
+  const app = await compileStreaming(fetch("./wasm/main.wasm"));
+  const instance = await app.instantiate({});
+  instance.invokeMain();
+</script>

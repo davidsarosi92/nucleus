@@ -22,6 +22,10 @@ target/release/nucleus server ./mydb
 | Swift | `swift run --package-path examples/swift-cli quickstart` |
 | C++ | `cc -std=c99 -c drivers/c/nucleus.c -o nucleus.o && c++ -std=c++17 -Idrivers/c -Idrivers/cpp examples/cpp/quickstart.cpp nucleus.o -o quickstart && ./quickstart` |
 
+**In a Flutter app:** [`flutter/`](flutter) keeps notes in a box on a
+database inside the app (Android, iOS, macOS, Linux, Windows, the web);
+its README says how to run it.
+
 `NUCLEUS_PORT` points them at another port.  CI runs all of them
 (`scripts/driver-tests.sh`).
 

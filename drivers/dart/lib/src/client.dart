@@ -58,6 +58,11 @@ abstract class Transport {
   /// A TLS connection's (a password may be sent to a directory over it).
   bool get encrypted => false;
 
+  /// A session that cannot wait mid-statement (the page's engine): a
+  /// COPY's data goes with its COPY, and a cursor's batches come without
+  /// being asked for.
+  bool get eager => false;
+
   /// A TLS connection's: the server's certificate (DER), for channel
   /// binding.
   Uint8List? get peerCertificate => null;
@@ -173,6 +178,13 @@ class Client {
   Completer<void>? _arrived;
   NucleusError? _closed;
   Future<void> _queue = Future.value();
+
+  /// Whether a statement may wait here (`CHANGES … WAIT`, a stream's
+  /// wait) without holding up the database: false for a database in a
+  /// page, where the engine runs one statement at a time to its end — a
+  /// wait there holds every session up for its whole timeout, so poll with
+  /// a timeout of 0.
+  bool get canWait => !_t.eager;
 
   /// The transaction status after the last request.
   TransactionStatus status = TransactionStatus.idle;
@@ -449,8 +461,8 @@ class Client {
   Future<(List<Result>, NucleusError?)> _replies() async {
     final results = <Result>[];
     NucleusError? error;
-    List<Column>? columns;
-    var rows = <Row>[];
+    List<ResultColumn>? columns;
+    var rows = <ResultRow>[];
     for (;;) {
       final m = await _read();
       final r = Reader(m.body);
@@ -459,8 +471,8 @@ class Client {
           columns = readColumns(r);
           rows = [];
         case 'D':
-          final cs = columns ?? const <Column>[];
-          rows.add(Row(cs, [for (var i = 0; i < cs.length; i++) r.value()]));
+          final cs = columns ?? const <ResultColumn>[];
+          rows.add(ResultRow(cs, [for (var i = 0; i < cs.length; i++) r.value()]));
         case 'K':
           final command = r.str();
           final count = r.u64();
@@ -501,10 +513,30 @@ class Client {
   /// names; the rows stored.  One statement: a bad row stores nothing.
   Future<int> copy(String sql, Object data) => _serial(() async {
         if (version < 7) throw NucleusError('COPY FROM STDIN needs protocol version 7');
-        _sendQuery(sql, const [], 0, 0);
-        _Message? first = await _read();
         Object? failure;
-        if (first.kind == 'I') {
+        if (_t.eager) {
+          // Gathered first, sent with the COPY in one write.
+          final all = BytesBuilder(copy: false)..add(frame('Q', _queryBody(sql, const [], 0, 0)));
+          if (data is String) {
+            all.add(frame('d', utf8.encode(data)));
+          } else if (data is List<int>) {
+            all.add(frame('d', data));
+          } else if (data is Stream<List<int>>) {
+            await for (final chunk in data) {
+              if (chunk.isNotEmpty) all.add(frame('d', chunk));
+            }
+          } else {
+            throw NucleusError('COPY data is a String, bytes or a Stream of bytes');
+          }
+          all.add(frame('e', const []));
+          _t.add(all.takeBytes());
+        } else {
+          _sendQuery(sql, const [], 0, 0);
+        }
+        _Message? first = await _read();
+        if (_t.eager && first.kind == 'I') {
+          first = null;
+        } else if (first.kind == 'I') {
           first = null;
           try {
             if (data is String) {
@@ -766,7 +798,7 @@ String _documentText(Object? part) => part == null
 class Cursor {
   final Client _c;
   final int _fetch;
-  List<Column> columns = const [];
+  List<ResultColumn> columns = const [];
 
   /// `SELECT`, …, and the rows sent, once the statement has ended.
   String? command;
@@ -811,13 +843,13 @@ class Cursor {
   }
 
   /// The next row; null after the last.
-  Future<Row?> next() async {
+  Future<ResultRow?> next() async {
     while (!_ended) {
       final m = await _c._read();
       final r = Reader(m.body);
       switch (m.kind) {
         case 'D':
-          return Row(columns, [for (var i = 0; i < columns.length; i++) r.value()]);
+          return ResultRow(columns, [for (var i = 0; i < columns.length; i++) r.value()]);
         case 'S':
           // The batch is read: the next.
           _c._send('F', (Writer()..u32(_fetch)).bytes());
@@ -841,17 +873,17 @@ class Cursor {
   }
 
   /// Every row left.
-  Future<List<Row>> all() async {
-    final out = <Row>[];
-    for (Row? r; (r = await next()) != null;) {
+  Future<List<ResultRow>> all() async {
+    final out = <ResultRow>[];
+    for (ResultRow? r; (r = await next()) != null;) {
       out.add(r!);
     }
     return out;
   }
 
   /// The rows as a Stream.
-  Stream<Row> stream() async* {
-    for (Row? r; (r = await next()) != null;) {
+  Stream<ResultRow> stream() async* {
+    for (ResultRow? r; (r = await next()) != null;) {
       yield r!;
     }
   }
@@ -877,11 +909,13 @@ class Cursor {
 }
 
 /// One row's change in a live query's batch: [diff] copies of [row] came
-/// (+n) or went (-n); an update is a -1 and a +1.
+/// (+n) or went (-n); an update is a -1 and a +1.  [at] is the commit
+/// that made it (a batch may hold several).
 class Change {
   final int diff;
   final List<Object?> row;
-  const Change(this.diff, this.row);
+  final int at;
+  const Change(this.diff, this.row, [this.at = 0]);
 
   @override
   String toString() => '$diff $row';
@@ -913,7 +947,7 @@ class Subscription {
 
   /// Its name in the session (`CHANGES` and `UNSUBSCRIBE` take it).
   final String name;
-  final List<Column> columns;
+  final List<ResultColumn> columns;
 
   /// The result as of the last batch.
   final List<List<Object?>> rows = [];
@@ -937,7 +971,7 @@ class Subscription {
   /// Ends it (`UNSUBSCRIBE`).
   Future<void> close() => client.query('UNSUBSCRIBE $name');
 
-  List<Change> _apply(List<Row> batch) {
+  List<Change> _apply(List<ResultRow> batch) {
     final out = <Change>[];
     for (final r in batch) {
       at = _int(r[0]);
@@ -954,7 +988,7 @@ class Subscription {
           rows.removeAt(k);
         }
       }
-      out.add(Change(diff, row));
+      out.add(Change(diff, row, at));
     }
     return out;
   }
@@ -978,7 +1012,7 @@ class StreamOf {
 
   /// Group [group]'s next entries, at most [limit] (`seq` first); its
   /// position moves past them in the connection's transaction.
-  Future<List<Row>> consume(String group, {int limit = 100}) async =>
+  Future<List<ResultRow>> consume(String group, {int limit = 100}) async =>
       (await client.query('CONSUME FROM ${ident(name)} GROUP ${ident(group)} LIMIT \$1', [limit])).rows;
 
   /// Group [group]'s position: the last `seq` it consumed.
@@ -992,7 +1026,7 @@ class StreamOf {
   /// entries (waiting up to [timeoutMs] for one) given to [work], then the
   /// commit.  A conflict runs it again; an error of [work] rolls all back
   /// and is rethrown.  How many entries were processed.
-  Future<int> process(String group, Future<void> Function(List<Row> entries) work,
+  Future<int> process(String group, Future<void> Function(List<ResultRow> entries) work,
       {int limit = 100, int timeoutMs = 0}) async {
     var waited = false;
     for (;;) {
@@ -1038,19 +1072,19 @@ class QueueOf {
 
   /// The next available tasks, at most [limit], leased for [leaseMs]
   /// (absent: the queue's lease).
-  Future<List<Row>> take({int limit = 1, int? leaseMs}) async {
+  Future<List<ResultRow>> take({int limit = 1, int? leaseMs}) async {
     final lease = leaseMs == null ? '' : " LEASE interval '$leaseMs milliseconds'";
     return (await client.query('TAKE FROM ${ident(name)} LIMIT ${max(limit, 1)}$lease')).rows;
   }
 
   /// Finishes [task] (in the connection's transaction); 55000 if its
   /// attempt no longer holds it.
-  Future<void> finish(Row task) =>
+  Future<void> finish(ResultRow task) =>
       client.query('FINISH TASK \$1 OF ${ident(name)} ATTEMPT \$2', [task['id'], task['attempt']]);
 
   /// Fails [task]: available again after [retryAfterMs] or the queue's
   /// backoff, or — its last attempt — a dead letter.  `retry` or `dead`.
-  Future<String> fail(Row task, {String? error, int? retryAfterMs}) async {
+  Future<String> fail(ResultRow task, {String? error, int? retryAfterMs}) async {
     var sql = 'FAIL TASK \$1 OF ${ident(name)} ATTEMPT \$2';
     final params = <Object?>[task['id'], task['attempt']];
     if (error != null) {
@@ -1065,7 +1099,7 @@ class QueueOf {
   /// transaction, [work] then [finish] then the commit.  A task whose work
   /// throws is failed with the error's text; a conflict runs it again.
   /// How many were finished.
-  Future<int> process(Future<void> Function(Row task) work, {int limit = 1, int? leaseMs}) async {
+  Future<int> process(Future<void> Function(ResultRow task) work, {int limit = 1, int? leaseMs}) async {
     String? code(Object e) => e is NucleusError ? e.code : null;
     var finished = 0;
     for (final task in await take(limit: limit, leaseMs: leaseMs)) {

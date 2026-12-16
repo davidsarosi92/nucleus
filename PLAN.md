@@ -308,7 +308,7 @@ are marked ✅.
 | | M14.33 | Row tables and reads by key against a tuned PostgreSQL: the gaps the native baseline showed, profiled and closed | ✅ (2026-11-18) R1 the measurement fair (`\timing`, plans kept); R2 a read by key's plan kept by its shape, a Unix socket, the session's floor (1,000 reads 58.6 → 24.5 ms, PostgreSQL 24.0); R3 a row scan a leaf at a time, `VACUUM ANALYZE` after a load; R4 the joins (index nested loops within pipelines), rows decoded in their pages, the load's vacuum and checkpoint — row tables' geometric means TPC-H 1.27× → 0.65×, ClickBench 1.10× → 0.57× |
 | | M14.34 | Recursive queries and graphs: per-round adaptive joins over tables built once, `SEARCH` / `CYCLE`, `USING KEY`, SQL/PGQ graph patterns | ✅ 2026-11-23 (G1–G4) |
 | | M14.35 | Running as a service: systemd, launchd, the Windows Service Control Manager; packages register it, CI starts and stops it (split from §M28 D5, 2026-12-12) | ✅ 2026-12-13: `nucleus service install` on Linux, macOS and Windows, a machine's service started by default, a random first password unless one is given, conflicts handled; CI's service-test on all three |
-| | M14.36 | Dart and Flutter: a Dart driver, the embedded database in Flutter apps (iOS, Android, desktop, the web), Hive-like boxes, sync (numbered 2026-12-16) | ⏳ DF1 ✅ (2026-12-16, the Dart driver); DF2–DF8 |
+| | M14.36 | Dart and Flutter: a Dart driver, the embedded database in Flutter apps (iOS, Android, desktop, the web), Hive-like boxes, sync (numbered 2026-12-16) | ✅ 2026-12-16 DF1–DF8 |
 | **F2 — NoSQL** | M15 | Document model | ✅ (2026-11-27) study written (2026-11-20), steps D1–D5 (re-split 2026-11-25): D1 the form, D2 upsert, D3 collections, D4 path indexes, D5 multi-valued indexes; the bug hunt after them (upserts under concurrent writers, documents differentially and killed mid-write). Next: §M16, starting with the query language's decision |
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
@@ -14013,31 +14013,85 @@ no source read).**
   the server in `driver-tests.sh dart`, which CI runs at the oldest SDK
   the package claims (3.10.0).  The real sync test waits for DF2 (its
   device is a database in the process).  `compat.py` lists the driver.
-- **DF2 — the embedded engine through FFI.**  `nce_*` called on one
+- ✅ **DF2 — the embedded engine through FFI.**  `nce_*` called on one
   long-lived worker isolate, the connection's messages crossing to it
   as transferable bytes; `connect("file:…")` and `":memory:"` as in the
   other drivers; the conformance cases on the embedded database.
-- **DF3 — delivery.**  `hook/build.dart`: the release's library for
+  *Done 2026-12-16* (`lib/src/embedded.dart`, `target.dart`): not one
+  worker isolate but one per session — `nce_recv` blocks, so each
+  session's reader is an isolate blocked in it, posting
+  `TransferableTypedData` (nothing at its end, then `nce_disconnect`);
+  `nce_send` does not block and runs on the caller's isolate; open and
+  close (recovery, a checkpoint) on `Isolate.run`.  Sessions so run side
+  by side, and a long statement holds no other up.  Memory from the
+  engine's `nce_alloc`, no `package:ffi`.  `connectTo(target)`.
+  Measured: the conformance cases on `file:` 22 passed (6 skipped: no
+  login, no server's doors), sync against a server among them.
+- ✅ **DF3 — delivery.**  `hook/build.dart`: the release's library for
   the target (Android's ABIs, iOS device and simulator, macOS, Windows,
   Linux), its sums in the package; `user_defines` for a local file or
   another URL; `release.yml` building and attaching them; the licence
   notices in the package (§M28).
-- **DF4 — Flutter.**  An example app; CI running the conformance cases
+  *Done 2026-12-16*: the hook outputs a `CodeAsset`
+  (`DynamicLoadingBundled`), bound by `@Native`/`@DefaultAsset`;
+  `user_defines` `library`, `engines` (a folder of
+  `nucleus_embedded-<version>-<target>.<ext>`), `url`, `engine: none`;
+  else the release's, checked against `hook/engines.json` (written by the
+  release as `dart-engines.json`), cached, three tries.  No engine is no
+  failed build.  `scripts/dart-engines.sh` builds each target's
+  (Android: the NDK's clang over the static library, only `nce_*`
+  exported, 16 KB pages; iOS: `-dynamiclib`; desktops: `cdylib`); Apple's
+  linked with `-headerpad_max_install_names` — found when `dart run`
+  failed to rewrite the install name ("larger updated load commands do
+  not fit"); Flutter's own bundling had not minded.  `release.yml`'s
+  `dart-engines` (four runners) and `dart-web` jobs.  The idea of
+  shipping a native library through the hook, prebuilt and checked by
+  its sum, as package:sqlite3 does (its documentation), not its code.
+  Open: the engine's licence files go into the published package with
+  §M28 D3 (the hook bundles the library alone).
+- ✅ **DF4 — Flutter.**  An example app; CI running the conformance cases
   inside a Flutter app on the Android emulator and the iOS simulator
   (as §M14.23's jobs do) and on desktop runners.
-- **DF5 — the web.**  The engine's wasm build (§M14.23) in a Web Worker
+  *Done 2026-12-16*: `examples/flutter`, notes in a box listed by its
+  `watch`; its integration test runs `test/suite.dart` inside the app
+  (`runInApp`) and drives the screen.  Measured locally: macOS desktop,
+  iOS simulator (iPhone 17 Pro Max) and the Android emulator (API 35)
+  20 passed, 0 failed.  CI's `flutter` job: macOS desktop and iOS
+  simulator; Linux desktop (xvfb) and the Android emulator; the web
+  build.  `Row`/`Column` renamed `ResultRow`/`ResultColumn` — Flutter's
+  widgets' names, found by the example.
+- ✅ **DF5 — the web.**  The engine's wasm build (§M14.23) in a Web Worker
   through `dart:js_interop`, whole ncp messages across; OPFS, else
   IndexedDB, else memory; `dart run nucleus_db:setup_web` copying the
   assets; tested compiled to JS and to Wasm.
-- **DF6 — boxes.**  A Hive-like layer: `openBox(name)` over a
+  *Done 2026-12-16* (`lib/src/web.dart`, `platform.dart`'s conditional
+  export, `bin/setup_web.dart`): the JavaScript driver's worker, reused;
+  sessions *eager* (a COPY's data with its COPY), `Client.canWait` false.
+  Measured: a wait in a page holds the engine — an INSERT waited 991 ms
+  behind `CHANGES … WAIT 1000` — so a box's watch polls there (50 ms,
+  `changes(0)`), and the cursor test's ten billion rows are 2,000 there
+  (a statement runs through, as the JavaScript driver's test does).
+  19 passed in headless Chrome compiled to JavaScript and to Wasm
+  (dart2wasm), on the page's OPFS database and on a server over the
+  page's WebSocket (`browser.mjs --page`, `driver-tests.sh dart-web`).
+  Not taken: the IndexedDB fallback — the worker is the JavaScript
+  driver's, OPFS only (in every current browser); `:memory:` without it.
+- ✅ **DF6 — boxes.**  A Hive-like layer: `openBox(name)` over a
   collection (§M15), `put` / `get` / `delete` / `keys` / `values`, and
   `watch` a live query (§M16.6); reads asynchronous, a write durable
   when its future completes.
-- **DF7 — sync.**  §M16.7's sync from Dart, as the other embedded
-  editions have it.
-- **DF8 — documented and mirrored.**  DOCS, `drivers/dart/README.md`,
+  *Done 2026-12-16* (`lib/src/boxes.dart`): `BoxStore.box<V>(name)`
+  (Hive's API shape, from its documentation), an entry the document
+  `{_id, v}`, `put` an upsert, `putAll` one commit; `watch` /
+  `watching` emit commit by commit (`Change.at` added for it).
+- ✅ **DF7 — sync.**  §M16.7's sync from Dart, as the other embedded
+  editions have it.  *Done 2026-12-16*: `sync`, `syncSettle`,
+  `syncPending` (DF1's), tested with an embedded device and a server
+  (`dart-embedded`).
+- ✅ **DF8 — documented and mirrored.**  DOCS, `drivers/dart/README.md`,
   the changelog and version (`scripts/compat.py`), `nucleus-dart` in
   `drivers-mirror.py`; publishing on pub.dev is §M28 D3's.
+  *Done 2026-12-16*: `mirror-dart` tested from the mirror's tree.
 
 ### Perf phase — reads by key (started 2026-11-25)
 

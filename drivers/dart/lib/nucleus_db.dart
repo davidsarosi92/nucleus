@@ -34,5 +34,7 @@ export 'src/client.dart'
         roleReadOnly,
         roleReplica;
 export 'src/columns.dart' show ColumnKey;
-export 'src/io.dart' show connect;
+export 'src/boxes.dart';
+export 'src/platform.dart' show Database, connect, connectTo;
+export 'src/target.dart' show FileTarget, parseTarget;
 export 'src/values.dart';

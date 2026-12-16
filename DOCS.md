@@ -13305,8 +13305,88 @@ is a timestamptz), `Time`, `Interval`, `Inet`, `Cidr`, `Uuid`,
 SHA-256/384/512, HMAC, PBKDF2 and XChaCha20-Poly1305 are written in the
 package from their RFCs (Dart's SDK has none); 64-bit integers are read
 as two 32-bit halves, so the code also compiles to JavaScript (the web,
-DF5).  The embedded engine through FFI, the web, and Hive-like boxes
-are DF2–DF7.
+DF5).  `ResultRow` and `ResultColumn` (not `Row`, `Column`: Flutter's
+widgets have those names).
+
+*The database in the app (DF2).*  `Database.open(path | ':memory:',
+options)` opens the embedded edition's engine through its C API
+(`nce_open`, `nce_connect`, `nce_send`, `nce_recv`, … — below) by
+`dart:ffi`; `connect()` is a session with a `Client`'s whole API, its
+bytes the protocol's, as over a socket.  `nce_recv` blocks, so each
+session is read on an isolate of its own (it posts each chunk as
+`TransferableTypedData`, and nothing when the session ends, then
+disconnects it); `nce_send` does not, and runs on the caller's.
+Opening and closing (recovery, a checkpoint) run on `Isolate.run`.
+Memory is the engine's own (`nce_alloc`), so the package needs no
+`package:ffi`.  `connectTo(target)` takes a connection string —
+`:memory:`, `file:dir?k=v` (a database opened for the connection, closed
+with it), `nucleus://…`, `ws(s)://…`.
+
+*The engine with the package (DF3).*  `hook/build.dart`, Dart's build
+hook (native assets, `package:hooks` and `package:code_assets`, Dart
+3.10), outputs the engine as a `CodeAsset` (`DynamicLoadingBundled`) for
+the target being built; the Dart side binds it with `@Native` and
+`@DefaultAsset`, or loads `NUCLEUS_EMBEDDED_LIB` when set.  The library:
+`hooks.user_defines.nucleus_db.library` (a file), `.engines` (a folder of
+`nucleus_embedded-<version>-<target>.<ext>`), or the release's, fetched
+from the URL `hook/engines.json` gives and checked against its SHA-256
+(cached in the hook's shared output; three tries).  No engine is no
+failed build: `Database.open` says what is missing.
+`scripts/dart-engines.sh` builds the libraries — Android (arm64, arm,
+x64; the NDK's clang over the static library, only `nce_*` exported,
+16 KB pages), iOS (device, simulators; `-dynamiclib` with the same
+exports), macOS, Linux, Windows (a `cdylib`); Apple's linked with
+`-headerpad_max_install_names`, for Dart's bundling rewrites their
+install name.  The release (`release.yml`, `dart-engines`) builds them
+all, attaches them and `dart-engines.json`, the published package's
+`hook/engines.json` (§M28 D3).  Phones get the engine without the model
+modules; the desktops the whole.
+
+*The web (DF5).*  `lib/src/platform.dart` exports `dart:io`'s
+`Database`, `connect`, `connectTo` (`io.dart`, `embedded.dart`) or, where
+`dart.library.js_interop` is, the web's (`web.dart`): the engine
+compiled to WebAssembly in the JavaScript driver's Web Worker
+(`worker.js`, its OPFS storage, §M14.23), each call a message
+(`init`, `open`, `session`, `feed`, `end`, `close`) through
+`dart:js_interop`, and servers over the page's `WebSocket`.  A session
+there is *eager* (`Transport.eager`): the engine runs a statement to its
+end in one `feed`, so what the client writes in one microtask goes
+together and a COPY's data goes with its COPY; `Client.canWait` is false
+(a wait would hold every session up for its timeout — measured: an
+INSERT on another session waited 991 ms behind `CHANGES … WAIT 1000`).
+`bin/setup_web.dart` (`dart run nucleus_db:setup_web`) puts the worker's
+scripts, `nucleus.wasm` and their licences into `web/nucleus/` — from a
+build (`--from`) or the release's `nucleus_web-<version>.tar.gz`, its
+sum checked.
+
+*Boxes (DF6).*  `BoxStore(client, sessions)`, `box<V>(name)` —
+Hive's API shape over a collection (`CREATE COLLECTION IF NOT EXISTS`):
+an entry is the document `{_id: key, v: value}`, a key a `String` or an
+`int` (22023 otherwise).  `put` is `INSERT … ON CONFLICT (_id) DO UPDATE
+SET doc = excluded.doc`, `putAll` an `executeMany` (one commit), `get`,
+`containsKey`, `delete`, `deleteAll`, `keys`, `values`, `toMap` (in
+json's order: texts before numbers), `length`, `clear`; `boxExists`,
+`deleteBox`.  `watch({key})` is a live query (§M16.6) on a session of
+its own, opened when the stream is listened to: each commit's changes
+come as `BoxEvent(key, value, deleted)`, an update's −1/+1 under one key
+one event (`Change.at` is the commit); `watching()` returns once the
+live query is set up.  In a page it is polled every 50 ms (`changes(0)`),
+and a key changed twice between two looks comes once, its last value.
+
+*Sync (DF7).*  A `Database` in the app is a device (§8.48): `sync`,
+`syncSettle`, `syncPending`, tested against a server
+(`scripts/driver-tests.sh … dart-embedded`).
+
+*Tests.*  `test/suite.dart` holds the conformance cases and the common
+tests, with no `dart:io`; `test/nucleus_test.dart` runs them on the VM
+(a server, or `NUCLEUS_URL=file:…` the engine) with what needs files and
+logins, and `runInApp` runs them inside an app — `examples/flutter`'s
+integration test (`flutter test integration_test -d <device>`: an
+Android emulator, an iOS simulator, a desktop).  `test/web/main.dart`
+compiled to JavaScript runs them in headless Chrome
+(`drivers/js/test/browser.mjs --page`), on the page's database and on a
+server over the WebSocket.  `scripts/driver-tests.sh` cases `dart`,
+`dart-embedded`, `dart-web`, `mirror-dart`.
 
 **In the process (the embedded edition, §M14.23).**  `editions/embedded`
 (`nucleus-embedded`) is the engine as a library: `Database::open(path,

@@ -5,6 +5,9 @@
 // repository, opens examples/browser/index.html in headless Chrome, and
 // checks that its database persists — across a reload, a reload with the
 // database left open, and a restart of the browser on the same profile.
+// With `--page <path>` it opens that page of the repository instead and
+// waits for its `window.done`, how many of its tests failed (the Dart
+// driver's tests in a page, drivers/dart/test/web/).
 // Given NUCLEUS_WS (a server's `web` front end, ws://…/ncp), it also opens
 // examples/browser/server.html: the page reaches the server over a
 // WebSocket, writes, and a live query is told of the write (§M16.6b W1);
@@ -29,7 +32,7 @@ import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve } from "node:path";
 
 const root = resolve(new URL("../../..", import.meta.url).pathname);
-const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css" };
+const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm", ".css": "text/css" };
 
 const server = createServer((req, res) => {
   const path = normalize(join(root, decodeURIComponent(new URL(req.url, "http://x").pathname)));
@@ -42,7 +45,14 @@ const server = createServer((req, res) => {
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const page = `http://127.0.0.1:${server.address().port}/examples/browser/index.html`;
-if (process.argv.includes("--serve")) {
+const only = process.argv.includes("--page") ? process.argv[process.argv.indexOf("--page") + 1] : null;
+if (only) {
+  try {
+    await testPage(only);
+  } finally {
+    server.close();
+  }
+} else if (process.argv.includes("--serve")) {
   console.log(`open ${page}`);
 } else {
   try {
@@ -118,6 +128,34 @@ async function visit(s, url) {
     await new Promise((r) => setTimeout(r, 50));
   }
   throw new Error("the page did not finish");
+}
+
+/** Opens the repository's page `path`; its `done` is how many failed. */
+async function testPage(path) {
+  const profile = mkdtempSync(join(tmpdir(), "nucleus-chrome-"));
+  const s = await launch(profile);
+  try {
+    await s.send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/${path}` });
+    let r = null;
+    for (let i = 0; i < 600 && !r; i++) {
+      const v = await s.send("Runtime.evaluate", { expression: "window.done", awaitPromise: true, returnByValue: true });
+      if (v.result?.result?.type === "number") r = v.result.result.value;
+      else await new Promise((d) => setTimeout(d, 100));
+    }
+    for (const e of s.events.filter((e) => e.method === "Runtime.consoleAPICalled")) {
+      console.log(e.params.args.map((a) => a.value ?? a.description).join(" "));
+    }
+    for (const e of s.events.filter((e) => e.method === "Runtime.exceptionThrown")) {
+      console.log(`exception: ${e.params.exceptionDetails.exception?.description ?? e.params.exceptionDetails.text}`);
+    }
+    if (r === null) throw new Error(`${path}: the page did not finish`);
+    if (r !== 0) throw new Error(`${path}: ${r} failed`);
+    console.log(`ok - ${path}`);
+  } finally {
+    s.close();
+    await new Promise((d) => s.chrome.on("exit", d));
+    rmSync(profile, { recursive: true, force: true });
+  }
 }
 
 async function main() {

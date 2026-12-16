@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+#
+# nucleus in a Flutter app (nucleus PLAN.md §M14.36 DF4): notes in a box,
+# the database in the app.  The platform folders are Flutter's to make:
+# `flutter create --platforms=android,ios,macos,linux,windows .` here.
+name: nucleus_flutter_example
+description: Notes kept in nucleus inside a Flutter app.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.38.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  nucleus_db:
+    path: ../../drivers/dart
+  path_provider: ^2.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+
+# In this repository the engine is this checkout's build, for each target
+# (scripts/dart-engines.sh); an app of yours leaves this out and gets the
+# release's.
+hooks:
+  user_defines:
+    nucleus_db:
+      engines: ../../target/dart-engines

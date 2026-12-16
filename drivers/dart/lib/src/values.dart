@@ -387,7 +387,7 @@ String realText(double f) {
 }
 
 /// One column of a result.
-class Column {
+class ResultColumn {
   final String name;
 
   /// Its type's name: `integer`, `text`, `vector`, an enum's name, `text[]`…
@@ -396,7 +396,7 @@ class Column {
   /// The protocol's type tag (tells an enum from a registered type).
   final int tag;
 
-  const Column(this.name, this.type, this.tag);
+  const ResultColumn(this.name, this.type, this.tag);
 
   @override
   String toString() => '$name $type';
@@ -404,11 +404,11 @@ class Column {
 
 /// One row: its values by position (`row[0]`) or by column name
 /// (`row['name']`).
-class Row {
-  final List<Column> columns;
+class ResultRow {
+  final List<ResultColumn> columns;
   final List<Object?> values;
 
-  Row(this.columns, this.values);
+  ResultRow(this.columns, this.values);
 
   Object? operator [](Object key) {
     if (key is int) return values[key];
@@ -429,8 +429,8 @@ class Row {
 
 /// One statement's result.
 class Result {
-  final List<Column> columns;
-  final List<Row> rows;
+  final List<ResultColumn> columns;
+  final List<ResultRow> rows;
 
   /// `SELECT`, `INSERT`, `CREATE TABLE`, …
   final String command;

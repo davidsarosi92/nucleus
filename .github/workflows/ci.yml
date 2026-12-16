@@ -248,8 +248,8 @@ jobs:
         # On failure the log's end is also an annotation (job logs need admin).
         run: |
           set -o pipefail
-          if ! scripts/driver-tests.sh target/release/nucleus rust python js java c cpp swift dart python-embedded js-embedded js-wasm codegen \
-              mirror-python mirror-js mirror-java mirror-c mirror-cpp mirror-swift 2>&1 | tee drivers.log; then
+          if ! scripts/driver-tests.sh target/release/nucleus rust python js java c cpp swift dart python-embedded js-embedded dart-embedded js-wasm dart-web codegen \
+              mirror-python mirror-js mirror-java mirror-c mirror-cpp mirror-swift mirror-dart 2>&1 | tee drivers.log; then
             # An annotation keeps about 4 KB: the log's last 3,800 bytes, where the failure is.
             tail -c 3800 drivers.log > failures.txt
             echo "::error title=driver tests failed::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' failures.txt)"
@@ -426,6 +426,90 @@ jobs:
             cd drivers/android && ./gradlew --no-daemon :nucleus:connectedDebugAndroidTest
             examples/android/run.sh
             cargo test --locked --target x86_64-linux-android -p nucleus-platform -p nucleus-storage -p nucleus-txn -p nucleus-kv -p nucleus-sql
+
+  # The Dart driver in a Flutter app (PLAN.md §M14.36 DF4):
+  # examples/flutter, its engine bundled by the package's build hook from
+  # this checkout's build (scripts/dart-engines.sh), the conformance cases
+  # and the app's own test run inside it — on the macOS desktop and an
+  # iOS simulator, on the Linux desktop and an Android emulator — and
+  # built for the web.
+  flutter:
+    name: Flutter (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            rust: aarch64-apple-darwin aarch64-apple-ios-sim
+            engines: macos-arm64 ios-arm64-simulator
+          - os: ubuntu-latest
+            rust: x86_64-unknown-linux-gnu x86_64-linux-android
+            engines: linux-x64 android-x64
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          for t in ${{ matrix.rust }}; do rustup target add "$t"; done
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flutter
+      - name: The engines
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: scripts/dart-engines.sh ${{ matrix.engines }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - uses: actions/setup-java@v5
+        if: runner.os == 'Linux'
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: The Linux desktop's build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev xvfb
+      - name: The app's platforms
+        working-directory: examples/flutter
+        run: |
+          flutter create --platforms=android,ios,macos,linux,web .
+          rm -rf test analysis_options.yaml
+          flutter pub get
+          flutter analyze
+      - name: On the macOS desktop and an iOS simulator
+        if: runner.os == 'macOS'
+        working-directory: examples/flutter
+        run: |
+          flutter test integration_test -d macos
+          device=$(xcrun simctl list devices available | sed -n 's/^ *iPhone[^(]*(\([0-9A-F-]*\)).*/\1/p' | head -1)
+          xcrun simctl boot "$device" || true
+          flutter test integration_test -d "$device"
+      - name: On the Linux desktop, and built for the web
+        if: runner.os == 'Linux'
+        working-directory: examples/flutter
+        run: |
+          xvfb-run -a flutter test integration_test -d linux
+          (cd ../../drivers/js && npm install --no-package-lock --no-audit --no-fund --silent && npx tsc)
+          ../../drivers/js/wasm/build.sh
+          dart run nucleus_db:setup_web --from ../../drivers/js
+          flutter build web
+      - name: KVM for the emulator
+        if: runner.os == 'Linux'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: On an Android emulator
+        if: runner.os == 'Linux'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          working-directory: examples/flutter
+          script: flutter test integration_test -d emulator-5554
 
   # The benchmark suite against PostgreSQL (PLAN.md §M14.11 L8, docs/
   # benchmarks.md): the table in the job summary, the numbers as an

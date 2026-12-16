@@ -1,10 +1,10 @@
 # The Dart and Flutter driver
 
-`nucleus_db`: nucleus's own protocol in plain Dart (3.10+), with no
-dependencies. It works on the Dart VM and in Flutter on Android, iOS,
-macOS, Windows and Linux. The database inside the app (the embedded
-engine), the web, and Hive-like boxes are the next steps of nucleus
-PLAN.md §M14.36.
+`nucleus_db`: nucleus in Dart (3.10+) and Flutter — a server over
+nucleus's own protocol, or the database inside the app (the embedded
+engine, no server), on the Dart VM, Android, iOS, macOS, Windows, Linux
+and the web. The protocol is plain Dart with no dependencies; the
+engine comes with the package (its build hook).
 
 ```dart
 import 'package:nucleus_db/nucleus_db.dart';
@@ -15,6 +15,93 @@ for (final r in (await db.query('SELECT * FROM t')).records()) print(r);
 await db.transaction((tx) => tx.query('UPDATE t SET n = n + 1'));
 await db.close();
 ```
+
+## The database in the app
+
+```dart
+final db = await Database.open('${dir.path}/shop'); // ':memory:' for one in memory
+final c = await db.connect(); // a session: the same API as a server's connection
+await c.query('CREATE TABLE t (id INT PRIMARY KEY, name TEXT)');
+await db.close(); // its sessions end; a folder is checkpointed and free again
+```
+
+Or by a connection string: `connectTo('file:shop?cache=64MB')`,
+`connectTo(':memory:')`, `connectTo('nucleus://user:pw@host/db')`,
+`connectTo('wss://host:20039/ncp')`. A `file:` or `:memory:` database
+opened this way closes with its connection.
+
+The engine runs beside the app's isolate: opening and closing on a
+short-lived isolate, each session read on one of its own, so a long
+statement never holds up the UI. Each `connect()` is a session; several
+run at once. There is no login: `connect(user: …)` says who the session
+runs as.
+
+**Where the engine comes from:** the package's build hook (Dart's
+native assets) puts the engine for the target being built into the app
+— downloaded from the release matching the package's version, its
+SHA-256 checked, cached. Nothing to install, no Rust. To use a build of
+your own, in the app's `pubspec.yaml`:
+
+```yaml
+hooks:
+  user_defines:
+    nucleus_db:
+      library: path/to/libnucleus_embedded.dylib   # this file, whatever the target
+      # engines: path/to/dir   # nucleus_embedded-<version>-<target>.<ext>
+      #                        # files, as scripts/dart-engines.sh builds them
+      # engine: none           # no engine: Database.open says so
+```
+
+`NUCLEUS_EMBEDDED_LIB` (an environment variable) names a library to
+load instead when the program runs on the Dart VM.
+
+**On the web**, the engine is the one compiled to WebAssembly, run in a
+Web Worker of the page, its storage in OPFS (it lasts across reloads;
+one tab holds a database at a time). Put its files into the app's
+`web/` first:
+
+```sh
+dart run nucleus_db:setup_web   # into web/nucleus/: the worker, the engine, their licences
+```
+
+`Database.open('shop')` then works as above. A page reaches a server
+over a WebSocket only. In a page the engine runs one statement at a
+time to its end, so nothing there may wait: `Client.canWait` is false,
+a cursor's whole result is made at once (bounded: 256 MB), and a wait
+(`changes(timeoutMs: …)`, `waitStream`) holds every session up for its
+timeout — poll with a timeout of 0.
+
+## Boxes
+
+Hive-like key–value boxes over the same database: a box is a
+collection, each entry a document `{_id: key, v: value}` — SQL and the
+document API see them too.
+
+```dart
+final store = BoxStore(await db.connect(), db.connect);
+final settings = await store.box<Object?>('settings');
+await settings.put('theme', 'dark');
+await settings.putAll({'lang': 'hu', 'size': 14}); // in one commit
+await settings.get('theme'); // 'dark'
+await settings.get('missing', defaultValue: 'x');
+await settings.delete('lang');
+settings.watch(key: 'theme').listen((e) => print('${e.key}: ${e.value}'));
+```
+
+Keys are `String`s or `int`s; values are what json holds (maps, lists,
+strings, numbers, booleans, null). `keys()`, `values()` and `toMap()`
+come in key order: texts before numbers. `watch()` reports each commit's
+changes — any session's, any process's writing the database — from a
+live query on a session of its own; `watching()` returns once it is set
+up. In a page it is polled every 50 ms: a key changed twice between
+two looks comes once, with its last value.
+
+## Sync
+
+A database in the app syncs with a server (nucleus DOCS.md §8.48):
+`await device.sync(server)` runs a round, `syncSettle(server)` rounds
+until the device has nothing left to send, `syncPending()` counts what
+it has. The server runs with `--history`.
 
 ## Types
 
@@ -126,9 +213,14 @@ key.decrypt(r.rows[0][0] as Uint8List); // 'ann@example.com'
 ## Tests
 
 `dart run test/nucleus_test.dart` runs the tests against a running server
-(`NUCLEUS_HOST`, `NUCLEUS_PORT`). They are the conformance cases every
-driver passes. In nucleus's repository they run with
-`scripts/driver-tests.sh <nucleus> dart`, which starts the server with
-TLS, a Unix socket, a WebSocket, a directory and a token issuer.
+(`NUCLEUS_HOST`, `NUCLEUS_PORT`), or with `NUCLEUS_URL=file:dir` on a
+database in the process. They are the conformance cases every driver
+passes (`test/suite.dart`, which also runs inside a Flutter app and in a
+page). In nucleus's repository: `scripts/driver-tests.sh <nucleus> dart
+dart-embedded dart-web`, which starts the server with TLS, a Unix
+socket, a WebSocket, a directory and a token issuer; nucleus's
+`examples/flutter` runs them in an app on a phone, a simulator or the
+desktop (`flutter test integration_test`).
 
-MIT licensed (`LICENSE`).
+The driver is MIT licensed (`LICENSE`). The engine it bundles or
+downloads is nucleus's database, AGPL-3.0 (its licence comes with it).

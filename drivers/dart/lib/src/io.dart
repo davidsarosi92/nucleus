@@ -9,6 +9,10 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'client.dart';
+import 'embedded.dart';
+
+export 'embedded.dart' show Database;
+import 'target.dart';
 import 'values.dart';
 
 class _SocketTransport implements Transport {
@@ -35,6 +39,9 @@ class _SocketTransport implements Transport {
 
   @override
   bool get encrypted => _s is SecureSocket;
+
+  @override
+  bool get eager => false;
 
   @override
   Uint8List? get peerCertificate {
@@ -67,6 +74,9 @@ class _WebSocketTransport implements Transport {
   bool get encrypted => _secure;
 
   @override
+  bool get eager => false;
+
+  @override
   Uint8List? get peerCertificate => null;
 }
 
@@ -76,16 +86,7 @@ class _WebSocketTransport implements Transport {
 /// `/` is a Unix socket; `tls` or `tlsCa` encrypts; `webSocket:
 /// 'wss://host:20039/ncp'` goes over a WebSocket.
 Future<Client> connect([ConnectOptions options = const ConnectOptions()]) async {
-  // A WebSocket's URL may carry the login: ws://user:password@host/ncp.
-  final ws = options.webSocket == null ? null : Uri.parse(options.webSocket!);
-  if (ws != null && ws.userInfo.isNotEmpty) {
-    final at = ws.userInfo.indexOf(':');
-    options = options.copyWith(
-      user: Uri.decodeComponent(at < 0 ? ws.userInfo : ws.userInfo.substring(0, at)),
-      password: at < 0 ? null : Uri.decodeComponent(ws.userInfo.substring(at + 1)),
-      webSocket: ws.replace(userInfo: '').toString(),
-    );
-  }
+  options = withUrlLogin(options);
   final transport = await _open(options).timeout(
     options.timeout,
     onTimeout: () => throw NucleusError('cannot connect to ${options.host}:${options.port}: timed out', '08001'),
@@ -130,4 +131,27 @@ Future<Transport> _open(ConnectOptions o) async {
   } catch (e) {
     throw NucleusError('cannot connect to ${o.host}:${o.port}: $e', '08001');
   }
+}
+
+/// Connects by a connection string: `:memory:` or `file:path?cache=64MB`
+/// a database in this process (opened for this connection, closed with
+/// it; the engine's library as [libraryPath] names it, else the bundled
+/// one), `nucleus://user:password@host:port/database` a server over TCP,
+/// `ws://…/ncp` or `wss://…/ncp` one over a WebSocket.  [options] gives
+/// what the string does not.
+Future<Client> connectTo(String target,
+    {ConnectOptions options = const ConnectOptions(), String? libraryPath}) async {
+  final t = parseTarget(target, options);
+  if (t is FileTarget) {
+    final db = await Database.open(t.path, t.options, libraryPath);
+    try {
+      final c = await db.connect(user: options.user, database: options.database, clientName: options.clientName);
+      c.onClose = db.close;
+      return c;
+    } catch (_) {
+      await db.close();
+      rethrow;
+    }
+  }
+  return connect(t as ConnectOptions);
 }

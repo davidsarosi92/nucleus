@@ -1,0 +1,7 @@
+# What Dart makes here.
+/.dart_tool/
+/pubspec.lock
+/build/
+# The tests in a page, compiled (test/web/).
+/test/web/main.dart.js*
+/test/web/wasm/

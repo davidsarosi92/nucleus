@@ -1,0 +1,17 @@
+# Flutter makes these (`flutter create .`, builds).
+/android/
+/ios/
+/macos/
+/linux/
+/windows/
+/web/
+/build/
+/.dart_tool/
+/.flutter-plugins-dependencies
+/.metadata
+/pubspec.lock
+/analysis_options.yaml
+/test/
+/.idea/
+/*.iml
+/web/nucleus/

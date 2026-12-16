@@ -78,7 +78,7 @@ test vectors, which every driver's tests check.  A key comes from a
 | JavaScript / TypeScript | [`js/`](js) — `nucleus-db` (Node 18+) | `number`/`bigint`, `Decimal`, `Date`, … |
 | Java | [`java/`](java) — `io.github.davidsarosi92.nucleus` (Java 17+; Android 8+) | `Long`, `BigDecimal`, `java.time`, … |
 | Swift | [`swift/`](swift) — package `Nucleus` (iOS 15+, macOS 12+, Linux; over the C driver) | `Value` enum: `Int64`, `Numeric`, `Date`, `UUID`, … |
-| Dart / Flutter | [`dart/`](dart) — package `nucleus_db` (Dart 3.10+; Flutter on phones and desktops) | `int`, `Decimal`, `DateTime`, `Uuid`, … |
+| Dart / Flutter | [`dart/`](dart) — package `nucleus_db` (Dart 3.10+; Flutter on phones, desktops and the web; the database in the app, Hive-like boxes) | `int`, `Decimal`, `DateTime`, `Uuid`, … |
 
 A database inside the program, no server (PLAN.md §M14.23): Python and
 JavaScript (`connect("file:app.db")`, also in a browser), iOS

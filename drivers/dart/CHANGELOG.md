@@ -9,3 +9,16 @@
   transactions, cursors, pipelines and `executeMany`, `COPY … FROM
   STDIN`, a collection's documents, streams, task queues, live queries,
   subject keys, encrypted columns, bearer tokens, sync.
+- The database in the app (§M14.36 DF2): `Database.open` (a folder, or
+  `:memory:`) and its sessions through the embedded engine's C API, read
+  on isolates of their own; `connectTo` by a connection string.
+- The engine comes with the package (DF3): a build hook (Dart's native
+  assets) downloads each target's from the release, its sum checked;
+  `hooks.user_defines.nucleus_db` names a build of your own.
+- The web (DF5): the engine in a Web Worker, stored in OPFS
+  (`dart run nucleus_db:setup_web`); servers over the page's WebSocket;
+  `Client.canWait`.
+- Boxes (DF6): `BoxStore`, `Box` — Hive-like put, get, delete, watch.
+- `Row` and `Column` are now `ResultRow` and `ResultColumn` (Flutter's
+  widgets have those names); a live query's `Change` carries its commit
+  (`at`).
