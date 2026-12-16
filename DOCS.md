@@ -2039,6 +2039,27 @@ the rules are at the end of `docs/compatibility.md`.  `nucleus --version`
 prints the protocol range, the store format and the extension API beside
 the version.
 
+**The drivers' own repositories (§M28 D2).**  Each driver is developed
+here and mirrored, read-only, to a repository of its own —
+`nucleus-android`, `nucleus-c`, `nucleus-cpp`, `nucleus-java`,
+`nucleus-js`, `nucleus-python`, `nucleus-swift` — by
+`scripts/drivers-mirror.py` (`list`, `export <driver|all> <repo>`,
+`snapshot <driver|all> <folder>`).  A mirror's root is the driver's
+folder, with what it uses from beside it (the encrypted columns'
+vectors; the C driver for C++ in `c/`, the Java driver for Android in
+`java/`), symbolic links replaced by their targets, links out of the
+folder pointed here, and a note and `CONTRIBUTING.md` sending issues and
+pull requests here.  Its history is this one's: a commit for each commit
+here (first parent) that changed what the mirror holds, author,
+committer, dates and message kept, with a `nucleus-commit:` line — the
+same commits on any machine, so a mirror is continued from its last
+`nucleus-commit:` and pushed fast-forward only.  `mirror.yml` pushes on
+every push to main (secret `DRIVERS_MIRROR_TOKEN`; skipped without it);
+`driver-tests.sh mirror-<driver>` runs a driver's tests from its mirror's
+tree, and the Android job builds the mirror's AAR, so a mirror always
+stands alone.  The embedded engines (JS, Python, Android, Swift) are
+built here and come with this repository's releases.
+
 **A database's level (§M29 U1).**  `nucleus_storage::compat`: a
 database keeps its *level* — the newest formats it may be written in — in
 the data file header's meta slots 4–6 with the release that raised it and

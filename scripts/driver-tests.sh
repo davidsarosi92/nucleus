@@ -156,6 +156,34 @@ for lang in "${langs[@]}"; do
       # XCFramework is built (drivers/swift/build-xcframework.sh).
       swift test --package-path "$root/drivers/swift" --scratch-path "$work/swift" 2>&1 | grep -E "^Test Suite 'All tests'|Executed|error" | tail -3
       swift run --package-path "$root/examples/swift-cli" --scratch-path "$work/swift-example" quickstart ;;
+    mirror-*)
+      # A driver's own repository (PLAN.md §M28 D2): its tree at HEAD as
+      # scripts/drivers-mirror.py makes it, standing alone, its tests run
+      # from its root as a user's would (the vectors found there).
+      [ -d "$work/mirrors" ] || python3 "$root/scripts/drivers-mirror.py" snapshot all "$work/mirrors" >/dev/null
+      (
+        cd "$work/mirrors/nucleus-${lang#mirror-}"
+        unset NUCLEUS_VECTORS
+        case $lang in
+          mirror-python) unittest python3 tests/test_nucleus.py -v ;;
+          mirror-js) node --test test/nucleus.test.ts ;;
+          mirror-java)
+            javac -Xlint:all -Werror -d "$work/mirror-java" $(find src -name '*.java')
+            java -cp "$work/mirror-java" io.github.davidsarosi92.nucleus.NucleusTest ;;
+          mirror-c)
+            make -s OUT="$work/mirror-c" ${ctls[@]+"${ctls[@]}"} test
+            "$work/mirror-c/test_nucleus" ;;
+          mirror-cpp)
+            mkdir -p "$work/mirror-cpp"
+            cc -std=c99 -Wall -Wextra -Werror ${cflags[@]+"${cflags[@]}"} -c -o "$work/mirror-cpp/nucleus.o" c/nucleus.c
+            c++ -std=c++17 -Wall -Wextra -Werror -Ic -I. -o "$work/mirror-cpp/test" \
+              test/test_nucleus.cpp "$work/mirror-cpp/nucleus.o" ${clibs[@]+"${clibs[@]}"}
+            "$work/mirror-cpp/test" ;;
+          mirror-swift)
+            swift build --build-tests --package-path . --scratch-path "$work/mirror-swift" 2>&1 | grep -E "error|Compiling|Build complete" | tail -3 ;;
+          *) echo "no mirror test for $lang"; exit 1 ;;
+        esac
+      ) ;;
     python-embedded)
       cargo build -q --release --manifest-path "$root/Cargo.toml" -p nucleus-embedded
       for lib in "$root"/target/release/{libnucleus_embedded.dylib,libnucleus_embedded.so,nucleus_embedded.dll}; do

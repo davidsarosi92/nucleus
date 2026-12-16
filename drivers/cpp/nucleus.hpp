@@ -11,7 +11,8 @@
 //   auto batches = db.batches("SELECT id FROM t");          // a column at a time
 //   while (batches.next()) sum += batches.values<int32_t>(0)[0];
 //
-// Build with drivers/c/nucleus.c (or libnucleus.a) and -Idrivers/c.
+// Build with the C driver's nucleus.c (or libnucleus.a) and -I its folder:
+// drivers/c in nucleus's repository, c/ in the driver's own (nucleus-cpp).
 #ifndef NUCLEUS_HPP
 #define NUCLEUS_HPP
 

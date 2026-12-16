@@ -15,7 +15,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { ColumnKey, Cidr, connect as connectNode, ROLE_PRIMARY, ROLE_REPLICA, parseTarget, Decimal, Inet, Interval, Json, NucleusError, SparseVector, Time } from "../src/index.ts";
 import type { ConnectOptions, Value } from "../src/index.ts";
 
@@ -232,7 +232,14 @@ test("sparsevec", async () => {
 test("encrypted columns", async () => {
   // The format's vectors, shared by every driver (nucleus PLAN.md §M14.30
   // K5), then a column through the database.
-  const text = readFileSync(new URL("../../encrypted-columns.txt", import.meta.url), "utf8");
+  // (Beside the driver in its own repository, nucleus-js; in nucleus's,
+  // drivers/ holds it.)
+  const vectors =
+    process.env.NUCLEUS_VECTORS ??
+    ["../encrypted-columns.txt", "../../encrypted-columns.txt"]
+      .map((p) => new URL(p, import.meta.url))
+      .find((u) => existsSync(u))!;
+  const text = readFileSync(vectors, "utf8");
   const lines = text.split("\n").filter((l) => l !== "" && !l.startsWith("#")).map((l) => l.split(" "));
   const master = Buffer.from(lines[0][1], "hex");
   for (const [name, kind, raw, nonce, sealed, index] of lines.slice(1)) {

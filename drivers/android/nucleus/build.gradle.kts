@@ -19,17 +19,20 @@ android {
         consumerProguardFiles("consumer-rules.pro")
     }
 
+    // The Java driver, as it is: beside this one in nucleus's repository
+    // (drivers/java), within it in its own (nucleus-android: java/).
+    val javaDriver = listOf("../java/src", "../../java/src").first { file(it).isDirectory }
+
     sourceSets {
         getByName("main") {
-            // The Java driver, as it is.
-            java.srcDir("../../java/src/main/java")
+            java.srcDir("$javaDriver/main/java")
             jniLibs.srcDir("../../../target/android/jniLibs")
             // The licence notices (build-native.sh puts them there).
             resources.srcDir("../../../target/android/notices")
         }
         getByName("androidTest") {
             // The Java driver's conformance cases, run on the database inside.
-            java.srcDir("../../java/src/test/java")
+            java.srcDir("$javaDriver/test/java")
         }
     }
 

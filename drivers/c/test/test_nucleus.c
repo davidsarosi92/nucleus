@@ -838,7 +838,9 @@ static void encrypted_columns(void) {
     const char *path = getenv("NUCLEUS_VECTORS");
     static char line[4096], got[2048];
     static uint8_t master[32], value[512], nonce[24], sealed[600], back[600];
-    FILE *f = fopen(path ? path : "drivers/encrypted-columns.txt", "r");
+    /* (At the root of the driver's own repository, nucleus-c; in
+     * nucleus's, drivers/ holds it.) */
+    FILE *f = path ? fopen(path, "r") : fopen("encrypted-columns.txt", "r");
     nc_column_key email, balance, phone;
     nc_error err;
     nc_config cfg = config();
@@ -847,6 +849,8 @@ static void encrypted_columns(void) {
     char t[64], sql[256];
     int cases = 0;
     uint8_t m5a[32];
+    if (!f && !path)
+        f = fopen("drivers/encrypted-columns.txt", "r");
     CHECK(f != NULL);
     while (f && fgets(line, sizeof line, f)) {
         char name[64], kind[8], raw[600], hnonce[64], hsealed[1200], hindex[64];

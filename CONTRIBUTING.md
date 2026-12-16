@@ -5,6 +5,10 @@ plan and design — is in [PLAN.md](PLAN.md) and [DOCS.md](DOCS.md); a
 change follows the principles first.  Repository content (code, comments,
 documents, commit messages) is in English.
 
+The drivers' own repositories (`nucleus-java`, `nucleus-python`, …) are
+read-only mirrors of `drivers/` here: a change or an issue for a driver
+comes to this repository.
+
 ## Licence of contributions: the CLA
 
 nucleus is one copyright holder's work (see [COPYRIGHT](COPYRIGHT) and

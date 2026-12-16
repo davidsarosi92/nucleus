@@ -20936,6 +20936,54 @@ module and driver versions work with which server.
   running against the server they belong to — or published from here
   if mirroring costs more than it gives (decided at the step; both
   keep the drivers MIT, §licence).
+  **✅ 2026-12-16 — mirrored (the owner's choice: this repository
+  stays the source).**  `scripts/drivers-mirror.py` makes each
+  driver's repository — `nucleus-android`, `-c`, `-cpp`, `-java`,
+  `-js`, `-python`, `-swift` — from this one, read-only:
+  - *What a mirror holds:* the driver's folder at its root, with what
+    the driver uses from beside it copied in (the encrypted columns'
+    vectors; the C driver under `c/` for C++; the Java driver under
+    `java/` for Android), a symbolic link replaced by what it points
+    to (Swift's C sources), a Markdown link out of the folder pointed
+    at this repository at that commit, a note under the README's
+    title and a `CONTRIBUTING.md`: issues and pull requests come here,
+    where the CLA (`CLA.md`) and the server's tests are.
+  - *History kept, the same everywhere:* one commit there for each
+    commit here (first parent) that changed the driver's inputs — their
+    object ids compared, so a commit touching nothing of the driver's
+    makes none — with the author, committer, dates and message kept
+    and a `nucleus-commit: <sha>` line.  The same commits here give
+    the same commits there on any machine, so the mirror is continued
+    from its last `nucleus-commit:` and pushed fast-forward, never
+    forced; checked: run again, nothing; continued from 300 commits
+    back, the same tip as made at once.  Made in 66 s at first (all
+    seven, 232 commits), a push's few in a second.
+  - *Standing alone, tested:* the drivers' tests find the vectors at
+    their repository's root as well as in `drivers/`; Android's build
+    finds the Java driver in either place and the example app only
+    here.  `scripts/driver-tests.sh mirror-<driver>` runs a driver's
+    tests from its mirror's tree at HEAD (`drivers-mirror.py
+    snapshot`), as its user would — Python, JS, Java, C, C++ against
+    the server, Swift built with its tests; the Android job builds the
+    mirror's AAR.  The embedded engines are built here: the mirrors of
+    JS, Python, Android and Swift say so; their packages come from this
+    repository's releases (D3).
+  - *Pushed by CI:* `.github/workflows/mirror.yml`, on every push to
+    main, with the `DRIVERS_MIRROR_TOKEN` secret (a fine-grained token,
+    Contents read and write on the seven repositories); without it the
+    job says so and stops.  Locally, `drivers-mirror.py export all
+    ../nucleus-drivers` keeps working copies in sync.
+  - *From where:* Copybara's (Google) origin-to-destination
+    transformations and its `GitOrigin-RevId` label; the Kubernetes
+    publishing-bot's staging directories published to their own
+    repositories with history and a `Kubernetes-commit:` line;
+    splitsh-lite's (Symfony) deterministic split of a subdirectory and
+    Symfony's read-only subtree repositories — from their documentation;
+    written fresh on git's plumbing (`ls-tree`, `pack-objects`,
+    `mktree`, `commit-tree`).
+  - *Left for D3:* tags in the mirrors (each driver's own version, at
+    the release's commit) and the registries' metadata pointing at
+    them; SwiftPM's binary target from the release.
 - **D3 — the registries.**  npm (one package per platform for the
   embedded edition's native library), PyPI (wheels per platform),
   Maven Central (the Java driver, the Android AAR), crates.io (the

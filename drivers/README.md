@@ -89,3 +89,11 @@ Examples for each are in [`../examples`](../examples).
 Tests: `scripts/driver-tests.sh target/release/nucleus [languages]` starts a
 server on a free port and runs every driver's tests and example against it
 (CI runs all of them).
+
+Each driver also has a repository of its own — `nucleus-android`,
+`nucleus-c`, `nucleus-cpp`, `nucleus-java`, `nucleus-js`,
+`nucleus-python`, `nucleus-swift` — mirrored from this folder, read-only,
+by `scripts/drivers-mirror.py` (DOCS.md, *The drivers' own
+repositories*): changes and issues come here, where the drivers are
+tested against the server; `driver-tests.sh mirror-<driver>` runs a
+driver's tests from its mirror's tree.

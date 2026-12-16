@@ -483,7 +483,11 @@ public final class NucleusTest {
     /** The format's vectors, shared by every driver (drivers/encrypted-columns.txt). */
     static void encryptedColumnVectors() {
         try {
-            String path = Objects.requireNonNullElse(System.getenv("NUCLEUS_VECTORS"), "drivers/encrypted-columns.txt");
+            // (At the root of the driver's own repository, nucleus-java;
+            // in nucleus's, drivers/ holds it.)
+            String path = Objects.requireNonNullElse(System.getenv("NUCLEUS_VECTORS"),
+                    java.nio.file.Files.exists(java.nio.file.Path.of("encrypted-columns.txt"))
+                            ? "encrypted-columns.txt" : "drivers/encrypted-columns.txt");
             List<String[]> lines = java.nio.file.Files.readAllLines(java.nio.file.Path.of(path)).stream()
                     .filter(l -> !l.startsWith("#") && !l.isEmpty()).map(l -> l.split(" ", -1)).toList();
             java.util.HexFormat hex = java.util.HexFormat.of();

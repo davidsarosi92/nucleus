@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The drivers' own repositories (PLAN.md §M28 D2): each continued from
+# this one on every push to main by scripts/drivers-mirror.py, pushed
+# fast-forward (never forced).  Pushing needs DRIVERS_MIRROR_TOKEN — a
+# fine-grained token with Contents read and write on the nucleus-*
+# repositories; without it the job says so and stops.
+name: mirror
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One at a time, none cancelled: each continues the mirrors from where
+# the last one left them.
+concurrency:
+  group: drivers-mirror
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  mirror:
+    name: the drivers' repositories
+    if: github.repository == 'davidsarosi92/nucleus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Mirrored and pushed
+        env:
+          TOKEN: ${{ secrets.DRIVERS_MIRROR_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::notice title=drivers not mirrored::no DRIVERS_MIRROR_TOKEN secret (PLAN.md §M28 D2)"
+            exit 0
+          fi
+          owner=${GITHUB_REPOSITORY%%/*}
+          for d in $(python3 scripts/drivers-mirror.py list | cut -f1); do
+            url="https://x-access-token:$TOKEN@github.com/$owner/$d.git"
+            dir="$RUNNER_TEMP/$d"
+            git init -q --bare -b main "$dir"
+            # Its main as it is (none yet in a new repository).
+            if [ -n "$(git ls-remote --heads "$url" main)" ]; then
+              git -C "$dir" fetch -q "$url" main:refs/heads/main
+            fi
+            python3 scripts/drivers-mirror.py export "${d#nucleus-}" "$dir"
+            git -C "$dir" push -q "$url" main
+          done

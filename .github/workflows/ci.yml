@@ -244,7 +244,8 @@ jobs:
         # On failure the log's end is also an annotation (job logs need admin).
         run: |
           set -o pipefail
-          if ! scripts/driver-tests.sh target/release/nucleus rust python js java c cpp swift python-embedded js-embedded js-wasm codegen 2>&1 | tee drivers.log; then
+          if ! scripts/driver-tests.sh target/release/nucleus rust python js java c cpp swift python-embedded js-embedded js-wasm codegen \
+              mirror-python mirror-js mirror-java mirror-c mirror-cpp mirror-swift 2>&1 | tee drivers.log; then
             # An annotation keeps about 4 KB: the log's last 3,800 bytes, where the failure is.
             tail -c 3800 drivers.log > failures.txt
             echo "::error title=driver tests failed::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' failures.txt)"
@@ -387,6 +388,17 @@ jobs:
           # The licence notices in the AAR (PLAN.md §M28).
           cd ../..
           python3 scripts/package-notices.py both drivers/android/nucleus/build/outputs/aar/nucleus-debug.aar
+      # The driver's own repository (PLAN.md §M28 D2) builds standing alone.
+      - name: The library built from its own repository's tree
+        run: |
+          python3 scripts/drivers-mirror.py snapshot android "$RUNNER_TEMP/mirrors"
+          cd "$RUNNER_TEMP/mirrors/nucleus-android"
+          for i in 1 2 3; do
+            ./gradlew --no-daemon :nucleus:assembleDebug && break
+            [ "$i" = 3 ] && exit 1
+            echo "attempt $i failed; again in 30 s"
+            sleep 30
+          done
       - name: The engine's suites for the emulator (built, run below)
         run: |
           echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang" >> "$GITHUB_ENV"

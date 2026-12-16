@@ -213,7 +213,13 @@ class Conformance(unittest.TestCase):
         # The format's vectors, shared by every driver (nucleus PLAN.md
         # §M14.30 K5), then a column through the database.
         from nucleus.columns import ColumnKey
-        path = os.path.join(os.path.dirname(__file__), "..", "..", "encrypted-columns.txt")
+        # (Beside the driver in its own repository, nucleus-python; in
+        # nucleus's, drivers/ holds it.)
+        here = os.path.dirname(__file__)
+        path = os.environ.get("NUCLEUS_VECTORS") or next(
+            p for p in (os.path.join(here, "..", "encrypted-columns.txt"),
+                        os.path.join(here, "..", "..", "encrypted-columns.txt"))
+            if os.path.exists(p))
         with open(path, encoding="utf-8") as f:
             lines = [l.split(" ") for l in f.read().splitlines() if not l.startswith("#")]
         master = bytes.fromhex(lines[0][1])

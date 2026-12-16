@@ -22,5 +22,9 @@ dependencyResolutionManagement {
 
 rootProject.name = "nucleus-android"
 include(":nucleus")
-include(":notes")
-project(":notes").projectDir = file("../../examples/android/notes")
+// The example app, in nucleus's repository (not in the driver's own,
+// nucleus-android).
+if (file("../../examples/android/notes").isDirectory) {
+    include(":notes")
+    project(":notes").projectDir = file("../../examples/android/notes")
+}
