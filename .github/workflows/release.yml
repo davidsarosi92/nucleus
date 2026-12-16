@@ -161,6 +161,9 @@ jobs:
   release:
     needs: [package, dart-engines, dart-web]
     runs-on: ubuntu-latest
+    # The signing key's secrets (GPG_*) and the packages repository's
+    # deploy key: the release environment's, v* tags only.
+    environment: release
     steps:
       - uses: actions/checkout@v5
         with:
@@ -169,6 +172,25 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # The release key (PLAN.md §M28 D5): the .rpm packages signed with
+      # it (rpm 6 installs no unsigned one), the sums too; the apt and
+      # dnf repositories below.
+      - name: Signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          printf '%s' "$GPG_PASSPHRASE" > "$RUNNER_TEMP/gpg-pass"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          sudo apt-get update -qq && sudo apt-get install -y -qq rpm createrepo-c apt-utils >/dev/null
+      - name: Sign the .rpm packages
+        env:
+          KEY: ${{ secrets.GPG_KEY_ID }}
+        run: |
+          for f in dist/*.rpm; do
+            rpmsign --addsign --define "_gpg_name $KEY" \
+              --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $RUNNER_TEMP/gpg-pass" "$f"
+          done
       # The sums scripts/install.sh and install.ps1 check, then the
       # Homebrew formula and winget manifests made from them (§M14.17 E1).
       # The bill of materials (CycloneDX) of what the packages ship, beside
@@ -202,6 +224,9 @@ jobs:
       - name: Sums and manifests
         run: |
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          gpg --batch --pinentry-mode loopback --passphrase-file "$RUNNER_TEMP/gpg-pass" \
+            --local-user "${{ secrets.GPG_KEY_ID }}" --armor --detach-sign -o dist/SHA256SUMS.asc dist/SHA256SUMS
+          gpg --batch --armor --export "${{ secrets.GPG_KEY_ID }}" > dist/nucleus-release-key.asc
           scripts/manifests.sh dist
           for f in dist/winget/*; do mv "$f" "dist/winget-$(basename "$f")"; done
           rmdir dist/winget
@@ -209,6 +234,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "nucleus $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+      # The apt and dnf repositories on GitHub Pages
+      # (davidsarosi92/nucleus-packages, its deploy key): the new packages
+      # added, the indexes rebuilt and signed, the page's links updated.
+      - name: The apt and dnf repositories
+        env:
+          DEPLOY_KEY: ${{ secrets.PACKAGES_DEPLOY_KEY }}
+          NUCLEUS_GPG_KEY: ${{ secrets.GPG_KEY_ID }}
+        run: |
+          install -m 600 /dev/null "$RUNNER_TEMP/deploy-key"
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/deploy-key"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/deploy-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone --depth 1 git@github.com:davidsarosi92/nucleus-packages.git "$RUNNER_TEMP/packages"
+          NUCLEUS_GPG_PASSPHRASE_FILE="$RUNNER_TEMP/gpg-pass" \
+            scripts/package-repos.sh dist "$RUNNER_TEMP/packages" https://davidsarosi92.github.io/nucleus-packages
+          cd "$RUNNER_TEMP/packages"
+          git add -A
+          git -c user.name="nucleus release" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "nucleus $GITHUB_REF_NAME"
+          git push -q origin HEAD
 
   # The container image, amd64 and arm64, from the static binaries
   # (packaging/Dockerfile): ghcr.io/<owner>/nucleus:<version> and :latest.

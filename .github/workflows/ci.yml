@@ -802,7 +802,11 @@ jobs:
               docker run -d --name nucleus-ci -e NUCLEUS_PASSWORD=ci -p 127.0.0.1:20035:20035 nucleus:ci
               for i in $(seq 50); do docker logs nucleus-ci 2>&1 | grep -q '^connect' && break; sleep 0.2; done
               "$RUNNER_TEMP/nucleus/bin/nucleus" sql --password ci -c "$first" | grep -q installed
-              docker rm -f nucleus-ci ;;
+              docker rm -f nucleus-ci
+              # The apt and dnf repositories (§M28 D5): built, signed with
+              # a throwaway key, installed from by apt and dnf.
+              sudo apt-get install -y -qq createrepo-c apt-utils >/dev/null
+              scripts/package-repos-test.sh dist ;;
             # launchd and the Service Control Manager (§M14.35).
             # Then the installer (§M28 D5): installed, again, removed,
             # without the service, with service-options.

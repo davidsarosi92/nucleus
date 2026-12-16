@@ -21200,6 +21200,18 @@ module and driver versions work with which server.
   uninstaller).  Unsigned (Gatekeeper's "Open Anyway"); signing and
   notarization wait for the Apple account.  CI: `scripts/pkg-test.sh`.
 
+  *apt and dnf repositories (2026-12-16):* `scripts/package-repos.sh`,
+  on GitHub Pages of a repository of their own
+  (`davidsarosi92/nucleus-packages`, chosen by the owner: the packages
+  out of the main repository's history, its Pages free for docs), written
+  by the release job with a deploy key; the release also signs its
+  `.rpm` files and `SHA256SUMS`.  The Windows and macOS installers stay
+  in the GitHub release (the page links them; winget and Homebrew read
+  them there) — a git repository's history and Pages' 1 GB are no place
+  for them.  The repository's history grows with each release (pruned
+  files stay in it): to be squashed if it ever matters.  CI:
+  `scripts/package-repos-test.sh`.
+
   *The signing key (2026-12-16):* an OpenPGP key for the apt and dnf
   repositories and Maven Central — "nucleus release signing" with the
   owner's GitHub noreply address (not a personal one: its public half
