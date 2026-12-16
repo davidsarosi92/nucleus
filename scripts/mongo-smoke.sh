@@ -28,8 +28,16 @@ if [ -z "${MONGOSH:-}" ]; then
     MONGOSH=mongosh
   elif command -v docker >/dev/null && [ "$(uname)" = Linux ]; then
     # Pulled first: docker run would print the pull's progress among the
-    # output compared below.
-    docker pull -q mongo:8 >/dev/null
+    # output compared below.  Retried, then from Google's mirror of
+    # Docker Hub: Docker Hub's login fails at times.
+    for i in 1 2 3; do
+      docker pull -q mongo:8 >/dev/null 2>&1 && break
+      if docker pull -q mirror.gcr.io/library/mongo:8 >/dev/null 2>&1; then
+        docker tag mirror.gcr.io/library/mongo:8 mongo:8 && break
+      fi
+      [ "$i" = 3 ] && { echo "mongo-smoke: mongo:8 not pulled" >&2; exit 1; }
+      sleep 20
+    done
     MONGOSH="docker run --rm -i --network host mongo:8 mongosh"
   else
     echo "mongosh: not installed, skipped"

@@ -487,13 +487,22 @@ jobs:
       # once left the job hanging for hours).
       - name: On an iOS simulator
         if: runner.os == 'macOS'
-        timeout-minutes: 40
+        timeout-minutes: 45
         working-directory: examples/flutter
         run: |
           device=$(xcrun simctl list devices available | sed -n 's/^ *iPhone[^(]*(\([0-9A-F-]*\)).*/\1/p' | head -1)
           echo "simulator: $device"
           xcrun simctl bootstatus "$device" -b
-          flutter test integration_test -d "$device"
+          # At times the app, built and installed, never reports to
+          # flutter (2026-12-16: 37 min after "Xcode build done"): each try
+          # bounded, the simulator rebooted before the next.
+          for i in 1 2 3; do
+            perl -e 'alarm shift; exec @ARGV' 600 flutter test integration_test -d "$device" && exit 0
+            echo "try $i: no result in 10 minutes; the simulator rebooted"
+            xcrun simctl shutdown "$device" || true
+            xcrun simctl bootstatus "$device" -b
+          done
+          exit 1
       - name: On the Linux desktop, and built for the web
         if: runner.os == 'Linux'
         timeout-minutes: 40
@@ -568,7 +577,9 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:18
+        # Google's mirror of Docker Hub: no login, which Docker Hub's
+        # failed at times (2026-12-16).
+        image: mirror.gcr.io/library/postgres:18
         env:
           POSTGRES_PASSWORD: bench
         ports: ["5432:5432"]
@@ -793,6 +804,16 @@ jobs:
               # its first query, a kill, an upgrade, a second instance, a
               # port taken, a removal.
               scripts/service-test.sh "$RUNNER_TEMP/nucleus/bin/nucleus" "$(ls dist/nucleus_*.deb)"
+              # Docker Hub's images pulled first, retried, else from
+              # Google's mirror of it: its login fails at times
+              # (2026-12-16: "failed to fetch oauth token").
+              for image in fedora:latest debian:stable-slim; do
+                for i in 1 2 3 4 5; do
+                  docker pull -q "$image" && break
+                  docker pull -q "mirror.gcr.io/library/$image" && docker tag "mirror.gcr.io/library/$image" "$image" && break
+                  [ "$i" = 5 ] && exit 1; sleep 30
+                done
+              done
               docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest \
                 sh -c "dnf install -y -q /dist/nucleus-*.rpm && nucleus sql :memory: -c \"$first\"" | grep -q installed
               scripts/image-context.sh dist ctx
