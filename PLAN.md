@@ -20969,7 +20969,8 @@ module and driver versions work with which server.
     JS, Python, Android and Swift say so; their packages come from this
     repository's releases (D3).
   - *Pushed by CI:* `.github/workflows/mirror.yml`, on every push to
-    main, with the `DRIVERS_MIRROR_TOKEN` secret (a fine-grained token,
+    main, with the `DRIVERS_MIRROR_TOKEN` secret of the `mirror`
+    environment, main only (a fine-grained token,
     Contents read and write on the seven repositories); without it the
     job says so and stops.  Locally, `drivers-mirror.py export all
     ../nucleus-drivers` keeps working copies in sync.

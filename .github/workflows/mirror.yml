@@ -5,7 +5,8 @@
 # this one on every push to main by scripts/drivers-mirror.py, pushed
 # fast-forward (never forced).  Pushing needs DRIVERS_MIRROR_TOKEN — a
 # fine-grained token with Contents read and write on the nucleus-*
-# repositories; without it the job says so and stops.
+# repositories, a secret of the `mirror` environment (which only main
+# may use); without it the job says so and stops.
 name: mirror
 
 on:
@@ -28,6 +29,7 @@ jobs:
     name: the drivers' repositories
     if: github.repository == 'davidsarosi92/nucleus'
     runs-on: ubuntu-latest
+    environment: mirror
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5

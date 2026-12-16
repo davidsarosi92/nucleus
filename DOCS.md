@@ -2054,7 +2054,8 @@ here (first parent) that changed what the mirror holds, author,
 committer, dates and message kept, with a `nucleus-commit:` line — the
 same commits on any machine, so a mirror is continued from its last
 `nucleus-commit:` and pushed fast-forward only.  `mirror.yml` pushes on
-every push to main (secret `DRIVERS_MIRROR_TOKEN`; skipped without it);
+every push to main (secret `DRIVERS_MIRROR_TOKEN` of the `mirror`
+environment, which only main may use; skipped without it);
 `driver-tests.sh mirror-<driver>` runs a driver's tests from its mirror's
 tree, and the Android job builds the mirror's AAR, so a mirror always
 stands alone.  The embedded engines (JS, Python, Android, Swift) are
