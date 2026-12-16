@@ -444,7 +444,7 @@ jobs:
             rust: aarch64-apple-darwin aarch64-apple-ios-sim
             engines: macos-arm64 ios-arm64-simulator
           - os: ubuntu-latest
-            rust: x86_64-unknown-linux-gnu x86_64-linux-android
+            rust: x86_64-unknown-linux-gnu x86_64-linux-android wasm32-wasip1
             engines: linux-x64 android-x64
     steps:
       - uses: actions/checkout@v5

@@ -74,6 +74,31 @@ fn listening_line(stderr: std::process::ChildStderr) -> String {
     }
 }
 
+/// `n` distinct ports free now, outside every system's range of ephemeral
+/// ports (Linux 32768–60999, macOS and Windows 49152–65535).  Ports the
+/// system hands out (bound to port 0, then released) raced the servers'
+/// own outgoing connections, which may take the same port from that range
+/// before the server meant to listen on it starts (seen on macOS CI:
+/// "cannot listen on …: Address already in use … by pid … (nucleus)").
+fn spare_ports(n: usize) -> Vec<u16> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut out: Vec<u16> = Vec::new();
+    for attempt in 0..10_000u64 {
+        if out.len() == n {
+            break;
+        }
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(attempt);
+        h.write_u32(std::process::id());
+        let port = 20_000 + (h.finish() % 12_000) as u16;
+        if !out.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            out.push(port);
+        }
+    }
+    assert_eq!(out.len(), n, "no {n} spare ports in 20000–31999");
+    out
+}
+
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("nucleus-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2450,12 +2475,7 @@ fn a_primary_killed_under_synchronous_load_loses_no_answered_commit() {
     }
     let dir = temp_dir("cluster-kill");
     std::fs::create_dir_all(&dir).unwrap();
-    let free: Vec<u16> = {
-        let ls: Vec<_> = (0..6)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
-    };
+    let free = spare_ports(6);
     let at = |i: usize| format!("127.0.0.1:{}", free[i]);
     let names = ["a", "b", "c"];
     let start = |i: usize| {
@@ -2617,12 +2637,7 @@ fn a_cluster_seen_whole_and_by_its_checks() {
     }
     let dir = temp_dir("cluster");
     std::fs::create_dir_all(&dir).unwrap();
-    let free: Vec<u16> = {
-        let ls: Vec<_> = (0..5)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
-    };
+    let free = spare_ports(5);
     let at = |i: usize| format!("127.0.0.1:{}", free[i]);
     let (a, b, w, ma, mb) = (at(0), at(1), at(2), at(3), at(4));
     let start = |args: Vec<String>, log: &str| {
@@ -2868,12 +2883,7 @@ fn nodes_of_ranges_joined_seen_and_decommissioned() {
     }
     let dir = temp_dir("ranges-nodes");
     std::fs::create_dir_all(&dir).unwrap();
-    let free: Vec<u16> = {
-        let ls: Vec<_> = (0..4)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
-    };
+    let free = spare_ports(4);
     let at = |i: usize| format!("127.0.0.1:{}", free[i]);
     let d = |i: usize| dir.join(format!("n{i}")).to_str().unwrap().to_string();
     let (ok, out) = nucleus(

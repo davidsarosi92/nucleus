@@ -153,8 +153,10 @@ for lang in "${langs[@]}"; do
         "$exe"
       done ;;
     dart)
-      # The Dart and Flutter driver (PLAN.md §M14.36), no dependencies.
-      (cd "$root/drivers/dart" && dart pub get --offline >/dev/null && dart analyze --fatal-infos . >/dev/null \
+      # The Dart and Flutter driver (PLAN.md §M14.36) against the server;
+      # its build hook's packages fetched when not in the cache.
+      (cd "$root/drivers/dart" && { dart pub get --offline >/dev/null 2>&1 || dart pub get >/dev/null; } \
+        && dart analyze --fatal-infos . >/dev/null \
         && dart run test/nucleus_test.dart) ;;
     dart-embedded)
       # The Dart suite on a database in the process (PLAN.md §M14.36 DF2,
