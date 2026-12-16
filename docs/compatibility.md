@@ -116,6 +116,7 @@ a server they agree on the lower of theirs.
 | C | 0.1.0 | 12 | protocol 12 | — |
 | C++ | 0.1.0 | 12 | protocol 12 | — |
 | Swift | 0.1.0 | 12 | protocol 12 | this release's (store 1–4) |
+| Dart / Flutter | 0.1.0 | 12 | protocol 12 | — |
 
 ## How the versions move
 
