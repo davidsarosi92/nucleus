@@ -763,6 +763,14 @@ jobs:
             "unpacked/$top/bin/nucleus" --version
             "unpacked/$top/bin/ncsql" --help | grep -q '^usage: ncsql'
           done
+      # The packages kept for two weeks, to be tried by hand (the
+      # run's page → Artifacts): the archives, .deb, .rpm, .msi, .pkg.
+      - uses: actions/upload-artifact@v4
+        if: matrix.test
+        with:
+          name: packages-${{ matrix.target }}
+          path: dist/*
+          retention-days: 14
       # §M14.17 E1: installed from the packages as a user would — the
       # install scripts against the sums, the .deb, the .rpm, the image.
       - name: Install from the packages

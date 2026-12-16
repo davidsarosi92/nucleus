@@ -2242,7 +2242,9 @@ PATH; `install.sh` tells the PATH, edits nothing): `NUCLEUS_VERSION`,
 change where from and to.  CI runs them on every push against the
 packages it just built (Linux musl, macOS, Windows), installs the
 `.deb` and, in a Fedora container, the `.rpm`, and builds and runs the
-image: a query in memory, then the server reached from the host.
+image: a query in memory, then the server reached from the host.  The
+packages each run builds are kept two weeks as its artifacts
+(`packages-<target>`, on the run's page), to be tried before a release.
 
 **The Windows installer** (PLAN.md §M28 D5; `packaging/windows/nucleus.wxs`,
 built by `scripts/package.sh` where WiX v5 is installed — v5, MS-RL: v6
