@@ -436,6 +436,7 @@ jobs:
   flutter:
     name: Flutter (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -477,16 +478,25 @@ jobs:
           rm -rf test analysis_options.yaml
           flutter pub get
           flutter analyze
-      - name: On the macOS desktop and an iOS simulator
+      - name: On the macOS desktop
         if: runner.os == 'macOS'
+        timeout-minutes: 30
+        working-directory: examples/flutter
+        run: flutter test integration_test -d macos
+      # The simulator booted and waited for first (`simctl boot` alone
+      # once left the job hanging for hours).
+      - name: On an iOS simulator
+        if: runner.os == 'macOS'
+        timeout-minutes: 40
         working-directory: examples/flutter
         run: |
-          flutter test integration_test -d macos
           device=$(xcrun simctl list devices available | sed -n 's/^ *iPhone[^(]*(\([0-9A-F-]*\)).*/\1/p' | head -1)
-          xcrun simctl boot "$device" || true
+          echo "simulator: $device"
+          xcrun simctl bootstatus "$device" -b
           flutter test integration_test -d "$device"
       - name: On the Linux desktop, and built for the web
         if: runner.os == 'Linux'
+        timeout-minutes: 40
         working-directory: examples/flutter
         run: |
           xvfb-run -a flutter test integration_test -d linux
@@ -494,6 +504,19 @@ jobs:
           ../../drivers/js/wasm/build.sh
           dart run nucleus_db:setup_web --from ../../drivers/js
           flutter build web
+      # Gradle's plugins fetched before the emulator starts, retried: the
+      # plugin portal fails at times (as the Android job's).
+      - name: The Android app built (retried)
+        if: runner.os == 'Linux'
+        timeout-minutes: 30
+        working-directory: examples/flutter
+        run: |
+          for i in 1 2 3; do
+            flutter build apk --debug && break
+            [ "$i" = 3 ] && exit 1
+            echo "attempt $i failed; again in 30 s"
+            sleep 30
+          done
       - name: KVM for the emulator
         if: runner.os == 'Linux'
         run: |
@@ -502,6 +525,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - name: On an Android emulator
         if: runner.os == 'Linux'
+        timeout-minutes: 40
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
