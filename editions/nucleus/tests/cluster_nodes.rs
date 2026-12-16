@@ -349,6 +349,24 @@ fn a_cluster_of_servers_through_failures() {
         .collect()
     };
     let index_of = |address: &str| (0..5).find(|&i| at(i) == address).unwrap();
+    // A node holding voters that `fits`, as server `i` knows them — a
+    // moment after a restart its directory may not say them yet (aarch64
+    // and x86_64 CI): asked again, 60 s at most, then what it said shown.
+    let with_voters = |i: usize, fits: &dyn Fn(&(String, String, usize, usize, bool)) -> bool| {
+        let t = Instant::now();
+        loop {
+            let n = nodes(i);
+            if let Some(r) = n.iter().find(|r| r.2 > 0 && fits(r)) {
+                return (r.0.clone(), r.1.clone());
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(60),
+                "no node with voters in 60 s, as server {i} knows them: {n:?}; its ranges: {:?}",
+                rows(&at(i), "SELECT * FROM nc_catalog.cluster_ranges")
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
     // Every range on three voters, none on `without`.
     let placed = |i: usize, without: &[String]| {
         let r = rows(&at(i), "SELECT voters FROM nc_catalog.cluster_ranges");
@@ -478,21 +496,7 @@ fn a_cluster_of_servers_through_failures() {
     // 3. A node holding voters decommissioned — one found as the second
     // server knows them (a moment after a restart its directory may not
     // say them yet: aarch64 CI; asked again, 60 s at most).
-    let t = Instant::now();
-    let (id, address) = loop {
-        let found = nodes(1)
-            .iter()
-            .find(|r| r.2 > 0 && !r.4)
-            .map(|r| (r.0.clone(), r.1.clone()));
-        if let Some(f) = found {
-            break f;
-        }
-        assert!(
-            t.elapsed() < Duration::from_secs(60),
-            "no node with voters in 60 s"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    };
+    let (id, address) = with_voters(1, &|r| !r.4);
     let leaving = index_of(&address);
     let asked = (leaving + 1) % 5;
     let t = Instant::now();
@@ -508,12 +512,9 @@ fn a_cluster_of_servers_through_failures() {
     // 4. A node holding voters lost for good: its replicas replaced once
     // it is dead.
     let watcher = (0..5).find(|&i| i != leaving).unwrap();
-    let n = nodes(watcher);
-    let (lost_id, lost_address) = n
-        .iter()
-        .find(|r| r.2 > 0 && index_of(&r.1) != leaving && index_of(&r.1) != watcher)
-        .map(|r| (r.0.clone(), r.1.clone()))
-        .expect("a node with voters");
+    let (lost_id, lost_address) = with_voters(watcher, &|r| {
+        index_of(&r.1) != leaving && index_of(&r.1) != watcher
+    });
     let lost = index_of(&lost_address);
     let watcher = (0..5).find(|&i| i != leaving && i != lost).unwrap();
     let t = Instant::now();
