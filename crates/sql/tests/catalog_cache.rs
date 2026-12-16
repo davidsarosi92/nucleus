@@ -286,3 +286,69 @@ fn statistics_count_a_kept_text() {
         ]]
     );
 }
+
+/// gh #53: a plan kept while other sessions' inserts make partitions
+/// (`EVERY`) — each insert a new day's — is, in every snapshot, the plan
+/// a text never seen gives.  Planning reads the statement's budget
+/// settings in a transaction of its own; when that moved the cache to a
+/// newer snapshot meanwhile, the plan read at the older one was kept
+/// there, without the partition made between.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn a_kept_plan_sees_partitions_other_sessions_make() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let count = |s: &mut Session, sql: &str| match s.execute(sql) {
+        Ok(mut o) => match o.pop() {
+            Some(Output::Rows { rows, .. }) => Some(rows),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    for round in 0..8u64 {
+        let kv: Arc<dyn Kv> = Arc::new(
+            Database::open_on(
+                Arc::new(SimPlatform::new(round)),
+                Path::new("/db"),
+                Options::default(),
+            )
+            .unwrap(),
+        );
+        let mut s = Session::new(Arc::clone(&kv));
+        s.execute(
+            "CREATE TABLE r (id INT, at TIMESTAMP NOT NULL) \
+             PARTITION BY RANGE (at) EVERY (interval '1 day'); \
+             INSERT INTO r VALUES (0, timestamp '2026-12-10 01:00')",
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            for w in 0..3u64 {
+                let (kv, stop) = (Arc::clone(&kv), &stop);
+                sc.spawn(move || {
+                    let mut s = Session::new(kv);
+                    for i in 0..200u64 {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let day = i * 3 + w;
+                        let _ = s.execute(&format!(
+                            "INSERT INTO r VALUES ({}, timestamp '2026-12-09 01:00' - interval '{day} days')",
+                            1000 + day
+                        ));
+                    }
+                });
+            }
+            for k in 0..1500 {
+                s.execute("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+                let fresh = count(&mut s, &format!("SELECT count(*) FROM r /* {k} */"));
+                let kept = count(&mut s, "SELECT count(*) FROM r");
+                s.execute("COMMIT").unwrap();
+                if fresh.is_some() && kept.is_some() && fresh != kept {
+                    stop.store(true, Ordering::SeqCst);
+                    panic!("round {round}: the kept plan counts {kept:?}, a new one {fresh:?}");
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+    }
+}

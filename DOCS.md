@@ -4265,9 +4265,16 @@ transaction reads the catalog as the snapshot the cache was filled at
 transaction's snapshot if that reads the current catalog, else reads the
 catalog itself: an older snapshot (a transaction begun before another's
 DDL, `AS OF`), a transaction that wrote the catalog, a serializable one
-that writes.  Work on other threads, and any other implementation of the
-KV contract, read the catalog as before.  A parameterized point read on
-one connection: 52 → 42 µs.
+that writes.  What a lookup reads is kept only if the cache is still at
+the snapshot it was read for: a read in a newer transaction of its own
+meanwhile (the statement's budget settings, read once its plan asks for
+them) can move the cache on, and an entry read at the older snapshot
+would then stand for the newer one without a catalog commit between
+them — a kept plan without a partition made since (gh #53; the test
+`a_kept_plan_sees_partitions_other_sessions_make`).  Work on other
+threads, and any other implementation of the KV contract, read the
+catalog as before.  A parameterized point read on one connection: 52 →
+42 µs.
 
 The same cache keeps **a query's plan** (bound, checked, optimized,
 pruned: `session::Planned`) and **a statement's description**

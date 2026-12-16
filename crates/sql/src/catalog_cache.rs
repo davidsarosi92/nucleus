@@ -204,34 +204,47 @@ pub(crate) fn memo_fitting<T: Clone + Send + 'static>(
     fits: impl Fn(&T) -> bool,
     read: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    // Usable: the entry (`Some(Some)`), or to be read and kept for the
+    // snapshot the cache is at then (`Some(None)`, that snapshot).
     let usable = CURRENT.with(|c| {
         let mut c = c.borrow_mut();
         let cache = c.as_mut()?;
-        if cache.at.is_some_and(|at| txn.watched_as_at(at)) {
+        if let Some(at) = cache.at.filter(|&at| txn.watched_as_at(at)) {
             return Some(
-                cache
+                match cache
                     .get(part, name)
                     .and_then(|v| v.downcast_ref::<T>())
                     .filter(|v| fits(v))
-                    .cloned(),
+                {
+                    Some(v) => Ok(v.clone()),
+                    None => Err(at),
+                },
             );
         }
         let now = txn.read_ts();
         if txn.watched_as_at(now) {
             cache.clear();
             cache.at = Some(now);
-            return Some(None);
+            return Some(Err(now));
         }
         None
     });
     match usable {
-        Some(Some(v)) => Ok(v),
-        Some(None) => {
+        Some(Ok(v)) => Ok(v),
+        Some(Err(at)) => {
             // Read without the cache borrowed (reads may fill other
             // entries).
             let v = read()?;
             CURRENT.with(|c| {
+                // Kept only for the snapshot it was read for: a read in a
+                // newer transaction of its own meanwhile (the statement's
+                // budget settings, read once a plan asks for them) may
+                // have moved the cache on — to a snapshot that sees a
+                // catalog commit `txn` does not, which the entry then
+                // missed (gh #53: a kept plan without a partition made
+                // since).
                 if let Some(cache) = c.borrow_mut().as_mut()
+                    && cache.at == Some(at)
                     && cache.admits(part, name)
                 {
                     cache.keep(part, name, Box::new(v.clone()));

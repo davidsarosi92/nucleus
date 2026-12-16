@@ -21200,6 +21200,16 @@ module and driver versions work with which server.
   uninstaller).  Unsigned (Gatekeeper's "Open Anyway"); signing and
   notarization wait for the Apple account.  CI: `scripts/pkg-test.sh`.
 
+  *gh #53 (2026-12-16), found by the 0.1.0 CI:* a session's kept plan
+  could miss a partition another session's insert had made: planning
+  read the statement's budget settings in a transaction of its own,
+  which moved the catalog cache (§M14.20 W8) to a newer snapshot, and
+  the plan read at the older one was then kept for it.  An entry is now
+  kept only for the snapshot it was read at.  Seen once on the Android
+  emulator and once in 40 one-core container runs of `matview.rs`; a
+  test with three sessions making a partition per insert finds it in
+  every run without the fix (`catalog_cache.rs`).
+
   *RHEL (2026-12-16):* RHEL 8–10 and their rebuilds take the `.rpm`
   and the dnf repository, untested there (CI installs on Fedora); tests
   on Red Hat's UBI images, an SELinux policy and the service mode on a
