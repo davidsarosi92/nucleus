@@ -5,7 +5,7 @@
 # Starts `nucleus server` (default credentials) on a free port and runs the
 # drivers' test suites and the examples against it (PLAN.md §M14.8).
 #
-#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|c|cpp|python-embedded|js-embedded|js-wasm|codegen ...]
+#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|c|cpp|swift|dart|python-embedded|js-embedded|js-wasm|codegen ...]
 #
 # Without a list it runs every language whose toolchain is installed.
 # python-embedded and js-embedded (PLAN.md §M14.23) run the Python and
@@ -89,6 +89,7 @@ if [ ${#langs[@]} -eq 0 ]; then
   have cc && langs+=(c)
   have c++ && langs+=(cpp)
   have swift && langs+=(swift)
+  have dart && langs+=(dart)
 fi
 
 # The C driver with TLS when OpenSSL is at hand.
@@ -151,6 +152,10 @@ for lang in "${langs[@]}"; do
           -o "$exe" "$src" "$work/cpp/nucleus.o" ${clibs[@]+"${clibs[@]}"}
         "$exe"
       done ;;
+    dart)
+      # The Dart and Flutter driver (PLAN.md §M14.36), no dependencies.
+      (cd "$root/drivers/dart" && dart pub get --offline >/dev/null && dart analyze --fatal-infos . >/dev/null \
+        && dart run test/nucleus_test.dart) ;;
     swift)
       # The driver over the C driver; NucleusEmbedded too when its
       # XCFramework is built (drivers/swift/build-xcframework.sh).

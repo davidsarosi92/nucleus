@@ -216,7 +216,7 @@ jobs:
 
   # The drivers (PLAN.md §M14.8) and the examples, against a real server.
   drivers:
-    name: drivers (Rust, C, C++, Python, JS/TS, Java, Swift)
+    name: drivers (Rust, C, C++, Python, JS/TS, Java, Swift, Dart)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -239,12 +239,16 @@ jobs:
         with:
           python-version: "3.13"
       - run: python3 -m pip install numpy pyarrow pandas polars
+      # The Dart driver at the oldest SDK it claims (pubspec.yaml).
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.10.0
       - run: cargo build --release --locked -p nucleus-cli -p nucleus-example -p nucleus-embedded
       - name: Driver tests
         # On failure the log's end is also an annotation (job logs need admin).
         run: |
           set -o pipefail
-          if ! scripts/driver-tests.sh target/release/nucleus rust python js java c cpp swift python-embedded js-embedded js-wasm codegen \
+          if ! scripts/driver-tests.sh target/release/nucleus rust python js java c cpp swift dart python-embedded js-embedded js-wasm codegen \
               mirror-python mirror-js mirror-java mirror-c mirror-cpp mirror-swift 2>&1 | tee drivers.log; then
             # An annotation keeps about 4 KB: the log's last 3,800 bytes, where the failure is.
             tail -c 3800 drivers.log > failures.txt
@@ -274,7 +278,7 @@ jobs:
           tar -xzf "$old"/*.tar.gz -C "$old"
           bin=$(find "$old" -type f -path '*/bin/nucleus' | head -1)
           echo "drivers against $tag ($bin)"
-          scripts/driver-tests.sh "$bin" rust python js java c cpp
+          scripts/driver-tests.sh "$bin" rust python js java c cpp dart
       # Every release's corpus — databases its own binary wrote, every
       # feature used: embedded, under the owner's root key, a server
       # killed, a cluster — opened (upgraded) by this build and answering

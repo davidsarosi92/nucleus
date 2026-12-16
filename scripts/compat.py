@@ -64,6 +64,9 @@ DRIVERS = [
      "version": ("drivers/cpp/nucleus.hpp", r'#define NUCLEUS_HPP_VERSION "([^"]+)"')},
     {"name": "swift", "label": "Swift", "dir": "drivers/swift", "uses": "c", "engine": True,
      "version": ("drivers/swift/Sources/Nucleus/Connection.swift", r'public let version = "([^"]+)"')},
+    {"name": "dart", "label": "Dart / Flutter", "dir": "drivers/dart",
+     "version": ("drivers/dart/pubspec.yaml", r"(?m)^version: (\S+)"),
+     "protocol": ("drivers/dart/lib/src/client.dart", r"(?m)^const protocolVersion = (\d+);")},
 ]
 
 LEVELS = ["none", "patch", "minor", "major"]

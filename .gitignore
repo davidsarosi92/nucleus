@@ -6,6 +6,9 @@
 /drivers/js/dist
 /drivers/js/node_modules
 /drivers/java/target
+/drivers/dart/.dart_tool/
+/drivers/dart/pubspec.lock
+/drivers/dart/build/
 __pycache__/
 *.class
 

@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+name: nucleus_db
+description: >-
+  The Dart and Flutter driver for nucleus: its own protocol over TCP, TLS,
+  a Unix socket or a WebSocket. No dependencies.
+version: 0.1.0
+homepage: https://github.com/davidsarosi92/nucleus
+repository: https://github.com/davidsarosi92/nucleus-dart
+issue_tracker: https://github.com/davidsarosi92/nucleus/issues
+topics: [database, sql, vector, sync, flutter]
+
+environment:
+  sdk: ^3.10.0

@@ -13282,6 +13282,32 @@ position or by name —, `command`, `count`), `execute`, `executeMany`,
 this build of the C driver.  Product `NucleusEmbedded` (when
 `NucleusEmbedded.xcframework` is there): see *On phones* below.
 
+**Dart and Flutter:** `drivers/dart`, the package `nucleus_db` (Dart
+3.10+, no dependencies; §M14.36 DF1) — the protocol written in Dart, not
+over another driver, so it runs wherever Dart does (the Dart VM, Flutter
+on Android, iOS, macOS, Windows, Linux).  `connect(ConnectOptions(…))`
+over TCP, TLS (`tls`, `tlsCa`, `tlsVerify`, a client certificate
+`tlsCert`/`tlsKey`), a Unix socket (a host starting with `/`) or a
+WebSocket (`webSocket: 'wss://…/ncp'`, the login in the URL if given);
+SCRAM-SHA-256, bound to the TLS session over TLS, or a bearer `token`.
+`query`, `queryAll`, `queryText` (values as text, with the error that
+stopped the script), `cursor` (`next`, `all`, `stream`, `close`; a call
+made while one is open skips its rows), `pipeline([Statement])` (each a
+`Result` or a `NucleusError`), `executeMany`, `copy` (a `String`, bytes
+or a `Stream` of chunks), `transaction`, `collection`, `streamOf`,
+`queueOf`, `subscribe`, `waitStream`, `waitCommit`, subject keys,
+memories, `sync`; `status`, `role`, `lastCommit`.  Values: `int` (on
+the web a `BigInt` past 2^53), `double` (a real as its shortest
+digits), `Decimal`, `String`, `Uint8List`, `DateTime` (UTC; a parameter
+is a timestamptz), `Time`, `Interval`, `Inet`, `Cidr`, `Uuid`,
+`Float32List` (vector), `SparseVector`, json as `jsonDecode` makes it (a
+`Map` parameter is json; `Json(x)`, `Json.text(s)`), `List`, `Ext`.
+SHA-256/384/512, HMAC, PBKDF2 and XChaCha20-Poly1305 are written in the
+package from their RFCs (Dart's SDK has none); 64-bit integers are read
+as two 32-bit halves, so the code also compiles to JavaScript (the web,
+DF5).  The embedded engine through FFI, the web, and Hive-like boxes
+are DF2–DF7.
+
 **In the process (the embedded edition, §M14.23).**  `editions/embedded`
 (`nucleus-embedded`) is the engine as a library: `Database::open(path,
 options)` opens a database in directory `path` (made if missing) or, for

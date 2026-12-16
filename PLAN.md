@@ -308,7 +308,7 @@ are marked ✅.
 | | M14.33 | Row tables and reads by key against a tuned PostgreSQL: the gaps the native baseline showed, profiled and closed | ✅ (2026-11-18) R1 the measurement fair (`\timing`, plans kept); R2 a read by key's plan kept by its shape, a Unix socket, the session's floor (1,000 reads 58.6 → 24.5 ms, PostgreSQL 24.0); R3 a row scan a leaf at a time, `VACUUM ANALYZE` after a load; R4 the joins (index nested loops within pipelines), rows decoded in their pages, the load's vacuum and checkpoint — row tables' geometric means TPC-H 1.27× → 0.65×, ClickBench 1.10× → 0.57× |
 | | M14.34 | Recursive queries and graphs: per-round adaptive joins over tables built once, `SEARCH` / `CYCLE`, `USING KEY`, SQL/PGQ graph patterns | ✅ 2026-11-23 (G1–G4) |
 | | M14.35 | Running as a service: systemd, launchd, the Windows Service Control Manager; packages register it, CI starts and stops it (split from §M28 D5, 2026-12-12) | ✅ 2026-12-13: `nucleus service install` on Linux, macOS and Windows, a machine's service started by default, a random first password unless one is given, conflicts handled; CI's service-test on all three |
-| | M14.36 | Dart and Flutter: a Dart driver, the embedded database in Flutter apps (iOS, Android, desktop, the web), Hive-like boxes, sync (numbered 2026-12-16) | ⏳ study written (2026-12-16); DF1–DF8 |
+| | M14.36 | Dart and Flutter: a Dart driver, the embedded database in Flutter apps (iOS, Android, desktop, the web), Hive-like boxes, sync (numbered 2026-12-16) | ⏳ DF1 ✅ (2026-12-16, the Dart driver); DF2–DF8 |
 | **F2 — NoSQL** | M15 | Document model | ✅ (2026-11-27) study written (2026-11-20), steps D1–D5 (re-split 2026-11-25): D1 the form, D2 upsert, D3 collections, D4 path indexes, D5 multi-valued indexes; the bug hunt after them (upserts under concurrent writers, documents differentially and killed mid-write). Next: §M16, starting with the query language's decision |
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
@@ -13989,12 +13989,30 @@ no source read).**
   development; Dart 3.10 or later.
 
 **Steps.**
-- **DF1 — the Dart driver.**  `drivers/dart`: ncp in Dart over the
+- ✅ **DF1 — the Dart driver.**  `drivers/dart`: ncp in Dart over the
   network (every type both ways, parameters, errors with SQLSTATE and
   hint, transactions, SCRAM-SHA-256, TLS and client certificates,
   cursors, pipelines, `COPY`, documents, streams, queues, live queries,
   encrypted columns with the shared vectors), passing the conformance
   cases every driver passes; `driver-tests.sh dart`.
+
+  *Done 2026-12-16.*  `drivers/dart` (`nucleus_db` 0.1.0, protocol 12,
+  no dependencies): TCP, TLS (SCRAM-SHA-256-PLUS: the certificate's
+  tls-server-end-point, its hash by the signature algorithm as RFC 5929
+  says), client certificates, a Unix socket, a WebSocket; bearer tokens
+  and a directory's PLAIN over TLS; the calls of the JavaScript driver,
+  which it follows message for message.  SHA-256/384/512 (FIPS 180-4),
+  HMAC, PBKDF2, ChaCha20-Poly1305 and HChaCha20 written from their RFCs
+  — Dart's SDK has no hashing (`package:crypto` would be a dependency).
+  64-bit values go as two 32-bit halves, so the core compiles to
+  JavaScript unchanged: the encrypted columns' and the protocol's values
+  checked equal on the VM and in `dart compile js` (2^62 + 1 a `BigInt`
+  there), for DF5.  `test/nucleus_test.dart`, a plain `main` (no
+  `package:test`): the conformance cases, the vectors, subject keys,
+  memories, a script as text, the login's every way — 25 of 25 against
+  the server in `driver-tests.sh dart`, which CI runs at the oldest SDK
+  the package claims (3.10.0).  The real sync test waits for DF2 (its
+  device is a database in the process).  `compat.py` lists the driver.
 - **DF2 — the embedded engine through FFI.**  `nce_*` called on one
   long-lived worker isolate, the connection's messages crossing to it
   as transferable bytes; `connect("file:…")` and `":memory:"` as in the
