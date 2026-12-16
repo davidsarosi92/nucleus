@@ -308,6 +308,7 @@ are marked ✅.
 | | M14.33 | Row tables and reads by key against a tuned PostgreSQL: the gaps the native baseline showed, profiled and closed | ✅ (2026-11-18) R1 the measurement fair (`\timing`, plans kept); R2 a read by key's plan kept by its shape, a Unix socket, the session's floor (1,000 reads 58.6 → 24.5 ms, PostgreSQL 24.0); R3 a row scan a leaf at a time, `VACUUM ANALYZE` after a load; R4 the joins (index nested loops within pipelines), rows decoded in their pages, the load's vacuum and checkpoint — row tables' geometric means TPC-H 1.27× → 0.65×, ClickBench 1.10× → 0.57× |
 | | M14.34 | Recursive queries and graphs: per-round adaptive joins over tables built once, `SEARCH` / `CYCLE`, `USING KEY`, SQL/PGQ graph patterns | ✅ 2026-11-23 (G1–G4) |
 | | M14.35 | Running as a service: systemd, launchd, the Windows Service Control Manager; packages register it, CI starts and stops it (split from §M28 D5, 2026-12-12) | ✅ 2026-12-13: `nucleus service install` on Linux, macOS and Windows, a machine's service started by default, a random first password unless one is given, conflicts handled; CI's service-test on all three |
+| | M14.36 | Dart and Flutter: a Dart driver, the embedded database in Flutter apps (iOS, Android, desktop, the web), Hive-like boxes, sync (numbered 2026-12-16) | ⏳ study written (2026-12-16); DF1–DF8 |
 | **F2 — NoSQL** | M15 | Document model | ✅ (2026-11-27) study written (2026-11-20), steps D1–D5 (re-split 2026-11-25): D1 the form, D2 upsert, D3 collections, D4 path indexes, D5 multi-valued indexes; the bug hunt after them (upserts under concurrent writers, documents differentially and killed mid-write). Next: §M16, starting with the query language's decision |
 | | M16 | Document queries (shared executor) + document server | ✅ (2026-11-27) the query language decided (D22: SQL/JSON the core, a MongoDB-style filter compiled to lax paths); Q1 the filter compiler, Q2 its indexes, Q3 find / update / upsert / projection / sort (MongoDB 8's answers, differentially), Q4 `ncp`'s `O` and every driver's collection, Q5 `--mongo-compat` (mongosh, pymongo). Next: §M16.5 streams |
 | | M16.5 | Streams: a transactional broker, changefeeds (CDC) | ✅ (2026-11-28) S1 streams (D23: dense offsets at commit), S2 consumer groups (exactly once), S3 changefeeds, S4 every client's wait / consume, S5 task queues (leases, retries, dead letters), S6 protocol adapters (D21; `modules/ndjson`), S7 crash and kill tests, every driver's `queue_of`, `examples/agents`. Next: §M16.6 live queries |
@@ -13934,6 +13935,91 @@ properties, the `.pkg`'s choices, a debconf question) — the `.deb` and
 `.rpm` take `NUCLEUS_SERVICE=no` and `NUCLEUS_SERVICE_OPTIONS` until
 then.  Not done: journald's levels on log lines (`<3>`… prefixes) —
 the lines carry no level yet.
+
+### §M14.36 — Dart and Flutter (numbered 2026-12-16, at the owner's word)
+
+A driver for Dart, and the embedded database in Flutter apps on iOS,
+Android, macOS, Windows, Linux and the web.  Flutter's embedded
+databases left a gap in 2025: Realm's SDKs, Flutter's among them, were
+deprecated in September 2024 and reached their end on 30 September
+2025; Hive's last release is four years old (hive_ce continues it) and
+Isar's three (forks continue it).  None of those still maintained has
+SQL, documents, search and sync in one; nucleus has (§M14.23, §M15,
+§M14.21, §M16.7).
+
+**The study (2026-12-16; documentation, changelogs and pub.dev pages,
+no source read).**
+- *Delivering a native engine.*  The packages that are kept up —
+  sqlite3 3.x (and drift and PowerSync on it), cbl 4 (Couchbase Lite)
+  — moved to Dart's build hooks (`hook/build.dart`; stable since Dart
+  3.10 / Flutter 3.38, November 2025).  sqlite3's hook downloads a
+  prebuilt library for the target from its GitHub release, checked
+  against sha256 sums in the package, and lets a user choose another
+  (`hooks: user_defines`: the system's, a local file, a mirror URL).
+  One package serves Dart programs and Flutter apps alike.  The Rust
+  routes are weaker: `native_toolchain_rust` needs rustup on every
+  user's machine, and cargokit (flutter_rust_bridge's default) was
+  archived in March 2026.
+- *Not blocking the UI.*  A blocking C call belongs on another isolate;
+  Flutter's documentation advises a long-lived one with ports for
+  repeated work (not `Isolate.run` per call); `TransferableTypedData`
+  moves bytes between isolates without a second copy.
+- *The web.*  No isolates and no hooks: sqlite3, drift and PowerSync
+  ship a `.wasm` and a worker, copied into `web/` by a setup command,
+  persisting to OPFS, else IndexedDB; dart2wasm can host another wasm
+  module through `dart:js_interop`, its typed lists copied at the
+  boundary (so whole messages, not calls per value).
+- *Hive's shape.*  `openBox(name)`, `put` / `get` / `delete` / `keys` /
+  `values` / `watch` (a stream of changes), like a map; reads from
+  memory, writes that can be lost if the process ends before they
+  finish (its own README says so).
+
+**Decided (2026-12-16).**
+- *One engine.*  No Dart reimplementation of the database (principle:
+  one system): the Dart package speaks ncp itself, as JS and Python do,
+  over TCP, TLS, a Unix socket or a WebSocket, and over the embedded
+  engine's in-process exchange (`nce_open` / `nce_send` / `nce_recv`,
+  §M14.23) on every platform; `":memory:"` or a path chooses a database
+  in memory or on disk, the same URL as in the other drivers.
+- *One package, `nucleus_db`* (`nucleus` is taken on pub.dev), for Dart
+  programs and Flutter apps; its repository `nucleus-dart`, mirrored
+  from `drivers/dart` (§M28 D2).
+- *The engine by a build hook* downloading this repository's release
+  build for the target (sha256 pinned), a local library for CI and
+  development; Dart 3.10 or later.
+
+**Steps.**
+- **DF1 — the Dart driver.**  `drivers/dart`: ncp in Dart over the
+  network (every type both ways, parameters, errors with SQLSTATE and
+  hint, transactions, SCRAM-SHA-256, TLS and client certificates,
+  cursors, pipelines, `COPY`, documents, streams, queues, live queries,
+  encrypted columns with the shared vectors), passing the conformance
+  cases every driver passes; `driver-tests.sh dart`.
+- **DF2 — the embedded engine through FFI.**  `nce_*` called on one
+  long-lived worker isolate, the connection's messages crossing to it
+  as transferable bytes; `connect("file:…")` and `":memory:"` as in the
+  other drivers; the conformance cases on the embedded database.
+- **DF3 — delivery.**  `hook/build.dart`: the release's library for
+  the target (Android's ABIs, iOS device and simulator, macOS, Windows,
+  Linux), its sums in the package; `user_defines` for a local file or
+  another URL; `release.yml` building and attaching them; the licence
+  notices in the package (§M28).
+- **DF4 — Flutter.**  An example app; CI running the conformance cases
+  inside a Flutter app on the Android emulator and the iOS simulator
+  (as §M14.23's jobs do) and on desktop runners.
+- **DF5 — the web.**  The engine's wasm build (§M14.23) in a Web Worker
+  through `dart:js_interop`, whole ncp messages across; OPFS, else
+  IndexedDB, else memory; `dart run nucleus_db:setup_web` copying the
+  assets; tested compiled to JS and to Wasm.
+- **DF6 — boxes.**  A Hive-like layer: `openBox(name)` over a
+  collection (§M15), `put` / `get` / `delete` / `keys` / `values`, and
+  `watch` a live query (§M16.6); reads asynchronous, a write durable
+  when its future completes.
+- **DF7 — sync.**  §M16.7's sync from Dart, as the other embedded
+  editions have it.
+- **DF8 — documented and mirrored.**  DOCS, `drivers/dart/README.md`,
+  the changelog and version (`scripts/compat.py`), `nucleus-dart` in
+  `drivers-mirror.py`; publishing on pub.dev is §M28 D3's.
 
 ### Perf phase — reads by key (started 2026-11-25)
 
