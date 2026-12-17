@@ -172,6 +172,14 @@ checked against.
 - **CRC-32C: Adler's `crc32c.c`; Intel's iSCSI CRC paper (2011)** — three interleaved streams. §M14.20 W5.
 - **SplitMix64 (Steele, Lea & Flood, 2014); FNV-1a** — generators and ids.
 
+## Federation (§M24)
+
+- **SQL/MED (ISO/IEC 9075-9) as PostgreSQL's documentation describes it (`CREATE SERVER`, `CREATE USER MAPPING`, `CREATE FOREIGN TABLE`, `IMPORT FOREIGN SCHEMA`, postgres_fdw's options); Apache Calcite's adapter documentation, Trino's connector SPI documentation, Apache DataFusion's `TableProvider` documentation (filter push-down as exact, inexact or unsupported)** — servers, user mappings and foreign tables in nucleus's catalog; a connector's bid per conjunct from its options alone. `crates/sql/src/foreign.rs`. §M24 X1–X2.
+- **DuckDB's documentation (reading files by name in `FROM`, `read_csv`/`read_parquet` with named options, globs, types by a sample); RFC 4180 (CSV); RFC 8259 (JSON)** — files as tables, a CSV parser and a JSON parser of nucleus's own. `modules/files/src/connect.rs`. §M24 X3–X5.
+- **Haas, Kossmann, Wimmers & Yang, "Optimizing Queries across Diverse Data Sources" (VLDB 1997, Garlic: bind joins); Trino's documentation on dynamic filtering** — a join's keys sent to a foreign side: a local side read first, or a hash table's keys. `crates/sql/src/exec.rs`, `crates/sql/src/foreign.rs`. §M24 X8.
+- **pgvector's documentation (its distance operators `<->`, `<=>`, `<#>`, `<+>`)** — the nearest rows asked of PostgreSQL by a top-n sent there. `modules/pg-fdw/src/connector.rs`. §M24 X9.
+- **The Model Context Protocol's specification (resources: `resources/list`, `resources/read`, `resources/templates/list`)** — tables, foreign tables and servers as resources. `modules/mcp`. §M24 X11.
+
 ## Files under the query layer (§M24)
 
 - **Apache Parquet's specification (`parquet-format`: README, Encodings, Compression, LogicalTypes, PageIndex, BloomFilter, `parquet.thrift`); Apache Thrift's compact protocol specification** — a Parquet reader of nucleus's own: the footer's metadata, pages, encodings (DELTA_BINARY_PACKED after Lemire & Boytsov's binary packing), logical types, statistics, the page index. `modules/files` (`nucleus-files`). §M24.

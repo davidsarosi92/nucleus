@@ -324,7 +324,7 @@ are marked ✅.
 | | M22 | Distributed query execution | ✅ study and D30 (2026-12-09); Q0 the bench and the catalog cached ✅; Q1 range fragments (scan, filter, projection) ✅; #39 one-pass range scans ✅; Q2 aggregates, DISTINCT, top-N on the ranges ✅; Q3 lookups batched by range (key, prefix, secondary index), runtime filters ✅; Q4 TPC-H on the cluster measured, a statement's ranges read together ✅ — faster as ranges spread waits for #37 — ✅ (2026-12-09) |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
-| **F4 — Above** | M24 | Federation / connectors | ⏳ study (2026-12-17); X1–X12 |
+| **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21041,45 +21041,118 @@ and papers read, no other project's source.
     SERVER s OPTIONS (…)`, `IMPORT FOREIGN SCHEMA`, `ATTACH … AS name`
     (a remote catalog read lazily), their DROP and ALTER; `USAGE` on a
     server; the plan's scan of a foreign table, with EXPLAIN showing
-    what was pushed and the remote request.
+    what was pushed and the remote request.  ✅ (2026-12-17, c9108793)
+    `crates/sql/src/foreign.rs`: `Connector` (`check`, `locations`,
+    `bid` per conjunct — exact, inexact, no — from the options alone,
+    `sorts` for a top-n, `estimate`, `columns`, `scan`, `tables`);
+    `CREATE`/`ALTER`/`DROP SERVER … FOREIGN DATA WRAPPER`, `USER
+    MAPPING` (a role's own, else `PUBLIC`'s; resolved at run time, so a
+    cached plan carries no one's credentials), `FOREIGN TABLE` (columns
+    asked of the source when not given), `IMPORT FOREIGN SCHEMA`;
+    `USAGE ON SERVER`; `Plan::Foreign`, EXPLAIN's `Sent:`, `Order
+    Sent:`, `Limit Sent:`; files by name (`FROM 'x.parquet'`,
+    `read_<connector>(loc, k => v)`); `nc_catalog.foreign_*` views.
+    Not taken: `ATTACH` of a remote catalog read lazily, splits and
+    version tokens, aggregates and joins offered (§M24.5).
   - **X2 — access and secrets.**  `external_roots` and
     `external_urls`; the checks on redirects and addresses; secrets
     scoped by a URL prefix (the longest prefix wins); timeouts and
-    cancellation; the audit log naming the sources read.
+    cancellation; the audit log naming the sources read.  ✅ (2026-12-17)
+    as built: `external_roots`, `external_urls` (any scheme with a host:
+    `https://`, `s3://`, `postgres://`, `nucleus://`), boundaries kept
+    and `..` never passed; administrators read anything, others what is
+    listed; a `Policy` snapshot for redirects and globbed files; private
+    addresses only for administrators or listed URLs; a credential only
+    as a secret (option names like `password`, `token`, `api_key`
+    refused, `22023`), `USAGE` on the secret checked when it is named;
+    the server's own environment credentials (AWS) for administrators
+    only; every read bounded by the statement's time left.  Not taken:
+    secrets scoped by URL prefix (a mapping names its secret instead),
+    the audit log naming the sources (§M24.5).
   - **X3 — byte sources.**  Local files, HTTP(S) and S3 read by
     ranges and streamed (the http and s3 modules extended), `hf://`
     paths; globs and hive partitions (pruned by the filters before a
     file is opened); a cache of footers and statistics keyed by the
-    source's version token.
+    source's version token.  ✅ (2026-12-17, 5ef34988) local
+    files, HTTP(S) by ranges (the first answer's ETag held: a file that
+    changes mid-read is an error, not a mix; redirects approved by the
+    policy), S3 by ranges and prefix listings (nucleus-http and
+    nucleus-s3 extended); `*` and `?` in a location's last part; `.gz`
+    (whole, up to 1 GiB) and `.zst` (streamed).  Not taken: `hf://`,
+    hive partitions, the footer and statistics cache (§M24.5).
   - **X4 — CSV and NDJSON.**  A string in FROM as a table
     (`FROM 'data/*.csv'`), `read_csv`/`read_ndjson` with options; the
     sniffer (dialect, header, types by elimination); `union_by_name`,
-    a `filename` column; splits for parallel reads.
+    a `filename` column; splits for parallel reads.  ✅ (2026-12-17)
+    `csv` (RFC 4180, a dialect by options: delimiter, quote, escape,
+    header, null, skip), `ndjson`, `json` (a document's rows at a
+    `path`); types by a sample of 1000 rows; a pattern's files by
+    column name.  Not taken: dialect sniffing (options instead), the
+    `filename` column, parallel splits.
   - **X5 — Parquet.**  The reader into nucleus's batches: the footer,
     pages v1 and v2, the encodings and codecs above, logical types with
     INT96 and decimals, nested values (as nucleus arrays and JSON);
     projection, row-group statistics, the page index and Bloom filters
     as push-down; tested against parquet-testing's files and files
-    written by pyarrow, DuckDB and Polars.
+    written by pyarrow, DuckDB and Polars.  ✅ (2026-12-17, c25f72aa) a
+    reader of nucleus's own from the format's specification (Thrift
+    footer, pages v1/v2, every encoding but ALP, Snappy/GZIP/LZ4 by
+    decoders of its own, ZSTD by `ruzstd`), logical and legacy types,
+    nested values (lists as arrays, the rest as JSON), row groups
+    skipped by statistics (never on a NaN-able range) and Bloom
+    filters, the page index; tested against Apache's parquet-testing
+    files and pyarrow's.
   - **X6 — PostgreSQL.**  The connector: its client (SCRAM, TLS,
     the extended protocol, COPY out), the semantic profile and pinned
     session, a snapshot per local transaction shared by parallel
     readers (ctid ranges), filters, projection, top-n, aggregates and
     joins of one server pushed as SQL; ANALYZE by sampling, a remote
     estimate on request; IMPORT FOREIGN SCHEMA; batched INSERT, UPDATE
-    and DELETE sent whole where they ship.
+    and DELETE sent whole where they ship.  ✅ (2026-12-17, af0d4e34 the
+    client, e0bf4dc7 the connector) `modules/pg-fdw`: its own client (SCRAM-SHA-256(-PLUS), MD5,
+    TLS through nucleus-tls, the extended protocol, COPY out, cancel);
+    the `postgres` connector: postgres_fdw's options, a pinned session
+    (UTC, ISO dates), one `REPEATABLE READ READ ONLY` transaction a
+    read, rows by a cursor; a conjunct sent only when PostgreSQL decides
+    it as nucleus (shared types, typed literals, text ranges and LIKE
+    under `COLLATE "C"`), limits and top-n (X9); `IMPORT FOREIGN
+    SCHEMA`; tested against a real PostgreSQL 18.  Not taken: a snapshot
+    per local transaction shared by readers, ctid splits, aggregates and
+    joins pushed, ANALYZE by sampling, writes (§M24.5).
   - **X7 — another nucleus.**  The connector on `nucleus-client`:
     plans' fragments sent as §M22 encodes them (no translation),
     ATTACH of a remote database (`ncp://`), its snapshot per local
-    transaction.
+    transaction.  ✅ (2026-12-17, 1d7e8859)
+    `modules/ncp-fdw`, the `nucleus` connector on nucleus-client: every
+    conjunct sent exact with bound parameters (a column of another
+    remote type cast there), limits and top-n; one REPEATABLE READ READ
+    ONLY transaction a read, its batches pulled by a thread of its own
+    over a one-slot channel; `nucleus://host:port/db` to
+    `external_urls`; tested against a server in the process.  Not
+    taken: §M22's fragments sent (SQL with parameters is exact here),
+    `ATTACH`, one snapshot per local transaction (§M24.5).
   - **X8 — the optimizer.**  Costs per source (startup, per row,
     corrected from what scans measured); bind joins (the outer keys
     sent in batches, a range or a Bloom filter past a threshold);
     dynamic filters from a join's build side into foreign scans;
-    partial aggregates below joins.
+    partial aggregates below joins.  ✅ (2026-12-17, a8ecd617) bind joins
+    (a local left side of up to 100 000 rows read first, its keys sent
+    with the foreign right side's read) and dynamic filters (a hash
+    table's keys to a foreign probe side), as `IN` up to 1000 distinct
+    keys, else their range; estimates corrected by the rows a source's
+    last whole read returned.  Ideas: Garlic's bind joins, Trino's
+    dynamic filtering (their papers and documentation), nucleus's own
+    key filters (§M14.20).  Not taken: per-source startup and per-row
+    costs, Bloom filters sent, partial aggregates below joins.
   - **X9 — vectors across sources.**  `ORDER BY distance LIMIT k`
     offered to a source that can (pgvector), the local and remote
-    rankings fused (RRF) by `IndexMethod::rank`.
+    rankings fused (RRF) by `IndexMethod::rank`.  ✅ (2026-12-17, 81164fd9) a
+    top-n (`ORDER BY … LIMIT`, keys columns or distances to a constant)
+    offered by `Connector::sorts`; the postgres connector sends
+    pgvector's distances (tested against PostgreSQL with pgvector: the
+    same answer as a local copy's), the nucleus connector every order.
+    Fusing local and remote rankings is written in SQL (DOCS §8.53);
+    inside `IndexMethod::rank`, §M24.5.
   - **X10 — HTTP JSON APIs.**  `http_json(url, …)`: items by a JSON
     path, pagination (Link header, a cursor, offsets), required and
     optional key columns bound from the filters (an error naming the
@@ -21100,7 +21173,10 @@ and papers read, no other project's source.
     would be in logs), POST-bodied APIs (GraphQL), per-key-column
     operators (`>` sent as `since=`), a cache of answers.
   - **X11 — for agents.**  The MCP endpoint lists servers, attached
-    databases and foreign tables as resources with their schemas.
+    databases and foreign tables as resources with their schemas.  ✅
+    (2026-12-17, e68af6bf) tables, foreign tables and foreign servers as
+    MCP resources (`nucleus://table/…`, `nucleus://server/…`), foreign
+    tables in `list_tables` and `describe_table`.
   - **X12 — closing.**  DOCS, measurements (Parquet and CSV scans
     against DuckDB's; a PostgreSQL table read and a pushed-down join
     against postgres_fdw's), the similarity scan, credits.
@@ -21113,7 +21189,15 @@ vector index kept by embedding its rows on read; an ADBC client module
 and an Arrow Flight SQL front end; plans split between an embedded
 nucleus and a server (MotherDuck's hybrid plans); Airbyte/Singer
 sources; MCP tools as table functions; data movement to a source;
-symmetric hash joins for slow sources; Substrait once it settles.
+symmetric hash joins for slow sources; Substrait once it settles.  From
+§M24's steps, not taken there: `ATTACH` of a remote catalog; one
+snapshot per local transaction shared by a server's readers (ctid
+splits); aggregates, joins and writes pushed to PostgreSQL, ANALYZE by
+sampling; the audit log naming the sources read; `hf://`, hive
+partitions, a footer and statistics cache, dialect sniffing, a
+`filename` column, parallel splits; per-source startup and per-row
+costs, Bloom filters sent; ranking fusion across sources inside
+`IndexMethod::rank`; X10's retries, POST-bodied APIs and answer cache.
 
 ### §M25 — Multi-region ⏸
 

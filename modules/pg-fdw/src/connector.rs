@@ -114,7 +114,9 @@ fn remote_table(o: &Options) -> Result<String> {
     if let Some(t) = o.get("table_name") {
         return Ok(match o.get("schema_name") {
             Some(s) => format!("{}.{}", quote_ident(s), quote_ident(t)),
-            None => quote_ident(t),
+            // (The session's search_path is pg_catalog alone: a name
+            // without a schema is public's, as postgres_fdw takes it.)
+            None => format!("public.{}", quote_ident(t)),
         });
     }
     let t = o.get("table").ok_or_else(|| {
@@ -124,7 +126,7 @@ fn remote_table(o: &Options) -> Result<String> {
     })?;
     Ok(match t.split_once('.') {
         Some((s, n)) => format!("{}.{}", quote_ident(s), quote_ident(n)),
-        None => quote_ident(t),
+        None => format!("public.{}", quote_ident(t)),
     })
 }
 
