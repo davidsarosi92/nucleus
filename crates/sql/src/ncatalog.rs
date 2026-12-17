@@ -23,6 +23,10 @@
 //! | `nc_catalog.indexes` | index (the primary index is index 0) |
 //! | `nc_catalog.constraints` | primary key, unique, check, foreign key |
 //! | `nc_catalog.foreign_keys` | foreign key |
+//! | `nc_catalog.foreign_servers` | foreign server (`CREATE SERVER`, PLAN.md §M24): its connector and options |
+//! | `nc_catalog.user_mappings` | user mapping of a server — the current role's own and `PUBLIC`'s (an administrator's: all) |
+//! | `nc_catalog.foreign_tables` | foreign table: its server, connector and options |
+//! | `nc_catalog.foreign_columns` | column of a foreign table |
 //! | `nc_catalog.statistics` | analyzed column (`ANALYZE`) |
 //! | `nc_catalog.statistics_objects` | `CREATE STATISTICS` |
 //! | `nc_catalog.column_groups` | set of columns counted together (`ANALYZE`) |
@@ -327,6 +331,35 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("max_scan", I),
             ("timeout", DataType::Interval),
             ("rate_per_minute", I),
+        ],
+    ),
+    (
+        "foreign_servers",
+        &[("name", T), ("wrapper", T), ("owner", T), ("options", TA)],
+    ),
+    (
+        "user_mappings",
+        &[("server", T), ("role", T), ("options", TA)],
+    ),
+    (
+        "foreign_tables",
+        &[
+            ("name", T),
+            ("server", T),
+            ("wrapper", T),
+            ("owner", T),
+            ("columns", I),
+            ("options", TA),
+        ],
+    ),
+    (
+        "foreign_columns",
+        &[
+            ("table_name", T),
+            ("name", T),
+            ("type", T),
+            ("nullable", B),
+            ("position", I),
         ],
     ),
     (
@@ -705,6 +738,15 @@ pub fn type_text(c: &Column) -> String {
         (DataType::TimestampTz, ..) => "timestamptz".into(),
         (t, ..) => t.name().into(),
     }
+}
+
+/// Options as `key=value` texts (PostgreSQL's `srvoptions` form).
+fn options_array(o: &[(String, String)]) -> Value {
+    Value::Array(
+        o.iter()
+            .map(|(k, v)| Value::Text(format!("{k}={v}")))
+            .collect(),
+    )
 }
 
 fn hex(b: &[u8]) -> String {
@@ -1395,6 +1437,61 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         text(k.custody),
                         text(k.location),
                         k.created.map_or(Value::Null, Value::TimestampTz),
+                    ]);
+                }
+            }
+        }
+        "foreign_servers" => {
+            for sv in crate::foreign::servers(txn)? {
+                out.push(vec![
+                    text(sv.name),
+                    text(sv.wrapper),
+                    text(sv.owner),
+                    options_array(&sv.options),
+                ]);
+            }
+        }
+        "user_mappings" => {
+            // A mapping names a remote login (never a password: that is a
+            // secret's): the current role's own and PUBLIC's.
+            let who = crate::access::current();
+            for m in crate::foreign::mappings(txn)? {
+                if !who.superuser && m.role != who.user && m.role != crate::foreign::PUBLIC {
+                    continue;
+                }
+                out.push(vec![
+                    text(m.server),
+                    text(m.role),
+                    options_array(&m.options),
+                ]);
+            }
+        }
+        "foreign_tables" => {
+            let servers = crate::foreign::servers(txn)?;
+            for t in crate::foreign::tables(txn)? {
+                let wrapper = servers
+                    .iter()
+                    .find(|sv| sv.name == t.server)
+                    .map_or(Value::Null, |sv| text(sv.wrapper.clone()));
+                out.push(vec![
+                    text(t.name),
+                    text(t.server),
+                    wrapper,
+                    text(t.owner),
+                    Value::Int(t.columns.len() as i64),
+                    options_array(&t.options),
+                ]);
+            }
+        }
+        "foreign_columns" => {
+            for t in crate::foreign::tables(txn)? {
+                for (i, c) in t.columns.iter().enumerate() {
+                    out.push(vec![
+                        text(t.name.clone()),
+                        text(c.name.clone()),
+                        text(c.ty.name().to_string()),
+                        Value::Bool(c.nullable),
+                        Value::Int(i as i64 + 1),
                     ]);
                 }
             }

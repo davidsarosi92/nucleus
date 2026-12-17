@@ -98,7 +98,8 @@ pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05
 
 const INSTRUCTIONS: &str = "\
 A nucleus database (SQL, PostgreSQL-like dialect; nucleus's own catalog is \
-nc_catalog).  Start with list_tables, then describe_table for the ones you \
+nc_catalog).  Start with list_tables (foreign tables are read from other \
+sources — files, PostgreSQL, APIs — at each query), then describe_table for the ones you \
 need: comments explain what tables and columns mean; summarize_table gives \
 each column's range, distinct count, mean, quartiles and NULLs in one scan.  \
 query runs read-only SQL (parameters as $1, $2 …); errors come with a hint (the name meant, the \
@@ -274,7 +275,10 @@ impl<'a> Server<'a> {
                     id,
                     json!({
                         "protocolVersion": version,
-                        "capabilities": { "tools": { "listChanged": false } },
+                        "capabilities": {
+                            "tools": { "listChanged": false },
+                            "resources": { "listChanged": false, "subscribe": false },
+                        },
                         "serverInfo": {
                             "name": "nucleus",
                             "title": "nucleus database",
@@ -286,6 +290,44 @@ impl<'a> Server<'a> {
             }
             "ping" => result(id, json!({})),
             "tools/list" => result(id, json!({ "tools": self.tools() })),
+            "resources/list" => match self.resources() {
+                Ok(list) => result(id, json!({ "resources": list })),
+                Err(f) => error(id, -32603, &format!("{} ({})", f.message, f.code)),
+            },
+            "resources/templates/list" => result(
+                id,
+                json!({ "resourceTemplates": [
+                    {
+                        "uriTemplate": "nucleus://table/{name}",
+                        "name": "table",
+                        "description": "A table's or a foreign table's description, as describe_table gives it.",
+                        "mimeType": "application/json",
+                    },
+                    {
+                        "uriTemplate": "nucleus://server/{name}",
+                        "name": "foreign server",
+                        "description": "A foreign server: its connector and its foreign tables.",
+                        "mimeType": "application/json",
+                    },
+                ] }),
+            ),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Json::as_str).unwrap_or("");
+                match self.read_resource(uri) {
+                    Ok(v) => result(
+                        id,
+                        json!({ "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": v.to_string(),
+                        }] }),
+                    ),
+                    Err(ToolError::Call(why)) => error(id, -32002, &why),
+                    Err(ToolError::Sql(f)) => {
+                        error(id, -32603, &format!("{} ({})", f.message, f.code))
+                    }
+                }
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Json::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -580,6 +622,134 @@ impl<'a> Server<'a> {
         let answers = self.read_only(sql)?;
         Ok(objects(answers))
     }
+
+    /// A foreign table's description (PLAN.md §M24 X11): its server, its
+    /// connector, its columns — read where it is, at a query's cost.
+    fn foreign_table(&mut self, table: &str) -> Result<Option<Json>, Failure> {
+        let t = literal(table);
+        let mut found = self.objects(&format!(
+            "SELECT name, server, wrapper, owner FROM nc_catalog.foreign_tables WHERE name = {t}"
+        ))?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let mut d = found.remove(0);
+        d.insert("foreign".into(), Json::Bool(true));
+        d.insert(
+            "columns".into(),
+            Json::from(self.objects(&format!(
+                "SELECT name, type, nullable FROM nc_catalog.foreign_columns \
+                 WHERE table_name = {t} ORDER BY position"
+            ))?),
+        );
+        Ok(Some(Json::Object(d)))
+    }
+
+    /// The resources: each table, foreign table and foreign server
+    /// (MCP's `resources/list`), so a client can show an agent the
+    /// sources there are before it asks a question.
+    pub fn resources(&mut self) -> Result<Vec<Json>, Failure> {
+        let text = |o: &serde_json::Map<String, Json>, k: &str| {
+            o.get(k).and_then(Json::as_str).unwrap_or("").to_string()
+        };
+        let mut out = Vec::new();
+        for t in self.objects("SELECT name, comment FROM nc_catalog.tables ORDER BY name")? {
+            let name = text(&t, "name");
+            let comment = text(&t, "comment");
+            out.push(json!({
+                "uri": format!("nucleus://table/{}", uri_part(&name)),
+                "name": name,
+                "description": if comment.is_empty() { "A table.".to_string() } else { comment },
+                "mimeType": "application/json",
+            }));
+        }
+        for t in self
+            .objects("SELECT name, server, wrapper FROM nc_catalog.foreign_tables ORDER BY name")?
+        {
+            let name = text(&t, "name");
+            out.push(json!({
+                "uri": format!("nucleus://table/{}", uri_part(&name)),
+                "name": name,
+                "description": format!(
+                    "A foreign table: rows read from server {} ({}) at each query.",
+                    text(&t, "server"),
+                    text(&t, "wrapper")
+                ),
+                "mimeType": "application/json",
+            }));
+        }
+        for sv in
+            self.objects("SELECT name, wrapper FROM nc_catalog.foreign_servers ORDER BY name")?
+        {
+            let name = text(&sv, "name");
+            out.push(json!({
+                "uri": format!("nucleus://server/{}", uri_part(&name)),
+                "name": name,
+                "description": format!("A foreign server ({}).", text(&sv, "wrapper")),
+                "mimeType": "application/json",
+            }));
+        }
+        Ok(out)
+    }
+
+    fn read_resource(&mut self, uri: &str) -> ToolResult {
+        if let Some(name) = uri.strip_prefix("nucleus://table/") {
+            let name = uri_decode(name)
+                .ok_or_else(|| ToolError::Call(format!("not a resource: {uri}")))?;
+            return self.call("describe_table", &json!({ "table": name }));
+        }
+        if let Some(name) = uri.strip_prefix("nucleus://server/") {
+            let name = uri_decode(name)
+                .ok_or_else(|| ToolError::Call(format!("not a resource: {uri}")))?;
+            let n = literal(&name);
+            let mut found = self.objects(&format!(
+                "SELECT name, wrapper, owner FROM nc_catalog.foreign_servers WHERE name = {n}"
+            ))?;
+            if found.is_empty() {
+                return Err(ToolError::Call(format!("no foreign server named {name}")));
+            }
+            let mut d = found.remove(0);
+            d.insert(
+                "tables".into(),
+                Json::from(self.objects(&format!(
+                    "SELECT name, columns FROM nc_catalog.foreign_tables WHERE server = {n} ORDER BY name"
+                ))?),
+            );
+            return Ok(Json::Object(d));
+        }
+        Err(ToolError::Call(format!("not a resource: {uri}")))
+    }
+}
+
+/// A name as a URI's path segment (RFC 3986: unreserved bytes kept, the
+/// rest percent-encoded).
+fn uri_part(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn uri_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Answers' rows as objects (column → value).
@@ -615,6 +785,9 @@ impl Server<'_> {
                 "tables": self.objects(
                     "SELECT name, comment, analyzed_rows AS rows FROM nc_catalog.tables ORDER BY name",
                 )?,
+                "foreign_tables": self.objects(
+                    "SELECT name, server, wrapper, columns FROM nc_catalog.foreign_tables ORDER BY name",
+                )?,
             })),
             "describe_table" => {
                 let table = text("table")?;
@@ -624,6 +797,9 @@ impl Server<'_> {
                      FROM nc_catalog.tables WHERE name = {t}"
                 ))?;
                 if found.is_empty() {
+                    if let Some(f) = self.foreign_table(&table)? {
+                        return Ok(f);
+                    }
                     // The database's own error, with its hint (the name meant).
                     self.read_only(&format!("SELECT * FROM {} LIMIT 0", ident(&table)))?;
                     return Err(ToolError::Call(format!("no table named {table}")));

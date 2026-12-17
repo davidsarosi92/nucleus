@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Foreign tables (§M24) in `list_tables` and `describe_table`; tables,
+  foreign tables and foreign servers as MCP resources
+  (`resources/list`, `resources/read`, `resources/templates/list`).
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - MCP over HTTP (nucleus PLAN.md §M16.6b, D19): the `http` feature's

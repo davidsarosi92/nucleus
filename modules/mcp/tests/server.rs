@@ -325,3 +325,108 @@ fn erasure_when_asked() {
         db.log
     );
 }
+
+/// Answers the catalog's questions about one table, one foreign table
+/// and its server.
+struct Catalog;
+
+impl Database for Catalog {
+    fn run(&mut self, sql: &str, _read_only: bool) -> Vec<Result<Answer, Failure>> {
+        let rows = |columns: &[&str], rows: Vec<Vec<&str>>| Answer::Rows {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            types: columns.iter().map(|_| "text".to_string()).collect(),
+            rows: rows
+                .into_iter()
+                .map(|r| r.into_iter().map(|v| Some(v.to_string())).collect())
+                .collect(),
+        };
+        let a = if sql.contains("FROM nc_catalog.tables WHERE name = 'orders'") {
+            rows(&["name"], vec![])
+        } else if sql.contains("FROM nc_catalog.tables") {
+            rows(&["name", "comment"], vec![vec!["notes", "what was said"]])
+        } else if sql.contains("FROM nc_catalog.foreign_tables WHERE name = 'orders'") {
+            rows(
+                &["name", "server", "wrapper", "owner"],
+                vec![vec!["orders", "shop db", "postgres", "admin"]],
+            )
+        } else if sql.contains("FROM nc_catalog.foreign_tables WHERE server") {
+            rows(&["name", "columns"], vec![vec!["orders", "2"]])
+        } else if sql.contains("FROM nc_catalog.foreign_tables") {
+            rows(
+                &["name", "server", "wrapper", "columns"],
+                vec![vec!["orders", "shop db", "postgres", "2"]],
+            )
+        } else if sql.contains("FROM nc_catalog.foreign_columns") {
+            rows(
+                &["name", "type", "nullable"],
+                vec![
+                    vec!["id", "bigint", "false"],
+                    vec!["total", "numeric", "true"],
+                ],
+            )
+        } else if sql.contains("FROM nc_catalog.foreign_servers") {
+            rows(
+                &["name", "wrapper", "owner"],
+                vec![vec!["shop db", "postgres", "admin"]],
+            )
+        } else {
+            rows(&["x"], vec![])
+        };
+        vec![Ok(a)]
+    }
+}
+
+#[test]
+fn sources_as_resources() {
+    let mut db = Catalog;
+    let mut s = Server::new(&mut db, Options::default());
+    let r = call(&mut s, 1, "initialize", json!({}));
+    assert!(r["result"]["capabilities"]["resources"].is_object());
+    let list = call(&mut s, 2, "resources/list", json!({}));
+    let uris: Vec<&str> = list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "nucleus://table/notes",
+            "nucleus://table/orders",
+            "nucleus://server/shop%20db"
+        ]
+    );
+    let read = call(
+        &mut s,
+        3,
+        "resources/read",
+        json!({ "uri": "nucleus://table/orders" }),
+    );
+    let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+    let d: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(d["server"], "shop db");
+    assert_eq!(d["foreign"], true);
+    assert_eq!(d["columns"][1]["name"], "total");
+    let read = call(
+        &mut s,
+        4,
+        "resources/read",
+        json!({ "uri": "nucleus://server/shop%20db" }),
+    );
+    let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(text.contains("\"tables\""), "{text}");
+    let bad = call(&mut s, 5, "resources/read", json!({ "uri": "file:///etc" }));
+    assert_eq!(bad["error"]["code"], -32002);
+    // list_tables names the foreign tables too.
+    let t = call(
+        &mut s,
+        6,
+        "tools/call",
+        json!({ "name": "list_tables", "arguments": {} }),
+    );
+    assert_eq!(
+        t["result"]["structuredContent"]["foreign_tables"][0]["wrapper"],
+        "postgres"
+    );
+}

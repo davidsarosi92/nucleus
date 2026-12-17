@@ -2463,6 +2463,17 @@ agent keeps memories without being given every write.  With
 offered is unknown (`-32602`).  The initialize answer's instructions
 tell the model where to start.
 
+Foreign tables (§8.53) are listed beside the tables (`list_tables`'
+`foreign_tables`: name, server, connector, columns) and described like
+them (`describe_table`: server, connector, columns, `foreign: true`).
+The sources are MCP resources, too (`resources/list`, `resources/read`,
+the templates in `resources/templates/list`): `nucleus://table/<name>`
+for each table and foreign table (its description as `describe_table`
+gives it) and `nucleus://server/<name>` for each foreign server (its
+connector and foreign tables) — a client can show an agent which sources
+there are before it asks.  Reading a resource reads the catalog, never a
+source.
+
 Reads cannot write: the edition parses a read tool's SQL with nucleus's
 parser and refuses it (`25006`, with a hint pointing at `execute`) unless
 every statement is a read (a query, `EXPLAIN`, `SHOW`, `ANALYZE QUERY`),
@@ -6209,6 +6220,10 @@ catalog when scanned (D13), registered by the built-in module (§8.12).
 | `nc_catalog.indexes` | `table_id`, `table_name`, `index_id` (0 = primary), `name`, `columns`, `is_unique`, `is_primary`, `key_prefix`, `orderings` (per column, the taught ordering it is indexed in, or NULL), `method` (`btree` or a registered method's, §8.17), `opclasses` (per column, its operator class, or NULL), `options` (`name=value`), `is_ready` (false while it is built online: writers keep it, queries do not use it) |
 | `nc_catalog.constraints` | `table_id`, `table_name`, `name`, `kind`, `definition` |
 | `nc_catalog.foreign_keys` | `table_id`, `table_name`, `name`, `columns`, `referenced_table`, `referenced_columns`, `on_delete`, `on_update` |
+| `nc_catalog.foreign_servers` | `name`, `wrapper`, `owner`, `options` (`key=value` texts) |
+| `nc_catalog.user_mappings` | `server`, `role`, `options` — the current role's own and `PUBLIC`'s; an administrator's: all |
+| `nc_catalog.foreign_tables` | `name`, `server`, `wrapper`, `owner`, `columns`, `options` |
+| `nc_catalog.foreign_columns` | `table_name`, `name`, `type`, `nullable`, `position` |
 | `nc_catalog.statistics` | `table_id`, `table_name`, `column_name`, `rows`, `nulls`, `distinct_values`, `histogram` |
 | `nc_catalog.statistics_objects` | `table_id`, `table_name`, `name`, `columns` — each `CREATE STATISTICS` |
 | `nc_catalog.column_groups` | `table_id`, `table_name`, `columns`, `distinct_values` — each set of columns `ANALYZE` counted together |

@@ -426,6 +426,23 @@ fn the_catalog_objects_are_made_altered_and_dropped() {
         rows(&mut s, "SELECT count(*) FROM fruit");
     });
     assert_eq!(requests[0].1.as_deref(), Some("hunter2"));
+    // The catalog's views (what MCP lists); a mapping's secret by name.
+    assert_eq!(
+        rows(&mut s, "SELECT name, wrapper, server, columns FROM nc_catalog.foreign_tables"),
+        vec![vec!["fruit", "memory", "mem", "3"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT name, type FROM nc_catalog.foreign_columns WHERE table_name = 'fruit' ORDER BY position"),
+        vec![vec!["id", "bigint"], vec!["name", "text"], vec!["d", "date"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT server, role, options FROM nc_catalog.user_mappings"),
+        vec![vec!["mem", "public", "{user=reader,secret=pw}"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT name, wrapper FROM nc_catalog.foreign_servers"),
+        vec![vec!["mem", "memory"]]
+    );
     // A name taken by a table.
     s.execute("CREATE TABLE plain (a INT)").unwrap();
     assert_eq!(
