@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nucleus_kv::{Database, Kv, Options as KvOptions};
 use nucleus_platform::sim::SimPlatform;
 use nucleus_sql::ext::foreign::*;
-use nucleus_sql::ext::{DataType, Error, Registry, Result, Row, Value};
+use nucleus_sql::ext::{DataType, Error, Registry, Result, Row, Sel, Value, Vector, VectorBuilder};
 use nucleus_sql::{Output, Session};
 
 type Seen = Vec<(std::thread::ThreadId, Request, Option<String>)>;
@@ -205,11 +205,100 @@ impl Connector for Memory {
     }
 }
 
+/// `memory`'s rows as columns (`Connector::scan_columns`): a part every
+/// two rows, the integers and text typed, the dates text the core casts
+/// (and no condition on them sent: checked by the core).  Its reads as
+/// columns counted in `columnar_reads`.
+struct Columnar;
+
+fn columnar_reads() -> &'static Mutex<Vec<Request>> {
+    static S: OnceLock<Mutex<Vec<Request>>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+impl Connector for Columnar {
+    fn name(&self) -> &str {
+        "columnar"
+    }
+    fn locations(&self, _: &Options) -> Vec<Location> {
+        Vec::new()
+    }
+    fn bid(&self, o: &Options, c: &[SourceColumn], j: &Conjunct) -> Support {
+        if c[j.column()].ty == DataType::Date {
+            return Support::No;
+        }
+        Memory.bid(o, c, j)
+    }
+    fn estimate(&self, o: &Options) -> Option<f64> {
+        Memory.estimate(o)
+    }
+    fn columns(&self, cx: &Context, o: &Options) -> Result<Vec<SourceColumn>> {
+        Memory.columns(cx, o)
+    }
+    fn scan(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        req: &Request,
+    ) -> Result<Rows> {
+        Memory.scan(cx, o, cols, req)
+    }
+    fn batches(&self, _: &Options) -> bool {
+        true
+    }
+    fn scan_columns(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        req: &Request,
+    ) -> Result<Option<Vec<Part>>> {
+        columnar_reads().lock().unwrap().push(req.clone());
+        // Memory's rows (its exact conditions applied), every column read.
+        let all = Request {
+            columns: req.columns.clone(),
+            conjuncts: Vec::new(),
+            limit: None,
+            order: Vec::new(),
+        };
+        let rows: Vec<Row> = Memory.scan(cx, o, cols, &all)?.collect::<Result<_>>()?;
+        let mut parts: Vec<Part> = Vec::new();
+        for chunk in rows.chunks(2) {
+            let mut vectors = Vec::new();
+            for (i, c) in cols.iter().enumerate() {
+                if c.ty == DataType::Date {
+                    vectors.push(Vector::Values(chunk.iter().map(|r| r[i].clone()).collect()));
+                    continue;
+                }
+                let mut b = VectorBuilder::new(c.ty, chunk.len());
+                for r in chunk {
+                    match &r[i] {
+                        Value::Null => b.push_null(),
+                        Value::Text(t) => b.push_text(t)?,
+                        v => b.push(v.clone()),
+                    }
+                }
+                vectors.push(b.finish());
+            }
+            let sel = select(&req.conjuncts, &vectors, Sel::All(chunk.len()));
+            let batch = Columns {
+                len: chunk.len(),
+                vectors,
+                sel,
+            };
+            parts.push(Box::new(std::iter::once(Ok(batch))));
+        }
+        Ok(Some(parts))
+    }
+}
+
 fn registry() -> Arc<Registry> {
     static R: OnceLock<Arc<Registry>> = OnceLock::new();
     R.get_or_init(|| {
         let mut r = Registry::builtin();
         r.add_connector(Arc::new(Memory)).unwrap();
+        r.add_connector(Arc::new(Columnar)).unwrap();
         Arc::new(r)
     })
     .clone()
@@ -750,4 +839,94 @@ fn a_join_sends_its_keys_to_the_foreign_side() {
         );
     });
     assert_eq!(requests[0].0.conjuncts.len(), 2, "{:?}", requests[0].0);
+}
+
+/// A connector that reads columns gives the rows one that reads rows
+/// does — on one thread and on several, its conditions sent or checked,
+/// joined with a local table (its keys sent) — through the vectorized
+/// executor.
+#[test]
+fn a_source_read_as_columns_reads_as_rows() {
+    let mut s = session();
+    setup(&mut s);
+    let many: Vec<String> = (1..=40)
+        .map(|i| {
+            format!(
+                "{i},{},{}",
+                if i % 5 == 0 {
+                    "~".into()
+                } else {
+                    format!("n{}", i % 6)
+                },
+                if i % 7 == 0 {
+                    "~".into()
+                } else {
+                    format!("2026-01-{:02}", 1 + i % 28)
+                }
+            )
+        })
+        .collect();
+    let many = many.join(";");
+    for (server, wrapper) in [("m2", "memory"), ("c2", "columnar")] {
+        s.execute(&format!(
+            "CREATE SERVER {server} FOREIGN DATA WRAPPER {wrapper} OPTIONS (columns 'id int, name text, d date', rows '{many}')"
+        ))
+        .unwrap();
+    }
+    s.execute("CREATE FOREIGN TABLE rm SERVER m2").unwrap();
+    s.execute("CREATE FOREIGN TABLE rc SERVER c2").unwrap();
+    s.execute("CREATE TABLE vip (name text)").unwrap();
+    s.execute("INSERT INTO vip VALUES ('n1'), ('n4')").unwrap();
+    let queries = [
+        "SELECT * FROM {t} ORDER BY id",
+        "SELECT count(*), sum(id), min(d), max(d), count(name) FROM {t}",
+        "SELECT name, count(*), min(id) FROM {t} GROUP BY name ORDER BY name",
+        "SELECT id FROM {t} WHERE name = 'n2' ORDER BY id",
+        "SELECT id FROM {t} WHERE name IN ('n1', 'n3') AND id > 10 ORDER BY id",
+        "SELECT id, d FROM {t} WHERE d >= '2026-01-20' ORDER BY id",
+        "SELECT count(*) FROM {t} WHERE name IS NULL",
+        "SELECT count(DISTINCT name) FROM {t}",
+        "SELECT v.name, count(*) FROM vip v JOIN {t} f ON v.name = f.name GROUP BY 1 ORDER BY 1",
+        "SELECT f.id FROM {t} f WHERE f.name IN (SELECT name FROM vip) ORDER BY 1",
+    ];
+    for workers in ["1", "4"] {
+        s.execute(&format!("SET parallel_workers = {workers}"))
+            .unwrap();
+        for q in queries {
+            let by_rows = rows(&mut s, &q.replace("{t}", "rm"));
+            columnar_reads().lock().unwrap().clear();
+            let by_columns = rows(&mut s, &q.replace("{t}", "rc"));
+            assert_eq!(by_columns, by_rows, "{q}, {workers} workers");
+            assert!(!by_rows.is_empty(), "{q}");
+            // (Rows that become rows on one thread, nothing checked
+            // here, gain nothing from batches: read as rows.)
+            if workers == "4" || (q.contains("count") && !q.contains("JOIN")) {
+                assert!(
+                    !columnar_reads().lock().unwrap().is_empty(),
+                    "{q}: not read as columns"
+                );
+            }
+        }
+    }
+    // The join's keys were sent to the columns' read too.
+    columnar_reads().lock().unwrap().clear();
+    rows(
+        &mut s,
+        "SELECT v.name, f.id FROM vip v JOIN rc f ON v.name = f.name",
+    );
+    let reads = columnar_reads().lock().unwrap().clone();
+    assert!(
+        reads.iter().any(|r| r.conjuncts
+            == vec![Conjunct::In {
+                column: 1,
+                values: vec![Value::Text("n1".into()), Value::Text("n4".into())],
+            }]),
+        "{reads:?}"
+    );
+    // Under a limit sent, the rows are read as rows.
+    columnar_reads().lock().unwrap().clear();
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM rc WHERE name = 'n1' LIMIT 2").len(),
+        2
+    );
 }

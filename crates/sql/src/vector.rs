@@ -1913,6 +1913,106 @@ enum Kind {
     Numeric,
 }
 
+impl Kind {
+    /// A column of type `ty`'s.
+    fn of(ty: DataType) -> Kind {
+        match ty {
+            DataType::SmallInt | DataType::Integer | DataType::BigInt => Kind::Int,
+            DataType::Float => Kind::Float,
+            DataType::Bool => Kind::Bool,
+            DataType::Text => Kind::Text,
+            DataType::Char => Kind::Char,
+            DataType::Date => Kind::Time(TimeKind::Date),
+            DataType::Time => Kind::Time(TimeKind::Time),
+            DataType::Timestamp => Kind::Time(TimeKind::Timestamp),
+            DataType::TimestampTz => Kind::Time(TimeKind::TimestampTz),
+            DataType::Enum(_) => Kind::Enum,
+            DataType::Numeric => Kind::Numeric,
+            _ => Kind::Values,
+        }
+    }
+}
+
+/// A vector of a column of one type built a value at a time — typed as a
+/// table scan's vectors are — for a connector's columns
+/// ([`crate::foreign::Columns`]).
+pub struct VectorBuilder {
+    builder: Builder,
+    kind: Kind,
+    ty: DataType,
+}
+
+impl VectorBuilder {
+    /// A builder for a column of type `ty`, room for `cap` values.
+    pub fn new(ty: DataType, cap: usize) -> Self {
+        let kind = match Kind::of(ty) {
+            // (An enum's labels are the catalog's: values.)
+            Kind::Enum => Kind::Values,
+            k => k,
+        };
+        VectorBuilder {
+            builder: Builder::new(kind, cap),
+            kind,
+            ty,
+        }
+    }
+
+    /// A value of the column's type (another kind of value makes the
+    /// vector values).
+    pub fn push(&mut self, v: Value) {
+        self.builder.push(v);
+    }
+
+    /// A `NULL`.
+    pub fn push_null(&mut self) {
+        self.builder.push_null();
+    }
+
+    /// `text` as a value of the column's type, as a cast from text makes
+    /// it (an integer's, a double's and a date's parsed without a value
+    /// made); its error, `22P02` and the like, if it is not one.
+    pub fn push_text(&mut self, text: &str) -> Result<()> {
+        match &mut self.builder {
+            Builder::Text(o, b, n) => Builder::push_text(o, b, n, text.as_bytes()),
+            Builder::Int(d, n) => {
+                d.push(crate::types::parse_int(text, self.ty)?);
+                n.push(false);
+            }
+            Builder::Float(d, n) => {
+                d.push(crate::types::parse_double(text)?);
+                n.push(false);
+            }
+            Builder::Time(TimeKind::Date, d, n) => {
+                d.push(i64::from(crate::datetime::parse_date(text)?));
+                n.push(false);
+            }
+            _ => {
+                let v = Value::Text(text.to_string()).cast(self.ty)?;
+                self.builder.push(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// The values pushed so far.
+    pub fn len(&self) -> usize {
+        self.builder.len()
+    }
+
+    /// Whether none was pushed.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The vector.
+    pub fn finish(self) -> Vector {
+        match self.builder.finish() {
+            Vector::Values(vals) if self.kind == Kind::Numeric => Vector::typed(vals),
+            v => v,
+        }
+    }
+}
+
 /// A vector being built.
 enum Builder {
     Skip,
@@ -2104,6 +2204,59 @@ impl Builder {
 /// A primary key range: from, to (`None`: the index's end).
 type KeyRange = (Vec<u8>, Option<Vec<u8>>, Option<usize>);
 
+/// A morsel of a parallel run: a table scan's key range, or a part of a
+/// foreign scan's read as columns ([`crate::foreign::Part`]), taken by
+/// the pipeline that reads it.
+#[derive(Clone)]
+pub(crate) enum Morsel {
+    /// A key range.
+    Keys(KeyRange),
+    /// A foreign scan's part.
+    Part(std::sync::Arc<std::sync::Mutex<Option<crate::foreign::Part>>>),
+}
+
+/// A foreign scan's parts read in turn, as batches.
+struct ForeignBatches {
+    parts: std::vec::IntoIter<crate::foreign::Part>,
+    current: Option<crate::foreign::Part>,
+}
+
+impl crate::storage::BatchSource for ForeignBatches {
+    fn next_batch(&mut self, max: usize) -> Result<Option<Batch>> {
+        // (A part's batches are as the connector cuts them: a Parquet
+        // row group's are one.)
+        let _ = max;
+        loop {
+            let Some(part) = &mut self.current else {
+                match self.parts.next() {
+                    Some(p) => self.current = Some(p),
+                    None => return Ok(None),
+                }
+                continue;
+            };
+            match part.next() {
+                None => self.current = None,
+                Some(Err(e)) => return Err(e),
+                Some(Ok(c)) if c.sel.is_empty() => {
+                    // (None kept: the statement's deadline still looked
+                    // at, a source's whole read perhaps dropped.)
+                    crate::budget::charge_work(c.len as u64)?;
+                }
+                Some(Ok(c)) => {
+                    // The rows the connector's conjuncts kept in play, as
+                    // a filter's are (not gathered: the steps above take a
+                    // selection).
+                    return Ok(Some(Batch {
+                        len: c.len,
+                        cols: c.vectors.into_iter().map(Rc::new).collect(),
+                        sel: c.sel,
+                    }));
+                }
+            }
+        }
+    }
+}
+
 /// The row storage's rows a batch at a time, decoded from their encoding
 /// straight into vectors ([`crate::storage::RowStorage::batches`]).
 pub struct RowBatches<'a> {
@@ -2155,20 +2308,7 @@ impl<'a> RowBatches<'a> {
                 if !wanted.is_none_or(|w| w.get(c).copied().unwrap_or(false)) {
                     return Kind::Skip;
                 }
-                match col.ty {
-                    DataType::SmallInt | DataType::Integer | DataType::BigInt => Kind::Int,
-                    DataType::Float => Kind::Float,
-                    DataType::Bool => Kind::Bool,
-                    DataType::Text => Kind::Text,
-                    DataType::Char => Kind::Char,
-                    DataType::Date => Kind::Time(TimeKind::Date),
-                    DataType::Time => Kind::Time(TimeKind::Time),
-                    DataType::Timestamp => Kind::Time(TimeKind::Timestamp),
-                    DataType::TimestampTz => Kind::Time(TimeKind::TimestampTz),
-                    DataType::Enum(_) => Kind::Enum,
-                    DataType::Numeric => Kind::Numeric,
-                    _ => Kind::Values,
-                }
+                Kind::of(col.ty)
             })
             .collect();
         Ok(Self {
@@ -2990,6 +3130,17 @@ fn chain<'p>(
             steps.push((Step::Lookup(Box::new(lookup)), plan));
             Some((scan, steps))
         }
+        // A foreign scan whose connector reads columns (PLAN.md §M24, gh
+        // #54); not under a limit (sent to the source, read as rows).
+        Plan::Foreign {
+            source,
+            filter,
+            limit: None,
+            ..
+        } if source.batches() => {
+            let steps = filter.iter().map(|f| (Step::Filter(f), plan)).collect();
+            Some((plan, steps))
+        }
         Plan::Scan { access, filter, .. } => {
             // (A backward scan is read row by row: `exec::scan_where`.)
             if access.secondary().is_some() || access.is_backward() {
@@ -3147,7 +3298,7 @@ impl<'a> Pipeline<'a> {
         ctx: &'a Ctx<'a>,
         outer: Option<&'a Env<'a>>,
         rows: bool,
-        range: Option<KeyRange>,
+        range: Option<Morsel>,
     ) -> Result<Option<Self>> {
         let max = crate::budget::batch_size();
         if max == 0 {
@@ -3180,90 +3331,127 @@ impl<'a> Pipeline<'a> {
         {
             return Ok(None);
         }
-        let Plan::Scan { table, access, .. } = scan else {
-            unreachable!("a chain ends in a scan")
-        };
         let cx = Cx { ctx, outer };
-        let dict = DictFilter::of(&steps);
-        let wanted = ctx.needed.get(&(scan as *const Plan as usize));
-        let late = match steps.first() {
-            // (A source that tests first has no dictionaries: a column
-            // table's does not test first, and the filter on dictionaries
-            // runs as before.)
-            Some((Step::Filter(p), _)) if ctx.profile.is_none() => {
-                Late::of(p, wanted, table.columns.len())
-            }
-            _ => None,
-        };
-        // Several ranges (`part IN (…)`, gh #42): read in turn.
-        let (range, more) = match range {
-            Some(r) => (Some(r), Vec::new()),
-            None => match crate::exec::key_ranges(table, access, &cx.env(&[]))? {
-                None => (None, Vec::new()),
-                Some((mut rs, _)) => {
-                    let more = rs.split_off(rs.len().min(1));
-                    (rs.pop(), more)
-                }
-            },
-        };
-        // The filters on the scan's own columns (those before the first
-        // step that changes its rows), for a store that runs them where
-        // the rows are kept (§M22 Q1).
-        let fragment = match &range {
-            Some((_, _, None)) if ctx.txn.takes_fragments() => {
-                let filters: Vec<&Expr> = steps
-                    .iter()
-                    .map_while(|(s, _)| match s {
-                        Step::Filter(p) => Some(Some(*p)),
-                        Step::Keys(_) => Some(None),
-                        Step::Project(_) | Step::Probe(_) | Step::Lookup(_) => None,
-                    })
-                    .flatten()
-                    .collect();
-                let keep = keep.as_ref().map(|k| (plan, k));
-                let keys = match steps.first() {
-                    Some((Step::Keys(keys), _)) => keys.as_slice(),
-                    _ => &[],
+        let (source, dict, late) = match scan {
+            Plan::Foreign { source, .. } => {
+                let parts = match range {
+                    Some(Morsel::Part(p)) => {
+                        let part = p.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        vec![part.ok_or_else(|| Error::internal("a part read twice"))?]
+                    }
+                    Some(Morsel::Keys(_)) => {
+                        return Err(Error::internal("a foreign scan given a key range"));
+                    }
+                    None => {
+                        let request = crate::exec::foreign_request(scan, ctx);
+                        let call = CallContext::new(ctx.txn, ctx.registry);
+                        match source.scan_columns(&call, &request)? {
+                            Some(parts) => parts,
+                            None => return Ok(None),
+                        }
+                    }
                 };
-                crate::fragment::of(table, wanted.map(Vec::as_slice), &filters, keys, keep, ctx)
+                let source: Box<dyn crate::storage::BatchSource + 'a> = Box::new(ForeignBatches {
+                    parts: parts.into_iter(),
+                    current: None,
+                });
+                (Some(source), None, None)
             }
-            _ => None,
-        };
-        let source = match range {
-            None => None,
-            Some((start, end, _)) => {
-                let storage = crate::storage::of(table)?;
-                let scan = crate::storage::Scan {
-                    txn: ctx.txn,
-                    table,
-                    start,
-                    end,
-                    wanted: wanted.map(Vec::as_slice),
-                    validated: ctx.validated,
-                    bounds: scan_bounds(&steps, ctx),
-                    dicts: dict.as_ref().map(DictFilter::columns).unwrap_or_default(),
-                    fragment,
+            Plan::Scan { table, access, .. } => {
+                let dict = DictFilter::of(&steps);
+                let wanted = ctx.needed.get(&(scan as *const Plan as usize));
+                let late = match steps.first() {
+                    // (A source that tests first has no dictionaries: a column
+                    // table's does not test first, and the filter on dictionaries
+                    // runs as before.)
+                    Some((Step::Filter(p), _)) if ctx.profile.is_none() => {
+                        Late::of(p, wanted, table.columns.len())
+                    }
+                    _ => None,
                 };
-                if more.is_empty() {
-                    Some(storage.batches(scan)?)
-                } else {
-                    let first = storage.batches(crate::storage::Scan {
-                        start: scan.start.clone(),
-                        end: scan.end.clone(),
-                        bounds: scan.bounds.clone(),
-                        dicts: scan.dicts.clone(),
-                        fragment: scan.fragment.clone(),
-                        ..scan
-                    })?;
-                    Some(Box::new(InTurn {
-                        storage,
-                        scan,
-                        current: first,
-                        more: more.into_iter(),
-                    })
-                        as Box<dyn crate::storage::BatchSource + 'a>)
-                }
+                // Several ranges (`part IN (…)`, gh #42): read in turn.
+                let (range, more) = match range {
+                    Some(Morsel::Keys(r)) => (Some(r), Vec::new()),
+                    Some(Morsel::Part(_)) => {
+                        return Err(Error::internal("a table scan given a part"));
+                    }
+                    None => match crate::exec::key_ranges(table, access, &cx.env(&[]))? {
+                        None => (None, Vec::new()),
+                        Some((mut rs, _)) => {
+                            let more = rs.split_off(rs.len().min(1));
+                            (rs.pop(), more)
+                        }
+                    },
+                };
+                // The filters on the scan's own columns (those before the first
+                // step that changes its rows), for a store that runs them where
+                // the rows are kept (§M22 Q1).
+                let fragment = match &range {
+                    Some((_, _, None)) if ctx.txn.takes_fragments() => {
+                        let filters: Vec<&Expr> = steps
+                            .iter()
+                            .map_while(|(s, _)| match s {
+                                Step::Filter(p) => Some(Some(*p)),
+                                Step::Keys(_) => Some(None),
+                                Step::Project(_) | Step::Probe(_) | Step::Lookup(_) => None,
+                            })
+                            .flatten()
+                            .collect();
+                        let keep = keep.as_ref().map(|k| (plan, k));
+                        let keys = match steps.first() {
+                            Some((Step::Keys(keys), _)) => keys.as_slice(),
+                            _ => &[],
+                        };
+                        crate::fragment::of(
+                            table,
+                            wanted.map(Vec::as_slice),
+                            &filters,
+                            keys,
+                            keep,
+                            ctx,
+                        )
+                    }
+                    _ => None,
+                };
+                let source = match range {
+                    None => None,
+                    Some((start, end, _)) => {
+                        let storage = crate::storage::of(table)?;
+                        let scan = crate::storage::Scan {
+                            txn: ctx.txn,
+                            table,
+                            start,
+                            end,
+                            wanted: wanted.map(Vec::as_slice),
+                            validated: ctx.validated,
+                            bounds: scan_bounds(&steps, ctx),
+                            dicts: dict.as_ref().map(DictFilter::columns).unwrap_or_default(),
+                            fragment,
+                        };
+                        if more.is_empty() {
+                            Some(storage.batches(scan)?)
+                        } else {
+                            let first = storage.batches(crate::storage::Scan {
+                                start: scan.start.clone(),
+                                end: scan.end.clone(),
+                                bounds: scan.bounds.clone(),
+                                dicts: scan.dicts.clone(),
+                                fragment: scan.fragment.clone(),
+                                ..scan
+                            })?;
+                            Some(Box::new(InTurn {
+                                storage,
+                                scan,
+                                current: first,
+                                more: more.into_iter(),
+                            })
+                                as Box<dyn crate::storage::BatchSource + 'a>)
+                        }
+                    }
+                };
+                (source, dict, late)
             }
+            _ => unreachable!("a chain ends in a scan"),
         };
         if let Some(p) = ctx.profile {
             let mut nodes: Vec<&Plan> = vec![scan];
@@ -4507,7 +4695,7 @@ fn one_key(table: &Table, access: &Access) -> bool {
 struct Morsels<'a> {
     shared: &'a dyn nucleus_kv::KvRead,
     ctx: &'a Ctx<'a>,
-    ranges: Vec<KeyRange>,
+    ranges: Vec<Morsel>,
     workers: usize,
     /// The join tables its pipelines probe, for the workers' contexts.
     tables: Shared,
@@ -4533,11 +4721,11 @@ impl<'a> Morsels<'a> {
         let Some((scan, steps)) = chain(input, Some(&ctx.join_tables.borrow())) else {
             return Ok(None);
         };
-        let Plan::Scan { table, access, .. } = scan else {
-            unreachable!("a chain ends in a scan")
-        };
         // One key, or several ranges (`part IN (…)`): read in turn.
-        if one_key(table, access) || matches!(access, Access::Key { any, .. } if !any.is_empty()) {
+        if let Plan::Scan { table, access, .. } = scan
+            && (one_key(table, access)
+                || matches!(access, Access::Key { any, .. } if !any.is_empty()))
+        {
             return Ok(None);
         }
         let mut all: Vec<&Expr> = exprs.to_vec();
@@ -4559,6 +4747,31 @@ impl<'a> Morsels<'a> {
         }
         let Some(shared) = ctx.txn.shared() else {
             return Ok(None);
+        };
+        // A foreign scan read as columns: its parts the morsels (a
+        // Parquet file's row groups, the files of a pattern).
+        if let Plan::Foreign { source, .. } = scan {
+            let request = crate::exec::foreign_request(scan, ctx);
+            let call = CallContext::new(ctx.txn, ctx.registry);
+            let Some(parts) = source.scan_columns(&call, &request)? else {
+                return Ok(None);
+            };
+            if parts.len() < 2 {
+                return Ok(None);
+            }
+            return Ok(Some(Morsels {
+                shared,
+                ctx,
+                ranges: parts
+                    .into_iter()
+                    .map(|p| Morsel::Part(std::sync::Arc::new(std::sync::Mutex::new(Some(p)))))
+                    .collect(),
+                workers,
+                tables: snapshot(&ctx.join_tables.borrow()),
+            }));
+        }
+        let Plan::Scan { table, access, .. } = scan else {
+            unreachable!("a chain ends in a scan")
         };
         let Some((start, end, _)) = crate::exec::key_range(table, access, &env(&[], ctx, outer))?
         else {
@@ -4596,7 +4809,7 @@ impl<'a> Morsels<'a> {
                 } else {
                     end.clone()
                 };
-                (bounds[i].clone(), to, None)
+                Morsel::Keys((bounds[i].clone(), to, None))
             })
             .collect();
         Ok(Some(Morsels {
@@ -4646,7 +4859,7 @@ impl<'a> Morsels<'a> {
         &self,
         which: std::ops::Range<usize>,
         stop: bool,
-        f: &(dyn Fn(&Ctx, KeyRange) -> Result<T> + Sync),
+        f: &(dyn Fn(&Ctx, Morsel) -> Result<T> + Sync),
     ) -> Vec<Option<Result<T>>> {
         let (ranges, first) = (&self.ranges, which.start);
         on_workers_kept(
@@ -4673,7 +4886,7 @@ impl<'a> Morsels<'a> {
     fn run_kept<S, T: Send, U: Send>(
         &self,
         init: &(dyn Fn() -> S + Sync),
-        f: &(dyn Fn(&Ctx, &mut S, usize, KeyRange) -> Result<T> + Sync),
+        f: &(dyn Fn(&Ctx, &mut S, usize, Morsel) -> Result<T> + Sync),
         end: &(dyn Fn(S) -> U + Sync),
     ) -> (Vec<Option<Result<T>>>, Vec<U>) {
         let ranges = &self.ranges;
@@ -5343,7 +5556,7 @@ fn morsel(
     group: &[Expr],
     aggs: &[Agg],
     ctx: &Ctx,
-    (m, range): (u32, KeyRange),
+    (m, range): (u32, Morsel),
     ordered: Option<&[usize]>,
     spend: Option<&Spend>,
 ) -> Result<Part> {
@@ -5449,7 +5662,7 @@ impl<'a> Kept<'a> {
         &mut self,
         input: &Plan,
         ctx: &Ctx,
-        (m, range): (u32, KeyRange),
+        (m, range): (u32, Morsel),
         spend: &Spend,
     ) -> Result<Option<Part>> {
         let Some(mut pipe) = Pipeline::new(input, input, ctx, None, false, Some(range))? else {
@@ -5756,7 +5969,7 @@ impl Iterator for ParallelBatches<'_> {
 fn morsel_batches(
     plan: &Plan,
     ctx: &Ctx,
-    range: KeyRange,
+    range: Morsel,
     held: MorselOut,
 ) -> Result<Option<(Vec<Dense>, Option<Error>)>> {
     let Some(mut pipe) = Pipeline::new(plan, plan, ctx, None, false, Some(range))? else {
@@ -5795,7 +6008,7 @@ fn morsel_batches(
 fn morsel_rows(
     plan: &Plan,
     ctx: &Ctx,
-    range: KeyRange,
+    range: Morsel,
     spare: usize,
     mut held: MorselOut,
 ) -> Result<Option<(Vec<Row>, Option<Error>)>> {

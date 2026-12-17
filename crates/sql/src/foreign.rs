@@ -58,6 +58,7 @@ use crate::ext::CallContext;
 use crate::privileges::{self, Kind};
 use crate::secrets::Revealed;
 use crate::types::{DataType, Row, Value};
+use crate::vector::{Sel, TimeKind, Vector};
 
 pub use crate::models::Options;
 
@@ -331,6 +332,28 @@ pub enum Location {
 /// Rows a connector returns.
 pub type Rows = Box<dyn Iterator<Item = Result<Row>> + Send>;
 
+/// Rows a connector returns as columns ([`Connector::scan_columns`]): a
+/// vector per column of the table — typed as the vectorized executor's
+/// scans make them (an integer type's `Int`, `double precision`'s `Float`,
+/// `text`'s `Text`, a date's or a time's `Time`, `numeric`'s `Dec` or
+/// values; any type as `Values`), a column not read a `NULL` constant —
+/// and the rows in play: those the request's exact conjuncts let through
+/// ([`select`] tests them).  Text is UTF-8 (a value made of other bytes
+/// is made with replacement characters).
+#[derive(Clone, Debug)]
+pub struct Columns {
+    /// Positions.
+    pub len: usize,
+    /// A vector per column, each of `len` positions (or a constant).
+    pub vectors: Vec<Vector>,
+    /// The rows in play.
+    pub sel: Sel,
+}
+
+/// A part of a read as columns: its batches, in order, read when asked
+/// for — perhaps on another thread than the one that asked for the parts.
+pub type Part = Box<dyn Iterator<Item = Result<Columns>> + Send>;
+
 /// What a connector is given when it reads.
 pub struct Context<'a> {
     call: &'a CallContext<'a>,
@@ -419,6 +442,31 @@ pub trait Connector: Send + Sync {
         columns: &[SourceColumn],
         request: &Request,
     ) -> Result<Rows>;
+
+    /// Whether it may read as columns ([`scan_columns`](Self::scan_columns)),
+    /// from the options alone: a statement over it is then planned for
+    /// the vectorized executor.  Default: no.
+    fn batches(&self, options: &Options) -> bool {
+        let _ = options;
+        false
+    }
+
+    /// Reads as columns, what [`scan`](Self::scan) reads as rows: parts,
+    /// each a run of the rows in order and independent of the others
+    /// (a Parquet file's row groups, a file of a pattern), so the
+    /// vectorized executor may read them on several threads; the rows of
+    /// all of them in order are `scan`'s.  `None`: not for this request
+    /// (it is then read by `scan`).  Asked only without a limit.
+    fn scan_columns(
+        &self,
+        cx: &Context,
+        options: &Options,
+        columns: &[SourceColumn],
+        request: &Request,
+    ) -> Result<Option<Vec<Part>>> {
+        let _ = (cx, options, columns, request);
+        Ok(None)
+    }
 
     /// The tables of a remote schema (`IMPORT FOREIGN SCHEMA`).
     fn tables(&self, cx: &Context, options: &Options, schema: &str) -> Result<Vec<RemoteTable>> {
@@ -1494,25 +1542,8 @@ impl Source {
     /// its locations, and the values' types (a connector's value of
     /// another type is cast, one that does not cast is an error).
     pub fn scan(&self, call: &CallContext, request: &Request) -> Result<Rows> {
-        let txn = call.txn();
-        let c = connector(&self.wrapper)?;
-        let who = access::current();
-        let o = match &self.server {
-            Some(name) => {
-                let s = existing_server(txn, name)?;
-                let m = mapping_for(txn, name, &who.user)?;
-                merged(&[
-                    &s.options,
-                    m.as_ref().map_or(&[][..], |m| &m.options[..]),
-                    &self.options,
-                ])
-            }
-            None => Options(self.options.clone()),
-        };
-        for l in c.locations(&o) {
-            allowed(txn, &l, who.superuser)?;
-        }
-        let cx = context(call, &o, who.superuser)?;
+        let (c, o, admin) = self.opened(call)?;
+        let cx = context(call, &o, admin)?;
         let rows = c.scan(&cx, &o, &self.columns, request)?;
         let types: Vec<DataType> = self.columns.iter().map(|c| c.ty).collect();
         let names = self.names();
@@ -1546,6 +1577,74 @@ impl Source {
             }
             Ok(row)
         })))
+    }
+
+    /// Whether its connector may read it as columns (no I/O).
+    pub fn batches(&self) -> bool {
+        connector(&self.wrapper).is_ok_and(|c| c.batches(&self.plan_options()))
+    }
+
+    /// [`scan`](Self::scan) as columns ([`Connector::scan_columns`]): the
+    /// same checks, the vectors' types checked (another type's values
+    /// cast, as a row's are).  `None` when the connector reads it as rows
+    /// only (or under a limit).
+    pub fn scan_columns(&self, call: &CallContext, request: &Request) -> Result<Option<Vec<Part>>> {
+        if request.limit.is_some() {
+            return Ok(None);
+        }
+        let (c, o, admin) = self.opened(call)?;
+        let cx = context(call, &o, admin)?;
+        let Some(parts) = c.scan_columns(&cx, &o, &self.columns, request)? else {
+            return Ok(None);
+        };
+        let shared = std::sync::Arc::new(Columned {
+            source: self.name.clone(),
+            columns: self.columns.clone(),
+            key: request.conjuncts.is_empty().then(|| self.identity()),
+            rows: std::sync::atomic::AtomicU64::new(0),
+            left: std::sync::atomic::AtomicUsize::new(parts.len()),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        if parts.is_empty() {
+            shared.ended();
+        }
+        Ok(Some(
+            parts
+                .into_iter()
+                .map(|p| -> Part {
+                    Box::new(CheckedPart {
+                        part: p,
+                        shared: shared.clone(),
+                        done: false,
+                    })
+                })
+                .collect(),
+        ))
+    }
+
+    /// Its connector, the options a read takes (the server's, the current
+    /// user's mapping's, its own) with its locations checked, and whether
+    /// the user is an administrator.
+    fn opened(&self, call: &CallContext) -> Result<(Arc<dyn Connector>, Options, bool)> {
+        let txn = call.txn();
+        let c = connector(&self.wrapper)?;
+        let who = access::current();
+        let o = match &self.server {
+            Some(name) => {
+                let s = existing_server(txn, name)?;
+                let m = mapping_for(txn, name, &who.user)?;
+                merged(&[
+                    &s.options,
+                    m.as_ref().map_or(&[][..], |m| &m.options[..]),
+                    &self.options,
+                ])
+            }
+            None => Options(self.options.clone()),
+        };
+        for l in c.locations(&o) {
+            allowed(txn, &l, who.superuser)?;
+        }
+        Ok((c, o, who.superuser))
     }
 }
 
@@ -1582,6 +1681,260 @@ impl Iterator for Observed {
             }
         }
         r
+    }
+}
+
+/// What the parts of a read as columns share: its counts, for the next
+/// plans' estimates (as [`Observed`] counts a read as rows).
+struct Columned {
+    source: String,
+    columns: Vec<SourceColumn>,
+    /// The source's identity, for a whole read.
+    key: Option<String>,
+    rows: std::sync::atomic::AtomicU64,
+    /// Parts not ended yet.
+    left: std::sync::atomic::AtomicUsize,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl Columned {
+    /// Every part ended: the rows counted, unless one failed.
+    fn ended(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(k) = &self.key
+            && !self.failed.load(Relaxed)
+        {
+            let mut o = observed().lock().unwrap_or_else(|e| e.into_inner());
+            if o.len() > 10_000 {
+                o.clear();
+            }
+            o.insert(k.clone(), self.rows.load(Relaxed));
+        }
+    }
+
+    /// `c` checked: a vector a column, each of its column's type (another
+    /// type's values cast, the rows in play only, as a read as rows casts
+    /// the rows it returns).
+    fn checked(&self, mut c: Columns) -> Result<Columns> {
+        let width = self.columns.len();
+        if c.vectors.len() != width {
+            return Err(Error::internal(format!(
+                "the source of {} returned a batch of {} columns, not {width}",
+                self.source,
+                c.vectors.len()
+            )));
+        }
+        if let Sel::Rows(r) = &c.sel
+            && r.last().is_some_and(|&i| i as usize >= c.len)
+        {
+            return Err(Error::internal(format!(
+                "the source of {} selected rows past its batch",
+                self.source
+            )));
+        }
+        for (i, v) in c.vectors.iter_mut().enumerate() {
+            let ty = self.columns[i].ty;
+            match fits(v, ty, c.len) {
+                Some(true) => continue,
+                Some(false) => {}
+                None => {
+                    return Err(Error::internal(format!(
+                        "the source of {} returned a vector of another length",
+                        self.source
+                    )));
+                }
+            }
+            let mut values = vec![Value::Null; c.len];
+            for r in c.sel.iter() {
+                let x = v.value(r);
+                values[r] = if x.is_null() || x.data_type() == Some(ty) {
+                    x
+                } else {
+                    x.cast(ty).map_err(|e| {
+                        Error::invalid_text(format!(
+                            "column \"{}\" of {}: {}",
+                            self.columns[i].name, self.source, e.message
+                        ))
+                    })?
+                };
+            }
+            *v = Vector::typed(values);
+        }
+        Ok(c)
+    }
+}
+
+/// Whether `v` is a vector of `len` positions of type `ty`'s values as
+/// the vectorized executor takes them (`None`: of another length).
+fn fits(v: &Vector, ty: DataType, len: usize) -> Option<bool> {
+    let n = |nulls: &Option<Vec<bool>>| nulls.as_ref().is_none_or(|n| n.len() == len);
+    let (size, right) = match v {
+        Vector::Const(x) => return Some(x.is_null() || x.data_type() == Some(ty)),
+        Vector::Int(d, nulls) => (
+            d.len() == len && n(nulls),
+            matches!(
+                ty,
+                DataType::SmallInt | DataType::Integer | DataType::BigInt
+            ),
+        ),
+        Vector::Float(d, nulls) => (d.len() == len && n(nulls), ty == DataType::Float),
+        Vector::Bool(d, nulls) => (d.len() == len && n(nulls), ty == DataType::Bool),
+        Vector::Text(o, b, nulls) | Vector::Char(o, b, nulls) => (
+            o.len() == len + 1
+                && n(nulls)
+                && o.windows(2).all(|w| w[0] <= w[1])
+                && o.last().is_some_and(|&e| e as usize <= b.len()),
+            ty == if matches!(v, Vector::Char(..)) {
+                DataType::Char
+            } else {
+                DataType::Text
+            },
+        ),
+        Vector::Time(k, d, nulls) => (
+            d.len() == len && n(nulls),
+            matches!(
+                (k, ty),
+                (TimeKind::Date, DataType::Date)
+                    | (TimeKind::Time, DataType::Time)
+                    | (TimeKind::Timestamp, DataType::Timestamp)
+                    | (TimeKind::TimestampTz, DataType::TimestampTz)
+            ),
+        ),
+        Vector::Dec(_, m, nulls) => (m.len() == len && n(nulls), ty == DataType::Numeric),
+        Vector::Values(vs) => (
+            vs.len() == len,
+            vs.iter().all(|x| x.is_null() || x.data_type() == Some(ty)),
+        ),
+        // (Only a store's scan hands dictionaries to the filter that asked.)
+        Vector::Dict(_, c, _) => (c.len() == len, false),
+    };
+    size.then_some(right)
+}
+
+/// A part of a read as columns, its batches checked and counted.
+struct CheckedPart {
+    part: Part,
+    shared: Arc<Columned>,
+    done: bool,
+}
+
+impl Iterator for CheckedPart {
+    type Item = Result<Columns>;
+
+    fn next(&mut self) -> Option<Result<Columns>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.done {
+            return None;
+        }
+        match self.part.next() {
+            Some(Ok(c)) => {
+                let c = self.shared.checked(c);
+                match &c {
+                    Ok(c) => {
+                        self.shared.rows.fetch_add(c.sel.len() as u64, Relaxed);
+                    }
+                    Err(_) => self.shared.failed.store(true, Relaxed),
+                }
+                Some(c)
+            }
+            Some(Err(e)) => {
+                self.shared.failed.store(true, Relaxed);
+                Some(Err(e))
+            }
+            None => {
+                self.done = true;
+                if self.shared.left.fetch_sub(1, Relaxed) == 1 {
+                    self.shared.ended();
+                }
+                None
+            }
+        }
+    }
+}
+
+/// The rows of `sel` whose values in `vectors` (a vector a column) match
+/// every one of `conjuncts`: a connector's own test of the conjuncts it
+/// bid exact, a batch at a time (as [`matches`] tests a row).
+pub fn select(conjuncts: &[Conjunct], vectors: &[Vector], mut sel: Sel) -> Sel {
+    for c in conjuncts {
+        if sel.is_empty() {
+            break;
+        }
+        sel = selected(c, &vectors[c.column()], &sel);
+    }
+    sel
+}
+
+/// The rows of `sel` whose values in `v` match `c`.
+fn selected(c: &Conjunct, v: &Vector, sel: &Sel) -> Sel {
+    fn keep(sel: &Sel, mut f: impl FnMut(usize) -> bool) -> Sel {
+        Sel::Rows(sel.iter().filter(|&i| f(i)).map(|i| i as u32).collect())
+    }
+    let nulls = v.nulls();
+    let null = |i: usize| nulls.is_some_and(|n| n[i]);
+    match (c, v) {
+        (Conjunct::IsNull { negated, .. }, _) => keep(sel, |i| v.is_null(i) != *negated),
+        (
+            Conjunct::Compare {
+                op,
+                value: Value::Int(x),
+                ..
+            },
+            Vector::Int(d, _),
+        ) => keep(sel, |i| !null(i) && op.holds(d[i].cmp(x))),
+        (
+            Conjunct::Compare {
+                op,
+                value: Value::Float(x),
+                ..
+            },
+            Vector::Float(d, _),
+        ) => keep(sel, |i| {
+            !null(i) && op.holds(crate::types::total_cmp(d[i], *x))
+        }),
+        (
+            Conjunct::Compare {
+                op,
+                value: Value::Text(x),
+                ..
+            },
+            Vector::Text(o, b, _),
+        ) => keep(sel, |i| {
+            !null(i) && op.holds(b[o[i] as usize..o[i + 1] as usize].cmp(x.as_bytes()))
+        }),
+        (Conjunct::Compare { op, value, .. }, Vector::Time(k, d, _))
+            if TimeKind::of(value).is_some_and(|(kv, _)| kv == *k) =>
+        {
+            let x = TimeKind::of(value).map_or(0, |(_, x)| x);
+            keep(sel, |i| !null(i) && op.holds(d[i].cmp(&x)))
+        }
+        (Conjunct::In { values, .. }, Vector::Int(d, _))
+            if values.iter().all(|x| matches!(x, Value::Int(_))) =>
+        {
+            let set: std::collections::HashSet<i64> = values
+                .iter()
+                .filter_map(|x| match x {
+                    Value::Int(i) => Some(*i),
+                    _ => None,
+                })
+                .collect();
+            keep(sel, |i| !null(i) && set.contains(&d[i]))
+        }
+        (Conjunct::In { values, .. }, Vector::Text(o, b, _))
+            if values.iter().all(|x| matches!(x, Value::Text(_))) =>
+        {
+            let set: std::collections::HashSet<&[u8]> = values
+                .iter()
+                .filter_map(|x| match x {
+                    Value::Text(s) => Some(s.as_bytes()),
+                    _ => None,
+                })
+                .collect();
+            keep(sel, |i| {
+                !null(i) && set.contains(&b[o[i] as usize..o[i + 1] as usize])
+            })
+        }
+        _ => keep(sel, |i| holds(c, &v.value(i))),
     }
 }
 
@@ -1684,7 +2037,11 @@ pub(crate) fn conjunct(e: &crate::expr::Expr, columns: &[SourceColumn]) -> Optio
 /// Whether a value matches a conjunct (a connector's own check, after
 /// the values are read: `Support::Exact` by filtering).
 pub fn matches(c: &Conjunct, row: &[Value]) -> bool {
-    let v = &row[c.column()];
+    holds(c, &row[c.column()])
+}
+
+/// Whether a value of the conjunct's column matches it.
+fn holds(c: &Conjunct, v: &Value) -> bool {
     match c {
         Conjunct::IsNull { negated, .. } => matches!(v, Value::Null) != *negated,
         _ if matches!(v, Value::Null) => false,

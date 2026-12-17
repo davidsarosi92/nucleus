@@ -1241,6 +1241,22 @@ impl GroupAccumulator for Grouped {
                         }
                     }
                 }
+                // Dates and times by their integers (a foreign Parquet
+                // file's, a scan's: gh #54).
+                Some(Vector::Time(k, v, _)) if matches!(func, Min | Max) => {
+                    for (r, g) in pairs() {
+                        let x = v[r];
+                        match crate::vector::TimeKind::of(&vals[g]) {
+                            Some((kc, cur)) if kc == *k => {
+                                if (min && x < cur) || (!min && x > cur) {
+                                    vals[g] = k.value(x);
+                                }
+                            }
+                            _ if vals[g].is_null() => vals[g] = k.value(x),
+                            _ => fold(func, &mut vals[g], k.value(x))?,
+                        }
+                    }
+                }
                 Some(Vector::Values(v)) => {
                     for (r, g) in pairs() {
                         fold(func, &mut vals[g], v[r].clone())?;
@@ -1342,6 +1358,22 @@ impl GroupAccumulator for Grouped {
                         }
                         _ => Value::Int(x),
                     };
+                }
+                return Ok(());
+            }
+            (Min | Max, States::Values(vals), Some(Vector::Time(k, v, n)))
+                if vals[g].is_null()
+                    || crate::vector::TimeKind::of(&vals[g]).is_some_and(|(kc, _)| kc == *k) =>
+            {
+                let max = func == Max;
+                if let Some(x) =
+                    crate::kernels::minmax_i64(&v[..len], n.as_ref().map(|n| &n[..len]), max)
+                {
+                    let keep = crate::vector::TimeKind::of(&vals[g])
+                        .is_some_and(|(_, cur)| (max && cur >= x) || (!max && cur <= x));
+                    if !keep {
+                        vals[g] = k.value(x);
+                    }
                 }
                 return Ok(());
             }

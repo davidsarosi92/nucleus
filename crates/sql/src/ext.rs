@@ -79,7 +79,7 @@ pub use crate::storage::{BatchSource, NewRow, RowIter, Scan as StorageScan, Tabl
 pub use crate::text::{Analyzer, Token};
 pub use crate::types::{DataType, Row, Value};
 /// The vectorized executor's columns, as batch capabilities see them.
-pub use crate::vector::{Batch, Sel, TimeKind, Vector};
+pub use crate::vector::{Batch, Mantissas, Sel, TimeKind, Vector, VectorBuilder};
 /// HMAC-SHA-256 (`nucleus-crypto`'s), for a module to sign a request.
 pub use nucleus_crypto::hmac_sha256;
 /// SHA-256 (`nucleus-crypto`'s), for a module to check what it fetched.
@@ -102,8 +102,8 @@ pub mod catalog {
 /// Federation's connector contract (PLAN.md §M24, [`crate::foreign`]).
 pub mod foreign {
     pub use crate::foreign::{
-        Conjunct, Connector, Context, Location, Op, Options, Order, OrderKey, Policy, RemoteTable,
-        Request, Rows, SourceColumn, Support, matches, may_match,
+        Columns, Conjunct, Connector, Context, Location, Op, Options, Order, OrderKey, Part,
+        Policy, RemoteTable, Request, Rows, SourceColumn, Support, matches, may_match, select,
     };
 }
 

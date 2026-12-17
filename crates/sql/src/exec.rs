@@ -73,6 +73,57 @@ fn row_free_evaluated(e: &Expr, ctx: &Ctx, outer: Option<&Env>) -> Option<Expr> 
     Some(e)
 }
 
+/// What a foreign scan `plan` (a [`Plan::Foreign`]) asks of its source:
+/// its sent conjuncts and a join's keys handed down (a bind join's, a
+/// dynamic filter), the columns read, its limit and order.
+pub(crate) fn foreign_request(plan: &Plan, ctx: &Ctx) -> crate::foreign::Request {
+    let Plan::Foreign {
+        pushed,
+        limit,
+        order,
+        ..
+    } = plan
+    else {
+        return crate::foreign::Request::default();
+    };
+    // A join's keys handed down (a bind join's, a dynamic filter).
+    let bound = ctx
+        .foreign_keys
+        .borrow()
+        .get(&(plan as *const Plan as usize))
+        .cloned()
+        .unwrap_or_default();
+    let pushed: Vec<crate::foreign::Conjunct> = pushed.iter().cloned().chain(bound).collect();
+    // Only the columns the plan reads (`prune`), and those the
+    // sent conjuncts test.
+    let columns = ctx
+        .needed
+        .get(&(plan as *const Plan as usize))
+        .map(|wanted| {
+            let mut cs: Vec<usize> = wanted
+                .iter()
+                .enumerate()
+                .filter(|(i, w)| {
+                    **w || pushed.iter().any(|c| c.column() == *i)
+                        || order.iter().any(|o| o.column() == *i)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            cs.dedup();
+            cs
+        });
+    crate::foreign::Request {
+        columns,
+        conjuncts: pushed,
+        limit: *limit,
+        order: if limit.is_some() {
+            order.clone()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
 /// Builds the iterator for `plan` (measured under `EXPLAIN ANALYZE`).
 pub fn build<'a>(plan: &'a Plan, ctx: &'a Ctx<'a>, outer: Option<&'a Env<'a>>) -> Result<Rows<'a>> {
     match ctx.profile {
@@ -88,7 +139,11 @@ fn build_node<'a>(
 ) -> Result<Rows<'a>> {
     // A batch at a time where it can be (PLAN.md §M14.20).
     match plan {
-        Plan::Scan { .. } | Plan::Filter { .. } | Plan::Secure { .. } | Plan::Project { .. } => {
+        Plan::Scan { .. }
+        | Plan::Filter { .. }
+        | Plan::Secure { .. }
+        | Plan::Project { .. }
+        | Plan::Foreign { .. } => {
             if let Some(rows) = crate::vector::rows(plan, ctx, outer)? {
                 return Ok(rows);
             }
@@ -466,51 +521,8 @@ fn build_node<'a>(
                 .into_iter()
                 .map(Ok),
         ),
-        Plan::Foreign {
-            source,
-            pushed,
-            filter,
-            limit,
-            order,
-            ..
-        } => {
-            // A join's keys handed down (a bind join's, a dynamic filter).
-            let bound = ctx
-                .foreign_keys
-                .borrow()
-                .get(&(plan as *const Plan as usize))
-                .cloned()
-                .unwrap_or_default();
-            let pushed: Vec<crate::foreign::Conjunct> =
-                pushed.iter().cloned().chain(bound).collect();
-            // Only the columns the plan reads (`prune`), and those the
-            // sent conjuncts test.
-            let columns = ctx
-                .needed
-                .get(&(plan as *const Plan as usize))
-                .map(|wanted| {
-                    let mut cs: Vec<usize> = wanted
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, w)| {
-                            **w || pushed.iter().any(|c| c.column() == *i)
-                                || order.iter().any(|o| o.column() == *i)
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    cs.dedup();
-                    cs
-                });
-            let request = crate::foreign::Request {
-                columns,
-                conjuncts: pushed,
-                limit: *limit,
-                order: if limit.is_some() {
-                    order.clone()
-                } else {
-                    Vec::new()
-                },
-            };
+        Plan::Foreign { source, filter, .. } => {
+            let request = foreign_request(plan, ctx);
             let rows = source.scan(&CallContext::new(ctx.txn, ctx.registry), &request)?;
             let rows = rows.map(|r| {
                 crate::budget::charge_scan()?;
