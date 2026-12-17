@@ -1,0 +1,4 @@
+id	bool_col	tinyint_col	smallint_col	int_col	bigint_col	float_col	double_col	date_string_col	string_col	timestamp_col
+# row group 0: 2
+6	t	0	0	0	0	r00000000	d0000000000000000	b30342f30312f3039	b30	P291859200000000
+7	f	1	1	1	10	r3f8ccccd	d4024333333333333	b30342f30312f3039	b31	P291859260000000

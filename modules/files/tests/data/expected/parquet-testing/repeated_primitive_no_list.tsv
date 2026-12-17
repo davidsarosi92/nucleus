@@ -1,0 +1,6 @@
+Int32_list	String_list	group_of_lists
+# row group 0: 4
+[0,1,2,3]	[s666f6f,s7a65726f,s6f6e65,s74776f]	SKIP
+[]	[s7468726565]	SKIP
+[4]	[s666f7572]	SKIP
+[5,6,7,8]	[s66697665,s736978,s736576656e,s6569676874]	SKIP

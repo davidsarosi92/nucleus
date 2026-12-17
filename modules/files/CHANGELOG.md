@@ -1,0 +1,15 @@
+# Changelog
+
+## Unreleased
+
+- A Parquet reader of nucleus's own, from the format's specification
+  (PLAN.md §M24): the footer's Thrift metadata read with one ranged read
+  from any `ByteSource` (a local file, memory, an HTTP or S3 object);
+  data pages v1 and v2, dictionary pages, every encoding but ALP; SNAPPY,
+  GZIP, LZ4_RAW and Hadoop's LZ4 by decompressors of the crate's own,
+  ZSTD by `ruzstd` (BROTLI and LZO refused as unsupported); logical and
+  legacy types mapped to SQL types (epochs moved to 2000-01-01); nested
+  columns assembled from their levels — lists of primitives as arrays,
+  the rest as JSON text; row-group statistics, the page index
+  (`read_rows` of only the pages needed) and split-block Bloom filters
+  (XXH64) for skipping.

@@ -76,6 +76,12 @@ the break tests' data: generated from the Unicode Character Database.
 Copyright (c) 1991-2024 Unicode, Inc.  Unicode License v3
 (https://www.unicode.org/license.txt).
 
+modules/files/tests/data/parquet-testing/ (its .parquet, .csv and .bin
+files) and modules/files/tests/data/expected/parquet-testing/: Apache
+Parquet's test files (https://github.com/apache/parquet-testing), and
+what pyarrow reads from them.  Copyright The Apache Software Foundation.
+Apache License 2.0.
+
 drivers/android/gradlew, gradlew.bat and gradle/wrapper/gradle-wrapper.jar:
 the Gradle wrapper (https://gradle.org).  Copyright (c) 2015-2021 the
 original authors.  Apache License 2.0.

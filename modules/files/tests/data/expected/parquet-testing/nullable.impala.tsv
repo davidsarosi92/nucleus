@@ -1,0 +1,9 @@
+id	int_array	int_array_Array	int_map	int_Map_Array	nested_struct
+# row group 0: 7
+1	[1,2,3]	SKIP	SKIP	SKIP	SKIP
+2	[N,1,2,N,3,N]	SKIP	SKIP	SKIP	SKIP
+3	[]	SKIP	SKIP	SKIP	SKIP
+4	N	SKIP	SKIP	SKIP	SKIP
+5	N	SKIP	SKIP	SKIP	SKIP
+6	N	SKIP	SKIP	SKIP	SKIP
+7	N	SKIP	SKIP	SKIP	SKIP

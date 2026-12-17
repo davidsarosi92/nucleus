@@ -43,6 +43,7 @@ nucleus-grpc = { version = "0.1.0", path = "modules/grpc" }
 nucleus-prometheus = { version = "0.1.0", path = "modules/prometheus" }
 nucleus-otlp = { version = "0.1.0", path = "modules/otlp" }
 nucleus-s3 = { version = "0.1.0", path = "modules/s3" }
+nucleus-files = { version = "0.1.0", path = "modules/files" }
 nucleus-aws = { version = "0.1.0", path = "modules/aws" }
 nucleus-aws-kms = { version = "0.1.0", path = "modules/aws-kms" }
 nucleus-vault-transit = { version = "0.1.0", path = "modules/vault-transit" }

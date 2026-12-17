@@ -71,6 +71,17 @@ SPDX-License-Identifier = "Unicode-3.0"
 
 [[annotations]]
 path = [
+    "modules/files/tests/data/parquet-testing/*.parquet",
+    "modules/files/tests/data/parquet-testing/*.csv",
+    "modules/files/tests/data/parquet-testing/*.bin",
+    "modules/files/tests/data/expected/parquet-testing/*.tsv",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "The Apache Software Foundation (Apache Parquet's parquet-testing)"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [
     "drivers/android/gradlew",
     "drivers/android/gradlew.bat",
     "drivers/android/gradle/wrapper/gradle-wrapper.jar",
