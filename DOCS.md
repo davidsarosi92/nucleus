@@ -44,7 +44,7 @@
 | `modules/tls` | `nucleus-tls` | TLS over rustls, for the front ends and the Rust client | §M14.25 ✅ |
 | `modules/oidc` | `nucleus-oidc` | OpenID Connect: logins by identity tokens | §M14.25 ✅ |
 | `modules/ldap` | `nucleus-ldap` | LDAP: passwords checked by a directory | §M14.25 ✅ |
-| `modules/http` | `nucleus-http` | just enough HTTP/1.1 over TLS for the modules that call out (oidc, embeddings) | §M14.22 |
+| `modules/http` | `nucleus-http` | just enough HTTP/1.1 over TLS for the modules that call out (oidc, embeddings); `HEAD`, byte ranges, streamed bodies, approved redirects and an address guard for file sources | §M14.22, §M24 |
 | `modules/embeddings` | `nucleus-embeddings` | embedding model providers: OpenAI-compatible endpoints, Cohere, Voyage (§8.23) | §M14.22 |
 | `modules/local-models` | `nucleus-local-models` | the `local` model provider: models run inside nucleus — WordPiece and Unigram tokenizers, BERT and XLM-RoBERTa encoders on `ext::kernels`, files from Hugging Face or a directory kept in the database (§8.23) | §M14.22 |
 | `modules/mcp` | `nucleus-mcp` | a Model Context Protocol server: AI models list, describe and query a database (§6.5) | §M14.10 |
@@ -53,7 +53,7 @@
 | `modules/otlp` | `nucleus-otlp` | OpenTelemetry: the metrics pushed to a collector over OTLP/HTTP (§8.38) | §M14.18 |
 | `modules/signals` | `nucleus-signals` | stop requests: `SIGTERM`, `SIGINT`, `SIGHUP` (Ctrl-C, Ctrl-Break, a console closing on Windows) handed to the server as a call, through the `ctrlc` crate — the core has no signal handling (§9) | issue #17 |
 | `modules/aws` | `nucleus-aws` | what the AWS modules share: Signature Version 4, credentials, region and endpoint from the AWS SDKs' variables | §M14.18, §M14.30 |
-| `modules/s3` | `nucleus-s3` | Backups in S3-compatible object storage (`s3://bucket/prefix`), AWS Signature Version 4 (§8.30) | §M14.18 |
+| `modules/s3` | `nucleus-s3` | Backups in S3-compatible object storage (`s3://bucket/prefix`), AWS Signature Version 4 (§8.30); ranged reads, `HEAD` and ListObjectsV2 pages for file sources | §M14.18, §M24 |
 | `modules/pkcs11` | `nucleus-pkcs11` | the keyring's root key in an HSM or any PKCS#11 token (`--root-kms 'pkcs11:token=<t>;object=<k>?module-path=<lib>&pin-source=<file>'`, RFC 7512): data keys encrypted in the token by an AES-256 key with AES-GCM, the purpose as additional authenticated data; through `cryptoki`; tests against SoftHSM2 | §M14.30 |
 | `modules/azure-kv` | `nucleus-azure-kv` | the keyring's root key in Azure Key Vault (`--root-kms azure-kv:<vault>/<key>`): data keys encrypted by the vault's RSA key (RSA-OAEP-256), the purpose bound inside; tokens from a service principal, workload identity or a managed identity; a stand-in Key Vault for tests (`mock`) | §M14.30 |
 | `modules/gcp-kms` | `nucleus-gcp-kms` | the keyring's root key in Google Cloud KMS (`--root-kms gcp-kms:projects/…/cryptoKeys/<k>`): data keys encrypted there, the purpose as additional authenticated data; tokens from application default credentials; a stand-in Cloud KMS for tests (`mock`) | §M14.30 |
@@ -8622,6 +8622,46 @@ variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 store, addressed by path), one `PUT` an object (no multipart: a part is
 about 16 MiB), retried three times on a network error or HTTP 500/503.
 A scheme no module serves: `0A000`.
+
+**Reading files over HTTP(S) and S3** (for §M24's file sources).
+`nucleus-http` reads a part of a file: `head` (`Content-Length`,
+`ETag`, `Last-Modified`, `Accept-Ranges`), `get_range` (`Range:
+bytes=a-b`, `a-` or `-n`, RFC 9110 §14; `If-Match` an `ETag`) — a `206`
+checked against its `Content-Range` and its body's length; a `200` from
+a server that ignores `Range` sliced here, read only as far as the
+slice ends (a suffix: to the end) and refused past the request's limit;
+`412` and `416` returned as they are (`416` with the whole's length); a
+`200` or `206` of another `ETag` than `If-Match`'s an error — and
+`open`, a body read as it comes (`std::io::Read`, `Stream::chunks`) by
+its length, its chunks or to the connection's end, within the limit.
+Every wait is bounded: resolving a name (on a thread of its own),
+connecting and each read by `timeout`, the whole exchange — redirects
+and the body's reading included — by `total`.  `Options` says how
+redirects and addresses are treated: at most `redirects` (5) followed —
+`https` to `http` refused, credentials (`Authorization`, `Cookie`)
+dropped at another origin, a `303` as a `GET` — each target first
+approved by the caller's hook (`approve`, given the `Url`), where a
+source re-checks its allow list; and an address guard, on by default
+(`public_only`): a host any of whose resolved addresses is not public
+(`is_public`: 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12,
+192.0.0/24, 192.168/16, 198.18/15, multicast and reserved; `::`, `::1`,
+fc00::/7, fe80::/10, fec0::/10, ff00::/8; IPv4 inside IPv6 —
+`::ffff:…`, `::a.b.c.d`, 64:ff9b::/96, 2002::/16 — judged as itself) is
+refused unless `allow` takes the address, at the first URL and at every
+redirect, and the connection goes to an address so checked, never
+resolved again (no rebinding between check and use).  Plain HTTP still
+only to a loopback or link-local address.  `send` keeps its old
+behaviour: no redirect followed, no guard (the metadata servers, local
+model servers).  `nucleus-s3` reads objects the same way:
+`get_range(key, start, len)` (a ranged `GET`, `Range` signed with the
+rest; past the end empty, no object `None`), `get_range_if` (an error
+once the object's `ETag` changed: a file never read half from one
+version), `head(key)` and `list_objects(prefix, continuation,
+max_keys)` (ListObjectsV2 without a delimiter: every object below the
+prefix with its `Key`, `Size`, `ETag`, `LastModified`, and the next
+page's token), keys relative to the `s3://bucket/prefix` it was opened
+at; no redirect followed (a signature is for one host) and no address
+guard (the endpoint is the administrator's).
 
 It is the store's entries less what is derived from them: every
 secondary index's (a B-tree's, HNSW's, a text or sparse index's —

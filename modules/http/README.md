@@ -27,4 +27,17 @@ assert_eq!(r.status, 200);
   whether trying again may help (no connection, a time-out, a cut
   response), `Response::retry_after` reads a `Retry-After` in seconds.
 
-Not here: connection reuse, redirects, proxies, compression, HTTP/2.
+- For file sources (nucleus §M24): `head` (size, `ETag`,
+  `Last-Modified`, `Accept-Ranges`); `get_range` (`bytes=a-b`, `a-`,
+  `-n`; `If-Match`; a `206` checked, a server that ignores `Range`
+  sliced here); `open`, a body read as it comes (`Read`, or
+  `Stream::chunks`), within the limit and the timeouts.
+- `Options` (for `send_with`, `open`, `head`, `get_range`): redirects
+  followed, at most 5 by default, each target approved by the caller's
+  hook; an address guard on by default — a host that resolves to a
+  loopback, private, link-local, shared or multicast address is refused
+  unless `allow` takes it, at every hop, and the connection goes to the
+  address checked.  `send` follows no redirect and has no guard, as
+  before.
+
+Not here: connection reuse, proxies, compression, HTTP/2.

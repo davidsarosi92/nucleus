@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- For file sources (nucleus PLAN.md §M24): `S3::get_range` (a ranged
+  `GET`, `Range` signed; a `206`, or a store that ignores `Range` sliced
+  by `nucleus-http`; past the end empty, no object `None`),
+  `S3::get_range_if` (`If-Match` an `ETag`: an error once the object
+  changed), `S3::head` (`Object`: size, `ETag`, `Last-Modified`) and
+  `S3::list_objects` (ListObjectsV2 without a delimiter, a `Page` of
+  objects with `Key`, `Size`, `ETag`, `LastModified` and the next
+  continuation token; `max-keys`).  Path-style (a custom endpoint:
+  MinIO, R2, …) and virtual-hosted (AWS) addressing as before.
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - Repositories of backups in S3-compatible object storage
