@@ -238,6 +238,17 @@ fn another_nucleus() {
         rows(&mut s, "SELECT id FROM orders ORDER BY id LIMIT 3"),
         vec![vec!["1"], vec!["2"], vec!["3"]]
     );
+    // A top-n sent whole (the same engine there): ORDER BY … LIMIT.
+    let q = "SELECT id, customer FROM orders ORDER BY customer DESC, total LIMIT 3 OFFSET 2";
+    let p = plan(&mut s, q);
+    assert!(
+        p.contains("Order Sent: customer DESC, total Limit Sent: 5"),
+        "{p}"
+    );
+    assert_eq!(
+        rows(&mut s, q),
+        vec![vec!["20", "c6"], vec!["27", "c6"], vec!["34", "c6"]]
+    );
     // Only some columns read: the others are not asked for.
     assert_eq!(
         rows(&mut s, "SELECT note FROM orders WHERE id = 7"),

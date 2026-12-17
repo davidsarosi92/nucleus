@@ -51,8 +51,8 @@ use std::time::Duration;
 
 use nucleus_client::{Batch, Client, Config, Tls, Type, Value as Remote};
 use nucleus_sql::ext::foreign::{
-    Conjunct, Connector, Context, Location, Options, RemoteTable, Request, Rows, SourceColumn,
-    Support,
+    Conjunct, Connector, Context, Location, Options, Order, OrderKey, RemoteTable, Request, Rows,
+    SourceColumn, Support,
 };
 use nucleus_sql::ext::{DataType, Error, Result, Row, Value};
 
@@ -286,6 +286,49 @@ fn sendable(cols: &[SourceColumn], c: &Conjunct) -> bool {
     }
 }
 
+/// Whether an ordering key sorts there as here: not an enum's (ordered by
+/// its labels' declaration here, by text there) nor a record's, and a
+/// distance's constant one that crosses.
+fn orderable(cols: &[SourceColumn], o: &Order) -> bool {
+    let Some(col) = cols.get(o.column()) else {
+        return false;
+    };
+    if matches!(col.ty, DataType::Enum(_) | DataType::Record) {
+        return false;
+    }
+    match &o.key {
+        OrderKey::Column(_) => true,
+        OrderKey::Distance { op, to, .. } => {
+            ["<->", "<=>", "<#>", "<+>"].contains(&op.as_str()) && to_remote(to).is_ok()
+        }
+    }
+}
+
+/// An ordering key as SQL, its constant appended to `params`.
+fn order_key(
+    o: &Order,
+    cols: &[SourceColumn],
+    remote: &[Option<DataType>],
+    params: &mut Vec<Remote>,
+) -> Result<String> {
+    let i = o.column();
+    let subject = subject(&cols[i], remote[i]);
+    let mut s = match &o.key {
+        OrderKey::Column(_) => subject,
+        OrderKey::Distance { op, to, .. } => {
+            params.push(to_remote(to)?);
+            format!("({subject} {op} ${})", params.len())
+        }
+    };
+    s.push_str(if o.desc { " DESC" } else { " ASC" });
+    s.push_str(if o.nulls_first {
+        " NULLS FIRST"
+    } else {
+        " NULLS LAST"
+    });
+    Ok(s)
+}
+
 /// A conjunct as SQL over the remote columns, its constants appended to
 /// `params`.
 fn condition(
@@ -398,6 +441,10 @@ impl Connector for Nucleus {
 
     fn locations(&self, o: &Options) -> Vec<Location> {
         url(o).map(Location::Url).into_iter().collect()
+    }
+
+    fn sorts(&self, _: &Options, cols: &[SourceColumn], order: &[Order]) -> bool {
+        order.iter().all(|o| orderable(cols, o))
     }
 
     fn bid(&self, _: &Options, cols: &[SourceColumn], c: &Conjunct) -> Support {
@@ -513,6 +560,7 @@ impl Connector for Nucleus {
             .iter()
             .filter(|c| !matches!(c, Conjunct::IsNull { .. }))
             .map(Conjunct::column)
+            .chain(req.order.iter().map(Order::column))
             .filter(|&i| !matches!(cols[i].ty, DataType::Enum(_)))
             .collect();
         tested.sort_unstable();
@@ -528,6 +576,15 @@ impl Connector for Nucleus {
         if !conds.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&conds.join(" AND "));
+        }
+        if !req.order.is_empty() {
+            let keys = req
+                .order
+                .iter()
+                .map(|o| order_key(o, cols, &types, &mut params))
+                .collect::<Result<Vec<_>>>()?;
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&keys.join(", "));
         }
         if let Some(l) = req.limit {
             sql.push_str(&format!(" LIMIT {l}"));
