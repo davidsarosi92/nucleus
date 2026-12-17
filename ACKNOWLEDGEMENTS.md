@@ -179,6 +179,7 @@ checked against.
 - **Snappy's format description (Google); LZ4's block format (Collet); DEFLATE and gzip (RFC 1951, RFC 1952, Deutsch); xxHash's XXH64 specification (Collet)** — decompressors and the Bloom filters' hash written fresh from them. `modules/files/src/codec`, `modules/files/src/hash.rs`. §M24.
 - **Putze, Sanders & Singler, cache- and hash-efficient blocked Bloom filters (by way of Parquet's split-block filters)** — the filter check. `modules/files/src/parquet/bloom.rs`. §M24.
 - **pyarrow (used as it is)** — the reference reader the reader's tests are checked against. `modules/files/tests/gen_expected.py`.
+- **Steampipe's key columns (its plugin documentation: required and optional key columns bound from a query's quals); RFC 8288 (Web Linking: `Link` and `rel="next"`); RFC 3986 (unreserved characters, relative references); GitHub's REST API documentation on pagination (cursor, offset and page styles)** — `http_json`: a paged JSON API's items as rows, its pages followed by `Link`, a cursor, offsets or page numbers, key columns bound from `=` and `IN` into the URL. Written fresh in `modules/files/src/connect/http_json.rs`. §M24 X10.
 
 ## Text search (§M14.21)
 
