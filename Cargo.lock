@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-aws-kms",
  "nucleus-azure-kv",
@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-crypto",
  "nucleus-kv",
@@ -820,11 +820,11 @@ dependencies = [
 
 [[package]]
 name = "nucleus-crypto"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "nucleus-dos-settings"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-kv",
  "nucleus-platform",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-embedded"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-embeddings",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-example"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
 ]
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-example-migrations"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
 ]
@@ -945,11 +945,11 @@ dependencies = [
 
 [[package]]
 name = "nucleus-kernels"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "nucleus-kv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.3",
  "proptest",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-raft"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-kernels",
  "nucleus-kv",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-range"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-kv",
  "nucleus-platform",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-crypto",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-sql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-crypto",
  "nucleus-kernels",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-crypto",
  "nucleus-kernels",
@@ -1169,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-testkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-sql",
 ]
@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-txn"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",
@@ -1222,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-wire"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "num-conv"

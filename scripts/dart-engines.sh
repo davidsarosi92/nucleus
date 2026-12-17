@@ -93,7 +93,12 @@ for t in "$@"; do
       cp "target/dart-desktop/$rt/release/libnucleus_embedded.so" "$out/$name.so" ;;
     windows-x64)
       cdylib x86_64-pc-windows-msvc
-      cp target/dart-desktop/x86_64-pc-windows-msvc/release/nucleus_embedded.dll "$out/$name.dll" ;;
+      cp target/dart-desktop/x86_64-pc-windows-msvc/release/nucleus_embedded.dll "$out/$name.dll"
+      # The C runtime linked in (.cargo/config.toml): an app needs no
+      # Visual C++ runtime beside it.
+      if LC_ALL=C grep -a -q -i -E "(vcruntime|msvcp)[0-9_]*\.dll" "$out/$name.dll"; then
+        echo "dart-engines.sh: $name.dll imports the Visual C++ runtime" >&2; exit 1
+      fi ;;
     *) echo "unknown target $t"; exit 2 ;;
   esac
   echo "$out/$name.* : $(wc -c <"$(ls "$out/$name".*)") bytes"

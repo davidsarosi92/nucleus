@@ -2249,7 +2249,12 @@ packages each run builds are kept two weeks as its artifacts
 **The Windows installer** (PLAN.md §M28 D5; `packaging/windows/nucleus.wxs`,
 built by `scripts/package.sh` where WiX v5 is installed — v5, MS-RL: v6
 and later carry FireGiant's Open Source Maintenance Fee):
-`nucleus-<v>-windows-x86_64.msi`, for the machine (UAC asked).  The
+`nucleus-<v>-windows-x86_64.msi`, for the machine (UAC asked).  Windows
+programs and the embedded library link the C runtime in (`+crt-static`,
+`.cargo/config.toml`), so nothing is installed beside them; packaging
+refuses one that imports the Visual C++ runtime's DLL, which a fresh
+Windows lacks (0.1.0's installer failed there: the service could not
+start — CI's runners have that runtime, so only this check sees it).  The
 programs go to `Program Files\nucleus\bin`, added to the system PATH, the
 notices beside them; the service is registered by `nucleus service
 install` itself, run by the installer as the machine (so its account,

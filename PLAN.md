@@ -21430,6 +21430,16 @@ module and driver versions work with which server.
   "a preview, not for production use".  The first production release
   stays at the plan's end.
 
+  *0.1.1 (2026-12-17):* the owner's test on a fresh Windows 10 (x64,
+  VirtualBox) found 0.1.0's `.msi` failing: the programs needed
+  VCRUNTIME140.dll, which a fresh Windows lacks and CI's runners have.
+  Windows builds now link the C runtime in (`.cargo/config.toml`; CI's
+  build job sets the flag beside `-D warnings`, which would replace
+  it), and `package.sh` and `dart-engines.sh` refuse a program or a
+  library importing that runtime.  Lesson: a clean machine sees what
+  every CI runner hides — the installers' tests check imports, not
+  only that the program runs.
+
   *apt and dnf repositories (2026-12-16):* `scripts/package-repos.sh`,
   on GitHub Pages of a repository of their own
   (`davidsarosi92/nucleus-packages`, chosen by the owner: the packages

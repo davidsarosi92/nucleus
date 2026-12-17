@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Windows programs and libraries carry the C runtime (`/MT`): nothing to
+# install beside them.  Built against the DLL one they need
+# VCRUNTIME140.dll, which a fresh Windows does not have — 0.1.0's
+# installer failed there (the service could not start) while CI's
+# runners, the Visual C++ runtime installed, passed.  The universal CRT
+# (api-ms-win-crt-*) is part of Windows 10 and later.  An environment's
+# RUSTFLAGS replaces these: CI's build job sets the same flag itself.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

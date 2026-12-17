@@ -688,7 +688,11 @@ jobs:
           - { os: ubuntu-latest,    target: i686-unknown-linux-musl,    test: true, apt: gcc-multilib, cc: gcc }
           - { os: macos-latest,     target: aarch64-apple-darwin,       test: true }
           - { os: macos-latest,     target: x86_64-apple-darwin,        test: false }
-          - { os: windows-latest,   target: x86_64-pc-windows-msvc,     test: true }
+          # The C runtime linked in (.cargo/config.toml, which this job's
+          # RUSTFLAGS would otherwise replace): what is released is tested.
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc,     test: true, rustflags: -D warnings -C target-feature=+crt-static }
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags || '-D warnings' }}
     steps:
       - uses: actions/checkout@v5
       - name: Install toolchain (from rust-toolchain.toml)

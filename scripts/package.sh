@@ -162,6 +162,15 @@ SPEC
     windows)    file="$name-windows-$arch.zip" ;;
   esac
   if [ "$kind" = windows ]; then
+    # Nothing to install beside the programs: the C runtime linked in
+    # (.cargo/config.toml), so no Visual C++ runtime DLL imported — a fresh
+    # Windows has none (0.1.0's installer failed there).
+    for f in "$stage/$name/bin/"*.exe; do
+      if LC_ALL=C grep -a -q -i -E "(vcruntime|msvcp)[0-9_]*\.dll" "$f"; then
+        echo "package.sh: $(basename "$f") imports the Visual C++ runtime (not linked in: RUSTFLAGS replacing .cargo/config.toml?)" >&2
+        exit 1
+      fi
+    done
     (cd "$stage" && powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$file'")
     mv "$stage/$file" "$out/"
     # The installer (PLAN.md §M28 D5), where WiX v5 is installed: the same
