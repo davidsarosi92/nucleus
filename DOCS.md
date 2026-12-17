@@ -2259,7 +2259,11 @@ refuses one that imports the Visual C++ runtime's DLL, which a fresh
 Windows lacks (0.1.0's installer failed there: the service could not
 start — CI's runners have that runtime, so only this check sees it).  The
 programs go to `Program Files\nucleus\bin`, added to the system PATH, the
-notices beside them; the service is registered by `nucleus service
+notices beside them; the Start menu gets a Nucleus folder (a command
+prompt where `nucleus` and `ncsql` answer, its version shown, and the
+uninstaller); Programs and Features, the dialogs and the Services list
+show it as Nucleus (the service, its folders and the programs keep their
+lower-case names); the service is registered by `nucleus service
 install` itself, run by the installer as the machine (so its account,
 its directory's ACLs, the first password and the port's conflicts are
 the service command's, below).  Its dialog: install the service or not,

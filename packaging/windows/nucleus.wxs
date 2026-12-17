@@ -11,7 +11,8 @@
       packaging/windows/nucleus.wxs -o nucleus-<version>-windows-x86_64.msi
 
   For the machine: the programs in Program Files\nucleus\bin, on the
-  system PATH; nucleus registered as the machine's service by
+  system PATH; a Start menu folder (Nucleus: a command prompt with the
+  programs, the uninstaller); nucleus registered as the machine's service by
   `nucleus service install` (§M14.35: its account, ACLs, the first
   password, the port's conflicts), started by default.  The dialog sets
   the address, the port, the data directory, the start mode and the
@@ -26,11 +27,14 @@
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="nucleus" Manufacturer="nucleus" Version="$(Version)"
+  <!-- Shown as "Nucleus" (Programs and Features, the dialogs, the Start
+       menu); the service, the folders and the programs keep their
+       lower-case names (an upgrade and `nucleus service` find them). -->
+  <Package Name="Nucleus" Manufacturer="Nucleus" Version="$(Version)"
            UpgradeCode="d00070c2-a47f-4935-954b-c30d5c30c847"
            Scope="perMachine" Compressed="yes" InstallerVersion="500">
-    <SummaryInformation Description="nucleus $(Version): the database server, its shell and tools" />
-    <MajorUpgrade DowngradeErrorMessage="A newer nucleus is installed already." />
+    <SummaryInformation Description="Nucleus $(Version): the database server, its shell and tools" />
+    <MajorUpgrade DowngradeErrorMessage="A newer Nucleus is installed already." />
     <MediaTemplate EmbedCab="yes" />
 
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/davidsarosi92/nucleus" />
@@ -67,6 +71,25 @@
         <File Id="NcsqlExe" Source="$(Stage)\bin\ncsql.exe" KeyPath="yes" />
       </Component>
     </ComponentGroup>
+    <!-- The Start menu: a command prompt where the programs answer (their
+         version shown), and the uninstaller. -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="MenuFolder" Name="Nucleus" />
+    </StandardDirectory>
+    <ComponentGroup Id="Menu" Directory="MenuFolder">
+      <Component Id="MenuShortcuts">
+        <Shortcut Id="PromptShortcut" Name="Nucleus command prompt"
+                  Description="A command prompt with nucleus and ncsql (nucleus sql -h 127.0.0.1:20035 -U admin)"
+                  Target="[System64Folder]cmd.exe"
+                  Arguments="/k &quot;&quot;[#NucleusExe]&quot; --version &amp;&amp; echo Try: nucleus sql -h 127.0.0.1:20035 -U admin   or: nucleus service status&quot;"
+                  WorkingDirectory="BINDIR" />
+        <Shortcut Id="UninstallShortcut" Name="Uninstall Nucleus"
+                  Description="Removes Nucleus's programs and service (its settings and data are kept)"
+                  Target="[System64Folder]msiexec.exe" Arguments="/x [ProductCode]" />
+        <RemoveFolder Id="RemoveMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKMU" Key="Software\Nucleus" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
     <ComponentGroup Id="Notices" Directory="INSTALLFOLDER">
       <Component><File Source="$(Stage)\LICENSE" /></Component>
       <Component><File Source="$(Stage)\COPYRIGHT" /></Component>
@@ -75,8 +98,9 @@
       <Component><File Source="$(Stage)\AUTHORS" /></Component>
       <Component><File Source="$(Stage)\README.md" /></Component>
     </ComponentGroup>
-    <Feature Id="Main" Title="nucleus">
+    <Feature Id="Main" Title="Nucleus">
       <ComponentGroupRef Id="Programs" />
+      <ComponentGroupRef Id="Menu" />
       <ComponentGroupRef Id="Notices" />
     </Feature>
 
@@ -130,8 +154,10 @@
 
     <!-- The dialogs: welcome, the service's settings (not at an upgrade),
          ready, progress, done. -->
-    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
-              Value="nucleus is installed. Unless you gave a password, the first administrator (admin) and its password are in %ProgramData%\nucleus\nucleus.initial-password, which only administrators can read. Connect with: nucleus sql -h 127.0.0.1:20035 -U admin (the port you chose, if you changed it). The service's status: nucleus service status" />
+    <!-- (Set as the dialogs start: the folder's path filled in — a
+         property's text is shown as it is, not formatted.) -->
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Sequence="ui" Before="CostInitialize"
+                 Value="Nucleus is installed. Unless you gave a password, the first administrator (admin) and its password are in [CommonAppDataFolder]nucleus\nucleus.initial-password, which only administrators can read. Connect with: nucleus sql -h 127.0.0.1:20035 -U admin (the port you chose, if you changed it), or from the Start menu's Nucleus command prompt. The service's status: nucleus service status" />
     <UI Id="NucleusUI">
       <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
       <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
@@ -147,33 +173,35 @@
       <DialogRef Id="ResumeDlg" />
       <DialogRef Id="UserExit" />
 
-      <Dialog Id="ServiceDlg" Width="370" Height="270" Title="nucleus setup">
+      <!-- A grid: labels at X 20 (120 wide), fields at X 145, each field's
+           hint on its own line under it; rows 32 units apart. -->
+      <Dialog Id="ServiceDlg" Width="370" Height="270" Title="Nucleus setup">
         <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
         <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}The service" />
-        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="nucleus runs as this machine's service, under its own account." />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Nucleus runs as this machine's service, under its own account." />
 
-        <Control Id="ServiceCheck" Type="CheckBox" X="20" Y="52" Width="330" Height="15" Property="SERVICE" CheckBoxValue="1" Text="Install nucleus as this machine's service" />
+        <Control Id="ServiceCheck" Type="CheckBox" X="20" Y="50" Width="330" Height="14" Property="SERVICE" CheckBoxValue="1" Text="Install Nucleus as this machine's service" />
 
-        <Control Id="AddressLabel" Type="Text" X="20" Y="74" Width="120" Height="12" Text="Listen on address:" />
-        <Control Id="Address" Type="Edit" X="145" Y="72" Width="110" Height="16" Property="ADDRESS" Text="{64}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
-        <Control Id="AddressHint" Type="Text" X="260" Y="74" Width="100" Height="24" Text="0.0.0.0: every network" />
+        <Control Id="AddressLabel" Type="Text" X="20" Y="72" Width="120" Height="10" NoPrefix="yes" Text="Listen on address:" />
+        <Control Id="Address" Type="Edit" X="145" Y="70" Width="110" Height="14" Property="ADDRESS" Text="{64}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+        <Control Id="AddressHint" Type="Text" X="145" Y="86" Width="215" Height="10" NoPrefix="yes" Text="0.0.0.0: every network; 127.0.0.1: this machine only" />
 
-        <Control Id="PortLabel" Type="Text" X="20" Y="96" Width="120" Height="12" Text="Port:" />
-        <Control Id="Port" Type="Edit" X="145" Y="94" Width="50" Height="16" Property="PORT" Text="{5}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
-        <Control Id="PortHint" Type="Text" X="200" Y="96" Width="160" Height="24" Text="20035 taken: the next free one is used" />
+        <Control Id="PortLabel" Type="Text" X="20" Y="104" Width="120" Height="10" NoPrefix="yes" Text="Port:" />
+        <Control Id="Port" Type="Edit" X="145" Y="102" Width="50" Height="14" Property="PORT" Text="{5}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+        <Control Id="PortHint" Type="Text" X="145" Y="118" Width="215" Height="10" NoPrefix="yes" Text="20035 taken: the next free one is used" />
 
-        <Control Id="DirLabel" Type="Text" X="20" Y="118" Width="120" Height="12" Text="Data directory (optional):" />
-        <Control Id="Dir" Type="Edit" X="145" Y="116" Width="210" Height="16" Property="DATADIR" Text="{240}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
-        <Control Id="DirHint" Type="Text" X="145" Y="133" Width="210" Height="12" Text="Empty: %ProgramData%\nucleus\nucleus" />
+        <Control Id="DirLabel" Type="Text" X="20" Y="136" Width="120" Height="10" NoPrefix="yes" Text="Data directory (optional):" />
+        <Control Id="Dir" Type="Edit" X="145" Y="134" Width="210" Height="14" Property="DATADIR" Text="{240}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+        <Control Id="DirHint" Type="Text" X="145" Y="150" Width="215" Height="10" NoPrefix="yes" Text="Empty: [CommonAppDataFolder]nucleus\nucleus" />
 
-        <Control Id="StartLabel" Type="Text" X="20" Y="152" Width="120" Height="12" Text="Start:" />
-        <Control Id="Start" Type="RadioButtonGroup" X="145" Y="150" Width="210" Height="16" Property="STARTMODE" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+        <Control Id="StartLabel" Type="Text" X="20" Y="168" Width="120" Height="10" NoPrefix="yes" Text="Start:" />
+        <Control Id="Start" Type="RadioButtonGroup" X="145" Y="166" Width="215" Height="14" Property="STARTMODE" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
 
-        <Control Id="PasswordLabel" Type="Text" X="20" Y="176" Width="120" Height="12" Text="admin's password (optional):" />
-        <Control Id="Password" Type="Edit" X="145" Y="174" Width="140" Height="16" Property="ADMINPASSWORD" Password="yes" Text="{128}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
-        <Control Id="PasswordHint" Type="Text" X="145" Y="192" Width="215" Height="36" Text="Empty: a random one, written where only administrators read it. No double quote, no backslash at its end. A database set up before keeps its own." />
+        <Control Id="PasswordLabel" Type="Text" X="20" Y="190" Width="120" Height="10" NoPrefix="yes" Text="Password of admin (optional):" />
+        <Control Id="Password" Type="Edit" X="145" Y="188" Width="140" Height="14" Property="ADMINPASSWORD" Password="yes" Text="{128}" DisableCondition="SERVICE &lt;&gt; &quot;1&quot;" EnableCondition="SERVICE = &quot;1&quot;" />
+        <Control Id="PasswordHint" Type="Text" X="145" Y="204" Width="215" Height="20" NoPrefix="yes" Text="Empty: a random one, readable by administrators only. No double quote; no backslash at its end." />
 
         <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)" />
         <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" />
@@ -183,9 +211,9 @@
       </Dialog>
 
       <RadioButtonGroup Property="STARTMODE">
-        <RadioButton Value="auto" X="0" Y="0" Width="70" Height="16" Text="At boot" />
-        <RadioButton Value="manual" X="70" Y="0" Width="70" Height="16" Text="When asked" />
-        <RadioButton Value="disabled" X="140" Y="0" Width="70" Height="16" Text="Disabled" />
+        <RadioButton Value="auto" X="0" Y="0" Width="65" Height="14" Text="At boot" />
+        <RadioButton Value="manual" X="70" Y="0" Width="70" Height="14" Text="When asked" />
+        <RadioButton Value="disabled" X="145" Y="0" Width="65" Height="14" Text="Disabled" />
       </RadioButtonGroup>
 
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
@@ -206,7 +234,7 @@
       <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
 
-      <Dialog Id="PasswordEndDlg" Width="260" Height="85" Title="nucleus setup" NoMinimize="yes">
+      <Dialog Id="PasswordEndDlg" Width="260" Height="85" Title="Nucleus setup" NoMinimize="yes">
         <Control Id="Text" Type="Text" X="15" Y="15" Width="230" Height="35" Text="The password cannot end with a backslash (\). Please change it." />
         <Control Id="Ok" Type="PushButton" X="102" Y="57" Width="56" Height="17" Default="yes" Cancel="yes" Text="OK">
           <Publish Event="EndDialog" Value="Return" />

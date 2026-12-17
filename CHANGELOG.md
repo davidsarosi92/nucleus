@@ -10,6 +10,21 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-17 (preview)
+
+- Federation (PLAN.md §M24): servers, user mappings and foreign tables;
+  files read by name (`FROM 'data/*.parquet'`, `read_csv(…)`) — CSV,
+  NDJSON, JSON and Parquet, local, over HTTP(S) and from S3 — PostgreSQL
+  tables (pgvector's nearest rows among what is sent), another nucleus's
+  tables and paged HTTP JSON APIs as tables; conditions, limits and
+  top-n sent where the source decides them as nucleus does, a join's
+  keys sent to a foreign side; sources as MCP resources.  New modules:
+  `nucleus-files`, `nucleus-pg-fdw`, `nucleus-ncp-fdw`.
+- Windows: the installer, Programs and Features and the Services list
+  show Nucleus; a Start menu folder (a command prompt with the programs,
+  the uninstaller); the settings dialog laid out on a grid, its paths
+  shown filled in (they showed `%ProgramData%`).
+
 ## 0.1.1 — 2026-12-17 (preview)
 
 - Windows: the programs and the embedded library carry the C runtime

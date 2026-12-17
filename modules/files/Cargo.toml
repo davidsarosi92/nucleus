@@ -14,7 +14,7 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LIC
 extension-api = 1
 
 [dependencies]
-nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
+nucleus-sql = { version = "0.2.0", path = "../../crates/sql" }
 # Files over HTTP(S) (ranges, the address guard) and S3.
 nucleus-http = { version = "0.1.0", path = "../http" }
 nucleus-s3 = { version = "0.1.0", path = "../s3" }
@@ -24,8 +24,8 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # A nucleus session reading through the connectors.
-nucleus-kv = { version = "0.1.0", path = "../../crates/kv" }
-nucleus-platform = { version = "0.1.0", path = "../../crates/platform" }
+nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
+nucleus-platform = { version = "0.2.0", path = "../../crates/platform" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -17,14 +17,14 @@ extension-api = 1
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
 nucleus-http-serve = { version = "0.1.0", path = "../http-serve" }
-nucleus-kv = { version = "0.1.0", path = "../../crates/kv" }
-nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
-nucleus-server = { version = "0.1.0", path = "../../crates/server" }
+nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
+nucleus-sql = { version = "0.2.0", path = "../../crates/sql" }
+nucleus-server = { version = "0.2.0", path = "../../crates/server" }
 # The page's requests and replies.
 serde_json = "1"
 
 [dev-dependencies]
-nucleus-platform = { version = "0.1.0", path = "../../crates/platform" }
+nucleus-platform = { version = "0.2.0", path = "../../crates/platform" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -1262,9 +1262,14 @@ mod sys {
     pub fn register(l: &Layout, bin: &Path, start: Start) -> Result<(), String> {
         nucleus_service::install(&nucleus_service::Definition {
             name: l.service.clone(),
-            display_name: format!("nucleus ({})", l.service),
+            // "Nucleus" in the Services list; a second instance by its name.
+            display_name: if l.service == "nucleus" {
+                "Nucleus".to_string()
+            } else {
+                format!("Nucleus ({})", l.service)
+            },
             description: format!(
-                "The nucleus database server; its settings in {}",
+                "The Nucleus database server; its settings in {}",
                 l.config.display()
             ),
             executable: bin.to_path_buf(),

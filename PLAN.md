@@ -21179,7 +21179,21 @@ and papers read, no other project's source.
     tables in `list_tables` and `describe_table`.
   - **X12 — closing.**  DOCS, measurements (Parquet and CSV scans
     against DuckDB's; a PostgreSQL table read and a pushed-down join
-    against postgres_fdw's), the similarity scan, credits.
+    against postgres_fdw's), the similarity scan, credits.  ✅ (2026-12-17)
+    DOCS §8.53 (the connectors, what is sent, access), the module
+    READMEs and CHANGELOGs; measured (docs/benchmarks.md,
+    "Federation"): selective Parquet reads in DuckDB's time (row groups
+    skipped), whole scans 35× its time and CSV 5× (rows one at a time
+    into the row executor: #54, batches into the vectorized executor
+    next), a PostgreSQL table read 1.4× postgres_fdw's time, a join
+    with 10 local keys 27× faster than postgres_fdw's (a bind join).
+    Measuring found a bug: a table named without its schema looked up
+    in pg_catalog (fixed, 99752c3b).  The similarity scan of 2026-12-17
+    against the 28 projects (arrow-rs's parquet, rust-postgres,
+    DuckDB, PostgreSQL among them): one match in the new code, a LEB128
+    varint loop of 21 identical tokens (thrift.rs, against surrealdb) —
+    the format's own shape; no comment matches.  Credits in
+    ACKNOWLEDGEMENTS.md.
 
 **Later (§M24.5, recorded, not in this milestone).**  PostgreSQL's
 logical replication as a live local copy with a freshness contract;

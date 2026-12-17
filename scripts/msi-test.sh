@@ -82,6 +82,12 @@ system_path | grep -qi 'nucleus\\bin' || { echo "msi-test: not on the system PAT
 for f in LICENSE COPYRIGHT THIRD_PARTY.md THIRD_PARTY_CRATES.md; do
   [ -f "$pf/nucleus/$f" ] || { echo "msi-test: $f not installed" >&2; exit 1; }
 done
+menu="$pd/Microsoft/Windows/Start Menu/Programs/Nucleus"
+for f in "Nucleus command prompt.lnk" "Uninstall Nucleus.lnk"; do
+  [ -f "$menu/$f" ] || { echo "msi-test: no Start menu entry $f" >&2; ls "$menu" >&2 || true; exit 1; }
+done
+ps '(Get-Service nucleus).DisplayName' | grep -qx Nucleus ||
+  { echo "msi-test: the service is not shown as Nucleus" >&2; ps '(Get-Service nucleus).DisplayName' >&2; exit 1; }
 
 echo "== 2. the next version over it"
 query 20035 "$pw" "CREATE TABLE kept (x INT)" ""
@@ -98,8 +104,8 @@ wix build -arch x64 -pdbtype none -ext WixToolset.UI.wixext -ext WixToolset.Util
 msiexec_ upgrade /i "$(cygpath -w "$work/next.msi")"
 "$bin" service status
 query 20035 "$pw" "SELECT x FROM kept" 42
-[ "$(ps '(Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq nucleus | Measure-Object).Count')" = 1 ] ||
-  { echo "msi-test: not one nucleus in Programs and Features after the upgrade" >&2; exit 1; }
+[ "$(ps '(Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -ceq Nucleus | Measure-Object).Count')" = 1 ] ||
+  { echo "msi-test: not one Nucleus in Programs and Features after the upgrade" >&2; exit 1; }
 
 echo "== 3. removed, the data kept"
 msiexec_ remove /x "$(cygpath -w "$work/next.msi")"
@@ -108,6 +114,7 @@ if sc.exe query nucleus >/dev/null 2>&1; then
 fi
 [ ! -e "$bin" ] || { echo "msi-test: the program is still there" >&2; exit 1; }
 if system_path | grep -qi 'nucleus\\bin'; then echo "msi-test: still on the system PATH" >&2; exit 1; fi
+[ ! -e "$menu" ] || { echo "msi-test: the Start menu folder is still there" >&2; exit 1; }
 [ -d "$pd/nucleus/nucleus/data" ] || { echo "msi-test: the data was removed" >&2; exit 1; }
 [ -f "$pd/nucleus/nucleus.conf" ] || { echo "msi-test: the settings were removed" >&2; exit 1; }
 

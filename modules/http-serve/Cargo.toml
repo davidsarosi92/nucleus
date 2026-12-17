@@ -15,7 +15,7 @@ extension-api = 1
 
 [dependencies]
 # SHA-1 and base64 for WebSocket's handshake.
-nucleus-crypto = { version = "0.1.0", path = "../../crates/crypto" }
+nucleus-crypto = { version = "0.2.0", path = "../../crates/crypto" }
 
 [lints.rust]
 unsafe_code = "forbid"
