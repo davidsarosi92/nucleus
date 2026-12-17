@@ -669,3 +669,85 @@ fn a_top_n_is_sent_when_the_connector_sorts() {
     let p = plan(&mut s, "SELECT name, id FROM ranked ORDER BY 2, 1 LIMIT 2");
     assert!(p.contains("Order Sent: id, name Limit Sent: 2"), "{p}");
 }
+
+#[test]
+fn a_join_sends_its_keys_to_the_foreign_side() {
+    let mut s = session();
+    setup(&mut s);
+    s.execute("CREATE TABLE vip (name text)").unwrap();
+    s.execute("INSERT INTO vip VALUES ('pear'), ('plum'), ('pear')")
+        .unwrap();
+    let want = vec![vec!["pear", "2"], vec!["plum", "3"]];
+    // A bind join: the local side read first, its keys sent.
+    for q in [
+        "SELECT v.name, f.id FROM vip v JOIN fruit f ON v.name = f.name GROUP BY 1, 2 ORDER BY 1",
+        // A dynamic filter: the foreign side probes, the local keys sent.
+        "SELECT f.name, f.id FROM fruit f JOIN vip v ON v.name = f.name GROUP BY 1, 2 ORDER BY 1",
+        "SELECT name, id FROM fruit WHERE name IN (SELECT name FROM vip) ORDER BY 1",
+    ] {
+        let requests = sent(|| assert_eq!(rows(&mut s, q), want, "{q}"));
+        assert_eq!(requests.len(), 1, "{q}");
+        assert_eq!(
+            requests[0].0.conjuncts,
+            vec![Conjunct::In {
+                column: 1,
+                values: vec![Value::Text("pear".into()), Value::Text("plum".into())],
+            }],
+            "{q}"
+        );
+    }
+    // A left join keeps every left row; its right side may be bound.
+    let requests = sent(|| {
+        assert_eq!(
+            rows(
+                &mut s,
+                "SELECT count(*) FROM vip v LEFT JOIN fruit f ON v.name = f.name"
+            ),
+            vec![vec!["3"]]
+        );
+    });
+    assert_eq!(requests[0].0.conjuncts.len(), 1);
+    // A left join that keeps the foreign rows: nothing bound.
+    let requests = sent(|| {
+        assert_eq!(
+            rows(
+                &mut s,
+                "SELECT count(*) FROM fruit f LEFT JOIN vip v ON v.name = f.name"
+            ),
+            vec![vec!["5"]]
+        );
+    });
+    assert!(requests[0].0.conjuncts.is_empty());
+    // No key on the local side: an empty IN, no row read.
+    s.execute("DELETE FROM vip").unwrap();
+    let requests = sent(|| {
+        assert_eq!(
+            rows(
+                &mut s,
+                "SELECT count(*) FROM vip v JOIN fruit f ON v.name = f.name"
+            ),
+            vec![vec!["0"]]
+        );
+    });
+    assert_eq!(
+        requests[0].0.conjuncts,
+        vec![Conjunct::In {
+            column: 1,
+            values: vec![]
+        }]
+    );
+    // More keys than a list takes: their range.
+    s.execute("CREATE TABLE many (id int)").unwrap();
+    s.execute("INSERT INTO many SELECT g FROM generate_series(2, 1502) g")
+        .unwrap();
+    let requests = sent(|| {
+        assert_eq!(
+            rows(
+                &mut s,
+                "SELECT count(*) FROM many m JOIN fruit f ON m.id = f.id"
+            ),
+            vec![vec!["3"]]
+        );
+    });
+    assert_eq!(requests[0].0.conjuncts.len(), 2, "{:?}", requests[0].0);
+}

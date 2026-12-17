@@ -11371,6 +11371,19 @@ pgvector's index is, `k` of them sent back.  Rankings of several sources
 fuse in SQL: each source's top-k numbered by `row_number()`, `UNION
 ALL`, then `sum(1.0 / (60 + rank))` by key (reciprocal rank fusion).
 
+A join sends its keys to a foreign side (`Exact` or `Inexact` bids for
+`IN` or a range; the join drops the rest anyway).  A *bind join*: a
+foreign right side of an inner, left, semi or anti join whose left side
+is local reads the left side first — while it has at most 100 000 rows —
+and sends its distinct keys with the right side's read.  A *dynamic
+filter*: a foreign left side of an inner or semi join gets the keys of
+the right side's table.  Up to 1000 distinct keys go as `IN (…)` (none:
+an empty `IN`, nothing read), more as their least and greatest value.
+Joins with a foreign side run a row at a time (the vectorized hash
+joins make their table before the other side is read).  A source's
+estimate is the row count its last whole read returned (this process),
+else its connector's guess.
+
 **Files** (`modules/files`, `connect`).  A location is a path
 (`file://` too), an `https://` URL (ranged reads; the ETag of its first
 answer held, so a file that changes mid-read is an error, not a mix) or

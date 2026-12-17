@@ -6842,6 +6842,13 @@ fn make<'a>(plan: &'a Plan, ctx: &'a Ctx<'a>, joins: &mut Vec<usize>) -> Result<
                 },
             ..
         } => {
+            // A join with a foreign side sends its keys there (PLAN.md §M24
+            // X8): `crate::exec`'s join makes it, in the order that needs.
+            if crate::foreign::feeds_foreign(right, right_keys)
+                || crate::foreign::feeds_foreign(left, left_keys)
+            {
+                return Ok(());
+            }
             let at = address(plan);
             joins.push(at);
             // Made by a caller that then did not run the pipeline: as made.

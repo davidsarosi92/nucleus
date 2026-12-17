@@ -474,6 +474,15 @@ fn build_node<'a>(
             order,
             ..
         } => {
+            // A join's keys handed down (a bind join's, a dynamic filter).
+            let bound = ctx
+                .foreign_keys
+                .borrow()
+                .get(&(plan as *const Plan as usize))
+                .cloned()
+                .unwrap_or_default();
+            let pushed: Vec<crate::foreign::Conjunct> =
+                pushed.iter().cloned().chain(bound).collect();
             // Only the columns the plan reads (`prune`), and those the
             // sent conjuncts test.
             let columns = ctx
@@ -494,7 +503,7 @@ fn build_node<'a>(
                 });
             let request = crate::foreign::Request {
                 columns,
-                conjuncts: pushed.clone(),
+                conjuncts: pushed,
                 limit: *limit,
                 order: if limit.is_some() {
                     order.clone()
@@ -3106,6 +3115,10 @@ impl<'a> JoinSpec<'a> {
     }
 }
 
+/// A bind join reads at most this many rows of its local side before its
+/// foreign side; more, and the foreign side is read whole.
+const BIND_ROWS: usize = 100_000;
+
 /// Joins `left` with `right`: the right input is stashed (past work_mem in
 /// scratch space), then joined in memory, by a grace hash join (both sides
 /// partitioned by key, pairs joined in turn), or by blocks of left rows
@@ -3132,6 +3145,43 @@ fn join<'a>(
     };
     if *algo == JoinAlgo::Lookup {
         return lookup_join(build(left, ctx, outer)?, right, spec);
+    }
+    // A bind join (PLAN.md §M24 X8): a foreign right side, a local left one
+    // read first while it is small — its keys sent with the right side's
+    // read, so the source returns only the rows that can join.
+    if let JoinAlgo::Hash {
+        left_keys,
+        right_keys,
+        build_left: false,
+        ..
+    } = algo
+        && matches!(
+            kind,
+            JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti
+        )
+        && crate::foreign::feeds_foreign(right, right_keys)
+        && !crate::foreign::feeds_foreign(left, left_keys)
+    {
+        let mut left_rows = build(left, ctx, outer)?;
+        let mut first = Vec::new();
+        for r in left_rows.by_ref() {
+            first.push(r?);
+            if first.len() > BIND_ROWS {
+                break;
+            }
+        }
+        if first.len() <= BIND_ROWS {
+            let sets = crate::foreign::key_sets(
+                first.iter().map(|r| Ok(std::borrow::Cow::Borrowed(r))),
+                left_keys,
+                ctx,
+                outer,
+            );
+            crate::foreign::bind_keys(ctx, right, right_keys, &sets);
+        }
+        let right_rows = stash(build(right, ctx, outer)?)?;
+        let left_rows: Rows<'a> = Box::new(first.into_iter().map(Ok).chain(left_rows));
+        return join_with(left_rows, right_rows, spec, 0);
     }
     // A probe side's run that did not become a pipeline made this join's
     // build side already (`crate::vector::prepare`): it is taken.
@@ -3388,6 +3438,29 @@ fn join<'a>(
             ),
         };
         crate::keyfilter::register(ctx, left, right, kind, left_keys, &|j| values[j].clone());
+        // The keys as a dynamic filter for the foreign scans of the left
+        // side (PLAN.md §M24 X8): only rows that can join read there.
+        if matches!(kind, JoinType::Inner | JoinType::Semi)
+            && crate::foreign::feeds_foreign(left, left_keys)
+        {
+            let sets = match &right_rows {
+                crate::spill::Stored::Memory(rows) => crate::foreign::key_sets(
+                    rows.iter().map(|r| Ok(std::borrow::Cow::Borrowed(r))),
+                    right_keys,
+                    ctx,
+                    outer,
+                ),
+                crate::spill::Stored::Run(run) => crate::foreign::key_sets(
+                    std::rc::Rc::new(crate::spill::Stored::Run(run.clone()))
+                        .iter()
+                        .map(|r| r.map(std::borrow::Cow::Owned)),
+                    right_keys,
+                    ctx,
+                    outer,
+                ),
+            };
+            crate::foreign::bind_keys(ctx, left, left_keys, &sets);
+        }
     }
     // A pipeline probing a table in memory: a batch at a time, in parallel.
     if let (

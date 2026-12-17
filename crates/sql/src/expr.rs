@@ -366,6 +366,9 @@ pub struct Ctx<'a> {
     /// The hash joins' key filters on the scans below them
     /// ([`crate::keyfilter`]), by the scan's address.
     pub(crate) key_filters: RefCell<crate::keyfilter::Registry>,
+    /// A join's keys for the foreign scans below its other side (PLAN.md
+    /// §M24 X8), by the scan's node: conjuncts added to what is sent.
+    pub(crate) foreign_keys: RefCell<HashMap<usize, Vec<crate::foreign::Conjunct>>>,
     /// The outer values each correlated subquery reads (`None`: it is not
     /// kept — a volatile function, a table function), by [`SubPlan::id`].
     pub memo_reads: RefCell<HashMap<u64, Option<Vec<(usize, usize)>>>>,
@@ -399,6 +402,7 @@ impl<'a> Ctx<'a> {
             memoize: false,
             memo: RefCell::new(HashMap::new()),
             key_filters: RefCell::new(HashMap::new()),
+            foreign_keys: RefCell::new(HashMap::new()),
             memo_reads: RefCell::new(HashMap::new()),
             bounds: RefCell::new(HashMap::new()),
             join_tables: RefCell::new(HashMap::new()),

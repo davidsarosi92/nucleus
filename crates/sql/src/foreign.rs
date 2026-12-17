@@ -1458,11 +1458,35 @@ impl Source {
         connector(&self.wrapper).is_ok_and(|c| c.sorts(&self.plan_options(), &self.columns, order))
     }
 
-    /// Roughly how many rows it has.
+    /// Roughly how many rows it has: as many as its last whole read
+    /// returned, else its connector's guess.
     pub fn estimate(&self) -> Option<f64> {
+        if let Some(n) = observed()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.identity())
+        {
+            return Some(*n as f64);
+        }
         connector(&self.wrapper)
             .ok()?
             .estimate(&self.plan_options())
+    }
+
+    /// What it reads, as a key: its connector, server and options.
+    fn identity(&self) -> String {
+        let mut k = format!(
+            "{}\u{0}{}",
+            self.wrapper,
+            self.server.as_deref().unwrap_or("")
+        );
+        for (o, v) in &self.options {
+            k.push('\u{0}');
+            k.push_str(o);
+            k.push('=');
+            k.push_str(v);
+        }
+        k
     }
 
     /// Reads it as the current user: `SELECT` on a foreign table and
@@ -1494,6 +1518,12 @@ impl Source {
         let names = self.names();
         let width = types.len();
         let source = self.name.clone();
+        // A whole read's rows, counted for the next plans' estimates.
+        let rows: Rows = Box::new(Observed {
+            rows,
+            key: (request.conjuncts.is_empty() && request.limit.is_none()).then(|| self.identity()),
+            count: 0,
+        });
         Ok(Box::new(rows.map(move |r| {
             let mut row = r?;
             if row.len() != width {
@@ -1516,6 +1546,42 @@ impl Source {
             }
             Ok(row)
         })))
+    }
+}
+
+/// The rows each source's last whole read returned (PLAN.md §M24 X8: the
+/// estimate corrected by what was measured), for this process.
+fn observed() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    static O: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
+    O.get_or_init(Default::default)
+}
+
+/// A source's rows, counted; the count kept when they end.
+struct Observed {
+    rows: Rows,
+    key: Option<String>,
+    count: u64,
+}
+
+impl Iterator for Observed {
+    type Item = Result<Row>;
+
+    fn next(&mut self) -> Option<Result<Row>> {
+        let r = self.rows.next();
+        match &r {
+            Some(Ok(_)) => self.count += 1,
+            Some(Err(_)) => self.key = None,
+            None => {
+                if let Some(k) = self.key.take() {
+                    let mut o = observed().lock().unwrap_or_else(|e| e.into_inner());
+                    if o.len() > 10_000 {
+                        o.clear();
+                    }
+                    o.insert(k, self.count);
+                }
+            }
+        }
+        r
     }
 }
 
@@ -1677,4 +1743,192 @@ pub fn may_match(c: &Conjunct, min: &Value, max: &Value, nulls: Option<u64>, row
 /// Two values compared as SQL does (`None`: incomparable or NULL).
 fn cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     a.sql_cmp(b).ok().flatten()
+}
+
+// ---------------------------------------------------------------------
+// A join's keys sent to a foreign scan (PLAN.md §M24 X8)
+// ---------------------------------------------------------------------
+
+/// Up to this many distinct keys are sent as `IN (…)`; more, as their
+/// range.
+pub(crate) const BIND_LIST: usize = 1000;
+
+/// The foreign scans `col` of `plan`'s rows comes from unchanged, with
+/// nothing between that keeps a row a join would drop: each scan and its
+/// column.
+fn foreign_sources<'p>(
+    plan: &'p crate::plan::Plan,
+    col: usize,
+    out: &mut Vec<(&'p crate::plan::Plan, usize)>,
+) -> bool {
+    use crate::plan::{JoinType, Plan};
+    match plan {
+        Plan::Foreign { .. } => {
+            out.push((plan, col));
+            true
+        }
+        Plan::Filter { input, .. }
+        | Plan::Secure { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Distinct { input } => foreign_sources(input, col, out),
+        Plan::Project { input, exprs } => match exprs.get(col) {
+            Some(crate::expr::Expr::Column(c)) => foreign_sources(input, *c, out),
+            _ => false,
+        },
+        Plan::Join {
+            left, right, kind, ..
+        } => {
+            let lw = left.width();
+            match kind {
+                JoinType::Inner if col >= lw => foreign_sources(right, col - lw, out),
+                JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti if col < lw => {
+                    foreign_sources(left, col, out)
+                }
+                _ => false,
+            }
+        }
+        Plan::Append { inputs, .. } => inputs.iter().all(|p| foreign_sources(p, col, out)),
+        _ => false,
+    }
+}
+
+/// Whether a key of `plan` (its columns `keys`) comes from a foreign scan.
+pub(crate) fn feeds_foreign(plan: &crate::plan::Plan, keys: &[crate::expr::Expr]) -> bool {
+    keys.iter().any(|k| {
+        let mut out = Vec::new();
+        matches!(k, crate::expr::Expr::Column(c) if foreign_sources(plan, *c, &mut out) && !out.is_empty())
+    })
+}
+
+/// The distinct values of each key over `rows` (a row with a NULL key
+/// left out: it joins nothing), each list cut at `BIND_LIST + 1`, with
+/// each key's least and greatest — `None` for a key whose values did not
+/// evaluate or compare.
+pub(crate) struct KeySet {
+    values: Vec<Value>,
+    min: Option<Value>,
+    max: Option<Value>,
+    over: bool,
+}
+
+pub(crate) fn key_sets<'r>(
+    rows: impl Iterator<Item = Result<std::borrow::Cow<'r, Row>>>,
+    keys: &[crate::expr::Expr],
+    ctx: &crate::expr::Ctx,
+    outer: Option<&crate::expr::Env>,
+) -> Vec<Option<KeySet>> {
+    let mut out: Vec<Option<KeySet>> = (0..keys.len())
+        .map(|_| {
+            Some(KeySet {
+                values: Vec::new(),
+                min: None,
+                max: None,
+                over: false,
+            })
+        })
+        .collect();
+    let mut seen: Vec<std::collections::HashSet<Value>> =
+        vec![std::collections::HashSet::new(); keys.len()];
+    for r in rows {
+        let Ok(r) = r else {
+            return (0..keys.len()).map(|_| None).collect();
+        };
+        let e = crate::exec::env(&r, ctx, outer);
+        let Ok(vals) = keys.iter().map(|k| k.eval(&e)).collect::<Result<Vec<_>>>() else {
+            return (0..keys.len()).map(|_| None).collect();
+        };
+        if vals.iter().any(Value::is_null) {
+            continue;
+        }
+        for ((v, slot), seen) in vals.into_iter().zip(out.iter_mut()).zip(seen.iter_mut()) {
+            let Some(set) = slot else { continue };
+            if set.min.as_ref().is_none_or(|m| v.sort_cmp(m).is_lt()) {
+                set.min = Some(v.clone());
+            }
+            if set.max.as_ref().is_none_or(|m| v.sort_cmp(m).is_gt()) {
+                set.max = Some(v.clone());
+            }
+            if !set.over && seen.insert(v.clone()) {
+                if set.values.len() == BIND_LIST {
+                    set.over = true;
+                    set.values = Vec::new();
+                    seen.clear();
+                } else {
+                    set.values.push(v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The conjuncts that send `set` for a foreign scan's column of type `ty`:
+/// `IN (…)` while few, else the range; none when a value does not cast.
+fn key_conjuncts(set: &KeySet, column: usize, ty: DataType) -> Vec<Conjunct> {
+    let cast = |v: &Value| v.clone().cast(ty).ok().filter(|v| !v.is_null());
+    let Some(min) = set.min.as_ref() else {
+        // No key at all: nothing joins — an empty IN keeps no row.
+        return vec![Conjunct::In {
+            column,
+            values: Vec::new(),
+        }];
+    };
+    if !set.over {
+        let values: Option<Vec<Value>> = set.values.iter().map(cast).collect();
+        return values.map_or_else(Vec::new, |values| vec![Conjunct::In { column, values }]);
+    }
+    match (cast(min), set.max.as_ref().and_then(cast)) {
+        (Some(lo), Some(hi)) => vec![
+            Conjunct::Compare {
+                column,
+                op: Op::Ge,
+                value: lo,
+            },
+            Conjunct::Compare {
+                column,
+                op: Op::Le,
+                value: hi,
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Hands a join's keys (`sets`, of its side's `keys`) to the foreign scans
+/// below `side` they meet: each scan sends them where its connector bids
+/// (a bind join's keys, a dynamic filter) — the join drops the rest anyway.
+pub(crate) fn bind_keys(
+    ctx: &crate::expr::Ctx,
+    side: &crate::plan::Plan,
+    keys: &[crate::expr::Expr],
+    sets: &[Option<KeySet>],
+) {
+    let mut registry = ctx.foreign_keys.borrow_mut();
+    for (key, set) in keys.iter().zip(sets) {
+        let (crate::expr::Expr::Column(c), Some(set)) = (key, set) else {
+            continue;
+        };
+        let mut scans = Vec::new();
+        if !foreign_sources(side, *c, &mut scans) {
+            continue;
+        }
+        for (node, col) in scans {
+            let crate::plan::Plan::Foreign { source, .. } = node else {
+                continue;
+            };
+            let scan = node as *const crate::plan::Plan as usize;
+            let Some(ty) = source.columns.get(col).map(|c| c.ty) else {
+                continue;
+            };
+            let sent = key_conjuncts(set, col, ty);
+            let bids = source.bid(&sent);
+            let entry = registry.entry(scan).or_default();
+            entry.retain(|c| c.column() != col);
+            for (c, b) in sent.into_iter().zip(bids) {
+                if b != Support::No {
+                    entry.push(c);
+                }
+            }
+        }
+    }
 }
