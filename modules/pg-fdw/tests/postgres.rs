@@ -319,6 +319,7 @@ fn against_postgresql() {
     ipv6(&pg);
     values(&pg);
     quoting(&pg);
+    connector(&pg);
 }
 
 fn setup(pg: &Pg) {
@@ -1076,4 +1077,138 @@ fn unknown_host() {
     .unwrap_err();
     assert!(matches!(e, Error::Io(_) | Error::Timeout), "{e}");
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// The `postgres` connector through a nucleus session (PLAN.md §M24 X6):
+/// a server, a user mapping with a secret, IMPORT FOREIGN SCHEMA, what is
+/// sent, joins with a local table, private addresses.
+fn connector(pg: &Pg) {
+    use nucleus_sql::ext::Registry;
+    use nucleus_sql::{Output, Session};
+
+    let mut c = pg.superuser();
+    c.simple_query(
+        "CREATE SCHEMA shop;
+         CREATE TABLE shop.orders (id int8 PRIMARY KEY, customer text, total numeric(10,2), placed date, note text);
+         INSERT INTO shop.orders SELECT g, 'c' || (g % 7), g * 2.5, date '2026-01-01' + g, CASE WHEN g % 10 = 0 THEN NULL ELSE 'n' || g END
+           FROM generate_series(1, 2500) g;
+         CREATE TABLE shop.\"Mixed Case\" (\"Key\" int4, v text COLLATE \"en_US\");
+         INSERT INTO shop.\"Mixed Case\" VALUES (1, 'b'), (2, 'B'), (3, 'a');
+         GRANT USAGE ON SCHEMA shop TO u_scram;
+         GRANT SELECT ON ALL TABLES IN SCHEMA shop TO u_scram;",
+    )
+    .unwrap();
+    nucleus_sql::secrets::set_keyring(Some(Arc::new(nucleus_sql::secrets::StaticKey([3; 32]))));
+    let mut r = Registry::builtin();
+    r.add_connector(Arc::new(nucleus_pg_fdw::Postgres::new(None)))
+        .unwrap();
+    let db: Arc<dyn nucleus_kv::Kv> = Arc::new(
+        nucleus_kv::Database::open_on(
+            Arc::new(nucleus_platform::sim::SimPlatform::new(1)),
+            Path::new("/db"),
+            nucleus_kv::Options::default(),
+        )
+        .unwrap(),
+    );
+    let mut s = Session::with_registry(db, Arc::new(r));
+    let rows = |s: &mut Session, sql: &str| -> Vec<Vec<String>> {
+        match s
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .pop()
+        {
+            Some(Output::Rows { rows, .. }) => rows
+                .iter()
+                .map(|r| r.iter().map(|v| v.render()).collect())
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let port = pg.port;
+    s.execute(&format!(
+        "CREATE SERVER shop FOREIGN DATA WRAPPER postgres OPTIONS (host '127.0.0.1', port '{port}', dbname 'postgres', sslmode 'disable', fetch_size '1000')"
+    ))
+    .unwrap();
+    s.execute("CREATE SECRET shop_pw VALUE 'pw-scram'").unwrap();
+    s.execute(
+        "CREATE USER MAPPING FOR PUBLIC SERVER shop OPTIONS (user 'u_scram', secret 'shop_pw')",
+    )
+    .unwrap();
+    s.execute("IMPORT FOREIGN SCHEMA shop FROM SERVER shop INTO public")
+        .unwrap();
+
+    // Every row, over several fetches, its values typed.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*), sum(total), min(placed), count(note) FROM orders"
+        ),
+        vec![vec!["2500", "7815625.00", "2026-01-02", "2250"]]
+    );
+    // Conditions sent (EXPLAIN shows them), the answer as nucleus's own.
+    let q = "SELECT id, customer FROM orders WHERE id BETWEEN 10 AND 12 AND customer <> 'c3' ORDER BY id";
+    assert_eq!(
+        rows(&mut s, q),
+        vec![vec!["10", "c3"], vec!["11", "c4"], vec!["12", "c5"]]
+            .into_iter()
+            .filter(|r| r[1] != "c3")
+            .collect::<Vec<_>>()
+    );
+    let plan: String = rows(&mut s, &format!("EXPLAIN {q}")).concat().join("\n");
+    assert!(
+        plan.contains("Foreign Scan on orders using postgres Sent:"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Filter:"), "{plan}");
+    // A limit with exact conditions: sent.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM (SELECT id FROM orders WHERE placed >= '2026-06-01' LIMIT 5) t"
+        ),
+        vec![vec!["5"]]
+    );
+    // Text ranges by bytes (the remote column's collation is not ours).
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT \"Key\" FROM \"Mixed Case\" WHERE v < 'a' ORDER BY 1"
+        ),
+        vec![vec!["2"]]
+    );
+    // Joined with a local table.
+    s.execute("CREATE TABLE vip (customer text)").unwrap();
+    s.execute("INSERT INTO vip VALUES ('c1'), ('c2')").unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM orders o JOIN vip v ON v.customer = o.customer WHERE o.id <= 70"
+        ),
+        vec![vec!["20"]]
+    );
+    // A wrong password: the remote error, its SQLSTATE.
+    s.execute("CREATE SECRET bad_pw VALUE 'nope'").unwrap();
+    s.execute("ALTER USER MAPPING FOR PUBLIC SERVER shop OPTIONS (SET secret 'bad_pw')")
+        .unwrap();
+    let e = s.execute("SELECT count(*) FROM orders").unwrap_err();
+    assert_eq!(e.code, "28P01", "{e}");
+    s.execute("ALTER USER MAPPING FOR PUBLIC SERVER shop OPTIONS (SET secret 'shop_pw')")
+        .unwrap();
+    // A role other than an administrator: 127.0.0.1 only when listed.
+    s.execute("CREATE ROLE analyst LOGIN").unwrap();
+    s.execute("GRANT SELECT ON orders TO analyst").unwrap();
+    s.execute("SET ROLE analyst").unwrap();
+    let e = s.execute("SELECT count(*) FROM orders").unwrap_err();
+    assert_eq!(e.code, "42501", "{e}");
+    s.execute("RESET ROLE").unwrap();
+    s.execute(&format!(
+        "ALTER DATABASE nucleus SET external_urls = 'postgres://127.0.0.1:{port}/postgres'"
+    ))
+    .unwrap();
+    s.execute("SET ROLE analyst").unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM orders"),
+        vec![vec!["2500"]]
+    );
+    s.execute("RESET ROLE").unwrap();
 }

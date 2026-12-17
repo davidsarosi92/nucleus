@@ -27,10 +27,12 @@
 //! ```
 
 pub mod client;
+pub mod connector;
 pub mod convert;
 pub mod quote;
 
 pub use client::{Client, Config, Error, SslMode};
+pub use connector::Postgres;
 
 /// A client error as nucleus-sql's: the server's SQLSTATE where nucleus
 /// knows it, else the class the SQL standard gives foreign data wrappers

@@ -1,0 +1,505 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The `postgres` connector (PLAN.md §M24 X6): a PostgreSQL table as a
+//! foreign table, read through this crate's client.
+//!
+//! ```sql
+//! CREATE SERVER sales FOREIGN DATA WRAPPER postgres
+//!     OPTIONS (host 'db.internal', port '5432', dbname 'sales', sslmode 'require');
+//! CREATE USER MAPPING FOR reporting SERVER sales OPTIONS (user 'reader', secret 'sales_pw');
+//! CREATE FOREIGN TABLE orders SERVER sales OPTIONS (schema_name 'public', table_name 'orders');
+//! IMPORT FOREIGN SCHEMA public FROM SERVER sales INTO public;
+//! ```
+//!
+//! Options (a server's, a mapping's and a table's together): `host`,
+//! `port` (5432), `dbname`, `sslmode` (`disable`, `prefer`, `require`,
+//! `verify-full`), `connect_timeout` (seconds, 10), `fetch_size` (rows a
+//! round trip, 10000); `user` and `secret` (its password); `schema_name`
+//! and `table_name` (postgres_fdw's names; `table 'schema.name'` too).
+//!
+//! **Correct before fast.**  The remote session is pinned (UTC, ISO
+//! dates, `search_path = pg_catalog`, `extra_float_digits = 3`: the
+//! client's [`crate::client::PINNED`]), so values come back as nucleus
+//! reads them.  A conjunct is sent only when PostgreSQL decides it as
+//! nucleus does: a column of a type both share against a constant
+//! written as a typed literal; a text range or pattern under `COLLATE
+//! "C"` (nucleus orders text by its bytes, a remote column by its own
+//! collation).  Each read is one remote transaction, `REPEATABLE READ
+//! READ ONLY`: its rows are of one snapshot.  Its rows come by a cursor,
+//! `fetch_size` at a time; the connection is closed when the read ends or
+//! is dropped.
+//!
+//! **What may be reached.**  The server's address is a URL to the
+//! database's lists (`postgres://host:port/dbname`, `external_urls`), and
+//! a role other than an administrator reaches a private, loopback or
+//! link-local address only when that URL is listed.
+
+use std::net::ToSocketAddrs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nucleus_sql::ext::foreign::{
+    Conjunct, Connector, Context, Location, Op, Options, RemoteTable, Request, Rows, SourceColumn,
+    Support,
+};
+use nucleus_sql::ext::{DataType, Error, Result, Value};
+
+use crate::client::{Client, Config, Isolation, SslMode, Tls};
+use crate::convert::{RowConverter, data_type};
+use crate::quote::{quote_ident, quote_literal};
+
+/// The `postgres` connector.
+pub struct Postgres {
+    tls: Option<Arc<dyn Tls>>,
+}
+
+impl Postgres {
+    /// One that secures connections with `tls` (`nucleus_tls::ClientTls`;
+    /// `None`: `sslmode` `prefer` reads in the clear, `require` fails).
+    pub fn new(tls: Option<Arc<dyn Tls>>) -> Postgres {
+        Postgres { tls }
+    }
+}
+
+fn need<'a>(o: &'a Options, name: &str) -> Result<&'a str> {
+    o.get(name)
+        .ok_or_else(|| Error::invalid_parameter(format!("option {name} is required")))
+}
+
+fn port(o: &Options) -> Result<u16> {
+    Ok(o.number("port", 1..=65535)?.unwrap_or(5432) as u16)
+}
+
+fn url(o: &Options) -> Option<String> {
+    let host = o.get("host")?;
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Some(format!(
+        "postgres://{host}:{}/{}",
+        port(o).unwrap_or(5432),
+        o.get("dbname").unwrap_or("")
+    ))
+}
+
+/// The remote table: `schema_name` and `table_name`, or `table` (`name`
+/// or `schema.name`), quoted.
+fn remote_table(o: &Options) -> Result<String> {
+    if let Some(t) = o.get("table_name") {
+        return Ok(match o.get("schema_name") {
+            Some(s) => format!("{}.{}", quote_ident(s), quote_ident(t)),
+            None => quote_ident(t),
+        });
+    }
+    let t = o.get("table").ok_or_else(|| {
+        Error::invalid_parameter(
+            "a PostgreSQL foreign table needs OPTIONS (table_name '…' [, schema_name '…'])",
+        )
+    })?;
+    Ok(match t.split_once('.') {
+        Some((s, n)) => format!("{}.{}", quote_ident(s), quote_ident(n)),
+        None => quote_ident(t),
+    })
+}
+
+/// A connection for this read, its session pinned.
+fn connect(tls: &Option<Arc<dyn Tls>>, cx: &Context, o: &Options) -> Result<Client> {
+    let host = need(o, "host")?.to_string();
+    let port = port(o)?;
+    let policy = cx.policy();
+    let u = url(o).unwrap_or_default();
+    if !policy.private_addresses(&u) {
+        // Resolved now, as the client will (a name that changes its
+        // address between the two is the residual risk; a listed URL
+        // avoids the check).
+        let host_only = host.trim_start_matches('[').trim_end_matches(']');
+        let addrs: Vec<_> = (host_only, port)
+            .to_socket_addrs()
+            .map_err(|e| Error::io(format!("{host}: {e}")))?
+            .collect();
+        if addrs.iter().any(|a| !nucleus_http::is_public(a.ip())) {
+            return Err(Error::insufficient_privilege(format!(
+                "{host} is a private, loopback or link-local address"
+            ))
+            .with_hint(format!(
+                "an administrator lists the server: ALTER DATABASE nucleus SET external_urls = '{u}'"
+            )));
+        }
+    }
+    let sslmode: SslMode = o
+        .get("sslmode")
+        .unwrap_or("prefer")
+        .parse()
+        .map_err(|e: String| Error::invalid_parameter(e))?;
+    let connect_timeout = Duration::from_secs(o.number("connect_timeout", 1..=3600)?.unwrap_or(10));
+    let read_timeout = cx
+        .time_left()
+        .unwrap_or(Duration::from_secs(300))
+        .min(Duration::from_secs(3600))
+        .max(Duration::from_millis(100));
+    let user = o.get("user").unwrap_or("nucleus").to_string();
+    let config = Config {
+        host,
+        port,
+        database: o.get("dbname").unwrap_or(&user).to_string(),
+        user,
+        password: cx.secret().map(|s| s.expose().to_string()),
+        sslmode,
+        tls: tls.clone(),
+        connect_timeout,
+        read_timeout,
+        ..Config::default()
+    };
+    Ok(Client::connect(&config)?)
+}
+
+/// The SQL type a value is written as, for the types PostgreSQL and
+/// nucleus read alike.
+fn sql_type(t: DataType) -> Option<&'static str> {
+    Some(match t {
+        DataType::Bool => "boolean",
+        DataType::SmallInt => "int2",
+        DataType::Integer => "int4",
+        DataType::BigInt => "int8",
+        DataType::Real => "float4",
+        DataType::Float => "float8",
+        DataType::Numeric => "numeric",
+        DataType::Text => "text",
+        DataType::Date => "date",
+        DataType::Time => "time",
+        DataType::Timestamp => "timestamp",
+        DataType::TimestampTz => "timestamptz",
+        DataType::Interval => "interval",
+        _ => return None,
+    })
+}
+
+/// A constant as a typed literal (`'2026-01-02'::date`).
+fn literal(v: &Value, t: DataType) -> Option<String> {
+    let ty = sql_type(t)?;
+    let text = match v {
+        Value::Null => return None,
+        Value::Text(s) => s.clone(),
+        v => v.render(),
+    };
+    Some(format!("{}::{ty}", quote_literal(&text)))
+}
+
+/// A conjunct as SQL over the remote columns, when PostgreSQL decides it
+/// as nucleus does.
+fn deparse(c: &Conjunct, cols: &[SourceColumn]) -> Option<String> {
+    let col = &cols[c.column()];
+    let name = quote_ident(&col.name);
+    sql_type(col.ty)?;
+    let text = col.ty == DataType::Text;
+    let collated = |s: String| {
+        if text {
+            format!("{s} COLLATE \"C\"")
+        } else {
+            s
+        }
+    };
+    Some(match c {
+        Conjunct::IsNull { negated, .. } => {
+            format!("{name} IS {}NULL", if *negated { "NOT " } else { "" })
+        }
+        // Equality is the same under every deterministic collation.
+        Conjunct::Compare {
+            op: Op::Eq, value, ..
+        } => format!("{name} = {}", literal(value, col.ty)?),
+        Conjunct::Compare {
+            op: Op::Ne, value, ..
+        } => format!("{name} <> {}", literal(value, col.ty)?),
+        Conjunct::Compare { op, value, .. } => {
+            format!(
+                "{} {} {}",
+                collated(name.clone()),
+                op.sql(),
+                literal(value, col.ty)?
+            )
+        }
+        Conjunct::In { values, .. } => {
+            let items = values
+                .iter()
+                .map(|v| literal(v, col.ty))
+                .collect::<Option<Vec<_>>>()?;
+            format!("{name} IN ({})", items.join(", "))
+        }
+        Conjunct::Like {
+            pattern,
+            case_insensitive,
+            ..
+        } if text => format!(
+            "{} {} {}",
+            collated(name.clone()),
+            if *case_insensitive { "ILIKE" } else { "LIKE" },
+            quote_literal(pattern)
+        ),
+        Conjunct::Like { .. } => return None,
+    })
+}
+
+/// The columns of a remote table, by its catalog.
+fn remote_columns(client: &mut Client, table: &str) -> Result<Vec<SourceColumn>> {
+    let r = client.query(
+        "SELECT a.attname, a.atttypid::int8, a.attnotnull \
+         FROM pg_catalog.pg_attribute a \
+         WHERE a.attrelid = $1::pg_catalog.regclass AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY a.attnum",
+        &[Some(table)],
+    )?;
+    Ok(r.rows
+        .iter()
+        .map(|row| SourceColumn {
+            name: row[0].clone().unwrap_or_default(),
+            ty: data_type(row[1].as_deref().and_then(|s| s.parse().ok()).unwrap_or(25)),
+            nullable: row[2].as_deref() != Some("t"),
+        })
+        .collect())
+}
+
+impl Connector for Postgres {
+    fn name(&self) -> &str {
+        "postgres"
+    }
+
+    fn check(&self, o: &Options) -> Result<()> {
+        port(o)?;
+        if let Some(m) = o.get("sslmode") {
+            m.parse::<SslMode>().map_err(Error::invalid_parameter)?;
+        }
+        o.number("fetch_size", 1..=1_000_000)?;
+        o.number("connect_timeout", 1..=3600)?;
+        Ok(())
+    }
+
+    fn locations(&self, o: &Options) -> Vec<Location> {
+        url(o).map(Location::Url).into_iter().collect()
+    }
+
+    fn bid(&self, _: &Options, cols: &[SourceColumn], c: &Conjunct) -> Support {
+        if deparse(c, cols).is_some() {
+            Support::Exact
+        } else {
+            Support::No
+        }
+    }
+
+    fn columns(&self, cx: &Context, o: &Options) -> Result<Vec<SourceColumn>> {
+        let table = remote_table(o)?;
+        let mut client = connect(&self.tls, cx, o)?;
+        let cols = remote_columns(&mut client, &table)?;
+        client.close();
+        Ok(cols)
+    }
+
+    fn tables(&self, cx: &Context, o: &Options, schema: &str) -> Result<Vec<RemoteTable>> {
+        let mut client = connect(&self.tls, cx, o)?;
+        let r = client.query(
+            "SELECT c.relname, a.attname, a.atttypid::int8, a.attnotnull \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
+             WHERE n.nspname = $1 AND c.relkind IN ('r', 'v', 'm', 'f', 'p') \
+               AND a.attnum > 0 AND NOT a.attisdropped AND NOT c.relispartition \
+             ORDER BY c.relname, a.attnum",
+            &[Some(schema)],
+        )?;
+        client.close();
+        let mut out: Vec<RemoteTable> = Vec::new();
+        for row in &r.rows {
+            let rel = row[0].clone().unwrap_or_default();
+            if out.last().is_none_or(|t| t.name != rel) {
+                out.push(RemoteTable {
+                    name: rel.clone(),
+                    columns: Vec::new(),
+                    options: vec![
+                        ("schema_name".into(), schema.to_string()),
+                        ("table_name".into(), rel.clone()),
+                    ],
+                });
+            }
+            out.last_mut().expect("pushed").columns.push(SourceColumn {
+                name: row[1].clone().unwrap_or_default(),
+                ty: data_type(row[2].as_deref().and_then(|s| s.parse().ok()).unwrap_or(25)),
+                nullable: row[3].as_deref() != Some("t"),
+            });
+        }
+        Ok(out)
+    }
+
+    fn scan(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        req: &Request,
+    ) -> Result<Rows> {
+        let table = remote_table(o)?;
+        let fetch = o.number("fetch_size", 1..=1_000_000)?.unwrap_or(10_000);
+        // The columns read (the others NULL here, not sent for).
+        let read: Vec<usize> = (0..cols.len()).filter(|&i| req.reads(i)).collect();
+        let list = if read.is_empty() {
+            "NULL".to_string()
+        } else {
+            read.iter()
+                .map(|&i| quote_ident(&cols[i].name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut sql = format!("SELECT {list} FROM {table}");
+        let conds: Vec<String> = req
+            .conjuncts
+            .iter()
+            .map(|c| {
+                deparse(c, cols).ok_or_else(|| {
+                    Error::internal(format!("a condition sent that cannot be written: {c:?}"))
+                })
+            })
+            .collect::<Result<_>>()?;
+        if !conds.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conds.join(" AND "));
+        }
+        if let Some(l) = req.limit {
+            sql.push_str(&format!(" LIMIT {l}"));
+        }
+        let mut client = connect(&self.tls, cx, o)?;
+        client.begin(Isolation::RepeatableRead, true)?;
+        client.execute(&format!("DECLARE nucleus_read NO SCROLL CURSOR FOR {sql}"))?;
+        let width = cols.len();
+        let mut converter: Option<RowConverter> = None;
+        let mut batch: std::vec::IntoIter<Vec<Value>> = Vec::new().into_iter();
+        let mut client = Some(client);
+        let fetch_sql = format!("FETCH FORWARD {fetch} FROM nucleus_read");
+        Ok(Box::new(std::iter::from_fn(move || {
+            loop {
+                if let Some(vals) = batch.next() {
+                    let mut row = vec![Value::Null; width];
+                    for (&i, v) in read.iter().zip(vals) {
+                        row[i] = v;
+                    }
+                    return Some(Ok(row));
+                }
+                let c = client.as_mut()?;
+                let got = match c.simple_query(&fetch_sql) {
+                    Ok(mut r) => r.pop(),
+                    Err(e) => {
+                        client = None;
+                        return Some(Err(e.into()));
+                    }
+                };
+                let Some(r) = got.filter(|r| !r.rows.is_empty()) else {
+                    // Done: the snapshot let go, the connection closed.
+                    if let Some(mut c) = client.take() {
+                        let _ = c.commit();
+                        c.close();
+                    }
+                    return None;
+                };
+                let conv = converter.get_or_insert_with(|| RowConverter::new(&r.columns));
+                let mut rows = Vec::with_capacity(r.rows.len());
+                for row in r.rows {
+                    match conv.convert(row) {
+                        Ok(v) => rows.push(v),
+                        Err(e) => {
+                            client = None;
+                            return Some(Err(e));
+                        }
+                    }
+                }
+                batch = rows.into_iter();
+            }
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(name: &str, ty: DataType) -> SourceColumn {
+        SourceColumn {
+            name: name.into(),
+            ty,
+            nullable: true,
+        }
+    }
+
+    #[test]
+    fn conjuncts_are_written_as_postgresql_decides_them() {
+        let cols = [
+            col("id", DataType::BigInt),
+            col("Name", DataType::Text),
+            col("d", DataType::Date),
+            col("raw", DataType::Bytea),
+        ];
+        let c = |c: Conjunct| deparse(&c, &cols);
+        assert_eq!(
+            c(Conjunct::Compare {
+                column: 0,
+                op: Op::Eq,
+                value: Value::Int(7)
+            })
+            .unwrap(),
+            "\"id\" = '7'::int8"
+        );
+        assert_eq!(
+            c(Conjunct::Compare {
+                column: 1,
+                op: Op::Lt,
+                value: Value::Text("O'Neil".into())
+            })
+            .unwrap(),
+            "\"Name\" COLLATE \"C\" < 'O''Neil'::text"
+        );
+        assert_eq!(
+            c(Conjunct::In {
+                column: 0,
+                values: vec![Value::Int(1), Value::Int(2)]
+            })
+            .unwrap(),
+            "\"id\" IN ('1'::int8, '2'::int8)"
+        );
+        assert_eq!(
+            c(Conjunct::IsNull {
+                column: 2,
+                negated: true
+            })
+            .unwrap(),
+            "\"d\" IS NOT NULL"
+        );
+        assert_eq!(
+            c(Conjunct::Like {
+                column: 1,
+                pattern: "a%".into(),
+                case_insensitive: true
+            })
+            .unwrap(),
+            "\"Name\" COLLATE \"C\" ILIKE 'a%'"
+        );
+        // A type not shared: checked here.
+        assert_eq!(
+            c(Conjunct::IsNull {
+                column: 3,
+                negated: false
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_names_are_quoted() {
+        let o = Options(vec![
+            ("schema_name".into(), "Sales".into()),
+            ("table_name".into(), "order\"s".into()),
+        ]);
+        assert_eq!(remote_table(&o).unwrap(), "\"Sales\".\"order\"\"s\"");
+        let o = Options(vec![("table".into(), "public.items".into())]);
+        assert_eq!(remote_table(&o).unwrap(), "\"public\".\"items\"");
+        assert!(remote_table(&Options(vec![])).is_err());
+    }
+}

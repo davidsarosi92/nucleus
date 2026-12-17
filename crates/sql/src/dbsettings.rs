@@ -96,6 +96,31 @@ fn url_list(v: &str) -> Result<String> {
     Ok(v)
 }
 
+/// URLs of any scheme with a host (`https://…`, `s3://bucket/…`,
+/// `postgres://host:port/db`): the sources federation may read.
+fn source_list(v: &str) -> Result<String> {
+    let v = list(v.trim().trim_matches('\''))?;
+    for u in v.split(',').filter(|u| !u.is_empty()) {
+        let host = u
+            .split_once("://")
+            .map(|(scheme, rest)| (scheme, rest.split(['/', '?', '#']).next().unwrap_or("")));
+        match host {
+            Some((scheme, host))
+                if !host.is_empty()
+                    && !scheme.is_empty()
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) => {}
+            _ => {
+                return Err(Error::invalid_parameter(format!(
+                    "{u} is not a URL with a scheme and a host"
+                )));
+            }
+        }
+    }
+    Ok(v)
+}
+
 fn memory_text(v: &str) -> Result<String> {
     memory(v)?;
     Ok(v.trim().trim_matches('\'').to_string())
@@ -215,7 +240,7 @@ pub const KNOWN: &[Known] = &[
         name: "external_urls",
         default: "",
         description: "the URLs (prefixes, comma-separated) a role other than an administrator may read as foreign tables or by name",
-        check: url_list,
+        check: source_list,
     },
     Known {
         name: "login_lock_failures",
