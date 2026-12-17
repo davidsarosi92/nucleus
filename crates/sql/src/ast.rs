@@ -595,6 +595,99 @@ pub enum Statement {
         /// `IF NOT EXISTS`.
         if_not_exists: bool,
     },
+    /// `CREATE SERVER [IF NOT EXISTS] name FOREIGN DATA WRAPPER w [OPTIONS
+    /// (…)]` (PLAN.md §M24, [`crate::foreign`]).
+    CreateServer {
+        /// Its name.
+        name: String,
+        /// Its connector.
+        wrapper: String,
+        /// `OPTIONS (name 'value', …)`.
+        options: Vec<(String, String)>,
+        /// `IF NOT EXISTS`.
+        if_not_exists: bool,
+    },
+    /// `ALTER SERVER name OPTIONS ([ADD | SET | DROP] …)`.
+    AlterServer {
+        /// Its name.
+        name: String,
+        /// What changes.
+        changes: Vec<crate::foreign::OptionChange>,
+    },
+    /// `DROP SERVER [IF EXISTS] name, … [CASCADE | RESTRICT]`.
+    DropServer {
+        /// Their names.
+        names: Vec<String>,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// `CASCADE`.
+        cascade: bool,
+    },
+    /// `CREATE USER MAPPING [IF NOT EXISTS] FOR role SERVER s [OPTIONS
+    /// (…)]`.
+    CreateUserMapping {
+        /// The role (`public`, `current_user`).
+        role: String,
+        /// The server.
+        server: String,
+        /// `OPTIONS (…)`.
+        options: Vec<(String, String)>,
+        /// `IF NOT EXISTS`.
+        if_not_exists: bool,
+    },
+    /// `ALTER USER MAPPING FOR role SERVER s OPTIONS (…)`.
+    AlterUserMapping {
+        /// The role.
+        role: String,
+        /// The server.
+        server: String,
+        /// What changes.
+        changes: Vec<crate::foreign::OptionChange>,
+    },
+    /// `DROP USER MAPPING [IF EXISTS] FOR role SERVER s`.
+    DropUserMapping {
+        /// The role.
+        role: String,
+        /// The server.
+        server: String,
+        /// `IF EXISTS`.
+        if_exists: bool,
+    },
+    /// `CREATE FOREIGN TABLE [IF NOT EXISTS] name [(column type [NOT
+    /// NULL], …)] SERVER s [OPTIONS (…)]`.
+    CreateForeignTable {
+        /// Its name.
+        name: String,
+        /// Its columns (none: asked of the source).
+        columns: Vec<(String, SqlType, TypeMod, bool)>,
+        /// The server.
+        server: String,
+        /// `OPTIONS (…)`.
+        options: Vec<(String, String)>,
+        /// `IF NOT EXISTS`.
+        if_not_exists: bool,
+    },
+    /// `DROP FOREIGN TABLE [IF EXISTS] name, …`.
+    DropForeignTable {
+        /// Their names.
+        names: Vec<String>,
+        /// `IF EXISTS`.
+        if_exists: bool,
+    },
+    /// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (…) | EXCEPT (…)] FROM
+    /// SERVER s INTO local [OPTIONS (…)]`.
+    ImportForeignSchema {
+        /// The remote schema.
+        remote: String,
+        /// The server.
+        server: String,
+        /// Which tables.
+        filter: crate::foreign::ImportFilter,
+        /// The local schema (`public`).
+        into: String,
+        /// `OPTIONS (…)`: each table's.
+        options: Vec<(String, String)>,
+    },
     /// `CREATE SEQUENCE [IF NOT EXISTS] name options` (issue #23).
     CreateSequence {
         /// Its name.
@@ -1637,6 +1730,9 @@ pub enum TableRef {
         alias: Option<String>,
         /// Column aliases.
         columns: Vec<String>,
+        /// Named arguments, `name => value` (a file read's options:
+        /// `read_csv('x.csv', delimiter => ';')`, PLAN.md §M24).
+        named: Vec<(String, Expr)>,
     },
     /// `LATERAL` before a subquery or a function: it may read the `FROM`
     /// items before it (a join's left side), and runs for each of their

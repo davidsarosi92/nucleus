@@ -1955,7 +1955,7 @@ const ENUM_TAG: u8 = 0x7E;
 
 /// A type as a column's is written: its tag, then a registered type's
 /// or an enum's name.
-fn write_type(w: &mut Writer, t: DataType) {
+pub(crate) fn write_type(w: &mut Writer, t: DataType) {
     w.u8(type_tag(t));
     if let DataType::Ext(t) = t {
         w.str(t.name());
@@ -1966,7 +1966,7 @@ fn write_type(w: &mut Writer, t: DataType) {
 }
 
 /// A type [`write_type`] wrote.
-fn read_type(r: &mut Reader) -> Result<DataType> {
+pub(crate) fn read_type(r: &mut Reader) -> Result<DataType> {
     Ok(match r.u8()? {
         EXT_TAG => DataType::Ext(crate::ext::TypeRef::named_or_missing(&r.str()?)),
         ENUM_TAG => DataType::Enum(crate::enums::EnumRef::named(&r.str()?)),

@@ -1,0 +1,1610 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Federation (PLAN.md §M24): tables whose rows live elsewhere — a file,
+//! another database, an HTTP API — read where they are.
+//!
+//! A *connector* ([`Connector`], `Registry::add_connector`, principle 12)
+//! knows one kind of source: `csv`, `parquet`, `postgres`, `nucleus`, ….
+//! The catalog holds three objects for it, as SQL/MED (ISO/IEC 9075-9)
+//! and PostgreSQL's foreign data wrappers name them:
+//!
+//! - a *server* — `CREATE SERVER s FOREIGN DATA WRAPPER postgres OPTIONS
+//!   (host 'db', dbname 'sales')` — where a source is and of what kind;
+//!   its owner's, used by whom they grant `USAGE ON SERVER s`;
+//! - a *user mapping* — `CREATE USER MAPPING FOR r SERVER s OPTIONS (user
+//!   'reporting', secret 'sales_pw')` — what a role logs in as there (a
+//!   role's own, else `PUBLIC`'s); a credential only as a secret
+//!   (§[`crate::secrets`]), never as an option's text;
+//! - a *foreign table* — `CREATE FOREIGN TABLE t (…) SERVER s OPTIONS
+//!   (table 'orders')` — a source's rows as a table, read like one
+//!   (`SELECT` on it, its owner's to grant); its columns given, or asked
+//!   of the source when it is made.
+//!
+//! A file is read without them, too: `FROM 'data/orders.csv'`,
+//! `read_csv('…')`, `read_parquet('s3://…')` — the connector named by the
+//! function or the file's extension.
+//!
+//! **What is sent.**  A statement's conditions on a foreign table's
+//! columns are offered to its connector one conjunct at a time
+//! ([`Connector::bid`]); it answers what it does with each: *exact*
+//! (the rows it returns all match: the condition is not checked again),
+//! *inexact* (it skips rows it can — a Parquet row group's statistics —
+//! and the condition is checked again here) or nothing (checked here).  A
+//! `LIMIT` is sent only when every condition was exact.  The bid is made
+//! when the statement is planned, from the options alone: planning
+//! touches no file and no network.  `EXPLAIN` shows what was sent.
+//!
+//! **What may be read.**  A server's or a file's locations
+//! ([`Connector::locations`]) are checked against the database's
+//! `external_roots` (directories) and `external_urls` (URL prefixes),
+//! when the object is made and at every read: an administrator may read
+//! any; anyone else only what is listed (`42501`).  A connector that
+//! follows a redirect checks each target ([`Context::check_url`]).
+//!
+//! Records are in the catalog, `00 29`: servers `00 29 00 <name>`, user
+//! mappings `00 29 01 <server> 00 <role>`, foreign tables `00 29 02
+//! <name>`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use nucleus_kv::KvTxn;
+
+use crate::access;
+use crate::encoding::{Reader, Writer};
+use crate::error::{Error, Result};
+use crate::ext::CallContext;
+use crate::privileges::{self, Kind};
+use crate::secrets::Revealed;
+use crate::types::{DataType, Row, Value};
+
+pub use crate::models::Options;
+
+const SERVERS: [u8; 3] = [0x00, 0x29, 0x00];
+const MAPPINGS: [u8; 3] = [0x00, 0x29, 0x01];
+const TABLES: [u8; 3] = [0x00, 0x29, 0x02];
+const VERSION: u8 = 1;
+
+/// The role a user mapping for everyone is made for.
+pub const PUBLIC: &str = "public";
+
+// ---------------------------------------------------------------------
+// The connector contract
+// ---------------------------------------------------------------------
+
+/// A comparison a connector is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// `=`.
+    Eq,
+    /// `<>`.
+    Ne,
+    /// `<`.
+    Lt,
+    /// `<=`.
+    Le,
+    /// `>`.
+    Gt,
+    /// `>=`.
+    Ge,
+}
+
+impl Op {
+    /// Its SQL.
+    pub fn sql(self) -> &'static str {
+        match self {
+            Op::Eq => "=",
+            Op::Ne => "<>",
+            Op::Lt => "<",
+            Op::Le => "<=",
+            Op::Gt => ">",
+            Op::Ge => ">=",
+        }
+    }
+
+    /// Whether `ordering` (a value against the constant) satisfies it.
+    pub fn holds(self, ordering: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering::*;
+        match self {
+            Op::Eq => ordering == Equal,
+            Op::Ne => ordering != Equal,
+            Op::Lt => ordering == Less,
+            Op::Le => ordering != Greater,
+            Op::Gt => ordering == Greater,
+            Op::Ge => ordering != Less,
+        }
+    }
+}
+
+/// One conjunct of a statement's condition on a foreign table, as a
+/// connector is offered it: a column (its position among the table's
+/// columns) against constants.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Conjunct {
+    /// `column op value` (never NULL).
+    Compare {
+        /// The column.
+        column: usize,
+        /// The comparison.
+        op: Op,
+        /// The constant, of the column's type.
+        value: Value,
+    },
+    /// `column IS [NOT] NULL`.
+    IsNull {
+        /// The column.
+        column: usize,
+        /// `IS NOT NULL`.
+        negated: bool,
+    },
+    /// `column IN (values)` (none NULL).
+    In {
+        /// The column.
+        column: usize,
+        /// The constants.
+        values: Vec<Value>,
+    },
+    /// `column [I]LIKE pattern`.
+    Like {
+        /// The column.
+        column: usize,
+        /// The pattern (`%`, `_`, `\` escapes).
+        pattern: String,
+        /// `ILIKE`.
+        case_insensitive: bool,
+    },
+}
+
+impl Conjunct {
+    /// Its column.
+    pub fn column(&self) -> usize {
+        match self {
+            Conjunct::Compare { column, .. }
+            | Conjunct::IsNull { column, .. }
+            | Conjunct::In { column, .. }
+            | Conjunct::Like { column, .. } => *column,
+        }
+    }
+
+    /// It shown, its columns named by `names`.
+    pub fn show(&self, names: &[String]) -> String {
+        let n = |c: &usize| names.get(*c).cloned().unwrap_or_else(|| format!("#{c}"));
+        match self {
+            Conjunct::Compare { column, op, value } => {
+                format!("{} {} {}", n(column), op.sql(), literal(value))
+            }
+            Conjunct::IsNull { column, negated } => format!(
+                "{} IS {}NULL",
+                n(column),
+                if *negated { "NOT " } else { "" }
+            ),
+            Conjunct::In { column, values } => format!(
+                "{} IN ({})",
+                n(column),
+                values.iter().map(literal).collect::<Vec<_>>().join(", ")
+            ),
+            Conjunct::Like {
+                column,
+                pattern,
+                case_insensitive,
+            } => format!(
+                "{} {} {}",
+                n(column),
+                if *case_insensitive { "ILIKE" } else { "LIKE" },
+                literal(&Value::Text(pattern.clone()))
+            ),
+        }
+    }
+}
+
+fn literal(v: &Value) -> String {
+    match v {
+        Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::Null => "NULL".into(),
+        v => v.to_string(),
+    }
+}
+
+/// What a connector does with a conjunct it is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Support {
+    /// Every row it returns matches: not checked again.
+    Exact,
+    /// It skips rows it can; the rest are checked again.
+    Inexact,
+    /// Not sent: checked on the rows it returns.
+    No,
+}
+
+/// What a read asks of a connector.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Request {
+    /// The columns read (positions, ascending); the others may be NULL in
+    /// the rows returned.  `None`: every one.
+    pub columns: Option<Vec<usize>>,
+    /// The conjuncts sent, each one it bid [`Support::Exact`] or
+    /// [`Support::Inexact`] for.
+    pub conjuncts: Vec<Conjunct>,
+    /// The most rows wanted (sent only when every condition was exact).
+    pub limit: Option<u64>,
+}
+
+impl Request {
+    /// Whether column `c` is read.
+    pub fn reads(&self, c: usize) -> bool {
+        self.columns.as_ref().is_none_or(|cs| cs.contains(&c))
+    }
+}
+
+/// A source's column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceColumn {
+    /// Its name.
+    pub name: String,
+    /// Its type.
+    pub ty: DataType,
+    /// Whether it may be NULL.
+    pub nullable: bool,
+}
+
+/// A table a source has, for `IMPORT FOREIGN SCHEMA`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteTable {
+    /// Its name there.
+    pub name: String,
+    /// Its columns.
+    pub columns: Vec<SourceColumn>,
+    /// The options a foreign table for it is made with (`table 'name'`).
+    pub options: Vec<(String, String)>,
+}
+
+/// A place a connector reads, checked against the database's lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Location {
+    /// A local file or directory (`external_roots`).
+    Path(String),
+    /// A URL (`external_urls`).
+    Url(String),
+}
+
+/// Rows a connector returns.
+pub type Rows = Box<dyn Iterator<Item = Result<Row>> + Send>;
+
+/// What a connector is given when it reads.
+pub struct Context<'a> {
+    call: &'a CallContext<'a>,
+    secret: Option<Revealed>,
+    admin: bool,
+}
+
+impl<'a> Context<'a> {
+    /// The statement's context (its transaction, its registry).
+    pub fn call(&self) -> &CallContext<'a> {
+        self.call
+    }
+
+    /// The secret the user mapping or the server names (`secret 'name'`).
+    pub fn secret(&self) -> Option<&Revealed> {
+        self.secret.as_ref()
+    }
+
+    /// What the reader may read, kept for the read (a redirect's target,
+    /// a pattern's files are checked by it as they come).
+    pub fn policy(&self) -> Policy {
+        Policy::of(self.call.txn(), self.admin)
+    }
+
+    /// The time the statement has left (its `statement_timeout`), to bound
+    /// a connector's waits by.
+    pub fn time_left(&self) -> Option<std::time::Duration> {
+        crate::budget::time_left()
+    }
+}
+
+/// A kind of source (PLAN.md §M24).
+pub trait Connector: Send + Sync {
+    /// Its name: `FOREIGN DATA WRAPPER name`, `read_<name>(…)`.
+    fn name(&self) -> &str;
+
+    /// The file extensions it reads (`FROM 'x.csv'`), lower case, without
+    /// the dot.
+    fn extensions(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Checks options — a server's, a mapping's and a table's together —
+    /// when an object is made (`22023` for a wrong one).
+    fn check(&self, options: &Options) -> Result<()> {
+        let _ = options;
+        Ok(())
+    }
+
+    /// The places the options make it read: checked against the
+    /// database's lists when an object is made and at every read.
+    fn locations(&self, options: &Options) -> Vec<Location>;
+
+    /// What it does with `conjunct`, from the options alone (no I/O).
+    fn bid(&self, options: &Options, columns: &[SourceColumn], conjunct: &Conjunct) -> Support {
+        let _ = (options, columns, conjunct);
+        Support::No
+    }
+
+    /// Roughly how many rows the source has, from the options alone.
+    fn estimate(&self, options: &Options) -> Option<f64> {
+        let _ = options;
+        None
+    }
+
+    /// The source's columns (a foreign table made without them, a file
+    /// read by name).
+    fn columns(&self, cx: &Context, options: &Options) -> Result<Vec<SourceColumn>>;
+
+    /// Reads: rows of `columns` (the table's, in order), each value of
+    /// its column's type or NULL — and only those the request's sent
+    /// conjuncts let through, when it bid them exact.
+    fn scan(
+        &self,
+        cx: &Context,
+        options: &Options,
+        columns: &[SourceColumn],
+        request: &Request,
+    ) -> Result<Rows>;
+
+    /// The tables of a remote schema (`IMPORT FOREIGN SCHEMA`).
+    fn tables(&self, cx: &Context, options: &Options, schema: &str) -> Result<Vec<RemoteTable>> {
+        let _ = (cx, options, schema);
+        Err(Error::feature(format!(
+            "foreign data wrapper \"{}\" cannot list a remote schema",
+            self.name()
+        )))
+    }
+}
+
+fn connectors() -> &'static RwLock<HashMap<String, Arc<dyn Connector>>> {
+    static C: OnceLock<RwLock<HashMap<String, Arc<dyn Connector>>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// Registers a connector for the process (`Registry::add_connector`).
+pub fn register(c: Arc<dyn Connector>) -> Result<()> {
+    let mut m = connectors().write().unwrap_or_else(|e| e.into_inner());
+    let name = c.name().to_ascii_lowercase();
+    if m.contains_key(&name) {
+        return Err(Error::duplicate_object(format!(
+            "foreign data wrapper \"{name}\" is registered already"
+        )));
+    }
+    m.insert(name, c);
+    Ok(())
+}
+
+/// The connector named `name`.
+pub fn connector(name: &str) -> Result<Arc<dyn Connector>> {
+    let m = connectors().read().unwrap_or_else(|e| e.into_inner());
+    m.get(&name.to_ascii_lowercase()).cloned().ok_or_else(|| {
+        let mut known: Vec<&String> = m.keys().collect();
+        known.sort();
+        Error::undefined_object(format!("foreign data wrapper \"{name}\" does not exist"))
+            .with_hint(if known.is_empty() {
+                "this server has no connectors (the files and pg-fdw modules add them)".into()
+            } else {
+                format!(
+                    "there are: {}",
+                    known
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+    })
+}
+
+/// The connector that reads files ending in `.ext` (`FROM 'x.ext'`).
+pub fn by_extension(path: &str) -> Option<Arc<dyn Connector>> {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.split(['?', '#']).next().unwrap_or(&lower);
+    // `x.csv.gz`: the extension before a compression's.
+    let mut parts: Vec<&str> = base.rsplit('/').next().unwrap_or(base).split('.').collect();
+    if parts.len() > 2 && matches!(parts.last(), Some(&("gz" | "zst" | "zstd"))) {
+        parts.pop();
+    }
+    let ext = parts.last()?;
+    let m = connectors().read().unwrap_or_else(|e| e.into_inner());
+    let mut names: Vec<&String> = m.keys().collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|n| &m[n])
+        .find(|c| c.extensions().contains(ext))
+        .cloned()
+}
+
+// ---------------------------------------------------------------------
+// The catalog
+// ---------------------------------------------------------------------
+
+/// A server.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Server {
+    /// Its name.
+    pub name: String,
+    /// Its connector.
+    pub wrapper: String,
+    /// Its maker.
+    pub owner: String,
+    /// Its options.
+    pub options: Vec<(String, String)>,
+}
+
+/// A user mapping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mapping {
+    /// The server.
+    pub server: String,
+    /// The role (`public`: everyone's).
+    pub role: String,
+    /// Its options.
+    pub options: Vec<(String, String)>,
+}
+
+/// A foreign table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignTable {
+    /// Its name.
+    pub name: String,
+    /// Its server.
+    pub server: String,
+    /// Its maker.
+    pub owner: String,
+    /// Its columns.
+    pub columns: Vec<SourceColumn>,
+    /// Its options.
+    pub options: Vec<(String, String)>,
+}
+
+fn write_options(w: &mut Writer, o: &[(String, String)]) {
+    w.u32(o.len() as u32);
+    for (k, v) in o {
+        w.str(k).str(v);
+    }
+}
+
+fn read_options(r: &mut Reader) -> Result<Vec<(String, String)>> {
+    let n = r.u32()?;
+    (0..n).map(|_| Ok((r.str()?, r.str()?))).collect()
+}
+
+fn key(prefix: &[u8], parts: &[&str]) -> Vec<u8> {
+    let mut k = prefix.to_vec();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            k.push(0);
+        }
+        k.extend_from_slice(p.as_bytes());
+    }
+    k
+}
+
+impl Server {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        w.u8(VERSION)
+            .str(&self.name)
+            .str(&self.wrapper)
+            .str(&self.owner);
+        write_options(&mut w, &self.options);
+        w.0
+    }
+
+    fn decode(b: &[u8]) -> Result<Server> {
+        let mut r = Reader::new(b);
+        let _ = r.u8()?;
+        Ok(Server {
+            name: r.str()?,
+            wrapper: r.str()?,
+            owner: r.str()?,
+            options: read_options(&mut r)?,
+        })
+    }
+}
+
+impl Mapping {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        w.u8(VERSION).str(&self.server).str(&self.role);
+        write_options(&mut w, &self.options);
+        w.0
+    }
+
+    fn decode(b: &[u8]) -> Result<Mapping> {
+        let mut r = Reader::new(b);
+        let _ = r.u8()?;
+        Ok(Mapping {
+            server: r.str()?,
+            role: r.str()?,
+            options: read_options(&mut r)?,
+        })
+    }
+}
+
+impl ForeignTable {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        w.u8(VERSION)
+            .str(&self.name)
+            .str(&self.server)
+            .str(&self.owner);
+        w.u32(self.columns.len() as u32);
+        for c in &self.columns {
+            w.str(&c.name);
+            crate::catalog::write_type(&mut w, c.ty);
+            w.u8(c.nullable as u8);
+        }
+        write_options(&mut w, &self.options);
+        w.0
+    }
+
+    fn decode(b: &[u8]) -> Result<ForeignTable> {
+        let mut r = Reader::new(b);
+        let _ = r.u8()?;
+        let (name, server, owner) = (r.str()?, r.str()?, r.str()?);
+        let n = r.u32()?;
+        let mut columns = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            columns.push(SourceColumn {
+                name: r.str()?,
+                ty: crate::catalog::read_type(&mut r)?,
+                nullable: r.u8()? != 0,
+            });
+        }
+        Ok(ForeignTable {
+            name,
+            server,
+            owner,
+            columns,
+            options: read_options(&mut r)?,
+        })
+    }
+
+    /// Its column names.
+    pub fn names(&self) -> Vec<String> {
+        self.columns.iter().map(|c| c.name.clone()).collect()
+    }
+}
+
+fn scan_prefix(txn: &dyn KvTxn, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let end = nucleus_kv::prefix_end(prefix).expect("a prefix");
+    let mut out = Vec::new();
+    for e in txn.scan(
+        std::ops::Bound::Included(prefix),
+        std::ops::Bound::Excluded(&end[..]),
+    )? {
+        out.push(e?.1.to_vec());
+    }
+    Ok(out)
+}
+
+/// Server `name`.
+pub fn server(txn: &dyn KvTxn, name: &str) -> Result<Option<Server>> {
+    txn.get(&key(&SERVERS, &[name]))?
+        .map(|b| Server::decode(&b))
+        .transpose()
+}
+
+fn existing_server(txn: &dyn KvTxn, name: &str) -> Result<Server> {
+    server(txn, name)?
+        .ok_or_else(|| Error::undefined_object(format!("server \"{name}\" does not exist")))
+}
+
+/// Every server, by name.
+pub fn servers(txn: &dyn KvTxn) -> Result<Vec<Server>> {
+    scan_prefix(txn, &SERVERS)?
+        .iter()
+        .map(|b| Server::decode(b))
+        .collect()
+}
+
+/// Every user mapping, by server and role.
+pub fn mappings(txn: &dyn KvTxn) -> Result<Vec<Mapping>> {
+    scan_prefix(txn, &MAPPINGS)?
+        .iter()
+        .map(|b| Mapping::decode(b))
+        .collect()
+}
+
+/// Foreign table `name`.
+pub fn table(txn: &dyn KvTxn, name: &str) -> Result<Option<ForeignTable>> {
+    txn.get(&key(&TABLES, &[name]))?
+        .map(|b| ForeignTable::decode(&b))
+        .transpose()
+}
+
+/// Every foreign table, by name.
+pub fn tables(txn: &dyn KvTxn) -> Result<Vec<ForeignTable>> {
+    scan_prefix(txn, &TABLES)?
+        .iter()
+        .map(|b| ForeignTable::decode(b))
+        .collect()
+}
+
+/// The mapping `role` reads server `server` with: its own, else
+/// `PUBLIC`'s.
+pub fn mapping_for(txn: &dyn KvTxn, server: &str, role: &str) -> Result<Option<Mapping>> {
+    for r in [role, PUBLIC] {
+        if let Some(b) = txn.get(&key(&MAPPINGS, &[server, r]))? {
+            return Ok(Some(Mapping::decode(&b)?));
+        }
+    }
+    Ok(None)
+}
+
+/// Option names that hold a credential, refused as text (a secret names
+/// it instead).
+fn credential(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret_access_key",
+        "token",
+        "api_key",
+        "private_key",
+    ]
+    .iter()
+    .any(|c| n == *c || n.ends_with(&format!("_{c}")))
+}
+
+/// Checks options as written: each named once, no credential as text,
+/// and a `secret` that exists and the maker may use.
+fn check_written(txn: &dyn KvTxn, options: &[(String, String)]) -> Result<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (k, v) in options {
+        if seen.contains(&k.as_str()) {
+            return Err(Error::invalid_parameter(format!(
+                "option \"{k}\" given twice"
+            )));
+        }
+        seen.push(k);
+        if credential(k) {
+            return Err(Error::invalid_parameter(format!(
+                "option \"{k}\" would keep a credential as text"
+            ))
+            .with_hint(
+                "keep it in a secret (CREATE SECRET name VALUE '…') and name that: secret 'name'",
+            ));
+        }
+        if k == "secret" {
+            if crate::secrets::get(txn, v)?.is_none() {
+                return Err(Error::undefined_object(format!(
+                    "secret \"{v}\" does not exist"
+                )));
+            }
+            privileges::Checker::new().require(txn, Kind::Secret, v, privileges::USAGE, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Options merged, the later's winning: a server's, a mapping's, a
+/// table's.
+pub fn merged(layers: &[&[(String, String)]]) -> Options {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for layer in layers {
+        for (k, v) in layer.iter() {
+            match out.iter_mut().find(|(o, _)| o == k) {
+                Some(slot) => slot.1 = v.clone(),
+                None => out.push((k.clone(), v.clone())),
+            }
+        }
+    }
+    Options(out)
+}
+
+fn object_exists(txn: &dyn KvTxn, name: &str) -> Result<bool> {
+    Ok(crate::catalog::get_table(txn, name)?.is_some() || table(txn, name)?.is_some())
+}
+
+/// `CREATE SERVER [IF NOT EXISTS] name FOREIGN DATA WRAPPER w OPTIONS (…)`.
+pub fn create_server(
+    txn: &mut dyn KvTxn,
+    name: &str,
+    wrapper: &str,
+    options: &[(String, String)],
+    if_not_exists: bool,
+) -> Result<()> {
+    if server(&*txn, name)?.is_some() {
+        if if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::duplicate_object(format!(
+            "server \"{name}\" already exists"
+        )));
+    }
+    let c = connector(wrapper)?;
+    check_written(&*txn, options)?;
+    let o = Options(options.to_vec());
+    c.check(&o)?;
+    let admin = access::current().superuser;
+    for l in c.locations(&o) {
+        allowed(&*txn, &l, admin)?;
+    }
+    let s = Server {
+        name: name.to_string(),
+        wrapper: c.name().to_ascii_lowercase(),
+        owner: access::current().user.clone(),
+        options: options.to_vec(),
+    };
+    txn.put(&key(&SERVERS, &[name]), &s.encode())?;
+    Ok(())
+}
+
+/// `DROP SERVER [IF EXISTS] name [CASCADE]`: with `CASCADE`, its user
+/// mappings and foreign tables too; its mappings always.
+pub fn drop_server(txn: &mut dyn KvTxn, name: &str, if_exists: bool, cascade: bool) -> Result<()> {
+    if server(&*txn, name)?.is_none() {
+        if if_exists {
+            return Ok(());
+        }
+        return Err(Error::undefined_object(format!(
+            "server \"{name}\" does not exist"
+        )));
+    }
+    let using: Vec<ForeignTable> = tables(&*txn)?
+        .into_iter()
+        .filter(|t| t.server == name)
+        .collect();
+    if !using.is_empty() && !cascade {
+        return Err(Error::dependent_objects(format!(
+            "cannot drop server \"{name}\" because foreign tables depend on it: {}",
+            using
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .with_hint("use DROP ... CASCADE to drop the dependent objects too"));
+    }
+    for t in using {
+        drop_table(txn, &t.name, false)?;
+    }
+    for m in mappings(&*txn)?.into_iter().filter(|m| m.server == name) {
+        txn.delete(&key(&MAPPINGS, &[&m.server, &m.role]))?;
+    }
+    txn.delete(&key(&SERVERS, &[name]))?;
+    privileges::forget(txn, Kind::Server, name)
+}
+
+/// `ALTER SERVER name OPTIONS (…)`: options set, added or dropped.
+pub fn alter_server(txn: &mut dyn KvTxn, name: &str, changes: &[OptionChange]) -> Result<()> {
+    let mut s = existing_server(&*txn, name)?;
+    s.options = changed(&s.options, changes)?;
+    check_written(&*txn, &s.options)?;
+    let c = connector(&s.wrapper)?;
+    let o = Options(s.options.clone());
+    c.check(&o)?;
+    let admin = access::current().superuser;
+    for l in c.locations(&o) {
+        allowed(&*txn, &l, admin)?;
+    }
+    txn.put(&key(&SERVERS, &[name]), &s.encode())?;
+    Ok(())
+}
+
+/// One change of `ALTER … OPTIONS (…)`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OptionChange {
+    /// `[ADD] name 'value'`.
+    Add(String, String),
+    /// `SET name 'value'`.
+    Set(String, String),
+    /// `DROP name`.
+    Drop(String),
+}
+
+fn changed(
+    options: &[(String, String)],
+    changes: &[OptionChange],
+) -> Result<Vec<(String, String)>> {
+    let mut o = options.to_vec();
+    for c in changes {
+        match c {
+            OptionChange::Add(k, v) => {
+                if o.iter().any(|(n, _)| n == k) {
+                    return Err(Error::duplicate_object(format!(
+                        "option \"{k}\" provided more than once"
+                    )));
+                }
+                o.push((k.clone(), v.clone()));
+            }
+            OptionChange::Set(k, v) => match o.iter_mut().find(|(n, _)| n == k) {
+                Some(slot) => slot.1 = v.clone(),
+                None => {
+                    return Err(Error::undefined_object(format!("option \"{k}\" not found")));
+                }
+            },
+            OptionChange::Drop(k) => {
+                let before = o.len();
+                o.retain(|(n, _)| n != k);
+                if o.len() == before {
+                    return Err(Error::undefined_object(format!("option \"{k}\" not found")));
+                }
+            }
+        }
+    }
+    Ok(o)
+}
+
+/// `CREATE USER MAPPING [IF NOT EXISTS] FOR role SERVER s OPTIONS (…)`.
+pub fn create_mapping(
+    txn: &mut dyn KvTxn,
+    role: &str,
+    server_name: &str,
+    options: &[(String, String)],
+    if_not_exists: bool,
+) -> Result<()> {
+    let s = existing_server(&*txn, server_name)?;
+    let role = resolve_role(role);
+    if role != PUBLIC && crate::roles::get(&*txn, &role)?.is_none() {
+        return Err(Error::undefined_object(format!(
+            "role \"{role}\" does not exist"
+        )));
+    }
+    may_map(&*txn, &s, &role)?;
+    let k = key(&MAPPINGS, &[server_name, &role]);
+    if txn.get(&k)?.is_some() {
+        if if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::duplicate_object(format!(
+            "user mapping for \"{role}\" already exists for server \"{server_name}\""
+        )));
+    }
+    check_written(&*txn, options)?;
+    connector(&s.wrapper)?.check(&merged(&[&s.options, options]))?;
+    let m = Mapping {
+        server: server_name.to_string(),
+        role: role.clone(),
+        options: options.to_vec(),
+    };
+    txn.put(&k, &m.encode())?;
+    Ok(())
+}
+
+/// `ALTER USER MAPPING FOR role SERVER s OPTIONS (…)`.
+pub fn alter_mapping(
+    txn: &mut dyn KvTxn,
+    role: &str,
+    server_name: &str,
+    changes: &[OptionChange],
+) -> Result<()> {
+    let s = existing_server(&*txn, server_name)?;
+    let role = resolve_role(role);
+    may_map(&*txn, &s, &role)?;
+    let k = key(&MAPPINGS, &[server_name, &role]);
+    let Some(b) = txn.get(&k)? else {
+        return Err(Error::undefined_object(format!(
+            "user mapping for \"{role}\" does not exist for server \"{server_name}\""
+        )));
+    };
+    let mut m = Mapping::decode(&b)?;
+    m.options = changed(&m.options, changes)?;
+    check_written(&*txn, &m.options)?;
+    connector(&s.wrapper)?.check(&merged(&[&s.options, &m.options]))?;
+    txn.put(&k, &m.encode())?;
+    Ok(())
+}
+
+/// `DROP USER MAPPING [IF EXISTS] FOR role SERVER s`.
+pub fn drop_mapping(
+    txn: &mut dyn KvTxn,
+    role: &str,
+    server_name: &str,
+    if_exists: bool,
+) -> Result<()> {
+    let role = resolve_role(role);
+    let k = key(&MAPPINGS, &[server_name, &role]);
+    if txn.get(&k)?.is_none() {
+        if if_exists {
+            return Ok(());
+        }
+        return Err(Error::undefined_object(format!(
+            "user mapping for \"{role}\" does not exist for server \"{server_name}\""
+        )));
+    }
+    if let Some(s) = server(&*txn, server_name)? {
+        may_map(&*txn, &s, &role)?;
+    }
+    txn.delete(&k)?;
+    Ok(())
+}
+
+fn resolve_role(role: &str) -> String {
+    match role.to_ascii_lowercase().as_str() {
+        "current_user" | "user" | "current_role" | "session_user" => access::current().user.clone(),
+        "public" => PUBLIC.to_string(),
+        _ => role.to_string(),
+    }
+}
+
+/// A mapping is made by the server's owner (or an administrator), or by
+/// a role for itself when it may use the server (as PostgreSQL).
+fn may_map(txn: &dyn KvTxn, s: &Server, role: &str) -> Result<()> {
+    let who = access::current();
+    if who.superuser || who.user == s.owner {
+        return Ok(());
+    }
+    if role == who.user {
+        return privileges::Checker::new().require(
+            txn,
+            Kind::Server,
+            &s.name,
+            privileges::USAGE,
+            None,
+        );
+    }
+    Err(Error::insufficient_privilege(format!(
+        "must be owner of server {}",
+        s.name
+    )))
+}
+
+/// `CREATE FOREIGN TABLE [IF NOT EXISTS] name [(columns)] SERVER s
+/// OPTIONS (…)`: its columns asked of the source when none are given.
+pub fn create_table(
+    txn: &mut dyn KvTxn,
+    registry: &crate::ext::Registry,
+    name: &str,
+    columns: Vec<SourceColumn>,
+    server_name: &str,
+    options: &[(String, String)],
+    if_not_exists: bool,
+) -> Result<()> {
+    if object_exists(&*txn, name)? {
+        if if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::duplicate_table(format!(
+            "relation \"{name}\" already exists"
+        )));
+    }
+    let s = existing_server(&*txn, server_name)?;
+    privileges::Checker::new().require(
+        &*txn,
+        Kind::Server,
+        server_name,
+        privileges::USAGE,
+        None,
+    )?;
+    check_written(&*txn, options)?;
+    let mut t = ForeignTable {
+        name: name.to_string(),
+        server: server_name.to_string(),
+        owner: access::current().user.clone(),
+        columns,
+        options: options.to_vec(),
+    };
+    let c = connector(&s.wrapper)?;
+    let user = access::current().user.clone();
+    let mapping = mapping_for(&*txn, server_name, &user)?;
+    let o = merged(&[
+        &s.options,
+        mapping.as_ref().map_or(&[][..], |m| &m.options[..]),
+        &t.options,
+    ]);
+    c.check(&o)?;
+    let admin = access::current().superuser;
+    for l in c.locations(&o) {
+        allowed(&*txn, &l, admin)?;
+    }
+    if t.columns.is_empty() {
+        let call = CallContext::new(&*txn, registry);
+        let cx = context(&call, &o, admin)?;
+        t.columns = c.columns(&cx, &o)?;
+        if t.columns.is_empty() {
+            return Err(Error::invalid_parameter(format!(
+                "the source of foreign table \"{name}\" has no columns"
+            )));
+        }
+    }
+    let mut seen = Vec::new();
+    for col in &t.columns {
+        if seen.contains(&&col.name) {
+            return Err(Error::duplicate_column(format!(
+                "column \"{}\" specified more than once",
+                col.name
+            )));
+        }
+        seen.push(&col.name);
+    }
+    txn.put(&key(&TABLES, &[name]), &t.encode())?;
+    Ok(())
+}
+
+/// `DROP FOREIGN TABLE [IF EXISTS] name`; its grants go with it.
+pub fn drop_table(txn: &mut dyn KvTxn, name: &str, if_exists: bool) -> Result<()> {
+    if table(&*txn, name)?.is_none() {
+        if if_exists {
+            return Ok(());
+        }
+        return Err(Error::undefined_table(format!(
+            "foreign table \"{name}\" does not exist"
+        )));
+    }
+    txn.delete(&key(&TABLES, &[name]))?;
+    privileges::forget(txn, Kind::Table, name)
+}
+
+/// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (…) | EXCEPT (…)] FROM SERVER
+/// s INTO local [OPTIONS (…)]`: a foreign table for each of the remote
+/// schema's tables, under its own name (one already there is an error,
+/// as PostgreSQL's).  The names made.
+pub fn import_schema(
+    txn: &mut dyn KvTxn,
+    registry: &crate::ext::Registry,
+    remote: &str,
+    server_name: &str,
+    filter: &ImportFilter,
+    options: &[(String, String)],
+) -> Result<Vec<String>> {
+    let s = existing_server(&*txn, server_name)?;
+    privileges::Checker::new().require(
+        &*txn,
+        Kind::Server,
+        server_name,
+        privileges::USAGE,
+        None,
+    )?;
+    check_written(&*txn, options)?;
+    let c = connector(&s.wrapper)?;
+    let user = access::current().user.clone();
+    let mapping = mapping_for(&*txn, server_name, &user)?;
+    let o = merged(&[
+        &s.options,
+        mapping.as_ref().map_or(&[][..], |m| &m.options[..]),
+        options,
+    ]);
+    let admin = access::current().superuser;
+    for l in c.locations(&o) {
+        allowed(&*txn, &l, admin)?;
+    }
+    let found = {
+        let call = CallContext::new(&*txn, registry);
+        let cx = context(&call, &o, admin)?;
+        c.tables(&cx, &o, remote)?
+    };
+    let mut made = Vec::new();
+    for rt in found {
+        let wanted = match filter {
+            ImportFilter::All => true,
+            ImportFilter::LimitTo(names) => names.contains(&rt.name),
+            ImportFilter::Except(names) => !names.contains(&rt.name),
+        };
+        if !wanted {
+            continue;
+        }
+        if object_exists(&*txn, &rt.name)? {
+            return Err(Error::duplicate_table(format!(
+                "relation \"{}\" already exists",
+                rt.name
+            )));
+        }
+        let mut topts = rt.options.clone();
+        for (k, v) in options {
+            if !topts.iter().any(|(n, _)| n == k) {
+                topts.push((k.clone(), v.clone()));
+            }
+        }
+        let t = ForeignTable {
+            name: rt.name.clone(),
+            server: server_name.to_string(),
+            owner: user.clone(),
+            columns: rt.columns,
+            options: topts,
+        };
+        txn.put(&key(&TABLES, &[&t.name]), &t.encode())?;
+        made.push(t.name);
+    }
+    Ok(made)
+}
+
+/// Which remote tables `IMPORT FOREIGN SCHEMA` imports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportFilter {
+    /// Every one.
+    All,
+    /// `LIMIT TO (…)`.
+    LimitTo(Vec<String>),
+    /// `EXCEPT (…)`.
+    Except(Vec<String>),
+}
+
+/// A role renamed: its mappings follow.
+pub fn rename_role(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
+    for mut m in mappings(&*txn)?.into_iter().filter(|m| m.role == from) {
+        txn.delete(&key(&MAPPINGS, &[&m.server, &m.role]))?;
+        m.role = to.to_string();
+        txn.put(&key(&MAPPINGS, &[&m.server, &m.role]), &m.encode())?;
+    }
+    for s in servers(&*txn)?.into_iter().filter(|s| s.owner == from) {
+        let mut s = s;
+        s.owner = to.to_string();
+        txn.put(&key(&SERVERS, &[&s.name]), &s.encode())?;
+    }
+    for t in tables(&*txn)?.into_iter().filter(|t| t.owner == from) {
+        let mut t = t;
+        t.owner = to.to_string();
+        txn.put(&key(&TABLES, &[&t.name]), &t.encode())?;
+    }
+    Ok(())
+}
+
+/// What `role` owns here, for `DROP ROLE` (`server s`, `foreign table t`).
+pub fn owned_by(txn: &dyn KvTxn, role: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = servers(txn)?
+        .into_iter()
+        .filter(|s| s.owner == role)
+        .map(|s| format!("server {}", s.name))
+        .collect();
+    out.extend(
+        tables(txn)?
+            .into_iter()
+            .filter(|t| t.owner == role)
+            .map(|t| format!("foreign table {}", t.name)),
+    );
+    out.extend(
+        mappings(txn)?
+            .into_iter()
+            .filter(|m| m.role == role)
+            .map(|m| format!("user mapping for {} on server {}", m.role, m.server)),
+    );
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------
+// What may be read
+// ---------------------------------------------------------------------
+
+/// What a reader may read: everything (an administrator), else what is
+/// under the database's `external_roots` and `external_urls` when the
+/// read began.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Policy {
+    admin: bool,
+    roots: Vec<String>,
+    urls: Vec<String>,
+}
+
+fn list(txn: &dyn KvTxn, setting: &str) -> Vec<String> {
+    crate::dbsettings::get(txn, setting)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+impl Policy {
+    /// The current database's, for a reader who is an administrator or
+    /// not.
+    pub fn of(txn: &dyn KvTxn, admin: bool) -> Policy {
+        Policy {
+            admin,
+            roots: if admin {
+                Vec::new()
+            } else {
+                list(txn, "external_roots")
+            },
+            urls: if admin {
+                Vec::new()
+            } else {
+                list(txn, "external_urls")
+            },
+        }
+    }
+
+    /// Whether the reader is an administrator (the server's own
+    /// credentials, its environment's, are only theirs to use).
+    pub fn admin(&self) -> bool {
+        self.admin
+    }
+
+    /// Checks a location (`42501`).
+    pub fn check(&self, l: &Location) -> Result<()> {
+        if self.admin {
+            return Ok(());
+        }
+        let (setting, what, kind, prefixes) = match l {
+            Location::Path(p) => ("external_roots", p.as_str(), "file", &self.roots),
+            Location::Url(u) => ("external_urls", u.as_str(), "URL", &self.urls),
+        };
+        if prefixes.iter().any(|p| under(what, p)) {
+            return Ok(());
+        }
+        Err(Error::insufficient_privilege(format!(
+            "reading the {kind} {what} is not allowed: it is not under the database's {setting}"
+        ))
+        .with_hint(format!(
+            "an administrator lists it: ALTER DATABASE nucleus SET {setting} = '<prefix>, …'"
+        )))
+    }
+
+    /// Whether a connection for `url` may go to a private, loopback or
+    /// link-local address: an administrator's may, and a URL listed in
+    /// `external_urls` may (the administrator listed it); else not (a
+    /// user cannot make the server reach its own network).
+    pub fn private_addresses(&self, url: &str) -> bool {
+        self.admin || self.urls.iter().any(|p| under(url, p))
+    }
+}
+
+/// Whether `what` is `prefix` or below it: a path below a directory, a
+/// URL below a prefix — at a boundary (`/data` is not `/database`), and
+/// never through `..`.
+fn under(what: &str, prefix: &str) -> bool {
+    if what.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    let prefix = prefix.trim_end_matches('/');
+    let lw = what.to_ascii_lowercase();
+    let lp = prefix.to_ascii_lowercase();
+    // A URL's scheme and host compare without case; the rest as written.
+    let (w, p) = if lp.contains("://") {
+        let host_end = |s: &str| {
+            s.find("://")
+                .map(|i| i + 3)
+                .map_or(0, |i| s[i..].find('/').map_or(s.len(), |j| i + j))
+        };
+        let (wh, ph) = (host_end(what), host_end(prefix));
+        if lw[..wh.min(lw.len())] != lp[..ph.min(lp.len())] {
+            return false;
+        }
+        (&what[wh.min(what.len())..], &prefix[ph.min(prefix.len())..])
+    } else {
+        (what, prefix)
+    };
+    match w.strip_prefix(p) {
+        Some(rest) => {
+            p.is_empty() || rest.is_empty() || rest.starts_with('/') || rest.starts_with('?')
+        }
+        None => false,
+    }
+}
+
+/// Checks a location: an administrator's any; anyone else's only under
+/// the database's `external_roots` (paths) or `external_urls` (URLs).
+pub fn allowed(txn: &dyn KvTxn, l: &Location, admin: bool) -> Result<()> {
+    Policy::of(txn, admin).check(l)
+}
+
+fn context<'a>(call: &'a CallContext<'a>, options: &Options, admin: bool) -> Result<Context<'a>> {
+    let secret = match options.get("secret") {
+        Some(s) => Some(crate::secrets::reveal(call.txn(), s)?),
+        None => None,
+    };
+    Ok(Context {
+        call,
+        secret,
+        admin,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------
+
+/// What a plan reads: a foreign table, or a file named in the statement.
+#[derive(Clone, PartialEq)]
+pub struct Source {
+    /// The name `EXPLAIN` shows (the table's, the file's).
+    pub name: String,
+    /// Its connector.
+    pub wrapper: String,
+    /// The foreign table's server, or `None` for a file read by name.
+    pub server: Option<String>,
+    /// The table's options (a file's: its location and those given).
+    pub options: Vec<(String, String)>,
+    /// The server's options when the statement was planned (what bids
+    /// and estimates are made from; a read takes them anew).
+    pub server_options: Vec<(String, String)>,
+    /// Its columns.
+    pub columns: Vec<SourceColumn>,
+}
+
+impl std::fmt::Debug for Source {
+    // Options may name places, never credentials (those are secrets): a
+    // plan's debug form shows the name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Source({} using {})", self.name, self.wrapper)
+    }
+}
+
+impl Source {
+    /// A foreign table's.
+    pub fn of_table(txn: &dyn KvTxn, t: &ForeignTable) -> Result<Source> {
+        let s = existing_server(txn, &t.server)?;
+        Ok(Source {
+            name: t.name.clone(),
+            wrapper: s.wrapper,
+            server: Some(t.server.clone()),
+            options: t.options.clone(),
+            server_options: s.options,
+            columns: t.columns.clone(),
+        })
+    }
+
+    /// A file read by name (`FROM 'x.csv'`, `read_csv('x.csv', …)`): its
+    /// columns asked of the connector now.
+    pub fn of_file(
+        call: &CallContext,
+        wrapper: &str,
+        location: &str,
+        options: Vec<(String, String)>,
+    ) -> Result<Source> {
+        let c = connector(wrapper)?;
+        check_written(call.txn(), &options)?;
+        let mut all = vec![("location".to_string(), location.to_string())];
+        all.extend(options);
+        let o = Options(all.clone());
+        c.check(&o)?;
+        let admin = access::current().superuser;
+        for l in c.locations(&o) {
+            allowed(call.txn(), &l, admin)?;
+        }
+        let cx = context(call, &o, admin)?;
+        let columns = c.columns(&cx, &o)?;
+        Ok(Source {
+            name: location.to_string(),
+            wrapper: c.name().to_ascii_lowercase(),
+            server: None,
+            options: all,
+            server_options: Vec::new(),
+            columns,
+        })
+    }
+
+    /// Its column names.
+    pub fn names(&self) -> Vec<String> {
+        self.columns.iter().map(|c| c.name.clone()).collect()
+    }
+
+    /// The options the connector plans with: the server's, then the
+    /// table's (no mapping's: a plan is not a user's).
+    fn plan_options(&self) -> Options {
+        merged(&[&self.server_options, &self.options])
+    }
+
+    /// What its connector does with each of `conjuncts` (no I/O).
+    pub fn bid(&self, conjuncts: &[Conjunct]) -> Vec<Support> {
+        let Ok(c) = connector(&self.wrapper) else {
+            return vec![Support::No; conjuncts.len()];
+        };
+        let o = self.plan_options();
+        conjuncts
+            .iter()
+            .map(|cj| c.bid(&o, &self.columns, cj))
+            .collect()
+    }
+
+    /// Roughly how many rows it has.
+    pub fn estimate(&self) -> Option<f64> {
+        connector(&self.wrapper)
+            .ok()?
+            .estimate(&self.plan_options())
+    }
+
+    /// Reads it as the current user: `SELECT` on a foreign table and
+    /// `USAGE` on its server checked by the binder; here its user mapping,
+    /// its locations, and the values' types (a connector's value of
+    /// another type is cast, one that does not cast is an error).
+    pub fn scan(&self, call: &CallContext, request: &Request) -> Result<Rows> {
+        let txn = call.txn();
+        let c = connector(&self.wrapper)?;
+        let who = access::current();
+        let o = match &self.server {
+            Some(name) => {
+                let s = existing_server(txn, name)?;
+                let m = mapping_for(txn, name, &who.user)?;
+                merged(&[
+                    &s.options,
+                    m.as_ref().map_or(&[][..], |m| &m.options[..]),
+                    &self.options,
+                ])
+            }
+            None => Options(self.options.clone()),
+        };
+        for l in c.locations(&o) {
+            allowed(txn, &l, who.superuser)?;
+        }
+        let cx = context(call, &o, who.superuser)?;
+        let rows = c.scan(&cx, &o, &self.columns, request)?;
+        let types: Vec<DataType> = self.columns.iter().map(|c| c.ty).collect();
+        let names = self.names();
+        let width = types.len();
+        let source = self.name.clone();
+        Ok(Box::new(rows.map(move |r| {
+            let mut row = r?;
+            if row.len() != width {
+                return Err(Error::internal(format!(
+                    "the source of {source} returned a row of {} columns, not {width}",
+                    row.len()
+                )));
+            }
+            for (i, v) in row.iter_mut().enumerate() {
+                if matches!(v, Value::Null) || v.data_type() == Some(types[i]) {
+                    continue;
+                }
+                let taken = std::mem::replace(v, Value::Null);
+                *v = taken.cast(types[i]).map_err(|e| {
+                    Error::invalid_text(format!(
+                        "column \"{}\" of {source}: {}",
+                        names[i], e.message
+                    ))
+                })?;
+            }
+            Ok(row)
+        })))
+    }
+}
+
+// ---------------------------------------------------------------------
+// Conditions as conjuncts
+// ---------------------------------------------------------------------
+
+/// `e` (over a foreign table's columns) as a conjunct a connector is
+/// offered, if it is one: a column against constants.
+pub(crate) fn conjunct(e: &crate::expr::Expr, columns: &[SourceColumn]) -> Option<Conjunct> {
+    use crate::ast::BinaryOp;
+    use crate::expr::Expr;
+    let constant = |e: &Expr, ty: DataType| -> Option<Value> {
+        match e {
+            Expr::Literal(Value::Null) => None,
+            Expr::Literal(v) if v.data_type() == Some(ty) => Some(v.clone()),
+            Expr::Literal(v) => v
+                .clone()
+                .cast(ty)
+                .ok()
+                .filter(|v| !matches!(v, Value::Null)),
+            _ => None,
+        }
+    };
+    let column = |e: &Expr| -> Option<usize> {
+        match e {
+            Expr::Column(c) if *c < columns.len() => Some(*c),
+            _ => None,
+        }
+    };
+    match e {
+        Expr::Binary(op, l, r) => {
+            let op = match op {
+                BinaryOp::Eq => Op::Eq,
+                BinaryOp::NotEq => Op::Ne,
+                BinaryOp::Lt => Op::Lt,
+                BinaryOp::LtEq => Op::Le,
+                BinaryOp::Gt => Op::Gt,
+                BinaryOp::GtEq => Op::Ge,
+                _ => return None,
+            };
+            let flip = |op: Op| match op {
+                Op::Lt => Op::Gt,
+                Op::Le => Op::Ge,
+                Op::Gt => Op::Lt,
+                Op::Ge => Op::Le,
+                o => o,
+            };
+            if let Some(c) = column(l) {
+                let value = constant(r, columns[c].ty)?;
+                return Some(Conjunct::Compare {
+                    column: c,
+                    op,
+                    value,
+                });
+            }
+            let c = column(r)?;
+            let value = constant(l, columns[c].ty)?;
+            Some(Conjunct::Compare {
+                column: c,
+                op: flip(op),
+                value,
+            })
+        }
+        Expr::IsNull(x, negated) => Some(Conjunct::IsNull {
+            column: column(x)?,
+            negated: *negated,
+        }),
+        Expr::InList(x, list, false) => {
+            let c = column(x)?;
+            let values = list
+                .iter()
+                .map(|v| constant(v, columns[c].ty))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Conjunct::In { column: c, values })
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated: false,
+            case_insensitive,
+        } => {
+            let c = column(expr)?;
+            if columns[c].ty != DataType::Text {
+                return None;
+            }
+            match &**pattern {
+                Expr::Literal(Value::Text(p)) => Some(Conjunct::Like {
+                    column: c,
+                    pattern: p.clone(),
+                    case_insensitive: *case_insensitive,
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether a value matches a conjunct (a connector's own check, after
+/// the values are read: `Support::Exact` by filtering).
+pub fn matches(c: &Conjunct, row: &[Value]) -> bool {
+    let v = &row[c.column()];
+    match c {
+        Conjunct::IsNull { negated, .. } => matches!(v, Value::Null) != *negated,
+        _ if matches!(v, Value::Null) => false,
+        Conjunct::Compare { op, value, .. } => cmp(v, value).is_some_and(|o| op.holds(o)),
+        Conjunct::In { values, .. } => values
+            .iter()
+            .any(|x| cmp(v, x) == Some(std::cmp::Ordering::Equal)),
+        Conjunct::Like {
+            pattern,
+            case_insensitive,
+            ..
+        } => match v {
+            Value::Text(s) if *case_insensitive => {
+                crate::expr::like(&s.to_lowercase(), &pattern.to_lowercase())
+            }
+            Value::Text(s) => crate::expr::like(s, pattern),
+            _ => false,
+        },
+    }
+}
+
+/// A conjunct's range for a column's minimum and maximum (a file's
+/// statistics): whether rows in `[min, max]` may match — `false` only
+/// when none can.
+pub fn may_match(c: &Conjunct, min: &Value, max: &Value, nulls: Option<u64>, rows: u64) -> bool {
+    use std::cmp::Ordering::*;
+    let all_null = nulls == Some(rows) && rows > 0;
+    match c {
+        Conjunct::IsNull { negated: false, .. } => nulls != Some(0),
+        Conjunct::IsNull { negated: true, .. } => !all_null,
+        _ if all_null => false,
+        _ if matches!(min, Value::Null) || matches!(max, Value::Null) => true,
+        Conjunct::Compare { op, value, .. } => {
+            let (Some(lo), Some(hi)) = (cmp(value, min), cmp(value, max)) else {
+                return true;
+            };
+            match op {
+                Op::Eq => lo != Less && hi != Greater,
+                Op::Ne => !(lo == Equal && hi == Equal),
+                Op::Lt => cmp(min, value) == Some(Less),
+                Op::Le => lo != Less,
+                Op::Gt => cmp(max, value) == Some(Greater),
+                Op::Ge => hi != Greater,
+            }
+        }
+        Conjunct::In { values, .. } => values.iter().any(|v| {
+            !matches!(
+                (cmp(v, min), cmp(v, max)),
+                (Some(Less), _) | (_, Some(Greater))
+            )
+        }),
+        Conjunct::Like { .. } => true,
+    }
+}
+
+/// Two values compared as SQL does (`None`: incomparable or NULL).
+fn cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    a.sql_cmp(b).ok().flatten()
+}

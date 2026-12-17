@@ -401,6 +401,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_kws(&mut self, kws: &[&str]) -> Result<()> {
+        for kw in kws {
+            self.expect_kw(kw)?;
+        }
+        Ok(())
+    }
+
     fn peek_op(&self, op: &str) -> bool {
         matches!(self.peek(), Some(Token::Op(o)) if *o == op)
     }
@@ -563,6 +570,17 @@ impl<'a> Parser<'a> {
             {
                 self.pos += 1;
                 Kind::Model
+            } else if self.peek_kw("foreign") && self.peek_at(1).is_some_and(|t| t.is("server")) {
+                self.pos += 2;
+                Kind::Server
+            } else if self.peek_kw("server")
+                && matches!(self.peek_at(1), Some(Token::Word(w) | Token::Quoted(w)) if w != "to" && w != "from")
+            {
+                self.pos += 1;
+                Kind::Server
+            } else if self.peek_kw("foreign") && self.peek_at(1).is_some_and(|t| t.is("table")) {
+                self.pos += 2;
+                Kind::Table
             } else if self.peek_kw("sequence")
                 && matches!(self.peek_at(1), Some(Token::Word(w) | Token::Quoted(w)) if w != "to" && w != "from")
             {
@@ -1275,6 +1293,7 @@ impl<'a> Parser<'a> {
                 })
             }
             "create" => self.create(),
+            "import" => self.import_foreign_schema(),
             "refresh" => {
                 self.pos += 1;
                 self.expect_kw("materialized")?;
@@ -1626,6 +1645,108 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `[OPTIONS (name 'value', …)]` (SQL/MED's form), or `[WITH (name =
+    /// value, …)]` (nucleus's).
+    fn foreign_options(&mut self) -> Result<Vec<(String, String)>> {
+        if self.peek_kw("with") {
+            return self.table_options();
+        }
+        if !self.eat_kw("options") {
+            return Ok(Vec::new());
+        }
+        self.expect_op("(")?;
+        let mut out = Vec::new();
+        if !self.eat_op(")") {
+            loop {
+                let k = self.ident()?;
+                let v = self.string_literal()?;
+                out.push((k, v));
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op(")")?;
+        }
+        Ok(out)
+    }
+
+    /// `(ADD name 'value' | SET name 'value' | DROP name, …)`.
+    fn option_changes(&mut self) -> Result<Vec<crate::foreign::OptionChange>> {
+        use crate::foreign::OptionChange;
+        self.expect_op("(")?;
+        let mut out = Vec::new();
+        loop {
+            let change = if self.eat_kw("set") {
+                let k = self.ident()?;
+                OptionChange::Set(k, self.string_literal()?)
+            } else if self.eat_kw("drop") {
+                OptionChange::Drop(self.ident()?)
+            } else {
+                self.eat_kw("add");
+                let k = self.ident()?;
+                OptionChange::Add(k, self.string_literal()?)
+            };
+            out.push(change);
+            if !self.eat_op(",") {
+                break;
+            }
+        }
+        self.expect_op(")")?;
+        Ok(out)
+    }
+
+    /// A user mapping's role: a name, `PUBLIC`, `CURRENT_USER`, `USER`.
+    fn mapping_role(&mut self) -> Result<String> {
+        for kw in [
+            "public",
+            "current_user",
+            "current_role",
+            "session_user",
+            "user",
+        ] {
+            if self.eat_kw(kw) {
+                return Ok(kw.to_string());
+            }
+        }
+        self.ident()
+    }
+
+    /// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (…) | EXCEPT (…)] FROM
+    /// SERVER s INTO local [OPTIONS (…)]`.
+    fn import_foreign_schema(&mut self) -> Result<Statement> {
+        self.expect_kw("import")?;
+        self.expect_kws(&["foreign", "schema"])?;
+        let remote = self.ident()?;
+        let names = |p: &mut Self| -> Result<Vec<String>> {
+            p.expect_op("(")?;
+            let mut v = vec![p.ident()?];
+            while p.eat_op(",") {
+                v.push(p.ident()?);
+            }
+            p.expect_op(")")?;
+            Ok(v)
+        };
+        let filter = if self.eat_kws(&["limit", "to"]) {
+            crate::foreign::ImportFilter::LimitTo(names(self)?)
+        } else if self.eat_kw("except") {
+            crate::foreign::ImportFilter::Except(names(self)?)
+        } else {
+            crate::foreign::ImportFilter::All
+        };
+        self.expect_kws(&["from", "server"])?;
+        let server = self.ident()?;
+        self.expect_kw("into")?;
+        let into = self.ident()?;
+        let options = self.foreign_options()?;
+        Ok(Statement::ImportForeignSchema {
+            remote,
+            server,
+            filter,
+            into,
+            options,
+        })
+    }
+
     fn create(&mut self) -> Result<Statement> {
         self.expect_kw("create")?;
         if self.eat_kw("branch") {
@@ -1799,6 +1920,76 @@ impl<'a> Parser<'a> {
                 name,
                 table,
                 columns,
+                if_not_exists,
+            });
+        }
+        if self.eat_kw("server") {
+            let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+            let name = self.ident()?;
+            // PostgreSQL's TYPE and VERSION: accepted, not kept.
+            if self.eat_kw("type") || self.eat_kw("version") {
+                self.string_literal()?;
+            }
+            if self.eat_kw("version") {
+                self.string_literal()?;
+            }
+            self.expect_kws(&["foreign", "data", "wrapper"])?;
+            let wrapper = self.ident()?;
+            let options = self.foreign_options()?;
+            return Ok(Statement::CreateServer {
+                name,
+                wrapper,
+                options,
+                if_not_exists,
+            });
+        }
+        if self.eat_kws(&["user", "mapping"]) {
+            let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+            self.expect_kw("for")?;
+            let role = self.mapping_role()?;
+            self.expect_kw("server")?;
+            let server = self.ident()?;
+            let options = self.foreign_options()?;
+            return Ok(Statement::CreateUserMapping {
+                role,
+                server,
+                options,
+                if_not_exists,
+            });
+        }
+        if self.eat_kws(&["foreign", "table"]) {
+            let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+            let name = self.relation()?;
+            let mut columns = Vec::new();
+            if self.eat_op("(") && !self.eat_op(")") {
+                loop {
+                    let col = self.ident()?;
+                    let (ty, m) = self.data_type()?;
+                    let mut not_null = false;
+                    loop {
+                        if self.eat_kws(&["not", "null"]) {
+                            not_null = true;
+                        } else if self.eat_kw("null") {
+                            not_null = false;
+                        } else {
+                            break;
+                        }
+                    }
+                    columns.push((col, ty, m, not_null));
+                    if !self.eat_op(",") {
+                        break;
+                    }
+                }
+                self.expect_op(")")?;
+            }
+            self.expect_kw("server")?;
+            let server = self.ident()?;
+            let options = self.foreign_options()?;
+            return Ok(Statement::CreateForeignTable {
+                name,
+                columns,
+                server,
+                options,
                 if_not_exists,
             });
         }
@@ -2663,6 +2854,45 @@ impl<'a> Parser<'a> {
 
     fn drop(&mut self) -> Result<Statement> {
         self.expect_kw("drop")?;
+        if self.eat_kw("server") {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let mut names = vec![self.ident()?];
+            while self.eat_op(",") {
+                names.push(self.ident()?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropServer {
+                names,
+                if_exists,
+                cascade,
+            });
+        }
+        if self.eat_kws(&["user", "mapping"]) {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            self.expect_kw("for")?;
+            let role = self.mapping_role()?;
+            self.expect_kw("server")?;
+            let server = self.ident()?;
+            return Ok(Statement::DropUserMapping {
+                role,
+                server,
+                if_exists,
+            });
+        }
+        if self.eat_kws(&["foreign", "table"]) {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let mut names = vec![self.relation()?];
+            while self.eat_op(",") {
+                names.push(self.relation()?);
+            }
+            if !self.eat_kw("cascade") {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropForeignTable { names, if_exists });
+        }
         if self.eat_kws(&["materialized", "view"]) {
             let if_exists = self.eat_kws(&["if", "exists"]);
             let mut names = vec![self.relation()?];
@@ -3129,6 +3359,28 @@ impl<'a> Parser<'a> {
 
     fn alter(&mut self) -> Result<Statement> {
         self.expect_kw("alter")?;
+        if self.eat_kw("server") {
+            let name = self.ident()?;
+            if self.eat_kw("version") {
+                self.string_literal()?;
+            }
+            self.expect_kw("options")?;
+            let changes = self.option_changes()?;
+            return Ok(Statement::AlterServer { name, changes });
+        }
+        if self.eat_kws(&["user", "mapping"]) {
+            self.expect_kw("for")?;
+            let role = self.mapping_role()?;
+            self.expect_kw("server")?;
+            let server = self.ident()?;
+            self.expect_kw("options")?;
+            let changes = self.option_changes()?;
+            return Ok(Statement::AlterUserMapping {
+                role,
+                server,
+                changes,
+            });
+        }
         if self.eat_kw("sequence") {
             let if_exists = self.eat_kws(&["if", "exists"]);
             let name = self.relation()?;
@@ -4692,6 +4944,26 @@ impl<'a> Parser<'a> {
             self.expect_op(")")?;
             return Ok(t);
         }
+        // `FROM 'data/orders.csv'`: a file read by name, its connector by
+        // its extension (PLAN.md §M24).
+        if let Some(Token::Str(path)) = self.peek() {
+            let path = path.clone();
+            self.pos += 1;
+            let alias = self.alias()?;
+            let columns = if alias.is_some() {
+                self.column_aliases()?
+            } else {
+                Vec::new()
+            };
+            return Ok(TableRef::Function {
+                name: "read_file".into(),
+                args: vec![Expr::Literal(Value::Text(path))],
+                ordinality: false,
+                alias,
+                columns,
+                named: Vec::new(),
+            });
+        }
         let mut schema = None;
         let mut name = self.ident()?;
         if self.eat_op(".") {
@@ -4718,11 +4990,26 @@ impl<'a> Parser<'a> {
             return self.graph_call(name);
         }
         if self.eat_op("(") {
-            let mut args = Vec::new();
+            let (mut args, mut named) = (Vec::new(), Vec::new());
             if !self.peek_op(")") {
-                args.push(self.expr()?);
-                while self.eat_op(",") {
-                    args.push(self.expr()?);
+                loop {
+                    // `name => value` (a file read's option).
+                    let is_named = matches!(self.peek(), Some(Token::Word(_) | Token::Quoted(_)))
+                        && self
+                            .peek_at(1)
+                            .is_some_and(|t| matches!(t, Token::Op("=>")));
+                    if is_named {
+                        let key = self.ident()?;
+                        self.expect_op("=>")?;
+                        named.push((key, self.expr()?));
+                    } else if !named.is_empty() {
+                        return Err(self.error("a positional argument cannot follow a named one"));
+                    } else {
+                        args.push(self.expr()?);
+                    }
+                    if !self.eat_op(",") {
+                        break;
+                    }
                 }
             }
             self.expect_op(")")?;
@@ -4739,6 +5026,7 @@ impl<'a> Parser<'a> {
                 ordinality,
                 alias,
                 columns,
+                named,
             });
         }
         // `t AS OF …` / `t FOR SYSTEM_TIME AS OF …` before an alias.
@@ -6902,6 +7190,7 @@ fn jt_level(
         ordinality: false,
         alias: Some(rows_alias.clone()),
         columns: vec!["item".into(), "ord".into()],
+        named: Vec::new(),
     };
     let default_path =
         |name: &str| format!("$.\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));

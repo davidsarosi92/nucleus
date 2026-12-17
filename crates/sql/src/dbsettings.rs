@@ -206,6 +206,18 @@ pub const KNOWN: &[Known] = &[
         check: url_list,
     },
     Known {
+        name: "external_roots",
+        default: "",
+        description: "the directories (comma-separated) whose files a role other than an administrator may read as foreign tables or by name",
+        check: list,
+    },
+    Known {
+        name: "external_urls",
+        default: "",
+        description: "the URLs (prefixes, comma-separated) a role other than an administrator may read as foreign tables or by name",
+        check: url_list,
+    },
+    Known {
         name: "login_lock_failures",
         default: "10",
         description: "failed logins in a row after which a role is locked for login_lock_time",

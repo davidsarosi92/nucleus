@@ -11262,6 +11262,100 @@ partitions.  A CQL wire module would be compatibility (principle 11),
 not taken unless asked.  Tests: `slt/102_wide_column.slt` (the example:
 its answers, its plan a range of the key read backward).
 
+### 8.53 Federation (`foreign`, §M24)
+
+A table's rows may live elsewhere — a file, another database, an HTTP
+API — and be read where they are.  The design is SQL/MED's (ISO/IEC
+9075-9), as PostgreSQL's foreign data wrappers carry it, with the
+capability-and-bid contract of Calcite's adapters, Trino's connectors and
+DataFusion's `TableProvider` (`ACKNOWLEDGEMENTS.md`).
+
+**Connectors.**  A connector knows one kind of source
+(`foreign::Connector`, added by a module with
+`Registry::add_connector`, principle 12): `csv`, `ndjson` and `parquet`
+(`modules/files`), `postgres` (`modules/pg-fdw`), `nucleus` (another
+nucleus).  Its methods:
+
+| Method | Does | When |
+|---|---|---|
+| `name`, `extensions` | `FOREIGN DATA WRAPPER name`, `read_<name>(…)`, `FROM 'x.<ext>'` | — |
+| `check(options)` | refuses wrong options (`22023`) | an object is made, altered |
+| `locations(options)` | the files and URLs the options make it read | made, and every read |
+| `bid(options, columns, conjunct)` | `Exact`, `Inexact` or `No` for one conjunct | planning — no I/O |
+| `estimate(options)` | rough row count | planning |
+| `columns(cx, options)` | the source's columns | a table made without them, a file read by name |
+| `scan(cx, options, columns, request)` | the rows | every read |
+| `tables(cx, options, schema)` | a remote schema's tables | `IMPORT FOREIGN SCHEMA` |
+
+**The catalog** (`00 29`):
+
+```sql
+CREATE SERVER sales FOREIGN DATA WRAPPER postgres
+    OPTIONS (host 'db.internal', dbname 'sales');
+CREATE SECRET sales_pw VALUE '…';
+CREATE USER MAPPING FOR reporting SERVER sales
+    OPTIONS (user 'reader', secret 'sales_pw');
+CREATE FOREIGN TABLE orders (id bigint, total numeric, placed date)
+    SERVER sales OPTIONS (table 'public.orders');
+IMPORT FOREIGN SCHEMA public LIMIT TO (customers, lines)
+    FROM SERVER sales INTO public;
+GRANT USAGE ON FOREIGN SERVER sales TO analysts;
+```
+
+- A server is its owner's; others use it when granted `USAGE ON
+  [FOREIGN] SERVER`.  `ALTER SERVER … OPTIONS (ADD | SET | DROP …)`;
+  `DROP SERVER … [CASCADE]` (its foreign tables kept it otherwise,
+  `2BP01`).
+- A user mapping says what a role logs in as: the role's own, else
+  `PUBLIC`'s.  The server's owner makes any; a role with `USAGE` makes
+  its own (`FOR CURRENT_USER`).  A credential is never an option's text —
+  `password`, `token`, `api_key`, `secret_access_key`, `private_key`
+  (and `*_password` …) are refused (`22023`, the hint naming secrets) —
+  but a secret (§8.23's `CREATE SECRET`) named by `secret 'name'`, whose
+  `USAGE` the maker needs; the connector gets its value at each read.
+- A foreign table is read like a table: `SELECT` on it (its owner's to
+  grant).  Its columns are given, or asked of the source when it is made.
+  Its options are merged over its server's and the reading role's
+  mapping's.  No index, no write (§M24.5).
+- Role renames and `DROP ROLE` see servers, mappings and foreign tables.
+
+**Files by name.**  `FROM 'data/orders.csv'` reads a file by its
+extension's connector; `read_csv('…', delimiter => ';')`,
+`read_parquet('s3://…')`, `read_ndjson('https://…')` name it, with
+options as named arguments (constants).  The columns are asked of the
+file when the statement is planned.  `FROM 'x.csv' AS o (a, b)` renames
+them.
+
+**What is sent.**  The plan node is `Plan::Foreign`.  The optimizer
+offers each conjunct of the conditions on it — a column against
+constants: `=`, `<>`, `<`, `<=`, `>`, `>=` (a constant on either side),
+`IN (…)`, `IS [NOT] NULL`, `[I]LIKE 'pattern'` — to the connector:
+`Exact` conjuncts are sent and not checked again, `Inexact` ones are
+sent and checked again (a Parquet row group's statistics skip what they
+can), the rest are checked here.  `LIMIT n [OFFSET m]` right above it
+(a projection between) sends `n + m` only when nothing is checked here.
+The columns read are sent (`prune`), with those the sent conjuncts test;
+the others may come back NULL.  A connector's value of another type than
+its column's is cast (`22P02` when it does not cast).  `EXPLAIN`:
+
+```
+Foreign Scan on fruit using memory Sent: id = 2 AND d > 2026-01-15 Filter: …
+```
+
+**What may be read.**  `external_roots` (directories) and
+`external_urls` (URL prefixes) are database settings
+(`ALTER DATABASE nucleus SET external_roots = '/data, /srv/exports'`).
+An administrator reads anything; anyone else only what is under them —
+at a boundary (`/data` is not `/database`), never through `..`, a URL's
+scheme and host without case — checked when an object is made and at
+every read (`42501`, the hint naming the setting).  A connector takes
+the lists when its read begins (`Context::policy`) and checks each
+redirect's target and each file a pattern matches by them; it connects
+to private, loopback or link-local addresses only for an administrator
+or a listed URL (`Policy::private_addresses`; `nucleus-http`'s guard).
+The server's own credentials (its environment's `AWS_*`) are an
+administrator's only: anyone else's S3 read names a secret.
+
 ## 9. Server (`nucleus-server`)
 
 ```
@@ -11828,7 +11922,9 @@ name = value | RESET name` (an administrator's; `dbsettings.rs`, catalog
 `login_lock_time` (`15 minutes`), `work_mem` (`64MB`, §8.5), `batch_size`
 (`1024`, 0 – 65536, §8.5), `parallel_workers` (`0`, automatic; up to 256,
 §8.5), `model_urls` (empty; URL prefixes a model not an
-administrator's may call, §8.23); a duration
+administrator's may call, §8.23), `external_roots` and `external_urls`
+(empty; the directories and URL prefixes a role not an administrator may
+read as foreign tables or by name, §8.53); a duration
 is milliseconds, `5s`, `100ms`, `2min`, `1h`, `1d` or an interval; a
 memory size kB, or with `B`, `kB`, `MB`, `GB`, `TB` (at least 64 kB).  *Passwords*: at least
 `password_min_length` characters and not the role's name (`22023`; a

@@ -99,6 +99,14 @@ pub mod catalog {
     pub use crate::roles::{Membership, Role, all as roles, memberships};
 }
 
+/// Federation's connector contract (PLAN.md §M24, [`crate::foreign`]).
+pub mod foreign {
+    pub use crate::foreign::{
+        Conjunct, Connector, Context, Location, Op, Options, Policy, RemoteTable, Request, Rows,
+        SourceColumn, Support, matches, may_match,
+    };
+}
+
 /// The sequences as modules see them, read-only ([`crate::sequences`]):
 /// their definitions and the values last handed out.
 pub mod sequences {
@@ -907,6 +915,13 @@ impl Registry {
     /// process (tables of every database may use them).
     pub fn add_storage(&mut self, s: Arc<dyn crate::storage::TableStorage>) -> Result<()> {
         crate::storage::register(s)
+    }
+
+    /// Adds a connector (PLAN.md §M24): servers then name it in `CREATE
+    /// SERVER … FOREIGN DATA WRAPPER name`, files are read by it by
+    /// `read_<name>(…)` or their extension.  Kept for the process.
+    pub fn add_connector(&mut self, c: Arc<dyn crate::foreign::Connector>) -> Result<()> {
+        crate::foreign::register(c)
     }
 
     /// Adds an index access method (PLAN.md §M14.12 V4b): indexes then

@@ -29,7 +29,7 @@ use crate::error::Result;
 /// The catalog's key ranges, `[start, end)`: every catalog key but the
 /// counters (ids `00 02`, hidden row ids `00 03`, sequences' values `00
 /// 1F`) and the audit log (`00 12`, `00 13`), which ordinary writes change.
-pub(crate) const WATCHED: [(&[u8], &[u8]); 4] = [
+pub(crate) const WATCHED: [(&[u8], &[u8]); 5] = [
     (&[0x00, 0x00], &[0x00, 0x02]),
     (&[0x00, 0x04], &[0x00, 0x12]),
     // Secrets (`00 14`), models (`00 15`).
@@ -37,6 +37,8 @@ pub(crate) const WATCHED: [(&[u8], &[u8]); 4] = [
     // Property graphs (`00 1D`): a plan of `GRAPH_TABLE` is made of one.
     // Sequences' definitions (`00 1E`; not their values, `00 1F`).
     (&[0x00, 0x1D], &[0x00, 0x1F]),
+    // Foreign servers, user mappings and tables (`00 29`).
+    (&[0x00, 0x29], &[0x00, 0x2A]),
 ];
 
 /// Asks `kv` to watch the catalog.

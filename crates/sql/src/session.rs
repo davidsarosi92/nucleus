@@ -3964,6 +3964,94 @@ pub(crate) fn execute_statement(
             crate::models::drop(txn, name, *if_exists)?;
             Output::Command("DROP MODEL".into())
         }
+        Statement::CreateServer {
+            name,
+            wrapper,
+            options,
+            if_not_exists,
+        } => {
+            crate::foreign::create_server(txn, name, wrapper, options, *if_not_exists)?;
+            Output::Command("CREATE SERVER".into())
+        }
+        Statement::AlterServer { name, changes } => {
+            crate::foreign::alter_server(txn, name, changes)?;
+            Output::Command("ALTER SERVER".into())
+        }
+        Statement::DropServer {
+            names,
+            if_exists,
+            cascade,
+        } => {
+            for n in names {
+                crate::foreign::drop_server(txn, n, *if_exists, *cascade)?;
+            }
+            Output::Command("DROP SERVER".into())
+        }
+        Statement::CreateUserMapping {
+            role,
+            server,
+            options,
+            if_not_exists,
+        } => {
+            crate::foreign::create_mapping(txn, role, server, options, *if_not_exists)?;
+            Output::Command("CREATE USER MAPPING".into())
+        }
+        Statement::AlterUserMapping {
+            role,
+            server,
+            changes,
+        } => {
+            crate::foreign::alter_mapping(txn, role, server, changes)?;
+            Output::Command("ALTER USER MAPPING".into())
+        }
+        Statement::DropUserMapping {
+            role,
+            server,
+            if_exists,
+        } => {
+            crate::foreign::drop_mapping(txn, role, server, *if_exists)?;
+            Output::Command("DROP USER MAPPING".into())
+        }
+        Statement::CreateForeignTable {
+            name,
+            columns,
+            server,
+            options,
+            if_not_exists,
+        } => {
+            let mut cols = Vec::with_capacity(columns.len());
+            for (n, ty, m, not_null) in columns {
+                let ty = crate::binder::column_type_with(&*txn, reg, ty, m.max_len)?;
+                cols.push(crate::foreign::SourceColumn {
+                    name: n.clone(),
+                    ty,
+                    nullable: !*not_null,
+                });
+            }
+            crate::foreign::create_table(txn, reg, name, cols, server, options, *if_not_exists)?;
+            Output::Command("CREATE FOREIGN TABLE".into())
+        }
+        Statement::DropForeignTable { names, if_exists } => {
+            for n in names {
+                crate::foreign::drop_table(txn, n, *if_exists)?;
+            }
+            Output::Command("DROP FOREIGN TABLE".into())
+        }
+        Statement::ImportForeignSchema {
+            remote,
+            server,
+            filter,
+            into,
+            options,
+        } => {
+            if into != "public" {
+                return Err(Error::invalid_schema(format!(
+                    "schema \"{into}\" does not exist"
+                )));
+            }
+            crate::foreign::import_schema(txn, reg, remote, server, filter, options)?;
+            Output::Command("IMPORT FOREIGN SCHEMA".into())
+        }
         Statement::CreateSequence {
             name,
             options,

@@ -223,6 +223,14 @@ fn walk(plan: &Plan, mut wanted: Vec<bool>, out: &mut HashMap<usize, Vec<bool>>)
             walk(base, all(base), out);
             walk(step, all(step), out);
         }
+        Plan::Foreign { filter, .. } => {
+            if let Some(f) = filter {
+                read(f, &mut wanted, 0);
+            }
+            if wanted.iter().any(|w| !w) {
+                out.insert(plan as *const Plan as usize, wanted);
+            }
+        }
         Plan::Values { .. }
         | Plan::Function { .. }
         | Plan::View { .. }

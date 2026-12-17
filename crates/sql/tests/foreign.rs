@@ -1,0 +1,548 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Federation's core (PLAN.md §M24 X1, X2): servers, user mappings,
+//! foreign tables, files read by name, what is sent to a connector and
+//! what may be read — through a connector of rows in its options.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use nucleus_kv::{Database, Kv, Options as KvOptions};
+use nucleus_platform::sim::SimPlatform;
+use nucleus_sql::ext::foreign::*;
+use nucleus_sql::ext::{DataType, Error, Registry, Result, Row, Value};
+use nucleus_sql::{Output, Session};
+
+type Seen = Vec<(std::thread::ThreadId, Request, Option<String>)>;
+
+/// The requests the `memory` connector was sent, by the thread that sent
+/// them, and the secrets it saw.
+fn seen() -> &'static Mutex<Seen> {
+    static S: OnceLock<Mutex<Seen>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// Rows from its options: `columns 'a int, b text'`, `rows '1,x;2,y'`
+/// (`~` a NULL).  Equality is exact, ranges inexact, LIKE not sent.  It
+/// reads only the columns asked (the others NULL) and stops at the limit.
+struct Memory;
+
+fn columns_of(o: &Options) -> Result<Vec<SourceColumn>> {
+    let spec = o
+        .get("columns")
+        .ok_or_else(|| Error::invalid_parameter("option columns is required"))?;
+    spec.split(',')
+        .map(|c| {
+            let mut it = c.split_whitespace();
+            let name = it.next().unwrap_or("").to_string();
+            let ty = match it.next() {
+                Some("int") => DataType::BigInt,
+                Some("text") => DataType::Text,
+                Some("date") => DataType::Date,
+                t => return Err(Error::invalid_parameter(format!("type {t:?}"))),
+            };
+            Ok(SourceColumn {
+                name,
+                ty,
+                nullable: true,
+            })
+        })
+        .collect()
+}
+
+impl Connector for Memory {
+    fn name(&self) -> &str {
+        "memory"
+    }
+    fn extensions(&self) -> &[&str] {
+        &["mem"]
+    }
+    fn check(&self, o: &Options) -> Result<()> {
+        if o.get("bad").is_some() {
+            return Err(Error::invalid_parameter("option bad is bad"));
+        }
+        Ok(())
+    }
+    fn locations(&self, o: &Options) -> Vec<Location> {
+        let mut out = Vec::new();
+        if let Some(u) = o.get("url") {
+            out.push(Location::Url(u.into()));
+        }
+        if let Some(p) = o.get("location") {
+            out.push(Location::Path(p.into()));
+        }
+        out
+    }
+    fn bid(&self, _: &Options, _: &[SourceColumn], c: &Conjunct) -> Support {
+        match c {
+            Conjunct::Compare { op: Op::Eq, .. }
+            | Conjunct::In { .. }
+            | Conjunct::IsNull { .. } => Support::Exact,
+            Conjunct::Compare { .. } => Support::Inexact,
+            Conjunct::Like { .. } => Support::No,
+        }
+    }
+    fn estimate(&self, o: &Options) -> Option<f64> {
+        o.get("rows").map(|r| r.split(';').count() as f64)
+    }
+    fn columns(&self, _: &Context, o: &Options) -> Result<Vec<SourceColumn>> {
+        columns_of(o)
+    }
+    fn scan(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        req: &Request,
+    ) -> Result<Rows> {
+        seen().lock().unwrap().push((
+            std::thread::current().id(),
+            req.clone(),
+            cx.secret().map(|s| s.expose().to_string()),
+        ));
+        let declared = columns_of(o)?;
+        let mut out: Vec<Row> = Vec::new();
+        for line in o
+            .get("rows")
+            .unwrap_or("")
+            .split(';')
+            .filter(|l| !l.is_empty())
+        {
+            let fields: Vec<&str> = line.split(',').collect();
+            let row: Row = cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    if !req.reads(i) {
+                        return Value::Null;
+                    }
+                    let at = declared.iter().position(|d| d.name == c.name);
+                    match at.and_then(|j| fields.get(j)) {
+                        None | Some(&"~") => Value::Null,
+                        // As text: the core casts to the column's type.
+                        Some(f) => Value::Text(f.to_string()),
+                    }
+                })
+                .collect();
+            // Exact conjuncts on typed values.
+            let typed: Row = row
+                .iter()
+                .zip(cols)
+                .map(|(v, c)| v.clone().cast(c.ty).unwrap_or(Value::Null))
+                .collect();
+            let all = req.conjuncts.iter().all(|c| match c {
+                Conjunct::Compare { op: Op::Eq, .. }
+                | Conjunct::In { .. }
+                | Conjunct::IsNull { .. } => matches(c, &typed),
+                _ => true,
+            });
+            if all {
+                out.push(row);
+            }
+            if req.limit.is_some_and(|l| out.len() as u64 >= l) {
+                break;
+            }
+        }
+        Ok(Box::new(out.into_iter().map(Ok)))
+    }
+    fn tables(&self, _: &Context, o: &Options, schema: &str) -> Result<Vec<RemoteTable>> {
+        let mk = |name: &str| RemoteTable {
+            name: name.into(),
+            columns: columns_of(o).unwrap(),
+            options: vec![("remote".into(), format!("{schema}.{name}"))],
+        };
+        Ok(vec![mk("orders"), mk("lines"), mk("notes")])
+    }
+}
+
+fn registry() -> Arc<Registry> {
+    static R: OnceLock<Arc<Registry>> = OnceLock::new();
+    R.get_or_init(|| {
+        let mut r = Registry::builtin();
+        r.add_connector(Arc::new(Memory)).unwrap();
+        Arc::new(r)
+    })
+    .clone()
+}
+
+fn session() -> Session {
+    let db: Arc<dyn Kv> = Arc::new(
+        Database::open_on(
+            Arc::new(SimPlatform::new(1)),
+            Path::new("/db"),
+            KvOptions::default(),
+        )
+        .unwrap(),
+    );
+    Session::with_registry(db, registry())
+}
+
+fn rows(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
+    match s
+        .execute(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .pop()
+    {
+        Some(Output::Rows { rows, .. }) => rows
+            .iter()
+            .map(|r| r.iter().map(|v| v.render()).collect())
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn err(s: &mut Session, sql: &str) -> Error {
+    match s.execute(sql) {
+        Ok(o) => panic!("{sql}: expected an error, got {o:?}"),
+        Err(e) => e,
+    }
+}
+
+fn plan(s: &mut Session, sql: &str) -> String {
+    rows(s, &format!("EXPLAIN {sql}"))
+        .into_iter()
+        .map(|r| r.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The requests this thread sent while `f` ran.
+fn sent(f: impl FnOnce()) -> Vec<(Request, Option<String>)> {
+    let me = std::thread::current().id();
+    seen().lock().unwrap().retain(|(t, ..)| *t != me);
+    f();
+    let mut all = seen().lock().unwrap();
+    let mine = all
+        .iter()
+        .filter(|(t, ..)| *t == me)
+        .map(|(_, r, s)| (r.clone(), s.clone()))
+        .collect();
+    all.retain(|(t, ..)| *t != me);
+    mine
+}
+
+const ROWS: &str = "1,apple,2026-01-01;2,pear,2026-02-01;3,plum,~;4,~,2026-04-01";
+
+fn setup(s: &mut Session) {
+    s.execute(&format!(
+        "CREATE SERVER mem FOREIGN DATA WRAPPER memory OPTIONS (columns 'id int, name text, d date', rows '{ROWS}')"
+    ))
+    .unwrap();
+    s.execute("CREATE FOREIGN TABLE fruit SERVER mem").unwrap();
+}
+
+#[test]
+fn a_foreign_table_reads_its_source() {
+    let mut s = session();
+    setup(&mut s);
+    assert_eq!(
+        rows(&mut s, "SELECT id, name, d FROM fruit ORDER BY id"),
+        vec![
+            vec!["1", "apple", "2026-01-01"],
+            vec!["2", "pear", "2026-02-01"],
+            vec!["3", "plum", "NULL"],
+            vec!["4", "NULL", "2026-04-01"],
+        ]
+    );
+    // Joined with a table of its own.
+    s.execute("CREATE TABLE price (id INT, p INT)").unwrap();
+    s.execute("INSERT INTO price VALUES (1, 10), (3, 30)")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT f.name, p.p FROM fruit f JOIN price p ON p.id = f.id ORDER BY 1"
+        ),
+        vec![vec!["apple", "10"], vec!["plum", "30"]]
+    );
+    // Declared columns: the connector's values cast to them.
+    s.execute("CREATE FOREIGN TABLE f2 (id int NOT NULL, name text) SERVER mem")
+        .unwrap();
+    assert_eq!(rows(&mut s, "SELECT sum(id) FROM f2"), vec![vec!["10"]]);
+}
+
+#[test]
+fn conditions_are_sent_as_the_connector_bids() {
+    let mut s = session();
+    setup(&mut s);
+    let mut got = Vec::new();
+    let requests = sent(|| {
+        got = rows(
+            &mut s,
+            "SELECT id FROM fruit WHERE id = 2 AND name LIKE 'p%' AND d > '2026-01-15'",
+        );
+    });
+    assert_eq!(got, vec![vec!["2"]]);
+    let (req, _) = &requests[0];
+    // `=` exact, `>` inexact (sent and checked again), LIKE not sent.
+    assert_eq!(req.conjuncts.len(), 2, "{req:?}");
+    assert!(matches!(
+        req.conjuncts[0],
+        Conjunct::Compare {
+            op: Op::Eq,
+            column: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        req.conjuncts[1],
+        Conjunct::Compare {
+            op: Op::Gt,
+            column: 2,
+            ..
+        }
+    ));
+    // Every column is read (`None`).
+    assert_eq!(req.columns, None);
+    let p = plan(
+        &mut s,
+        "SELECT id FROM fruit WHERE id = 2 AND name LIKE 'p%' AND d > '2026-01-15'",
+    );
+    assert!(p.contains("Foreign Scan on fruit using memory"), "{p}");
+    assert!(p.contains("Sent: id = 2 AND d > 2026-01-15"), "{p}");
+    assert!(p.contains("Filter:"), "{p}");
+
+    // A constant on the left, IN, IS NULL.
+    let requests = sent(|| {
+        got = rows(
+            &mut s,
+            "SELECT id FROM fruit WHERE 3 = id OR id = 4 ORDER BY id",
+        );
+    });
+    assert_eq!(got, vec![vec!["3"], vec!["4"]]);
+    assert!(requests[0].0.conjuncts.is_empty(), "an OR is checked here");
+    let requests = sent(|| {
+        got = rows(
+            &mut s,
+            "SELECT id FROM fruit WHERE id IN (1, 4) AND name IS NULL",
+        );
+    });
+    assert_eq!(got, vec![vec!["4"]]);
+    assert_eq!(requests[0].0.conjuncts.len(), 2);
+    // Only the columns read.
+    let requests = sent(|| {
+        got = rows(&mut s, "SELECT name FROM fruit WHERE name = 'pear'");
+    });
+    assert_eq!(got, vec![vec!["pear"]]);
+    assert_eq!(requests[0].0.columns.as_deref(), Some(&[1][..]));
+}
+
+#[test]
+fn a_limit_is_sent_only_when_every_condition_was_exact() {
+    let mut s = session();
+    setup(&mut s);
+    let mut got = Vec::new();
+    let requests = sent(|| got = rows(&mut s, "SELECT id FROM fruit LIMIT 2 OFFSET 1"));
+    assert_eq!(got.len(), 2);
+    assert_eq!(requests[0].0.limit, Some(3));
+    let requests = sent(|| got = rows(&mut s, "SELECT id FROM fruit WHERE id = 1 LIMIT 5"));
+    assert_eq!(got, vec![vec!["1"]]);
+    assert_eq!(requests[0].0.limit, Some(5));
+    // A condition checked here: no limit sent (it would cut rows short).
+    let requests = sent(|| got = rows(&mut s, "SELECT id FROM fruit WHERE name LIKE 'p%' LIMIT 1"));
+    assert_eq!(got, vec![vec!["2"]]);
+    assert_eq!(requests[0].0.limit, None);
+    let requests = sent(|| {
+        got = rows(
+            &mut s,
+            "SELECT id FROM fruit WHERE d > '2026-01-15' LIMIT 1",
+        )
+    });
+    assert_eq!(got.len(), 1);
+    assert_eq!(requests[0].0.limit, None);
+    // An ORDER BY between: not sent.
+    let requests = sent(|| got = rows(&mut s, "SELECT id FROM fruit ORDER BY id DESC LIMIT 1"));
+    assert_eq!(got, vec![vec!["4"]]);
+    assert_eq!(requests[0].0.limit, None);
+}
+
+#[test]
+fn files_are_read_by_name() {
+    let mut s = session();
+    let cols = "columns => 'id int, name text'";
+    let got = rows(
+        &mut s,
+        &format!(
+            "SELECT name FROM read_memory('/data/x.mem', {cols}, rows => '1,a;2,b') WHERE id = 2"
+        ),
+    );
+    assert_eq!(got, vec![vec!["b"]]);
+    // By its extension; named by the file.
+    s.execute(&format!(
+        "CREATE TABLE opts AS SELECT * FROM read_memory('/data/y.mem', {cols}, rows => '5,e')"
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT id, name FROM opts"),
+        vec![vec!["5", "e"]]
+    );
+    let e = err(&mut s, "SELECT * FROM '/data/z.mem'");
+    assert!(e.message.contains("option columns is required"), "{e}");
+    let e = err(&mut s, "SELECT * FROM '/data/z.unknown'");
+    assert_eq!(e.code, "42704", "{e}");
+    let e = err(
+        &mut s,
+        "SELECT * FROM read_memory('/data/z.mem', bad => 'x', columns => 'a int')",
+    );
+    assert_eq!(e.code, "22023", "{e}");
+}
+
+#[test]
+fn the_catalog_objects_are_made_altered_and_dropped() {
+    let mut s = session();
+    setup(&mut s);
+    // Twice: an error, or nothing with IF NOT EXISTS.
+    assert_eq!(
+        err(&mut s, "CREATE SERVER mem FOREIGN DATA WRAPPER memory").code,
+        "42710"
+    );
+    s.execute("CREATE SERVER IF NOT EXISTS mem FOREIGN DATA WRAPPER memory")
+        .unwrap();
+    assert_eq!(
+        err(&mut s, "CREATE SERVER x FOREIGN DATA WRAPPER nothing").code,
+        "42704"
+    );
+    assert_eq!(
+        err(
+            &mut s,
+            "CREATE SERVER x FOREIGN DATA WRAPPER memory OPTIONS (bad 'y')"
+        )
+        .code,
+        "22023"
+    );
+    // A credential as text is refused; a secret is named instead.
+    let e = err(
+        &mut s,
+        "CREATE USER MAPPING FOR public SERVER mem OPTIONS (password 'hunter2')",
+    );
+    assert_eq!(e.code, "22023");
+    assert!(e.hint.as_deref().unwrap_or("").contains("secret"), "{e:?}");
+    nucleus_sql::secrets::set_keyring(Some(Arc::new(nucleus_sql::secrets::StaticKey([7; 32]))));
+    s.execute("CREATE SECRET pw VALUE 'hunter2'").unwrap();
+    s.execute("CREATE USER MAPPING FOR public SERVER mem OPTIONS (user 'reader', secret 'pw')")
+        .unwrap();
+    let requests = sent(|| {
+        rows(&mut s, "SELECT count(*) FROM fruit");
+    });
+    assert_eq!(requests[0].1.as_deref(), Some("hunter2"));
+    // A name taken by a table.
+    s.execute("CREATE TABLE plain (a INT)").unwrap();
+    assert_eq!(
+        err(&mut s, "CREATE FOREIGN TABLE plain SERVER mem").code,
+        "42P07"
+    );
+    // ALTER SERVER: the next read uses the new options.
+    s.execute("ALTER SERVER mem OPTIONS (SET rows '9,z,~')")
+        .unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT id, name FROM fruit"),
+        vec![vec!["9", "z"]]
+    );
+    assert_eq!(
+        err(&mut s, "ALTER SERVER mem OPTIONS (DROP nothing)").code,
+        "42704"
+    );
+    // The server's foreign tables keep it.
+    assert_eq!(err(&mut s, "DROP SERVER mem").code, "2BP01");
+    s.execute("DROP FOREIGN TABLE fruit").unwrap();
+    assert_eq!(err(&mut s, "SELECT * FROM fruit").code, "42P01");
+    s.execute("DROP SERVER mem CASCADE").unwrap();
+    s.execute("DROP SERVER IF EXISTS mem").unwrap();
+    s.execute("DROP USER MAPPING IF EXISTS FOR public SERVER mem")
+        .unwrap();
+}
+
+#[test]
+fn import_foreign_schema_makes_a_table_for_each() {
+    let mut s = session();
+    s.execute(
+        "CREATE SERVER mem FOREIGN DATA WRAPPER memory OPTIONS (columns 'id int', rows '1;2')",
+    )
+    .unwrap();
+    s.execute("IMPORT FOREIGN SCHEMA sales EXCEPT (notes) FROM SERVER mem INTO public")
+        .unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM orders"), vec![vec!["2"]]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM lines"), vec![vec!["2"]]);
+    assert_eq!(err(&mut s, "SELECT * FROM notes").code, "42P01");
+    s.execute("IMPORT FOREIGN SCHEMA sales LIMIT TO (notes) FROM SERVER mem INTO public")
+        .unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM notes"), vec![vec!["2"]]);
+    // Again: the tables are there.
+    assert_eq!(
+        err(
+            &mut s,
+            "IMPORT FOREIGN SCHEMA sales LIMIT TO (notes) FROM SERVER mem INTO public"
+        )
+        .code,
+        "42P07"
+    );
+}
+
+#[test]
+fn what_a_role_may_read() {
+    let mut s = session();
+    setup(&mut s);
+    s.execute("CREATE ROLE alice LOGIN").unwrap();
+    s.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
+    s.execute("SET ROLE alice").unwrap();
+    // No SELECT on the foreign table.
+    assert_eq!(err(&mut s, "SELECT * FROM fruit").code, "42501");
+    // No USAGE on the server.
+    assert_eq!(
+        err(&mut s, "CREATE FOREIGN TABLE mine SERVER mem").code,
+        "42501"
+    );
+    // A file is read only under external_roots, a URL under external_urls.
+    let e = err(
+        &mut s,
+        "SELECT * FROM read_memory('/data/a.mem', columns => 'id int', rows => '1')",
+    );
+    assert_eq!(e.code, "42501");
+    assert!(e.message.contains("external_roots"), "{e}");
+    s.execute("RESET ROLE").unwrap();
+    s.execute("GRANT SELECT ON fruit TO alice").unwrap();
+    s.execute("GRANT USAGE ON FOREIGN SERVER mem TO alice")
+        .unwrap();
+    s.execute("ALTER DATABASE nucleus SET external_roots = '/data'")
+        .unwrap();
+    s.execute("ALTER DATABASE nucleus SET external_urls = 'https://data.example.com/open'")
+        .unwrap();
+    s.execute("SET ROLE alice").unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM fruit"), vec![vec!["4"]]);
+    s.execute("CREATE FOREIGN TABLE mine SERVER mem").unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT * FROM read_memory('/data/a.mem', columns => 'id int', rows => '1')"
+        ),
+        vec![vec!["1"]]
+    );
+    // Not through `..`, not a sibling directory.
+    for path in ["/data/../etc/a.mem", "/database/a.mem"] {
+        let e = err(
+            &mut s,
+            &format!("SELECT * FROM read_memory('{path}', columns => 'id int', rows => '1')"),
+        );
+        assert_eq!(e.code, "42501", "{path}");
+    }
+    // A URL: under the prefix only.
+    let ok = "SELECT * FROM read_memory('/data/a.mem', url => 'https://DATA.example.com/open/x', columns => 'id int', rows => '1')";
+    assert_eq!(rows(&mut s, ok), vec![vec!["1"]]);
+    let e = err(
+        &mut s,
+        "SELECT * FROM read_memory('/data/a.mem', url => 'https://data.example.com/openx', columns => 'id int', rows => '1')",
+    );
+    assert_eq!(e.code, "42501");
+    // A server alice owns not; its mapping for her she may make.
+    assert_eq!(
+        err(&mut s, "CREATE USER MAPPING FOR public SERVER mem").code,
+        "42501"
+    );
+    s.execute("CREATE USER MAPPING FOR CURRENT_USER SERVER mem")
+        .unwrap();
+    assert_eq!(err(&mut s, "DROP SERVER mem CASCADE").code, "42501");
+    s.execute("RESET ROLE").unwrap();
+    // What alice owns keeps her.
+    assert_eq!(err(&mut s, "DROP ROLE alice").code, "2BP01");
+}

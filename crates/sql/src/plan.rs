@@ -186,6 +186,23 @@ pub enum Plan {
         /// `WITH ORDINALITY`: a 1-based row number after the other columns.
         ordinality: bool,
     },
+    /// A foreign table's rows, or a file's read by name (PLAN.md §M24):
+    /// the conjuncts its connector bid for sent with the read, the rest
+    /// checked here.
+    Foreign {
+        /// What is read.
+        source: Box<crate::foreign::Source>,
+        /// The conjuncts sent (each bid exact or inexact).
+        pushed: Vec<crate::foreign::Conjunct>,
+        /// The condition checked on the rows returned (the inexact
+        /// conjuncts among it).
+        filter: Option<Expr>,
+        /// The most rows asked for (only when every condition was sent
+        /// exact).
+        limit: Option<u64>,
+        /// Estimated rows.
+        estimate: Option<f64>,
+    },
     /// A registered catalog view (`nc_catalog.tables`, …), its rows made
     /// when scanned.
     View {
@@ -983,6 +1000,7 @@ impl Plan {
             Plan::Recursive { base, .. } => base.width(),
             Plan::WorkTable { width, .. } | Plan::Function { width, .. } => *width,
             Plan::View { view } => view.columns().len(),
+            Plan::Foreign { source, .. } => source.columns.len(),
         }
     }
 
@@ -1261,6 +1279,33 @@ impl Plan {
                 TableFunc::Scalar => format!("Result: {}", show(&args[0])),
             },
             Plan::View { view } => format!("Catalog Scan on {}.{}", view.schema(), view.name()),
+            Plan::Foreign {
+                source,
+                pushed,
+                filter,
+                limit,
+                ..
+            } => {
+                let mut s = format!("Foreign Scan on {} using {}", source.name, source.wrapper);
+                if !pushed.is_empty() {
+                    let names = source.names();
+                    s.push_str(&format!(
+                        " Sent: {}",
+                        pushed
+                            .iter()
+                            .map(|c| c.show(&names))
+                            .collect::<Vec<_>>()
+                            .join(" AND ")
+                    ));
+                }
+                if let Some(l) = limit {
+                    s.push_str(&format!(" Limit Sent: {l}"));
+                }
+                if let Some(f) = filter {
+                    s.push_str(&format!(" Filter: {}", show(f)));
+                }
+                s
+            }
             Plan::Append { parts, guards, .. } => {
                 let guarded: Vec<String> = parts
                     .iter()
@@ -1325,6 +1370,7 @@ impl Plan {
             | Plan::Values { .. }
             | Plan::WorkTable { .. }
             | Plan::Function { .. }
+            | Plan::Foreign { .. }
             | Plan::View { .. } => vec![],
             Plan::Join { left, right, .. }
             | Plan::SetOp { left, right, .. }
@@ -1380,6 +1426,7 @@ impl Plan {
             | Plan::Values { .. }
             | Plan::WorkTable { .. }
             | Plan::Function { .. }
+            | Plan::Foreign { .. }
             | Plan::View { .. } => vec![],
             Plan::Join { left, right, .. }
             | Plan::SetOp { left, right, .. }
@@ -1410,6 +1457,11 @@ impl Plan {
             }
             Plan::Values { rows, .. } => rows.iter_mut().flatten().for_each(f),
             Plan::Function { args, .. } => args.iter_mut().for_each(f),
+            Plan::Foreign { filter, .. } => {
+                if let Some(e) = filter {
+                    f(e);
+                }
+            }
             Plan::Filter { predicate, .. } => f(predicate),
             Plan::Secure { policy, .. } => f(policy),
             Plan::Project { exprs, .. } => exprs.iter_mut().for_each(f),
@@ -1499,6 +1551,11 @@ impl Plan {
             }
             Plan::Values { rows, .. } => rows.iter().flatten().for_each(f),
             Plan::Function { args, .. } => args.iter().for_each(f),
+            Plan::Foreign { filter, .. } => {
+                if let Some(e) = filter {
+                    f(e);
+                }
+            }
             Plan::Filter { predicate, .. } => f(predicate),
             Plan::Secure { policy, .. } => f(policy),
             Plan::Project { exprs, .. } => exprs.iter().for_each(f),

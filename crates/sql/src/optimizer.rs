@@ -43,10 +43,10 @@ pub fn optimize(plan: Plan, txn: &dyn KvTxn) -> Plan {
     let plan = lookups(crate::eager::eager(plan, &stats), &stats);
     let plan = crate::narrow::narrow(sorted(crate::distinct::two_level(plan)));
     let plan = crate::hybrid::fused(plan);
-    postponed(ranked(
+    foreign_limits(postponed(ranked(
         method_filters(adaptive(same_rows(plan), &stats)),
         &stats,
-    ))
+    )))
 }
 
 /// The values only the output needs computed after the limit, on the
@@ -1196,6 +1196,7 @@ fn push(plan: Plan, st: &Stats) -> Plan {
         | Plan::Recursive { .. }
         | Plan::WorkTable { .. }
         | Plan::Function { .. }
+        | Plan::Foreign { .. }
         | Plan::View { .. }) => p,
     }
 }
@@ -1494,7 +1495,99 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
                 above,
             )
         }
+        // A foreign table: each conjunct offered to its connector (PLAN.md
+        // §M24) — sent if it bids, checked here unless it bid exact.
+        Plan::Foreign {
+            source,
+            pushed: mut sent,
+            filter,
+            limit,
+            estimate,
+        } => {
+            if let Some(f) = filter {
+                conjuncts(f, &mut preds);
+            }
+            let preds: Vec<Expr> = preds.into_iter().map(|p| folded(p, st)).collect();
+            let mut kept = Vec::new();
+            let offered: Vec<Option<crate::foreign::Conjunct>> = preds
+                .iter()
+                .map(|p| crate::foreign::conjunct(p, &source.columns))
+                .collect();
+            let candidates: Vec<crate::foreign::Conjunct> =
+                offered.iter().flatten().cloned().collect();
+            let mut bids = source.bid(&candidates).into_iter();
+            for (p, c) in preds.into_iter().zip(offered) {
+                let support = match &c {
+                    Some(_) => bids.next().unwrap_or(crate::foreign::Support::No),
+                    None => crate::foreign::Support::No,
+                };
+                match (c, support) {
+                    (Some(c), crate::foreign::Support::Exact) => {
+                        if !sent.contains(&c) {
+                            sent.push(c);
+                        }
+                    }
+                    (Some(c), crate::foreign::Support::Inexact) => {
+                        if !sent.contains(&c) {
+                            sent.push(c);
+                        }
+                        kept.push(p);
+                    }
+                    _ => kept.push(p),
+                }
+            }
+            let estimate = estimate.or_else(|| source.estimate()).map(|rows| {
+                // A tenth a condition, as a table without statistics.
+                (rows * 0.1f64.powi((sent.len() + kept.len()) as i32)).max(1.0)
+            });
+            Plan::Foreign {
+                source,
+                pushed: sent,
+                filter: conjunction(kept),
+                limit,
+                estimate,
+            }
+        }
         other => filtered(push(other, st), preds),
+    }
+}
+
+/// `LIMIT n [OFFSET m]` right above a foreign table (a projection between)
+/// whose every condition was sent exact: `n + m` rows asked of its
+/// connector (PLAN.md §M24).
+fn foreign_limits(plan: Plan) -> Plan {
+    let plan = map_children(plan, &foreign_limits);
+    let Plan::Limit {
+        mut input,
+        limit: Some(limit),
+        offset,
+    } = plan
+    else {
+        return plan;
+    };
+    let n = |e: &Option<Expr>| match e {
+        None => Some(0u64),
+        Some(Expr::Literal(crate::types::Value::Int(n))) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    };
+    if let (Some(l), Some(o)) = (n(&Some(limit.clone())), n(&offset)) {
+        let target = match &mut *input {
+            Plan::Project { input, .. } => &mut **input,
+            p => p,
+        };
+        if let Plan::Foreign {
+            filter: None,
+            limit: slot,
+            ..
+        } = target
+        {
+            *slot = Some(slot.map_or(l + o, |s| s.min(l + o)));
+        }
+    }
+    Plan::Limit {
+        input,
+        limit: Some(limit),
+        offset,
     }
 }
 
@@ -2013,6 +2106,7 @@ pub(crate) fn estimate(plan: &Plan, st: &Stats) -> f64 {
         Plan::WorkTable { .. } => 10.0,
         Plan::Function { .. } => 100.0,
         Plan::View { .. } => 100.0,
+        Plan::Foreign { estimate, .. } => estimate.unwrap_or(1000.0),
         Plan::Filter { input, .. } => estimate(input, st) * 0.33,
         Plan::Secure { input, .. } => estimate(input, st) * 0.5,
         Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Window { input, .. } => {
@@ -2711,6 +2805,7 @@ pub(crate) fn map_children(plan: Plan, f: &dyn Fn(Plan) -> Plan) -> Plan {
         | Plan::Recursive { .. }
         | Plan::WorkTable { .. }
         | Plan::Function { .. }
+        | Plan::Foreign { .. }
         | Plan::View { .. }) => p,
     }
 }

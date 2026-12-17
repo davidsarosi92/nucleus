@@ -122,6 +122,7 @@ fn tables_of(plan: &Plan) -> String {
             Plan::Scan { table, .. } => out.push(table.name.clone()),
             Plan::Cte { name, .. } | Plan::WorkTable { name, .. } => out.push(name.clone()),
             Plan::View { view } => out.push(format!("{}.{}", view.schema(), view.name())),
+            Plan::Foreign { source, .. } => out.push(source.name.clone()),
             p => p.children().into_iter().for_each(|c| walk(c, out)),
         }
     }

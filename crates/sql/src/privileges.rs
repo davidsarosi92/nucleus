@@ -55,6 +55,8 @@ pub enum Kind {
     Model,
     /// A sequence (issue #23).
     Sequence,
+    /// A foreign server (PLAN.md §M24).
+    Server,
 }
 
 impl Kind {
@@ -68,6 +70,7 @@ impl Kind {
             Kind::Secret => 6,
             Kind::Model => 7,
             Kind::Sequence => 8,
+            Kind::Server => 9,
         }
     }
 
@@ -82,6 +85,7 @@ impl Kind {
             Kind::Secret => "secret",
             Kind::Model => "model",
             Kind::Sequence => "sequence",
+            Kind::Server => "foreign server",
         }
     }
 
@@ -93,7 +97,7 @@ impl Kind {
             Kind::Function => EXECUTE,
             Kind::Type => USAGE,
             Kind::Database => CONNECT | CREATE | TEMPORARY,
-            Kind::Secret | Kind::Model => USAGE,
+            Kind::Secret | Kind::Model | Kind::Server => USAGE,
             Kind::Sequence => USAGE | SELECT | UPDATE,
         }
     }
@@ -246,13 +250,17 @@ fn decode(b: &[u8]) -> Result<Acl> {
 pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> {
     if !matches!(
         kind,
-        Kind::Table | Kind::Type | Kind::Secret | Kind::Model | Kind::Sequence
+        Kind::Table | Kind::Type | Kind::Secret | Kind::Model | Kind::Sequence | Kind::Server
     ) {
         return Ok(None);
     }
     crate::catalog_cache::memo(txn, crate::catalog_cache::Part::Owner(kind), name, || {
         Ok(match kind {
-            Kind::Table => crate::catalog::get_table(txn, name)?.and_then(|t| t.owner),
+            Kind::Table => match crate::catalog::get_table(txn, name)? {
+                Some(t) => t.owner,
+                None => crate::foreign::table(txn, name)?.map(|t| t.owner),
+            },
+            Kind::Server => crate::foreign::server(txn, name)?.map(|s| s.owner),
             Kind::Secret => crate::secrets::get(txn, name)?.map(|s| s.owner),
             Kind::Model => crate::models::get(txn, name)?.map(|m| m.owner),
             Kind::Sequence => crate::sequences::get(txn, name)?.map(|s| s.owner),
@@ -363,6 +371,7 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<(Kind, String, Acl)>> {
             Some(5) => Kind::Database,
             Some(6) => Kind::Secret,
             Some(7) => Kind::Model,
+            Some(9) => Kind::Server,
             _ => continue,
         };
         out.push((
@@ -838,7 +847,11 @@ pub fn alter_defaults(
 /// `42P01` / `42883` / `42704` if the object does not exist.
 fn exists(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<()> {
     let found = match kind {
-        Kind::Table => crate::catalog::get_table(txn, name)?.is_some(),
+        Kind::Table => {
+            crate::catalog::get_table(txn, name)?.is_some()
+                || crate::foreign::table(txn, name)?.is_some()
+        }
+        Kind::Server => crate::foreign::server(txn, name)?.is_some(),
         Kind::Schema => name == "public",
         Kind::Database => name == DATABASE,
         Kind::Secret => crate::secrets::get(txn, name)?.is_some(),
@@ -858,6 +871,7 @@ fn exists(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<()> {
             }
             Kind::Secret => Error::undefined_object(format!("secret \"{name}\" does not exist")),
             Kind::Model => Error::undefined_object(format!("model \"{name}\" does not exist")),
+            Kind::Server => Error::undefined_object(format!("server \"{name}\" does not exist")),
             _ => Error::invalid_schema(format!("schema \"{name}\" does not exist")),
         })
     }
@@ -1008,6 +1022,32 @@ pub fn authorize_ddl(
         Statement::DropModel { name, .. } => {
             if crate::models::get(txn, name)?.is_some() {
                 c.require_owner(txn, Kind::Model, name)?;
+            }
+        }
+        // Federation (PLAN.md §M24): a server is made by whom may create in
+        // the database; a foreign table in the schema; a mapping is the
+        // server owner's or a user's own (checked where it is made).
+        Statement::CreateServer { .. } => c.require(txn, Kind::Database, DATABASE, CREATE, None)?,
+        Statement::AlterServer { name, .. } => {
+            if crate::foreign::server(txn, name)?.is_some() {
+                c.require_owner(txn, Kind::Server, name)?;
+            }
+        }
+        Statement::DropServer { names, .. } => {
+            for name in names {
+                if crate::foreign::server(txn, name)?.is_some() {
+                    c.require_owner(txn, Kind::Server, name)?;
+                }
+            }
+        }
+        Statement::CreateForeignTable { .. } | Statement::ImportForeignSchema { .. } => {
+            c.require(txn, Kind::Schema, "public", CREATE, None)?
+        }
+        Statement::DropForeignTable { names, .. } => {
+            for name in names {
+                if crate::foreign::table(txn, name)?.is_some() {
+                    c.require_owner(txn, Kind::Table, name)?;
+                }
             }
         }
         Statement::AlterSecret { name, .. } | Statement::DropSecret { name, .. } => {

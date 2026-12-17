@@ -949,6 +949,120 @@ impl<'a> Binder<'a> {
         Ok(Bound { plan, scope })
     }
 
+    /// A file read by name (PLAN.md §M24): `read_<connector>(location
+    /// [, option => value, …])`, or `read_file(location)` (the parser's
+    /// form of `FROM 'location'`), its connector by the extension.  `None`
+    /// when `name` is no such function (a registered table function of
+    /// the name wins).
+    fn file_ref(
+        &mut self,
+        name: &str,
+        args: &[ast::Expr],
+        named: &[(String, ast::Expr)],
+        alias: Option<&str>,
+        columns: &[String],
+    ) -> Result<Option<Bound>> {
+        let Some(kind) = name.strip_prefix("read_") else {
+            return Ok(None);
+        };
+        if self.registry.table_function(name).is_some() {
+            return Ok(None);
+        }
+        let connector = if kind == "file" {
+            None
+        } else {
+            match crate::foreign::connector(kind) {
+                Ok(c) => Some(c),
+                Err(_) => return Ok(None),
+            }
+        };
+        let [location] = args else {
+            return Err(Error::undefined_function(format!(
+                "function {name} takes one location and named options"
+            )));
+        };
+        let location = match self.constant(location)? {
+            Value::Text(s) => s,
+            _ => {
+                return Err(Error::type_mismatch(format!(
+                    "the location {name} reads must be text"
+                )));
+            }
+        };
+        let connector = match connector {
+            Some(c) => c,
+            None => crate::foreign::by_extension(&location).ok_or_else(|| {
+                Error::undefined_object(format!(
+                    "no connector reads \"{location}\" (by its extension)"
+                ))
+                .with_hint("name it: read_csv('…'), read_parquet('…'), read_ndjson('…')")
+            })?,
+        };
+        let mut options = Vec::new();
+        for (k, v) in named {
+            let v = match self.constant(v)? {
+                Value::Null => continue,
+                Value::Text(s) => s,
+                v => v.to_string(),
+            };
+            options.push((k.to_ascii_lowercase(), v));
+        }
+        let call = crate::ext::CallContext::new(self.txn, self.registry);
+        let source = crate::foreign::Source::of_file(&call, connector.name(), &location, options)?;
+        let qual = alias.map(str::to_string).unwrap_or_else(|| {
+            // The file's name without its directory and extensions.
+            let base = location.rsplit(['/', '\\']).next().unwrap_or(&location);
+            base.split('.').next().unwrap_or(base).to_string()
+        });
+        self.foreign_ref(source, &qual, columns).map(Some)
+    }
+
+    /// The value of a constant argument (`22023` for one that is not).
+    fn constant(&mut self, e: &ast::Expr) -> Result<Value> {
+        let (x, _) = self.expr(e, &Scope::default())?;
+        if !crate::optimizer::constant(&x) || x.has_subquery() {
+            return Err(Error::invalid_parameter(
+                "a file read's arguments must be constants",
+            ));
+        }
+        let ctx = crate::expr::Ctx::new(self.txn, self.registry, &[]);
+        x.eval(&crate::exec::env(&[], &ctx, None))
+    }
+
+    /// A foreign source's rows under `qual`.
+    fn foreign_ref(
+        &mut self,
+        source: crate::foreign::Source,
+        qual: &str,
+        columns: &[String],
+    ) -> Result<Bound> {
+        let mut scope = Scope {
+            cols: source
+                .columns
+                .iter()
+                .map(|c| ScopeCol {
+                    table: Some(qual.to_string()),
+                    name: c.name.clone(),
+                    ty: Some(c.ty),
+                    hidden: false,
+                    origin: None,
+                    not_null: !c.nullable,
+                })
+                .collect(),
+        };
+        rename_columns(&mut scope, qual, columns)?;
+        Ok(Bound {
+            plan: Plan::Foreign {
+                source: Box::new(source),
+                pushed: Vec::new(),
+                filter: None,
+                limit: None,
+                estimate: None,
+            },
+            scope,
+        })
+    }
+
     /// A reference to CTE `name`, if one is in scope.
     fn cte_ref(&mut self, name: &str, qual: &str, columns: &[String]) -> Result<Option<Bound>> {
         let Some(i) = self.ctes.iter().rposition(|c| c.name == name) else {
@@ -1440,7 +1554,21 @@ impl<'a> Binder<'a> {
                 ordinality,
                 alias,
                 columns,
-            } => self.function_ref(name, args, *ordinality, alias.as_deref(), columns),
+                named,
+            } => {
+                if let Some(b) = self.file_ref(name, args, named, alias.as_deref(), columns)? {
+                    if *ordinality {
+                        return Err(Error::feature("WITH ORDINALITY on a file read"));
+                    }
+                    return Ok(b);
+                }
+                if !named.is_empty() {
+                    return Err(Error::undefined_function(format!(
+                        "function {name} takes no named arguments"
+                    )));
+                }
+                self.function_ref(name, args, *ordinality, alias.as_deref(), columns)
+            }
             TableRef::Table {
                 as_of: Some(as_of), ..
             } => self.past_table(t, as_of),
@@ -1476,6 +1604,26 @@ impl<'a> Binder<'a> {
                 }
                 // Views of searched schemas (pg_catalog, with pg-compat)
                 // after the user's tables; others only by schema.
+                // A foreign table (PLAN.md §M24) where no table is.
+                if matches!(schema.as_deref(), None | Some("public"))
+                    && catalog::get_table(self.txn, name)?.is_none()
+                    && let Some(ft) = crate::foreign::table(self.txn, name)?
+                {
+                    if sample.is_some() {
+                        return Err(not_a_table());
+                    }
+                    if let Some(c) = &self.checker {
+                        c.require(
+                            self.txn,
+                            crate::privileges::Kind::Table,
+                            &ft.name,
+                            crate::privileges::SELECT,
+                            None,
+                        )?;
+                    }
+                    let source = crate::foreign::Source::of_table(self.txn, &ft)?;
+                    return self.foreign_ref(source, &qual, columns);
+                }
                 let user = match schema.as_deref() {
                     None => catalog::get_table(self.txn, name)?,
                     Some("public") => Some(self.table(name)?),

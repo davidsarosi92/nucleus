@@ -466,6 +466,50 @@ fn build_node<'a>(
                 .into_iter()
                 .map(Ok),
         ),
+        Plan::Foreign {
+            source,
+            pushed,
+            filter,
+            limit,
+            ..
+        } => {
+            // Only the columns the plan reads (`prune`), and those the
+            // sent conjuncts test.
+            let columns = ctx
+                .needed
+                .get(&(plan as *const Plan as usize))
+                .map(|wanted| {
+                    let mut cs: Vec<usize> = wanted
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, w)| **w || pushed.iter().any(|c| c.column() == *i))
+                        .map(|(i, _)| i)
+                        .collect();
+                    cs.dedup();
+                    cs
+                });
+            let request = crate::foreign::Request {
+                columns,
+                conjuncts: pushed.clone(),
+                limit: *limit,
+            };
+            let rows = source.scan(&CallContext::new(ctx.txn, ctx.registry), &request)?;
+            let rows = rows.map(|r| {
+                crate::budget::charge_scan()?;
+                r
+            });
+            match filter {
+                None => Box::new(rows),
+                Some(predicate) => Box::new(rows.filter_map(move |r| match r {
+                    Err(e) => Some(Err(e)),
+                    Ok(row) => match predicate.holds(&env(&row, ctx, outer)) {
+                        Ok(true) => Some(Ok(row)),
+                        Ok(false) => None,
+                        Err(e) => Some(Err(e)),
+                    },
+                })),
+            }
+        }
         Plan::Function {
             func,
             args,

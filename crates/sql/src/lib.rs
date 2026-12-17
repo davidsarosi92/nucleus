@@ -54,6 +54,7 @@ pub mod expr;
 pub mod ext;
 pub mod fasthash;
 pub mod fk;
+pub mod foreign;
 pub mod forget;
 pub mod fragment;
 pub mod fsum;
