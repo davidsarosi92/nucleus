@@ -75,7 +75,7 @@ jobs:
         run: |
           if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
             export NUCLEUS_SELINUX_PP="$RUNNER_TEMP/selinux/nucleus.pp"
-            scripts/selinux-policy.sh "$RUNNER_TEMP/selinux"
+            bash scripts/selinux-policy.sh "$RUNNER_TEMP/selinux"
           fi
           scripts/package.sh ${{ matrix.target }} dist
       # The licence notices in each package (PLAN.md §M28).

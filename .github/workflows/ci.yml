@@ -759,7 +759,7 @@ jobs:
           # .rpm — on x86_64 alone, as the release does.
           if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
             export NUCLEUS_SELINUX_PP="$RUNNER_TEMP/selinux/nucleus.pp"
-            scripts/selinux-policy.sh "$RUNNER_TEMP/selinux"
+            bash scripts/selinux-policy.sh "$RUNNER_TEMP/selinux"
           fi
           scripts/package.sh ${{ matrix.target }} dist
           # The licence notices in each (PLAN.md §M28).
@@ -830,7 +830,7 @@ jobs:
               # first query, removed; the SELinux policy's package (where
               # built) installed into the targeted policy and removed.
               ubi=registry.access.redhat.com
-              scripts/rhel-test.sh dist fedora:latest $ubi/ubi8/ubi $ubi/ubi9/ubi $ubi/ubi10/ubi
+              bash scripts/rhel-test.sh dist fedora:latest $ubi/ubi8/ubi $ubi/ubi9/ubi $ubi/ubi10/ubi
               scripts/image-context.sh dist ctx
               docker build -f packaging/Dockerfile -t nucleus:ci ctx
               python3 scripts/package-notices.py database docker:nucleus:ci
