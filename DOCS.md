@@ -54,7 +54,7 @@
 | `modules/signals` | `nucleus-signals` | stop requests: `SIGTERM`, `SIGINT`, `SIGHUP` (Ctrl-C, Ctrl-Break, a console closing on Windows) handed to the server as a call, through the `ctrlc` crate — the core has no signal handling (§9) | issue #17 |
 | `modules/aws` | `nucleus-aws` | what the AWS modules share: Signature Version 4, credentials, region and endpoint from the AWS SDKs' variables | §M14.18, §M14.30 |
 | `modules/s3` | `nucleus-s3` | Backups in S3-compatible object storage (`s3://bucket/prefix`), AWS Signature Version 4 (§8.30); ranged reads, `HEAD` and ListObjectsV2 pages for file sources | §M14.18, §M24 |
-| `modules/files` | `nucleus-files` | federation's files: a Parquet reader of its own (Thrift, Snappy, LZ4, inflate; ZSTD by `ruzstd`), the `csv`, `ndjson`, `json` and `parquet` connectors over local files, HTTP(S) and S3 (§8.53) | §M24 |
+| `modules/files` | `nucleus-files` | federation's files: a Parquet reader of its own (Thrift, Snappy, LZ4, inflate; ZSTD by `ruzstd`), the `csv`, `ndjson`, `json` and `parquet` connectors over local files, HTTP(S) and S3, `http_json` for paged JSON APIs (§8.53) | §M24 |
 | `modules/pg-fdw` | `nucleus-pg-fdw` | federation with PostgreSQL: a client of its protocol v3 (TLS through `nucleus-tls`, trust / password / MD5 / SCRAM logins, a pinned session, simple and extended queries, rows in batches from a portal, `COPY … TO STDOUT` streamed, exported snapshots, cancel requests, every wait bounded) and its text values read as nucleus's by type OID (its own README) | §M24 |
 | `modules/pkcs11` | `nucleus-pkcs11` | the keyring's root key in an HSM or any PKCS#11 token (`--root-kms 'pkcs11:token=<t>;object=<k>?module-path=<lib>&pin-source=<file>'`, RFC 7512): data keys encrypted in the token by an AES-256 key with AES-GCM, the purpose as additional authenticated data; through `cryptoki`; tests against SoftHSM2 | §M14.30 |
 | `modules/azure-kv` | `nucleus-azure-kv` | the keyring's root key in Azure Key Vault (`--root-kms azure-kv:<vault>/<key>`): data keys encrypted by the vault's RSA key (RSA-OAEP-256), the purpose bound inside; tokens from a service principal, workload identity or a managed identity; a stand-in Key Vault for tests (`mock`) | §M14.30 |
@@ -11288,9 +11288,9 @@ DataFusion's `TableProvider` (`ACKNOWLEDGEMENTS.md`).
 
 **Connectors.**  A connector knows one kind of source
 (`foreign::Connector`, added by a module with
-`Registry::add_connector`, principle 12): `csv`, `ndjson` and `parquet`
-(`modules/files`), `postgres` (`modules/pg-fdw`), `nucleus` (another
-nucleus).  Its methods:
+`Registry::add_connector`, principle 12): `csv`, `ndjson`, `json`,
+`parquet` and `http_json` (`modules/files`), `postgres`
+(`modules/pg-fdw`), `nucleus` (another nucleus).  Its methods:
 
 | Method | Does | When |
 |---|---|---|
@@ -11399,6 +11399,7 @@ whole, up to 1 GiB) and `.zst` (streamed) are decompressed.
 | `ndjson` | `ndjson`, `jsonl` | `compression` |
 | `json` | `json` | `path` (`data.items`: where the rows are) |
 | `parquet` | `parquet`, `parq` | — |
+| `http_json` | — | `url` (or a path under `base_url`), `path`, `pagination` and its options, `max_pages` (1000), `params`, `list_separator`, `columns`, `header_name`, `not_found` (`error`; `empty`), `timeout_ms` (30000, each request) |
 
 Types: CSV's by its first 1000 rows (whole numbers without leading
 zeros, numbers, `true`/`false`, dates, timestamps, else text); JSON's by
@@ -11408,6 +11409,59 @@ so it bids them exact and a `LIMIT` reaches it (`WHERE id = 7 LIMIT 1`
 stops at the first match); Parquet first skips the row groups whose
 statistics or Bloom filters rule a conjunct out, and reads only the
 columns asked.
+
+**HTTP JSON APIs** (`modules/files`, `HttpJson`).  `http_json` reads a
+paged JSON API's items as rows:
+
+```sql
+SELECT * FROM read_http_json('https://api.example/items', path => 'data');
+CREATE SECRET gh_token VALUE '…';
+CREATE SERVER gh FOREIGN DATA WRAPPER http_json
+    OPTIONS (base_url 'https://api.github.com', secret 'gh_token');
+CREATE FOREIGN TABLE issues (owner text, repo text, number bigint, title text, state text)
+    SERVER gh OPTIONS (url '/repos/{owner}/{repo}/issues', params 'owner, repo, state?');
+SELECT number, title FROM issues WHERE owner = 'rust-lang' AND repo = 'rust' LIMIT 10;
+```
+
+- *Items* are found at `path` in each answer as the `json` connector
+  finds them (`null` there: an empty page; an object: one row), typed
+  the same way when the columns are sampled from the first page — or
+  declared: a foreign table's columns, or `columns => 'id bigint, name
+  text'`.
+- *Pages* by `pagination`: `link` (the default; RFC 8288's `Link: <…>;
+  rel="next"`, relative to the answer's URL), `cursor` (the value at
+  `next_path`, `meta.next_cursor`: a URL is followed, anything else sent
+  back as `cursor_param`, `cursor` by default; `null`, `false` or `""`
+  ends), `offset` (`offset_param` `offset`, `limit_param` `limit`,
+  `page_size` 100; a short page is the last), `page` (`page_param`
+  `page` from `page_start` 1, with `limit_param` `per_page` when
+  `page_size` is given; an empty page, or a short one, is the last) or
+  `none`.  Pages are fetched as rows are asked for, so a `LIMIT` stops
+  fetching; more than `max_pages` pages of one binding is an error
+  (`54000`), never rows silently missing; the statement's time bounds
+  every request.
+- *Key columns* (`params 'owner, repo, state?, user_id=userId'`, after
+  Steampipe's required and optional key columns): a column whose `=` or
+  `IN` becomes a parameter — in the URL's path where it names it
+  (`{owner}`), else in its query (`column=name` names it there); values
+  percent-encoded.  `?` marks an optional one; a required one without
+  `=` or `IN` is an error naming it (`42P10`, the hint showing the
+  `WHERE`).  An `IN` is one request a value (at most 1000 requests a
+  read), or one parameter joined by `list_separator`; an item without
+  the key column gets the value it was asked for.  A key column in the
+  path is required, and a table with required ones has its columns
+  declared (they cannot be sampled without values).
+- *Conditions*: every one is checked on the rows (bid exact), the key
+  columns' too, so a `LIMIT` reaches the connector.
+- *Credentials*: the secret as `Authorization: Bearer …`, or as it is in
+  the header `header_name` names (`X-Api-Key`).  A next page or a
+  redirect to another origin than the API's is refused while a secret
+  is sent there (`42501`).  Every URL fetched — each page, each
+  redirect — is checked against `external_urls` as files' are.
+- *Errors*: an answer that is not `2xx` is an error naming the status
+  and the start of its body (`58030`; a hint for `401`/`403`, `404`,
+  `429`); `not_found 'empty'` reads a `404` as no rows (a key that is
+  not there).
 
 **PostgreSQL** (`modules/pg-fdw`, `Postgres`).  postgres_fdw's options:
 `host`, `port`, `dbname`, `sslmode` (`verify-full` checks the

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Files as foreign tables (PLAN.md §M24 X3–X5, X10): the `csv`, `ndjson`,
-//! `json` and `parquet` connectors, over local files, HTTP(S) and S3.
+//! `json` and `parquet` connectors, over local files, HTTP(S) and S3 — and
+//! `http_json` ([`HttpJson`]), a paged HTTP JSON API's items.
 //!
 //! A location is a path (`/data/orders.csv`, `file:///data/…`), an
 //! `https://` URL or an `s3://bucket/key`; a `*` or `?` in its last part
@@ -27,6 +28,10 @@ use nucleus_sql::ext::foreign::{
 use nucleus_sql::ext::{DataType, Error, Result, Row, Value};
 
 use crate::ByteSource;
+
+mod http_json;
+
+pub use http_json::HttpJson;
 
 /// The most bytes a compressed file or a JSON document is read into
 /// memory with.
@@ -1619,6 +1624,7 @@ pub fn connectors() -> Vec<Arc<dyn Connector>> {
         Arc::new(JsonFiles::lines()),
         Arc::new(JsonFiles::document()),
         Arc::new(Parquet),
+        Arc::new(HttpJson),
     ]
 }
 

@@ -21083,7 +21083,22 @@ and papers read, no other project's source.
   - **X10 — HTTP JSON APIs.**  `http_json(url, …)`: items by a JSON
     path, pagination (Link header, a cursor, offsets), required and
     optional key columns bound from the filters (an error naming the
-    missing ones).
+    missing ones).  ✅ (2026-12-17) `http_json` in
+    `modules/files` (`connect/http_json.rs`): `read_http_json(url, …)`
+    and foreign tables; items at `path`; `pagination` `link` (RFC 8288),
+    `cursor` (a token sent back or a URL followed), `offset`, `page`,
+    `none`, fetched as rows are asked for (a `LIMIT` stops fetching —
+    tested by counting requests), `max_pages` an error past it; key
+    columns `params 'owner, state?, user_id=userId'` (Steampipe's
+    required and optional key columns, from its documentation) into the
+    path (`{owner}`) or the query, `IN` one request a value or joined by
+    `list_separator`, a required one missing `42P10` with the `WHERE` as
+    the hint; the secret as a bearer token or in `header_name`, refused
+    toward another origin; every page and redirect checked against
+    `external_urls`.  Not taken yet: retries on `429`/`503` with
+    `Retry-After`, extra request headers, an API key in the query (it
+    would be in logs), POST-bodied APIs (GraphQL), per-key-column
+    operators (`>` sent as `since=`), a cache of answers.
   - **X11 — for agents.**  The MCP endpoint lists servers, attached
     databases and foreign tables as resources with their schemas.
   - **X12 — closing.**  DOCS, measurements (Parquet and CSV scans

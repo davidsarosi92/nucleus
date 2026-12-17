@@ -20,3 +20,12 @@
   dialect and types by a sample; a JSON document's rows at a `path`;
   every condition filtered at the source (so a `LIMIT` reaches it),
   Parquet's row groups skipped by statistics and Bloom filters.
+- `http_json` (`connect::HttpJson`, PLAN.md §M24 X10): a paged HTTP JSON
+  API's items as rows — `read_http_json(url, …)` and foreign tables;
+  items at a `path`; pages by RFC 8288 `Link` headers, a cursor, offsets
+  or page numbers, fetched as rows are asked for (a `LIMIT` stops
+  fetching), at most `max_pages`; key columns (`params 'owner, state?'`)
+  bound from `=` and `IN` into the URL's path or query, a required one
+  missing an error naming it (`42P10`); the secret as a bearer token or
+  in `header_name`, never sent to another origin; every page and
+  redirect checked against `external_urls`.

@@ -449,3 +449,531 @@ fn local_files_only_under_external_roots() {
     );
     s.execute("RESET ROLE").unwrap();
 }
+
+// ---------------------------------------------------------------------
+// http_json: HTTP JSON APIs (X10)
+// ---------------------------------------------------------------------
+
+/// A request an API test server was sent: its target and its headers
+/// (names in lower case).
+type Asked = Arc<std::sync::Mutex<Vec<(String, Vec<(String, String)>)>>>;
+
+/// An answer: a status, extra headers, a body.
+type Answer = (u16, Vec<(String, String)>, String);
+
+/// An HTTP JSON API on 127.0.0.1: `answer(target, headers)` answers each
+/// request (at most 200); what it was sent is kept.
+fn api(answer: impl Fn(&str, &[(String, String)]) -> Answer + Send + 'static) -> (u16, Asked) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let asked: Asked = Arc::default();
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for _ in 0..200 {
+            let Ok((mut c, _)) = l.accept() else { return };
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&req).to_string();
+            let mut lines = text.split("\r\n");
+            let target = lines
+                .next()
+                .and_then(|l| l.split(' ').nth(1))
+                .unwrap_or("")
+                .to_string();
+            let headers: Vec<(String, String)> = lines
+                .filter_map(|l| l.split_once(':'))
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                .collect();
+            log.lock().unwrap().push((target.clone(), headers.clone()));
+            let (status, extra, body) = answer(&target, &headers);
+            let mut out = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (k, v) in extra {
+                out.push_str(&format!("{k}: {v}\r\n"));
+            }
+            out.push_str("\r\n");
+            out.push_str(&body);
+            let _ = c.write_all(out.as_bytes());
+        }
+    });
+    (port, asked)
+}
+
+fn targets(asked: &Asked) -> Vec<String> {
+    asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, _)| t.clone())
+        .collect()
+}
+
+/// The value of query parameter `name` in `target`.
+fn query<'a>(target: &'a str, name: &str) -> Option<&'a str> {
+    target
+        .split_once('?')?
+        .1
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// `{"id": i, "name": "n<i>"}` for `ids`, as a JSON array.
+fn items(ids: impl Iterator<Item = u64>) -> String {
+    let v: Vec<String> = ids
+        .map(|i| format!("{{\"id\": {i}, \"name\": \"n{i}\"}}"))
+        .collect();
+    format!("[{}]", v.join(", "))
+}
+
+fn ok(body: String) -> Answer {
+    (200, Vec::new(), body)
+}
+
+#[test]
+fn http_json_pages_by_link_header_cursor_offset_and_page() {
+    let mut s = session();
+    // Link: seven items, three a page; the next page's link relative.
+    let (port, asked) = api(|t, _| {
+        let page: u64 = query(t, "page").map_or(1, |p| p.parse().unwrap());
+        let from = (page - 1) * 3 + 1;
+        let mut links = vec![];
+        if page < 3 {
+            links.push((
+                "Link".to_string(),
+                format!(
+                    "</items?page=1>; rel=\"first\", </items?page={}>; rel=\"next\"",
+                    page + 1
+                ),
+            ));
+        }
+        (
+            200,
+            links,
+            format!("{{\"data\": {}}}", items(from..=(from + 2).min(7))),
+        )
+    });
+    let url = format!("http://127.0.0.1:{port}/items");
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT count(*), sum(id), max(name) FROM read_http_json('{url}', path => 'data')"
+            )
+        ),
+        vec![vec!["7", "28", "n7"]]
+    );
+    // The columns sampled from the first page, then three pages.
+    assert_eq!(
+        targets(&asked),
+        ["/items", "/items", "/items?page=2", "/items?page=3"]
+    );
+    // pagination 'none': one page whatever the Link says.
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM read_http_json('{url}', path => 'data', pagination => 'none')"
+            )
+        ),
+        "3"
+    );
+
+    // A cursor: a token sent back, then a URL followed.
+    let (port, asked) = api(|t, _| {
+        let (ids, next) = match (query(t, "after"), t.contains("/second")) {
+            (None, false) => (1..=2, "\"c2\"".to_string()),
+            (Some("c2"), false) => (3..=4, "\"/second?x=1\"".to_string()),
+            (_, true) => (5..=5, "null".to_string()),
+            _ => panic!("{t}"),
+        };
+        ok(format!(
+            "{{\"items\": {}, \"meta\": {{\"next_cursor\": {next}}}}}",
+            items(ids)
+        ))
+    });
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT string_agg(name, ',' ORDER BY id) FROM read_http_json('http://127.0.0.1:{port}/list', path => 'items', pagination => 'cursor', next_path => 'meta.next_cursor', cursor_param => 'after')"
+            )
+        ),
+        "n1,n2,n3,n4,n5"
+    );
+    assert_eq!(
+        targets(&asked)[1..],
+        ["/list", "/list?after=c2", "/second?x=1"]
+    );
+
+    // Offsets: ten items, four a page; the short third page is the last.
+    let (port, asked) = api(|t, _| {
+        let off: u64 = query(t, "start").unwrap().parse().unwrap();
+        let n: u64 = query(t, "count").unwrap().parse().unwrap();
+        ok(items(off + 1..=(off + n).min(10)))
+    });
+    s.execute(&format!(
+        "CREATE SERVER offs FOREIGN DATA WRAPPER http_json OPTIONS (base_url 'http://127.0.0.1:{port}')"
+    ))
+    .unwrap();
+    s.execute(
+        "CREATE FOREIGN TABLE offs_items (id bigint, name text) SERVER offs OPTIONS (url '/things', pagination 'offset', offset_param 'start', limit_param 'count', page_size '4')",
+    )
+    .unwrap();
+    assert_eq!(one(&mut s, "SELECT sum(id) FROM offs_items"), "55");
+    assert_eq!(
+        targets(&asked),
+        [
+            "/things?start=0&count=4",
+            "/things?start=4&count=4",
+            "/things?start=8&count=4"
+        ]
+    );
+
+    // Pages from 0: an empty page is the last.
+    let (port, asked) = api(|t, _| {
+        let p: u64 = query(t, "p").unwrap().parse().unwrap();
+        ok(if p < 2 {
+            items(p * 2 + 1..=p * 2 + 2)
+        } else {
+            "[]".into()
+        })
+    });
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM read_http_json('http://127.0.0.1:{port}/v', pagination => 'page', page_param => 'p', page_start => 0, columns => 'id bigint, name text')"
+            )
+        ),
+        "4"
+    );
+    assert_eq!(targets(&asked), ["/v?p=0", "/v?p=1", "/v?p=2"]);
+}
+
+#[test]
+fn http_json_key_columns_are_bound_from_the_filters() {
+    let mut s = session();
+    // /repos/{owner}/issues[?state=…]: items without their owner.
+    let (port, asked) = api(|t, _| {
+        let (path, _) = t.split_once('?').unwrap_or((t, ""));
+        let owner = path.split('/').nth(2).unwrap().to_string();
+        let state = query(t, "state");
+        let all = [(1, "open"), (2, "closed"), (3, "open")];
+        let v: Vec<String> = all
+            .iter()
+            .filter(|(_, st)| state.is_none_or(|s| s == *st))
+            .map(|(n, st)| {
+                format!("{{\"number\": {n}, \"state\": \"{st}\", \"title\": \"{owner}-{n}\"}}")
+            })
+            .collect();
+        ok(format!("{{\"items\": [{}]}}", v.join(",")))
+    });
+    s.execute(&format!(
+        "CREATE SERVER gh FOREIGN DATA WRAPPER http_json OPTIONS (base_url 'http://127.0.0.1:{port}', pagination 'none')"
+    ))
+    .unwrap();
+    s.execute(
+        "CREATE FOREIGN TABLE issues (owner text, number bigint, state text, title text) SERVER gh OPTIONS (url '/repos/{owner}/issues', params 'owner, state?', path 'items')",
+    )
+    .unwrap();
+    // A required key column without a value: an error naming it.
+    let e = s.execute("SELECT * FROM issues").unwrap_err();
+    assert_eq!(e.code, "42P10", "{e}");
+    assert!(e.message.contains("owner"), "{e}");
+    assert!(
+        e.hint.as_deref().unwrap_or("").contains("WHERE owner = …"),
+        "{e:?}"
+    );
+    let e = s
+        .execute("SELECT * FROM issues WHERE owner > 'a'")
+        .unwrap_err();
+    assert_eq!(e.code, "42P10", "{e}");
+    assert!(targets(&asked).is_empty());
+    // `=`: the owner in the path, its value in the rows.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT owner, number, title FROM issues WHERE owner = 'ann' ORDER BY number"
+        ),
+        vec![
+            vec!["ann", "1", "ann-1"],
+            vec!["ann", "2", "ann-2"],
+            vec!["ann", "3", "ann-3"]
+        ]
+    );
+    // `IN`: a request a value; the optional state in the query.
+    asked.lock().unwrap().clear();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT owner, number FROM issues WHERE owner IN ('ann', 'bob') AND state = 'open' ORDER BY owner, number"
+        ),
+        vec![
+            vec!["ann", "1"],
+            vec!["ann", "3"],
+            vec!["bob", "1"],
+            vec!["bob", "3"]
+        ]
+    );
+    let mut t = targets(&asked);
+    t.sort();
+    assert_eq!(
+        t,
+        [
+            "/repos/ann/issues?state=open",
+            "/repos/bob/issues?state=open"
+        ]
+    );
+    // A value that needs encoding; two conditions on one key intersect.
+    asked.lock().unwrap().clear();
+    assert_eq!(
+        one(
+            &mut s,
+            "SELECT count(*) FROM issues WHERE owner IN ('a b', 'c') AND owner = 'a b'"
+        ),
+        "3"
+    );
+    assert_eq!(targets(&asked), ["/repos/a%20b/issues"]);
+    // EXPLAIN shows what was sent.
+    let plan = rows(
+        &mut s,
+        "EXPLAIN SELECT number FROM issues WHERE owner = 'ann' LIMIT 1",
+    )
+    .concat()
+    .join("\n");
+    assert!(
+        plan.contains("Sent: owner = 'ann'") && plan.contains("Limit Sent: 1"),
+        "{plan}"
+    );
+
+    // An IN joined into one parameter; items carrying their key.
+    let (port, asked) = api(|t, _| {
+        let ids: Vec<u64> = query(t, "ids")
+            .unwrap()
+            .split("%2C")
+            .map(|i| i.parse().unwrap())
+            .collect();
+        ok(items(ids.into_iter()))
+    });
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT string_agg(name, ',' ORDER BY id) FROM read_http_json('http://127.0.0.1:{port}/users', params => 'id=ids', list_separator => ',', columns => 'id bigint, name text') WHERE id IN (3, 1, 2)"
+            )
+        ),
+        "n1,n2,n3"
+    );
+    assert_eq!(targets(&asked).len(), 1);
+    // Columns are not sampled when a key column needs a value.
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_http_json('http://127.0.0.1:{port}/users', params => 'id')"
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "42P10", "{e}");
+    assert!(
+        e.hint.as_deref().unwrap_or("").contains("columns =>"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn http_json_limit_stops_fetching() {
+    let mut s = session();
+    // Ten pages of two, each linking the next (a relative link).
+    let (port, asked) = api(|t, _| {
+        let page: u64 = query(t, "page").map_or(1, |p| p.parse().unwrap());
+        let mut h = vec![];
+        if page < 10 {
+            h.push((
+                "Link".to_string(),
+                format!("<?page={}>; rel=\"next\"", page + 1),
+            ));
+        }
+        (200, h, items(page * 2 - 1..=page * 2))
+    });
+    s.execute(&format!(
+        "CREATE SERVER pages FOREIGN DATA WRAPPER http_json OPTIONS (url 'http://127.0.0.1:{port}/n')"
+    ))
+    .unwrap();
+    s.execute("CREATE FOREIGN TABLE paged (id bigint, name text) SERVER pages")
+        .unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM paged LIMIT 3"),
+        vec![vec!["1"], vec!["2"], vec!["3"]]
+    );
+    assert_eq!(targets(&asked), ["/n", "/n?page=2"]);
+    asked.lock().unwrap().clear();
+    assert_eq!(
+        one(&mut s, "SELECT name FROM paged WHERE id >= 5 LIMIT 1"),
+        "n5"
+    );
+    assert_eq!(targets(&asked).len(), 3);
+    asked.lock().unwrap().clear();
+    assert_eq!(one(&mut s, "SELECT count(*) FROM paged"), "20");
+    assert_eq!(targets(&asked).len(), 10);
+    // max_pages: an error, not rows silently missing.
+    s.execute("DROP FOREIGN TABLE paged").unwrap();
+    s.execute(
+        "CREATE FOREIGN TABLE paged (id bigint, name text) SERVER pages OPTIONS (max_pages '4')",
+    )
+    .unwrap();
+    let e = s.execute("SELECT count(*) FROM paged").unwrap_err();
+    assert_eq!(e.code, "54000", "{e}");
+    assert_eq!(
+        one(
+            &mut s,
+            "SELECT count(*) FROM (SELECT id FROM paged LIMIT 8) t"
+        ),
+        "8"
+    );
+}
+
+#[test]
+fn http_json_errors_secrets_and_what_may_be_read() {
+    let mut s = session();
+    nucleus_sql::ext::secrets::set_keyring(Some(Arc::new(nucleus_sql::ext::secrets::StaticKey(
+        [5; 32],
+    ))));
+    let (other, other_asked) = api(|_, _| ok(items(9..=9)));
+    let (port, asked) = api(move |t, _| match t {
+        "/ok/items" => (
+            200,
+            vec![("Link".into(), "</ok/items2>; rel=next".into())],
+            items(1..=2),
+        ),
+        "/ok/items2" => ok(items(3..=3)),
+        "/ok/leaves" => (
+            200,
+            vec![("Link".into(), "</elsewhere/x>; rel=next".into())],
+            items(1..=1),
+        ),
+        "/ok/away" => (
+            200,
+            vec![(
+                "Link".into(),
+                format!("<http://127.0.0.1:{other}/x>; rel=next"),
+            )],
+            items(1..=1),
+        ),
+        "/ok/broken" => (500, vec![], "{\"error\": \"down\"}".into()),
+        _ => (404, vec![], "{}".into()),
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    // An HTTP error names the status.
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_http_json('{base}/ok/broken', columns => 'id bigint')"
+        ))
+        .unwrap_err();
+    assert!(
+        e.message.contains("HTTP 500") && e.message.contains("down"),
+        "{e}"
+    );
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_http_json('{base}/gone', columns => 'id bigint')"
+        ))
+        .unwrap_err();
+    assert!(e.message.contains("HTTP 404"), "{e}");
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM read_http_json('{base}/gone', columns => 'id bigint', not_found => 'empty')"
+            )
+        ),
+        "0"
+    );
+    // Options are checked; a credential as text is refused.
+    for bad in [
+        "pagination => 'sideways'",
+        "pagination => 'cursor'",
+        "params => 'a=?'",
+        "header_name => 'X Key'",
+        "api_key => 'k'",
+    ] {
+        let e = s
+            .execute(&format!(
+                "SELECT * FROM read_http_json('{base}/ok/items', columns => 'id bigint', {bad})"
+            ))
+            .unwrap_err();
+        assert_eq!(e.code, "22023", "{bad}: {e}");
+    }
+
+    // The secret as a bearer token, or in a header of the API's own.
+    s.execute("CREATE SECRET api_token VALUE 's3cr3t'").unwrap();
+    s.execute(&format!(
+        "CREATE SERVER bearer FOREIGN DATA WRAPPER http_json OPTIONS (base_url '{base}', secret 'api_token')"
+    ))
+    .unwrap();
+    s.execute("CREATE FOREIGN TABLE b_items (id bigint) SERVER bearer OPTIONS (url '/ok/items')")
+        .unwrap();
+    asked.lock().unwrap().clear();
+    assert_eq!(one(&mut s, "SELECT sum(id) FROM b_items"), "6");
+    for (_, h) in asked.lock().unwrap().clone() {
+        assert!(
+            h.contains(&("authorization".into(), "Bearer s3cr3t".into())),
+            "{h:?}"
+        );
+    }
+    s.execute(&format!(
+        "CREATE SERVER keyed FOREIGN DATA WRAPPER http_json OPTIONS (base_url '{base}', secret 'api_token', header_name 'X-Api-Key')"
+    ))
+    .unwrap();
+    s.execute("CREATE FOREIGN TABLE k_items (id bigint) SERVER keyed OPTIONS (url '/ok/items')")
+        .unwrap();
+    asked.lock().unwrap().clear();
+    assert_eq!(one(&mut s, "SELECT count(*) FROM k_items"), "3");
+    let h = asked.lock().unwrap()[0].1.clone();
+    assert!(h.contains(&("x-api-key".into(), "s3cr3t".into())), "{h:?}");
+    assert!(!h.iter().any(|(k, _)| k == "authorization"), "{h:?}");
+    // A next page at another origin does not get the secret.
+    s.execute("CREATE FOREIGN TABLE away (id bigint) SERVER keyed OPTIONS (url '/ok/away')")
+        .unwrap();
+    let e = s.execute("SELECT count(*) FROM away").unwrap_err();
+    assert_eq!(e.code, "42501", "{e}");
+    assert!(other_asked.lock().unwrap().is_empty());
+
+    // Anyone but an administrator reads only listed URLs: each page's.
+    s.execute("CREATE ROLE ann LOGIN").unwrap();
+    s.execute("SET ROLE ann").unwrap();
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_http_json('{base}/ok/items', columns => 'id bigint')"
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "42501", "{e}");
+    s.execute("RESET ROLE").unwrap();
+    s.execute(&format!(
+        "ALTER DATABASE nucleus SET external_urls = '{base}/ok'"
+    ))
+    .unwrap();
+    s.execute("SET ROLE ann").unwrap();
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT sum(id) FROM read_http_json('{base}/ok/items')")
+        ),
+        "6"
+    );
+    asked.lock().unwrap().clear();
+    let e = s
+        .execute(&format!(
+            "SELECT count(*) FROM read_http_json('{base}/ok/leaves', columns => 'id bigint')"
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "42501", "{e}");
+    assert_eq!(targets(&asked), ["/ok/leaves"]);
+    s.execute("RESET ROLE").unwrap();
+}
