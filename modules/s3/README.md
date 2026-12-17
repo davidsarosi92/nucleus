@@ -25,6 +25,11 @@ AWS_ENDPOINT_URL=http://127.0.0.1:9000 nucleus sql ./mydb -c "BACKUP TO 's3://bk
 - **Over `nucleus-http`**: TLS (rustls) to anything but a loopback
   address; a request retried three times, waits doubling, on a network
   error or HTTP 500/503.
+- **For file sources** (§M24): `get_range(key, start, len)` (a ranged
+  `GET`, `Range` signed), `get_range_if` (`If-Match` an `ETag`: an error
+  once the object changed), `head(key)` (size, `ETag`, `Last-Modified`),
+  `list_objects(prefix, continuation, max_keys)` (ListObjectsV2, every
+  object below the prefix, in pages).
 - **A target** (`nucleus_sql::ext::backups::Target`) registered for the
   `s3` scheme by `nucleus_s3::register()`; other stores (GCS, Azure Blob)
   are added the same way.
