@@ -771,6 +771,7 @@ dependencies = [
  "nucleus-local-models",
  "nucleus-mcp",
  "nucleus-mongo-compat",
+ "nucleus-ncp-fdw",
  "nucleus-ndjson",
  "nucleus-oidc",
  "nucleus-otlp",
@@ -1010,6 +1011,18 @@ dependencies = [
 name = "nucleus-mongo-compat"
 version = "0.1.0"
 dependencies = [
+ "nucleus-kv",
+ "nucleus-platform",
+ "nucleus-server",
+ "nucleus-sql",
+]
+
+[[package]]
+name = "nucleus-ncp-fdw"
+version = "0.1.0"
+dependencies = [
+ "nucleus-client",
+ "nucleus-http",
  "nucleus-kv",
  "nucleus-platform",
  "nucleus-server",

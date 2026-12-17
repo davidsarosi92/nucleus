@@ -89,6 +89,7 @@ extension API it is written for.
 | `local-models` | 0.1.0 | 1 | yes |
 | `mcp` | 0.1.0 | 1 | yes |
 | `mongo-compat` | 0.1.0 | 1 | yes |
+| `ncp-fdw` | 0.1.0 | 1 | yes |
 | `ndjson` | 0.1.0 | 1 | yes |
 | `oidc` | 0.1.0 | 1 | yes |
 | `otlp` | 0.1.0 | 1 | yes |

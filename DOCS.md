@@ -56,6 +56,7 @@
 | `modules/s3` | `nucleus-s3` | Backups in S3-compatible object storage (`s3://bucket/prefix`), AWS Signature Version 4 (§8.30); ranged reads, `HEAD` and ListObjectsV2 pages for file sources | §M14.18, §M24 |
 | `modules/files` | `nucleus-files` | federation's files: a Parquet reader of its own (Thrift, Snappy, LZ4, inflate; ZSTD by `ruzstd`), the `csv`, `ndjson`, `json` and `parquet` connectors over local files, HTTP(S) and S3, `http_json` for paged JSON APIs (§8.53) | §M24 |
 | `modules/pg-fdw` | `nucleus-pg-fdw` | federation with PostgreSQL: a client of its protocol v3 (TLS through `nucleus-tls`, trust / password / MD5 / SCRAM logins, a pinned session, simple and extended queries, rows in batches from a portal, `COPY … TO STDOUT` streamed, exported snapshots, cancel requests, every wait bounded) and its text values read as nucleus's by type OID (its own README) | §M24 |
+| `modules/ncp-fdw` | `nucleus-ncp-fdw` | federation with another nucleus: the `nucleus` connector, a remote table read over `ncp` with `nucleus-client` (every condition and limit sent with bound parameters, one snapshot a read, values crossing as themselves; its own README) | §M24 |
 | `modules/pkcs11` | `nucleus-pkcs11` | the keyring's root key in an HSM or any PKCS#11 token (`--root-kms 'pkcs11:token=<t>;object=<k>?module-path=<lib>&pin-source=<file>'`, RFC 7512): data keys encrypted in the token by an AES-256 key with AES-GCM, the purpose as additional authenticated data; through `cryptoki`; tests against SoftHSM2 | §M14.30 |
 | `modules/azure-kv` | `nucleus-azure-kv` | the keyring's root key in Azure Key Vault (`--root-kms azure-kv:<vault>/<key>`): data keys encrypted by the vault's RSA key (RSA-OAEP-256), the purpose bound inside; tokens from a service principal, workload identity or a managed identity; a stand-in Key Vault for tests (`mock`) | §M14.30 |
 | `modules/gcp-kms` | `nucleus-gcp-kms` | the keyring's root key in Google Cloud KMS (`--root-kms gcp-kms:projects/…/cryptoKeys/<k>`): data keys encrypted there, the purpose as additional authenticated data; tokens from application default credentials; a stand-in Cloud KMS for tests (`mock`) | §M14.30 |
@@ -11290,7 +11291,8 @@ DataFusion's `TableProvider` (`ACKNOWLEDGEMENTS.md`).
 (`foreign::Connector`, added by a module with
 `Registry::add_connector`, principle 12): `csv`, `ndjson`, `json`,
 `parquet` and `http_json` (`modules/files`), `postgres`
-(`modules/pg-fdw`), `nucleus` (another nucleus).  Its methods:
+(`modules/pg-fdw`), `nucleus` (another nucleus, `modules/ncp-fdw`).  Its
+methods:
 
 | Method | Does | When |
 |---|---|---|
@@ -11479,6 +11481,27 @@ orders text by its bytes; a remote column has its own collation) — and
 a `LIMIT` when everything was sent, with its order (a top-n, above).
 pgvector's `vector` columns are read as nucleus's `vector`.  The address is
 `postgres://host:port/dbname` to `external_urls`.
+
+**Another nucleus** (`modules/ncp-fdw`, `Nucleus`).  Options: `host`,
+`port` (20035), `dbname` (`nucleus`), `tls` (`off`; `on` checks the
+certificate, `no-verify` encrypts only — the drivers' words),
+`connect_timeout`, `fetch_size` (10000); `user` and `secret`;
+`schema_name` and `table_name` (or `table 'name'`); any other is refused
+(`22023`).  `IMPORT FOREIGN SCHEMA public` reads the remote
+`nc_catalog.columns` (an enum column comes as text); a table made
+without columns asks the catalog (a catalog view, by its result's
+columns).  Each read
+is one `REPEATABLE READ READ ONLY` transaction over `ncp`, its rows in
+columnar batches (`Client::batches`) read ahead by a thread of the
+read's own.  Sent: every conjunct — the remote engine decides each as
+this one does — as SQL with its constants as bound parameters in their
+binary form (no literal written), a remote column of another type than
+the foreign table's cast to it there (`CAST(k AS text) < $1`), an enum
+by its label; and a `LIMIT`.  Kept here: an enum's ranges and patterns,
+a `record`'s comparisons, `IN` lists over 10000 values.  Values cross as
+themselves, registered types by their canonical bytes (checked as a
+parameter's); the remote SQLSTATE is kept.  The address is
+`nucleus://host:port/dbname` to `external_urls`.
 
 **What may be read.**  `external_roots` (directories) and
 `external_urls` (URL prefixes) are database settings

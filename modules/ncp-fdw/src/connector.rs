@@ -1,0 +1,778 @@
+// SPDX-FileCopyrightText: 2026 Dávid Sárosi
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The `nucleus` connector (PLAN.md §M24 X7): a table of another nucleus
+//! server as a foreign table, read over the nucleus protocol
+//! ([`nucleus_client`]).
+//!
+//! ```sql
+//! CREATE SERVER hq FOREIGN DATA WRAPPER nucleus
+//!     OPTIONS (host 'hq.internal', port '20035', dbname 'sales', tls 'on');
+//! CREATE USER MAPPING FOR reporting SERVER hq OPTIONS (user 'reader', secret 'hq_pw');
+//! CREATE FOREIGN TABLE orders SERVER hq OPTIONS (table_name 'orders');
+//! IMPORT FOREIGN SCHEMA public FROM SERVER hq INTO public;
+//! ```
+//!
+//! Options (a server's, a mapping's and a table's together; any other is
+//! refused, `22023`): `host`, `port` (20035), `dbname` (`nucleus`), `tls`
+//! (`off`, `on` — the certificate checked — or `no-verify`, as the
+//! drivers' `tls` and `--tls-no-verify`), `connect_timeout` (seconds, 10),
+//! `fetch_size` (rows a batch, 10000); `user` and `secret` (its
+//! password); `schema_name` and `table_name` (or `table 'name'`).
+//!
+//! **Everything sent.**  The remote engine is nucleus, so it decides every
+//! conjunct as this one does: each is bid exact and sent — as SQL over
+//! the remote columns with the constants as bound parameters (`$1`, `$2`,
+//! … in their binary form; nothing is written as a literal) — and so is
+//! a `LIMIT`.  A column whose remote type is not the foreign table's is
+//! cast to it there first (`CAST(c AS bigint) = $1`: compared as here,
+//! where the core casts its values); an enum is compared by its label.
+//! Only an enum's ranges and patterns (its order is its own database's),
+//! a `record`'s comparisons and an `IN` list of more than
+//! [`MAX_IN`] values stay here.
+//!
+//! **One snapshot a read.**  Each read is one remote transaction,
+//! `REPEATABLE READ READ ONLY` (nucleus's snapshot isolation); its rows
+//! come in columnar batches of `fetch_size` ([`Client::batches`]), the
+//! server waiting for each to be read.  A thread of the read's own holds
+//! the connection and reads the next batch while this one is used; it
+//! ends when the read ends or is dropped.  Every wait is bounded by the
+//! statement's time left (`statement_timeout`; 300 s without one).
+//!
+//! **What may be reached.**  The server's address is a URL to the
+//! database's lists (`nucleus://host:port/dbname`, `external_urls`), and a
+//! role other than an administrator reaches a private, loopback or
+//! link-local address only when that URL is listed.
+
+use std::net::ToSocketAddrs;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::time::Duration;
+
+use nucleus_client::{Batch, Client, Config, Tls, Type, Value as Remote};
+use nucleus_sql::ext::foreign::{
+    Conjunct, Connector, Context, Location, Options, RemoteTable, Request, Rows, SourceColumn,
+    Support,
+};
+use nucleus_sql::ext::{DataType, Error, Result, Row, Value};
+
+use crate::convert::{data_type, from_remote, quote_ident, to_remote, type_named, type_sql};
+use crate::remote;
+
+/// The options a `nucleus` server, mapping and table take.
+pub const OPTIONS: &[&str] = &[
+    "host",
+    "port",
+    "dbname",
+    "tls",
+    "connect_timeout",
+    "fetch_size",
+    "user",
+    "secret",
+    "schema_name",
+    "table_name",
+    "table",
+];
+
+/// The most values an `IN` list sent may have (each is a parameter; the
+/// protocol carries at most 65535 a statement).
+pub const MAX_IN: usize = 10_000;
+
+/// The `nucleus` connector.
+pub struct Nucleus {
+    verified: Option<Arc<dyn Tls>>,
+    unverified: Option<Arc<dyn Tls>>,
+}
+
+impl Nucleus {
+    /// One that secures connections with `tls` (`nucleus_tls::ClientTls`;
+    /// `None`: `tls 'on'` fails) — the server's certificate checked by it
+    /// for `on` and `no-verify` alike.
+    pub fn new(tls: Option<Arc<dyn Tls>>) -> Nucleus {
+        Nucleus {
+            unverified: tls.clone(),
+            verified: tls,
+        }
+    }
+
+    /// One whose `tls 'on'` checks the server's certificate with
+    /// `verified`, and `tls 'no-verify'` encrypts with `unverified`.
+    pub fn with_modes(verified: Arc<dyn Tls>, unverified: Arc<dyn Tls>) -> Nucleus {
+        Nucleus {
+            verified: Some(verified),
+            unverified: Some(unverified),
+        }
+    }
+}
+
+/// The `tls` option's choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TlsMode {
+    Off,
+    On,
+    NoVerify,
+}
+
+fn tls_mode(o: &Options) -> Result<TlsMode> {
+    match o.get("tls").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("off" | "false" | "disable") => Ok(TlsMode::Off),
+        Some("on" | "true" | "verify-full") => Ok(TlsMode::On),
+        Some("no-verify" | "require") => Ok(TlsMode::NoVerify),
+        Some(m) => Err(Error::invalid_parameter(format!(
+            "option tls must be off, on or no-verify, not {m}"
+        ))),
+    }
+}
+
+fn port(o: &Options) -> Result<u16> {
+    Ok(o.number("port", 1..=65535)?
+        .map_or(nucleus_client::DEFAULT_PORT, |p| p as u16))
+}
+
+fn dbname(o: &Options) -> &str {
+    o.get("dbname").unwrap_or("nucleus")
+}
+
+fn url(o: &Options) -> Option<String> {
+    let host = o.get("host")?;
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Some(format!(
+        "nucleus://{host}:{}/{}",
+        port(o).unwrap_or(nucleus_client::DEFAULT_PORT),
+        dbname(o)
+    ))
+}
+
+/// The remote table's name and its schema, if one is given:
+/// `schema_name` and `table_name`, or `table` (`name` or `schema.name`).
+fn table_parts(o: &Options) -> Result<(Option<&str>, &str)> {
+    if let Some(t) = o.get("table_name") {
+        return Ok((o.get("schema_name"), t));
+    }
+    let t = o.get("table").ok_or_else(|| {
+        Error::invalid_parameter(
+            "a nucleus foreign table needs OPTIONS (table_name '…' [, schema_name '…'])",
+        )
+    })?;
+    Ok(match t.split_once('.') {
+        Some((s, n)) => (Some(s), n),
+        None => (None, t),
+    })
+}
+
+/// The remote table, quoted.
+fn remote_table(o: &Options) -> Result<String> {
+    Ok(match table_parts(o)? {
+        (Some(s), t) => format!("{}.{}", quote_ident(s), quote_ident(t)),
+        (None, t) => quote_ident(t),
+    })
+}
+
+/// How long a remote wait may last: the statement's time left, else 300 s.
+fn wait_bound(cx: &Context) -> Duration {
+    cx.time_left()
+        .unwrap_or(Duration::from_secs(300))
+        .clamp(Duration::from_millis(100), Duration::from_secs(3600))
+}
+
+/// A connection for this read.
+fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
+    let host = o
+        .get("host")
+        .ok_or_else(|| Error::invalid_parameter("option host is required"))?
+        .to_string();
+    let port = port(o)?;
+    let u = url(o).unwrap_or_default();
+    if !cx.policy().private_addresses(&u) {
+        // Resolved now, as the client will (a name that changes its
+        // address between the two is the residual risk; a listed URL
+        // avoids the check).
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let addrs: Vec<_> = (bare, port)
+            .to_socket_addrs()
+            .map_err(|e| Error {
+                code: "08001",
+                message: format!("{host}: {e}"),
+                hint: None,
+            })?
+            .collect();
+        if addrs.iter().any(|a| !nucleus_http::is_public(a.ip())) {
+            return Err(Error::insufficient_privilege(format!(
+                "{host} is a private, loopback or link-local address"
+            ))
+            .with_hint(format!(
+                "an administrator lists the server: ALTER DATABASE nucleus SET external_urls = '{u}'"
+            )));
+        }
+    }
+    let tls = match tls_mode(o)? {
+        TlsMode::Off => None,
+        mode => Some(
+            match mode {
+                TlsMode::On => n.verified.clone(),
+                _ => n.unverified.clone(),
+            }
+            .ok_or_else(|| {
+                Error::feature("TLS to another nucleus needs the tls module (nucleus-tls)")
+            })?,
+        ),
+    };
+    let wait = wait_bound(cx);
+    let config = Config {
+        host: host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
+        port,
+        user: o.get("user").unwrap_or("nucleus").to_string(),
+        database: dbname(o).to_string(),
+        password: cx.secret().map(|s| s.expose().to_string()),
+        client_name: "nucleus foreign data wrapper".into(),
+        connect_timeout: Duration::from_secs(o.number("connect_timeout", 1..=3600)?.unwrap_or(10))
+            .min(wait),
+        tls,
+        read_timeout: Some(wait),
+        ..Config::default()
+    };
+    Client::connect(config).map_err(remote)
+}
+
+/// The column a conjunct tests, as written in the remote statement: as
+/// it is when its remote type is the foreign table's (`remote`), else cast
+/// to that.
+fn subject(col: &SourceColumn, remote: Option<DataType>) -> String {
+    let name = quote_ident(&col.name);
+    match col.ty {
+        // An enum by its label (the remote column an enum of the same
+        // labels, or text).
+        DataType::Enum(_) => format!("CAST({name} AS text)"),
+        t if remote.is_some_and(|r| same(r, t)) => name,
+        // char(n) without its trailing blanks, as it compares here.
+        DataType::Char => format!("rtrim(CAST({name} AS text), ' ')"),
+        t => format!("CAST({name} AS {})", type_sql(t)),
+    }
+}
+
+/// Whether values of remote type `r` compare as the foreign table's `t`
+/// do: the same type, or integers of any width (compared as 64-bit).
+fn same(r: DataType, t: DataType) -> bool {
+    let int = |t| matches!(t, DataType::SmallInt | DataType::Integer | DataType::BigInt);
+    r == t || (int(r) && int(t))
+}
+
+/// Whether a conjunct is sent (see the module's documentation).
+fn sendable(cols: &[SourceColumn], c: &Conjunct) -> bool {
+    let Some(col) = cols.get(c.column()) else {
+        return false;
+    };
+    let values_cross = |vs: &[Value]| vs.iter().all(|v| to_remote(v).is_ok());
+    match (col.ty, c) {
+        (_, Conjunct::IsNull { .. }) => true,
+        (DataType::Record, _) => false,
+        (DataType::Enum(_), Conjunct::Compare { op, value, .. }) => {
+            matches!(
+                op,
+                nucleus_sql::ext::foreign::Op::Eq | nucleus_sql::ext::foreign::Op::Ne
+            ) && values_cross(std::slice::from_ref(value))
+        }
+        (DataType::Enum(_), Conjunct::Like { .. }) => false,
+        (_, Conjunct::Compare { value, .. }) => values_cross(std::slice::from_ref(value)),
+        (_, Conjunct::In { values, .. }) => values.len() <= MAX_IN && values_cross(values),
+        (_, Conjunct::Like { .. }) => true,
+    }
+}
+
+/// A conjunct as SQL over the remote columns, its constants appended to
+/// `params`.
+fn condition(
+    c: &Conjunct,
+    cols: &[SourceColumn],
+    remote: &[Option<DataType>],
+    params: &mut Vec<Remote>,
+) -> Result<String> {
+    let i = c.column();
+    let col = &cols[i];
+    let mut bind = |v: &Value| -> Result<String> {
+        params.push(to_remote(v)?);
+        Ok(format!("${}", params.len()))
+    };
+    Ok(match c {
+        Conjunct::IsNull { negated, .. } => format!(
+            "{} IS {}NULL",
+            quote_ident(&col.name),
+            if *negated { "NOT " } else { "" }
+        ),
+        Conjunct::Compare { op, value, .. } => {
+            format!("{} {} {}", subject(col, remote[i]), op.sql(), bind(value)?)
+        }
+        Conjunct::In { values, .. } => format!(
+            "{} IN ({})",
+            subject(col, remote[i]),
+            values
+                .iter()
+                .map(&mut bind)
+                .collect::<Result<Vec<_>>>()?
+                .join(", ")
+        ),
+        Conjunct::Like {
+            pattern,
+            case_insensitive,
+            ..
+        } => format!(
+            "{} {} {}",
+            subject(col, remote[i]),
+            if *case_insensitive { "ILIKE" } else { "LIKE" },
+            bind(&Value::Text(pattern.clone()))?
+        ),
+    })
+}
+
+/// The remote types of the columns `which` (by the remote's own answer
+/// to a statement reading none of its rows).
+fn remote_types(
+    client: &mut Client,
+    table: &str,
+    cols: &[SourceColumn],
+    which: &[usize],
+) -> Result<Vec<Option<DataType>>> {
+    let mut out = vec![None; cols.len()];
+    if which.is_empty() {
+        return Ok(out);
+    }
+    let list: Vec<String> = which.iter().map(|&i| quote_ident(&cols[i].name)).collect();
+    let r = client
+        .execute(
+            &format!("SELECT {} FROM {table} LIMIT 0", list.join(", ")),
+            &[],
+        )
+        .map_err(remote)?;
+    for (&i, c) in which.iter().zip(&r.columns) {
+        // An enum's or unknown type's column is not taken for text.
+        if !matches!(c.ty, Type::Enum(_) | Type::Unknown) {
+            out[i] = data_type(&c.ty).ok();
+        }
+    }
+    Ok(out)
+}
+
+/// A remote catalog's columns as a source's.
+fn source_column(row: &[Remote], registry: &nucleus_sql::ext::Registry) -> SourceColumn {
+    let text = |v: &Remote| match v {
+        Remote::Text(s) => s.clone(),
+        _ => String::new(),
+    };
+    SourceColumn {
+        name: text(&row[0]),
+        ty: type_named(&text(&row[1]), registry),
+        nullable: !matches!(row[2], Remote::Bool(false)),
+    }
+}
+
+impl Connector for Nucleus {
+    fn name(&self) -> &str {
+        "nucleus"
+    }
+
+    fn check(&self, o: &Options) -> Result<()> {
+        if let Some((k, _)) = o.0.iter().find(|(k, _)| !OPTIONS.contains(&k.as_str())) {
+            return Err(Error::invalid_parameter(format!(
+                "option \"{k}\" is not one of the nucleus foreign data wrapper's"
+            ))
+            .with_hint(format!("its options: {}", OPTIONS.join(", "))));
+        }
+        if o.get("host").is_some_and(|h| h.starts_with('/')) {
+            return Err(Error::invalid_parameter(
+                "a nucleus server is reached by its host name or address, not a socket's path",
+            ));
+        }
+        port(o)?;
+        tls_mode(o)?;
+        o.number("fetch_size", 1..=1_000_000)?;
+        o.number("connect_timeout", 1..=3600)?;
+        Ok(())
+    }
+
+    fn locations(&self, o: &Options) -> Vec<Location> {
+        url(o).map(Location::Url).into_iter().collect()
+    }
+
+    fn bid(&self, _: &Options, cols: &[SourceColumn], c: &Conjunct) -> Support {
+        if sendable(cols, c) {
+            Support::Exact
+        } else {
+            Support::No
+        }
+    }
+
+    fn columns(&self, cx: &Context, o: &Options) -> Result<Vec<SourceColumn>> {
+        let (schema, name) = table_parts(o)?;
+        let table = remote_table(o)?;
+        let mut client = connect(self, cx, o)?;
+        // A table's columns by the remote catalog (their nullability with
+        // them); anything else's (a catalog view) by a statement's result.
+        let mut cols = Vec::new();
+        if schema.is_none_or(|s| s.eq_ignore_ascii_case("public")) {
+            let rows = client
+                .rows(
+                    "SELECT name, type, nullable FROM nc_catalog.columns \
+                     WHERE table_name = $1 ORDER BY position",
+                    &[Remote::Text(name.to_string())],
+                )
+                .map_err(remote)?;
+            cols = rows
+                .iter()
+                .map(|r| source_column(r, cx.call().registry()))
+                .collect();
+        }
+        if cols.is_empty() {
+            let r = client
+                .execute(&format!("SELECT * FROM {table} LIMIT 0"), &[])
+                .map_err(remote)?;
+            cols = r
+                .columns
+                .iter()
+                .map(|c| {
+                    Ok(SourceColumn {
+                        name: c.name.clone(),
+                        ty: data_type(&c.ty)?,
+                        nullable: true,
+                    })
+                })
+                .collect::<Result<_>>()?;
+        }
+        let _ = client.close();
+        Ok(cols)
+    }
+
+    fn tables(&self, cx: &Context, o: &Options, schema: &str) -> Result<Vec<RemoteTable>> {
+        if !schema.eq_ignore_ascii_case("public") {
+            return Err(Error::invalid_schema(format!(
+                "schema \"{schema}\" does not exist: a nucleus database's tables are in public"
+            )));
+        }
+        let mut client = connect(self, cx, o)?;
+        let rows = client
+            .rows(
+                "SELECT table_name, name, type, nullable FROM nc_catalog.columns \
+                 ORDER BY table_name, position",
+                &[],
+            )
+            .map_err(remote)?;
+        let _ = client.close();
+        let mut out: Vec<RemoteTable> = Vec::new();
+        for row in &rows {
+            let Remote::Text(rel) = &row[0] else {
+                continue;
+            };
+            if out.last().is_none_or(|t| &t.name != rel) {
+                out.push(RemoteTable {
+                    name: rel.clone(),
+                    columns: Vec::new(),
+                    options: vec![("table_name".into(), rel.clone())],
+                });
+            }
+            out.last_mut()
+                .expect("pushed")
+                .columns
+                .push(source_column(&row[1..], cx.call().registry()));
+        }
+        Ok(out)
+    }
+
+    fn scan(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        req: &Request,
+    ) -> Result<Rows> {
+        let table = remote_table(o)?;
+        let fetch = o.number("fetch_size", 1..=1_000_000)?.unwrap_or(10_000) as u32;
+        // The columns read (the others NULL here, not sent for).
+        let read: Vec<usize> = (0..cols.len()).filter(|&i| req.reads(i)).collect();
+        let list = if read.is_empty() {
+            "NULL".to_string()
+        } else {
+            read.iter()
+                .map(|&i| quote_ident(&cols[i].name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut client = connect(self, cx, o)?;
+        client
+            .execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])
+            .map_err(remote)?;
+        // The conjuncts' columns' remote types: a column of another type
+        // than the foreign table's is cast there.
+        let mut tested: Vec<usize> = req
+            .conjuncts
+            .iter()
+            .filter(|c| !matches!(c, Conjunct::IsNull { .. }))
+            .map(Conjunct::column)
+            .filter(|&i| !matches!(cols[i].ty, DataType::Enum(_)))
+            .collect();
+        tested.sort_unstable();
+        tested.dedup();
+        let types = remote_types(&mut client, &table, cols, &tested)?;
+        let mut params = Vec::new();
+        let conds: Vec<String> = req
+            .conjuncts
+            .iter()
+            .map(|c| condition(c, cols, &types, &mut params))
+            .collect::<Result<_>>()?;
+        let mut sql = format!("SELECT {list} FROM {table}");
+        if !conds.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conds.join(" AND "));
+        }
+        if let Some(l) = req.limit {
+            sql.push_str(&format!(" LIMIT {l}"));
+        }
+        let wait = wait_bound(cx);
+        let (tx, rx) = sync_channel(1);
+        let width = cols.len();
+        std::thread::Builder::new()
+            .name("nucleus-fdw".into())
+            .spawn(move || reader(client, sql, params, fetch, read, width, tx))
+            .map_err(|e| Error {
+                code: "53000",
+                message: format!("a thread for the remote read: {e}"),
+                hint: None,
+            })?;
+        Ok(Box::new(RemoteRows {
+            rx,
+            batch: Vec::new().into_iter(),
+            // The reader's own waits are bounded by `wait`; this one a
+            // little longer, to hear of them.
+            wait: wait + Duration::from_secs(5),
+            done: false,
+        }))
+    }
+}
+
+/// What the reading thread sends.
+enum Message {
+    Rows(Vec<Row>),
+    Failed(Error),
+    End,
+}
+
+/// The reading thread: the statement's batches as rows, until the end or
+/// until nobody reads them (the cursor dropped, the server told to stop).
+fn reader(
+    mut client: Client,
+    sql: String,
+    params: Vec<Remote>,
+    fetch: u32,
+    read: Vec<usize>,
+    width: usize,
+    tx: SyncSender<Message>,
+) {
+    let fail = |tx: &SyncSender<Message>, e: Error| {
+        let _ = tx.send(Message::Failed(e));
+    };
+    let mut batches = match client.batches(&sql, &params, fetch) {
+        Ok(b) => b,
+        Err(e) => return fail(&tx, remote(e)),
+    };
+    let types: Vec<Type> = batches.columns().iter().map(|c| c.ty.clone()).collect();
+    for b in batches.by_ref() {
+        let rows = b
+            .map_err(remote)
+            .and_then(|b| rows_of(&b, &types, &read, width));
+        match rows {
+            Ok(rows) => {
+                if tx.send(Message::Rows(rows)).is_err() {
+                    // Nobody reads: dropping the batches stops the statement.
+                    return;
+                }
+            }
+            Err(e) => return fail(&tx, e),
+        }
+    }
+    drop(batches);
+    // The snapshot let go; the connection closed.
+    if let Err(e) = client.execute("COMMIT", &[]) {
+        return fail(&tx, remote(e));
+    }
+    let _ = client.close();
+    let _ = tx.send(Message::End);
+}
+
+/// A batch's rows, each as wide as the foreign table, its read columns
+/// filled.
+fn rows_of(b: &Batch, types: &[Type], read: &[usize], width: usize) -> Result<Vec<Row>> {
+    let mut rows = Vec::with_capacity(b.rows());
+    for r in 0..b.rows() {
+        let mut row = vec![Value::Null; width];
+        for (k, &i) in read.iter().enumerate() {
+            row[i] = from_remote(b.value(r, k).map_err(remote)?, &types[k])?;
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// The rows of a remote read, as the reading thread sends them.
+struct RemoteRows {
+    rx: Receiver<Message>,
+    batch: std::vec::IntoIter<Row>,
+    wait: Duration,
+    done: bool,
+}
+
+impl Iterator for RemoteRows {
+    type Item = Result<Row>;
+
+    fn next(&mut self) -> Option<Result<Row>> {
+        loop {
+            if let Some(r) = self.batch.next() {
+                return Some(Ok(r));
+            }
+            if self.done {
+                return None;
+            }
+            let got = self.rx.recv_timeout(self.wait);
+            match got {
+                Ok(Message::Rows(rows)) => self.batch = rows.into_iter(),
+                Ok(Message::End) => self.done = true,
+                Ok(Message::Failed(e)) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.done = true;
+                    return Some(Err(Error {
+                        code: "08006",
+                        message: format!(
+                            "the remote server sent nothing for {} s",
+                            self.wait.as_secs()
+                        ),
+                        hint: None,
+                    }));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.done = true;
+                    return Some(Err(Error::internal(
+                        "the remote read ended without its end (its thread failed)",
+                    )));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nucleus_sql::ext::foreign::Op;
+
+    fn col(name: &str, ty: DataType) -> SourceColumn {
+        SourceColumn {
+            name: name.into(),
+            ty,
+            nullable: true,
+        }
+    }
+
+    #[test]
+    fn conjuncts_are_sent_with_parameters() {
+        let cols = [
+            col("id", DataType::BigInt),
+            col("Name", DataType::Text),
+            col("code", DataType::Char),
+        ];
+        let remote = [Some(DataType::BigInt), Some(DataType::Integer), None];
+        let mut params = Vec::new();
+        let w = |c: Conjunct, params: &mut Vec<Remote>| condition(&c, &cols, &remote, params);
+        assert_eq!(
+            w(
+                Conjunct::Compare {
+                    column: 0,
+                    op: Op::Ge,
+                    value: Value::Int(7)
+                },
+                &mut params
+            )
+            .unwrap(),
+            "\"id\" >= $1"
+        );
+        // Another remote type: cast to the foreign table's there.
+        assert_eq!(
+            w(
+                Conjunct::In {
+                    column: 1,
+                    values: vec![Value::Text("a".into()), Value::Text("O'Neil".into())]
+                },
+                &mut params
+            )
+            .unwrap(),
+            "CAST(\"Name\" AS text) IN ($2, $3)"
+        );
+        assert_eq!(
+            w(
+                Conjunct::Like {
+                    column: 2,
+                    pattern: "a%".into(),
+                    case_insensitive: true
+                },
+                &mut params
+            )
+            .unwrap(),
+            "rtrim(CAST(\"code\" AS text), ' ') ILIKE $4"
+        );
+        assert_eq!(
+            w(
+                Conjunct::IsNull {
+                    column: 1,
+                    negated: true
+                },
+                &mut params
+            )
+            .unwrap(),
+            "\"Name\" IS NOT NULL"
+        );
+        assert_eq!(
+            params,
+            vec![
+                Remote::Int(7),
+                Remote::Text("a".into()),
+                Remote::Text("O'Neil".into()),
+                Remote::Text("a%".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn options_checked() {
+        let n = Nucleus::new(None);
+        let o = |kv: &[(&str, &str)]| {
+            Options(
+                kv.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        };
+        assert!(n.check(&o(&[("host", "h"), ("tls", "no-verify")])).is_ok());
+        assert_eq!(
+            n.check(&o(&[("host", "h"), ("sslmode", "require")]))
+                .unwrap_err()
+                .code,
+            "22023"
+        );
+        assert_eq!(n.check(&o(&[("tls", "maybe")])).unwrap_err().code, "22023");
+        assert_eq!(n.check(&o(&[("port", "0")])).unwrap_err().code, "22023");
+        assert_eq!(
+            n.locations(&o(&[("host", "::1"), ("dbname", "sales")])),
+            vec![Location::Url("nucleus://[::1]:20035/sales".into())]
+        );
+        assert_eq!(
+            remote_table(&o(&[("schema_name", "public"), ("table_name", "a\"b")])).unwrap(),
+            "\"public\".\"a\"\"b\""
+        );
+    }
+}
