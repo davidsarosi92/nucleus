@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Where `nucleus service install` puts things on Linux (editions/nucleus/
+# src/service.rs, Layout): the program (the package's, or a copy when it
+# was run from a user's directory), the settings and first password, the
+# database of the service and of each instance (nucleus-<name>); a
+# --log-file where DOCS.md suggests it.  A --socket in /run/nucleus needs no
+# line: made there, it takes nucleus_var_run_t (nucleus.te's transition);
+# and which of /var/run and /run a line must name differs between the
+# policies of the releases supported.
+
+/usr/bin/nucleus			--	gen_context(system_u:object_r:nucleus_exec_t,s0)
+/usr/local/lib/nucleus/nucleus		--	gen_context(system_u:object_r:nucleus_exec_t,s0)
+
+/etc/nucleus(/.*)?				gen_context(system_u:object_r:nucleus_conf_t,s0)
+
+/var/lib/nucleus(-[^/]+)?(/.*)?			gen_context(system_u:object_r:nucleus_var_lib_t,s0)
+
+/var/log/nucleus(/.*)?				gen_context(system_u:object_r:nucleus_log_t,s0)

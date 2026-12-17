@@ -1,0 +1,172 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The SELinux policy of the nucleus server (PLAN.md §M28 D5, gh #52):
+# the service systemd starts (`nucleus service install`) runs as nucleus_t,
+# confined to its own files and ports, instead of unconfined_service_t.
+# Built with the policy's development files (scripts/selinux-policy.sh),
+# shipped in the nucleus-selinux package; DOCS.md "SELinux" says what it
+# allows and how to widen it.
+#
+# What the server does, read in the code (editions/nucleus/src/server.rs,
+# supervise.rs, service.rs; crates/platform/src/real.rs):
+#   - listens on TCP: the nucleus protocol 20035, its web front ends and
+#     metrics 20036-20040, PostgreSQL's 5432 and MongoDB's 27017 when their
+#     compatibility is asked for; on a Unix socket when one is given;
+#   - connects to other nucleus servers (replicas, a cluster's nodes, the
+#     ncp foreign tables), to HTTP(S) services (S3 backups, OIDC, key
+#     services, files over HTTP), to PostgreSQL (foreign tables) and LDAP;
+#   - reads its settings (/etc/nucleus), owns its database
+#     (/var/lib/nucleus, /var/lib/nucleus-<instance>); logs to the journal
+#     (stderr) or to a --log-file (/var/log/nucleus);
+#   - tells systemd it is ready (sd_notify: a datagram to init);
+#   - reads /proc/meminfo, the cgroup's memory limit, /proc/net/tcp (who
+#     holds a port it cannot take) and the random devices.
+# It runs no other program and maps no file executable.
+
+policy_module(nucleus, 1.0.0)
+
+########################################
+#
+# Declarations
+#
+
+## <desc>
+##	<p>
+##	Allow nucleus to connect to any TCP port: an OpenTelemetry collector,
+##	a foreign table's server or a key service on a port of no type the
+##	policy names.  Off: nucleus's own ports, HTTP(S), PostgreSQL and
+##	LDAP only.
+##	</p>
+## </desc>
+gen_tunable(nucleus_can_network_connect, false)
+
+## <desc>
+##	<p>
+##	Allow nucleus to listen on any unreserved TCP port (1024 and above,
+##	of no other service), for a port given that is not nucleus_port_t's.
+##	Off: label the port instead (semanage port -a -t nucleus_port_t).
+##	</p>
+## </desc>
+gen_tunable(nucleus_bind_unreserved_ports, false)
+
+type nucleus_t;
+type nucleus_exec_t;
+init_daemon_domain(nucleus_t, nucleus_exec_t)
+
+# Its settings: read, never written, by the server.
+type nucleus_conf_t;
+files_config_file(nucleus_conf_t)
+
+# Its database, the key files beside it, its backups kept locally.
+type nucleus_var_lib_t;
+files_type(nucleus_var_lib_t)
+
+# A --log-file under /var/log/nucleus.
+type nucleus_log_t;
+logging_log_file(nucleus_log_t)
+
+# A --socket under /run/nucleus (made there by the server: the transition).
+type nucleus_var_run_t;
+files_pid_file(nucleus_var_run_t)
+
+type nucleus_tmp_t;
+files_tmp_file(nucleus_tmp_t)
+
+# 20035-20040: the package's %post gives them this type (semanage port).
+type nucleus_port_t;
+corenet_port(nucleus_port_t)
+
+########################################
+#
+# Local policy
+#
+
+allow nucleus_t self:process { getsched setsched signal_perms };
+allow nucleus_t self:fifo_file rw_fifo_file_perms;
+allow nucleus_t self:unix_stream_socket { connectto create_stream_socket_perms };
+allow nucleus_t self:unix_dgram_socket create_socket_perms;
+allow nucleus_t self:tcp_socket { accept listen create_stream_socket_perms };
+allow nucleus_t self:udp_socket create_socket_perms;
+allow nucleus_t self:netlink_route_socket r_netlink_socket_perms;
+
+# The settings.
+list_dirs_pattern(nucleus_t, nucleus_conf_t, nucleus_conf_t)
+read_files_pattern(nucleus_t, nucleus_conf_t, nucleus_conf_t)
+read_lnk_files_pattern(nucleus_t, nucleus_conf_t, nucleus_conf_t)
+
+# The database.
+manage_dirs_pattern(nucleus_t, nucleus_var_lib_t, nucleus_var_lib_t)
+manage_files_pattern(nucleus_t, nucleus_var_lib_t, nucleus_var_lib_t)
+manage_lnk_files_pattern(nucleus_t, nucleus_var_lib_t, nucleus_var_lib_t)
+manage_sock_files_pattern(nucleus_t, nucleus_var_lib_t, nucleus_var_lib_t)
+files_var_lib_filetrans(nucleus_t, nucleus_var_lib_t, dir)
+files_search_var_lib(nucleus_t)
+
+# A log file.
+manage_dirs_pattern(nucleus_t, nucleus_log_t, nucleus_log_t)
+manage_files_pattern(nucleus_t, nucleus_log_t, nucleus_log_t)
+logging_log_filetrans(nucleus_t, nucleus_log_t, { dir file })
+
+# A Unix socket.
+manage_dirs_pattern(nucleus_t, nucleus_var_run_t, nucleus_var_run_t)
+manage_files_pattern(nucleus_t, nucleus_var_run_t, nucleus_var_run_t)
+manage_sock_files_pattern(nucleus_t, nucleus_var_run_t, nucleus_var_run_t)
+files_pid_filetrans(nucleus_t, nucleus_var_run_t, { dir file sock_file })
+
+# Temporary files (the unit's PrivateTmp).
+manage_dirs_pattern(nucleus_t, nucleus_tmp_t, nucleus_tmp_t)
+manage_files_pattern(nucleus_t, nucleus_tmp_t, nucleus_tmp_t)
+files_tmp_filetrans(nucleus_t, nucleus_tmp_t, { dir file })
+
+# Its ports, and the other databases' when their compatibility is on.
+allow nucleus_t nucleus_port_t:tcp_socket { name_bind name_connect };
+corenet_tcp_bind_generic_node(nucleus_t)
+corenet_tcp_bind_postgresql_port(nucleus_t)
+corenet_tcp_bind_mongod_port(nucleus_t)
+
+# What it reaches: HTTP(S) services, PostgreSQL, LDAP; names resolved.
+corenet_tcp_connect_http_port(nucleus_t)
+corenet_tcp_connect_postgresql_port(nucleus_t)
+corenet_tcp_connect_ldap_port(nucleus_t)
+sysnet_dns_name_resolve(nucleus_t)
+
+tunable_policy(`nucleus_can_network_connect',`
+	corenet_tcp_connect_all_ports(nucleus_t)
+')
+
+tunable_policy(`nucleus_bind_unreserved_ports',`
+	corenet_tcp_bind_all_unreserved_ports(nucleus_t)
+')
+
+# The machine's memory and the cgroup's limit, the CPUs; who holds a port.
+kernel_read_system_state(nucleus_t)
+kernel_read_network_state(nucleus_t)
+kernel_read_kernel_sysctls(nucleus_t)
+dev_read_sysfs(nucleus_t)
+dev_read_urand(nucleus_t)
+dev_read_rand(nucleus_t)
+fs_getattr_all_fs(nucleus_t)
+fs_search_cgroup_dirs(nucleus_t)
+fs_read_cgroup_files(nucleus_t)
+# Other processes' /proc, looked through for a port's holder: not needed
+# (the error then names no process), not logged.
+domain_dontaudit_read_all_domains_state(nucleus_t)
+
+# /etc/passwd and the like, time zones, the system's CA certificates
+# (TLS to HTTPS services), TLS files under /etc/pki.
+files_read_etc_files(nucleus_t)
+miscfiles_read_localization(nucleus_t)
+miscfiles_read_generic_certs(nucleus_t)
+
+# The journal.
+logging_send_syslog_msg(nucleus_t)
+
+# sd_notify(3): READY=1 and STOPPING=1, a datagram to systemd's socket.
+gen_require(`
+	type init_t, init_var_run_t;
+')
+files_search_pids(nucleus_t)
+allow nucleus_t init_var_run_t:dir search_dir_perms;
+allow nucleus_t init_var_run_t:sock_file write_sock_file_perms;
+allow nucleus_t init_t:unix_dgram_socket sendto;

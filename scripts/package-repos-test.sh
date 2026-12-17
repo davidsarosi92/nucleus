@@ -6,9 +6,12 @@
 # scripts/package-repos.sh from the packages just made, signed with a
 # throwaway key — twice, as an update would (indexes rebuilt, nothing
 # doubled) — served over HTTP, then `apt install nucleus` in a Debian
-# container and `dnf install nucleus` in a Fedora one, each checking the
-# repository's signature (and dnf each package's: the key imported), as
-# the page tells users to set them up; the signatures verified by gpgv.
+# container and `dnf install nucleus` in Fedora and in Red Hat's Universal
+# Base Images 8, 9 and 10 (gh #52), each checking the repository's
+# signature (and dnf each package's: the key imported), as the page tells
+# users to set them up; the signatures verified by gpgv.  Where the
+# packages include nucleus-selinux, a UBI 9 with SELinux's targeted policy
+# gets it too, recommended by nucleus.
 #
 # On Linux with docker, apt-ftparchive, createrepo_c, rpmsign, gpg:
 #
@@ -40,21 +43,37 @@ for _ in $(seq 50); do curl -fs "$base/nucleus.asc" >/dev/null && break; sleep 0
 
 first="SELECT 'installed' AS x"
 echo "== apt"
-docker run --rm --network host -e NUCLEUS_SERVICE=no debian:stable-slim sh -euc "
+out=$(docker run --rm --network host -e NUCLEUS_SERVICE=no debian:stable-slim sh -euc "
   apt-get update -qq >/dev/null && apt-get install -y -qq curl ca-certificates >/dev/null
   install -d /etc/apt/keyrings
   curl -fsSLo /etc/apt/keyrings/nucleus.asc $base/nucleus.asc
   curl -fsSLo /etc/apt/sources.list.d/nucleus.sources $base/nucleus.sources
   apt-get update -qq
   apt-get install -y -qq nucleus >/dev/null
-  nucleus sql :memory: -c \"$first\"" | grep -q installed
+  nucleus sql :memory: -c \"$first\"")
+grep -q installed <<<"$out"
 
-echo "== dnf"
-docker run --rm --network host -e NUCLEUS_SERVICE=no fedora:latest sh -euc "
-  curl -fsSLo /etc/yum.repos.d/nucleus.repo $base/nucleus.repo
-  dnf install -y -q nucleus >/dev/null
-  rpm -q gpg-pubkey >/dev/null
-  nucleus sql :memory: -c \"$first\"" | grep -q installed
+ubi=registry.access.redhat.com
+for image in fedora:latest $ubi/ubi8/ubi $ubi/ubi9/ubi $ubi/ubi10/ubi; do
+  echo "== dnf: $image"
+  out=$(docker run --rm --network host -e NUCLEUS_SERVICE=no "$image" sh -euc "
+    curl -fsSLo /etc/yum.repos.d/nucleus.repo $base/nucleus.repo
+    dnf install -y -q nucleus >/dev/null
+    rpm -q gpg-pubkey >/dev/null
+    nucleus sql :memory: -c \"$first\"")
+  grep -q installed <<<"$out"
+done
+if compgen -G "$dist/nucleus-selinux-*.noarch.rpm" >/dev/null; then
+  echo "== dnf: $ubi/ubi9/ubi, SELinux's targeted policy installed"
+  out=$(docker run --rm --network host -e NUCLEUS_SERVICE=no "$ubi/ubi9/ubi" sh -euc "
+    dnf install -y -q selinux-policy-targeted >/dev/null
+    curl -fsSLo /etc/yum.repos.d/nucleus.repo $base/nucleus.repo
+    # (A machine's default; container images turn weak dependencies off.)
+    dnf install -y -q --setopt=install_weak_deps=True nucleus >/dev/null
+    rpm -q nucleus-selinux
+    semodule -l")
+  grep -qx nucleus <<<"$out" || { echo "$out" >&2; echo "package-repos-test: nucleus-selinux not installed with nucleus" >&2; exit 1; }
+fi
 
 # The signatures themselves, as a user's gpg sees them: the published
 # key (a file: gpgv seeks in its keyring, a pipe will not do).

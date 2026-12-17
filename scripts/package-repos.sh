@@ -9,7 +9,8 @@
 #
 #   apt/   pool/main/*.deb, dists/stable/{InRelease,Release,Release.gpg},
 #          dists/stable/main/binary-{amd64,arm64,i386}/Packages(.gz)
-#   rpm/   <basearch>/*.rpm (each signed) and repodata/ (repomd.xml.asc)
+#   rpm/   <basearch>/*.rpm (each signed) and repodata/ (repomd.xml.asc);
+#          the noarch ones (nucleus-selinux) in every architecture's
 #   nucleus.asc        the public key
 #   nucleus.sources    apt's source (deb822), signed by nucleus.asc
 #   nucleus.repo       dnf's
@@ -73,18 +74,28 @@ prune "$tree/apt/pool/main" 's/^nucleus_\([^_]*\)_.*\.deb$/\1/p'
   gpg_ --armor --detach-sign -o dists/stable/Release.gpg dists/stable/Release
 )
 
-# dnf: each package signed, then each architecture's metadata.
+# dnf: each package signed, then each architecture's metadata.  A noarch
+# package (nucleus-selinux) goes into every architecture's directory, the
+# new ones and those of earlier releases: dnf reads only $basearch's.
 sign_args=(--define "_gpg_name $key"
            --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $pass")
+noarch=()
 for f in "${rpms[@]}"; do
   arch=$(rpm -qp --qf '%{ARCH}' "$f" 2>/dev/null)
-  case $arch in i?86) arch=i386 ;; esac
+  case $arch in i?86) arch=i386 ;; noarch) noarch+=("$f"); continue ;; esac
   mkdir -p "$tree/rpm/$arch"
   cp "$f" "$tree/rpm/$arch/"
   rpmsign --addsign "${sign_args[@]}" "$tree/rpm/$arch/$(basename "$f")" >/dev/null
 done
+for f in "${noarch[@]}"; do
+  for d in "$tree"/rpm/*/; do
+    cp "$f" "$d"
+    rpmsign --addsign "${sign_args[@]}" "$d/$(basename "$f")" >/dev/null
+  done
+done
 for d in "$tree"/rpm/*/; do
-  prune "$d" 's/^nucleus-\(.*\)-1\.[^.]*\.rpm$/\1/p'
+  # A version's packages, nucleus's and nucleus-selinux's, pruned together.
+  prune "$d" 's/^nucleus\(-selinux\)\{0,1\}-\([0-9][^-]*\)-1\.[^.]*\.rpm$/\2/p'
   if [ -d "$d/repodata" ]; then rm -r "$d/repodata"; fi
   createrepo_c --quiet --general-compress-type=gz "$d"
   gpg_ --armor --detach-sign -o "$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml"

@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+## <summary>nucleus, a database server.</summary>
+
+########################################
+## <summary>
+##	Run the nucleus server in its domain.
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain allowed to transition.
+##	</summary>
+## </param>
+#
+interface(`nucleus_domtrans',`
+	gen_require(`
+		type nucleus_t, nucleus_exec_t;
+	')
+
+	corecmd_search_bin($1)
+	domtrans_pattern($1, nucleus_exec_t, nucleus_t)
+')
+
+########################################
+## <summary>
+##	Connect to the nucleus server over a Unix socket
+##	(in /run/nucleus or its database's directory).
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain allowed access.
+##	</summary>
+## </param>
+#
+interface(`nucleus_stream_connect',`
+	gen_require(`
+		type nucleus_t, nucleus_var_run_t, nucleus_var_lib_t;
+	')
+
+	files_search_pids($1)
+	files_search_var_lib($1)
+	stream_connect_pattern($1, nucleus_var_run_t, nucleus_var_run_t, nucleus_t)
+	stream_connect_pattern($1, nucleus_var_lib_t, nucleus_var_lib_t, nucleus_t)
+')
+
+########################################
+## <summary>
+##	Read the nucleus server's settings.
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain allowed access.
+##	</summary>
+## </param>
+#
+interface(`nucleus_read_config',`
+	gen_require(`
+		type nucleus_conf_t;
+	')
+
+	files_search_etc($1)
+	list_dirs_pattern($1, nucleus_conf_t, nucleus_conf_t)
+	read_files_pattern($1, nucleus_conf_t, nucleus_conf_t)
+')
+
+########################################
+## <summary>
+##	Administrate a nucleus server: its process, its
+##	settings, database and logs.
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain allowed access.
+##	</summary>
+## </param>
+#
+interface(`nucleus_admin',`
+	gen_require(`
+		type nucleus_t, nucleus_conf_t, nucleus_var_lib_t;
+		type nucleus_log_t, nucleus_var_run_t, nucleus_tmp_t;
+	')
+
+	allow $1 nucleus_t:process { ptrace signal_perms };
+	ps_process_pattern($1, nucleus_t)
+
+	files_search_etc($1)
+	admin_pattern($1, nucleus_conf_t)
+
+	files_search_var_lib($1)
+	admin_pattern($1, nucleus_var_lib_t)
+
+	logging_search_logs($1)
+	admin_pattern($1, nucleus_log_t)
+
+	files_search_pids($1)
+	admin_pattern($1, nucleus_var_run_t)
+
+	files_search_tmp($1)
+	admin_pattern($1, nucleus_tmp_t)
+')

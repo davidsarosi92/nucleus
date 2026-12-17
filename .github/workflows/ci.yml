@@ -754,6 +754,13 @@ jobs:
       - name: Package, unpack, run
         if: matrix.test
         run: |
+          # The SELinux policy (gh #52): its module built against RHEL 8's
+          # policy (in a container), packaged as the noarch nucleus-selinux
+          # .rpm — on x86_64 alone, as the release does.
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
+            export NUCLEUS_SELINUX_PP="$RUNNER_TEMP/selinux/nucleus.pp"
+            scripts/selinux-policy.sh "$RUNNER_TEMP/selinux"
+          fi
           scripts/package.sh ${{ matrix.target }} dist
           # The licence notices in each (PLAN.md §M28).
           case "${{ matrix.target }}" in *-windows-*) py=python ;; *) py=python3 ;; esac
@@ -818,8 +825,12 @@ jobs:
                   [ "$i" = 5 ] && exit 1; sleep 30
                 done
               done
-              docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest \
-                sh -c "dnf install -y -q /dist/nucleus-*.rpm && nucleus sql :memory: -c \"$first\"" | grep -q installed
+              # The .rpm on Fedora and on RHEL's userland, Red Hat's
+              # Universal Base Images 8, 9 and 10 (gh #52): installed, its
+              # first query, removed; the SELinux policy's package (where
+              # built) installed into the targeted policy and removed.
+              ubi=registry.access.redhat.com
+              scripts/rhel-test.sh dist fedora:latest $ubi/ubi8/ubi $ubi/ubi9/ubi $ubi/ubi10/ubi
               scripts/image-context.sh dist ctx
               docker build -f packaging/Dockerfile -t nucleus:ci ctx
               python3 scripts/package-notices.py database docker:nucleus:ci
@@ -829,7 +840,9 @@ jobs:
               "$RUNNER_TEMP/nucleus/bin/nucleus" sql --password ci -c "$first" | grep -q installed
               docker rm -f nucleus-ci
               # The apt and dnf repositories (§M28 D5): built, signed with
-              # a throwaway key, installed from by apt and dnf.
+              # a throwaway key, installed from by apt and dnf (Fedora, UBI
+              # 8, 9, 10; nucleus-selinux recommended on UBI 9 with SELinux's
+              # policy).
               sudo apt-get install -y -qq createrepo-c apt-utils >/dev/null
               scripts/package-repos-test.sh dist ;;
             # launchd and the Service Control Manager (§M14.35).

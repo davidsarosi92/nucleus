@@ -973,7 +973,72 @@ mod sys {
     }
 
     pub fn secure(l: &Layout, owner: (u32, u32)) -> Result<(), String> {
-        unix::secure(l, owner)
+        unix::secure(l, owner)?;
+        selinux(l);
+        Ok(())
+    }
+
+    /// nucleus-selinux's module (packaging/selinux), where it is installed.
+    const POLICY: &str = "/usr/share/selinux/packages/targeted/nucleus.pp.bz2";
+
+    /// SELinux's labels on what install made (PLAN.md §M28 D5, gh #52):
+    /// made by root, the files took their directory's label, not the one
+    /// the policy's file contexts give (nucleus-selinux's
+    /// `nucleus_var_lib_t` for an instance's /var/lib/nucleus-<name>), so
+    /// they are restored.  With nucleus-selinux installed, a directory or
+    /// a port its policy does not name is said, and how to name it.
+    /// Without SELinux, nothing.
+    fn selinux(l: &Layout) {
+        if !Path::new("/sys/fs/selinux/enforce").exists() {
+            return;
+        }
+        let Some(restorecon) = ["/usr/sbin/restorecon", "/sbin/restorecon"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        let paths: Vec<String> = [
+            l.home.as_path(),
+            l.config.as_path(),
+            l.password.as_path(),
+            Path::new("/usr/local/lib/nucleus"),
+        ]
+        .iter()
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+        let mut args = vec!["-R"];
+        args.extend(paths.iter().map(String::as_str));
+        if let Err(e) = tool(restorecon, &args, Duration::from_secs(120)) {
+            println!("note: SELinux: the files' labels were not restored ({e})");
+        }
+        if !Path::new(POLICY).exists() {
+            return;
+        }
+        let policy_dir = l.home.parent() == Some(Path::new("/var/lib"))
+            && l.home
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("nucleus"));
+        if !policy_dir {
+            println!(
+                "note: SELinux: {d} is not among nucleus's directories in its policy; for the \
+                 service to use it: semanage fcontext -a -t nucleus_var_lib_t '{d}(/.*)?' && \
+                 restorecon -R {d}",
+                d = l.home.display()
+            );
+        }
+        let port = std::fs::read_to_string(&l.config)
+            .ok()
+            .and_then(|t| setting(&t, "listen"))
+            .and_then(|a| a.parse::<SocketAddr>().ok())
+            .map(|a| a.port());
+        if let Some(p) = port.filter(|p| !(20035..=20040).contains(p)) {
+            println!(
+                "note: SELinux: port {p} is not nucleus_port_t's (20035-20040); for the service \
+                 to listen on it: semanage port -a -t nucleus_port_t -p tcp {p}"
+            );
+        }
     }
 
     pub fn manager_running() -> bool {

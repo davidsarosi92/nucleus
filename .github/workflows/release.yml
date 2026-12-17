@@ -69,7 +69,15 @@ jobs:
           dotnet tool install --global wix --version 5.0.2
           printf '%s\n' "$USERPROFILE\\.dotnet\\tools" >> "$GITHUB_PATH"
           "$USERPROFILE/.dotnet/tools/wix" extension add --global WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
-      - run: scripts/package.sh ${{ matrix.target }} dist
+      # The SELinux policy's package (gh #52), noarch: built once, on
+      # x86_64 (its module against RHEL 8's policy, in a container).
+      - name: Package
+        run: |
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
+            export NUCLEUS_SELINUX_PP="$RUNNER_TEMP/selinux/nucleus.pp"
+            scripts/selinux-policy.sh "$RUNNER_TEMP/selinux"
+          fi
+          scripts/package.sh ${{ matrix.target }} dist
       # The licence notices in each package (PLAN.md §M28).
       - name: Licence notices
         run: |

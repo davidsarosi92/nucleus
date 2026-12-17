@@ -328,7 +328,7 @@ are marked ✅.
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
-| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16); 0.1.0 prepared as a preview; open: signing (Certum, Apple), D3 registries, D4 Docker Hub, Grafana and Helm, RHEL (gh #52) |
+| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16); 0.1.0 prepared as a preview; open: signing (Certum, Apple), D3 registries, D4 Docker Hub, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17) |
 | | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ✅ (2026-12-15) study written (D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults), U7 ✅ (docs/upgrading.md, the release notes' upgrade part); from the first release on, its corpus checked by every later build |
 
 ---
@@ -21601,6 +21601,61 @@ module and driver versions work with which server.
   and the dnf repository, untested there (CI installs on Fedora); tests
   on Red Hat's UBI images, an SELinux policy and the service mode on a
   real RHEL: gh #52, not needed for 0.1.0.
+
+  *RHEL, gh #52 (2026-12-17):* parts 1, 2 and 4 of the issue done; part
+  3 (the service on a real RHEL, SELinux enforcing) is the owner's, by
+  hand on a VM (DOCS.md "Red Hat Enterprise Linux" lists the ten steps).
+  - *UBI in CI:* `scripts/rhel-test.sh` installs the `.rpm` with dnf in
+    `registry.access.redhat.com/ubi8/ubi`, `ubi9/ubi`, `ubi10/ubi` and
+    Fedora (replacing the Fedora line), a first query, a removal;
+    `package-repos-test.sh` installs from the dnf repository in the same
+    four, and on UBI 9 with the targeted policy checks that
+    `nucleus-selinux` comes with `nucleus`.  UBI's repositories have the
+    targeted policy and `semanage`, not the policy's development files.
+  - *The policy* (`packaging/selinux`): read from the code, not from
+    another policy — the server listens on 20035 and its front ends'
+    20036–20040 (one port type, `nucleus_port_t`, given by `semanage
+    port` in `%post`: a `.te` module cannot carry `portcon`), on
+    PostgreSQL's and MongoDB's ports for the compatibility front ends;
+    connects to nucleus peers, HTTP(S) (S3, OIDC, key services), PostgreSQL
+    (foreign tables), LDAP; reads `/etc/nucleus`, owns `/var/lib/nucleus`
+    and `/var/lib/nucleus-<instance>`; `/proc/meminfo`, the cgroup's
+    `memory.max`, `/proc/net/tcp` (and other processes' `/proc` for a
+    port's holder: silenced, not allowed); sd_notify's datagram to init
+    (raw rules: no interface for it is common to RHEL 8–10's policies).
+    Any other port: the booleans `nucleus_can_network_connect`,
+    `nucleus_bind_unreserved_ports` (off).  No `/run/nucleus` file
+    context: which of `/var/run` and `/run` a line must name has changed
+    between policy releases (unchecked on 8); a socket made there takes
+    its type by a transition instead.
+  - *Built* against the oldest policy supported (AlmaLinux 8's
+    `selinux-policy-devel`, in a container: `scripts/selinux-policy.sh`),
+    which the newer ones load; the module linked into UBI 8, 9, 10's and
+    Fedora's targeted policies in CI with `expand-check = 1` (their
+    neverallow rules asserted) — the check a lint would give, and more.
+    GitHub's runners have no SELinux: the policy is never enforced in
+    CI.
+  - *Shipped* as `nucleus-selinux-<v>-1.noarch.rpm`, a subpackage of the
+    same spec, built on x86_64 alone; every `nucleus` `.rpm` recommends
+    it (`(nucleus-selinux if selinux-policy-targeted)`: weak, so a lone
+    `.rpm` still installs without the repository); `package-repos.sh`
+    puts noarch packages in every `$basearch` directory and prunes a
+    version's two packages together.  Its `%post`: `semodule -X 200`,
+    `semanage port`, `load_policy`, `restorecon` of nucleus's paths, the
+    service restarted at the first install (so it runs as `nucleus_t`);
+    `%postun` undoes it.  Without SELinux running, only the store
+    changes.  `nucleus service install` runs `restorecon` on what it
+    made (files made by root take `/var/lib`'s label, so an instance's
+    home would be `var_lib_t`) and names a directory or port the policy
+    does not cover, with the `semanage` line.
+  - *From where:* Fedora's packaging guidelines for SELinux policy
+    modules (the `-selinux` subpackage, priority 200, the weak
+    dependency), the reference policy's interfaces; PostgreSQL's and
+    MongoDB's RHEL documentation (`semanage port`, `firewall-cmd`) — from
+    their documentation, from memory (the Fedora page refused an
+    automated fetch); no policy source read.
+  - *Not verified before CI:* nothing of the policy was compiled locally
+    (Docker hung that day); CI's first run is its first build.
 
   *0.1.0, a preview (2026-12-16, the owner's word):* every changelog's
   entries under `## 0.1.0 — 2026-12-16 (preview)` (the never-released

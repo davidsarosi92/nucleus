@@ -17,6 +17,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
   (gh #49).  So is one silent for an election timeout that does not
   answer a ping within 1 s (paused, hung): the longest stall after a
   node is paused about 3 s → 0.3–2.4 s.
+- Red Hat Enterprise Linux (gh #52): the `.rpm` and the dnf repository
+  tested in CI on Red Hat's Universal Base Images 8, 9 and 10; an SELinux
+  policy of nucleus's own, in the new noarch package `nucleus-selinux`
+  (recommended by `nucleus` where SELinux's targeted policy is
+  installed): the service runs as `nucleus_t`, its files and ports
+  20035–20040 labelled, instead of `unconfined_service_t`.  `nucleus
+  service install` restores the SELinux labels of what it makes and,
+  with the policy installed, names a directory or port the policy does
+  not cover.  DOCS.md: supported RHEL versions (8, 9, 10 and rebuilds;
+  not 7), firewalld, the policy's booleans.
 
 ## 0.2.0 — 2026-12-17 (preview)
 

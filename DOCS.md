@@ -69,8 +69,8 @@
 | `examples` | `nucleus-example` (Rust) | the quickstart in every driver's language | §M14.8 ✅ |
 | `playground` | — | the console's page on the browser edition, the tutorial as its tour; `build.sh` (a static site), `test.mjs` (headless Chrome) | §M14.17 |
 | `examples/extension` | `nucleus-example-extension` (binary `geo-demo`) | the sample module `geo`: a type, a function, a catalog view; the guide for writing a module (its README) | §M14.19 ✅ |
-| `scripts` | — | `package.sh` (archives, `.deb`, `.rpm`, the Windows `.msi`, the macOS `.pkg` by `macos-pkg.sh`), `msi-test.sh` / `pkg-test.sh` (the installers installed, upgraded, removed), `package-repos.sh` / `package-repos-test.sh` (the apt and dnf repositories), `install.sh` / `install.ps1` (a release installed, its sums checked), `manifests.sh` (the Homebrew formula, the winget manifests), `image-context.sh` (the image's build context), `psql-smoke.sh`, `driver-tests.sh`, `ci-tools.sh` (CI's tools for running its scripts locally), `precheck.sh` (what CI would find on other platforms, before a push), `s3-test.sh`, `kms-test.sh`; `gen-word-breaks.py`, `gen-stop-words.py` (the text analyzers' tables, §8.19) | §M6, §M12, §M14.8, §M14.17, §M14.21 |
-| `packaging` | — | the container image's `Dockerfile` (§6.3) | §M14.17 |
+| `scripts` | — | `package.sh` (archives, `.deb`, `.rpm`, the Windows `.msi`, the macOS `.pkg` by `macos-pkg.sh`), `msi-test.sh` / `pkg-test.sh` (the installers installed, upgraded, removed), `package-repos.sh` / `package-repos-test.sh` (the apt and dnf repositories), `selinux-policy.sh` (the SELinux policy module), `rhel-test.sh` (the `.rpm` and the policy on RHEL's and Fedora's userland), `install.sh` / `install.ps1` (a release installed, its sums checked), `manifests.sh` (the Homebrew formula, the winget manifests), `image-context.sh` (the image's build context), `psql-smoke.sh`, `driver-tests.sh`, `ci-tools.sh` (CI's tools for running its scripts locally), `precheck.sh` (what CI would find on other platforms, before a push), `s3-test.sh`, `kms-test.sh`; `gen-word-breaks.py`, `gen-stop-words.py` (the text analyzers' tables, §8.19) | §M6, §M12, §M14.8, §M14.17, §M14.21 |
+| `packaging` | — | the container image's `Dockerfile` (§6.3), the installers' sources (`windows`, `macos`), the SELinux policy (`selinux`: `nucleus.te`, `.fc`, `.if`) | §M14.17, §M28 |
 | `monitoring` | — | Prometheus alert rules and their `promtool` tests, a Grafana dashboard, `test.sh` (the real Prometheus and OpenTelemetry Collector against a server; MIT, to copy from) (§8.39) | §M14.18 |
 | `docs/llm.md` | — | the dialect for AI models: what there is, what is missing and what to use instead, the catalog, hints, the analyzer | §M14.10 ✅ |
 | `docs/memory.md` | — | the guide to memory for AI applications: a knowledge base with citations, a memory per user, read records, erasure, backups — in SQL, Python, JavaScript and over MCP | §M14.24 ✅ |
@@ -2244,7 +2244,8 @@ PATH; `install.sh` tells the PATH, edits nothing): `NUCLEUS_VERSION`,
 `NUCLEUS_INSTALL` and `NUCLEUS_DOWNLOAD_URL` (a mirror or a directory)
 change where from and to.  CI runs them on every push against the
 packages it just built (Linux musl, macOS, Windows), installs the
-`.deb` and, in a Fedora container, the `.rpm`, and builds and runs the
+`.deb` and, in Fedora and Red Hat's UBI 8, 9 and 10 containers, the
+`.rpm` (`scripts/rhel-test.sh`, below), and builds and runs the
 image: a query in memory, then the server reached from the host.  The
 packages each run builds are kept two weeks as its artifacts
 (`packages-<target>`, on the run's page), to be tried before a release.
@@ -2309,7 +2310,112 @@ kept.  The release key: "nucleus release signing", RSA-4096, sign only
 (`scripts/package-repos-test.sh`, on the musl targets): the repositories
 built twice from the packages just made with a throwaway key, served,
 then `apt install nucleus` in Debian and `dnf install nucleus` in Fedora
-(the signatures checked), and gpgv on the indexes.
+and UBI 8, 9 and 10 (the signatures checked; on UBI 9 with SELinux's
+targeted policy, `nucleus-selinux` comes with it), and gpgv on the
+indexes.  A noarch package (`nucleus-selinux`) goes into every
+architecture's directory, since dnf reads only `$basearch`'s.
+
+**Red Hat Enterprise Linux** (§M28 D5, gh #52).  Supported: RHEL 8, 9
+and 10 and their rebuilds (Rocky Linux, AlmaLinux, Oracle Linux, CentOS
+Stream), x86_64 and aarch64, and Fedora.  The `.rpm` is built by rpm
+4.18 (zstd payload, SHA-256 digests), which RHEL 8's rpm 4.14 reads; the
+release key is RSA-4096 with SHA-256 signatures, within RHEL 9's and
+10's default crypto policies (which refuse SHA-1); the programs are
+static, so no library of the distribution is needed.  RHEL 7 (rpm 4.11,
+no zstd; out of maintenance since 2024) is not supported: the archive
+(`install.sh`) runs there.  Installing: `sudo dnf install nucleus` from
+the repository above (or `./nucleus-<v>-1.<arch>.rpm`), which installs
+and starts the service.
+- *firewalld:* the service listens on `127.0.0.1:20035` — this machine
+  only, and firewalld is not in the way.  To be reached from elsewhere,
+  the address first (`sudo nucleus service install --address 0.0.0.0`:
+  an upgrade in place, settings and data kept), then the port opened:
+  `sudo firewall-cmd --permanent --add-port=20035/tcp && sudo
+  firewall-cmd --reload` (`--zone=<zone>` for another zone than the
+  default; the same for a front end's port: 20036–20040, PostgreSQL's
+  5432 with `--pg-compat`).  A cluster's or a replica's peers reach each
+  other on their `--listen` ports.
+- *SELinux* (enforcing by default on RHEL): without a policy of its own
+  systemd would run nucleus as `unconfined_service_t` — working, confined
+  by nothing.  `nucleus-selinux` (noarch, built from `packaging/selinux`
+  by `scripts/selinux-policy.sh` against RHEL 8's policy, which RHEL 9,
+  10 and Fedora load) is its policy; the `.rpm` recommends it where the
+  targeted policy is installed, so `dnf install nucleus` brings it.  Its
+  `%post` installs the module (priority 200, as distributions' add-on
+  policies are), gives the ports 20035–20040 the type `nucleus_port_t`
+  (`semanage port`), relabels nucleus's files and, at the first install,
+  restarts the service so that it runs as `nucleus_t`; its removal undoes
+  all of it (the service back to `unconfined_service_t`).  Its types:
+  `nucleus_exec_t` (`/usr/bin/nucleus`, the copy in
+  `/usr/local/lib/nucleus`), `nucleus_conf_t` (`/etc/nucleus`, read
+  only), `nucleus_var_lib_t` (`/var/lib/nucleus`,
+  `/var/lib/nucleus-<instance>`), `nucleus_log_t` (`/var/log/nucleus`,
+  for a `--log-file`), `nucleus_var_run_t` (a `--socket` made in a
+  `/run/nucleus` the administrator creates).  `nucleus_t` may listen on
+  `nucleus_port_t`, PostgreSQL's and MongoDB's ports (the compatibility
+  front ends); connect to `nucleus_port_t` (replicas, a cluster's nodes,
+  `ncp` foreign tables), HTTP(S) (`http_port_t`: S3 backups, OIDC, key
+  services, files over HTTP), PostgreSQL (foreign tables) and LDAP;
+  resolve names; read `/proc/meminfo`, the cgroup's limits,
+  `/proc/net/tcp`, the random devices, `/etc`, time zones and the CA
+  certificates; tell systemd it is ready.  Beyond that, booleans:
+  `setsebool -P nucleus_can_network_connect on` (any TCP port: an OTLP
+  collector, a foreign server on another port), `setsebool -P
+  nucleus_bind_unreserved_ports on` (listening on any unreserved port);
+  or label one port: `semanage port -a -t nucleus_port_t -p tcp 5433`.
+  A data directory elsewhere (`--dir /srv/nucleus`, a local backup
+  repository): `semanage fcontext -a -t nucleus_var_lib_t
+  '/srv/nucleus(/.*)?' && restorecon -R /srv/nucleus`.  `nucleus service
+  install` restores the labels of what it made (an instance's home made
+  by root takes `/var/lib`'s label otherwise) and, with the policy
+  installed, says which directory or port the policy does not name and
+  the line that names it.  A denial: `ausearch -m AVC -c nucleus` (or
+  `journalctl -t setroubleshoot`); `semodule -DB` shows the silenced
+  ones (looking through other processes' `/proc` for a port's holder is
+  silenced: not needed).
+- *Tested:* CI (`scripts/rhel-test.sh`, the x86_64 and aarch64 musl
+  jobs) installs the `.rpm` with dnf in `registry.access.redhat.com/
+  ubi8/ubi`, `ubi9/ubi`, `ubi10/ubi` (free, no subscription) and Fedora,
+  runs a first query and removes it; on x86_64 it installs
+  `nucleus-selinux` over the targeted policy with the policy's
+  neverallow rules asserted (`expand-check`), checks the module, the
+  ports and the files' labels in the policy store, and removes it.  A
+  container runs neither systemd nor SELinux: the service under SELinux
+  enforcing is tested on a RHEL machine, by hand, before a release that
+  changes the policy or the service:
+  1. A RHEL 9 or 10 VM (a free developer subscription, or Rocky /
+     AlmaLinux), `getenforce` → `Enforcing`; the repository's
+     `nucleus.repo` in `/etc/yum.repos.d` (or the CI run's `.rpm` files).
+  2. `sudo dnf install nucleus` → `rpm -q nucleus-selinux` installed;
+     `sudo semodule -l | grep nucleus`; `sudo semanage port -l | grep
+     nucleus_port_t` → `20035-20040`.
+  3. `ps -eZ | grep nucleus` → `system_u:system_r:nucleus_t:s0`; `ls -Zd
+     /var/lib/nucleus /var/lib/nucleus/data /etc/nucleus/nucleus.conf
+     /usr/bin/nucleus` → `nucleus_var_lib_t`, `nucleus_conf_t`,
+     `nucleus_exec_t`.
+  4. A first query with the password in
+     `/etc/nucleus/nucleus.initial-password`: `nucleus sql -U admin -c
+     "SELECT 1"`; a table made, rows written; `sudo ausearch -m AVC -ts
+     recent` → no denial.
+  5. `sudo systemctl restart nucleus`, then a reboot: running again as
+     `nucleus_t`, the table there, no denial.
+  6. Reached from another machine: `sudo nucleus service install
+     --address 0.0.0.0`, `sudo firewall-cmd --permanent
+     --add-port=20035/tcp && sudo firewall-cmd --reload`, a query from
+     the host.
+  7. An instance and a port outside the range: `sudo nucleus service
+     install --instance b --port 20041` → the note naming `semanage
+     port`; run it, `sudo systemctl restart nucleus-b` → running as
+     `nucleus_t`, `/var/lib/nucleus-b` labelled `nucleus_var_lib_t`.
+  8. Features that reach out, each with `ausearch` after: `--pg-compat`
+     (psql on 5432), `--metrics` (20037), a backup to a local directory
+     labelled as above, an S3 or HTTP source if one is at hand.
+  9. An upgrade: `sudo dnf upgrade` to a newer build (or `dnf install`
+     of the next CI run's `.rpm` files) → the service upgraded in place,
+     still `nucleus_t`, the data there.
+  10. `sudo dnf remove nucleus-selinux` → the module and the ports gone,
+      the service running again as `unconfined_service_t`; `sudo dnf
+      remove nucleus` → the service gone, `/var/lib/nucleus` kept.
 
 **The macOS installer** (§M28 D5; `packaging/macos`, built by
 `scripts/macos-pkg.sh` from `package.sh` where `pkgbuild` is):

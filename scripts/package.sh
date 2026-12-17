@@ -16,6 +16,10 @@
 # and, where dpkg-deb / rpmbuild are installed, Linux packages of the
 # static binaries (any distribution's): nucleus_<version>_<arch>.deb,
 #                  nucleus-<version>-1.<arch>.rpm
+# and, with NUCLEUS_SELINUX_PP naming the SELinux policy module built by
+# scripts/selinux-policy.sh, its package beside the .rpm (every .rpm
+# recommends it where SELinux's targeted policy is installed):
+#                  nucleus-selinux-<version>-1.noarch.rpm
 # Every archive has one top directory, nucleus-<version>/, with bin/ inside.
 set -euo pipefail
 
@@ -39,7 +43,12 @@ case "$target" in
   *-linux-musl)
     kinds="linux-musl d-os"
     if command -v dpkg-deb >/dev/null; then kinds="$kinds deb"; else echo "package.sh: no dpkg-deb, no .deb" >&2; fi
-    if command -v rpmbuild >/dev/null; then kinds="$kinds rpm"; else echo "package.sh: no rpmbuild, no .rpm" >&2; fi ;;
+    if command -v rpmbuild >/dev/null; then kinds="$kinds rpm"; else echo "package.sh: no rpmbuild, no .rpm" >&2; fi
+    if [ -z "${NUCLEUS_SELINUX_PP:-}" ]; then
+      echo "package.sh: no NUCLEUS_SELINUX_PP (scripts/selinux-policy.sh), no nucleus-selinux .rpm" >&2
+    elif [ ! -s "$NUCLEUS_SELINUX_PP" ]; then
+      echo "package.sh: NUCLEUS_SELINUX_PP=$NUCLEUS_SELINUX_PP: no such module" >&2; exit 1
+    fi ;;
   *-linux-gnu)    kinds="linux" ;;
   *-apple-darwin) kinds="macos" ;;
   *-windows-*)    kinds="windows"; exe=nucleus.exe; shell=ncsql.exe ;;
@@ -69,6 +78,58 @@ fi'
       # %post at install (1) and upgrade (2); %preun at the last removal (0).
       printf '%%post\n%s\n%%preun\nif [ "$1" -eq 0 ]; then %s; fi\n' "$install" "$remove" ;;
   esac
+}
+
+# The SELinux policy's package (PLAN.md §M28 D5, gh #52; packaging/selinux):
+# the module installed at priority 200 (a package's, above the system
+# policy's 100, below an administrator's 400), the ports 20035-20040 given
+# nucleus_port_t, nucleus's files relabelled, and the service restarted at
+# the first install so that it runs as nucleus_t; all undone at its removal.
+# Without SELinux running (a container), the module and the ports go into
+# the policy store alone.  The spec's lines.
+selinux_spec() {
+  local paths="/usr/bin/nucleus /usr/local/lib/nucleus /etc/nucleus /var/lib/nucleus /var/lib/nucleus-* /var/log/nucleus"
+  local restart='if [ -d /run/systemd/system ]; then systemctl try-restart "nucleus.service" "nucleus-*.service" >/dev/null 2>&1 || :; fi'
+  printf '%s\n' \
+    '%package selinux' \
+    'Summary: SELinux policy for the nucleus server' \
+    'BuildArch: noarch' \
+    'Requires: nucleus = %{version}-%{release}' \
+    'Requires: selinux-policy-targeted' \
+    'Requires(post): selinux-policy-targeted policycoreutils policycoreutils-python-utils libselinux-utils' \
+    'Requires(postun): policycoreutils policycoreutils-python-utils libselinux-utils' \
+    '%description selinux' \
+    'The nucleus service confined by SELinux: run as nucleus_t, with its own' \
+    'files (/etc/nucleus, /var/lib/nucleus) and ports (20035-20040), instead' \
+    'of unconfined_service_t.' \
+    '%post selinux' \
+    'semodule -n -s targeted -X 200 -i /usr/share/selinux/packages/targeted/nucleus.pp.bz2 ||' \
+    '  { echo "nucleus-selinux: the policy module was not installed (above)" >&2; exit 0; }' \
+    'semanage port -N -a -t nucleus_port_t -p tcp 20035-20040 2>/dev/null ||' \
+    '  semanage port -N -m -t nucleus_port_t -p tcp 20035-20040 ||' \
+    '  echo "nucleus-selinux: the ports 20035-20040 were not labelled (above)" >&2' \
+    'if selinuxenabled; then' \
+    '  load_policy || :' \
+    "  restorecon -R -i $paths || :" \
+    "  if [ \"\$1\" -eq 1 ]; then $restart; fi" \
+    'fi' \
+    '%postun selinux' \
+    'if [ "$1" -eq 0 ]; then' \
+    '  semanage port -N -d -p tcp 20035-20040 2>/dev/null || :' \
+    '  semodule -n -s targeted -X 200 -r nucleus >/dev/null 2>&1 || :' \
+    '  if selinuxenabled; then' \
+    '    load_policy || :' \
+    "    restorecon -R -i $paths || :" \
+    "    $restart" \
+    '  fi' \
+    'fi' \
+    '%files selinux' \
+    '/usr/share/selinux/packages/targeted/nucleus.pp.bz2' \
+    '/usr/share/selinux/devel/include/distributed/nucleus.if' \
+    '%license /usr/share/licenses/nucleus-selinux/LICENSE' \
+    '%license /usr/share/licenses/nucleus-selinux/COPYRIGHT' \
+    '%license /usr/share/licenses/nucleus-selinux/THIRD_PARTY.md' \
+    '%license /usr/share/licenses/nucleus-selinux/THIRD_PARTY_CRATES.md'
 }
 
 mkdir -p "$out"
@@ -116,6 +177,19 @@ CONTROL
       cp "$bin" "$tdir/$target/release/$shell" "$stage/files/"
       cp "$root/LICENSE" "$root/COPYRIGHT" "$root/THIRD_PARTY.md" "$stage/files/"
       cp "$crates" "$stage/files/THIRD_PARTY_CRATES.md"
+      # The SELinux policy's package, where its module was built (on
+      # x86_64 alone: noarch, one for every architecture's nucleus, which
+      # recommends it where the targeted policy is installed).
+      selinux_install='' selinux=''
+      if [ -n "${NUCLEUS_SELINUX_PP:-}" ]; then
+        bzip2 -9c "$NUCLEUS_SELINUX_PP" > "$stage/files/nucleus.pp.bz2"
+        cp "$root/packaging/selinux/nucleus.if" "$stage/files/"
+        selinux_install="install -D -m 644 $stage/files/nucleus.pp.bz2 %{buildroot}/usr/share/selinux/packages/targeted/nucleus.pp.bz2
+install -D -m 644 $stage/files/nucleus.if %{buildroot}/usr/share/selinux/devel/include/distributed/nucleus.if
+mkdir -p %{buildroot}/usr/share/licenses/nucleus-selinux
+install -m 644 $stage/files/LICENSE $stage/files/COPYRIGHT $stage/files/THIRD_PARTY.md $stage/files/THIRD_PARTY_CRATES.md %{buildroot}/usr/share/licenses/nucleus-selinux/"
+        selinux=$(selinux_spec)
+      fi
       cat > "$stage/nucleus.spec" <<SPEC
 Name: nucleus
 Version: $version
@@ -123,6 +197,7 @@ Release: 1
 Summary: $summary
 License: AGPL-3.0-only
 URL: https://github.com/davidsarosi92/nucleus
+Recommends: (nucleus-selinux if selinux-policy-targeted)
 %define debug_package %{nil}
 %define __strip /bin/true
 %global _build_id_links none
@@ -132,6 +207,7 @@ The nucleus command (server, SQL shell, tools) and ncsql, statically linked.
 mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/licenses/nucleus
 install -m 755 $stage/files/nucleus $stage/files/ncsql %{buildroot}/usr/bin/
 install -m 644 $stage/files/LICENSE $stage/files/COPYRIGHT $stage/files/THIRD_PARTY.md $stage/files/THIRD_PARTY_CRATES.md %{buildroot}/usr/share/licenses/nucleus/
+$selinux_install
 $(service_scripts rpm)
 %files
 /usr/bin/nucleus
@@ -140,10 +216,16 @@ $(service_scripts rpm)
 %license /usr/share/licenses/nucleus/COPYRIGHT
 %license /usr/share/licenses/nucleus/THIRD_PARTY.md
 %license /usr/share/licenses/nucleus/THIRD_PARTY_CRATES.md
+$selinux
 SPEC
       rpmbuild -bb --quiet --target "$arch" --define "_topdir $stage/rpm" "$stage/nucleus.spec" >/dev/null
       mv "$stage/rpm/RPMS/$arch/$file" "$out/"
-      rm -rf "$stage"; echo "$out/$file"; continue ;;
+      echo "$out/$file"
+      if [ -n "$selinux" ]; then
+        mv "$stage/rpm/RPMS/noarch/nucleus-selinux-$version-1.noarch.rpm" "$out/"
+        echo "$out/nucleus-selinux-$version-1.noarch.rpm"
+      fi
+      rm -rf "$stage"; continue ;;
   esac
   mkdir -p "$stage/$name/bin"
   cp "$bin" "$tdir/$target/release/$shell" "$stage/$name/bin/"
