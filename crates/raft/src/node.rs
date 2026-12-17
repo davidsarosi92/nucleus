@@ -1719,6 +1719,11 @@ impl Node {
         self.locality = locality.to_vec();
     }
 
+    /// Node `n`'s address refused a connection ([`MultiNode::refused`]).
+    pub fn refused(&mut self, n: NodeId) {
+        self.groups.refused(n);
+    }
+
     /// The nodes it has heard from since it started, each with the ticks
     /// since it last did.
     pub fn silent(&self) -> Vec<(NodeId, u64)> {

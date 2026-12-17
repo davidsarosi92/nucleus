@@ -3229,7 +3229,16 @@ the first stalls were seen.  A pause of its own ticks a node once, so
 a peer heard late because this node stalled is not judged slow.  The
 same as the φ accrual failure detector (Hayashibara et al., 2004),
 which judges a node by the gaps it was heard with; holding a vote back
-longer only makes a lease safer.
+longer only makes a lease safer.  But a slow node and a dead one are
+told apart where they can be: a node whose address refuses a connection
+— no process listens there: killed, stopped, starting again — is waited
+on an election timeout again, its gaps forgotten, and the time until it
+is heard again is its outage, not a gap (`MultiNode::refused`, told by
+the server's peer senders).  Without, a leader's node slow lately that
+was killed held its ranges up to 3 s past the kill, and a node down 2 s
+and back was waited on 3 s at each election after (gh #49).  A paused
+or cut-off node still accepts connections and keeps its patience; the
+lease rests on the base timeout, which this never shortens.
 
 Each step is sent to the range's leader as a membership change *from*
 the members it was decided on: stale, it is ignored.  A step is not

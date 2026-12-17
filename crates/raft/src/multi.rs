@@ -103,6 +103,10 @@ pub struct MultiNode {
     gaps: BTreeMap<NodeId, (u64, u64)>,
     /// Nodes silent for an election timeout (their quiesced groups woken).
     silent: BTreeSet<NodeId>,
+    /// Nodes whose address refused a connection since last heard
+    /// ([`MultiNode::refused`]): the gap until they are heard again is an
+    /// outage, not a measure of their speed.
+    refused: BTreeSet<NodeId>,
     election_ticks: u32,
     /// Idle groups quiesce.
     quiescence: bool,
@@ -131,6 +135,7 @@ impl MultiNode {
             heard: BTreeMap::new(),
             gaps: BTreeMap::new(),
             silent: BTreeSet::new(),
+            refused: BTreeSet::new(),
             election_ticks,
             quiescence,
             awake: BTreeSet::new(),
@@ -157,6 +162,23 @@ impl MultiNode {
         let e = u64::from(self.election_ticks);
         let gap = self.gap(n);
         u32::try_from((2 * gap).min(PATIENCE_MAX * e)).unwrap_or(u32::MAX)
+    }
+
+    /// Node `n`'s address refused a connection: no process listens there
+    /// — killed, stopped, or starting again (gh #49).  Its patience goes
+    /// back to the election timeout: a leader there is gone, and its
+    /// followers stand after one election timeout, not after the gaps it
+    /// was once heard with (up to [`PATIENCE_MAX`] of them: 3–6 s pauses
+    /// when a node slow lately was killed or lost).  And the time until
+    /// it is heard again is its outage: not counted as a gap, else a node
+    /// down 2 s and back is waited on 3 s at every later election.  (Its
+    /// lease, if it led, ended with its process; a node merely slow or
+    /// paused still accepts connections, and keeps its patience.)
+    pub fn refused(&mut self, n: NodeId) {
+        if n != self.id {
+            self.gaps.remove(&n);
+            self.refused.insert(n);
+        }
     }
 
     /// The longest gap node `n` was heard with lately, halved for every
@@ -457,7 +479,10 @@ impl MultiNode {
         if p.to != self.id {
             return;
         }
-        if let Some(at) = self.heard.insert(p.from, self.ticks) {
+        let refused = self.refused.remove(&p.from);
+        if let Some(at) = self.heard.insert(p.from, self.ticks)
+            && !refused
+        {
             let gap = self.ticks - at;
             if gap > self.gap(p.from) {
                 self.gaps.insert(p.from, (gap, self.ticks));
@@ -644,5 +669,144 @@ mod tests {
             "elections in the second half (a leader's stalls learned by then)"
         );
         assert!(leaders <= 1);
+    }
+
+    /// Three nodes with check-quorum, one group, none stalled.
+    fn three() -> Vec<MultiNode> {
+        let ids = [1, 2, 3];
+        ids.iter()
+            .map(|&id| {
+                let fs = SimFs::new(id);
+                let store =
+                    LogStore::open(Arc::new(fs), Path::new("/raft"), 1 << 20).expect("opens");
+                let mut cfg = Config::new(id, &ids);
+                cfg.check_quorum = true;
+                let e = cfg.election_ticks;
+                let mut m = MultiNode::new(id, store, e, false);
+                m.add(
+                    1,
+                    Raft::new(
+                        cfg,
+                        HardState::default(),
+                        Log::restore((0, 0), Vec::new(), 0, 0),
+                        None,
+                    ),
+                );
+                m
+            })
+            .collect()
+    }
+
+    /// Ticks the nodes not `down` once, their packets delivered (none to
+    /// or from `down`).
+    fn tick_all(nodes: &mut [MultiNode], queued: &mut Vec<Packet>, down: Option<NodeId>) {
+        for m in nodes.iter_mut() {
+            if Some(m.id()) == down {
+                continue;
+            }
+            let id = m.id();
+            let mine: Vec<Packet> = queued.extract_if(.., |p| p.to == id).collect();
+            for p in mine {
+                if Some(p.from) != down {
+                    m.step(p);
+                }
+            }
+            m.tick();
+            if m.has_ready() {
+                let round = m.round().expect("round");
+                queued.extend(round.packets.into_iter().filter(|p| Some(p.to) != down));
+            }
+        }
+    }
+
+    fn leader(nodes: &[MultiNode], but: Option<NodeId>) -> Option<NodeId> {
+        nodes
+            .iter()
+            .filter(|m| Some(m.id()) != but)
+            .find(|m| m.raft(1).expect("held").role() == Role::Leader)
+            .map(MultiNode::id)
+    }
+
+    /// The ticks until the others elect a leader once the leader's node,
+    /// heard with long gaps lately (its patience at the most), is killed
+    /// — its address refusing connections or not (gh #49).
+    fn ticks_to_elect_after_a_kill(refused: bool) -> u64 {
+        let mut nodes = three();
+        let mut queued = Vec::new();
+        let e = u64::from(nodes[0].election_ticks);
+        for _ in 0..20 * e {
+            tick_all(&mut nodes, &mut queued, None);
+        }
+        let old = leader(&nodes, None).expect("a leader");
+        for m in nodes.iter_mut().filter(|m| m.id() != old) {
+            let at = m.ticks;
+            m.gaps.insert(old, (PATIENCE_MAX * e, at));
+            assert_eq!(u64::from(m.patience(old)), PATIENCE_MAX * e);
+        }
+        queued.clear();
+        for t in 1..=100 * e {
+            if refused {
+                for m in nodes.iter_mut().filter(|m| m.id() != old) {
+                    m.refused(old);
+                }
+            }
+            tick_all(&mut nodes, &mut queued, Some(old));
+            if leader(&nodes, Some(old)).is_some() {
+                return t;
+            }
+        }
+        u64::MAX
+    }
+
+    /// A killed node's address refuses connections: its followers stand
+    /// after an election timeout or so, not after the gaps it was once
+    /// heard with (3 s and more on slow CI runners, gh #49).
+    #[test]
+    fn a_node_whose_address_refuses_is_not_waited_on() {
+        let e = u64::from(Config::new(1, &[1, 2, 3]).election_ticks);
+        let waited = ticks_to_elect_after_a_kill(false);
+        let refused = ticks_to_elect_after_a_kill(true);
+        assert!(
+            waited >= PATIENCE_MAX * e,
+            "waited on its patience: {waited} ticks"
+        );
+        assert!(refused <= 4 * e, "a new leader in {refused} ticks");
+    }
+
+    /// The time until a node refused is heard again is its outage, not a
+    /// gap its speed is judged by.
+    #[test]
+    fn an_outage_is_not_a_gap() {
+        let mut nodes = three();
+        let mut queued = Vec::new();
+        let e = u64::from(nodes[0].election_ticks);
+        for _ in 0..20 * e {
+            tick_all(&mut nodes, &mut queued, None);
+        }
+        // Node 3 down for 20 election timeouts, then back.
+        for _ in 0..20 * e {
+            tick_all(&mut nodes, &mut queued, Some(3));
+        }
+        let mut counted = nodes.remove(0);
+        let mut told = nodes.remove(0);
+        told.refused(3);
+        let back = |m: &mut MultiNode| {
+            m.step(Packet {
+                from: 3,
+                to: m.id(),
+                msgs: Vec::new(),
+                quiet: Vec::new(),
+            });
+            m.patience(3)
+        };
+        assert!(
+            u64::from(back(&mut counted)) >= 20 * e,
+            "a gap counted without the refusal"
+        );
+        assert!(
+            u64::from(back(&mut told)) < 2 * e,
+            "the outage not counted: {}",
+            told.patience(3)
+        );
     }
 }

@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -1076,7 +1077,11 @@ fn split_address(a: &str) -> Option<(String, u16)> {
 /// snapshot's frames on the second), frames dropped while one is down.
 struct Peers {
     login: nucleus_client::Config,
-    peers: BTreeMap<(Vec<u8>, bool), SyncSender<Vec<u8>>>,
+    /// Per address (and bulk or not): its sender thread's queue, and the
+    /// node there as last named (a frame to the driver names none).
+    peers: BTreeMap<(Vec<u8>, bool), (SyncSender<Vec<u8>>, Arc<AtomicU64>)>,
+    /// Told when a peer's address refuses a connection (gh #49).
+    refused: Option<nucleus_raft::host::Refusals>,
 }
 
 impl Peers {
@@ -1084,10 +1089,11 @@ impl Peers {
         Self {
             login,
             peers: BTreeMap::new(),
+            refused: None,
         }
     }
 
-    fn peer(&self, address: &[u8], bulk: bool) -> Option<SyncSender<Vec<u8>>> {
+    fn peer(&self, to: Arc<AtomicU64>, address: &[u8], bulk: bool) -> Option<SyncSender<Vec<u8>>> {
         let (host, port) = split_address(std::str::from_utf8(address).ok()?)?;
         let (tx, rx) = mpsc::sync_channel(if bulk { QUEUED.1 } else { QUEUED.0 });
         let config = nucleus_client::Config {
@@ -1097,17 +1103,24 @@ impl Peers {
             connect_timeout: Duration::from_secs(1),
             ..self.login.clone()
         };
+        let refused = self.refused.clone();
         std::thread::Builder::new()
             .name("raft peer".into())
-            .spawn(move || send_to(&config, &rx))
+            .spawn(move || send_to(&config, &rx, &to, refused.as_ref()))
             .ok()?;
         Some(tx)
     }
 }
 
-/// Frames from `rx` written to the node `config` names, connecting when
-/// needed; those that fail are dropped.
-fn send_to(config: &nucleus_client::Config, rx: &Receiver<Vec<u8>>) {
+/// Frames from `rx` written to node `to` at the address `config` names,
+/// connecting when needed; those that fail are dropped.  A connection
+/// refused — no process listens there — is told (`refused`, gh #49).
+fn send_to(
+    config: &nucleus_client::Config,
+    rx: &Receiver<Vec<u8>>,
+    to: &AtomicU64,
+    refused: Option<&nucleus_raft::host::Refusals>,
+) {
     let mut client: Option<nucleus_client::Client> = None;
     let mut down_until: Option<Instant> = None;
     while let Ok(first) = rx.recv() {
@@ -1124,7 +1137,15 @@ fn send_to(config: &nucleus_client::Config, rx: &Receiver<Vec<u8>>) {
         if client.is_none() {
             match nucleus_client::Client::connect(config.clone()) {
                 Ok(c) => client = Some(c),
-                Err(_) => {
+                Err(e) => {
+                    if let (nucleus_client::Error::Io(e), Some(tell)) = (&e, refused)
+                        && e.kind() == std::io::ErrorKind::ConnectionRefused
+                    {
+                        let n = to.load(Ordering::Relaxed);
+                        if n != 0 {
+                            tell(n);
+                        }
+                    }
                     // Not there: frames dropped for a while.
                     down_until = Some(Instant::now() + Duration::from_millis(200));
                     continue;
@@ -1141,18 +1162,27 @@ fn send_to(config: &nucleus_client::Config, rx: &Receiver<Vec<u8>>) {
 }
 
 impl Outbox for Peers {
-    fn send(&mut self, _to: NodeId, address: &[u8], frame: Vec<u8>) {
+    fn attach(&mut self, refused: nucleus_raft::host::Refusals) {
+        self.refused = Some(refused);
+    }
+
+    fn send(&mut self, to: NodeId, address: &[u8], frame: Vec<u8>) {
         if address.is_empty() {
             return;
         }
         let key = (address.to_vec(), frame.len() >= BULK);
         if !self.peers.contains_key(&key) {
-            let Some(tx) = self.peer(address, key.1) else {
+            let node = Arc::new(AtomicU64::new(0));
+            let Some(tx) = self.peer(Arc::clone(&node), address, key.1) else {
                 return;
             };
-            self.peers.insert(key.clone(), tx);
+            self.peers.insert(key.clone(), (tx, node));
         }
-        match self.peers[&key].try_send(frame) {
+        let (tx, node) = &self.peers[&key];
+        if to != 0 {
+            node.store(to, Ordering::Relaxed);
+        }
+        match tx.try_send(frame) {
             Ok(()) | Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
                 self.peers.remove(&key);

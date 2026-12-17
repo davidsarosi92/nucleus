@@ -44,7 +44,18 @@ pub trait Outbox: Send + 'static {
     /// known — the caller may drop it).  Best effort: Raft and the driver
     /// send again what is lost.
     fn send(&mut self, to: NodeId, address: &[u8], frame: Vec<u8>);
+
+    /// Given, as the host starts, what to call when a node's address
+    /// refuses a connection ([`Node::refused`], gh #49); an outbox that
+    /// cannot tell keeps none.
+    fn attach(&mut self, refused: Refusals) {
+        let _ = refused;
+    }
 }
+
+/// Told that node `n`'s address refused a connection (no process listens
+/// there).
+pub type Refusals = Arc<dyn Fn(NodeId) + Send + Sync>;
 
 /// Ticks a node is not heard for before calls are not sent its way
 /// (250 ms of 10 ms ticks; the server's forwards wait as long).
@@ -211,6 +222,8 @@ enum Input {
     Call(Op, Sender<Answer>),
     Ask(Request, Sender<bool>),
     Time(u32, Sender<Option<Hybrid>>),
+    /// A node's address refused a connection.
+    Refused(NodeId),
     Stop,
 }
 
@@ -245,8 +258,15 @@ pub fn open_node(
 
 impl Host {
     /// `node` started on a thread of its own.
-    pub fn start(node: Node, outbox: impl Outbox, config: HostConfig) -> Self {
+    pub fn start(node: Node, mut outbox: impl Outbox, config: HostConfig) -> Self {
         let (tx, rx) = mpsc::channel();
+        let told = Mutex::new(tx.clone());
+        outbox.attach(Arc::new(move |n| {
+            let _ = told
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(Input::Refused(n));
+        }));
         let status = Arc::new(Mutex::new(Status {
             node: node.id(),
             ..Status::default()
@@ -757,6 +777,7 @@ impl Run {
             Input::Leave(reply) => {
                 let _ = reply.send(self.node.lead_away());
             }
+            Input::Refused(n) => self.node.refused(n),
             Input::Stop => return false,
         }
         true

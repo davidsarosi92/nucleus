@@ -23503,6 +23503,31 @@ fails part-way left recoverable.
   nodes left, the lost node holding none — but the load had split a
   range, and the test's check wanted exactly two ranges.  It now wants
   two or more.
+- **2026-12-17** — **gh #49, step 1: a dead node told from a slow one.**
+  A traced Windows run (gh #50's loop, its writers' keys traced on every
+  node) held 5.2 s after the driver's node, the ranges' leader, was
+  killed: no command applied anywhere until the new leader's first.
+  The adaptive election timeout (gh #51: a node waited on twice the
+  longest gap it was heard with, at most 30 election timeouts = 3 s,
+  on top of the random one) is the shape: on a slow runner the gaps are
+  long, so is the wait for a leader killed; and a node down 2 s and
+  back had its outage counted as a gap — waited on 3 s at each later
+  election (the "lost for good" and decommission stalls of 5.4–10.6 s on
+  macOS runners).  A connection refused says no process listens at the
+  address — killed, stopped, starting again; a slow or paused node still
+  accepts.  The server's peer senders now tell the host
+  (`Outbox::attach`, `host::Refusals`), and `MultiNode::refused` forgets
+  the node's gaps (an election timeout again) and does not count the
+  time until it is heard again.  The lease rests on the base election
+  timeout, which this never shortens.  Tests:
+  `a_node_whose_address_refuses_is_not_waited_on` (with a leader's
+  patience at its cap: 300+ ticks → a leader within 4 election
+  timeouts) and `an_outage_is_not_a_gap`; both fail with `refused` a
+  no-op.  Phi accrual (Hayashibara et al.) has no such signal; the
+  refusal as a "definitely down" hint is the transport's own knowledge,
+  as a TCP RST ends a connection at once.  Left in #49: paused nodes
+  (no refusal: their patience stands) and the Jepsen tails, measured
+  again after this.
 - **2026-12-12** — **gh #48 again: a new primary's first commit not
   waiting** (CI, cbc8eac8, aarch64 musl, the failover test: the commit
   answered, the other replica a commit behind, the slot not yet sent
