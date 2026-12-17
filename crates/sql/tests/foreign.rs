@@ -889,7 +889,13 @@ fn a_source_read_as_columns_reads_as_rows() {
         "SELECT v.name, count(*) FROM vip v JOIN {t} f ON v.name = f.name GROUP BY 1 ORDER BY 1",
         "SELECT f.id FROM {t} f WHERE f.name IN (SELECT name FROM vip) ORDER BY 1",
     ];
-    for workers in ["1", "4"] {
+    // (WASI has no threads: one worker there.)
+    let workers: &[&str] = if cfg!(target_os = "wasi") {
+        &["1"]
+    } else {
+        &["1", "4"]
+    };
+    for &workers in workers {
         s.execute(&format!("SET parallel_workers = {workers}"))
             .unwrap();
         for q in queries {
@@ -908,7 +914,8 @@ fn a_source_read_as_columns_reads_as_rows() {
             }
         }
     }
-    // The join's keys were sent to the columns' read too.
+    // The join's keys were sent to the columns' read too (on 4 workers:
+    // on one, the join's side is read as rows — WASI's case).
     columnar_reads().lock().unwrap().clear();
     rows(
         &mut s,
@@ -916,11 +923,12 @@ fn a_source_read_as_columns_reads_as_rows() {
     );
     let reads = columnar_reads().lock().unwrap().clone();
     assert!(
-        reads.iter().any(|r| r.conjuncts
-            == vec![Conjunct::In {
-                column: 1,
-                values: vec![Value::Text("n1".into()), Value::Text("n4".into())],
-            }]),
+        cfg!(target_os = "wasi")
+            || reads.iter().any(|r| r.conjuncts
+                == vec![Conjunct::In {
+                    column: 1,
+                    values: vec![Value::Text("n1".into()), Value::Text("n4".into())],
+                }]),
         "{reads:?}"
     );
     // Under a limit sent, the rows are read as rows.
