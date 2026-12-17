@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-17 (preview)
+
 - Foreign tables (§M24) in `list_tables` and `describe_table`; tables,
   foreign tables and foreign servers as MCP resources
   (`resources/list`, `resources/read`, `resources/templates/list`).
+- Built against nucleus 0.2.0.
 
 ## 0.1.0 — 2026-12-16 (preview)
 

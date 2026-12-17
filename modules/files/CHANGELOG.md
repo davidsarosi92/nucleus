@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-17 (preview)
+
 - A Parquet reader of nucleus's own, from the format's specification
   (PLAN.md §M24): the footer's Thrift metadata read with one ranged read
   from any `ByteSource` (a local file, memory, an HTTP or S3 object);
@@ -38,3 +40,4 @@
   for a large local CSV file without quotes, a part every 4 MiB — read
   on several threads.  Snappy's copies and the bit-unpacking of levels
   and dictionary indices are faster.
+

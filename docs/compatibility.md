@@ -74,36 +74,36 @@ extension API it is written for.
 
 | module | version | extension API | with this server |
 |---|---|---|---|
-| `aws` | 0.1.0 | 1 | yes |
-| `aws-kms` | 0.1.0 | 1 | yes |
-| `azure-kv` | 0.1.0 | 1 | yes |
-| `console` | 0.1.0 | 1 | yes |
-| `embeddings` | 0.1.0 | 1 | yes |
+| `aws` | 0.1.1 | 1 | yes |
+| `aws-kms` | 0.1.1 | 1 | yes |
+| `azure-kv` | 0.1.1 | 1 | yes |
+| `console` | 0.1.1 | 1 | yes |
+| `embeddings` | 0.1.1 | 1 | yes |
 | `files` | 0.1.0 | 1 | yes |
-| `gcp-kms` | 0.1.0 | 1 | yes |
-| `graphql` | 0.1.0 | 1 | yes |
-| `grpc` | 0.1.0 | 1 | yes |
-| `http` | 0.1.0 | 1 | yes |
-| `http-serve` | 0.1.0 | 1 | yes |
-| `ldap` | 0.1.0 | 1 | yes |
-| `local-models` | 0.1.0 | 1 | yes |
-| `mcp` | 0.1.0 | 1 | yes |
-| `mongo-compat` | 0.1.0 | 1 | yes |
+| `gcp-kms` | 0.1.1 | 1 | yes |
+| `graphql` | 0.1.1 | 1 | yes |
+| `grpc` | 0.1.1 | 1 | yes |
+| `http` | 0.1.1 | 1 | yes |
+| `http-serve` | 0.1.1 | 1 | yes |
+| `ldap` | 0.1.1 | 1 | yes |
+| `local-models` | 0.1.1 | 1 | yes |
+| `mcp` | 0.1.1 | 1 | yes |
+| `mongo-compat` | 0.1.1 | 1 | yes |
 | `ncp-fdw` | 0.1.0 | 1 | yes |
-| `ndjson` | 0.1.0 | 1 | yes |
-| `oidc` | 0.1.0 | 1 | yes |
-| `otlp` | 0.1.0 | 1 | yes |
-| `pg-compat` | 0.1.0 | 1 | yes |
+| `ndjson` | 0.1.1 | 1 | yes |
+| `oidc` | 0.1.1 | 1 | yes |
+| `otlp` | 0.1.1 | 1 | yes |
+| `pg-compat` | 0.1.1 | 1 | yes |
 | `pg-fdw` | 0.1.0 | 1 | yes |
-| `pkcs11` | 0.1.0 | 1 | yes |
-| `prometheus` | 0.1.0 | 1 | yes |
-| `rest` | 0.1.0 | 1 | yes |
-| `s3` | 0.1.0 | 1 | yes |
+| `pkcs11` | 0.1.1 | 1 | yes |
+| `prometheus` | 0.1.1 | 1 | yes |
+| `rest` | 0.1.1 | 1 | yes |
+| `s3` | 0.1.1 | 1 | yes |
 | `service` | 0.1.0 | 1 | yes |
 | `signals` | 0.1.0 | 1 | yes |
-| `tls` | 0.1.0 | 1 | yes |
-| `vault-transit` | 0.1.0 | 1 | yes |
-| `web` | 0.1.0 | 1 | yes |
+| `tls` | 0.1.1 | 1 | yes |
+| `vault-transit` | 0.1.1 | 1 | yes |
+| `web` | 0.1.1 | 1 | yes |
 
 ## Drivers
 

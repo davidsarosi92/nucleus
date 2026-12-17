@@ -20,9 +20,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
   top-n sent where the source decides them as nucleus does, a join's
   keys sent to a foreign side; sources as MCP resources.  New modules:
   `nucleus-files`, `nucleus-pg-fdw`, `nucleus-ncp-fdw`.
+- Foreign scans as column batches into the vectorized executor, its
+  parts read on several threads: Parquet decoded straight into columns
+  (`count(*)` from the footer), CSV parsed into columns and a large file
+  split at line breaks — whole Parquet scans 0.75 → 0.026 s, CSV 1.9 →
+  0.15 s on 5 million rows (gh #54).
 - Windows: the installer and Programs and Features show Nucleus, the
-  Services list Nucleus database server; a Start menu folder (a command prompt with the programs,
-  the uninstaller); the settings dialog laid out on a grid, its paths
+  Services list Nucleus database server; a Start menu folder (a command
+  prompt with the programs, the uninstaller); the settings dialog laid out on a grid, its paths
   shown filled in (they showed `%ProgramData%`).
 
 ## 0.1.1 — 2026-12-17 (preview)

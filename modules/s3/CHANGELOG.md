@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-17 (preview)
+
 - For file sources (nucleus PLAN.md §M24): `S3::get_range` (a ranged
   `GET`, `Range` signed; a `206`, or a store that ignores `Range` sliced
   by `nucleus-http`; past the end empty, no object `None`),
@@ -11,6 +13,7 @@
   objects with `Key`, `Size`, `ETag`, `LastModified` and the next
   continuation token; `max-keys`).  Path-style (a custom endpoint:
   MinIO, R2, …) and virtual-hosted (AWS) addressing as before.
+- Built against nucleus 0.2.0.
 
 ## 0.1.0 — 2026-12-16 (preview)
 

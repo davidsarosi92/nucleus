@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-17 (preview)
+
 - The `nucleus` connector (`Nucleus`, PLAN.md §M24 X7): a table of
   another nucleus server as a foreign table, read over the nucleus
   protocol with `nucleus-client` — options `host`, `port`, `dbname`,
@@ -14,3 +16,4 @@
   as itself (`convert`); `IMPORT FOREIGN SCHEMA` by `nc_catalog.columns`;
   the remote SQLSTATE kept; the address check for roles other than an
   administrator; every wait bounded.
+

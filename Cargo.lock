@@ -724,14 +724,14 @@ dependencies = [
 
 [[package]]
 name = "nucleus-aws"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-sql",
 ]
 
 [[package]]
 name = "nucleus-aws-kms"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-aws",
  "nucleus-http",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-azure-kv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-http",
  "nucleus-kv",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-console"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-http-serve",
  "nucleus-kv",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-embeddings"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-http",
  "nucleus-kv",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-gcp-kms"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-http",
  "nucleus-kv",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-graphql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-crypto",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-grpc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-crypto",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-http"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustls",
  "webpki-roots",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-http-serve"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-crypto",
 ]
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-ldap"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-kv",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-local-models"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-http",
  "nucleus-kv",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-crypto",
  "nucleus-http-serve",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-mongo-compat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-kv",
  "nucleus-platform",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-ndjson"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-kv",
  "nucleus-platform",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-oidc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-http",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-otlp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-http",
  "nucleus-platform",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-pg-compat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-kv",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-pkcs11"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cryptoki",
  "nucleus-kv",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-prometheus"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-platform",
  "nucleus-server",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-rest"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-crypto",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-s3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-aws",
  "nucleus-http",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-kv",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-vault-transit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-http",
  "nucleus-kv",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleus-client",
  "nucleus-crypto",

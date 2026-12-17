@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-17 (preview)
+
+- Built against nucleus 0.2.0 (its crates' requirements raised).
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - A connection's session kept between its requests (gh #28):

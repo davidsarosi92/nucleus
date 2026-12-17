@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-vault-transit"
 description = "nucleus's root key kept in HashiCorp Vault's (or OpenBao's) Transit engine: the data keys wrapped and unwrapped there, the root never leaving it"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"

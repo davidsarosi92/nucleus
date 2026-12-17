@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-17 (preview)
+
 - A client of PostgreSQL's frontend/backend protocol v3 for federation
   (PLAN.md §M24): TCP (IPv4, IPv6) with optional TLS through
   `nucleus_client::Tls` (`sslmode` disable, prefer, require,
@@ -23,3 +25,4 @@
 - PostgreSQL's text values read as nucleus's by type OID (`convert`),
   through nucleus-sql's own input functions; identifier and literal
   quoting (`quote`).
+

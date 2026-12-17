@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-17 (preview)
+
 - For file sources (nucleus PLAN.md §M24): `head` (`Meta`:
   `content_length`, `etag`, `last_modified`, `accepts_ranges`);
   `get_range` with a `Range` (`bytes=a-b`, `a-`, `-n`, RFC 9110 §14) and
@@ -26,6 +28,7 @@
   end; interim `1xx` responses are passed over; a response's headers are
   at most 64 KiB; a response past the limit is an error that is not
   transient.
+- Built against nucleus 0.2.0.
 
 ## 0.1.0 — 2026-12-16 (preview)
 
