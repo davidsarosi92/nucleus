@@ -38,8 +38,18 @@ struct Server {
     log: PathBuf,
 }
 
+/// The wall clock in milliseconds: the test's events and the writers'
+/// operations lined up (gh #50).
+fn wall_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
 impl Server {
     fn start(&mut self) {
+        eprintln!("{} start {}", wall_ms(), self.log.display());
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -57,6 +67,7 @@ impl Server {
 
     fn kill(&mut self) {
         if let Some(mut c) = self.child.take() {
+            eprintln!("{} kill {}", wall_ms(), self.log.display());
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -195,6 +206,16 @@ fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>)
     let (mut acked, mut sent) = (0u64, 0u64);
     let mut at = usize::from(w) % ports.len();
     let mut client: Option<nucleus_client::Client> = None;
+    // Its last operations (wall-clock ms, the server's port, what, the
+    // answer), shown with a stale read (gh #50: seen twice on Windows
+    // CI, never in 300 traced runs).
+    let mut hist: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    fn note(hist: &mut std::collections::VecDeque<String>, h: String) {
+        if hist.len() == 40 {
+            hist.pop_front();
+        }
+        hist.push_back(h);
+    }
     while !stop.load(Ordering::Relaxed) {
         let c = match client.as_mut() {
             Some(c) => c,
@@ -221,7 +242,21 @@ fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>)
             key: key.clone(),
             value: (sent + 1).to_be_bytes().to_vec(),
         };
+        let t0 = wall_ms();
         let answer = c.kv(&put, 0);
+        note(
+            &mut hist,
+            format!(
+                "{t0}..{} port {} put {} -> {:?}",
+                wall_ms(),
+                ports[at],
+                sent + 1,
+                answer
+                    .as_ref()
+                    .map(|r| format!("{r:?}"))
+                    .map_err(|e| e.to_string())
+            ),
+        );
         let mut lock = seen.lock().unwrap();
         match answer {
             Ok(Reply::Done(_)) => {
@@ -255,9 +290,28 @@ fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>)
         }
         drop(lock);
         let get = Op::Get { key: key.clone() };
-        match c.kv(&get, 0) {
+        let t0 = wall_ms();
+        let got = c.kv(&get, 0);
+        note(
+            &mut hist,
+            format!(
+                "{t0}..{} port {} get -> {:?}",
+                wall_ms(),
+                ports[at],
+                got.as_ref()
+                    .map(|r| format!("{r:?}"))
+                    .map_err(|e| e.to_string())
+            ),
+        );
+        match got {
             Ok(Reply::Done(v)) => {
                 let v = v.map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap()));
+                if !(acked <= v && v <= sent) {
+                    eprintln!("writer {w}, its last operations:");
+                    for h in &hist {
+                        eprintln!("  {h}");
+                    }
+                }
                 assert!(
                     acked <= v && v <= sent,
                     "writer {w} read {v}: acknowledged {acked}, sent {sent}"
