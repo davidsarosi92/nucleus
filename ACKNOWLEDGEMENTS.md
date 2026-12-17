@@ -172,6 +172,14 @@ checked against.
 - **CRC-32C: Adler's `crc32c.c`; Intel's iSCSI CRC paper (2011)** — three interleaved streams. §M14.20 W5.
 - **SplitMix64 (Steele, Lea & Flood, 2014); FNV-1a** — generators and ids.
 
+## Files under the query layer (§M24)
+
+- **Apache Parquet's specification (`parquet-format`: README, Encodings, Compression, LogicalTypes, PageIndex, BloomFilter, `parquet.thrift`); Apache Thrift's compact protocol specification** — a Parquet reader of nucleus's own: the footer's metadata, pages, encodings (DELTA_BINARY_PACKED after Lemire & Boytsov's binary packing), logical types, statistics, the page index. `modules/files` (`nucleus-files`). §M24.
+- **Melnik et al., "Dremel: Interactive Analysis of Web-Scale Datasets" (VLDB 2010)** — rows assembled from definition and repetition levels, written as a descent over the schema. `modules/files/src/parquet/assemble.rs`. §M24.
+- **Snappy's format description (Google); LZ4's block format (Collet); DEFLATE and gzip (RFC 1951, RFC 1952, Deutsch); xxHash's XXH64 specification (Collet)** — decompressors and the Bloom filters' hash written fresh from them. `modules/files/src/codec`, `modules/files/src/hash.rs`. §M24.
+- **Putze, Sanders & Singler, cache- and hash-efficient blocked Bloom filters (by way of Parquet's split-block filters)** — the filter check. `modules/files/src/parquet/bloom.rs`. §M24.
+- **pyarrow (used as it is)** — the reference reader the reader's tests are checked against. `modules/files/tests/gen_expected.py`.
+
 ## Text search (§M14.21)
 
 - **Lucene and Tantivy** — 128-posting bit-packed blocks, tiered merges, delete bitsets, indexing threads. T3–T5b.
@@ -345,6 +353,7 @@ Qdrant <https://qdrant.tech> · Weaviate <https://weaviate.io> · Milvus <https:
 Elasticsearch <https://www.elastic.co/elasticsearch> · Soufflé <https://souffle-lang.github.io> ·
 Jepsen / Elle <https://jepsen.io> · SQLancer <https://github.com/sqlancer/sqlancer> ·
 xxHash <https://github.com/Cyan4973/xxHash> · LZ4 <https://lz4.org> ·
+Snappy <https://github.com/google/snappy> · Apache Thrift <https://thrift.apache.org> ·
 PGlite <https://pglite.dev> · pgBackRest <https://pgbackrest.org> · restic <https://restic.net> ·
 Prometheus <https://prometheus.io> · OpenTelemetry <https://opentelemetry.io> ·
 sqlc <https://sqlc.dev> · gh-ost <https://github.com/github/gh-ost> ·

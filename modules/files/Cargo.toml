@@ -1,0 +1,27 @@
+[package]
+name = "nucleus-files"
+description = "Files under nucleus's query layer: a Parquet reader of its own (PLAN.md §M24)"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/davidsarosi92/nucleus"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+
+# The extension API this module is written for (nucleus_sql::ext::API_VERSION;
+# PLAN.md §M28 D1, docs/compatibility.md).
+[package.metadata.nucleus]
+extension-api = 1
+
+[dependencies]
+nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
+# Zstandard (RFC 8878) decompression, pure Rust, MIT; without its
+# checksum (`hash`) feature, so it brings no crate of its own.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
