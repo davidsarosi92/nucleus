@@ -97,7 +97,7 @@ for image in "${images[@]}"; do
       echo "SELinux policy: removed"
     fi
     dnf remove -y -q nucleus >/dev/null
-    ! command -v nucleus >/dev/null || { echo "rhel-test: nucleus stayed" >&2; exit 1; }
+    hash -r; [ ! -e /usr/bin/nucleus ] && ! command -v nucleus >/dev/null || { echo "rhel-test: nucleus stayed" >&2; ls -l /usr/bin/nucleus "$(command -v nucleus)" >&2; rpm -qf /usr/bin/nucleus >&2; exit 1; }
     echo "removed"'
 done
 echo "rhel-test: all passed"
