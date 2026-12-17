@@ -324,7 +324,7 @@ are marked ✅.
 | | M22 | Distributed query execution | ✅ study and D30 (2026-12-09); Q0 the bench and the catalog cached ✅; Q1 range fragments (scan, filter, projection) ✅; #39 one-pass range scans ✅; Q2 aggregates, DISTINCT, top-N on the ranges ✅; Q3 lookups batched by range (key, prefix, secondary index), runtime filters ✅; Q4 TPC-H on the cluster measured, a statement's ranges read together ✅ — faster as ranges spread waits for #37 — ✅ (2026-12-09) |
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
-| **F4 — Above** | M24 | Federation / connectors | ⬜ |
+| **F4 — Above** | M24 | Federation / connectors | ⏳ study (2026-12-17); X1–X12 |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -20886,11 +20886,219 @@ is fixed or documented as the guarantee it is.
 
 ## §F4 — Above
 
-### §M24 — Federation / connectors ⬜
+### §M24 — Federation / connectors ⏳
 
 - External data sources under the query layer (FDW-style): other SQL
   databases, CSV/Parquet, another nucleus cluster.
 - Predicate push-down to the sources.
+
+Begun on the owner's word (2026-12-17: "csináljuk végig. Az egész
+24-est csináld meg. Nézzünk át több forrást. Ötletek kellenek."): the
+whole milestone, after a wide survey for ideas.
+
+**Study (2026-12-17).**  Five surveys; documentation, specifications
+and papers read, no other project's source.
+  - *What exists* (read in the code).  `TableStorage`'s `Scan`
+    (`storage.rs`) already carries the wanted columns, per-column
+    bounds and an encoded push-down (`fragment`), with batches, a
+    sample (ANALYZE) and split points; §M22's fragments
+    (`fragment.rs`) carry filters, projection, distinct, top-n and
+    partial aggregates to a node and back; `CREATE MODEL` (`models.rs`)
+    is the pattern of a server object (a provider, options, a secret
+    by name, `USAGE`, a URL allow list, remote calls kept out of
+    writing transactions); secrets are sealed with `USAGE` and
+    redacted; the SCRAM client, SigV4 (`modules/aws`), HTTP over
+    rustls (`modules/http`), COPY's CSV parser, the split-block Bloom
+    filter (the LSM's) and ALP (§M17) are there.  *Not there:* a
+    connector contract with push-down and estimates (table functions
+    get no filters, and the optimizer counts 100 rows for them), DDL
+    for servers and foreign tables, a PostgreSQL client, ranged or
+    streaming HTTP and S3 reads, file readers, a policy for file and
+    network access from SQL.
+  - *Contracts* — SQL/MED (ISO/IEC 9075-9; Melton et al., SIGMOD
+    Record 2002): wrapper, server, user mapping, foreign table, IMPORT
+    FOREIGN SCHEMA, the wrapper accepting part of what is offered.
+    PostgreSQL's FDW callbacks (paths per relation, joins of one
+    server, upper paths, batched and direct modification, ANALYZE,
+    async scans).  Trino's connector SPI (`applyFilter`, `…Limit`,
+    `…TopN`, `…Aggregation`, `…Join` each returning a new handle and
+    the filter left; `limitGuaranteed`; splits; joins pushed only with
+    statistics).  Spark's DataSource V2 (a fixed push-down order;
+    predicates pushed, pushed and checked again, or kept).  DataFusion's
+    `TableProvider` (per filter `Exact | Inexact | Unsupported`; a
+    limit pushed only under exact filters; no work at plan time).
+    Velox (connector, split, data source; dynamic filters).  Garlic
+    (Haas, Kossmann, Wimmers, Yang, VLDB 1997: wrappers bid for plan
+    fragments with a cost) and TSIMMIS (capability-based rewriting,
+    PDIS 1996); BigDAWG's shims (SIGMOD Record 2015).
+  - *Correctness* — postgres_fdw ships only built-in immutable
+    operators and functions (extensions only when named, the user
+    vouching for them) and pins the remote session (`TimeZone=UTC`,
+    `DateStyle=ISO`, `IntervalStyle=postgres`, `extra_float_digits=3`,
+    `search_path=pg_catalog`); Trino stopped pushing string ranges to
+    PostgreSQL after wrong results from collations (release 353).
+    Pitfalls collected: collations (ranges, ORDER BY, LIKE), `NOT IN`
+    with NULLs, NULLS FIRST/LAST defaults, NaN and −0.0 (DuckDB's
+    `can_have_nan` for min/max pruning; Iceberg's bounds leave NaN
+    out), overflow and integer division, time zones, LIKE's escape,
+    volatile functions (now() folded to a literal), wrong
+    limit-guaranteed claims, N+1 round trips of parameterized scans,
+    parameter limits on long IN lists.
+  - *Consistency* — postgres_fdw: one remote transaction per local
+    one (REPEATABLE READ, SERIALIZABLE under a serializable one),
+    savepoints mapped, no two-phase commit; DuckDB's scanner: parallel
+    connections share one snapshot (`pg_export_snapshot` and `SET
+    TRANSACTION SNAPSHOT`), ctid page ranges as splits, binary COPY.
+    No system offers atomicity across sources; nucleus says so.
+  - *Optimization* — fixed startup and per-row costs, ANALYZE by
+    sampling, remote EXPLAIN on request (postgres_fdw); calibration of
+    a source's cost model (Du, Krishnamurthy, Shan, VLDB 1992; Zhu and
+    Larson, PDIS 1996); bind joins and semi-join reduction (Garlic;
+    SDD-1, Bernstein et al., TODS 1981; R*'s Bloom joins, Mackert and
+    Lohman, VLDB 1986); Trino's and Velox's dynamic filtering (an exact
+    key set under a threshold, min/max above); partial aggregation
+    pushed below a join (Denodo); data movement and temporary tables
+    (Denodo, BigDAWG's casts); adaptive joins for slow sources
+    (Tukwila's double-pipelined hash join, Ives et al., SIGMOD 1999;
+    XJoin; Eddies); materialized acceleration (Dremio's reflections,
+    Starburst's Warp Speed; Halevy, "Answering queries using views",
+    VLDB Journal 2001).
+  - *Files* — the Parquet specification (apache/parquet-format: the
+    footer in Thrift's compact protocol, data pages v1 and v2,
+    PLAIN, dictionary and the RLE/bit-packed hybrid, DELTA_*,
+    BYTE_STREAM_SPLIT, ALP in preview; codecs: Snappy is the default
+    of pyarrow, Spark and DuckDB, ZSTD Polars', then GZIP and LZ4_RAW;
+    Spark writes INT96 timestamps; row-group statistics, the page
+    index, split-block Bloom filters hashed by XXH64 — nucleus's LSM
+    filter); its conformance files (apache/parquet-testing, data
+    only).  CSV: RFC 4180, DuckDB's sniffer as documented (a sample
+    from several places, dialects tried for a consistent column count,
+    types narrowed by elimination, a header told by its types), "
+    Wrangling Messy CSV Files" (van den Burg et al., 2019) and
+    multi-hypothesis parsing (Döhmen, Mühleisen, Boncz, SSDBM 2017).
+    NDJSON's spec.  Remote reads: RFC 9110 ranges (the footer by a
+    suffix range), S3's one range a GET, ETag and If-Match, globs by
+    their literal prefix, hive `key=value` partitions.  Delta Lake's
+    protocol and Iceberg's spec (Avro manifests, the REST catalog) for
+    later.  Crates: `parquet` (Apache-2.0) is heavy (arrow, a major
+    version a month, ZSTD in C by default); `ruzstd` (MIT, pure Rust)
+    decodes ZSTD at 1.4–3.5× C's time.
+  - *Modern and AI* — DuckDB's `FROM 'file.parquet'`, globs,
+    `union_by_name`, a `filename` column, ATTACH of a whole database,
+    secrets scoped by URL prefix; ClickHouse's `s3()`/`url()`, named
+    collections, `user_files_path` and host allow lists checked on
+    redirects; Hugging Face datasets read as Parquet (`hf://`,
+    revisions pinned); Steampipe's required and optional key columns
+    for APIs; ADBC and Arrow Flight SQL (Arrow batches, endpoints read
+    in parallel); Substrait (before 1.0, DuckDB's extension no longer
+    developed: not the push-down language); vector top-k as a
+    push-down (pgvector; Lance, arXiv 2504.15247); MCP resources;
+    MotherDuck's hybrid plans (CIDR 2024); PostgreSQL's logical
+    replication as a live copy (Materialize, ClickHouse's
+    MaterializedPostgreSQL, DBLog arXiv 2010.12597) with a freshness
+    contract (Materialize's real-time recency).
+
+**Decisions.**
+  - *One contract for every source*, a capability-and-bid shape:
+    the planner offers a scan (columns, conjuncts, an order, a limit,
+    an aggregation, a join of the same server) and the connector
+    answers per conjunct exact / inexact (checked again here) /
+    unsupported, whether the limit or top-n is guaranteed, and an
+    estimate (rows, startup and per-row cost); it splits a scan for
+    parallel reads and states its version token.  Nothing runs at
+    plan time beyond metadata.  A foreign table is a catalog table
+    whose storage is a connector, so privileges, row-level security,
+    pruning, the vectorized scan and ANALYZE apply as to any table.
+  - *Correct before fast:* a connector ships an operator or a
+    function only where its semantic profile marks it the same on both
+    sides; volatile functions never, now() and the like as literals;
+    the remote session pinned.  Equality on text ships, ranges and
+    order on text only under a binary collation on both sides.
+  - *Consistent:* one remote snapshot per local transaction for a
+    transactional source, shared by its parallel readers; files
+    pinned by their ETag or modification time for the transaction.
+    No atomicity across sources (stated in DOCS).
+  - *Safe by default:* reading files and URLs from SQL is off until an
+    administrator lists roots and URL prefixes (`external_roots`,
+    `external_urls`, beside `model_urls`); redirects and resolved
+    addresses checked again, private addresses refused unless listed;
+    credentials only as secrets (scoped by URL prefix) or user
+    mappings naming secrets — never in a statement's text or the logs.
+    Every remote call bounded by a timeout and cancellable.
+  - *Dependencies:* the core stays without them.  The readers and
+    connectors are modules: `modules/files` (CSV, NDJSON, Parquet;
+    its own Thrift, Snappy, LZ4 and inflate decoders; ZSTD by `ruzstd`,
+    MIT, measured, replaced if it is the bottleneck), `modules/pg-fdw`
+    (its own PostgreSQL client on the crypto crate's SCRAM and the tls
+    module), the nucleus connector on `nucleus-client`.
+
+**Steps.**
+  - **X1 — the contract and the catalog.**  The `Connector` trait
+    (capabilities, the bid per conjunct, limit/top-n/aggregate/join
+    offers, estimates, splits, a version token, scans as batches);
+    `CREATE SERVER name TYPE kind OPTIONS (…)`, `CREATE USER MAPPING
+    FOR role SERVER s OPTIONS (secret …)`, `CREATE FOREIGN TABLE …
+    SERVER s OPTIONS (…)`, `IMPORT FOREIGN SCHEMA`, `ATTACH … AS name`
+    (a remote catalog read lazily), their DROP and ALTER; `USAGE` on a
+    server; the plan's scan of a foreign table, with EXPLAIN showing
+    what was pushed and the remote request.
+  - **X2 — access and secrets.**  `external_roots` and
+    `external_urls`; the checks on redirects and addresses; secrets
+    scoped by a URL prefix (the longest prefix wins); timeouts and
+    cancellation; the audit log naming the sources read.
+  - **X3 — byte sources.**  Local files, HTTP(S) and S3 read by
+    ranges and streamed (the http and s3 modules extended), `hf://`
+    paths; globs and hive partitions (pruned by the filters before a
+    file is opened); a cache of footers and statistics keyed by the
+    source's version token.
+  - **X4 — CSV and NDJSON.**  A string in FROM as a table
+    (`FROM 'data/*.csv'`), `read_csv`/`read_ndjson` with options; the
+    sniffer (dialect, header, types by elimination); `union_by_name`,
+    a `filename` column; splits for parallel reads.
+  - **X5 — Parquet.**  The reader into nucleus's batches: the footer,
+    pages v1 and v2, the encodings and codecs above, logical types with
+    INT96 and decimals, nested values (as nucleus arrays and JSON);
+    projection, row-group statistics, the page index and Bloom filters
+    as push-down; tested against parquet-testing's files and files
+    written by pyarrow, DuckDB and Polars.
+  - **X6 — PostgreSQL.**  The connector: its client (SCRAM, TLS,
+    the extended protocol, COPY out), the semantic profile and pinned
+    session, a snapshot per local transaction shared by parallel
+    readers (ctid ranges), filters, projection, top-n, aggregates and
+    joins of one server pushed as SQL; ANALYZE by sampling, a remote
+    estimate on request; IMPORT FOREIGN SCHEMA; batched INSERT, UPDATE
+    and DELETE sent whole where they ship.
+  - **X7 — another nucleus.**  The connector on `nucleus-client`:
+    plans' fragments sent as §M22 encodes them (no translation),
+    ATTACH of a remote database (`ncp://`), its snapshot per local
+    transaction.
+  - **X8 — the optimizer.**  Costs per source (startup, per row,
+    corrected from what scans measured); bind joins (the outer keys
+    sent in batches, a range or a Bloom filter past a threshold);
+    dynamic filters from a join's build side into foreign scans;
+    partial aggregates below joins.
+  - **X9 — vectors across sources.**  `ORDER BY distance LIMIT k`
+    offered to a source that can (pgvector), the local and remote
+    rankings fused (RRF) by `IndexMethod::rank`.
+  - **X10 — HTTP JSON APIs.**  `http_json(url, …)`: items by a JSON
+    path, pagination (Link header, a cursor, offsets), required and
+    optional key columns bound from the filters (an error naming the
+    missing ones).
+  - **X11 — for agents.**  The MCP endpoint lists servers, attached
+    databases and foreign tables as resources with their schemas.
+  - **X12 — closing.**  DOCS, measurements (Parquet and CSV scans
+    against DuckDB's; a PostgreSQL table read and a pushed-down join
+    against postgres_fdw's), the similarity scan, credits.
+
+**Later (§M24.5, recorded, not in this milestone).**  PostgreSQL's
+logical replication as a live local copy with a freshness contract;
+Delta Lake, then Iceberg through its REST catalog; materialized
+acceleration chosen by the planner (reflections); a foreign table's
+vector index kept by embedding its rows on read; an ADBC client module
+and an Arrow Flight SQL front end; plans split between an embedded
+nucleus and a server (MotherDuck's hybrid plans); Airbyte/Singer
+sources; MCP tools as table functions; data movement to a source;
+symmetric hash joins for slow sources; Substrait once it settles.
 
 ### §M25 — Multi-region ⏸
 
