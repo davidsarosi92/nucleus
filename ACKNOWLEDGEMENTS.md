@@ -239,6 +239,7 @@ checked against.
 - **PgBouncer's `server_reset_query` and PostgreSQL's `DISCARD ALL` (their documentation)** — a session handed to the next client only as a login leaves it; nucleus logs the next request in on it again with every check. Written fresh in `Session::reuse` and `nucleus_server::session_for_reusing`. gh #28.
 - **Neon's proxy and Supavisor (their documentation)** — a password's check over a protocol that logs in often, cached rather than derived again. Written fresh in `nucleus_crypto::ScramVerifier::matches` (the verifier's keys and an HMAC of the password, never the password). §M16.6b G1.
 - **PostgreSQL's protocol v3 and catalogs** — an optional compatibility module only. §M12; D13/D14.
+- **PostgreSQL's protocol documentation ("Message Flow", "Message Formats", "SASL Authentication", "Error and Notice Message Fields") and `COPY`'s text format; postgres_fdw's documentation (a remote session pinned to fixed settings; snapshots exported for consistent parallel reads, `pg_export_snapshot`)** — the client side of protocol v3: startup, `SSLRequest`, MD5 and SCRAM logins, the extended protocol with a portal's row limit and `Flush`, `CopyOut`, `CancelRequest`. Written fresh in `nucleus-pg-fdw` (`client`), against a real PostgreSQL in its tests; no client library's source read. §M24.
 - **libpq 14's pipeline mode; Redis's reply gathering** — pipelining. §M14.20 W8.
 - **Oracle prefetch / JDBC fetch size** — rows read ahead while the client fetches. §M14.20 W8.
 - **PGlite** — the embedded engine behind its own protocol. §M14.23.

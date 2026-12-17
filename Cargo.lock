@@ -1047,6 +1047,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nucleus-pg-fdw"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "nucleus-client",
+ "nucleus-crypto",
+ "nucleus-sql",
+ "nucleus-tls",
+ "rcgen",
+]
+
+[[package]]
 name = "nucleus-pkcs11"
 version = "0.1.0"
 dependencies = [

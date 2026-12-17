@@ -1,0 +1,38 @@
+[package]
+name = "nucleus-pg-fdw"
+description = "Federation with PostgreSQL for nucleus: a client of PostgreSQL's frontend/backend protocol v3, and its text values read as nucleus's"
+version = "0.1.0"
+edition.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+
+# The extension API this module is written for (nucleus_sql::ext::API_VERSION;
+# PLAN.md §M28 D1, docs/compatibility.md).
+[package.metadata.nucleus]
+extension-api = 1
+
+# A module depends on nucleus's public API crates only, by version (the
+# path is for building inside the repository; a published copy drops it).
+[dependencies]
+nucleus-sql = { version = "0.1.0", path = "../../crates/sql" }
+# SCRAM-SHA-256 and MD5.
+nucleus-crypto = { version = "0.1.0", path = "../../crates/crypto" }
+# The `Tls` trait only: TLS itself is a module's (`nucleus-tls`), so this
+# crate carries no TLS library.
+nucleus-client = { version = "0.1.0", path = "../../crates/client" }
+# SCRAM's client nonce.
+getrandom = "0.4.3"
+
+[dev-dependencies]
+# TLS against a real PostgreSQL in the tests.
+nucleus-tls = { version = "0.1.0", path = "../tls" }
+rcgen = "0.13"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
