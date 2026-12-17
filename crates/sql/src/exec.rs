@@ -471,6 +471,7 @@ fn build_node<'a>(
             pushed,
             filter,
             limit,
+            order,
             ..
         } => {
             // Only the columns the plan reads (`prune`), and those the
@@ -482,7 +483,10 @@ fn build_node<'a>(
                     let mut cs: Vec<usize> = wanted
                         .iter()
                         .enumerate()
-                        .filter(|(i, w)| **w || pushed.iter().any(|c| c.column() == *i))
+                        .filter(|(i, w)| {
+                            **w || pushed.iter().any(|c| c.column() == *i)
+                                || order.iter().any(|o| o.column() == *i)
+                        })
                         .map(|(i, _)| i)
                         .collect();
                     cs.dedup();
@@ -492,6 +496,11 @@ fn build_node<'a>(
                 columns,
                 conjuncts: pushed.clone(),
                 limit: *limit,
+                order: if limit.is_some() {
+                    order.clone()
+                } else {
+                    Vec::new()
+                },
             };
             let rows = source.scan(&CallContext::new(ctx.txn, ctx.registry), &request)?;
             let rows = rows.map(|r| {

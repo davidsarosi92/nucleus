@@ -217,6 +217,63 @@ pub enum Support {
     No,
 }
 
+/// What an ordering sorts on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OrderKey {
+    /// A column's value.
+    Column(usize),
+    /// A column's distance to a constant, by a distance operator
+    /// (`<->`, `<=>`, `<#>`, `<+>`: pgvector's and nucleus's alike).
+    Distance {
+        /// The column.
+        column: usize,
+        /// The operator.
+        op: String,
+        /// The constant.
+        to: Value,
+    },
+}
+
+/// One key of an ordering offered to a connector (`ORDER BY … LIMIT n`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Order {
+    /// What it sorts on.
+    pub key: OrderKey,
+    /// Descending.
+    pub desc: bool,
+    /// `NULL`s first.
+    pub nulls_first: bool,
+}
+
+impl Order {
+    /// Its column.
+    pub fn column(&self) -> usize {
+        match &self.key {
+            OrderKey::Column(c) | OrderKey::Distance { column: c, .. } => *c,
+        }
+    }
+
+    /// As EXPLAIN shows it.
+    pub fn show(&self, names: &[String]) -> String {
+        let n = |c: &usize| names.get(*c).cloned().unwrap_or_else(|| format!("#{c}"));
+        let mut s = match &self.key {
+            OrderKey::Column(c) => n(c),
+            OrderKey::Distance { column, op, to } => format!("{} {op} {}", n(column), to.render()),
+        };
+        if self.desc {
+            s.push_str(" DESC");
+        }
+        if self.nulls_first != self.desc {
+            s.push_str(if self.nulls_first {
+                " NULLS FIRST"
+            } else {
+                " NULLS LAST"
+            });
+        }
+        s
+    }
+}
+
 /// What a read asks of a connector.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Request {
@@ -228,6 +285,9 @@ pub struct Request {
     pub conjuncts: Vec<Conjunct>,
     /// The most rows wanted (sent only when every condition was exact).
     pub limit: Option<u64>,
+    /// The order wanted, with `limit` (a top-n the connector took: the
+    /// first `limit` rows by it, in it).  Empty: any order.
+    pub order: Vec<Order>,
 }
 
 impl Request {
@@ -328,6 +388,15 @@ pub trait Connector: Send + Sync {
     fn bid(&self, options: &Options, columns: &[SourceColumn], conjunct: &Conjunct) -> Support {
         let _ = (options, columns, conjunct);
         Support::No
+    }
+
+    /// Whether it returns the first rows by `order` when asked with a
+    /// limit (`ORDER BY … LIMIT n` sent: a top-n), from the options alone.
+    /// It must order as nucleus does — text by its bytes, `NULL`s where
+    /// asked — or decline.  Default: no.
+    fn sorts(&self, options: &Options, columns: &[SourceColumn], order: &[Order]) -> bool {
+        let _ = (options, columns, order);
+        false
     }
 
     /// Roughly how many rows the source has, from the options alone.
@@ -1382,6 +1451,11 @@ impl Source {
             .iter()
             .map(|cj| c.bid(&o, &self.columns, cj))
             .collect()
+    }
+
+    /// Whether its connector takes a top-n by `order` (no I/O).
+    pub fn sorts(&self, order: &[Order]) -> bool {
+        connector(&self.wrapper).is_ok_and(|c| c.sorts(&self.plan_options(), &self.columns, order))
     }
 
     /// Roughly how many rows it has.

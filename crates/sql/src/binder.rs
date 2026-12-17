@@ -1058,6 +1058,7 @@ impl<'a> Binder<'a> {
                 pushed: Vec::new(),
                 filter: None,
                 limit: None,
+                order: Vec::new(),
                 estimate: None,
             },
             scope,

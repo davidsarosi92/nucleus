@@ -83,6 +83,9 @@ impl Connector for Memory {
             Conjunct::Like { .. } => Support::No,
         }
     }
+    fn sorts(&self, o: &Options, _: &[SourceColumn], order: &[Order]) -> bool {
+        o.get("sorts").is_some() && order.iter().all(|k| matches!(k.key, OrderKey::Column(_)))
+    }
     fn estimate(&self, o: &Options) -> Option<f64> {
         o.get("rows").map(|r| r.split(';').count() as f64)
     }
@@ -140,9 +143,55 @@ impl Connector for Memory {
             if all {
                 out.push(row);
             }
-            if req.limit.is_some_and(|l| out.len() as u64 >= l) {
+            if req.order.is_empty() && req.limit.is_some_and(|l| out.len() as u64 >= l) {
                 break;
             }
+        }
+        if !req.order.is_empty() {
+            // A top-n: by the keys (whole numbers and text), the first
+            // `limit`.
+            let key = |r: &Row, o: &Order| -> (bool, i64, String) {
+                let v = r[o.column()]
+                    .clone()
+                    .cast(cols[o.column()].ty)
+                    .unwrap_or(Value::Null);
+                match v {
+                    Value::Null => (true, 0, String::new()),
+                    Value::Int(n) => (false, n, String::new()),
+                    v => (false, 0, v.render()),
+                }
+            };
+            out.sort_by(|a, b| {
+                for o in &req.order {
+                    let (ka, kb) = (key(a, o), key(b, o));
+                    let ord = match (ka.0, kb.0) {
+                        (true, true) => std::cmp::Ordering::Equal,
+                        (true, false) => {
+                            if o.nulls_first {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Greater
+                            }
+                        }
+                        (false, true) => {
+                            if o.nulls_first {
+                                std::cmp::Ordering::Greater
+                            } else {
+                                std::cmp::Ordering::Less
+                            }
+                        }
+                        _ => {
+                            let c = (ka.1, ka.2).cmp(&(kb.1, kb.2));
+                            if o.desc { c.reverse() } else { c }
+                        }
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            out.truncate(req.limit.unwrap_or(u64::MAX) as usize);
         }
         Ok(Box::new(out.into_iter().map(Ok)))
     }
@@ -428,19 +477,35 @@ fn the_catalog_objects_are_made_altered_and_dropped() {
     assert_eq!(requests[0].1.as_deref(), Some("hunter2"));
     // The catalog's views (what MCP lists); a mapping's secret by name.
     assert_eq!(
-        rows(&mut s, "SELECT name, wrapper, server, columns FROM nc_catalog.foreign_tables"),
+        rows(
+            &mut s,
+            "SELECT name, wrapper, server, columns FROM nc_catalog.foreign_tables"
+        ),
         vec![vec!["fruit", "memory", "mem", "3"]]
     );
     assert_eq!(
-        rows(&mut s, "SELECT name, type FROM nc_catalog.foreign_columns WHERE table_name = 'fruit' ORDER BY position"),
-        vec![vec!["id", "bigint"], vec!["name", "text"], vec!["d", "date"]]
+        rows(
+            &mut s,
+            "SELECT name, type FROM nc_catalog.foreign_columns WHERE table_name = 'fruit' ORDER BY position"
+        ),
+        vec![
+            vec!["id", "bigint"],
+            vec!["name", "text"],
+            vec!["d", "date"]
+        ]
     );
     assert_eq!(
-        rows(&mut s, "SELECT server, role, options FROM nc_catalog.user_mappings"),
+        rows(
+            &mut s,
+            "SELECT server, role, options FROM nc_catalog.user_mappings"
+        ),
         vec![vec!["mem", "public", "{user=reader,secret=pw}"]]
     );
     assert_eq!(
-        rows(&mut s, "SELECT name, wrapper FROM nc_catalog.foreign_servers"),
+        rows(
+            &mut s,
+            "SELECT name, wrapper FROM nc_catalog.foreign_servers"
+        ),
         vec![vec!["mem", "memory"]]
     );
     // A name taken by a table.
@@ -562,4 +627,45 @@ fn what_a_role_may_read() {
     s.execute("RESET ROLE").unwrap();
     // What alice owns keeps her.
     assert_eq!(err(&mut s, "DROP ROLE alice").code, "2BP01");
+}
+
+#[test]
+fn a_top_n_is_sent_when_the_connector_sorts() {
+    let mut s = session();
+    s.execute(&format!(
+        "CREATE SERVER sorted FOREIGN DATA WRAPPER memory OPTIONS (columns 'id int, name text, d date', rows '{ROWS}', sorts 'yes')"
+    ))
+    .unwrap();
+    s.execute("CREATE FOREIGN TABLE ranked SERVER sorted")
+        .unwrap();
+    setup(&mut s);
+    let q = "SELECT id, name FROM ranked ORDER BY name DESC NULLS LAST LIMIT 2 OFFSET 1";
+    let p = plan(&mut s, q);
+    assert!(
+        p.contains("Order Sent: name DESC NULLS LAST Limit Sent: 3"),
+        "{p}"
+    );
+    let requests = sent(|| {
+        let mut want = rows(
+            &mut s,
+            "SELECT id, name FROM fruit ORDER BY name DESC NULLS LAST LIMIT 2 OFFSET 1",
+        );
+        assert_eq!(rows(&mut s, q), std::mem::take(&mut want));
+    });
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].0.limit, Some(3));
+    assert_eq!(requests[1].0.order.len(), 1);
+    // The connector that does not sort: everything read, sorted here.
+    assert!(requests[0].0.order.is_empty() && requests[0].0.limit.is_none());
+    // An expression it is not offered; a filter kept here: no top-n.
+    let p = plan(&mut s, "SELECT id FROM ranked ORDER BY id + 1 LIMIT 2");
+    assert!(!p.contains("Order Sent"), "{p}");
+    let p = plan(
+        &mut s,
+        "SELECT id FROM ranked WHERE id > 1 ORDER BY id LIMIT 2",
+    );
+    assert!(!p.contains("Order Sent"), "{p}");
+    // Two keys, by position.
+    let p = plan(&mut s, "SELECT name, id FROM ranked ORDER BY 2, 1 LIMIT 2");
+    assert!(p.contains("Order Sent: id, name Limit Sent: 2"), "{p}");
 }

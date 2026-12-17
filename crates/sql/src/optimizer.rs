@@ -1502,6 +1502,7 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
             pushed: mut sent,
             filter,
             limit,
+            order,
             estimate,
         } => {
             if let Some(f) = filter {
@@ -1545,6 +1546,7 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
                 pushed: sent,
                 filter: conjunction(kept),
                 limit,
+                order,
                 estimate,
             }
         }
@@ -1582,12 +1584,85 @@ fn foreign_limits(plan: Plan) -> Plan {
         } = target
         {
             *slot = Some(slot.map_or(l + o, |s| s.min(l + o)));
+        } else if let Plan::Sort { input, keys } = target {
+            // A top-n: the order offered to the connector; the rows it
+            // returns are sorted here again (k of them: cheap), so its
+            // ties may fall either way.
+            foreign_top_n(input, keys, l + o);
         }
     }
     Plan::Limit {
         input,
         limit: Some(limit),
         offset,
+    }
+}
+
+/// Sends `ORDER BY keys LIMIT n` to the foreign scan under `input` (a
+/// projection between them looked through) when its connector takes it.
+fn foreign_top_n(input: &mut Plan, keys: &[crate::plan::SortKey], n: u64) {
+    use crate::foreign::{Order, OrderKey};
+    let (exprs, scan) = match input {
+        Plan::Project { input, exprs } => (Some(&*exprs), &mut **input),
+        p => (None, p),
+    };
+    let Plan::Foreign {
+        source,
+        filter: None,
+        limit,
+        order,
+        ..
+    } = scan
+    else {
+        return;
+    };
+    if !order.is_empty() {
+        return;
+    }
+    let resolve = |e: &Expr| -> Option<Expr> {
+        match (e, exprs) {
+            (Expr::Column(i), Some(es)) => es.get(*i).cloned(),
+            (e, None) => Some(e.clone()),
+            _ => None,
+        }
+    };
+    let mut wanted = Vec::with_capacity(keys.len());
+    for k in keys {
+        let Some(e) = resolve(&k.expr) else { return };
+        let key = match e {
+            Expr::Column(c) => OrderKey::Column(c),
+            Expr::Call(f, args) if args.len() == 2 => {
+                let name = f.name();
+                let Some(op) = ["<->", "<=>", "<#>", "<+>"]
+                    .into_iter()
+                    .find(|op| name.starts_with(op))
+                else {
+                    return;
+                };
+                match (&args[0], &args[1]) {
+                    (Expr::Column(c), Expr::Literal(v)) | (Expr::Literal(v), Expr::Column(c))
+                        if !v.is_null() =>
+                    {
+                        OrderKey::Distance {
+                            column: *c,
+                            op: op.to_string(),
+                            to: v.clone(),
+                        }
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        wanted.push(Order {
+            key,
+            desc: k.desc,
+            nulls_first: k.nulls_first,
+        });
+    }
+    if source.sorts(&wanted) {
+        *limit = Some(limit.map_or(n, |s| s.min(n)));
+        *order = wanted;
     }
 }
 

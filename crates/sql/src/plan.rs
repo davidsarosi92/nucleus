@@ -200,6 +200,8 @@ pub enum Plan {
         /// The most rows asked for (only when every condition was sent
         /// exact).
         limit: Option<u64>,
+        /// The order the limit's rows are the first of (a top-n sent).
+        order: Vec<crate::foreign::Order>,
         /// Estimated rows.
         estimate: Option<f64>,
     },
@@ -1284,6 +1286,7 @@ impl Plan {
                 pushed,
                 filter,
                 limit,
+                order,
                 ..
             } => {
                 let mut s = format!("Foreign Scan on {} using {}", source.name, source.wrapper);
@@ -1296,6 +1299,17 @@ impl Plan {
                             .map(|c| c.show(&names))
                             .collect::<Vec<_>>()
                             .join(" AND ")
+                    ));
+                }
+                if !order.is_empty() {
+                    let names = source.names();
+                    s.push_str(&format!(
+                        " Order Sent: {}",
+                        order
+                            .iter()
+                            .map(|o| o.show(&names))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
                 if let Some(l) = limit {

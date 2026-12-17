@@ -17,7 +17,9 @@
   `REPEATABLE READ READ ONLY` transaction a read, rows by a cursor,
   conjuncts and limits sent where PostgreSQL decides them as nucleus
   does (text ranges under `COLLATE "C"`), `IMPORT FOREIGN SCHEMA`, the
-  address check for roles other than an administrator.
+  address check for roles other than an administrator; top-n
+  (`ORDER BY … LIMIT`) sent, pgvector's distances among the keys, its
+  `vector` columns read as nucleus's.
 - PostgreSQL's text values read as nucleus's by type OID (`convert`),
   through nucleus-sql's own input functions; identifier and literal
   quoting (`quote`).

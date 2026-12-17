@@ -40,10 +40,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nucleus_sql::ext::foreign::{
-    Conjunct, Connector, Context, Location, Op, Options, RemoteTable, Request, Rows, SourceColumn,
-    Support,
+    Conjunct, Connector, Context, Location, Op, Options, Order, OrderKey, RemoteTable, Request,
+    Rows, SourceColumn, Support,
 };
-use nucleus_sql::ext::{DataType, Error, Result, Value};
+use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 
 use crate::client::{Client, Config, Isolation, SslMode, Tls};
 use crate::convert::{RowConverter, data_type};
@@ -266,10 +266,60 @@ fn deparse(c: &Conjunct, cols: &[SourceColumn]) -> Option<String> {
     })
 }
 
+/// Whether `t` is nucleus's `vector` (pgvector's `vector` read as it).
+fn is_vector(t: DataType) -> bool {
+    matches!(t, DataType::Ext(e) if e.name() == "vector")
+}
+
+/// A remote column's type: by its OID, pgvector's `vector` (an
+/// extension's, of no fixed OID) by its name.
+fn remote_type(oid: Option<&str>, name: Option<&str>) -> DataType {
+    if name == Some("vector")
+        && let Some(v) = TypeRef::named("vector")
+    {
+        return DataType::Ext(v);
+    }
+    data_type(oid.and_then(|s| s.parse().ok()).unwrap_or(25))
+}
+
+/// An ordering key as SQL (`ORDER BY`), when PostgreSQL orders as
+/// nucleus does: a column of a shared type (text by its bytes), or a
+/// pgvector distance to a constant.
+fn deparse_order(o: &Order, cols: &[SourceColumn]) -> Option<String> {
+    let col = cols.get(o.column())?;
+    let name = quote_ident(&col.name);
+    let mut s = match &o.key {
+        OrderKey::Column(_) => {
+            sql_type(col.ty)?;
+            if col.ty == DataType::Text {
+                format!("{name} COLLATE \"C\"")
+            } else {
+                name
+            }
+        }
+        OrderKey::Distance { op, to, .. } => {
+            if !is_vector(col.ty) || !["<->", "<=>", "<#>", "<+>"].contains(&op.as_str()) {
+                return None;
+            }
+            if !matches!(to, Value::Ext(t, _) if t.name() == "vector") {
+                return None;
+            }
+            format!("({name} {op} {}::vector)", quote_literal(&to.render()))
+        }
+    };
+    s.push_str(if o.desc { " DESC" } else { " ASC" });
+    s.push_str(if o.nulls_first {
+        " NULLS FIRST"
+    } else {
+        " NULLS LAST"
+    });
+    Some(s)
+}
+
 /// The columns of a remote table, by its catalog.
 fn remote_columns(client: &mut Client, table: &str) -> Result<Vec<SourceColumn>> {
     let r = client.query(
-        "SELECT a.attname, a.atttypid::int8, a.attnotnull \
+        "SELECT a.attname, a.atttypid::int8, a.attnotnull, pg_catalog.format_type(a.atttypid, NULL) \
          FROM pg_catalog.pg_attribute a \
          WHERE a.attrelid = $1::pg_catalog.regclass AND a.attnum > 0 AND NOT a.attisdropped \
          ORDER BY a.attnum",
@@ -279,7 +329,7 @@ fn remote_columns(client: &mut Client, table: &str) -> Result<Vec<SourceColumn>>
         .iter()
         .map(|row| SourceColumn {
             name: row[0].clone().unwrap_or_default(),
-            ty: data_type(row[1].as_deref().and_then(|s| s.parse().ok()).unwrap_or(25)),
+            ty: remote_type(row[1].as_deref(), row[3].as_deref()),
             nullable: row[2].as_deref() != Some("t"),
         })
         .collect())
@@ -288,6 +338,10 @@ fn remote_columns(client: &mut Client, table: &str) -> Result<Vec<SourceColumn>>
 impl Connector for Postgres {
     fn name(&self) -> &str {
         "postgres"
+    }
+
+    fn sorts(&self, _: &Options, cols: &[SourceColumn], order: &[Order]) -> bool {
+        order.iter().all(|o| deparse_order(o, cols).is_some())
     }
 
     fn check(&self, o: &Options) -> Result<()> {
@@ -323,7 +377,8 @@ impl Connector for Postgres {
     fn tables(&self, cx: &Context, o: &Options, schema: &str) -> Result<Vec<RemoteTable>> {
         let mut client = connect(self, cx, o)?;
         let r = client.query(
-            "SELECT c.relname, a.attname, a.atttypid::int8, a.attnotnull \
+            "SELECT c.relname, a.attname, a.atttypid::int8, a.attnotnull, \
+                    pg_catalog.format_type(a.atttypid, NULL) \
              FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
@@ -348,7 +403,7 @@ impl Connector for Postgres {
             }
             out.last_mut().expect("pushed").columns.push(SourceColumn {
                 name: row[1].clone().unwrap_or_default(),
-                ty: data_type(row[2].as_deref().and_then(|s| s.parse().ok()).unwrap_or(25)),
+                ty: remote_type(row[2].as_deref(), row[4].as_deref()),
                 nullable: row[3].as_deref() != Some("t"),
             });
         }
@@ -387,6 +442,19 @@ impl Connector for Postgres {
         if !conds.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&conds.join(" AND "));
+        }
+        if !req.order.is_empty() {
+            let keys: Vec<String> = req
+                .order
+                .iter()
+                .map(|o| {
+                    deparse_order(o, cols).ok_or_else(|| {
+                        Error::internal(format!("an order sent that cannot be written: {o:?}"))
+                    })
+                })
+                .collect::<Result<_>>()?;
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&keys.join(", "));
         }
         if let Some(l) = req.limit {
             sql.push_str(&format!(" LIMIT {l}"));

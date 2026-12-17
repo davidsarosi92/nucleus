@@ -11358,6 +11358,19 @@ its column's is cast (`22P02` when it does not cast).  `EXPLAIN`:
 Foreign Scan on fruit using memory Sent: id = 2 AND d > 2026-01-15 Filter: …
 ```
 
+A top-n — `ORDER BY keys LIMIT n [OFFSET m]` over a foreign table whose
+conditions were all sent exact, each key a column or a column's distance
+to a constant (`embedding <-> '[…]'`: `<->`, `<=>`, `<#>`, `<+>`) — is
+offered too (`Connector::sorts`, no I/O): a connector that takes it
+returns the first `n + m` rows by that order, and they are sorted here
+again (k rows; ties fall either way).  `EXPLAIN` shows `Order Sent: …
+Limit Sent: n`.  The `postgres` connector takes columns of the shared
+types (text under `COLLATE "C"`, `NULLS FIRST`/`LAST` written out) and
+pgvector's distances on a `vector` column — the nearest rows found where
+pgvector's index is, `k` of them sent back.  Rankings of several sources
+fuse in SQL: each source's top-k numbered by `row_number()`, `UNION
+ALL`, then `sum(1.0 / (60 + rank))` by key (reciprocal rank fusion).
+
 **Files** (`modules/files`, `connect`).  A location is a path
 (`file://` too), an `https://` URL (ranged reads; the ETag of its first
 answer held, so a file that changes mid-read is an error, not a mix) or
@@ -11396,7 +11409,8 @@ of a type both read alike (booleans, numbers, text, dates and times,
 intervals) against a typed literal — `=`, `<>`, `IN` and `IS NULL` as
 written, ranges and `[I]LIKE` on text under `COLLATE "C"` (nucleus
 orders text by its bytes; a remote column has its own collation) — and
-a `LIMIT` when everything was sent.  The address is
+a `LIMIT` when everything was sent, with its order (a top-n, above).
+pgvector's `vector` columns are read as nucleus's `vector`.  The address is
 `postgres://host:port/dbname` to `external_urls`.
 
 **What may be read.**  `external_roots` (directories) and

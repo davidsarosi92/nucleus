@@ -1178,6 +1178,34 @@ fn connector(pg: &Pg) {
         ),
         vec![vec!["2"]]
     );
+    // A top-n sent: ORDER BY … LIMIT there, sorted here again.
+    let q = "SELECT id FROM orders WHERE id <= 100 ORDER BY customer DESC, id LIMIT 3";
+    let plan: String = rows(&mut s, &format!("EXPLAIN {q}")).concat().join("\n");
+    assert!(plan.contains("Order Sent: customer DESC, id Limit Sent: 3"), "{plan}");
+    assert_eq!(rows(&mut s, q), vec![vec!["6"], vec!["13"], vec!["20"]]);
+    // pgvector: the nearest rows found there (where its index is).
+    if c.simple_query("CREATE EXTENSION IF NOT EXISTS vector").is_ok() {
+        c.simple_query(
+            "CREATE TABLE shop.items (id int8 PRIMARY KEY, embedding vector(3));
+             INSERT INTO shop.items SELECT g, ARRAY[g % 10, g % 7, g % 3]::real[]::vector FROM generate_series(1, 500) g;
+             GRANT SELECT ON shop.items TO u_scram;",
+        )
+        .unwrap();
+        s.execute("IMPORT FOREIGN SCHEMA shop LIMIT TO (items) FROM SERVER shop INTO public")
+            .unwrap();
+        let q = "SELECT id, embedding <-> '[3,3,1]' AS d FROM items ORDER BY embedding <-> '[3,3,1]', id LIMIT 4";
+        let plan: String = rows(&mut s, &format!("EXPLAIN {q}")).concat().join("\n");
+        assert!(plan.contains("Order Sent: embedding <-> [3,3,1], id Limit Sent: 4"), "{plan}");
+        let got = rows(&mut s, q);
+        // The same as a local copy's answer.
+        s.execute("CREATE TABLE items_here AS SELECT * FROM items").unwrap();
+        let want = rows(&mut s, &q.replace("FROM items", "FROM items_here"));
+        assert_eq!(got, want);
+        assert_eq!(got[0][1], "0");
+        eprintln!("pgvector: nearest rows sent and checked");
+    } else {
+        eprintln!("pgvector: not installed, its part skipped");
+    }
     // Joined with a local table.
     s.execute("CREATE TABLE vip (customer text)").unwrap();
     s.execute("INSERT INTO vip VALUES ('c1'), ('c2')").unwrap();
