@@ -1003,6 +1003,7 @@ impl<'a> Binder<'a> {
             let v = match self.constant(v)? {
                 Value::Null => continue,
                 Value::Text(s) => s,
+                Value::Bool(b) => b.to_string(),
                 v => v.to_string(),
             };
             options.push((k.to_ascii_lowercase(), v));

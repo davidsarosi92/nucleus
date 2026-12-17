@@ -13,3 +13,10 @@
   the rest as JSON text; row-group statistics, the page index
   (`read_rows` of only the pages needed) and split-block Bloom filters
   (XXH64) for skipping.
+- Files as foreign tables (`connect`): the `csv`, `ndjson`, `json` and
+  `parquet` connectors over local files, HTTP(S) (ranged reads, the
+  file's ETag held, redirects checked) and S3 (ranges, a prefix listed
+  for a pattern); `*` and `?` patterns; `.gz` and `.zst` files; CSV's
+  dialect and types by a sample; a JSON document's rows at a `path`;
+  every condition filtered at the source (so a `LIMIT` reaches it),
+  Parquet's row groups skipped by statistics and Bloom filters.

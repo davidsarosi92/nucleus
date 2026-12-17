@@ -762,6 +762,7 @@ dependencies = [
  "nucleus-console",
  "nucleus-crypto",
  "nucleus-embeddings",
+ "nucleus-files",
  "nucleus-gcp-kms",
  "nucleus-graphql",
  "nucleus-grpc",
@@ -774,6 +775,7 @@ dependencies = [
  "nucleus-oidc",
  "nucleus-otlp",
  "nucleus-pg-compat",
+ "nucleus-pg-fdw",
  "nucleus-pkcs11",
  "nucleus-platform",
  "nucleus-prometheus",
@@ -884,6 +886,10 @@ dependencies = [
 name = "nucleus-files"
 version = "0.1.0"
 dependencies = [
+ "nucleus-http",
+ "nucleus-kv",
+ "nucleus-platform",
+ "nucleus-s3",
  "nucleus-sql",
  "ruzstd",
 ]

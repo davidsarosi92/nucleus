@@ -12,6 +12,12 @@
   protocols with text parameters, rows fetched in batches from a portal,
   `COPY … TO STDOUT` streamed; transactions, savepoints and exported
   snapshots; cancel requests; every wait bounded.
+- The `postgres` connector (`Postgres`): a PostgreSQL table as a
+  foreign table — postgres_fdw's options, the password as a secret, one
+  `REPEATABLE READ READ ONLY` transaction a read, rows by a cursor,
+  conjuncts and limits sent where PostgreSQL decides them as nucleus
+  does (text ranges under `COLLATE "C"`), `IMPORT FOREIGN SCHEMA`, the
+  address check for roles other than an administrator.
 - PostgreSQL's text values read as nucleus's by type OID (`convert`),
   through nucleus-sql's own input functions; identifier and literal
   quoting (`quote`).

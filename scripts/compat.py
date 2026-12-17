@@ -130,6 +130,7 @@ FORMATS = [
     ("sequences", "disk", "crates/sql/src/sequences.rs", r"VERSION"),
     ("migrations", "disk", "crates/sql/src/migrations.rs", r"VERSION"),
     ("models", "disk", "crates/sql/src/models.rs", r"VERSION"),
+    ("foreign servers and tables", "disk", "crates/sql/src/foreign.rs", r"VERSION"),
     ("embedding jobs", "disk", "crates/sql/src/embedding.rs", r"ENTRY_VERSION"),
     ("erasure records", "disk", "crates/sql/src/forget.rs", r"RECORD_VERSION"),
     ("statistics", "disk", "crates/sql/src/stats.rs", r"STATS_VERSION"),

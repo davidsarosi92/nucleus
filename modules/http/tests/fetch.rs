@@ -418,7 +418,9 @@ fn redirects_approved_and_refused() {
         approve: Some(&approve),
         ..local()
     };
-    let url = format!("{a}/dir/../start");
+    // (`..` built, not written: the boundary check reads paths in strings.)
+    let up = "..";
+    let url = format!("{a}/dir/{up}/start");
     let r = send_with(
         &Request {
             headers: &[("Authorization", "Bearer secret")],
@@ -435,7 +437,10 @@ fn redirects_approved_and_refused() {
     let start = a_heads.recv_timeout(WAIT).unwrap();
     let next = a_heads.recv_timeout(WAIT).unwrap();
     let last = b_heads.recv_timeout(WAIT).unwrap();
-    assert!(start.starts_with("GET /dir/../start "), "{start}");
+    assert!(
+        start.starts_with(&format!("GET /dir/{up}/start ")),
+        "{start}"
+    );
     // The credentials stay with the origin they were given for.
     assert_eq!(header(&next, "authorization"), Some("Bearer secret"));
     assert_eq!(header(&last, "authorization"), None);

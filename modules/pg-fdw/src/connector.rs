@@ -52,13 +52,36 @@ use crate::quote::{quote_ident, quote_literal};
 /// The `postgres` connector.
 pub struct Postgres {
     tls: Option<Arc<dyn Tls>>,
+    unverified: Option<Arc<dyn Tls>>,
 }
 
 impl Postgres {
     /// One that secures connections with `tls` (`nucleus_tls::ClientTls`;
-    /// `None`: `sslmode` `prefer` reads in the clear, `require` fails).
+    /// `None`: `sslmode` `prefer` reads in the clear, `require` fails) —
+    /// the server's certificate checked by it for every `sslmode`.
     pub fn new(tls: Option<Arc<dyn Tls>>) -> Postgres {
-        Postgres { tls }
+        Postgres {
+            unverified: tls.clone(),
+            tls,
+        }
+    }
+
+    /// One whose `sslmode` `verify-full` checks the server's certificate
+    /// with `verified`, and `require` and `prefer` encrypt with
+    /// `unverified` (libpq's meaning of the modes).
+    pub fn with_modes(verified: Arc<dyn Tls>, unverified: Arc<dyn Tls>) -> Postgres {
+        Postgres {
+            tls: Some(verified),
+            unverified: Some(unverified),
+        }
+    }
+
+    fn tls_for(&self, mode: &str) -> Option<Arc<dyn Tls>> {
+        if mode.eq_ignore_ascii_case("verify-full") {
+            self.tls.clone()
+        } else {
+            self.unverified.clone()
+        }
     }
 }
 
@@ -106,7 +129,8 @@ fn remote_table(o: &Options) -> Result<String> {
 }
 
 /// A connection for this read, its session pinned.
-fn connect(tls: &Option<Arc<dyn Tls>>, cx: &Context, o: &Options) -> Result<Client> {
+fn connect(p: &Postgres, cx: &Context, o: &Options) -> Result<Client> {
+    let tls = p.tls_for(o.get("sslmode").unwrap_or("prefer"));
     let host = need(o, "host")?.to_string();
     let port = port(o)?;
     let policy = cx.policy();
@@ -148,7 +172,7 @@ fn connect(tls: &Option<Arc<dyn Tls>>, cx: &Context, o: &Options) -> Result<Clie
         user,
         password: cx.secret().map(|s| s.expose().to_string()),
         sslmode,
-        tls: tls.clone(),
+        tls,
         connect_timeout,
         read_timeout,
         ..Config::default()
@@ -290,14 +314,14 @@ impl Connector for Postgres {
 
     fn columns(&self, cx: &Context, o: &Options) -> Result<Vec<SourceColumn>> {
         let table = remote_table(o)?;
-        let mut client = connect(&self.tls, cx, o)?;
+        let mut client = connect(self, cx, o)?;
         let cols = remote_columns(&mut client, &table)?;
         client.close();
         Ok(cols)
     }
 
     fn tables(&self, cx: &Context, o: &Options, schema: &str) -> Result<Vec<RemoteTable>> {
-        let mut client = connect(&self.tls, cx, o)?;
+        let mut client = connect(self, cx, o)?;
         let r = client.query(
             "SELECT c.relname, a.attname, a.atttypid::int8, a.attnotnull \
              FROM pg_catalog.pg_class c \
@@ -367,7 +391,7 @@ impl Connector for Postgres {
         if let Some(l) = req.limit {
             sql.push_str(&format!(" LIMIT {l}"));
         }
-        let mut client = connect(&self.tls, cx, o)?;
+        let mut client = connect(self, cx, o)?;
         client.begin(Isolation::RepeatableRead, true)?;
         client.execute(&format!("DECLARE nucleus_read NO SCROLL CURSOR FOR {sql}"))?;
         let width = cols.len();

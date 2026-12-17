@@ -50,6 +50,7 @@ refused, naming both, and older ones still read:
 | sequences | disk | 1 | `crates/sql/src/sequences.rs` |
 | migrations | disk | 1 | `crates/sql/src/migrations.rs` |
 | models | disk | 3 | `crates/sql/src/models.rs` |
+| foreign servers and tables | disk | 1 | `crates/sql/src/foreign.rs` |
 | embedding jobs | disk | 1 | `crates/sql/src/embedding.rs` |
 | erasure records | disk | 2 | `crates/sql/src/forget.rs` |
 | statistics | disk | 3 | `crates/sql/src/stats.rs` |
@@ -78,6 +79,7 @@ extension API it is written for.
 | `azure-kv` | 0.1.0 | 1 | yes |
 | `console` | 0.1.0 | 1 | yes |
 | `embeddings` | 0.1.0 | 1 | yes |
+| `files` | 0.1.0 | 1 | yes |
 | `gcp-kms` | 0.1.0 | 1 | yes |
 | `graphql` | 0.1.0 | 1 | yes |
 | `grpc` | 0.1.0 | 1 | yes |
@@ -91,6 +93,7 @@ extension API it is written for.
 | `oidc` | 0.1.0 | 1 | yes |
 | `otlp` | 0.1.0 | 1 | yes |
 | `pg-compat` | 0.1.0 | 1 | yes |
+| `pg-fdw` | 0.1.0 | 1 | yes |
 | `pkcs11` | 0.1.0 | 1 | yes |
 | `prometheus` | 0.1.0 | 1 | yes |
 | `rest` | 0.1.0 | 1 | yes |

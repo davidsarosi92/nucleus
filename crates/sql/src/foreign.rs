@@ -366,16 +366,12 @@ fn connectors() -> &'static RwLock<HashMap<String, Arc<dyn Connector>>> {
     C.get_or_init(Default::default)
 }
 
-/// Registers a connector for the process (`Registry::add_connector`).
+/// Registers a connector for the process (`Registry::add_connector`): a
+/// later one of a name replaces the earlier (each registry an embedding
+/// application builds adds its modules' again).
 pub fn register(c: Arc<dyn Connector>) -> Result<()> {
     let mut m = connectors().write().unwrap_or_else(|e| e.into_inner());
-    let name = c.name().to_ascii_lowercase();
-    if m.contains_key(&name) {
-        return Err(Error::duplicate_object(format!(
-            "foreign data wrapper \"{name}\" is registered already"
-        )));
-    }
-    m.insert(name, c);
+    m.insert(c.name().to_ascii_lowercase(), c);
     Ok(())
 }
 

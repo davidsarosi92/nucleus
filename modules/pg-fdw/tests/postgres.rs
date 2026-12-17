@@ -1098,7 +1098,9 @@ fn connector(pg: &Pg) {
          GRANT SELECT ON ALL TABLES IN SCHEMA shop TO u_scram;",
     )
     .unwrap();
-    nucleus_sql::secrets::set_keyring(Some(Arc::new(nucleus_sql::secrets::StaticKey([3; 32]))));
+    nucleus_sql::ext::secrets::set_keyring(Some(Arc::new(nucleus_sql::ext::secrets::StaticKey(
+        [3; 32],
+    ))));
     let mut r = Registry::builtin();
     r.add_connector(Arc::new(nucleus_pg_fdw::Postgres::new(None)))
         .unwrap();

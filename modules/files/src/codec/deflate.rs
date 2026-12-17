@@ -351,7 +351,17 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 /// gzip data (one or more members) decompressed: exactly `len` bytes.
 pub fn gunzip(input: &[u8], len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(len);
+    gunzip_with(input, len, len)
+}
+
+/// gzip data (one or more members) decompressed, of any length up to
+/// `limit` bytes (a whole `.gz` file; more is an error).
+pub fn gunzip_up_to(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    gunzip_with(input, input.len().saturating_mul(4).min(limit), limit)
+}
+
+fn gunzip_with(input: &[u8], capacity: usize, len: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(capacity);
     let mut i = 0;
     loop {
         let start = out.len();

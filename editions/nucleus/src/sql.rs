@@ -1187,6 +1187,13 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
             .expect("the embeddings module registers");
         r.add(&nucleus_local_models::LocalModels)
             .expect("the local-models module registers");
+        // Federation's connectors (PLAN.md §M24): files, PostgreSQL.
+        nucleus_files::connect::register(&mut r).expect("the files module registers");
+        r.add_connector(std::sync::Arc::new(nucleus_pg_fdw::Postgres::with_modes(
+            std::sync::Arc::new(nucleus_tls::ClientTls::new()),
+            std::sync::Arc::new(nucleus_tls::ClientTls::without_verification()),
+        )))
+        .expect("the pg-fdw module registers");
         r.add_view(std::sync::Arc::new(nucleus_server::replication::View))
             .expect("nc_catalog.replication registers");
         r.add_view(std::sync::Arc::new(nucleus_server::cluster::View))

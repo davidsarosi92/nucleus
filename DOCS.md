@@ -54,6 +54,7 @@
 | `modules/signals` | `nucleus-signals` | stop requests: `SIGTERM`, `SIGINT`, `SIGHUP` (Ctrl-C, Ctrl-Break, a console closing on Windows) handed to the server as a call, through the `ctrlc` crate — the core has no signal handling (§9) | issue #17 |
 | `modules/aws` | `nucleus-aws` | what the AWS modules share: Signature Version 4, credentials, region and endpoint from the AWS SDKs' variables | §M14.18, §M14.30 |
 | `modules/s3` | `nucleus-s3` | Backups in S3-compatible object storage (`s3://bucket/prefix`), AWS Signature Version 4 (§8.30); ranged reads, `HEAD` and ListObjectsV2 pages for file sources | §M14.18, §M24 |
+| `modules/files` | `nucleus-files` | federation's files: a Parquet reader of its own (Thrift, Snappy, LZ4, inflate; ZSTD by `ruzstd`), the `csv`, `ndjson`, `json` and `parquet` connectors over local files, HTTP(S) and S3 (§8.53) | §M24 |
 | `modules/pg-fdw` | `nucleus-pg-fdw` | federation with PostgreSQL: a client of its protocol v3 (TLS through `nucleus-tls`, trust / password / MD5 / SCRAM logins, a pinned session, simple and extended queries, rows in batches from a portal, `COPY … TO STDOUT` streamed, exported snapshots, cancel requests, every wait bounded) and its text values read as nucleus's by type OID (its own README) | §M24 |
 | `modules/pkcs11` | `nucleus-pkcs11` | the keyring's root key in an HSM or any PKCS#11 token (`--root-kms 'pkcs11:token=<t>;object=<k>?module-path=<lib>&pin-source=<file>'`, RFC 7512): data keys encrypted in the token by an AES-256 key with AES-GCM, the purpose as additional authenticated data; through `cryptoki`; tests against SoftHSM2 | §M14.30 |
 | `modules/azure-kv` | `nucleus-azure-kv` | the keyring's root key in Azure Key Vault (`--root-kms azure-kv:<vault>/<key>`): data keys encrypted by the vault's RSA key (RSA-OAEP-256), the purpose bound inside; tokens from a service principal, workload identity or a managed identity; a stand-in Key Vault for tests (`mock`) | §M14.30 |
@@ -11341,6 +11342,47 @@ its column's is cast (`22P02` when it does not cast).  `EXPLAIN`:
 ```
 Foreign Scan on fruit using memory Sent: id = 2 AND d > 2026-01-15 Filter: …
 ```
+
+**Files** (`modules/files`, `connect`).  A location is a path
+(`file://` too), an `https://` URL (ranged reads; the ETag of its first
+answer held, so a file that changes mid-read is an error, not a mix) or
+`s3://bucket/key` (the server's `region`, `endpoint` and
+`access_key_id` options, the secret its secret key).  A `*` or `?` in
+the last part reads every file it matches in name order (an S3 prefix
+listed), with the first file's columns, others' by name.  `.gz` (read
+whole, up to 1 GiB) and `.zst` (streamed) are decompressed.
+
+| Connector | Extensions | Options |
+|---|---|---|
+| `csv` | `csv`, `tsv` | `delimiter` (`,`; `\t` for `.tsv`), `quote`, `escape`, `header` (true), `null` (an unquoted empty field), `skip`, `compression` |
+| `ndjson` | `ndjson`, `jsonl` | `compression` |
+| `json` | `json` | `path` (`data.items`: where the rows are) |
+| `parquet` | `parquet`, `parq` | — |
+
+Types: CSV's by its first 1000 rows (whole numbers without leading
+zeros, numbers, `true`/`false`, dates, timestamps, else text); JSON's by
+its values (nested ones as JSON text); Parquet's by its schema.  Each
+connector checks every condition it is offered on the values it reads,
+so it bids them exact and a `LIMIT` reaches it (`WHERE id = 7 LIMIT 1`
+stops at the first match); Parquet first skips the row groups whose
+statistics or Bloom filters rule a conjunct out, and reads only the
+columns asked.
+
+**PostgreSQL** (`modules/pg-fdw`, `Postgres`).  postgres_fdw's options:
+`host`, `port`, `dbname`, `sslmode` (`verify-full` checks the
+certificate, `require` and `prefer` encrypt), `connect_timeout`,
+`fetch_size` (10000); `user` and `secret`; `schema_name` and
+`table_name` (or `table 'schema.name'`).  `IMPORT FOREIGN SCHEMA` reads
+the remote catalog (tables, views, materialized views, foreign and
+partitioned tables).  Each read is one `REPEATABLE READ READ ONLY`
+transaction, its rows by a cursor; two foreign tables of one server in
+one statement are two snapshots (§M24.5).  Sent: a conjunct on a column
+of a type both read alike (booleans, numbers, text, dates and times,
+intervals) against a typed literal — `=`, `<>`, `IN` and `IS NULL` as
+written, ranges and `[I]LIKE` on text under `COLLATE "C"` (nucleus
+orders text by its bytes; a remote column has its own collation) — and
+a `LIMIT` when everything was sent.  The address is
+`postgres://host:port/dbname` to `external_urls`.
 
 **What may be read.**  `external_roots` (directories) and
 `external_urls` (URL prefixes) are database settings

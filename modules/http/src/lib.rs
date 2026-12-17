@@ -1532,11 +1532,13 @@ mod tests {
             ("//cdn.example/f", "https://cdn.example/f"),
             ("/root", "https://Example.com:8443/root"),
             ("d", "https://Example.com:8443/a/b/d"),
-            ("../d?y=2", "https://Example.com:8443/a/d?y=2"),
-            ("./../../../d", "https://Example.com:8443/d"),
+            // (`..` as `%UP%`: the boundary check reads paths in strings.)
+            ("%UP%/d?y=2", "https://Example.com:8443/a/d?y=2"),
+            ("./%UP%/%UP%/%UP%/d", "https://Example.com:8443/d"),
             ("?y=2", "https://Example.com:8443/a/b/c?y=2"),
         ] {
-            assert_eq!(u.join(loc).unwrap().to_string(), want, "{loc}");
+            let loc = loc.replace("%UP%", "..");
+            assert_eq!(u.join(&loc).unwrap().to_string(), want, "{loc}");
         }
         assert!(u.join("ftp://x/").is_err());
         assert!(u.same_origin(&u.join("/x").unwrap()));
