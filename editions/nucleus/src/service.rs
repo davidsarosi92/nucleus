@@ -1262,11 +1262,15 @@ mod sys {
     pub fn register(l: &Layout, bin: &Path, start: Start) -> Result<(), String> {
         nucleus_service::install(&nucleus_service::Definition {
             name: l.service.clone(),
-            // "Nucleus" in the Services list; a second instance by its name.
+            // Windows takes a display name equal to the service's name,
+            // in any case, as none and shows the name: "Nucleus" for
+            // the service nucleus shows as "nucleus".  So the
+            // Services list says what it is; a second instance by its
+            // name.
             display_name: if l.service == "nucleus" {
-                "Nucleus".to_string()
+                "Nucleus database server".to_string()
             } else {
-                format!("Nucleus ({})", l.service)
+                format!("Nucleus database server ({})", l.service)
             },
             description: format!(
                 "The Nucleus database server; its settings in {}",

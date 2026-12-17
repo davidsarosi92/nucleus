@@ -20,8 +20,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
   top-n sent where the source decides them as nucleus does, a join's
   keys sent to a foreign side; sources as MCP resources.  New modules:
   `nucleus-files`, `nucleus-pg-fdw`, `nucleus-ncp-fdw`.
-- Windows: the installer, Programs and Features and the Services list
-  show Nucleus; a Start menu folder (a command prompt with the programs,
+- Windows: the installer and Programs and Features show Nucleus, the
+  Services list Nucleus database server; a Start menu folder (a command prompt with the programs,
   the uninstaller); the settings dialog laid out on a grid, its paths
   shown filled in (they showed `%ProgramData%`).
 

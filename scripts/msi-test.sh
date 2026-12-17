@@ -86,8 +86,8 @@ menu="$pd/Microsoft/Windows/Start Menu/Programs/Nucleus"
 for f in "Nucleus command prompt.lnk" "Uninstall Nucleus.lnk"; do
   [ -f "$menu/$f" ] || { echo "msi-test: no Start menu entry $f" >&2; ls "$menu" >&2 || true; exit 1; }
 done
-ps '(Get-Service nucleus).DisplayName' | grep -qx Nucleus ||
-  { echo "msi-test: the service is not shown as Nucleus" >&2; ps '(Get-Service nucleus).DisplayName' >&2; exit 1; }
+ps '(Get-Service nucleus).DisplayName' | grep -qx 'Nucleus database server' ||
+  { echo "msi-test: the service is not shown as Nucleus database server" >&2; ps '(Get-Service nucleus).DisplayName' >&2; exit 1; }
 
 echo "== 2. the next version over it"
 query 20035 "$pw" "CREATE TABLE kept (x INT)" ""
