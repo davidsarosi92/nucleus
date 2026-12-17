@@ -29,3 +29,12 @@
   missing an error naming it (`42P10`); the secret as a bearer token or
   in `header_name`, never sent to another origin; every page and
   redirect checked against `external_urls`.
+- Columns for the vectorized executor (gh #54): `ParquetFile::read_columns`
+  decodes a row group's columns of primitives straight into typed
+  vectors (plain and dictionary pages, delta-packed integers,
+  byte-stream-split values; the rest as values); the `parquet` and `csv`
+  connectors give their rows as parts of column batches
+  (`Connector::scan_columns`) — a part a row group, a part a file or,
+  for a large local CSV file without quotes, a part every 4 MiB — read
+  on several threads.  Snappy's copies and the bit-unpacking of levels
+  and dictionary indices are faster.

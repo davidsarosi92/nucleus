@@ -149,6 +149,72 @@ fn every_file_reads_as_pyarrow_reads_it() {
 }
 
 /// A CSV line's fields (quoted or not; an unquoted empty field is None).
+/// Every file's row groups read as columns ([`ParquetFile::read_columns`],
+/// the typed decoding) give the values read as values do — or fail where
+/// they fail.
+#[test]
+fn columns_read_as_values_are() {
+    let mut checked = 0usize;
+    let mut typed = 0usize;
+    let mut failures = Vec::new();
+    for dir in ["parquet-testing", "generated"] {
+        let mut names: Vec<_> = std::fs::read_dir(data(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
+            .collect();
+        names.sort();
+        for path in names {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let Ok(src) = FileSource::open(&path) else {
+                continue;
+            };
+            let Ok(f) = ParquetFile::open(Arc::new(src)) else {
+                continue;
+            };
+            let all: Vec<usize> = (0..f.columns().len()).collect();
+            for rg in 0..f.row_groups().len() {
+                for &c in &all {
+                    let values = f.read(rg, &[c]);
+                    let columns = f.read_columns(rg, &[c]);
+                    match (values, columns) {
+                        (Ok(mut v), Ok(mut cols)) => {
+                            let (v, col) = (v.pop().unwrap(), cols.pop().unwrap());
+                            if !matches!(col, nucleus_sql::ext::Vector::Values(_)) {
+                                typed += 1;
+                            }
+                            for (i, want) in v.iter().enumerate() {
+                                checked += 1;
+                                let have = col.value(i);
+                                if canon(&have) != canon(want) {
+                                    failures.push(format!(
+                                        "{name} group {rg} column {c} row {i}: {} != {}",
+                                        canon(&have),
+                                        canon(want)
+                                    ));
+                                }
+                            }
+                        }
+                        (Err(_), Err(_)) => {}
+                        (a, b) => failures.push(format!(
+                            "{name} group {rg} column {c}: as values {:?}, as columns {:?}",
+                            a.map(|_| ()),
+                            b.map(|_| ())
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    if !failures.is_empty() {
+        let n = failures.len();
+        failures.truncate(40);
+        panic!("{n} differences:\n{}", failures.join("\n"));
+    }
+    assert!(typed > 50, "{typed} columns typed");
+    eprintln!("{checked} values in {typed} typed columns read as values are");
+}
+
 fn csv_fields(line: &str) -> Vec<Option<String>> {
     let mut out = Vec::new();
     let mut chars = line.chars().peekable();

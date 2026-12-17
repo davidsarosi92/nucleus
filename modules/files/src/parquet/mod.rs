@@ -38,15 +38,15 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use nucleus_sql::ext::Decimal;
-use nucleus_sql::ext::{DataType, Value};
+use nucleus_sql::ext::{DataType, Mantissas, TimeKind, Value, Vector};
 
 pub use bloom::BloomFilter;
 
 use self::assemble::{Assembler, Shape, Stream};
 use self::meta::{ChunkMeta, ColumnOrder, FileMeta, PageLocation, Unit};
-use self::page::{ChunkReader, LeafData, stat_value};
+use self::page::{ChunkReader, Decoded, LeafData, stat_value};
 use self::schema::{
-    Conv, Leaf, Physical, Schema, SortOrder, UNIX_TO_2000_DAYS, UNIX_TO_2000_MICROS,
+    Conv, Leaf, Physical, Schema, SortOrder, Typed, UNIX_TO_2000_DAYS, UNIX_TO_2000_MICROS,
 };
 use crate::codec::Codec;
 use crate::{ByteSource, Error, Result, corrupt, unsupported};
@@ -404,6 +404,18 @@ impl ParquetFile {
         l: usize,
         pages: Option<(&[PageLocation], u64)>,
     ) -> Result<LeafData> {
+        self.read_chunk_as(rg, l, pages, false)
+    }
+
+    /// [`read_chunk`](Self::read_chunk), its values into a column when
+    /// `typed` and the leaf's type has one ([`LeafData::typed`]).
+    fn read_chunk_as(
+        &self,
+        rg: usize,
+        l: usize,
+        pages: Option<(&[PageLocation], u64)>,
+        typed: bool,
+    ) -> Result<LeafData> {
         let leaf = &self.schema.leaves[l];
         let ch = self.chunk(rg, l);
         if ch.encrypted {
@@ -436,7 +448,11 @@ impl ParquetFile {
         if end > self.len {
             return Err(corrupt("column chunk past the end of the file"));
         }
-        let mut r = ChunkReader::new(leaf, codec);
+        let mut r = if typed {
+            ChunkReader::typed(leaf, codec)
+        } else {
+            ChunkReader::new(leaf, codec)
+        };
         match pages {
             None => {
                 let buf = self.source.read_at(start, mem(size)?)?;
@@ -493,6 +509,36 @@ impl ParquetFile {
     pub fn read(&self, rg: usize, columns: &[usize]) -> Result<Vec<Vec<Value>>> {
         let rows = self.row_groups.get(rg).map_or(0, |g| g.num_rows);
         self.read_rows(rg, columns, 0..rows)
+    }
+
+    /// `columns` (top-level column indices) of row group `rg` as the
+    /// vectorized executor's vectors: a column of primitives of a type it
+    /// has vectors for decoded straight into one (no [`Value`] a cell),
+    /// any other as values.
+    pub fn read_columns(&self, rg: usize, columns: &[usize]) -> Result<Vec<Vector>> {
+        for &c in columns {
+            self.check(rg, c)?;
+        }
+        let rows =
+            usize::try_from(self.row_groups[rg].num_rows).map_err(|_| invalid("too many rows"))?;
+        let mut out = Vec::with_capacity(columns.len());
+        for &c in columns {
+            let typed = self.scalar_leaf(c).filter(|&l| {
+                let leaf = &self.schema.leaves[l];
+                leaf.conv.typed(leaf.physical) != Typed::Values
+            });
+            match typed {
+                Some(l) => {
+                    let data = self.read_chunk_as(rg, l, None, true)?;
+                    out.push(column_vector(&self.schema.leaves[l], data, rows)?);
+                }
+                None => {
+                    let values = self.read(rg, &[c])?.pop().unwrap_or_default();
+                    out.push(Vector::typed(values));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The values of `columns` in rows `rows` of row group `rg`.  With a
@@ -767,6 +813,102 @@ impl ParquetFile {
         };
         Ok(BloomFilter::new(&bits))
     }
+}
+
+/// A column of primitives' first `rows` levels and their values read
+/// typed, as a vector: `NULL`s where a level is under the maximum.
+fn column_vector(leaf: &Leaf, d: LeafData, rows: usize) -> Result<Vector> {
+    let typed = d
+        .typed
+        .ok_or_else(|| corrupt("a typed column read as values"))?;
+    if d.len < rows {
+        return Err(corrupt(
+            "a column has fewer values than its row group's rows",
+        ));
+    }
+    // Which rows hold a value (`None`: all).
+    let present: Option<Vec<bool>> = if d.defs.is_empty() {
+        None
+    } else {
+        Some(d.defs[..rows].iter().map(|&x| x == leaf.max_def).collect())
+    };
+    let values = present
+        .as_ref()
+        .map_or(rows, |p| p.iter().filter(|&&x| x).count());
+    if typed.len() < values {
+        return Err(corrupt("fewer values than levels"));
+    }
+    let nulls: Option<Vec<bool>> = present
+        .as_ref()
+        .filter(|p| p.contains(&false))
+        .map(|p| p.iter().map(|x| !x).collect());
+    fn spread<T: Copy>(mut v: Vec<T>, present: &Option<Vec<bool>>, rows: usize, zero: T) -> Vec<T> {
+        match present {
+            None => {
+                v.truncate(rows);
+                v
+            }
+            Some(p) if !p.contains(&false) => {
+                v.truncate(rows);
+                v
+            }
+            Some(p) => {
+                let mut out = Vec::with_capacity(rows);
+                let mut k = 0;
+                for &here in p {
+                    if here {
+                        out.push(v[k]);
+                        k += 1;
+                    } else {
+                        out.push(zero);
+                    }
+                }
+                out
+            }
+        }
+    }
+    Ok(match typed {
+        Decoded::Bool(v) => Vector::Bool(spread(v, &present, rows, false), nulls),
+        Decoded::Float(v) => Vector::Float(spread(v, &present, rows, 0.0), nulls),
+        Decoded::Int(v) => {
+            let v = spread(v, &present, rows, 0);
+            match leaf.conv.typed(leaf.physical) {
+                Typed::Time => {
+                    let kind = match leaf.conv.data_type() {
+                        DataType::Date => TimeKind::Date,
+                        DataType::Time => TimeKind::Time,
+                        DataType::TimestampTz => TimeKind::TimestampTz,
+                        _ => TimeKind::Timestamp,
+                    };
+                    Vector::Time(kind, v, nulls)
+                }
+                Typed::Dec => Vector::Dec(leaf.conv.scale(), Mantissas::Narrow(v), nulls),
+                _ => Vector::Int(v, nulls),
+            }
+        }
+        Decoded::Text(mut o, b) => {
+            let offsets = match &present {
+                Some(p) if p.contains(&false) => {
+                    // A NULL's text is empty: the offset before it again.
+                    let mut out = Vec::with_capacity(rows + 1);
+                    out.push(0);
+                    let mut k = 0;
+                    for &here in p {
+                        if here {
+                            k += 1;
+                        }
+                        out.push(o[k]);
+                    }
+                    out
+                }
+                _ => {
+                    o.truncate(rows + 1);
+                    o
+                }
+            };
+            Vector::Text(offsets, b, nulls)
+        }
+    })
 }
 
 fn is_float(leaf: &Leaf) -> bool {

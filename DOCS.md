@@ -11308,6 +11308,8 @@ methods:
 | `estimate(options)` | rough row count | planning |
 | `columns(cx, options)` | the source's columns | a table made without them, a file read by name |
 | `scan(cx, options, columns, request)` | the rows | every read |
+| `batches(options)` | whether it reads columns too | planning — no I/O |
+| `scan_columns(cx, options, columns, request)` | the rows as parts of column batches (`None`: as rows) | a read without a limit, when `batches` |
 | `tables(cx, options, schema)` | a remote schema's tables | `IMPORT FOREIGN SCHEMA` |
 
 **The catalog** (`00 29`):
@@ -11391,6 +11393,28 @@ joins make their table before the other side is read).  A source's
 estimate is the row count its last whole read returned (this process),
 else its connector's guess.
 
+**Read as columns** (gh #54).  A connector whose `batches` says so is
+planned for the vectorized executor (§M14.20): a `Plan::Foreign`
+without a limit sent is a pipeline's source like a table scan, its
+filters, projections and aggregates run a batch at a time.  Its
+`scan_columns` gives *parts* — runs of the rows in order, independent
+of one another (a Parquet row group, a range of a CSV file), each read
+when first pulled, perhaps on another thread — of `foreign::Columns`: a
+vector a column (typed as a table scan's: `Int` for the integer types,
+`Float`, `Text`, `Time` for dates and times, `Dec` or values for
+`numeric`; any type as values; a column not read a `NULL` constant) and
+the rows in play — those its exact conjuncts let through, tested by
+`foreign::select` a batch at a time.  `VectorBuilder` builds a column's
+vector from values or text (a cast from text's input functions).  The
+parts are the morsels of a parallel run (§M14.20 V4): each worker takes
+the next part and reads, decodes and aggregates it.  The core checks
+each batch (a vector a column, of its length; another type's values
+cast, the rows in play only, as a read as rows casts the rows it
+returns).  Under a limit sent, with `batch_size = 0`, or for a
+connector without `batches`, the rows come from `scan`.  Joins with a
+foreign side still read it this way (a bind join's keys sent with the
+read), the join itself a row at a time.
+
 **Files** (`modules/files`, `connect`).  A location is a path
 (`file://` too), an `https://` URL (ranged reads; the ETag of its first
 answer held, so a file that changes mid-read is an error, not a mix) or
@@ -11415,7 +11439,17 @@ connector checks every condition it is offered on the values it reads,
 so it bids them exact and a `LIMIT` reaches it (`WHERE id = 7 LIMIT 1`
 stops at the first match); Parquet first skips the row groups whose
 statistics or Bloom filters rule a conjunct out, and reads only the
-columns asked.
+columns asked.  Read as columns, `parquet` gives a part a row group: a
+column of primitives of a type with a vector (booleans, integers,
+`double precision`, text, dates, times, timestamps, decimals of up to
+18 digits) is decoded straight into it — plain and dictionary pages,
+delta-packed integers, byte-stream-split values; other encodings and
+nested columns as values — so `count(*)` reads only the footer (each row
+group's row count).  `csv` gives a part a file, a local
+uncompressed file of 8 MiB or more without a quote or an escape
+character a part every 4 MiB past its header (one read of the file finds out: without quotes
+every line break ends a record); its fields are parsed into the
+columns' vectors, integers, doubles and dates without a value made.
 
 **HTTP JSON APIs** (`modules/files`, `HttpJson`).  `http_json` reads a
 paged JSON API's items as rows:

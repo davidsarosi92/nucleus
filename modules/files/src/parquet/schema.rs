@@ -683,6 +683,88 @@ impl Conv {
     }
 }
 
+/// How a leaf's values are decoded straight into a column
+/// ([`Conv::typed`]): the vectorized executor's vector for their type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Typed {
+    /// `boolean`s.
+    Bool,
+    /// Integers (as `bigint`s).
+    Int,
+    /// `double precision`.
+    Float,
+    /// UTF-8 text.
+    Text,
+    /// A date's days or a time's or timestamp's microseconds (since
+    /// 2000-01-01), the integer [`Conv::int`] gives.
+    Time,
+    /// A decimal's mantissas at the leaf's scale (precision 18 at most).
+    Dec,
+    /// Values ([`Conv::value`]).
+    Values,
+}
+
+impl Conv {
+    /// How values of `physical` with this conversion are decoded into a
+    /// column.
+    pub(crate) fn typed(self, physical: Physical) -> Typed {
+        match (self, physical) {
+            (Conv::Bool, Physical::Boolean) => Typed::Bool,
+            (Conv::Int(_), Physical::Int32 | Physical::Int64) => Typed::Int,
+            (Conv::UInt(8 | 16 | 32), Physical::Int32) => Typed::Int,
+            (Conv::Float, Physical::Double) => Typed::Float,
+            (Conv::Text, Physical::ByteArray) => Typed::Text,
+            (Conv::Date, Physical::Int32) => Typed::Time,
+            (Conv::Time(_), Physical::Int32 | Physical::Int64) => Typed::Time,
+            (Conv::Timestamp { .. }, Physical::Int64) => Typed::Time,
+            (Conv::Decimal { precision, .. }, Physical::Int32 | Physical::Int64)
+                if precision <= 18 =>
+            {
+                Typed::Dec
+            }
+            _ => Typed::Values,
+        }
+    }
+
+    /// The integer of a physical integer for [`Typed::Int`],
+    /// [`Typed::Time`] and [`Typed::Dec`]: what [`Conv::value`] makes a
+    /// value of.
+    #[inline]
+    pub(crate) fn int(self, v: i64) -> Result<i64> {
+        Ok(match self {
+            Conv::Int(_) | Conv::Decimal { .. } => v,
+            Conv::UInt(_) => i64::from(v as u32),
+            Conv::Date => {
+                let d = v - UNIX_TO_2000_DAYS;
+                if i32::try_from(d).is_err() {
+                    return Err(overflow("date"));
+                }
+                d
+            }
+            Conv::Time(u) => scale_time(v, u),
+            Conv::Timestamp { unit, .. } => {
+                let micros = match unit {
+                    Unit::Millis => v.checked_mul(1000).ok_or_else(|| overflow("timestamp"))?,
+                    Unit::Micros => v,
+                    Unit::Nanos => v.div_euclid(1000),
+                };
+                micros
+                    .checked_sub(UNIX_TO_2000_MICROS)
+                    .ok_or_else(|| overflow("timestamp"))?
+            }
+            c => return Err(corrupt(format!("an integer for a {c:?} column"))),
+        })
+    }
+
+    /// The decimal scale of [`Typed::Dec`]'s mantissas.
+    pub(crate) fn scale(self) -> u32 {
+        match self {
+            Conv::Decimal { scale, .. } => u32::from(scale),
+            _ => 0,
+        }
+    }
+}
+
 fn mismatch(c: Conv, r: Raw<'_>) -> crate::Error {
     corrupt(format!("value {r:?} does not fit the column's type {c:?}"))
 }

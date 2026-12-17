@@ -338,6 +338,130 @@ fn parquet_files_skip_what_their_statistics_rule_out() {
     );
 }
 
+/// `sql`'s rows read as columns (on one thread and on several) and as
+/// rows (`batch_size` 0: the row-at-a-time executor, each connector's
+/// `scan`) alike.
+fn alike(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
+    s.execute("SET parallel_workers = 1").unwrap();
+    let one_thread = rows(s, sql);
+    s.execute("SET parallel_workers = 4").unwrap();
+    let several = rows(s, sql);
+    s.execute("SET batch_size = 0").unwrap();
+    let by_rows = rows(s, sql);
+    s.execute("RESET batch_size").unwrap();
+    s.execute("RESET parallel_workers").unwrap();
+    assert_eq!(one_thread, by_rows, "{sql}: one thread");
+    assert_eq!(several, by_rows, "{sql}: several threads");
+    by_rows
+}
+
+#[test]
+fn columns_read_as_rows_are() {
+    let mut s = session();
+    // Parquet: every generated file, every column, and aggregates.
+    for name in [
+        "types_v1_snappy",
+        "types_v2_zstd_delta",
+        "types_lz4_pages",
+        "types_v2_gzip_split",
+        "types_v2_pages",
+    ] {
+        let g = fixture(&format!("generated/{name}.parquet"));
+        let all = alike(&mut s, &format!("SELECT * FROM '{g}'"));
+        assert!(!all.is_empty(), "{name}");
+        alike(&mut s, &format!("SELECT count(*) FROM '{g}'"));
+    }
+    let f = fixture("parquet-testing/alltypes_plain.parquet");
+    alike(
+        &mut s,
+        &format!(
+            "SELECT bool_col, count(*), sum(int_col), min(id), max(timestamp_col) FROM '{f}' GROUP BY 1 ORDER BY 1"
+        ),
+    );
+    alike(
+        &mut s,
+        &format!("SELECT id FROM '{f}' WHERE id IN (4, 7) OR id >= 6 ORDER BY id"),
+    );
+    // A pattern's files, several parts each.
+    let dir = fixture("generated");
+    alike(
+        &mut s,
+        &format!("SELECT count(*), count(DISTINCT 1) FROM '{dir}/types_v2_*.parquet'"),
+    );
+    // CSV: a file large enough to be split (no quotes), its NULLs, its
+    // types, conditions sent; then one with quotes, read whole.
+    let d = Dir::new("columns");
+    let mut big = String::from("id,name,amount,day,ok\n");
+    let mut i = 0u64;
+    while big.len() < 9 << 20 {
+        let name = if i.is_multiple_of(7) {
+            String::new()
+        } else {
+            format!("n{}", i % 1000)
+        };
+        let amount = if i.is_multiple_of(11) {
+            String::new()
+        } else {
+            format!("{}.{}", i % 977, i % 10)
+        };
+        big.push_str(&format!(
+            "{i},{name},{amount},2026-{:02}-{:02},{}\n",
+            1 + i % 12,
+            1 + i % 28,
+            i.is_multiple_of(3)
+        ));
+        i += 1;
+    }
+    let big = d.file("big.csv", big.as_bytes());
+    for q in [
+        "SELECT count(*), sum(id), sum(amount), min(day), max(day), count(name), count(ok) FROM '{f}'",
+        "SELECT name, count(*), sum(amount) FROM '{f}' WHERE id > 1000 GROUP BY name ORDER BY 3 DESC, 1 LIMIT 5",
+        "SELECT count(*) FROM '{f}' WHERE name IS NULL",
+        "SELECT count(*) FROM '{f}' WHERE name IN ('n1', 'n500') AND ok",
+        "SELECT id, name, day FROM '{f}' WHERE id BETWEEN 140000 AND 140010 ORDER BY id",
+        "SELECT * FROM '{f}' WHERE id % 50000 = 7",
+    ] {
+        let got = alike(&mut s, &q.replace("{f}", &big));
+        assert!(!got.is_empty(), "{q}");
+    }
+    let rows_in = alike(&mut s, &format!("SELECT count(*) FROM '{big}'"));
+    assert_eq!(rows_in, vec![vec![i.to_string()]]);
+    let quoted = d.file(
+        "quoted.csv",
+        b"id,note,n\n1,\"a, \"\"quoted\"\"\nline\",5\n2,,\n3,\"\",7\n4,plain,8\n",
+    );
+    assert_eq!(
+        alike(
+            &mut s,
+            &format!("SELECT id, note, n FROM '{quoted}' ORDER BY id")
+        ),
+        vec![
+            vec!["1", "a, \"quoted\"\nline", "5"],
+            vec!["2", "NULL", "NULL"],
+            vec!["3", "", "7"],
+            vec!["4", "plain", "8"],
+        ]
+    );
+    // An error reads alike: the line and the column named.
+    let bad = d.file("bad.csv", b"a,b\n1,2\n2,x\n");
+    s.execute(&format!(
+        "CREATE FOREIGN TABLE bad (a int, b int) SERVER c OPTIONS (location '{bad}')"
+    ))
+    .unwrap_err();
+    s.execute("CREATE SERVER c FOREIGN DATA WRAPPER csv")
+        .unwrap();
+    s.execute(&format!(
+        "CREATE FOREIGN TABLE bad (a int, b int) SERVER c OPTIONS (location '{bad}')"
+    ))
+    .unwrap();
+    let e1 = s.execute("SELECT sum(b) FROM bad").unwrap_err();
+    s.execute("SET batch_size = 0").unwrap();
+    let e2 = s.execute("SELECT sum(b) FROM bad").unwrap_err();
+    s.execute("RESET batch_size").unwrap();
+    assert_eq!(e1.message, e2.message);
+    assert!(e1.message.contains("line 3, column b"), "{}", e1.message);
+}
+
 /// Serves `body` over HTTP on 127.0.0.1, ranges and HEAD answered, for
 /// `requests` connections.
 fn serve(body: Vec<u8>, requests: usize) -> u16 {

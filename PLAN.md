@@ -21194,6 +21194,72 @@ and papers read, no other project's source.
     varint loop of 21 identical tokens (thrift.rs, against surrealdb) —
     the format's own shape; no comment matches.  Credits in
     ACKNOWLEDGEMENTS.md.
+  - **gh #54 — foreign scans as column batches.**  ✅ (2026-12-17)
+    What X12 measured: a foreign scan handed rows one at a time to the
+    row executor, Parquet whole scans 35× DuckDB's time, CSV 5×.  Taken
+    in the order of their value:
+    1. *Batches into the vectorized executor.*  `Connector::batches`
+       and `scan_columns` (optional; `scan` stays the fallback): a
+       source's rows as independent *parts* — each a run of batches of
+       `foreign::Columns`, a vector a column typed as a table scan's and
+       the rows its exact conjuncts let through (`foreign::select`,
+       typed fast paths for integers, doubles, text and times).  A
+       `Plan::Foreign` without a limit sent is a pipeline's source; the
+       parts are a parallel run's morsels (`Morsel::Part` beside
+       `Morsel::Keys`), so each worker reads, decodes and aggregates its
+       own.  The core checks what it is given (widths, lengths, types —
+       another type's values cast — selection bounds) as it casts rows.
+       Joins with a foreign side keep their bind joins (X8): the
+       foreign side still reads with the left side's keys sent, as
+       columns on a parallel run.  The idea is DataFusion's
+       `TableProvider` (a scan as partitions of record batches) and
+       Trino's page sources, fitted to the morsels of §M14.20 V4.
+       Also found: `min`/`max` of a date or timestamp vector folded
+       values one by one in the grouped aggregate — now compared as
+       integers (`kernels::minmax_i64`).
+    2. *Parquet straight into vectors.*  A column of primitives of a
+       type with a vector decodes its pages into typed buffers (plain,
+       dictionary — the dictionary decoded once and gathered —
+       delta-packed integers, byte-stream-split), spread over the
+       definition levels into a vector; other encodings and nested
+       columns as values (`read_columns`, checked against `read` on
+       every fixture file and row group).  A part a row group.  Two
+       kernels of the reader were the rest of a scan's time: Snappy's
+       copies (now 16 bytes at a time where the output has room, the
+       wild copies of LZ-family decoders) and the bit-unpacking of
+       RLE/bit-packed runs (an 8-byte load a value).
+    3. *CSV into columns.*  Fields parsed into one buffer a record (a
+       run of bytes at a time up to the next delimiter, quote or line
+       break), converted by `VectorBuilder::push_text` — integers,
+       doubles and dates without a value made, the rest by the cast
+       from text a row uses; the same errors with the same line
+       numbers.  A local uncompressed file of at least 8 MiB without a
+       quote or escape character (one read finds out) is split every
+       4 MiB past its header, a part starting after the first line
+       break before its offset (DuckDB's parallel CSV reader, by its
+       documentation, as `COPY`'s W3 took it).
+    4. *`count(*)` from the metadata.*  It came with 1–2: with no
+       column read, a Parquet part reads only the footer's row counts.
+    Measured (release, 5 000 000 rows, M2 Pro, best of three wall
+    clock, a process each — 12 ms of it the process's start; DuckDB
+    2.0.1 in process on the same files — docs/benchmarks.md
+    "Federation"): Parquet `count(*), sum(total), min(placed)` 0.745 →
+    0.026 s (DuckDB 0.007 s on all threads), its `count(*) WHERE id
+    BETWEEN …` 0.025 → 0.015 s, a `GROUP BY customer` of a filtered
+    half 1.353 → 0.086 s (DuckDB 0.019 s), `count(*)` 0.275 → 0.013 s;
+    CSV `count(*), sum(total)` 1.913 → 0.145 s (DuckDB 0.077 s), its
+    `GROUP BY customer` 0.23 s (DuckDB 0.11 s).  On one thread: Parquet
+    0.09 s and 0.26 s (DuckDB 0.036 s and 0.071 s), CSV 0.63 s (DuckDB
+    0.35 s) — the scans are now within 2–4× of DuckDB's, from 35×.
+    What is left of the group-by's time is the
+    core's exact sums of doubles (an `fsum` state a group) and the
+    hashing of text keys, not the scan.  Not taken: PostgreSQL's binary
+    results (`postgres` still reads text; the read is 1.4×
+    postgres_fdw's, and a binary decoder of its own is its own step),
+    columns from `ndjson`, `json`, `http_json` and `nucleus` (rows
+    still; they gain little from columns while JSON parsing is their
+    time), and a plain read with nothing checked here (`SELECT a, b
+    FROM f` to the client on one thread) — rows, as a table scan's.
 
 **Later (§M24.5, recorded, not in this milestone).**  PostgreSQL's
 logical replication as a live local copy with a freshness contract;

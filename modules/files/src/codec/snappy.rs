@@ -26,12 +26,18 @@ fn preamble(input: &[u8]) -> Result<(u64, usize)> {
 }
 
 /// `input` decompressed; it must declare `len` bytes and give them.
+///
+/// The output is written in place: a short literal or a short copy from
+/// 16 bytes back or more as 16 bytes at once (what follows overwrites
+/// the bytes past it), a longer one copied whole, an overlapping one (a
+/// run) a byte at a time.
 pub fn decompress(input: &[u8], len: usize) -> Result<Vec<u8>> {
     let (declared, mut i) = preamble(input)?;
     if declared != len as u64 {
         return Err(bad(&format!("declares {declared} bytes, not {len}")));
     }
-    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut out: Vec<u8> = vec![0; len];
+    let mut o = 0usize;
     while i < input.len() {
         let tag = input[i];
         i += 1;
@@ -50,14 +56,20 @@ pub fn decompress(input: &[u8], len: usize) -> Result<Vec<u8>> {
                     i += bytes;
                 }
                 let n = n + 1;
-                let lit = input
-                    .get(i..i.checked_add(n).ok_or_else(|| bad("literal too long"))?)
-                    .ok_or_else(|| bad("truncated literal"))?;
-                if out.len() + n > len {
+                let end = i.checked_add(n).ok_or_else(|| bad("literal too long"))?;
+                if end > input.len() {
+                    return Err(bad("truncated literal"));
+                }
+                if o + n > len {
                     return Err(bad("output longer than declared"));
                 }
-                out.extend_from_slice(lit);
-                i += n;
+                if n <= 16 && i + 16 <= input.len() && o + 16 <= len {
+                    out[o..o + 16].copy_from_slice(&input[i..i + 16]);
+                } else {
+                    out[o..o + n].copy_from_slice(&input[i..end]);
+                }
+                o += n;
+                i = end;
             }
             kind => {
                 let (n, offset) = match kind {
@@ -87,10 +99,28 @@ pub fn decompress(input: &[u8], len: usize) -> Result<Vec<u8>> {
                         )
                     }
                 };
-                copy_back(&mut out, offset, n, len).map_err(bad)?;
+                if offset == 0 || offset > o {
+                    return Err(bad("copy from before the start"));
+                }
+                if o + n > len {
+                    return Err(bad("output longer than declared"));
+                }
+                let start = o - offset;
+                if offset >= 16 && n <= 16 && o + 16 <= len {
+                    let (done, rest) = out.split_at_mut(o);
+                    rest[..16].copy_from_slice(&done[start..start + 16]);
+                } else if offset >= n {
+                    out.copy_within(start..start + n, o);
+                } else {
+                    for k in 0..n {
+                        out[o + k] = out[start + k];
+                    }
+                }
+                o += n;
             }
         }
     }
+    out.truncate(o);
     Ok(out)
 }
 

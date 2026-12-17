@@ -3,7 +3,9 @@
 
 //! A column chunk's pages: dictionary pages, data pages v1 and v2, their
 //! levels and values, decompressed and decoded into a leaf's levels and
-//! its non-null [`Value`]s.
+//! its non-null [`Value`]s — or, for a leaf of a type the vectorized
+//! executor has vectors for, straight into a typed column ([`Decoded`]),
+//! no value made a cell.
 
 use nucleus_sql::ext::Value;
 
@@ -12,7 +14,7 @@ use super::encoding::{
     delta_length_byte_array, rle_hybrid,
 };
 use super::meta::{PageHeader, page_header};
-use super::schema::{Conv, Leaf, Physical, Raw};
+use super::schema::{Conv, Leaf, Physical, Raw, Typed};
 use crate::codec::{Codec, decompress};
 use crate::{Result, corrupt, unsupported};
 
@@ -31,8 +33,108 @@ pub(crate) struct LeafData {
     pub(crate) reps: Vec<u16>,
     /// The non-null values, in order.
     pub(crate) values: Vec<Value>,
+    /// Instead, when read typed ([`ChunkReader::typed`]): the non-null
+    /// values as a column.
+    pub(crate) typed: Option<Decoded>,
     /// Level entries in all.
     pub(crate) len: usize,
+}
+
+/// Non-null values decoded into a column of their type ([`Typed`]).
+#[derive(Debug)]
+pub(crate) enum Decoded {
+    Bool(Vec<bool>),
+    /// Integers: [`Typed::Int`]'s, [`Typed::Time`]'s and [`Typed::Dec`]'s.
+    Int(Vec<i64>),
+    Float(Vec<f64>),
+    /// Text: value `i` is `bytes[offsets[i]..offsets[i + 1]]`.
+    Text(Vec<u32>, Vec<u8>),
+}
+
+impl Decoded {
+    fn new(t: Typed) -> Option<Decoded> {
+        Some(match t {
+            Typed::Bool => Decoded::Bool(Vec::new()),
+            Typed::Int | Typed::Time | Typed::Dec => Decoded::Int(Vec::new()),
+            Typed::Float => Decoded::Float(Vec::new()),
+            Typed::Text => Decoded::Text(vec![0], Vec::new()),
+            Typed::Values => return None,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Decoded::Bool(v) => v.len(),
+            Decoded::Int(v) => v.len(),
+            Decoded::Float(v) => v.len(),
+            Decoded::Text(o, _) => o.len() - 1,
+        }
+    }
+
+    /// Text's bytes appended: UTF-8 as it is, other bytes with
+    /// replacement characters (as a value is made).
+    fn push_text(o: &mut Vec<u32>, b: &mut Vec<u8>, v: &[u8]) -> Result<()> {
+        match std::str::from_utf8(v) {
+            Ok(_) => b.extend_from_slice(v),
+            Err(_) => b.extend_from_slice(String::from_utf8_lossy(v).as_bytes()),
+        }
+        o.push(u32::try_from(b.len()).map_err(|_| bad("a column chunk's text over 4 GiB"))?);
+        Ok(())
+    }
+
+    /// A value appended (one decoded as a value: an encoding decoded so
+    /// only).
+    fn push_value(&mut self, v: Value) -> Result<()> {
+        match (self, v) {
+            (Decoded::Bool(d), Value::Bool(b)) => d.push(b),
+            (
+                Decoded::Int(d),
+                Value::Int(i) | Value::Time(i) | Value::Timestamp(i) | Value::TimestampTz(i),
+            ) => d.push(i),
+            (Decoded::Int(d), Value::Date(x)) => d.push(i64::from(x)),
+            (Decoded::Int(d), Value::Numeric(x)) => d.push(
+                i64::try_from(x.mantissa()).map_err(|_| bad("a decimal wider than its type"))?,
+            ),
+            (Decoded::Float(d), Value::Float(f)) => d.push(f),
+            (Decoded::Text(o, b), Value::Text(t)) => Self::push_text(o, b, t.as_bytes())?,
+            (_, v) => {
+                return Err(bad(format!(
+                    "a value {v:?} of another type than its column"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The dictionary's entries `indices` appended.
+    fn gather(&mut self, dict: &Decoded, indices: &[u64]) -> Result<()> {
+        let n = dict.len() as u64;
+        if indices.iter().any(|&i| i >= n) {
+            return Err(bad("dictionary index out of range"));
+        }
+        match (self, dict) {
+            (Decoded::Bool(d), Decoded::Bool(x)) => {
+                d.extend(indices.iter().map(|&i| x[i as usize]))
+            }
+            (Decoded::Int(d), Decoded::Int(x)) => d.extend(indices.iter().map(|&i| x[i as usize])),
+            (Decoded::Float(d), Decoded::Float(x)) => {
+                d.extend(indices.iter().map(|&i| x[i as usize]));
+            }
+            (Decoded::Text(o, b), Decoded::Text(xo, xb)) => {
+                o.reserve(indices.len());
+                for &i in indices {
+                    let i = i as usize;
+                    b.extend_from_slice(&xb[xo[i] as usize..xo[i + 1] as usize]);
+                    o.push(
+                        u32::try_from(b.len())
+                            .map_err(|_| bad("a column chunk's text over 4 GiB"))?,
+                    );
+                }
+            }
+            _ => return Err(bad("a dictionary of another type than its column")),
+        }
+        Ok(())
+    }
 }
 
 fn bad(m: impl Into<String>) -> crate::Error {
@@ -71,6 +173,8 @@ pub(crate) struct ChunkReader<'a> {
     leaf: &'a Leaf,
     codec: Codec,
     dict: Option<Vec<Value>>,
+    /// The dictionary as a column, when read typed.
+    dict_typed: Option<Decoded>,
     pub(crate) data: LeafData,
 }
 
@@ -80,8 +184,17 @@ impl<'a> ChunkReader<'a> {
             leaf,
             codec,
             dict: None,
+            dict_typed: None,
             data: LeafData::default(),
         }
+    }
+
+    /// A reader of the leaf's values into a column ([`LeafData::typed`]),
+    /// when its type has one (else as values).
+    pub(crate) fn typed(leaf: &'a Leaf, codec: Codec) -> Self {
+        let mut r = Self::new(leaf, codec);
+        r.data.typed = Decoded::new(leaf.conv.typed(leaf.physical));
+        r
     }
 
     /// Decodes the pages in `buf` (whole pages, header and body, one
@@ -130,9 +243,17 @@ impl<'a> ChunkReader<'a> {
                 }
                 let n = usize_of(n, "dictionary size")?;
                 let data = decompress(self.codec, body, uncompressed)?;
-                let mut dict = Vec::with_capacity(n.min(data.len() + 1));
-                plain(&data, self.leaf.physical, self.leaf.conv, n, &mut dict)?;
-                self.dict = Some(dict);
+                if let Some(t) = &self.data.typed {
+                    let mut dict = Decoded::new(self.leaf.conv.typed(self.leaf.physical))
+                        .ok_or_else(|| bad("a typed column of values"))?;
+                    debug_assert_eq!(std::mem::discriminant(&dict), std::mem::discriminant(t));
+                    plain_typed(&data, self.leaf, n, &mut dict)?;
+                    self.dict_typed = Some(dict);
+                } else {
+                    let mut dict = Vec::with_capacity(n.min(data.len() + 1));
+                    plain(&data, self.leaf.physical, self.leaf.conv, n, &mut dict)?;
+                    self.dict = Some(dict);
+                }
             }
             // DATA_PAGE
             0 => {
@@ -226,8 +347,25 @@ impl<'a> ChunkReader<'a> {
                 .filter(|&&d| d == leaf.max_def)
                 .count()
         };
-        let out = &mut self.data.values;
+        if let Some(mut out) = self.data.typed.take() {
+            let r = self.values_typed(data, enc, n, &mut out);
+            self.data.typed = Some(out);
+            return r;
+        }
+        let mut out = std::mem::take(&mut self.data.values);
         let before = out.len();
+        let r = self.decode(data, enc, n, &mut out);
+        self.data.values = out;
+        r?;
+        if self.data.values.len() - before != n {
+            return Err(bad("page has fewer values than its levels say"));
+        }
+        Ok(())
+    }
+
+    /// `n` values of a data page in encoding `enc`, as values.
+    fn decode(&self, data: &[u8], enc: i32, n: usize, out: &mut Vec<Value>) -> Result<()> {
+        let leaf = self.leaf;
         match enc {
             PLAIN => plain(data, leaf.physical, leaf.conv, n, out)?,
             PLAIN_DICTIONARY | RLE_DICTIONARY => {
@@ -307,6 +445,65 @@ impl<'a> ChunkReader<'a> {
                     leaf.physical,
                     leaf.path.join(".")
                 )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ChunkReader<'_> {
+    /// [`values`](Self::values) into a column: `n` values.
+    fn values_typed(&mut self, data: &[u8], enc: i32, n: usize, out: &mut Decoded) -> Result<()> {
+        let leaf = self.leaf;
+        let before = out.len();
+        match enc {
+            PLAIN => plain_typed(data, leaf, n, out)?,
+            PLAIN_DICTIONARY | RLE_DICTIONARY => {
+                let dict = self
+                    .dict_typed
+                    .as_ref()
+                    .ok_or_else(|| bad("dictionary-encoded page without a dictionary"))?;
+                if n > 0 {
+                    let w = u32::from(*data.first().ok_or_else(|| bad("missing bit width"))?);
+                    if w > 32 {
+                        return Err(bad("dictionary index width over 32"));
+                    }
+                    out.gather(dict, &rle_hybrid(&data[1..], w, n)?)?;
+                }
+            }
+            DELTA_BINARY_PACKED if matches!(leaf.physical, Physical::Int32 | Physical::Int64) => {
+                let (vals, _) = delta_binary_packed(data, n)?;
+                if vals.len() != n {
+                    return Err(bad(
+                        "DELTA_BINARY_PACKED value count does not match the page",
+                    ));
+                }
+                let Decoded::Int(d) = out else {
+                    return Err(bad("integers for a column of another type"));
+                };
+                let i32s = leaf.physical == Physical::Int32;
+                for v in vals {
+                    d.push(leaf.conv.int(if i32s { i64::from(v as i32) } else { v })?);
+                }
+            }
+            BYTE_STREAM_SPLIT if leaf.physical != Physical::Boolean => {
+                let width = match leaf.physical {
+                    Physical::Int32 | Physical::Float => 4,
+                    Physical::Int64 | Physical::Double => 8,
+                    Physical::FixedLenByteArray(w) => w,
+                    p => return Err(bad(format!("BYTE_STREAM_SPLIT for {p:?}"))),
+                };
+                let joined = byte_stream_split(data, width, n)?;
+                plain_typed(&joined, leaf, n, out)?;
+            }
+            _ => {
+                // Any other encoding: decoded as values, then put in the
+                // column.
+                let mut vals = Vec::with_capacity(n);
+                self.decode(data, enc, n, &mut vals)?;
+                for v in vals {
+                    out.push_value(v)?;
+                }
             }
         }
         if out.len() - before != n {
@@ -410,6 +607,79 @@ pub(crate) fn plain(
                 pos += l;
                 out.push(conv.value(Raw::Bytes(v))?);
             }
+        }
+    }
+    Ok(())
+}
+
+/// `n` PLAIN values of the leaf into a column of their type.
+pub(crate) fn plain_typed(data: &[u8], leaf: &Leaf, n: usize, out: &mut Decoded) -> Result<()> {
+    let fixed = |w: usize| -> Result<&[u8]> {
+        data.get(..w.checked_mul(n).ok_or_else(|| bad("too many values"))?)
+            .ok_or_else(|| bad("page has fewer values than its levels say"))
+    };
+    let conv = leaf.conv;
+    // An integer as itself (no conversion: `Conv::int`'s identity).
+    let plain_int = matches!(conv, Conv::Int(_) | Conv::Decimal { .. });
+    match (out, leaf.physical) {
+        (Decoded::Bool(d), Physical::Boolean) => {
+            let b = data
+                .get(..n.div_ceil(8))
+                .ok_or_else(|| bad("page has fewer values than its levels say"))?;
+            d.extend((0..n).map(|i| b[i / 8] >> (i % 8) & 1 == 1));
+        }
+        (Decoded::Int(d), Physical::Int32) => {
+            let c = fixed(4)?.as_chunks::<4>().0;
+            if plain_int {
+                d.extend(c.iter().map(|c| i64::from(i32::from_le_bytes(*c))));
+            } else {
+                d.reserve(n);
+                for c in c {
+                    d.push(conv.int(i64::from(i32::from_le_bytes(*c)))?);
+                }
+            }
+        }
+        (Decoded::Int(d), Physical::Int64) => {
+            let c = fixed(8)?.as_chunks::<8>().0;
+            if plain_int {
+                d.extend(c.iter().map(|c| i64::from_le_bytes(*c)));
+            } else {
+                d.reserve(n);
+                for c in c {
+                    d.push(conv.int(i64::from_le_bytes(*c))?);
+                }
+            }
+        }
+        (Decoded::Float(d), Physical::Double) => {
+            d.extend(
+                fixed(8)?
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| f64::from_le_bytes(*c)),
+            );
+        }
+        (Decoded::Text(o, b), Physical::ByteArray) => {
+            o.reserve(n);
+            let mut pos = 0;
+            for _ in 0..n {
+                let l = data
+                    .get(pos..pos + 4)
+                    .ok_or_else(|| bad("page has fewer values than its levels say"))?;
+                let l = u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize;
+                pos += 4;
+                let v = data
+                    .get(pos..pos.saturating_add(l))
+                    .ok_or_else(|| bad("truncated byte array"))?;
+                pos += l;
+                Decoded::push_text(o, b, v)?;
+            }
+        }
+        (_, p) => {
+            return Err(bad(format!(
+                "{p:?} values for a column of {:?}",
+                conv.typed(p)
+            )));
         }
     }
     Ok(())

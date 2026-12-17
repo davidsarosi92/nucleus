@@ -51,6 +51,27 @@ pub(crate) fn unpack(buf: &[u8], width: u32, n: usize, out: &mut Vec<u64>) {
     } else {
         (1u64 << width) - 1
     };
+    if width <= 56 {
+        // A value's bits within the 8 bytes from its first: one load each
+        // (the last bytes padded with zeros).
+        out.reserve(n);
+        let w = width as usize;
+        for k in 0..n {
+            let bit = k * w;
+            let at = bit / 8;
+            let word = match buf.get(at..at + 8) {
+                Some(b) => u64::from_le_bytes(b.try_into().expect("8 bytes")),
+                None => {
+                    let mut b = [0u8; 8];
+                    let rest = buf.get(at..).unwrap_or(&[]);
+                    b[..rest.len()].copy_from_slice(rest);
+                    u64::from_le_bytes(b)
+                }
+            };
+            out.push((word >> (bit % 8)) & mask);
+        }
+        return;
+    }
     let mut bit = 0usize;
     for _ in 0..n {
         let mut v = 0u64;

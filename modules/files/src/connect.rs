@@ -22,10 +22,10 @@ use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 
 use nucleus_sql::ext::foreign::{
-    Conjunct, Connector, Context, Location, Op, Options, Policy, Request, Rows, SourceColumn,
-    Support, matches, may_match,
+    Columns, Conjunct, Connector, Context, Location, Op, Options, Part, Policy, Request, Rows,
+    SourceColumn, Support, matches, may_match, select,
 };
-use nucleus_sql::ext::{DataType, Error, Result, Row, Value};
+use nucleus_sql::ext::{DataType, Error, Result, Row, Sel, Value, Vector, VectorBuilder};
 
 use crate::ByteSource;
 
@@ -605,6 +605,34 @@ impl Dialect {
 /// empty field is an empty text, not NULL).
 type Record = Vec<(String, bool)>;
 
+/// A record's fields as bytes, read into buffers kept from record to
+/// record: the fields' bytes one after another, and each one's end and
+/// whether it was quoted.
+#[derive(Default)]
+struct Fields {
+    bytes: Vec<u8>,
+    ends: Vec<(usize, bool)>,
+}
+
+impl Fields {
+    /// Field `i`'s bytes and whether it was quoted.
+    fn get(&self, i: usize) -> Option<(&[u8], bool)> {
+        let &(end, quoted) = self.ends.get(i)?;
+        let start = if i == 0 { 0 } else { self.ends[i - 1].0 };
+        Some((&self.bytes[start..end], quoted))
+    }
+
+    /// Whether every field is UTF-8: the bytes, and each field's end on a
+    /// character's boundary.
+    fn utf8(&self) -> bool {
+        std::str::from_utf8(&self.bytes).is_ok()
+            && self
+                .ends
+                .iter()
+                .all(|&(e, _)| self.bytes.get(e).is_none_or(|&b| (b as i8) >= -0x40))
+    }
+}
+
 /// Reads CSV records (RFC 4180: quoted fields hold delimiters, quotes
 /// doubled and line breaks).
 struct Records {
@@ -612,6 +640,8 @@ struct Records {
     dialect: Dialect,
     /// The line the next record starts on.
     line: u64,
+    /// The bytes read so far.
+    at: u64,
     buf: Vec<u8>,
 }
 
@@ -621,14 +651,33 @@ impl Records {
             input,
             dialect,
             line: 1,
+            at: 0,
             buf: Vec::new(),
         }
     }
 
     fn next_record(&mut self) -> Result<Option<Record>> {
+        let mut f = Fields::default();
+        if !self.read(&mut f)? {
+            return Ok(None);
+        }
+        (0..f.ends.len())
+            .map(|i| {
+                let (b, quoted) = f.get(i).expect("a field");
+                Ok((utf8(b, self.line)?, quoted))
+            })
+            .collect::<Result<Record>>()
+            .map(Some)
+    }
+
+    /// The next record into `f`; `false` at the end.  A field's bytes are
+    /// taken a run at a time: up to the next delimiter or line break
+    /// outside quotes, up to the next quote (or escape) inside.
+    fn read(&mut self, f: &mut Fields) -> Result<bool> {
         let d = &self.dialect;
-        let mut fields: Record = Vec::new();
-        let mut field = Vec::new();
+        f.bytes.clear();
+        f.ends.clear();
+        let mut start = 0;
         let mut quoted = false;
         let mut in_quotes = false;
         let mut any = false;
@@ -646,27 +695,37 @@ impl Records {
                     )));
                 }
                 if !any {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 break;
             }
             any = true;
             self.line += 1;
+            self.at += n as u64;
             // (A line break outside quotes ends the record; inside, it is
             // the field's.)
             let bytes = &self.buf[..];
             let mut i = 0;
             while i < bytes.len() {
-                let b = bytes[i];
                 if in_quotes {
+                    let j = bytes[i..]
+                        .iter()
+                        .position(|&b| b == d.quote || b == d.escape)
+                        .map_or(bytes.len(), |p| i + p);
+                    f.bytes.extend_from_slice(&bytes[i..j]);
+                    i = j;
+                    if i == bytes.len() {
+                        break;
+                    }
+                    let b = bytes[i];
                     if b == d.escape && d.escape != d.quote && bytes.get(i + 1) == Some(&d.quote) {
-                        field.push(d.quote);
+                        f.bytes.push(d.quote);
                         i += 2;
                         continue;
                     }
                     if b == d.quote {
                         if d.escape == d.quote && bytes.get(i + 1) == Some(&d.quote) {
-                            field.push(d.quote);
+                            f.bytes.push(d.quote);
                             i += 2;
                             continue;
                         }
@@ -674,30 +733,41 @@ impl Records {
                         i += 1;
                         continue;
                     }
-                    field.push(b);
+                    // An escape before anything but a quote: itself.
+                    f.bytes.push(b);
                     i += 1;
                     continue;
                 }
-                if b == d.quote && field.is_empty() && !quoted {
+                if bytes[i] == d.quote && f.bytes.len() == start && !quoted {
                     in_quotes = true;
                     quoted = true;
-                } else if b == d.delimiter {
-                    fields.push((utf8(&field, self.line)?, quoted));
-                    field.clear();
-                    quoted = false;
-                } else if b == b'\n' || b == b'\r' {
-                    break;
-                } else {
-                    field.push(b);
+                    i += 1;
+                    continue;
                 }
-                i += 1;
+                let j = bytes[i..]
+                    .iter()
+                    .position(|&b| b == d.delimiter || b == b'\n' || b == b'\r')
+                    .map_or(bytes.len(), |p| i + p);
+                f.bytes.extend_from_slice(&bytes[i..j]);
+                i = j;
+                if i == bytes.len() {
+                    break;
+                }
+                if bytes[i] == d.delimiter {
+                    f.ends.push((f.bytes.len(), quoted));
+                    start = f.bytes.len();
+                    quoted = false;
+                    i += 1;
+                } else {
+                    break;
+                }
             }
             if !in_quotes {
                 break;
             }
         }
-        fields.push((utf8(&field, self.line)?, quoted));
-        Ok(Some(fields))
+        f.ends.push((f.bytes.len(), quoted));
+        Ok(true)
     }
 }
 
@@ -758,6 +828,267 @@ fn csv_columns(access: &Access, location: &str, d: &Dialect) -> Result<Vec<Sourc
     Ok(cols)
 }
 
+/// The file's field of each of `cols`: by name from its header (read
+/// from `r`), else by position.
+fn header_map(r: &mut Records, d: &Dialect, cols: &[SourceColumn]) -> Result<Vec<Option<usize>>> {
+    if !d.header {
+        return Ok((0..cols.len()).map(Some).collect());
+    }
+    let h = r.next_record()?.unwrap_or_default();
+    let names: Vec<String> = h.into_iter().map(|(n, _)| n.trim().to_string()).collect();
+    Ok(cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            names
+                .iter()
+                .position(|n| n == &c.name)
+                .or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(&c.name)))
+                .or_else(|| (names.get(i).is_some_and(|n| n.is_empty())).then_some(i))
+        })
+        .collect())
+}
+
+/// Rows a batch of a CSV file's columns holds.
+const CSV_BATCH: usize = 8 * 1024;
+/// The bytes a part of a CSV file split for several threads reads.
+const CSV_SPLIT: u64 = 4 << 20;
+
+/// What a CSV file's part reads.
+enum CsvRange {
+    /// The whole file (decompressed, from any source), its skipped lines
+    /// and header read when it is opened.
+    File,
+    /// The records starting from `at` of a local, uncompressed file
+    /// without a quote (or an escape): its records are its lines, so a
+    /// part starts after the first line break before `at`.
+    Bytes { at: u64 },
+}
+
+/// A part of a CSV read as columns: its records parsed into the columns'
+/// vectors a batch at a time, each field's text converted as a row's is
+/// (by nucleus's own input functions), the rows the conjuncts let
+/// through.
+struct CsvPart {
+    access: Access,
+    file: Arc<str>,
+    dialect: Dialect,
+    range: CsvRange,
+    /// Its records start before this byte of the file (a part of a file
+    /// split).
+    end: Option<u64>,
+    cols: Arc<[SourceColumn]>,
+    wanted: Arc<[bool]>,
+    conjuncts: Arc<[Conjunct]>,
+    /// The table's columns' fields (a range's given; a whole file's read
+    /// from its header).
+    map: Option<Arc<[Option<usize>]>>,
+    records: Option<Records>,
+    /// For a range: where its records start, and the line of that start
+    /// (counted only for an error's message).
+    from: u64,
+    first_line: Option<u64>,
+    fields: Fields,
+    done: bool,
+}
+
+impl CsvPart {
+    /// The records, opened.
+    fn open(&mut self) -> Result<()> {
+        let d = &self.dialect;
+        match self.range {
+            CsvRange::File => {
+                let mut r = Records::new(reader(&self.access, &self.file)?, d.clone());
+                for _ in 0..d.skip {
+                    r.next_record()?;
+                }
+                if self.map.is_none() {
+                    self.map = Some(header_map(&mut r, d, &self.cols)?.into());
+                } else if d.header {
+                    r.next_record()?;
+                }
+                self.records = Some(r);
+            }
+            CsvRange::Bytes { at } => {
+                let source = self.access.open(&self.file)?;
+                let len = source.len().map_err(|e| io(&self.file, e))?;
+                let back = at.saturating_sub(1);
+                let mut input = BufReader::with_capacity(
+                    CHUNK,
+                    Sequential {
+                        source,
+                        at: back,
+                        len,
+                    },
+                );
+                let mut skipped = Vec::new();
+                if at > 0 {
+                    input
+                        .read_until(b'\n', &mut skipped)
+                        .map_err(|e| io(&self.file, e))?;
+                }
+                let mut r = Records::new(Box::new(input), d.clone());
+                r.at = back + skipped.len() as u64;
+                self.from = r.at;
+                self.records = Some(r);
+            }
+        }
+        Ok(())
+    }
+
+    /// The file's line a part's line stands for.
+    fn line(&mut self, line: u64) -> u64 {
+        match self.range {
+            CsvRange::File => line,
+            CsvRange::Bytes { .. } => {
+                let first = match self.first_line {
+                    Some(l) => l,
+                    None => {
+                        let l = lines_before(&self.access, &self.file, self.from).unwrap_or(0) + 1;
+                        self.first_line = Some(l);
+                        l
+                    }
+                };
+                first + line - 1
+            }
+        }
+    }
+
+    fn batch(&mut self) -> Result<Option<Columns>> {
+        if self.records.is_none() {
+            self.open()?;
+        }
+        let end = self.end;
+        let map = self.map.clone().expect("a header read");
+        let mut builders: Vec<Option<VectorBuilder>> = self
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                (self.wanted[i] && map[i].is_some()).then(|| VectorBuilder::new(c.ty, CSV_BATCH))
+            })
+            .collect();
+        let mut n = 0;
+        while n < CSV_BATCH {
+            let r = self.records.as_mut().expect("opened");
+            if end.is_some_and(|e| r.at >= e) {
+                self.done = true;
+                break;
+            }
+            let line = r.line;
+            if !r.read(&mut self.fields)? {
+                self.done = true;
+                break;
+            }
+            if !self.fields.utf8() {
+                let line = self.line(line + 1);
+                return Err(Error::untranslatable(format!(
+                    "{}: line {line}: the file is not UTF-8",
+                    self.file
+                )));
+            }
+            for (i, b) in builders.iter_mut().enumerate() {
+                let Some(b) = b else { continue };
+                let Some((bytes, quoted)) = map[i].and_then(|j| self.fields.get(j)) else {
+                    b.push_null();
+                    continue;
+                };
+                // (UTF-8: checked above.)
+                let text = std::str::from_utf8(bytes).unwrap_or_default();
+                if !quoted && text == self.dialect.null {
+                    b.push_null();
+                } else if let Err(e) = b.push_text(text) {
+                    let line = self.line(line);
+                    return Err(Error::invalid_text(format!(
+                        "{}: line {line}, column {}: {}",
+                        self.file, self.cols[i].name, e.message
+                    )));
+                }
+            }
+            n += 1;
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        let vectors: Vec<Vector> = builders
+            .into_iter()
+            .map(|b| b.map_or(Vector::Const(Value::Null), VectorBuilder::finish))
+            .collect();
+        let sel = select(&self.conjuncts, &vectors, Sel::All(n));
+        Ok(Some(Columns {
+            len: n,
+            vectors,
+            sel,
+        }))
+    }
+}
+
+impl Iterator for CsvPart {
+    type Item = Result<Columns>;
+
+    fn next(&mut self) -> Option<Result<Columns>> {
+        if self.done {
+            return None;
+        }
+        match self.batch() {
+            Ok(c) => c.map(Ok),
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+/// The line breaks before byte `at` of a file.
+fn lines_before(access: &Access, file: &str, at: u64) -> Result<u64> {
+    let source = access.open(file)?;
+    let mut n = 0;
+    let mut pos = 0;
+    while pos < at {
+        let want = (at - pos).min(CHUNK as u64) as usize;
+        let b = source.read_at(pos, want).map_err(|e| io(file, e))?;
+        if b.is_empty() {
+            break;
+        }
+        n += b.iter().filter(|&&x| x == b'\n').count() as u64;
+        pos += b.len() as u64;
+    }
+    Ok(n)
+}
+
+/// Where a local, uncompressed CSV file of `len` bytes may be split, its
+/// header ending at `body`: every [`CSV_SPLIT`] bytes past it — when the
+/// file holds no quote or escape character, so that every line break
+/// ends a record (one read of the file finds out).  Empty: not split.
+fn csv_splits(
+    source: &dyn ByteSource,
+    file: &str,
+    len: u64,
+    body: u64,
+    d: &Dialect,
+) -> Result<Vec<u64>> {
+    if len.saturating_sub(body) < 2 * CSV_SPLIT {
+        return Ok(Vec::new());
+    }
+    let mut pos = body;
+    while pos < len {
+        let want = (len - pos).min(CSV_SPLIT) as usize;
+        let b = source.read_at(pos, want).map_err(|e| io(file, e))?;
+        if b.is_empty() {
+            break;
+        }
+        if b.contains(&d.quote) || b.contains(&d.escape) {
+            return Ok(Vec::new());
+        }
+        pos += b.len() as u64;
+    }
+    Ok((1..)
+        .map(|k| body + k * CSV_SPLIT)
+        .take_while(|&at| at < len)
+        .collect())
+}
+
 /// `csv`: comma-separated values (RFC 4180).
 pub struct Csv;
 
@@ -793,6 +1124,92 @@ impl Connector for Csv {
         csv_columns(&access, &first, &d)
     }
 
+    fn batches(&self, _: &Options) -> bool {
+        true
+    }
+
+    /// A part a file — a large local uncompressed file without quotes a
+    /// part every [`CSV_SPLIT`] bytes, for several threads.
+    fn scan_columns(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        req: &Request,
+    ) -> Result<Option<Vec<Part>>> {
+        let access = Access::new(cx, o);
+        let mut d = Dialect::of(o)?;
+        let l = location(o)?.to_string();
+        if o.get("delimiter").is_none() && l.to_ascii_lowercase().contains(".tsv") {
+            d.delimiter = b'\t';
+        }
+        let wanted: Arc<[bool]> = (0..cols.len())
+            .map(|i| req.reads(i) || req.conjuncts.iter().any(|c| c.column() == i))
+            .collect();
+        let conjuncts: Arc<[Conjunct]> = req.conjuncts.clone().into();
+        let cols: Arc<[SourceColumn]> = cols.into();
+        let local = |f: &str| {
+            !f.starts_with("s3://")
+                && !f.starts_with("https://")
+                && !f.starts_with("http://")
+                && access
+                    .option("compression")
+                    .is_none_or(|c| c.is_empty() || c.eq_ignore_ascii_case("none"))
+                && {
+                    let lower = f.to_ascii_lowercase();
+                    !lower.ends_with(".gz") && !lower.ends_with(".zst") && !lower.ends_with(".zstd")
+                }
+        };
+        let mut parts: Vec<Part> = Vec::new();
+        for file in access.expand(&l)? {
+            let part = |range, end, map: Option<Arc<[Option<usize>]>>| CsvPart {
+                access: access.clone(),
+                file: file.as_str().into(),
+                dialect: d.clone(),
+                range,
+                end,
+                cols: cols.clone(),
+                wanted: wanted.clone(),
+                conjuncts: conjuncts.clone(),
+                map,
+                records: None,
+                from: 0,
+                first_line: None,
+                fields: Fields::default(),
+                done: false,
+            };
+            let mut splits = Vec::new();
+            let mut map = None;
+            if local(&file) {
+                let source = access.open(&file)?;
+                let len = source.len().map_err(|e| io(&file, e))?;
+                if len >= 2 * CSV_SPLIT {
+                    // The header (and the lines skipped): where the body
+                    // starts, and the columns' fields.
+                    let mut r = Records::new(reader(&access, &file)?, d.clone());
+                    for _ in 0..d.skip {
+                        r.next_record()?;
+                    }
+                    let m = header_map(&mut r, &d, &cols)?;
+                    splits = csv_splits(&*source, &file, len, r.at, &d)?;
+                    map = Some(Arc::<[Option<usize>]>::from(m));
+                }
+            }
+            let Some(&first) = splits.first() else {
+                parts.push(Box::new(part(CsvRange::File, None, None)));
+                continue;
+            };
+            // The first part from the file's start (its header read
+            // again), the others from a split each.
+            parts.push(Box::new(part(CsvRange::File, Some(first), map.clone())));
+            for (k, &at) in splits.iter().enumerate() {
+                let end = splits.get(k + 1).copied();
+                parts.push(Box::new(part(CsvRange::Bytes { at }, end, map.clone())));
+            }
+        }
+        Ok(Some(parts))
+    }
+
     fn scan(
         &self,
         cx: &Context,
@@ -826,32 +1243,7 @@ impl Connector for Csv {
                         for _ in 0..d.skip {
                             r.next_record()?;
                         }
-                        // The file's columns by name (a header), else by
-                        // position.
-                        let map: Vec<Option<usize>> = if d.header {
-                            let h = r.next_record()?.unwrap_or_default();
-                            let names: Vec<String> =
-                                h.into_iter().map(|(n, _)| n.trim().to_string()).collect();
-                            cols.iter()
-                                .enumerate()
-                                .map(|(i, c)| {
-                                    names
-                                        .iter()
-                                        .position(|n| n == &c.name)
-                                        .or_else(|| {
-                                            names
-                                                .iter()
-                                                .position(|n| n.eq_ignore_ascii_case(&c.name))
-                                        })
-                                        .or_else(|| {
-                                            (names.get(i).is_some_and(|n| n.is_empty()))
-                                                .then_some(i)
-                                        })
-                                })
-                                .collect()
-                        } else {
-                            (0..cols.len()).map(Some).collect()
-                        };
+                        let map = header_map(&mut r, &d, &cols)?;
                         Ok((r, map, file.clone()))
                     })();
                     match opened {
@@ -1454,6 +1846,52 @@ impl Connector for Parquet {
             .collect())
     }
 
+    fn batches(&self, _: &Options) -> bool {
+        true
+    }
+
+    /// A part a row group (of each file of a pattern, their footers read
+    /// now), each read, skipped by its statistics or decoded, by the
+    /// thread that takes it.
+    fn scan_columns(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        req: &Request,
+    ) -> Result<Option<Vec<Part>>> {
+        let access = Access::new(cx, o);
+        let files = access.expand(location(o)?)?;
+        let wanted: Arc<[usize]> = (0..cols.len())
+            .filter(|&i| req.reads(i) || req.conjuncts.iter().any(|c| c.column() == i))
+            .collect();
+        let conjuncts: Arc<[Conjunct]> = req.conjuncts.clone().into();
+        let cols: Arc<[SourceColumn]> = cols.into();
+        let mut parts: Vec<Part> = Vec::new();
+        for name in files {
+            let file =
+                Arc::new(crate::parquet::ParquetFile::open(access.open(&name)?).map_err(bad)?);
+            let map: Arc<[Option<usize>]> = cols
+                .iter()
+                .map(|c| file.columns().iter().position(|p| p.name == c.name))
+                .collect();
+            let name: Arc<str> = name.into();
+            for rg in 0..file.row_groups().len() {
+                let part = RowGroupPart {
+                    file: file.clone(),
+                    name: name.clone(),
+                    rg,
+                    cols: cols.clone(),
+                    map: map.clone(),
+                    wanted: wanted.clone(),
+                    conjuncts: conjuncts.clone(),
+                };
+                parts.push(Box::new(std::iter::once_with(move || part.read())));
+            }
+        }
+        Ok(Some(parts))
+    }
+
     fn scan(
         &self,
         cx: &Context,
@@ -1545,6 +1983,69 @@ impl Connector for Parquet {
                 batch = rows.into_iter();
             }
         })))
+    }
+}
+
+/// A Parquet row group's columns, as a part of a read as columns: the
+/// table's columns read from it (another type's values cast), the rows
+/// the conjuncts let through.  Read by the thread that asks for it.
+struct RowGroupPart {
+    file: Arc<crate::parquet::ParquetFile>,
+    name: Arc<str>,
+    rg: usize,
+    /// The table's columns, and each one's in the file.
+    cols: Arc<[SourceColumn]>,
+    map: Arc<[Option<usize>]>,
+    /// The table's columns read.
+    wanted: Arc<[usize]>,
+    conjuncts: Arc<[Conjunct]>,
+}
+
+impl RowGroupPart {
+    fn read(&self) -> Result<Columns> {
+        let f = &self.file;
+        if skip(f, self.rg, &self.map, &self.conjuncts)? {
+            return Ok(Columns {
+                len: 0,
+                vectors: vec![Vector::Const(Value::Null); self.cols.len()],
+                sel: Sel::All(0),
+            });
+        }
+        let n = usize::try_from(f.row_groups()[self.rg].num_rows)
+            .map_err(|_| Error::io(format!("{}: too many rows", self.name)))?;
+        let read: Vec<usize> = self.wanted.iter().filter_map(|&i| self.map[i]).collect();
+        let mut got = f
+            .read_columns(self.rg, &read)
+            .map_err(|e| Error::io(format!("{}: {}", self.name, bad(e).message)))?
+            .into_iter();
+        let mut vectors = vec![Vector::Const(Value::Null); self.cols.len()];
+        for &i in self.wanted.iter() {
+            let Some(j) = self.map[i] else { continue };
+            let v = got
+                .next()
+                .ok_or_else(|| Error::internal("a column not read"))?;
+            let ty = self.cols[i].ty;
+            // A file of a pattern typed otherwise: its values cast (before
+            // the conjuncts test them, as a row's are).
+            vectors[i] = if f.columns()[j].data_type == ty {
+                v
+            } else {
+                Vector::typed(
+                    (0..n)
+                        .map(|r| match v.value(r) {
+                            Value::Null => Ok(Value::Null),
+                            x => x.cast(ty),
+                        })
+                        .collect::<Result<Vec<Value>>>()?,
+                )
+            };
+        }
+        let sel = select(&self.conjuncts, &vectors, Sel::All(n));
+        Ok(Columns {
+            len: n,
+            vectors,
+            sel,
+        })
     }
 }
 

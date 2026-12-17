@@ -16,6 +16,9 @@ for c in file.columns() {
 for (g, rg) in file.row_groups().iter().enumerate() {
     // Skip a row group by its statistics or Bloom filter, else read it.
     let cols = file.read(g, &[0, 2])?; // column-major: cols[i][row]
+    // Or as the vectorized executor's vectors, decoded straight into
+    // typed buffers where the column's type has one.
+    let vectors = file.read_columns(g, &[0, 2])?;
 }
 ```
 

@@ -2547,19 +2547,22 @@ by a local run.
 
 ## Federation
 
-PLAN.md §M24 X12.  One process, `nucleus sql :memory: -c …` (the
-release build; a wall-clock time a run, the best of three), against
-DuckDB 2.0.1 (Python) on the same files, and PostgreSQL 18 with
-postgres_fdw on 127.0.0.1.  Files: 5 000 000 rows (`id`, `customer`,
-`total`, `placed`, `qty`), Parquet (Snappy, row groups of 122 880 rows,
-24 MB) and CSV (165 MB), written by DuckDB.
+PLAN.md §M24 X12, gh #54.  One process, `nucleus sql :memory: -c …`
+(the release build; a wall-clock time a run, the best of three, 12 ms
+of it the process's start), against DuckDB 2.0.1 (Python, in process)
+on the same files, and PostgreSQL 18 with postgres_fdw on 127.0.0.1.
+Files: 5 000 000 rows (`id`, `customer` — 20 000 of them, `total`,
+`placed`, `qty`), Parquet (Snappy, row groups of 122 880 rows, 61 MB)
+and CSV (186 MB), written by DuckDB.
 
-| query | nucleus | DuckDB, 1 thread | DuckDB, all |
-|---|---:|---:|---:|
-| Parquet: `count(*), sum(total), min(placed)` | 0.73 s | 0.021 s | 0.012 s |
-| Parquet: `count(*) WHERE id BETWEEN …` (10 001 rows; row groups skipped) | 0.02 s | 0.008 s | 0.009 s |
-| Parquet: `GROUP BY customer` of a filtered half, top 3 | 0.86 s | 0.024 s | 0.014 s |
-| CSV: `count(*), sum(total)` | 1.90 s | 0.36 s | 0.081 s |
+| query | nucleus | nucleus, 1 thread | DuckDB, 1 thread | DuckDB, all |
+|---|---:|---:|---:|---:|
+| Parquet: `count(*), sum(total), min(placed)` | 0.026 s | 0.09 s | 0.036 s | 0.007 s |
+| Parquet: `count(*) WHERE id BETWEEN …` (10 001 rows; row groups skipped) | 0.015 s | — | 0.001 s | 0.002 s |
+| Parquet: `GROUP BY customer` of a filtered half, top 3 | 0.086 s | 0.26 s | 0.071 s | 0.019 s |
+| Parquet: `count(*)` (the footer only) | 0.013 s | — | 0.000 s | 0.000 s |
+| CSV: `count(*), sum(total)` | 0.145 s | 0.63 s | 0.348 s | 0.077 s |
+| CSV: `GROUP BY customer` of a filtered half, top 3 | 0.23 s | 0.90 s | 0.51 s | 0.11 s |
 
 A PostgreSQL table of 2 000 000 rows (`orders`: `id` its key, an index
 on `customer`), from a second database of the same server:
@@ -2569,11 +2572,12 @@ on `customer`), from a second database of the same server:
 | every row and column, to the client | 2.67 s | 1.93 s |
 | a local table of 10 customers joined with it (`count`, `sum`) | 0.03 s (a bind join: their keys sent) | 0.81 s (every row fetched) |
 
-Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS 27.2.1 — nucleus 99752c3b — 2026-12-17
+Apple M2 Pro; 10 logical CPUs; 32 GiB; macOS 27.2.1 — nucleus 99752c3b
+(PostgreSQL), gh #54 (files) — 2026-12-17
 
-A foreign scan gives its rows one at a time to the row executor (each a
-`Vec` of values, cast and counted): about 0.15 µs a row before the
-reader's own work, where DuckDB's Parquet reader hands columns to
-vectorized operators.  Batches from connectors into the vectorized
-executor are the next step (an issue, `performance`); skipping by
-statistics already answers a selective query in DuckDB's time.
+The `parquet` and `csv` connectors give their rows as column batches to
+the vectorized executor, a Parquet row group or 4 MiB of a CSV file a
+morsel of a parallel run (DOCS §8.53, "Read as columns").  What is left
+of a group-by's time is the core's exact sums of doubles and the
+hashing of its text keys; of a scan's, decoding (Snappy, the dictionary
+indices) and, for CSV, parsing the fields.
