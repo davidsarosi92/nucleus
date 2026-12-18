@@ -150,7 +150,7 @@ if [ -n "$(service_pid nucleus)" ]; then echo "service-test: not stopped" >&2; e
 [ "$(service_log | grep -c "checkpoint taken" || true)" -gt "$checkpoints" ]
 lines=$(service_log | wc -l)
 case $os in
-  linux)   sudo systemctl start nucleus ;;
+  linux)   sudo systemctl start nucleus || { sudo systemctl status nucleus --no-pager || true; logs nucleus; exit 1; } ;;
   # Ended cleanly (0): launchd leaves it stopped until asked.
   macos)   sudo launchctl kickstart system/org.nucleus.nucleus ;;
   windows) sc.exe start nucleus >/dev/null ;;

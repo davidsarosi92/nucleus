@@ -1052,6 +1052,10 @@ mod sys {
     }
 
     pub fn start(l: &Layout) -> Result<(), String> {
+        // Asked for by an administrator: not refused by systemd's limit on
+        // starts (5 in 10 s), which counts their restarts too — an
+        // install, then a change of address, then a start (gh #52, CI).
+        let _ = systemctl(&["reset-failed", &format!("{}.service", l.service)]);
         // Type=notify: it returns once the server says it is ready, or
         // with the error that stopped it.
         systemctl(&["restart", &format!("{}.service", l.service)])
