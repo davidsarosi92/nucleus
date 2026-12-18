@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.2.2 — 2026-12-18 (preview)
+
 - The Windows installer shows nucleus's logo: its icon in Programs and
   Features and on the Start menu, its pictures on the dialogs;
   `nucleus.exe` and `ncsql.exe` carry the icon and their version details.
