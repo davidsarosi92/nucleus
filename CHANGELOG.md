@@ -10,36 +10,35 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
-- Clusters: a node whose address refuses a connection — or, behind a
-  proxy or load balancer, resets it before the handshake — is taken for
-  gone at once, not after the adaptive election timeout: the longest
-  stall after a node is killed 3–4.7 s → 1.2–2.6 s in the Jepsen test
-  (gh #49).  So is one silent for an election timeout that does not
-  answer a ping within 1 s (paused, hung): the longest stall after a
-  node is paused about 3 s → 0.3–2.4 s.
+## 0.2.1 — 2026-12-18 (preview)
+
 - Red Hat Enterprise Linux (gh #52): the `.rpm` and the dnf repository
-  tested in CI on Red Hat's Universal Base Images 8, 9 and 10; an SELinux
-  policy of nucleus's own, in the new noarch package `nucleus-selinux`
-  (recommended by `nucleus` where SELinux's targeted policy is
-  installed): the service runs as `nucleus_t`, its files and ports
-  20035–20040 labelled, instead of `unconfined_service_t`.  `nucleus
-  service install` restores the SELinux labels of what it makes and,
-  with the policy installed, names a directory or port the policy does
-  not cover.  DOCS.md: supported RHEL versions (8, 9, 10 and rebuilds;
-  not 7), firewalld, the policy's booleans.
-- Fixed: the `.rpm`s of 0.2.0 were built in rpm 6's v6 format and signed
-  as rpm 6 signs it — with no signature rpm 4 reads, so dnf on RHEL 8 and
-  9 refused them from the repository ("not signed").  They are v4 again,
+  tested in CI on Red Hat's Universal Base Images 8, 9 and 10, and on
+  AlmaLinux 9 with SELinux enforcing.  An SELinux policy of nucleus's
+  own, in the new noarch package `nucleus-selinux` (recommended by
+  `nucleus` where SELinux's targeted policy is installed): the service
+  runs as `nucleus_t`, its files and ports 20035–20040 labelled, instead
+  of `unconfined_service_t`; removing the package stops the services,
+  gives back ports an administrator gave `nucleus_port_t`, and starts
+  them again unconfined.  `nucleus service install` restores the SELinux
+  labels of what it makes and, with the policy installed, names a
+  directory or port the policy does not cover.  DOCS.md: supported RHEL
+  versions (8, 9, 10 and rebuilds; not 7), firewalld, the policy's
+  booleans.
+- Fixed: 0.2.0's `.rpm`s were built in rpm 6's v6 format and signed as
+  rpm 6 signs it — with no signature rpm 4 reads, so dnf on RHEL 8 and 9
+  refused them from the repository ("not signed").  They are v4 again,
   with a v4 header signature, checked in CI.
 - Fixed: `nucleus service install --address …` on a running service
   refused its own port as taken; and a restart asked for by `service
   install` is no longer refused by systemd's limit on starts.
-- Fixed: removing `nucleus-selinux` left its module when an instance's
-  port had been given `nucleus_port_t`, and left a running server
-  unlabelled; the services now stop, such ports are given back, and the
-  services start again unconfined.  With the policy, the service started
-  under systemd's `NoNewPrivileges` now enters `nucleus_t` (it stayed
-  `init_t` and could not open its database).
+- Clusters: a node whose address refuses a connection — or, behind a
+  proxy or load balancer, resets it before the handshake — is taken for
+  gone at once, not after the adaptive election timeout: the longest
+  stall after a node is killed 3–4.7 s → about 1 s in the Jepsen test
+  (gh #49).  So is one silent for an election timeout that does not
+  answer a ping within 1 s (paused, hung): the longest stall after a
+  node is paused about 3 s → 0.3–2.4 s.
 
 ## 0.2.0 — 2026-12-17 (preview)
 
