@@ -8,8 +8,11 @@
 //! server does not answer.  A node killed (`SIGKILL`) and started again;
 //! the driver's node killed and started again; a node decommissioned; a
 //! node lost for good, its replicas replaced once it is dead.  What each
-//! writer reads is checked against what it wrote (never older than what
-//! was acknowledged, never newer than what was sent); the longest pause in
+//! writer reads is checked against what it wrote, as linearizability has
+//! it: the value its last acknowledged write or read left, or one of its
+//! writes whose answer was lost or unknown (such a write may take effect
+//! at any time after, even after later ones acknowledged — gh #50); the
+//! longest pause in
 //! the writers' successes is measured for each failure, and the time to
 //! replace a node — printed, for PLAN.md; a pause past [`PAUSE_BOUND`]
 //! fails it.
@@ -201,9 +204,24 @@ fn longest_pause(seen: &Seen, from: Instant, to: Instant) -> Duration {
 
 /// One writer: its key `01 w`, a counter put then read back, through the
 /// servers in turn (the next when one does not answer).
-fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>) -> u64 {
+/// What a writer's key may hold at the end: the value its last
+/// acknowledged write or read left, and its writes whose answer was lost
+/// or unknown and not yet seen.
+struct Left {
+    current: u64,
+    pending: std::collections::BTreeSet<u64>,
+}
+
+fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>) -> Left {
     let key = vec![0x01, w];
-    let (mut acked, mut sent) = (0u64, 0u64);
+    // The value the key holds as far as this writer knows (its last
+    // acknowledged write, or its last read), the last value sent, and
+    // the writes whose answer was lost or unknown: any of them may take
+    // effect later — once, at any time, even after writes acknowledged
+    // since (an indeterminate operation, as Jepsen's histories take it:
+    // its interval never closes).
+    let (mut current, mut sent) = (0u64, 0u64);
+    let mut pending = std::collections::BTreeSet::new();
     let mut at = usize::from(w) % ports.len();
     let mut client: Option<nucleus_client::Client> = None;
     // Its last operations (wall-clock ms, the server's port, what, the
@@ -261,11 +279,12 @@ fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>)
         match answer {
             Ok(Reply::Done(_)) => {
                 sent += 1;
-                acked = sent;
+                current = sent;
                 lock.ok.push(Instant::now());
             }
             Ok(Reply::Unknown) => {
                 sent += 1;
+                pending.insert(sent);
                 lock.unknown += 1;
                 continue;
             }
@@ -281,6 +300,7 @@ fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>)
             // Its answer lost: it may have taken effect.
             Err(_) => {
                 sent += 1;
+                pending.insert(sent);
                 lock.failed += 1;
                 drop(lock);
                 client = None;
@@ -306,17 +326,27 @@ fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>)
         match got {
             Ok(Reply::Done(v)) => {
                 let v = v.map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap()));
-                if !(acked <= v && v <= sent) {
+                let late = v != current && pending.remove(&v);
+                if late && v < current {
+                    // Legal, and worth seeing: a write given up on, taken
+                    // effect after later ones.
+                    eprintln!(
+                        "writer {w} read {v}: its write of {v} (answer lost or unknown) took \
+                         effect after the one of {current}"
+                    );
+                }
+                if v != current && !late {
                     eprintln!("writer {w}, its last operations:");
                     for h in &hist {
                         eprintln!("  {h}");
                     }
                 }
                 assert!(
-                    acked <= v && v <= sent,
-                    "writer {w} read {v}: acknowledged {acked}, sent {sent}"
+                    v == current || late,
+                    "writer {w} read {v}: the key held {current} (sent {sent}; answers \
+                     lost or unknown: {pending:?})"
                 );
-                acked = v;
+                current = v;
                 seen.lock().unwrap().ok.push(Instant::now());
             }
             Ok(_) => seen.lock().unwrap().failed += 1,
@@ -327,7 +357,7 @@ fn writer(w: u8, ports: Vec<u16>, stop: Arc<AtomicBool>, seen: Arc<Mutex<Seen>>)
             }
         }
     }
-    acked
+    Left { current, pending }
 }
 
 #[test]
@@ -605,7 +635,8 @@ fn a_cluster_of_servers_through_failures() {
     // The writers stopped: what each acknowledged last is read through
     // every server left.
     stop.store(true, Ordering::Relaxed);
-    let last: Vec<u64> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+    let left: Vec<Left> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+    let last: Vec<u64> = left.iter().map(|l| l.current).collect();
     for i in (0..5).filter(|&i| i != lost && i != leaving) {
         let mut c = nucleus_client::Client::connect(nucleus_client::Config {
             host: "127.0.0.1".into(),
@@ -614,7 +645,7 @@ fn a_cluster_of_servers_through_failures() {
             ..Default::default()
         })
         .unwrap();
-        for (w, &acked) in last.iter().enumerate() {
+        for (w, l) in left.iter().enumerate() {
             let Ok(Reply::Done(Some(v))) = c.kv(
                 &Op::Get {
                     key: vec![0x01, w as u8],
@@ -623,7 +654,14 @@ fn a_cluster_of_servers_through_failures() {
             ) else {
                 panic!("writer {w}'s key not read through server {i}");
             };
-            assert!(u64::from_be_bytes(v.try_into().unwrap()) >= acked);
+            let v = u64::from_be_bytes(v.try_into().unwrap());
+            assert!(
+                v == l.current || l.pending.contains(&v),
+                "writer {w}'s key read {v} through server {i}: it held {} (answers lost \
+                 or unknown: {:?})",
+                l.current,
+                l.pending
+            );
         }
     }
     let s = seen.lock().unwrap();
