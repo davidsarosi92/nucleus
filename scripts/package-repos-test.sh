@@ -54,11 +54,23 @@ out=$(docker run --rm --network host -e NUCLEUS_SERVICE=no debian:stable-slim sh
 grep -q installed <<<"$out"
 
 ubi=registry.access.redhat.com
+# The packages' signatures as made (shown: a dnf that refuses one says
+# little).
+rpm --version
+for f in "$work"/tree/rpm/*/*.rpm; do
+  rpm -qp --qf "${f#"$work"/tree/}: %{RSAHEADER:pgpsig} | %{SIGPGP:pgpsig}\n" "$f" 2>/dev/null
+done
 for image in fedora:latest $ubi/ubi8/ubi $ubi/ubi9/ubi $ubi/ubi10/ubi; do
   echo "== dnf: $image"
   out=$(docker run --rm --network host -e NUCLEUS_SERVICE=no "$image" sh -euc "
     curl -fsSLo /etc/yum.repos.d/nucleus.repo $base/nucleus.repo
-    dnf install -y -q nucleus >/dev/null
+    dnf install -y -q nucleus >/dev/null || {
+      rpm --version; rpm --import $base/nucleus.asc
+      for f in \$(curl -fs $base/rpm/\$(uname -m)/ | grep -o 'nucleus[^\"]*\\.rpm' | sort -u); do
+        curl -fsSo /tmp/p.rpm $base/rpm/\$(uname -m)/\$f && rpmkeys -Kv /tmp/p.rpm
+      done
+      exit 1
+    } >&2
     rpm -q gpg-pubkey >/dev/null
     nucleus sql :memory: -c \"$first\"")
   grep -q installed <<<"$out"
