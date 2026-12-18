@@ -163,6 +163,7 @@ NOT_FORMATS = {
     ("crates/server/src/replication.rs", "CHILDREN_VERSION"): "the protocol version a message needs",
     ("crates/client/src/lib.rs", "PROTOCOL_VERSION"): "the Rust driver's protocol",
     ("crates/raft/src/mvcc.rs", "VERSION"): "a key's tag (a row's version), not a format",
+    ("editions/nucleus/build.rs", "RT_VERSION"): "a Windows resource type (the programs' version details), not a format",
 }
 CONST = re.compile(r"(?m)^\s*(?:pub(?:\([a-z]+\))? )?const ([A-Z][A-Z0-9_]*): u(?:8|16|32|64) = (0x[0-9A-Fa-f]+|\d+);")
 
