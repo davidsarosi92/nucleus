@@ -2345,7 +2345,10 @@ and starts the service.
   policies are), gives the ports 20035–20040 the type `nucleus_port_t`
   (`semanage port`), relabels nucleus's files and, at the first install,
   restarts the service so that it runs as `nucleus_t`; its removal undoes
-  all of it (the service back to `unconfined_service_t`).  Its types:
+  all of it — the services stopped first and started again after, as
+  `unconfined_service_t`, and ports an administrator gave
+  `nucleus_port_t` given back (the module cannot go while they use its
+  type).  Its types:
   `nucleus_exec_t` (`/usr/bin/nucleus`, the copy in
   `/usr/local/lib/nucleus`), `nucleus_conf_t` (`/etc/nucleus`, read
   only), `nucleus_var_lib_t` (`/var/lib/nucleus`,

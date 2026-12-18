@@ -103,7 +103,11 @@ for image in "${images[@]}"; do
           { echo "rhel-test: not labelled as it should be: $want" >&2; exit 1; }; fi
       done
       echo "SELinux policy: installed"
-      dnf remove -y -q nucleus-selinux >/dev/null
+      # An instance port an administrator gave the type (as the install
+      # notes): given back at the removal, or the module cannot go.
+      semanage port -N -a -t nucleus_port_t -p tcp 20041
+      dnf remove -y nucleus-selinux 2>&1 | grep "given back" ||
+        { echo "rhel-test: port 20041 not given back" >&2; exit 1; }
       ! semodule -l | grep -qx nucleus || { echo "rhel-test: the module stayed" >&2; exit 1; }
       ! semanage port -l | grep -q "^nucleus_port_t" || { echo "rhel-test: the ports stayed" >&2; exit 1; }
       nucleus sql :memory: -c "$FIRST" | grep -q installed

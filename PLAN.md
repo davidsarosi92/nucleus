@@ -21649,7 +21649,19 @@ module and driver versions work with which server.
     built in the VM, every denial logged over the steps (queries,
     restart, a second instance on 20041, `pg-compat`, metrics): none
     but 20041's bind before its `semanage port` — which the install's
-    note names.
+    note names.  Enforcing again, the fixed package, every step (25
+    checks): two more found.  The removal left the module (`semodule
+    -r` refuses while a port an administrator gave `nucleus_port_t` —
+    instance b's 20041 — uses its type) and, once it went, a server
+    left running as `nucleus_t` was `unlabeled_t`, which systemd could
+    no longer stop; now `%preun` (while its tools are surely there)
+    stops the services, gives back such ports, saying so, removes the
+    module and starts them again, as `unconfined_service_t` — checked in
+    the VM, and in CI by a port given before the removal.  And `nucleus
+    service install --address 0.0.0.0` on a running service refused its
+    own port as taken (on every platform): a running service's port is
+    its own whatever its address; `service-test.sh` now moves a running
+    service to 0.0.0.0 and back.
   - *Shipped* as `nucleus-selinux-<v>-1.noarch.rpm`, a subpackage of the
     same spec, built on x86_64 alone; every `nucleus` `.rpm` recommends
     it (`(nucleus-selinux if selinux-policy-targeted)`: weak, so a lone
@@ -21658,7 +21670,7 @@ module and driver versions work with which server.
     version's two packages together.  Its `%post`: `semodule -X 200`,
     `semanage port`, `load_policy`, `restorecon` of nucleus's paths, the
     service restarted at the first install (so it runs as `nucleus_t`);
-    `%postun` undoes it.  Without SELinux running, only the store
+    `%preun` undoes it.  Without SELinux running, only the store
     changes.  `nucleus service install` runs `restorecon` on what it
     made (files made by root take `/var/lib`'s label, so an instance's
     home would be `var_lib_t`) and names a directory or port the policy

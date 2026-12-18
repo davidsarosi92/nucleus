@@ -84,7 +84,14 @@ fi'
 # the module installed at priority 200 (a package's, above the system
 # policy's 100, below an administrator's 400), the ports 20035-20040 given
 # nucleus_port_t, nucleus's files relabelled, and the service restarted at
-# the first install so that it runs as nucleus_t; all undone at its removal.
+# the first install so that it runs as nucleus_t; all undone at its removal
+# — in %preun, while the tools it needs are surely there, the services
+# stopped first (a process left running as nucleus_t once the type is
+# gone is unlabeled_t, and systemd can no longer stop it: seen on
+# AlmaLinux 9) and started again after, as unconfined_service_t; and the
+# ports an administrator gave nucleus_port_t (an instance's, as `nucleus
+# service install` notes) given back, for a module whose type they use
+# cannot be removed.
 # Without SELinux running (a container), the module and the ports go into
 # the policy store alone.  The spec's lines.
 selinux_spec() {
@@ -97,7 +104,7 @@ selinux_spec() {
     'Requires: nucleus = %{version}-%{release}' \
     'Requires: selinux-policy-targeted' \
     'Requires(post): selinux-policy-targeted policycoreutils policycoreutils-python-utils libselinux-utils' \
-    'Requires(postun): policycoreutils policycoreutils-python-utils libselinux-utils' \
+    'Requires(preun): policycoreutils policycoreutils-python-utils libselinux-utils' \
     '%description selinux' \
     'The nucleus service confined by SELinux: run as nucleus_t, with its own' \
     'files (/etc/nucleus, /var/lib/nucleus) and ports (20035-20040), instead' \
@@ -113,14 +120,25 @@ selinux_spec() {
     "  restorecon -R -i $paths || :" \
     "  if [ \"\$1\" -eq 1 ]; then $restart; fi" \
     'fi' \
-    '%postun selinux' \
+    '%preun selinux' \
     'if [ "$1" -eq 0 ]; then' \
+    '  running=' \
+    '  if selinuxenabled && [ -d /run/systemd/system ]; then' \
+    "    running=\$(systemctl list-units --state=active --plain --no-legend 'nucleus.service' 'nucleus-*.service' 2>/dev/null | awk '{print \$1}')" \
+    '    [ -z "$running" ] || systemctl stop $running || :' \
+    '  fi' \
     '  semanage port -N -d -p tcp 20035-20040 2>/dev/null || :' \
-    '  semodule -n -s targeted -X 200 -r nucleus >/dev/null 2>&1 || :' \
+    "  semanage port -E 2>/dev/null | awk '/-t nucleus_port_t/ { for (i = 1; i < NF; i++) if (\$i == \"-p\") print \$(i + 1), \$NF }' |" \
+    '    while read -r proto port; do' \
+    '      semanage port -N -d -p "$proto" "$port" &&' \
+    '        echo "nucleus-selinux: port $port ($proto), given nucleus_port_t here, given back" >&2' \
+    '    done' \
+    '  semodule -n -s targeted -X 200 -r nucleus >/dev/null ||' \
+    '    echo "nucleus-selinux: the policy module was not removed (above)" >&2' \
     '  if selinuxenabled; then' \
     '    load_policy || :' \
     "    restorecon -R -i $paths || :" \
-    "    $restart" \
+    '    [ -z "$running" ] || systemctl start $running || :' \
     '  fi' \
     'fi' \
     '%files selinux' \

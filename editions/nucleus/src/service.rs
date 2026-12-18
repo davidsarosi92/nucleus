@@ -314,8 +314,14 @@ fn plan(o: &Options, l: &Layout) -> Result<Plan, String> {
     }
     // The port chosen by no one (the default): the next free one if taken.
     let chosen = o.listen.is_some() || o.port.is_some() || old_listen.is_some();
-    // The running service holds its own port: not a conflict.
-    let ours = running && old_listen.as_deref() == Some(listen.as_str());
+    // The running service holds its own port: not a conflict — nor when
+    // only its address changes (`--address 0.0.0.0`: the port it holds is
+    // its own, freed as it restarts; found on AlmaLinux 9, gh #52).
+    let port_of = |a: &str| a.parse::<SocketAddr>().ok().map(|a| a.port());
+    let ours = running
+        && old_listen.as_deref().is_some_and(|o| {
+            o == listen || (port_of(o).is_some() && port_of(o) == port_of(&listen))
+        });
     if !ours {
         let addr: SocketAddr = listen.parse().map_err(|_| {
             format!(

@@ -100,6 +100,14 @@ echo "== upgraded in place: its data and its logins kept"
 if [ -n "$deb" ]; then sudo dpkg -i "$deb"; else as_root "$bin" service install; fi
 query 20035 admin "$pw" "SELECT x FROM kept" 42
 
+echo "== its address changed in place: its own port no conflict (gh #52)"
+out=$(as_root "$bin" service install --address 0.0.0.0 2>&1) || { echo "$out"; exit 1; }
+grep -q "listening on 0.0.0.0:20035" <<<"$out" || { echo "$out"; echo "service-test: not on 0.0.0.0:20035" >&2; exit 1; }
+query 20035 admin "$pw" "SELECT x FROM kept" 42
+out=$(as_root "$bin" service install --address 127.0.0.1 2>&1) || { echo "$out"; exit 1; }
+grep -q "listening on 127.0.0.1:20035" <<<"$out" || { echo "$out"; echo "service-test: not back on 127.0.0.1:20035" >&2; exit 1; }
+query 20035 admin "$pw" "SELECT x FROM kept" 42
+
 echo "== a second instance: the default port taken, the next free one"
 out=$(as_root "$bin" service install --instance two 2>&1) || { echo "$out"; exit 1; }
 echo "$out"
