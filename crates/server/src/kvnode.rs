@@ -1114,7 +1114,8 @@ impl Peers {
 
 /// Frames from `rx` written to node `to` at the address `config` names,
 /// connecting when needed; those that fail are dropped.  A connection
-/// refused — no process listens there — is told (`refused`, gh #49).
+/// refused — no process listens there — is told (`refused`, gh #49), as
+/// is one reset or closed before its handshake (a proxy's backend gone).
 fn send_to(
     config: &nucleus_client::Config,
     rx: &Receiver<Vec<u8>>,
@@ -1138,8 +1139,18 @@ fn send_to(
             match nucleus_client::Client::connect(config.clone()) {
                 Ok(c) => client = Some(c),
                 Err(e) => {
+                    // Refused — or, through a proxy or load balancer
+                    // whose backend refused, the connection accepted and
+                    // then reset or closed before the handshake: no
+                    // nucleus there either (Jepsen's proxies, gh #49).
                     if let (nucleus_client::Error::Io(e), Some(tell)) = (&e, refused)
-                        && e.kind() == std::io::ErrorKind::ConnectionRefused
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::UnexpectedEof
+                        )
                     {
                         let n = to.load(Ordering::Relaxed);
                         if n != 0 {

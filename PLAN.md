@@ -23528,6 +23528,42 @@ fails part-way left recoverable.
   as a TCP RST ends a connection at once.  Left in #49: paused nodes
   (no refusal: their patience stands) and the Jepsen tails, measured
   again after this.
+- **2026-12-18** — **gh #49, step 2: a refusal seen through a proxy.**
+  Jepsen 300 s A/B (seeds 12–14) showed step 1 neutral on kills: still
+  3.0–4.7 s.  Traced (each node's timestamp requests, the system range's
+  roles, the peer senders' errors, by wall clock): in each long pause
+  the timestamp driver's node had been killed, and the system range's
+  pre-vote waited 2.8 s — the voters' patience for the old leader at
+  its cap (gaps of the paused faults before) — while every transaction
+  waited on timestamps.  The refusal never came: Jepsen puts a proxy in
+  front of every node, which accepts and then resets when its backend
+  refuses — as a load balancer would.  Now a connection reset or closed
+  before the handshake counts as a refusal too (`ConnectionReset`,
+  `ConnectionAborted`, `UnexpectedEof` from the connect).  A/B, the
+  longest pause per kind, step 1 → step 2: killed 3.0 / 4.7 / 3.3 s →
+  2.6 / 1.2 / 1.2 s (medians 0.75 / 0.18 / 0.34 → 0.17 / 0.21 / 0.24 s);
+  cut off from what comes in 3.5 / 3.7 / 3.7 → 4.2 / 2.5 / 2.7 s;
+  paused 3.1 / 3.0 / 2.9 → 3.0 / 3.0 / 3.1 s (unchanged: no refusal, the
+  patience of gh #51 by design — a paused node is not told from a slow
+  one); every run linearizable.
+- **2026-12-18** — **gh #50: the test asked more than linearizability.**
+  The writers of `cluster_nodes.rs` took a write whose answer was lost
+  (the connection's node killed) or unknown as never taking effect after
+  the writer's later ones; but such a write may still run where it was
+  forwarded (a node's call retries for up to 10 s, each hop with its own
+  budget) and land after them — an indeterminate operation, whose
+  interval never closes, may take effect at any time (Jepsen's `info`;
+  CockroachDB's ambiguous results).  The first occurrence was this
+  (a forward failing at its handshake, the put run later, fixed in
+  682631db); "read 182 after 228 acknowledged" fits it too (a put 46
+  pairs back, beyond the 40 operations the diagnostics keep).  Not
+  proven for that run: its history was not kept.  The writers now check
+  what linearizability allows: the value the last acknowledged write or
+  read left, or a write whose answer was lost or unknown, once; a late
+  one is printed.  Stricter than before too: a read must now be exactly
+  the last value, not anything between acknowledged and sent.  Left as
+  an idea: a call's deadline carried through its forwards, so that a
+  write given up on is never proposed past it.
 - **2026-12-12** — **gh #48 again: a new primary's first commit not
   waiting** (CI, cbc8eac8, aarch64 musl, the failover test: the commit
   answered, the other replica a commit behind, the slot not yet sent

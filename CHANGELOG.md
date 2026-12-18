@@ -10,6 +10,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Clusters: a node whose address refuses a connection — or, behind a
+  proxy or load balancer, resets it before the handshake — is taken for
+  gone at once, not after the adaptive election timeout: the longest
+  stall after a node is killed 3–4.7 s → 1.2–2.6 s in the Jepsen test
+  (gh #49).
+
 ## 0.2.0 — 2026-12-17 (preview)
 
 - Federation (PLAN.md §M24): servers, user mappings and foreign tables;

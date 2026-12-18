@@ -3231,8 +3231,9 @@ same as the φ accrual failure detector (Hayashibara et al., 2004),
 which judges a node by the gaps it was heard with; holding a vote back
 longer only makes a lease safer.  But a slow node and a dead one are
 told apart where they can be: a node whose address refuses a connection
-— no process listens there: killed, stopped, starting again — is waited
-on an election timeout again, its gaps forgotten, and the time until it
+— no process listens there: killed, stopped, starting again; or, behind
+a proxy or load balancer whose backend refused, the connection reset or
+closed before its handshake — is waited on an election timeout again, its gaps forgotten, and the time until it
 is heard again is its outage, not a gap (`MultiNode::refused`, told by
 the server's peer senders).  Without, a leader's node slow lately that
 was killed held its ranges up to 3 s past the kill, and a node down 2 s
