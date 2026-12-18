@@ -75,6 +75,19 @@ for image in "${images[@]}"; do
       semodule -l | grep -qx nucleus || { echo "rhel-test: the module nucleus is not installed" >&2; exit 1; }
       semanage port -l | grep -Eq "^nucleus_port_t +tcp +20035-20040\$" ||
         { semanage port -l | grep nucleus >&2; echo "rhel-test: 20035-20040 not nucleus_port_t" >&2; exit 1; }
+      # systemd starts the server under NoNewPrivileges (the unit
+      # service.rs writes): the exec into nucleus_t must be allowed so, else
+      # it stays init_t and cannot read its database (found on AlmaLinux 9
+      # enforcing, gh #52).  Checked in the policy built (sesearch reads
+      # the file; no running SELinux needed).
+      dnf install -y -q setools-console >/dev/null 2>&1 || true
+      if command -v sesearch >/dev/null; then
+        sesearch -A -s init_t -t nucleus_t -c process2 -p nnp_transition /etc/selinux/targeted/policy/policy.* | grep -q nnp_transition ||
+          { echo "rhel-test: init_t may not enter nucleus_t under NoNewPrivileges (nnp_transition)" >&2; exit 1; }
+        sesearch -T -s init_t -t nucleus_exec_t -c process /etc/selinux/targeted/policy/policy.* | grep -q nucleus_t ||
+          { echo "rhel-test: systemd running nucleus does not enter nucleus_t" >&2; exit 1; }
+        echo "SELinux policy: systemd enters nucleus_t (with NoNewPrivileges)"
+      fi
       fc=/etc/selinux/targeted/contexts/files/file_contexts
       for t in nucleus_exec_t nucleus_conf_t nucleus_var_lib_t nucleus_log_t; do
         grep -q ":$t:" $fc || { echo "rhel-test: no file has $t" >&2; exit 1; }

@@ -2351,7 +2351,10 @@ and starts the service.
   only), `nucleus_var_lib_t` (`/var/lib/nucleus`,
   `/var/lib/nucleus-<instance>`), `nucleus_log_t` (`/var/log/nucleus`,
   for a `--log-file`), `nucleus_var_run_t` (a `--socket` made in a
-  `/run/nucleus` the administrator creates).  `nucleus_t` may listen on
+  `/run/nucleus` the administrator creates).  systemd starts it under
+  `NoNewPrivileges=yes`, so the module allows that transition
+  (`nnp_transition`; without, the server stays `init_t` and cannot open
+  its database).  `nucleus_t` may listen on
   `nucleus_port_t`, PostgreSQL's and MongoDB's ports (the compatibility
   front ends); connect to `nucleus_port_t` (replicas, a cluster's nodes,
   `ncp` foreign tables), HTTP(S) (`http_port_t`: S3 backups, OIDC, key

@@ -54,6 +54,17 @@ type nucleus_t;
 type nucleus_exec_t;
 init_daemon_domain(nucleus_t, nucleus_exec_t)
 
+# The unit runs the server with NoNewPrivileges=yes: systemd's exec into
+# nucleus_t is a transition under no_new_privs, denied unless allowed so
+# (else the server stays init_t and cannot read its own database: seen on
+# AlmaLinux 9 enforcing, gh #52).  init_nnp_daemon_domain() says the same
+# where the policy has it.
+gen_require(`
+	type init_t;
+	class process2 { nnp_transition nosuid_transition };
+')
+allow init_t nucleus_t:process2 { nnp_transition nosuid_transition };
+
 # Its settings: read, never written, by the server.
 type nucleus_conf_t;
 files_config_file(nucleus_conf_t)
@@ -164,7 +175,7 @@ logging_send_syslog_msg(nucleus_t)
 
 # sd_notify(3): READY=1 and STOPPING=1, a datagram to systemd's socket.
 gen_require(`
-	type init_t, init_var_run_t;
+	type init_var_run_t;
 ')
 files_search_pids(nucleus_t)
 allow nucleus_t init_var_run_t:dir search_dir_perms;

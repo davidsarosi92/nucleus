@@ -328,7 +328,7 @@ are marked ✅.
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
-| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16); 0.1.0 prepared as a preview; open: signing (Certum, Apple), D3 registries, D4 Docker Hub, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17) |
+| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16); 0.1.0 prepared as a preview; open: signing (Certum, Apple), D3 registries, D4 Docker Hub, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
 | | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ✅ (2026-12-15) study written (D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults), U7 ✅ (docs/upgrading.md, the release notes' upgrade part); from the first release on, its corpus checked by every later build |
 
 ---
@@ -21635,6 +21635,21 @@ module and driver versions work with which server.
     neverallow rules asserted) — the check a lint would give, and more.
     GitHub's runners have no SELinux: the policy is never enforced in
     CI.
+  - *Enforced, on AlmaLinux 9.9 aarch64 (2026-12-18)*, a cloud image in
+    QEMU on the Mac, driven by cloud-init (the steps of DOCS.md, 0.1.1
+    installed first, then upgraded with `nucleus-selinux`): the module,
+    the ports and the labels as meant, but **the service did not start**
+    — the unit runs it with `NoNewPrivileges=yes`, and a domain
+    transition under no_new_privs needs `process2 nnp_transition` (else
+    `security_bounded_transition` refuses it): it stayed `init_t` and
+    could not read its database.  Allowed (`init_t nucleus_t:process2 {
+    nnp_transition nosuid_transition }`, what `init_nnp_daemon_domain`
+    gives where the policy has it), and checked in CI by `sesearch` in
+    the policy built.  Then, `nucleus_t` permissive with the module
+    built in the VM, every denial logged over the steps (queries,
+    restart, a second instance on 20041, `pg-compat`, metrics): none
+    but 20041's bind before its `semanage port` — which the install's
+    note names.
   - *Shipped* as `nucleus-selinux-<v>-1.noarch.rpm`, a subpackage of the
     same spec, built on x86_64 alone; every `nucleus` `.rpm` recommends
     it (`(nucleus-selinux if selinux-policy-targeted)`: weak, so a lone
