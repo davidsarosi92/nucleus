@@ -54,11 +54,14 @@ out=$(docker run --rm --network host -e NUCLEUS_SERVICE=no debian:stable-slim sh
 grep -q installed <<<"$out"
 
 ubi=registry.access.redhat.com
-# The packages' signatures as made (shown: a dnf that refuses one says
-# little).
+# The packages' signatures as made, each with a v4 header signature —
+# all rpm 4.x reads (RHEL 8 / 9): a v6 package signed by rpm 6 had none,
+# and dnf called it "not signed" (gh #52).
 rpm --version
 for f in "$work"/tree/rpm/*/*.rpm; do
-  rpm -qp --qf "${f#"$work"/tree/}: %{RSAHEADER:pgpsig} | %{SIGPGP:pgpsig}\n" "$f" 2>/dev/null
+  sig=$(rpm -qp --qf "%{RSAHEADER:pgpsig}" "$f" 2>/dev/null)
+  echo "${f#"$work"/tree/}: $sig"
+  case $sig in RSA/*) ;; *) echo "package-repos-test: no v4 signature on $f" >&2; exit 1 ;; esac
 done
 for image in fedora:latest $ubi/ubi8/ubi $ubi/ubi9/ubi $ubi/ubi10/ubi; do
   echo "== dnf: $image"

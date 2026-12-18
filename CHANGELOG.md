@@ -27,6 +27,19 @@ release's notes list what changed in them (`scripts/compat.py release`).
   with the policy installed, names a directory or port the policy does
   not cover.  DOCS.md: supported RHEL versions (8, 9, 10 and rebuilds;
   not 7), firewalld, the policy's booleans.
+- Fixed: the `.rpm`s of 0.2.0 were built in rpm 6's v6 format and signed
+  as rpm 6 signs it — with no signature rpm 4 reads, so dnf on RHEL 8 and
+  9 refused them from the repository ("not signed").  They are v4 again,
+  with a v4 header signature, checked in CI.
+- Fixed: `nucleus service install --address …` on a running service
+  refused its own port as taken; and a restart asked for by `service
+  install` is no longer refused by systemd's limit on starts.
+- Fixed: removing `nucleus-selinux` left its module when an instance's
+  port had been given `nucleus_port_t`, and left a running server
+  unlabelled; the services now stop, such ports are given back, and the
+  services start again unconfined.  With the policy, the service started
+  under systemd's `NoNewPrivileges` now enters `nucleus_t` (it stayed
+  `init_t` and could not open its database).
 
 ## 0.2.0 — 2026-12-17 (preview)
 

@@ -21661,7 +21661,19 @@ module and driver versions work with which server.
     service install --address 0.0.0.0` on a running service refused its
     own port as taken (on every platform): a running service's port is
     its own whatever its address; `service-test.sh` now moves a running
-    service to 0.0.0.0 and back.
+    service to 0.0.0.0 and back (and `service install` resets the unit's
+    start counter before the restart it asks for: five starts in 10 s
+    made systemd refuse the next).
+  - *Signed for rpm 4 (2026-12-18).*  The CI's UBI 8 dnf refused the
+    repository's packages as "not signed" while a local repro passed:
+    the runners' rpm is 6.0.1, which builds the v6 format by default and
+    signs a v6 package in its new `OPENPGP` tag alone — rpm 4.14 / 4.16
+    (RHEL 8 / 9) see no signature.  0.2.0's published `.rpm`s are so
+    (format 6, no `RSAHEADER`).  Checked with rpm 6.1 and UBI 8: a v4
+    package, or a v6 one signed `--rpmv4`, verifies.  `package.sh` builds
+    v4 (`_rpmformat 4`, as Fedora 43's rpm 6 does by default), and
+    `package-repos-test.sh` fails a package without a v4 header
+    signature.
   - *Shipped* as `nucleus-selinux-<v>-1.noarch.rpm`, a subpackage of the
     same spec, built on x86_64 alone; every `nucleus` `.rpm` recommends
     it (`(nucleus-selinux if selinux-policy-targeted)`: weak, so a lone

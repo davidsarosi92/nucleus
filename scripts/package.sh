@@ -236,7 +236,11 @@ $(service_scripts rpm)
 %license /usr/share/licenses/nucleus/THIRD_PARTY_CRATES.md
 $selinux
 SPEC
-      rpmbuild -bb --quiet --target "$arch" --define "_topdir $stage/rpm" "$stage/nucleus.spec" >/dev/null
+      # The v4 format (rpm 6 builds v6 by default, as the runners' does):
+      # rpm 4.14 / 4.16 (RHEL 8 / 9) find no signature on a v6 package
+      # signed as rpm 6 signs it, and dnf refuses it (gh #52).  Older
+      # rpmbuilds ignore the macro.
+      rpmbuild -bb --quiet --target "$arch" --define "_topdir $stage/rpm" --define "_rpmformat 4" "$stage/nucleus.spec" >/dev/null
       mv "$stage/rpm/RPMS/$arch/$file" "$out/"
       echo "$out/$file"
       if [ -n "$selinux" ]; then
