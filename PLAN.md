@@ -23546,6 +23546,29 @@ fails part-way left recoverable.
   paused 3.1 / 3.0 / 2.9 → 3.0 / 3.0 / 3.1 s (unchanged: no refusal, the
   patience of gh #51 by design — a paused node is not told from a slow
   one); every run linearizable.
+- **2026-12-18** — **gh #49, step 3: a node that does not answer a
+  ping.**  A paused node accepts connections and so was never refused:
+  its followers still waited its patience, up to 3 s.  Now a node
+  unheard for an election timeout is pinged (the ping of gh #41, on a
+  connection of its own if the pool's are all taken, so calls waiting on
+  a node whose Raft a sync holds cannot crowd it out), and one that does
+  not answer in 1 s is taken for gone as a refused one is
+  (`probe_silent`, `Host::gone`).  A node merely slow answers from its
+  connection's thread and keeps its patience.  The wait was 200 ms
+  first (the #41 ping's): Jepsen's "slow to reach" nodes — 20–200 ms
+  each way — then went unanswered and their pauses grew (longest 1.1 /
+  1.2 / 0.7 s → 1.6 / 2.5 / 1.5 s, seeds 13 / 14 / 12); at 1 s they
+  answer.  A/B against step 2 (66194984), Jepsen 300 s, seeds 15 / 16 /
+  17 interleaved, the longest pause per kind: paused 2.1 / 2.0 / 2.9 s
+  → 2.4 / 1.2 / 0.3 s; killed 1.9 / 1.7 / 3.8 s → 1.0 / 1.1 / 0.9 s;
+  cut off from what comes in 2.4 / 3.6 / 1.4 s → 2.8 / 2.2 / 2.2 s;
+  slow to reach 2.5 / 0.7 / 1.4 s → 2.0 / 1.7 / 1.4 s; every run
+  linearizable.  (Seeds 12–14 against step 2's earlier logs: paused
+  3.0 / 3.0 / 3.1 s → 1.8 / 2.2 / 1.3 s.)  Left: a node cut off from
+  what comes in still sends — its followers hear it, its own pings are
+  answered — and is waited on as a slow one; asymmetric partitions are
+  told only by their effect (no acknowledgement arriving), a later step
+  if they matter outside the test.
 - **2026-12-18** — **gh #50: the test asked more than linearizability.**
   The writers of `cluster_nodes.rs` took a write whose answer was lost
   (the connection's node killed) or unknown as never taking effect after

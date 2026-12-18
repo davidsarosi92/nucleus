@@ -367,6 +367,19 @@ impl Host {
         s.directory.as_ref()?.address(n).map(<[u8]>::to_vec)
     }
 
+    /// The nodes it hears from, each with the ticks since it last did.
+    pub fn silent(&self) -> Vec<(NodeId, u64)> {
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        s.silent.clone()
+    }
+
+    /// Node `n` taken for gone as a process — its address refuses, or it
+    /// does not answer at all (a ping, gh #49): waited on an election
+    /// timeout, not on its patience ([`Node::refused`]).
+    pub fn gone(&self, n: NodeId) {
+        let _ = self.tx.send(Input::Refused(n));
+    }
+
     /// Ticks since it last heard from node `n` (`None`: never heard of,
     /// not one it shares a range with).
     pub fn silent_ticks(&self, n: NodeId) -> Option<u64> {

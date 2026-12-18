@@ -3233,13 +3233,19 @@ longer only makes a lease safer.  But a slow node and a dead one are
 told apart where they can be: a node whose address refuses a connection
 — no process listens there: killed, stopped, starting again; or, behind
 a proxy or load balancer whose backend refused, the connection reset or
-closed before its handshake — is waited on an election timeout again, its gaps forgotten, and the time until it
-is heard again is its outage, not a gap (`MultiNode::refused`, told by
-the server's peer senders).  Without, a leader's node slow lately that
-was killed held its ranges up to 3 s past the kill, and a node down 2 s
-and back was waited on 3 s at each election after (gh #49).  A paused
-or cut-off node still accepts connections and keeps its patience; the
-lease rests on the base timeout, which this never shortens.
+closed before its handshake — is waited on an election timeout again,
+its gaps forgotten, and the time until it is heard again is its outage,
+not a gap (`MultiNode::refused`, told by the server's peer senders).
+So is one that does not answer a ping: a node unheard for an election
+timeout is pinged, and one silent past 200 ms — paused, hung, cut off —
+is taken for gone (`probe_silent` in `kvnode.rs`).  A node merely slow
+answers, for its Raft loop held by a sync holds none of its
+connections' threads, and keeps its patience; a ping may open a
+connection past the pool's limit, so calls waiting on such a node never
+crowd it out.  Without, a leader's node slow lately that was killed or
+paused held its ranges up to 3 s past the fault, and a node down 2 s
+and back was waited on 3 s at each election after (gh #49).  The lease
+rests on the base timeout, which none of this shortens.
 
 Each step is sent to the range's leader as a membership change *from*
 the members it was decided on: stale, it is ignored.  A step is not

@@ -259,6 +259,38 @@ fn read_peers(dir: &Path) -> Vec<String> {
 
 /// The other nodes' addresses written to [`PEERS_FILE`] whenever the
 /// directory names others, while the node runs.
+/// Nodes silent past [`PROBE_AFTER`] ticks, pinged (gh #49): one that does
+/// not answer in [`PROBE_WAIT`] — paused, hung, cut off, gone — is taken
+/// for gone as a process, its followers standing after an election
+/// timeout instead of its patience.  A node merely slow — its Raft loop
+/// held by a sync, as on a disk whose syncs stall (gh #51) — answers a ping
+/// from its connection's thread, and keeps its patience; so does one slow
+/// to reach, within the wait.
+fn probe_silent(node: &std::sync::Weak<KvNode>) {
+    loop {
+        let Some(n) = node.upgrade() else { return };
+        let tick = n.tick;
+        for (m, ticks) in n.host.silent() {
+            if ticks >= PROBE_AFTER && !n.answers_within(m, PROBE_WAIT) {
+                n.host.gone(m);
+            }
+        }
+        drop(n);
+        std::thread::sleep(tick * 5);
+    }
+}
+
+/// Ticks a node is unheard before it is pinged (an election timeout: a
+/// node hears each peer every tick).
+const PROBE_AFTER: u64 = 10;
+
+/// How long [`probe_silent`] waits for a ping's answer: long enough for a
+/// node slow to reach — a connection and its handshake, each round trip
+/// slowed — to answer (Jepsen's 200 ms each way: 200 ms of waiting took
+/// such nodes for gone, and their pauses grew), short against the
+/// patience of up to 3 s it cuts.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
+
 fn keep_peers(node: &std::sync::Weak<KvNode>, dir: &Path) {
     let mut kept = read_peers(dir);
     loop {
@@ -377,6 +409,10 @@ impl KvNode {
         std::thread::Builder::new()
             .name("nucleus-peers".into())
             .spawn(move || keep_peers(&weak, &dir))?;
+        let weak = Arc::downgrade(&node);
+        std::thread::Builder::new()
+            .name("nucleus-probe".into())
+            .spawn(move || probe_silent(&weak))?;
         Ok(node)
     }
 
@@ -436,6 +472,12 @@ impl KvNode {
     /// paused, cut off, it does not.  Not a node it knows the address of:
     /// taken to.
     pub fn answers(&self, n: NodeId) -> bool {
+        self.answers_within(n, PING_WAIT)
+    }
+
+    /// Whether node `n` answers a ping within `wait` (as
+    /// [`KvNode::answers`]).
+    fn answers_within(&self, n: NodeId, wait: Duration) -> bool {
         if n == self.id {
             return true;
         }
@@ -448,7 +490,7 @@ impl KvNode {
             return true;
         };
         let address = String::from_utf8_lossy(&address).into_owned();
-        let until = Instant::now() + PING_WAIT;
+        let until = Instant::now() + wait;
         let waiting = || Instant::now() < until;
         let yes = self
             .forward(&address, &WireOp::Ping, 0, until, Some(&waiting))
@@ -592,7 +634,10 @@ impl KvNode {
                 if let Some(c) = peer.idle.pop() {
                     break Some(c);
                 }
-                if peer.live < LIVE {
+                // A ping past the limit too: its connections all taken by
+                // calls waiting on a node whose Raft is held (a slow sync)
+                // must not make it look gone (gh #49).
+                if peer.live < LIVE || matches!(op, WireOp::Ping) {
                     peer.live += 1;
                     break None;
                 }

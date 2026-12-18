@@ -14,7 +14,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   proxy or load balancer, resets it before the handshake — is taken for
   gone at once, not after the adaptive election timeout: the longest
   stall after a node is killed 3–4.7 s → 1.2–2.6 s in the Jepsen test
-  (gh #49).
+  (gh #49).  So is one silent for an election timeout that does not
+  answer a ping within 1 s (paused, hung): the longest stall after a
+  node is paused about 3 s → 0.3–2.4 s.
 
 ## 0.2.0 — 2026-12-17 (preview)
 
