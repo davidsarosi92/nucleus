@@ -69,7 +69,7 @@
 | `examples` | `nucleus-example` (Rust) | the quickstart in every driver's language | §M14.8 ✅ |
 | `playground` | — | the console's page on the browser edition, the tutorial as its tour; `build.sh` (a static site), `test.mjs` (headless Chrome) | §M14.17 |
 | `examples/extension` | `nucleus-example-extension` (binary `geo-demo`) | the sample module `geo`: a type, a function, a catalog view; the guide for writing a module (its README) | §M14.19 ✅ |
-| `scripts` | — | `package.sh` (archives, `.deb`, `.rpm`, the Windows `.msi`, the macOS `.pkg` by `macos-pkg.sh`), `msi-test.sh` / `pkg-test.sh` (the installers installed, upgraded, removed), `package-repos.sh` / `package-repos-test.sh` (the apt and dnf repositories), `selinux-policy.sh` (the SELinux policy module), `rhel-test.sh` (the `.rpm` and the policy on RHEL's and Fedora's userland), `install.sh` / `install.ps1` (a release installed, its sums checked), `manifests.sh` (the Homebrew formula, the winget manifests), `image-context.sh` (the image's build context), `psql-smoke.sh`, `driver-tests.sh`, `ci-tools.sh` (CI's tools for running its scripts locally), `precheck.sh` (what CI would find on other platforms, before a push), `s3-test.sh`, `kms-test.sh`; `gen-word-breaks.py`, `gen-stop-words.py` (the text analyzers' tables, §8.19) | §M6, §M12, §M14.8, §M14.17, §M14.21 |
+| `scripts` | — | `package.sh` (archives, `.deb`, `.rpm`, the Windows `.msi`, the macOS `.pkg` by `macos-pkg.sh`), `installer-art.py` (the installer's pictures), `release-mirror.sh` (a release copied to Spaces), `msi-test.sh` / `pkg-test.sh` (the installers installed, upgraded, removed), `package-repos.sh` / `package-repos-test.sh` (the apt and dnf repositories), `selinux-policy.sh` (the SELinux policy module), `rhel-test.sh` (the `.rpm` and the policy on RHEL's and Fedora's userland), `install.sh` / `install.ps1` (a release installed, its sums checked), `manifests.sh` (the Homebrew formula, the winget manifests), `image-context.sh` (the image's build context), `psql-smoke.sh`, `driver-tests.sh`, `ci-tools.sh` (CI's tools for running its scripts locally), `precheck.sh` (what CI would find on other platforms, before a push), `s3-test.sh`, `kms-test.sh`; `gen-word-breaks.py`, `gen-stop-words.py` (the text analyzers' tables, §8.19) | §M6, §M12, §M14.8, §M14.17, §M14.21 |
 | `packaging` | — | the container image's `Dockerfile` (§6.3), the installers' sources (`windows`, `macos`), the SELinux policy (`selinux`: `nucleus.te`, `.fc`, `.if`) | §M14.17, §M28 |
 | `monitoring` | — | Prometheus alert rules and their `promtool` tests, a Grafana dashboard, `test.sh` (the real Prometheus and OpenTelemetry Collector against a server; MIT, to copy from) (§8.39) | §M14.18 |
 | `docs/llm.md` | — | the dialect for AI models: what there is, what is missing and what to use instead, the catalog, hints, the analyzer | §M14.10 ✅ |
@@ -2291,6 +2291,21 @@ password made, the PATH, the notices), the next version over it (built
 there from the same files; a table kept), its removal (the data kept),
 then the dialog's settings as properties (a port, a directory given with
 a trailing backslash, a password, started when asked).
+The installer and the programs show nucleus's logo: the icon in
+Programs and Features, on the Start menu's shortcut and on `nucleus.exe`
+and `ncsql.exe` (with their version details in Explorer's Properties,
+written into them by `editions/nucleus/build.rs`), the pictures on the
+dialogs (`packaging/windows`, drawn by `scripts/installer-art.py`).
+
+**The mirror on DigitalOcean Spaces** (§M28 D5;
+`scripts/release-mirror.sh`): the release workflow copies every file of
+a release to a Spaces bucket, readable by anyone —
+`releases/<tag>/<file>` (never changed again) and `latest/<file>` (the
+newest release without a suffix such as `-rc.1`; `latest/VERSION` names
+it), at `https://<bucket>.<region>.digitaloceanspaces.com/`.  It runs
+where the repository's `SPACES_BUCKET` and `SPACES_REGION` variables and
+`SPACES_KEY` / `SPACES_SECRET` secrets (a Spaces access key) are set,
+after the GitHub release and the repositories.
 
 **The apt and dnf repositories** (§M28 D5; `scripts/package-repos.sh`):
 GitHub Pages of `davidsarosi92/nucleus-packages`,

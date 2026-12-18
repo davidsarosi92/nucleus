@@ -21693,6 +21693,39 @@ module and driver versions work with which server.
     MongoDB's RHEL documentation (`semanage port`, `firewall-cmd`) — from
     their documentation, from memory (the Fedora page refused an
     automated fetch); no policy source read.
+
+  *The Windows installer's look (2026-12-18):* the MSI shows the logo
+  instead of WiX's stock pictures — the icon in Programs and Features
+  (`ARPPRODUCTICON`) and on the Start menu's command prompt, the
+  dialogs' top band (`WixUIBannerBmp`, 493×58: white under the title,
+  the logo at the right) and the welcome and last pages' side
+  (`WixUIDialogBmp`, 493×312: the logo's rings on a dark band where
+  WixUI's text does not reach); Programs and Features also links the
+  releases (`ARPURLUPDATEINFO`).  The pictures are drawn by
+  `scripts/installer-art.py` (Pillow) from the logo's shapes and kept in
+  `packaging/windows`, so building needs no Pillow.  `nucleus.exe` and
+  `ncsql.exe` carry the icon and version details (Explorer's Properties →
+  Details: Nucleus, the version, the description, the copyright):
+  `editions/nucleus/build.rs` writes the compiled resource file itself
+  (`.res`: one `RT_ICON` per image, the `RT_GROUP_ICON`, `RT_VERSION`'s
+  node tree) and hands it to link.exe — no resource compiler, no
+  dependency; checked byte for byte against `llvm-rc`'s output for the
+  same `.rc`.  *From where:* Microsoft's documentation of the resource
+  file format and of `VS_VERSIONINFO`, and WiX's of `WixUI`'s
+  customization (its bitmaps' sizes, where the text goes); no code read.
+
+  *A mirror on DigitalOcean Spaces (2026-12-18):* the release workflow's
+  last step copies every file of the release to an S3-compatible bucket
+  (`scripts/release-mirror.sh`, the runners' `aws` command): under
+  `releases/<tag>/` (never changed again, cached a year) and `latest/`
+  (the newest release without a suffix, the older files removed,
+  `latest/VERSION` its tag; cached five minutes), readable by anyone.
+  Only where the `SPACES_BUCKET` variable is set (`SPACES_REGION`, the
+  `SPACES_KEY` and `SPACES_SECRET` secrets: the maintainer's); last, so
+  the GitHub release and the repositories do not wait on it.  The apt
+  and dnf repositories stay on GitHub Pages.  Tried against a local
+  stand-in S3 (moto): three tags, `latest/` moved and pruned, the
+  objects public, their cache headers.
   - *Not verified before CI:* nothing of the policy was compiled locally
     (Docker hung that day); CI's first run is its first build.
 

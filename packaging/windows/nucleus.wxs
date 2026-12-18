@@ -39,7 +39,16 @@
 
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/davidsarosi92/nucleus" />
     <Property Id="ARPHELPLINK" Value="https://github.com/davidsarosi92/nucleus/issues" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/davidsarosi92/nucleus/releases" />
     <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- The pictures (scripts/installer-art.py, from the logo): the icon
+         in Programs and Features and on the Start menu's shortcuts, the
+         dialogs' top band, the welcome and last pages' side. -->
+    <Icon Id="nucleus.ico" SourceFile="$(sys.SOURCEFILEDIR)nucleus.ico" />
+    <Property Id="ARPPRODUCTICON" Value="nucleus.ico" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(sys.SOURCEFILEDIR)banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(sys.SOURCEFILEDIR)dialog.bmp" />
 
     <!-- The dialog's settings (public, so they reach the execution). -->
     <Property Id="SERVICE" Value="1" Secure="yes" />
@@ -82,7 +91,7 @@
                   Description="A command prompt with nucleus and ncsql (nucleus sql -h 127.0.0.1:20035 -U admin)"
                   Target="[System64Folder]cmd.exe"
                   Arguments="/k &quot;&quot;[#NucleusExe]&quot; --version &amp;&amp; echo Try: nucleus sql -h 127.0.0.1:20035 -U admin   or: nucleus service status&quot;"
-                  WorkingDirectory="BINDIR" />
+                  WorkingDirectory="BINDIR" Icon="nucleus.ico" />
         <Shortcut Id="UninstallShortcut" Name="Uninstall Nucleus"
                   Description="Removes Nucleus's programs and service (its settings and data are kept)"
                   Target="[System64Folder]msiexec.exe" Arguments="/x [ProductCode]" />
