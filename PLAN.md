@@ -23546,6 +23546,12 @@ fails part-way left recoverable.
   paused 3.1 / 3.0 / 2.9 → 3.0 / 3.0 / 3.1 s (unchanged: no refusal, the
   patience of gh #51 by design — a paused node is not told from a slow
   one); every run linearizable.
+- **2026-12-18** — **gh #55: a spare port handed to two tests.**  macOS
+  CI: a cluster test's primary could not bind its port ("Address
+  already in use").  `spare_ports` (tests/cli.rs) checked a port free and
+  released it; two tests running side by side could pick the same one
+  before either's server bound it.  Each port is now handed out once
+  per test process.
 - **2026-12-18** — **gh #49, step 3: a node that does not answer a
   ping.**  A paused node accepts connections and so was never refused:
   its followers still waited its patience, up to 3 s.  Now a node
