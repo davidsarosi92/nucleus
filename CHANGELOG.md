@@ -10,6 +10,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Apache Iceberg tables: `read_iceberg('s3://bucket/table')`, the
+  `iceberg` wrapper or a REST catalog (`catalog_uri`), at any snapshot
+  (`snapshot_id`, `as_of`), files pruned, position and equality deletes
+  applied, renamed columns read by field id.
 - Delta Lake tables: `read_delta('s3://bucket/table')` or a foreign
   table of the `delta` wrapper reads a table at its newest version or
   any earlier one (`version`), its checkpoints and commits, partition

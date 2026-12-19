@@ -150,6 +150,12 @@ pub(crate) fn copy_back(
     Ok(())
 }
 
+/// The length a block declares it decompresses to.
+pub fn uncompressed_len(input: &[u8]) -> Result<usize> {
+    let (declared, _) = preamble(input)?;
+    usize::try_from(declared).map_err(|_| bad("declares more bytes than there can be"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

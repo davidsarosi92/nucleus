@@ -1785,3 +1785,241 @@ fn delta_tables_by_version_with_deletion_vectors() {
     assert_eq!(e.code, "0A000", "{e}");
     assert!(e.message.contains("typeWidening"), "{e}");
 }
+
+#[test]
+fn iceberg_tables_by_snapshot_with_deletes() {
+    let mut s = session();
+    let expected = std::fs::read_to_string(fixture("iceberg/expected.txt")).unwrap();
+    let root = fixture("iceberg/sales");
+    let read = |opts: &str| format!("read_iceberg('{root}', moved_paths => 'true'{opts})");
+    let lines: Vec<Vec<String>> = expected
+        .lines()
+        .map(|l| l.split(' ').map(str::to_string).collect())
+        .collect();
+    // Every snapshot as PyIceberg reads it (the last, with equality
+    // deletes, as the generator works it out): appends, a delete
+    // rewriting files, a column renamed and one added, position deletes,
+    // equality deletes.
+    for f in &lines {
+        let (sid, amount, ids) = (&f[1], &f[2], &f[4]);
+        let t = read(&format!(", snapshot_id => '{sid}'"));
+        let got: Vec<String> = rows(&mut s, &format!("SELECT id FROM {t} ORDER BY id"))
+            .into_iter()
+            .map(|mut r| r.remove(0))
+            .collect();
+        assert_eq!(got.join(","), *ids, "snapshot {sid}");
+        let sum: f64 = one(&mut s, &format!("SELECT sum(amount) FROM {t}"))
+            .parse()
+            .unwrap();
+        assert!(
+            (sum - amount.parse::<f64>().unwrap()).abs() < 1e-6,
+            "snapshot {sid}"
+        );
+    }
+    let newest = lines.last().unwrap();
+    let all = read("");
+    assert_eq!(
+        one(&mut s, &format!("SELECT count(*) FROM {all}")),
+        newest[4].split(',').count().to_string()
+    );
+    // The renamed column read from files written before (by its field
+    // id); the added one NULL there.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT id, remark, extra FROM {all} WHERE id IN (3, 7, 65) ORDER BY id")
+        ),
+        vec![
+            vec!["3", "n3", "NULL"],
+            vec!["7", "NULL", "NULL"],
+            vec!["65", "n65", "650"]
+        ]
+    );
+    // An older snapshot by its own schema.
+    let first = read(&format!(", snapshot_id => '{}'", lines[0][1]));
+    assert_eq!(
+        one(&mut s, &format!("SELECT note FROM {first} WHERE id = 4")),
+        "n4"
+    );
+    assert!(s.execute(&format!("SELECT remark FROM {first}")).is_err());
+    // Rows and columns agree, with deletes (read as rows) and without.
+    for sid in [&lines[3][1], &newest[1]] {
+        alike(
+            &mut s,
+            &format!(
+                "SELECT region, count(*), sum(id), min(day), max(remark) FROM {} \
+                 WHERE id > 2 GROUP BY 1 ORDER BY 1",
+                read(&format!(", snapshot_id => '{sid}'"))
+            ),
+        );
+    }
+    // As of a time: after the last, the newest; before the first, none.
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM {}",
+                read(", as_of => '2999-01-01 00:00:00+00'")
+            )
+        ),
+        newest[4].split(',').count().to_string()
+    );
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM {}",
+            read(", as_of => '2001-01-01 00:00:00+00'")
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "42704", "{e}");
+    // The files where the metadata says they are: gone.
+    assert!(
+        s.execute(&format!("SELECT count(*) FROM read_iceberg('{root}')"))
+            .is_err()
+    );
+    // As a foreign table.
+    s.execute("CREATE SERVER ice FOREIGN DATA WRAPPER iceberg")
+        .unwrap();
+    s.execute(&format!(
+        "CREATE FOREIGN TABLE sales_ice SERVER ice OPTIONS (location '{root}', moved_paths 'true')"
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT name, type FROM nc_catalog.foreign_columns \
+             WHERE table_name = 'sales_ice' ORDER BY position"
+        ),
+        vec![
+            vec!["id", "bigint"],
+            vec!["region", "text"],
+            vec!["amount", "double precision"],
+            vec!["day", "date"],
+            vec!["remark", "text"],
+            vec!["extra", "bigint"]
+        ]
+    );
+    // Files a partition or the bounds rule out are not opened: their
+    // data gone, the reads not needing them still answer.
+    let d = Dir::new("iceberg");
+    let copy = d.0.join("sales");
+    copy_dir(Path::new(&root), &copy);
+    let copy_s = copy.to_string_lossy().replace('\\', "/");
+    for f in std::fs::read_dir(copy.join("data/region=us")).unwrap() {
+        std::fs::remove_file(f.unwrap().path()).unwrap();
+    }
+    let ids: Vec<i64> = newest[4].split(',').map(|i| i.parse().unwrap()).collect();
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM read_iceberg('{copy_s}', moved_paths => 'true') \
+                 WHERE region IN ('eu', 'ap')"
+            )
+        ),
+        ids.iter()
+            .filter(|i| *i % 4 == 0 || *i % 4 == 2)
+            .count()
+            .to_string()
+    );
+    // Only the last append's files hold ids from 60: the others removed.
+    for region in ["eu", "ap", "__HIVE_DEFAULT_PARTITION__", "null"] {
+        let Ok(dir) = std::fs::read_dir(copy.join(format!("data/region={region}"))) else {
+            continue;
+        };
+        for f in dir {
+            let p = f.unwrap().path();
+            let name = p.to_string_lossy().replace('\\', "/");
+            if p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("delete-")
+            {
+                continue;
+            }
+            let max: i64 = one(
+                &mut s,
+                &format!(
+                    "SELECT max(id) FROM read_parquet('{name}', hive_partitioning => 'false')"
+                ),
+            )
+            .parse()
+            .unwrap();
+            if max < 60 {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+    }
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM read_iceberg('{copy_s}', moved_paths => 'true', \
+                 snapshot_id => '{}') WHERE id >= 60 AND region <> 'us'",
+                lines[3][1]
+            )
+        ),
+        "6"
+    );
+    // Through a REST catalog: its prefix, the table's metadata, the
+    // secret as a bearer token.
+    let meta_dir = Path::new(&root).join("metadata");
+    let mut metas: Vec<String> = std::fs::read_dir(&meta_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".metadata.json"))
+        .collect();
+    metas.sort();
+    let meta_file = format!("{root}/metadata/{}", metas.last().unwrap());
+    let meta_text = std::fs::read_to_string(&meta_file).unwrap();
+    let (port, asked) = api(move |t, h| {
+        let authorized = h
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer tok9");
+        if !authorized {
+            return (
+                401,
+                vec![],
+                "{\"error\": {\"message\": \"no\"}}".to_string(),
+            );
+        }
+        match t {
+            "/v1/config?warehouse=lake" => (
+                200,
+                vec![],
+                "{\"defaults\": {}, \"overrides\": {\"prefix\": \"p1\"}}".to_string(),
+            ),
+            "/v1/p1/namespaces/db/tables/sales" => (
+                200,
+                vec![],
+                format!("{{\"metadata-location\": \"{meta_file}\", \"metadata\": {meta_text}}}"),
+            ),
+            _ => (404, vec![], "{}".to_string()),
+        }
+    });
+    nucleus_sql::ext::secrets::set_keyring(Some(Arc::new(nucleus_sql::ext::secrets::StaticKey(
+        [5; 32],
+    ))));
+    s.execute("CREATE SECRET catalog_token VALUE 'tok9'")
+        .unwrap();
+    s.execute(&format!(
+        "CREATE SERVER rest_ice FOREIGN DATA WRAPPER iceberg OPTIONS \
+         (catalog_uri 'http://127.0.0.1:{port}', warehouse 'lake', secret 'catalog_token', \
+          moved_paths 'true')"
+    ))
+    .unwrap();
+    s.execute("CREATE FOREIGN TABLE sales_rest SERVER rest_ice OPTIONS (table 'db.sales')")
+        .unwrap();
+    assert_eq!(
+        one(&mut s, "SELECT count(*) FROM sales_rest"),
+        newest[4].split(',').count().to_string()
+    );
+    assert_eq!(
+        targets(&asked)[..2],
+        [
+            "/v1/config?warehouse=lake",
+            "/v1/p1/namespaces/db/tables/sales"
+        ]
+    );
+    s.execute("CREATE FOREIGN TABLE nothing SERVER rest_ice OPTIONS (table 'db.none')")
+        .unwrap_err();
+}

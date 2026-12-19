@@ -325,7 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
-| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y5 (2026-12-19) |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y6 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21470,10 +21470,21 @@ depth, then the table formats, then the rest.
   From the Delta protocol's specification (`PROTOCOL.md`), the roaring
   bitmaps' format specification and ZeroMQ's RFC 32 (Z85); no reader's
   code read.
-- **Y6 — Iceberg.**  A table by its metadata file or through a REST
+- **Y6 — Iceberg** ✅ (2026-12-19).  A table by its metadata file or through a REST
   catalog: snapshots, manifest lists and manifests (Avro, a reader of
   the module's own), partition specs and column statistics deciding
   files, position and equality deletes; time travel by snapshot.
+  `avro.rs` (container files, null/deflate/snappy/zstandard) and
+  `connect/iceberg.rs`: versions 1 and 2; `snapshot_id`, `as_of`;
+  manifests and files ruled out by identity partitions and bounds;
+  columns by Parquet field id; position and equality deletes; REST
+  catalog (bearer or oauth2); `moved_paths`.  Tested against PyIceberg
+  0.12 (`tests/gen_iceberg.py`, equality deletes worked out by the
+  generator: PyIceberg reads none).  Measured, 2M rows, 32 ZSTD files:
+  17 ms whole (PyIceberg 23; `read_parquet` 17 — ZSTD decoding 3x
+  Snappy, a performance item), a partition 7 ms (11), bounds 7 ms (8.6).
+  From the Iceberg spec, the REST OpenAPI document and the Avro spec;
+  no reader's code read.
 - **Y7 — APIs and tools.**  `http_json`'s retries (429 and 5xx, by
   `Retry-After`), POST-bodied APIs, an answer cache with a time to live;
   an MCP server's tools as table functions.

@@ -722,6 +722,81 @@ fn fetch(
     }))
 }
 
+/// The JSON `url` answers — a GET, or with `form` a POST of it
+/// (`application/x-www-form-urlencoded`) — `token` sent as a bearer
+/// token to the URL's origin only (an Iceberg REST catalog's calls).
+pub(super) fn get_json(
+    access: &Access,
+    url: &str,
+    token: Option<&str>,
+    form: Option<&[u8]>,
+) -> Result<Json> {
+    access.policy.check(&Location::Url(url.to_string()))?;
+    let origin = nucleus_http::Url::parse(url).map_err(|e| io(url, e))?;
+    let bearer = token.map(|t| format!("Bearer {t}"));
+    let mut headers: Vec<(&str, &str)> = vec![("Accept", "application/json")];
+    if let Some(b) = &bearer {
+        headers.push(("Authorization", b.as_str()));
+    }
+    if form.is_some() {
+        headers.push(("Content-Type", "application/x-www-form-urlencoded"));
+    }
+    let policy = access.policy.clone();
+    let keep_origin = token.is_some() || form.is_some();
+    let approve = move |u: &nucleus_http::Url| -> std::result::Result<(), String> {
+        if keep_origin && !origin.same_origin(u) {
+            return Err(format!(
+                "a redirect to {u}, another origin, would carry a credential"
+            ));
+        }
+        policy
+            .check(&Location::Url(u.to_string()))
+            .map_err(|e| e.message)
+    };
+    let private = access.policy.private_addresses(url);
+    let allow_all = |_: std::net::IpAddr| true;
+    let options = nucleus_http::Options {
+        redirects: 5,
+        approve: Some(&approve),
+        public_only: !private,
+        allow: if private { Some(&allow_all) } else { None },
+    };
+    let request = nucleus_http::Request {
+        method: if form.is_some() { "POST" } else { "GET" },
+        url,
+        headers: &headers,
+        body: form,
+        timeout: access.timeout,
+        total: Some(access.timeout * 4),
+        limit: PAGE_LIMIT,
+        ..Default::default()
+    };
+    let stream = nucleus_http::open(&request, &options).map_err(|e| io(url, e))?;
+    let status = stream.meta.status;
+    let body = stream.bytes().map_err(|e| io(url, e))?;
+    if !(200..300).contains(&status) {
+        let answer = nucleus_http::Response {
+            status,
+            headers: Vec::new(),
+            body,
+        };
+        let excerpt = answer.body_text(200);
+        let e = Error::io(format!(
+            "{url}: HTTP {status}{}{excerpt}",
+            if excerpt.is_empty() { "" } else { ": " }
+        ));
+        return Err(match status {
+            401 | 403 => e.with_hint("the catalog refused the request: check the secret"),
+            404 => Error::undefined_object(e.message),
+            _ => e,
+        });
+    }
+    let text = std::str::from_utf8(&body)
+        .map_err(|_| Error::untranslatable(format!("{url}: the answer is not UTF-8")))?;
+    Json::parse(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| Error::invalid_text(format!("{url}: the answer is not JSON: {e}")))
+}
+
 /// One series of pages: a binding of the key columns.
 struct Binding {
     base: String,

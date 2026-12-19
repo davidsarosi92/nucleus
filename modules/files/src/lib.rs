@@ -22,6 +22,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+pub mod avro;
 pub mod codec;
 pub mod connect;
 pub mod hash;

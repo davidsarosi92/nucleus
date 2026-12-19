@@ -34,10 +34,12 @@ use crate::ByteSource;
 mod delta;
 mod hf;
 mod http_json;
+mod iceberg;
 mod listed;
 
 pub use delta::Delta;
 pub use http_json::HttpJson;
+pub use iceberg::Iceberg;
 
 /// The most bytes a compressed file or a JSON document is read into
 /// memory with.
@@ -588,6 +590,38 @@ fn location(o: &Options) -> Result<&str> {
                 "a file's foreign table needs a location: OPTIONS (location '…')",
             )
         })
+}
+
+/// A boolean option (`'true'`/`'false'`, `on`/`off`, `1`/`0`); false
+/// when not given.
+fn truthy(o: &Options, k: &str) -> Result<bool> {
+    match o.get(k).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("false" | "off" | "0") => Ok(false),
+        Some("true" | "on" | "1") => Ok(true),
+        Some(v) => Err(Error::invalid_parameter(format!(
+            "{k} is true or false, not \"{v}\""
+        ))),
+    }
+}
+
+/// `%xx` escapes undone (a malformed one kept as written).
+fn percent_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 fn locations(o: &Options) -> Vec<Location> {
@@ -2377,6 +2411,7 @@ pub fn connectors() -> Vec<Arc<dyn Connector>> {
         Arc::new(listed::Listed(JsonFiles::document())),
         Arc::new(listed::Listed(Parquet)),
         Arc::new(Delta),
+        Arc::new(Iceberg),
         Arc::new(HttpJson),
     ]
 }

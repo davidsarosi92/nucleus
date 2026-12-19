@@ -65,6 +65,8 @@ pub struct Column {
     pub data_type: DataType,
     /// Whether it may be NULL.
     pub nullable: bool,
+    /// Its field id (Iceberg's, as a writer sets it).
+    pub field_id: Option<i32>,
 }
 
 /// A column's statistics in a row group.
@@ -303,6 +305,7 @@ impl Footer {
                 name: n.name.clone(),
                 data_type,
                 nullable: n.repetition == schema::Repetition::Optional,
+                field_id: n.field_id,
             });
             shapes.push(shape);
         }

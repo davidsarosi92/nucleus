@@ -11647,6 +11647,16 @@ feature not known here (`typeWidening`, `v2Checkpoint`, …) is refused
 (`0A000`).  `SELECT region, sum(amount) FROM read_delta('s3://lake/sales',
 version => '41') GROUP BY 1`.
 
+*Apache Iceberg* (§M24.5 Y6; `connect/iceberg.rs`, `avro.rs`).
+`read_iceberg('s3://b/t')` (a directory or a `.metadata.json`), the
+`iceberg` wrapper, or a REST catalog (`catalog_uri`, `warehouse`,
+`table 'ns.name'`, the secret as a bearer token or `oauth2`).  Format
+versions 1 and 2 (3: `0A000`).  The current snapshot, `snapshot_id` or
+`as_of`, by its own schema.  Manifests and data files that identity
+partitions or column bounds rule out are not read; columns are found by
+Parquet field id (renames read older files); position and equality
+deletes are applied.  `moved_paths 'true'` reads a copied table.
+
 | Connector | Extensions | Options |
 |---|---|---|
 | `csv` | `csv`, `tsv` | `delimiter` (`,`; `\t` for `.tsv`), `quote`, `escape`, `header` (true), `null` (an unquoted empty field), `skip`, `compression` |
@@ -11654,6 +11664,7 @@ version => '41') GROUP BY 1`.
 | `json` | `json` | `path` (`data.items`: where the rows are) |
 | `parquet` | `parquet`, `parq` | — |
 | `delta` | — | `version` (the newest) |
+| `iceberg` | — | `snapshot_id`, `as_of`, `moved_paths`; REST: `catalog_uri`, `warehouse`, `table`, `secret`, `oauth2` |
 | `http_json` | — | `url` (or a path under `base_url`), `path`, `pagination` and its options, `max_pages` (1000), `params`, `list_separator`, `columns`, `header_name`, `not_found` (`error`; `empty`), `timeout_ms` (30000, each request) |
 
 Types: CSV's by its first 1000 rows (whole numbers without leading

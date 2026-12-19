@@ -198,6 +198,7 @@ pub(crate) struct SchemaElement {
     pub(crate) scale: Option<i32>,
     pub(crate) precision: Option<i32>,
     pub(crate) logical: Option<Logical>,
+    pub(crate) field_id: Option<i32>,
 }
 
 fn schema_element<'a>(r: &mut Reader<'a>, ty: u8) -> Result<SchemaElement> {
@@ -212,6 +213,7 @@ fn schema_element<'a>(r: &mut Reader<'a>, ty: u8) -> Result<SchemaElement> {
             6 => e.converted = Some(r.i32(t)?),
             7 => e.scale = Some(r.i32(t)?),
             8 => e.precision = Some(r.i32(t)?),
+            9 => e.field_id = Some(r.i32(t)?),
             10 => e.logical = logical(r, t)?,
             _ => r.skip(t)?,
         }

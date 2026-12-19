@@ -1,0 +1,289 @@
+{
+ "location": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales",
+ "table-uuid": "df14130e-87ba-4b84-a4a9-8531c8d3de2e",
+ "last-updated-ms": 1797678417541,
+ "last-column-id": 6,
+ "schemas": [
+  {
+   "type": "struct",
+   "fields": [
+    {
+     "id": 1,
+     "name": "id",
+     "type": "long",
+     "required": false
+    },
+    {
+     "id": 2,
+     "name": "region",
+     "type": "string",
+     "required": false
+    },
+    {
+     "id": 3,
+     "name": "amount",
+     "type": "double",
+     "required": false
+    },
+    {
+     "id": 4,
+     "name": "day",
+     "type": "date",
+     "required": false
+    },
+    {
+     "id": 5,
+     "name": "note",
+     "type": "string",
+     "required": false
+    }
+   ],
+   "schema-id": 0,
+   "identifier-field-ids": []
+  },
+  {
+   "type": "struct",
+   "fields": [
+    {
+     "id": 1,
+     "name": "id",
+     "type": "long",
+     "required": false
+    },
+    {
+     "id": 2,
+     "name": "region",
+     "type": "string",
+     "required": false
+    },
+    {
+     "id": 3,
+     "name": "amount",
+     "type": "double",
+     "required": false
+    },
+    {
+     "id": 4,
+     "name": "day",
+     "type": "date",
+     "required": false
+    },
+    {
+     "id": 5,
+     "name": "remark",
+     "type": "string",
+     "required": false
+    },
+    {
+     "id": 6,
+     "name": "extra",
+     "type": "long",
+     "required": false
+    }
+   ],
+   "schema-id": 1,
+   "identifier-field-ids": []
+  }
+ ],
+ "current-schema-id": 1,
+ "partition-specs": [
+  {
+   "spec-id": 0,
+   "fields": []
+  },
+  {
+   "spec-id": 1,
+   "fields": [
+    {
+     "source-id": 2,
+     "field-id": 1000,
+     "transform": "identity",
+     "name": "region"
+    }
+   ]
+  }
+ ],
+ "default-spec-id": 1,
+ "last-partition-id": 1000,
+ "properties": {},
+ "current-snapshot-id": 3565442586722283335,
+ "snapshots": [
+  {
+   "snapshot-id": 2179839631889446859,
+   "sequence-number": 1,
+   "timestamp-ms": 1797678415495,
+   "manifest-list": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/snap-2179839631889446859-0-7404773d-2bca-496e-b578-b6450f320b42.avro",
+   "summary": {
+    "operation": "append",
+    "added-files-size": "8413",
+    "added-data-files": "4",
+    "added-records": "40",
+    "changed-partition-count": "4",
+    "total-data-files": "4",
+    "total-delete-files": "0",
+    "total-records": "40",
+    "total-files-size": "8413",
+    "total-position-deletes": "0",
+    "total-equality-deletes": "0"
+   },
+   "schema-id": 0
+  },
+  {
+   "snapshot-id": 4973986616435282999,
+   "parent-snapshot-id": 2179839631889446859,
+   "sequence-number": 2,
+   "timestamp-ms": 1797678415506,
+   "manifest-list": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/snap-4973986616435282999-0-3d38aa57-6587-440e-91f7-8fe69a2ff7c5.avro",
+   "summary": {
+    "operation": "append",
+    "added-files-size": "8110",
+    "added-data-files": "4",
+    "added-records": "20",
+    "changed-partition-count": "4",
+    "total-data-files": "8",
+    "total-delete-files": "0",
+    "total-records": "60",
+    "total-files-size": "16523",
+    "total-position-deletes": "0",
+    "total-equality-deletes": "0"
+   },
+   "schema-id": 0
+  },
+  {
+   "snapshot-id": 5588211076978706369,
+   "parent-snapshot-id": 4973986616435282999,
+   "sequence-number": 3,
+   "timestamp-ms": 1797678415528,
+   "manifest-list": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/snap-5588211076978706369-0-7d71423f-3070-47b7-8b7d-2625d3e6f525.avro",
+   "summary": {
+    "operation": "overwrite",
+    "added-files-size": "2097",
+    "removed-files-size": "2109",
+    "added-data-files": "1",
+    "deleted-data-files": "1",
+    "added-records": "9",
+    "deleted-records": "10",
+    "changed-partition-count": "1",
+    "total-data-files": "8",
+    "total-delete-files": "0",
+    "total-records": "59",
+    "total-files-size": "16511",
+    "total-position-deletes": "0",
+    "total-equality-deletes": "0"
+   },
+   "schema-id": 0
+  },
+  {
+   "snapshot-id": 2371743001725969024,
+   "parent-snapshot-id": 5588211076978706369,
+   "sequence-number": 4,
+   "timestamp-ms": 1797678415541,
+   "manifest-list": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/snap-2371743001725969024-0-401e7548-6dc8-4354-8dd5-75e7d2758c3f.avro",
+   "summary": {
+    "operation": "append",
+    "added-files-size": "9523",
+    "added-data-files": "4",
+    "added-records": "12",
+    "changed-partition-count": "4",
+    "total-data-files": "12",
+    "total-delete-files": "0",
+    "total-records": "71",
+    "total-files-size": "26034",
+    "total-position-deletes": "0",
+    "total-equality-deletes": "0"
+   },
+   "schema-id": 1
+  },
+  {
+   "snapshot-id": 2777757126277682433,
+   "parent-snapshot-id": 2371743001725969024,
+   "sequence-number": 5,
+   "timestamp-ms": 1797678416541,
+   "manifest-list": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/snap-2777757126277682433-deletes.avro",
+   "summary": {
+    "operation": "delete"
+   },
+   "schema-id": 1
+  },
+  {
+   "snapshot-id": 3565442586722283335,
+   "parent-snapshot-id": 2777757126277682433,
+   "sequence-number": 6,
+   "timestamp-ms": 1797678417541,
+   "manifest-list": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/snap-3565442586722283335-deletes.avro",
+   "summary": {
+    "operation": "delete"
+   },
+   "schema-id": 1
+  }
+ ],
+ "snapshot-log": [
+  {
+   "snapshot-id": 2179839631889446859,
+   "timestamp-ms": 1797678415495
+  },
+  {
+   "snapshot-id": 4973986616435282999,
+   "timestamp-ms": 1797678415506
+  },
+  {
+   "snapshot-id": 5588211076978706369,
+   "timestamp-ms": 1797678415528
+  },
+  {
+   "snapshot-id": 2371743001725969024,
+   "timestamp-ms": 1797678415541
+  },
+  {
+   "snapshot-id": 2777757126277682433,
+   "timestamp-ms": 1797678416541
+  },
+  {
+   "snapshot-id": 3565442586722283335,
+   "timestamp-ms": 1797678417541
+  }
+ ],
+ "metadata-log": [
+  {
+   "metadata-file": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/00000-a23726f8-2933-4c0e-9156-c69a422d3d58.metadata.json",
+   "timestamp-ms": 1797678415470
+  },
+  {
+   "metadata-file": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/00001-924f7697-3afe-400d-af5d-a64b2bf41b13.metadata.json",
+   "timestamp-ms": 1797678415475
+  },
+  {
+   "metadata-file": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/00002-a054f897-cdd3-47a4-a37f-fd1862f66788.metadata.json",
+   "timestamp-ms": 1797678415495
+  },
+  {
+   "metadata-file": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/00003-20bf1d44-963d-4548-984c-f52a72afcf7d.metadata.json",
+   "timestamp-ms": 1797678415506
+  },
+  {
+   "metadata-file": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/00004-12e2b837-25b8-475d-8d2b-172571969010.metadata.json",
+   "timestamp-ms": 1797678415528
+  },
+  {
+   "metadata-file": "file:///var/folders/lj/vxp0njpn4nz5v58pk8jyn9kc0000gn/T/nucleus-iceberg-evxougxg/db/sales/metadata/00005-e333b017-0f3c-4ff3-b13a-1586b9085aa1.metadata.json",
+   "timestamp-ms": 1797678415532
+  }
+ ],
+ "sort-orders": [
+  {
+   "order-id": 0,
+   "fields": []
+  }
+ ],
+ "default-sort-order-id": 0,
+ "refs": {
+  "main": {
+   "snapshot-id": 3565442586722283335,
+   "type": "branch"
+  }
+ },
+ "statistics": [],
+ "partition-statistics": [],
+ "format-version": 2,
+ "last-sequence-number": 6
+}

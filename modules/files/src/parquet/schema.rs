@@ -55,6 +55,8 @@ pub(crate) struct Node {
     pub(crate) end_leaf: usize,
     pub(crate) list: bool,
     pub(crate) map: bool,
+    /// The element's field id, if written.
+    pub(crate) field_id: Option<i32>,
 }
 
 /// How a leaf's physical values become [`Value`]s.
@@ -322,6 +324,7 @@ impl Schema {
             end_leaf: 0,
             list: false,
             map: false,
+            field_id: None,
         });
         let mut next = 1;
         let n = root.num_children.unwrap_or(0);
@@ -376,6 +379,7 @@ impl Schema {
             end_leaf: 0,
             list,
             map,
+            field_id: e.field_id,
         });
         let mut path = path;
         path.push(e.name.clone());

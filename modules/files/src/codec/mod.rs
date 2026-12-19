@@ -101,6 +101,22 @@ fn zstd(input: &[u8], len: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A Zstandard frame of a size not known before: at most `limit` bytes.
+pub fn zstd_up_to(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut src = input;
+    let dec = ruzstd::decoding::StreamingDecoder::new(&mut src)
+        .map_err(|e| corrupt(format!("ZSTD: {e}")))?;
+    let mut out = Vec::new();
+    dec.take(limit as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| corrupt(format!("ZSTD: {e}")))?;
+    if out.len() > limit {
+        return Err(corrupt("ZSTD: more than the limit"));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
