@@ -39,9 +39,12 @@ use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
 use nucleus_sql::ext::foreign::{
-    AggFunc, Aggregation, Conjunct, Connector, Context, Join, JoinKind, Location, Op, Options,
-    Order, OrderKey, RemoteTable, Request, Rows, SourceColumn, Support,
+    AggFunc, Aggregation, Change, Conjunct, Connector, Context, Join, JoinKind, Location, Op,
+    Options, Order, OrderKey, Remote, RemoteTable, Request, Rows, SourceColumn, Support,
 };
 use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 
@@ -343,6 +346,146 @@ fn same_equality(t: DataType) -> bool {
     sql_type(t).is_some() && !matches!(t, DataType::Real | DataType::Float | DataType::Interval)
 }
 
+/// A value as SQL to write (`INSERT`, `UPDATE … SET`): a typed literal
+/// where the type is one both read alike, else an untyped one the target
+/// column's type reads (uuid, json, bytea, arrays, pgvector's `vector`).
+fn write_literal(v: &Value, t: DataType) -> String {
+    match v {
+        Value::Null => "NULL".to_string(),
+        v => literal(v, t).unwrap_or_else(|| {
+            quote_literal(&match v {
+                Value::Text(s) => s.clone(),
+                v => v.render(),
+            })
+        }),
+    }
+}
+
+/// A remote transaction held for the local one (PLAN.md §M24.5 Y4): its
+/// connection (`None` once ended), its cursors counted, whether it wrote.
+struct Held {
+    client: Mutex<Option<Client>>,
+    cursors: AtomicU64,
+    wrote: AtomicBool,
+}
+
+impl Held {
+    /// Runs `f` on its connection.
+    fn with<T>(&self, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+        let mut c = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        match c.as_mut() {
+            Some(c) => f(c),
+            None => Err(Error::internal("the remote transaction has ended")),
+        }
+    }
+}
+
+/// [`Held`] as the local transaction keeps it.
+struct HeldRemote(Arc<Held>);
+
+impl Remote for HeldRemote {
+    fn handle(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        self.0.clone()
+    }
+
+    fn wrote(&self) -> bool {
+        self.0.wrote.load(Relaxed)
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        let c = self
+            .0
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(mut c) = c else {
+            return Err(Error::internal("the remote transaction has ended"));
+        };
+        let r = c.commit();
+        c.close();
+        Ok(r?)
+    }
+
+    fn rollback(&mut self) {
+        if let Some(mut c) = self
+            .0
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = c.rollback();
+            c.close();
+        }
+    }
+
+    fn savepoint(&mut self, name: &str) -> Result<()> {
+        self.0.with(|c| Ok(c.savepoint(name)?))
+    }
+
+    fn rollback_to(&mut self, name: &str) -> Result<()> {
+        self.0.with(|c| Ok(c.rollback_to_savepoint(name)?))
+    }
+
+    fn release(&mut self, name: &str) -> Result<()> {
+        self.0.with(|c| Ok(c.release_savepoint(name)?))
+    }
+}
+
+/// Where a read's rows come from: a transaction of its own, or a cursor
+/// in the held one.
+enum Reader {
+    Own(Option<Box<Client>>),
+    Held {
+        held: Arc<Held>,
+        cursor: String,
+        done: bool,
+    },
+}
+
+impl Reader {
+    /// The answer to `sql` (a `FETCH`); `None` once finished.
+    fn fetch(&mut self, sql: &str) -> Option<Result<Vec<crate::client::QueryResult>>> {
+        match self {
+            Reader::Own(c) => Some(c.as_mut()?.simple_query(sql).map_err(Into::into)),
+            Reader::Held { held, done, .. } => {
+                if *done {
+                    return None;
+                }
+                Some(held.with(|c| Ok(c.simple_query(sql)?)))
+            }
+        }
+    }
+
+    /// The last rows read: its own transaction committed (the snapshot
+    /// let go), or its cursor closed.
+    fn finish(&mut self) {
+        match self {
+            Reader::Own(c) => {
+                if let Some(mut c) = c.take() {
+                    let _ = c.commit();
+                    (*c).close();
+                }
+            }
+            Reader::Held { held, cursor, done } => {
+                if !*done {
+                    *done = true;
+                    let _ = held.with(|c| Ok(c.execute(&format!("CLOSE {cursor}"))?));
+                }
+            }
+        }
+    }
+
+    /// A failure: no more reads (the held transaction ends with the local).
+    fn fail(&mut self) {
+        match self {
+            Reader::Own(c) => *c = None,
+            Reader::Held { done, .. } => *done = true,
+        }
+    }
+}
+
 /// The columns of a remote table, by its catalog.
 fn remote_columns(client: &mut Client, table: &str) -> Result<Vec<SourceColumn>> {
     let r = client.query(
@@ -360,6 +503,29 @@ fn remote_columns(client: &mut Client, table: &str) -> Result<Vec<SourceColumn>>
             nullable: row[2].as_deref() != Some("t"),
         })
         .collect())
+}
+
+impl Postgres {
+    /// The local transaction's remote one on this connection (its server
+    /// and user), begun `REPEATABLE READ` the first time; `None` where the
+    /// read holds none.
+    fn held(&self, cx: &Context, o: &Options) -> Result<Option<Arc<Held>>> {
+        let id: Vec<&str> = ["host", "port", "dbname", "user", "sslmode", "secret"]
+            .iter()
+            .map(|k| o.get(k).unwrap_or(""))
+            .collect();
+        let key = format!("postgres\u{0}{}", id.join("\u{0}"));
+        let handle = cx.transaction(&key, &mut || {
+            let mut c = connect(self, cx, o)?;
+            c.begin(Isolation::RepeatableRead, false)?;
+            Ok(Box::new(HeldRemote(Arc::new(Held {
+                client: Mutex::new(Some(c)),
+                cursors: AtomicU64::new(0),
+                wrote: AtomicBool::new(false),
+            }))))
+        })?;
+        Ok(handle.and_then(|h| h.downcast::<Held>().ok()))
+    }
 }
 
 impl Connector for Postgres {
@@ -439,6 +605,119 @@ impl Connector for Postgres {
             .and_then(|s| s.parse().ok())
             .unwrap_or(-1.0);
         Ok((rows > 2.0 * size as f64).then(|| size as f64 / rows))
+    }
+
+    /// `INSERT` (500 rows a statement), `UPDATE … SET column = value` and
+    /// `DELETE`, their conditions as a read's; in the local transaction's
+    /// remote one, else in one of its own committed at once.
+    fn modify(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        change: &Change,
+    ) -> Result<u64> {
+        let table = remote_table(o)?;
+        let conds = |cs: &[Conjunct]| -> Result<String> {
+            if cs.is_empty() {
+                return Ok(String::new());
+            }
+            let parts = cs
+                .iter()
+                .map(|c| {
+                    deparse(c, cols).ok_or_else(|| {
+                        Error::internal(format!("a condition sent that cannot be written: {c:?}"))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!(" WHERE {}", parts.join(" AND ")))
+        };
+        let statements: Vec<String> = match change {
+            Change::Insert { columns, rows } if columns.is_empty() => rows
+                .iter()
+                .map(|_| format!("INSERT INTO {table} DEFAULT VALUES"))
+                .collect(),
+            Change::Insert { columns, rows } => {
+                let names: Vec<String> = columns
+                    .iter()
+                    .map(|&c| quote_ident(&cols[c].name))
+                    .collect();
+                rows.chunks(500)
+                    .map(|chunk| {
+                        let values: Vec<String> = chunk
+                            .iter()
+                            .map(|r| {
+                                let vs: Vec<String> = r
+                                    .iter()
+                                    .zip(columns)
+                                    .map(|(v, &c)| write_literal(v, cols[c].ty))
+                                    .collect();
+                                format!("({})", vs.join(", "))
+                            })
+                            .collect();
+                        format!(
+                            "INSERT INTO {table} ({}) VALUES {}",
+                            names.join(", "),
+                            values.join(", ")
+                        )
+                    })
+                    .collect()
+            }
+            Change::Update { set, conjuncts } => {
+                if set.is_empty() {
+                    return Ok(0);
+                }
+                let sets: Vec<String> = set
+                    .iter()
+                    .map(|(c, v)| {
+                        format!(
+                            "{} = {}",
+                            quote_ident(&cols[*c].name),
+                            write_literal(v, cols[*c].ty)
+                        )
+                    })
+                    .collect();
+                vec![format!(
+                    "UPDATE {table} SET {}{}",
+                    sets.join(", "),
+                    conds(conjuncts)?
+                )]
+            }
+            Change::Delete { conjuncts } => {
+                vec![format!("DELETE FROM {table}{}", conds(conjuncts)?)]
+            }
+        };
+        match self.held(cx, o)? {
+            Some(held) => {
+                held.wrote.store(true, Relaxed);
+                held.with(|c| {
+                    let mut n = 0;
+                    for s in &statements {
+                        n += c.execute(s)?;
+                    }
+                    Ok(n)
+                })
+            }
+            None => {
+                let mut c = connect(self, cx, o)?;
+                c.begin(Isolation::RepeatableRead, false)?;
+                let mut n = 0;
+                for s in &statements {
+                    match c.execute(s) {
+                        Ok(k) => n += k,
+                        Err(e) => {
+                            let _ = c.rollback();
+                            c.close();
+                            return Err(e.into());
+                        }
+                    }
+                }
+                let r = c.commit();
+                c.close();
+                r?;
+                Ok(n)
+            }
+        }
     }
 
     /// Inner and left joins on equal columns of a type whose equality is
@@ -627,17 +906,40 @@ impl Connector for Postgres {
         if let Some(l) = req.limit {
             sql.push_str(&format!(" LIMIT {l}"));
         }
-        let mut client = connect(self, cx, o)?;
-        client.begin(Isolation::RepeatableRead, true)?;
-        client.execute(&format!("DECLARE nucleus_read NO SCROLL CURSOR FOR {sql}"))?;
+        // In the local transaction's remote one when it holds one (one
+        // snapshot for its reads, its own writes seen), else its own.
+        let (mut reader, cursor) = match self.held(cx, o)? {
+            Some(held) => {
+                let cursor = format!("nucleus_read_{}", held.cursors.fetch_add(1, Relaxed));
+                held.with(|c| {
+                    Ok(c.execute(&format!("DECLARE {cursor} NO SCROLL CURSOR FOR {sql}"))?)
+                })?;
+                (
+                    Reader::Held {
+                        held,
+                        cursor: cursor.clone(),
+                        done: false,
+                    },
+                    cursor,
+                )
+            }
+            None => {
+                let mut client = connect(self, cx, o)?;
+                client.begin(Isolation::RepeatableRead, true)?;
+                client.execute(&format!("DECLARE nucleus_read NO SCROLL CURSOR FOR {sql}"))?;
+                (
+                    Reader::Own(Some(Box::new(client))),
+                    "nucleus_read".to_string(),
+                )
+            }
+        };
         let width = match &req.aggregate {
             Some(a) => a.group.len() + a.aggs.len(),
             None => cols.len(),
         };
         let mut converter: Option<RowConverter> = None;
         let mut batch: std::vec::IntoIter<Vec<Value>> = Vec::new().into_iter();
-        let mut client = Some(client);
-        let fetch_sql = format!("FETCH FORWARD {fetch} FROM nucleus_read");
+        let fetch_sql = format!("FETCH FORWARD {fetch} FROM {cursor}");
         Ok(Box::new(std::iter::from_fn(move || {
             loop {
                 if let Some(vals) = batch.next() {
@@ -647,20 +949,15 @@ impl Connector for Postgres {
                     }
                     return Some(Ok(row));
                 }
-                let c = client.as_mut()?;
-                let got = match c.simple_query(&fetch_sql) {
+                let got = match reader.fetch(&fetch_sql)? {
                     Ok(mut r) => r.pop(),
                     Err(e) => {
-                        client = None;
-                        return Some(Err(e.into()));
+                        reader.fail();
+                        return Some(Err(e));
                     }
                 };
                 let Some(r) = got.filter(|r| !r.rows.is_empty()) else {
-                    // Done: the snapshot let go, the connection closed.
-                    if let Some(mut c) = client.take() {
-                        let _ = c.commit();
-                        c.close();
-                    }
+                    reader.finish();
                     return None;
                 };
                 let conv = converter.get_or_insert_with(|| RowConverter::new(&r.columns));
@@ -669,7 +966,7 @@ impl Connector for Postgres {
                     match conv.convert(row) {
                         Ok(v) => rows.push(v),
                         Err(e) => {
-                            client = None;
+                            reader.fail();
                             return Some(Err(e));
                         }
                     }

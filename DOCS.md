@@ -11713,9 +11713,30 @@ certificate, `require` and `prefer` encrypt), `connect_timeout`,
 `fetch_size` (10000); `user` and `secret`; `schema_name` and
 `table_name` (or `table 'schema.name'`).  `IMPORT FOREIGN SCHEMA` reads
 the remote catalog (tables, views, materialized views, foreign and
-partitioned tables).  Each read is one `REPEATABLE READ READ ONLY`
-transaction, its rows by a cursor; two foreign tables of one server in
-one statement are two snapshots unless their join was sent (§M24.5).  Sent: a conjunct on a column
+partitioned tables).  A remote `REPEATABLE READ`
+transaction is held for the local one (`Context::transaction`, one per
+server and user): every read and write of the local transaction — a
+statement's, a block's — goes through it, so they share one snapshot and
+see their own writes; each read is a cursor in it.  It commits just
+before the local transaction, rolls back with it, and the local
+savepoints are its own (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE`; one begun
+after a savepoint goes whole when the block returns to it).  As
+postgres_fdw's, without two-phase commit: a local commit that fails after
+the remote one wrote is `40003` (statement completion unknown) — the
+remote writes stay, and autocommit does not run the statement again.  A
+read on a worker's thread, or outside a session, has a transaction of its
+own.
+
+Writes: `INSERT` (its rows made here — `VALUES` or a query, a column not
+named the remote default — sent 500 rows a statement), `UPDATE … SET
+column = value` and `DELETE`, their `WHERE` sent whole: every condition
+one the connector decides exactly (as a read's), the values set constants
+(parameters taken in), else `0A000` and nothing written —
+`RETURNING`, `ON CONFLICT` and `SET n = n + 1` too.  They need `INSERT`,
+`UPDATE`, `DELETE` (and `SELECT` for a `WHERE`) on the foreign table; the
+remote errors keep their SQLSTATE (`23505`).  A value of a type both read
+alike is written typed, any other as text its column's type reads (uuid,
+json, bytea, arrays, `vector`).  Sent: a conjunct on a column
 of a type both read alike (booleans, numbers, text, dates and times,
 intervals) against a typed literal — `=`, `<>`, `IN` and `IS NULL` as
 written, ranges and `[I]LIKE` on text under `COLLATE "C"` (nucleus

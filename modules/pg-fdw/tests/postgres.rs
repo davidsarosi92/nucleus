@@ -1272,6 +1272,158 @@ fn connector(pg: &Pg) {
     s.execute("IMPORT FOREIGN SCHEMA shop LIMIT TO (wide) FROM SERVER shop INTO public")
         .unwrap();
     assert!(!explain(&mut s, "SELECT id FROM wide WHERE bucket < 10").contains("(rows="));
+    // Writes (§M24.5 Y4): INSERT's rows made here, UPDATE and DELETE sent
+    // whole, in the remote transaction the local one holds.
+    c.simple_query(
+        "CREATE TABLE shop.notes (id int8 PRIMARY KEY, body text, at date DEFAULT '2026-01-01', tags jsonb);
+         GRANT ALL ON shop.notes TO u_scram;",
+    )
+    .unwrap();
+    s.execute("IMPORT FOREIGN SCHEMA shop LIMIT TO (notes) FROM SERVER shop INTO public")
+        .unwrap();
+    let tag = |s: &mut Session, sql: &str| -> String {
+        match s
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .pop()
+        {
+            Some(Output::Command(t)) => t,
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    assert_eq!(
+        tag(
+            &mut s,
+            "INSERT INTO notes (id, body, tags) VALUES (1, 'one', '{\"a\": 1}'), (2, 'it''s two', NULL)"
+        ),
+        "INSERT 0 2"
+    );
+    assert_eq!(
+        tag(
+            &mut s,
+            "INSERT INTO notes (id, body) SELECT id, customer FROM orders WHERE id BETWEEN 10 AND 12"
+        ),
+        "INSERT 0 3"
+    );
+    assert_eq!(
+        scalar(&mut c, "SELECT count(*) FROM shop.notes").as_deref(),
+        Some("5")
+    );
+    // The remote default for a column not given; the values as written.
+    assert_eq!(
+        scalar(
+            &mut c,
+            "SELECT at || ' ' || body || ' ' || (tags->>'a') FROM shop.notes WHERE id = 1"
+        )
+        .as_deref(),
+        Some("2026-01-01 one 1")
+    );
+    assert_eq!(
+        scalar(&mut c, "SELECT body FROM shop.notes WHERE id = 2").as_deref(),
+        Some("it's two")
+    );
+    assert_eq!(
+        tag(
+            &mut s,
+            "UPDATE notes SET body = 'eleven', at = '2026-02-02' WHERE id = 11"
+        ),
+        "UPDATE 1"
+    );
+    assert_eq!(
+        tag(
+            &mut s,
+            "DELETE FROM notes WHERE id >= 10 AND body <> 'eleven'"
+        ),
+        "DELETE 2"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id, body, at FROM notes ORDER BY id"),
+        vec![
+            vec!["1", "one", "2026-01-01"],
+            vec!["2", "it's two", "2026-01-01"],
+            vec!["11", "eleven", "2026-02-02"],
+        ]
+    );
+    // With the local transaction: its own writes seen, others' not until
+    // it commits; rolled back with it; savepoints its own.
+    s.execute("BEGIN").unwrap();
+    s.execute("INSERT INTO notes (id, body) VALUES (3, 'three')")
+        .unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM notes"), vec![vec!["4"]]);
+    assert_eq!(
+        scalar(&mut c, "SELECT count(*) FROM shop.notes").as_deref(),
+        Some("3")
+    );
+    s.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        scalar(&mut c, "SELECT count(*) FROM shop.notes").as_deref(),
+        Some("3")
+    );
+    s.execute("BEGIN").unwrap();
+    s.execute("INSERT INTO notes (id, body) VALUES (3, 'three')")
+        .unwrap();
+    s.execute("SAVEPOINT a").unwrap();
+    s.execute("DELETE FROM notes WHERE id = 1").unwrap();
+    s.execute("ROLLBACK TO a").unwrap();
+    s.execute("SAVEPOINT b").unwrap();
+    s.execute("UPDATE notes SET body = 'uno' WHERE id = 1")
+        .unwrap();
+    s.execute("RELEASE b").unwrap();
+    s.execute("COMMIT").unwrap();
+    assert_eq!(
+        scalar(
+            &mut c,
+            "SELECT string_agg(id || ':' || body, ',' ORDER BY id) FROM shop.notes"
+        )
+        .as_deref(),
+        Some("1:uno,2:it's two,3:three,11:eleven")
+    );
+    // One snapshot for a block's reads: a change made there after its
+    // first read is not seen until it ends.
+    s.execute("BEGIN").unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM notes"), vec![vec!["4"]]);
+    c.simple_query("INSERT INTO shop.notes (id, body) VALUES (4, 'four')")
+        .unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM notes"), vec![vec!["4"]]);
+    s.execute("COMMIT").unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM notes"), vec![vec!["5"]]);
+    // A remote failure fails the block; ROLLBACK ends both.
+    s.execute("BEGIN").unwrap();
+    s.execute("INSERT INTO notes (id, body) VALUES (5, 'five')")
+        .unwrap();
+    let e = s
+        .execute("INSERT INTO notes (id, body) VALUES (1, 'again')")
+        .unwrap_err();
+    assert_eq!(e.code, "23505", "{e}");
+    assert_eq!(s.execute("SELECT 1").unwrap_err().code, "25P02");
+    s.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        scalar(&mut c, "SELECT count(*) FROM shop.notes WHERE id = 5").as_deref(),
+        Some("0")
+    );
+    // Not sent, refused, nothing written.
+    for q in [
+        "UPDATE notes SET body = body || '!' WHERE id = 1",
+        "DELETE FROM notes WHERE length(body) > 3",
+        "INSERT INTO notes (id, body) VALUES (9, 'x') RETURNING id",
+        "INSERT INTO notes (id, body) VALUES (9, 'x') ON CONFLICT DO NOTHING",
+    ] {
+        let e = s.execute(q).unwrap_err();
+        assert_eq!(e.code, "0A000", "{q}: {e}");
+    }
+    assert_eq!(
+        scalar(&mut c, "SELECT count(*) FROM shop.notes").as_deref(),
+        Some("5")
+    );
+    // Privileges: a role without INSERT is refused.
+    s.execute("CREATE ROLE clerk LOGIN").unwrap();
+    s.execute("GRANT SELECT ON notes TO clerk").unwrap();
+    s.execute("SET ROLE clerk").unwrap();
+    let e = s
+        .execute("INSERT INTO notes (id, body) VALUES (8, 'eight')")
+        .unwrap_err();
+    assert!(e.code == "42501" && e.message.contains("notes"), "{e}");
+    s.execute("RESET ROLE").unwrap();
     // Text's extremes by bytes, whatever the remote column's collation.
     assert_eq!(
         rows(&mut s, "SELECT min(v), max(v) FROM \"Mixed Case\""),

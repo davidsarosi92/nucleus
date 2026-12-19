@@ -311,6 +311,9 @@ struct Block {
     /// Its savepoints' names, the innermost last: the transaction holds
     /// one savepoint for each (set when it begins, for those before).
     savepoints: Vec<String>,
+    /// The remote transactions its reads and writes of foreign tables
+    /// hold (PLAN.md §M24.5 Y4), rolled back when it is dropped.
+    foreign: crate::foreign::Held,
 }
 
 /// The session setting whose time (or `commit n`) every statement and
@@ -1111,19 +1114,30 @@ impl Session {
                         failed: false,
                         dropped: false,
                         savepoints: Vec::new(),
+                        foreign: crate::foreign::Held::default(),
                     });
                 }
                 Ok(Output::Command("BEGIN".into()))
             }
             Statement::Commit => {
-                let Some(block) = self.block.take() else {
+                let Some(mut block) = self.block.take() else {
                     return Ok(Output::Command("COMMIT".into()));
                 };
                 if block.failed {
                     return Ok(Output::Command("ROLLBACK".into()));
                 }
-                if let Some(txn) = block.txn {
-                    let committed = txn.commit()?;
+                if let Some(txn) = block.txn.take() {
+                    // The foreign tables' remote transactions first.
+                    let wrote = match block.foreign.commit() {
+                        Ok(w) => w,
+                        Err(e) => {
+                            txn.rollback();
+                            return Err(e);
+                        }
+                    };
+                    let committed = txn
+                        .commit()
+                        .map_err(|e| crate::foreign::unknown_if(wrote, e.into()))?;
                     self.last_commit = self.last_commit.max(committed.into());
                     if block.dropped {
                         crate::online_index::mark_dropped();
@@ -1155,6 +1169,10 @@ impl Session {
                     block.failed = true;
                     return Err(e.into());
                 }
+                if let Err(e) = block.foreign.savepoint() {
+                    block.failed = true;
+                    return Err(e);
+                }
                 block.savepoints.push(name.clone());
                 Ok(Output::Command("SAVEPOINT".into()))
             }
@@ -1181,6 +1199,10 @@ impl Session {
                         return Err(e.into());
                     }
                 }
+                if let Err(e) = block.foreign.rollback_to(at) {
+                    block.failed = true;
+                    return Err(e);
+                }
                 block.savepoints.truncate(at + 1);
                 block.failed = false;
                 Ok(Output::Command("ROLLBACK".into()))
@@ -1206,6 +1228,10 @@ impl Session {
                     for _ in at..block.savepoints.len() {
                         txn.release_savepoint();
                     }
+                }
+                if let Err(e) = block.foreign.release(at) {
+                    block.failed = true;
+                    return Err(e);
                 }
                 block.savepoints.truncate(at);
                 Ok(Output::Command("RELEASE".into()))
@@ -1946,10 +1972,16 @@ impl Session {
         let opts = options(&TxnMode::default(), self.default_isolation, read_only(stmt));
         let mut txn = self.kv.begin(opts)?;
         let now = crate::datetime::from_system(self.kv.wall_clock());
+        let before = crate::foreign::install(crate::foreign::Held::default());
         let out = crate::datetime::with_now(now, &self.kv, || {
             execute(txn.as_mut(), &self.registry, stmt, params, sink)
-        })?;
-        let committed = txn.commit()?;
+        });
+        let mut held = crate::foreign::uninstall(before);
+        let out = out?;
+        let wrote = held.commit()?;
+        let committed = txn
+            .commit()
+            .map_err(|e| crate::foreign::unknown_if(wrote, e.into()))?;
         let out = self.after_commit(stmt, out, committed)?;
         self.after_statement(!opts.read_only);
         Ok(Output::Command(deliver(stmt, out, sink)?))
@@ -2105,6 +2137,7 @@ impl Session {
                     .map(|ok| self.format_checked = ok)
             };
             let now = block.now;
+            let before = crate::foreign::install(std::mem::take(&mut block.foreign));
             let r = r.and_then(|()| {
                 crate::datetime::with_now(now, &self.kv, || {
                     crate::catalog_cache::with_text(stmt, text, || {
@@ -2112,6 +2145,7 @@ impl Session {
                     })
                 })
             });
+            block.foreign = crate::foreign::uninstall(before);
             // An index dropped: the block's, until it commits.
             block.dropped |= crate::online_index::take_dropped();
             // In a block a result is handed over at once: nothing commits.
@@ -2168,6 +2202,7 @@ impl Session {
                 None => crate::budget::settle(&*txn),
                 Some(_) => Ok(()),
             };
+            let before = crate::foreign::install(crate::foreign::Held::default());
             let r = settled
                 .and_then(|()| self.check_format(txn.as_mut()))
                 .and_then(|()| {
@@ -2177,6 +2212,8 @@ impl Session {
                         })
                     })
                 });
+            // (Rolled back when dropped, unless committed below.)
+            let mut held = crate::foreign::uninstall(before);
             // In the statement's transaction when it went through and may
             // write; else apart (a read, a refusal).
             let decided = crate::datetime::with_now(now, &self.kv, || -> Result<()> {
@@ -2195,7 +2232,10 @@ impl Session {
             // A finished statement's rows (`RETURNING`) are handed over
             // once it has committed, so a retried one sends them once.
             let r = decided.and(r).and_then(|out| {
-                let committed = txn.commit()?;
+                let wrote = held.commit()?;
+                let committed = txn
+                    .commit()
+                    .map_err(|e| crate::foreign::unknown_if(wrote, e.into()))?;
                 self.last_commit = self.last_commit.max(committed.into());
                 let out = self.after_commit(stmt, out, committed)?;
                 deliver(stmt, out, sink).map(Output::Command)
@@ -2434,6 +2474,13 @@ impl Session {
             Statement::Backup { .. } => Some(columns_of(
                 crate::backup::RESULT.map(|(name, ty)| (name.to_string(), Some(ty))),
             )),
+            Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. }
+                if crate::foreign_write::target(txn, stmt)?.is_some() =>
+            {
+                let t = crate::foreign_write::target(txn, stmt)?.expect("checked");
+                crate::foreign_write::describe(binder, &t, stmt)?;
+                None
+            }
             Statement::Insert {
                 table,
                 alias,
@@ -2558,6 +2605,9 @@ fn modify(
     params: &[Value],
     given: &[GivenCte],
 ) -> Result<dml::Written> {
+    if let Some(w) = crate::foreign_write::modify(txn, reg, stmt, params, given)? {
+        return Ok(w);
+    }
     match stmt {
         Statement::Insert {
             table,

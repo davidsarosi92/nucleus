@@ -365,6 +365,185 @@ pub struct Aggregation {
     pub aggs: Vec<AggCall>,
 }
 
+/// A change sent to a source ([`Connector::modify`], PLAN.md §M24.5 Y4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// `INSERT`: rows of the values of `columns` (positions; the others
+    /// the source's defaults).
+    Insert {
+        /// The columns given.
+        columns: Vec<usize>,
+        /// The rows, a value a column given, each of its column's type.
+        rows: Vec<crate::types::Row>,
+    },
+    /// `UPDATE`: the rows matching every conjunct get these values.
+    Update {
+        /// Column and value, each of its column's type.
+        set: Vec<(usize, Value)>,
+        /// The rows changed (all when none).
+        conjuncts: Vec<Conjunct>,
+    },
+    /// `DELETE` of the rows matching every conjunct (all when none).
+    Delete {
+        /// The rows deleted.
+        conjuncts: Vec<Conjunct>,
+    },
+}
+
+/// A remote transaction a connector holds for the local one (PLAN.md
+/// §M24.5 Y4, [`Context::transaction`]): its reads and writes share it —
+/// one snapshot — and it ends with the local transaction, committed just
+/// before it (as postgres_fdw's: without two-phase commit, a local commit
+/// that then fails leaves the remote one done — `40003`), rolled back
+/// with it, its savepoints the local ones'.
+pub trait Remote: Send {
+    /// What the connector reads and writes through (downcast by it).
+    fn handle(&self) -> std::sync::Arc<dyn std::any::Any + Send + Sync>;
+    /// Whether it changed anything there.
+    fn wrote(&self) -> bool;
+    /// Commits it.
+    fn commit(&mut self) -> Result<()>;
+    /// Rolls it back (errors ignored: it is gone either way).
+    fn rollback(&mut self);
+    /// Sets savepoint `name`.
+    fn savepoint(&mut self, name: &str) -> Result<()>;
+    /// Back to savepoint `name` (kept; later ones gone).
+    fn rollback_to(&mut self, name: &str) -> Result<()>;
+    /// Releases savepoint `name` (and later ones).
+    fn release(&mut self, name: &str) -> Result<()>;
+}
+
+struct HeldRemote {
+    key: String,
+    /// How many local savepoints there were when it began.
+    depth: usize,
+    remote: Box<dyn Remote>,
+}
+
+/// The remote transactions of one local transaction ([`Remote`]); rolled
+/// back when dropped unless committed.
+#[derive(Default)]
+pub struct Held {
+    remotes: Vec<HeldRemote>,
+    /// The local savepoints now.
+    depth: usize,
+}
+
+fn savepoint_name(n: usize) -> String {
+    format!("nucleus_savepoint_{n}")
+}
+
+impl Held {
+    /// Commits each remote transaction (the first failure rolls back the
+    /// rest and is the error); whether one of them wrote.
+    pub(crate) fn commit(&mut self) -> Result<bool> {
+        let mut wrote = false;
+        let mut failed = None;
+        for mut r in std::mem::take(&mut self.remotes) {
+            if failed.is_some() {
+                r.remote.rollback();
+                continue;
+            }
+            wrote |= r.remote.wrote();
+            if let Err(e) = r.remote.commit() {
+                failed = Some(e);
+            }
+        }
+        failed.map_or(Ok(wrote), Err)
+    }
+
+    /// Rolls each back.
+    pub(crate) fn rollback(&mut self) {
+        for mut r in std::mem::take(&mut self.remotes) {
+            r.remote.rollback();
+        }
+    }
+
+    /// A local savepoint set: one in each.
+    pub(crate) fn savepoint(&mut self) -> Result<()> {
+        self.depth += 1;
+        let name = savepoint_name(self.depth);
+        for r in &mut self.remotes {
+            r.remote.savepoint(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Back to local savepoint `at` (0-based, kept): one begun after it
+    /// rolled back whole.
+    pub(crate) fn rollback_to(&mut self, at: usize) -> Result<()> {
+        let n = at + 1;
+        let mut kept = Vec::new();
+        let mut failed = None;
+        for mut r in std::mem::take(&mut self.remotes) {
+            if r.depth >= n {
+                r.remote.rollback();
+                continue;
+            }
+            if failed.is_none()
+                && let Err(e) = r.remote.rollback_to(&savepoint_name(n))
+            {
+                failed = Some(e);
+            }
+            kept.push(r);
+        }
+        self.remotes = kept;
+        self.depth = n;
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Local savepoint `at` (0-based) and those after it released.
+    pub(crate) fn release(&mut self, at: usize) -> Result<()> {
+        for r in &mut self.remotes {
+            let first = r.depth.max(at) + 1;
+            if first <= self.depth {
+                r.remote.release(&savepoint_name(first))?;
+            }
+            r.depth = r.depth.min(at);
+        }
+        self.depth = at;
+        Ok(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+
+thread_local! {
+    /// The running statement's local transaction's remote ones, while it
+    /// runs on this thread (`None` elsewhere: a worker's reads hold none).
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `held` the running statement's remote transactions; what was
+/// there before, to [`uninstall`] with.
+pub(crate) fn install(held: Held) -> Option<Held> {
+    HELD.with(|h| h.replace(Some(held)))
+}
+
+/// The running statement's remote transactions taken back, `before`
+/// restored.
+pub(crate) fn uninstall(before: Option<Held>) -> Held {
+    HELD.with(|h| h.replace(before)).unwrap_or_default()
+}
+
+/// `e`, a local commit's failure, as `40003` when the remote transactions
+/// committed before it wrote (their writes stay: the client must not
+/// simply run it again).
+pub(crate) fn unknown_if(wrote: bool, e: Error) -> Error {
+    if wrote {
+        Error::completion_unknown(format!(
+            "the foreign tables' changes were committed, the local transaction was not: {}",
+            e.message
+        ))
+    } else {
+        e
+    }
+}
+
 /// How two tables are joined ([`Join`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind {
@@ -510,6 +689,35 @@ impl<'a> Context<'a> {
     pub fn time_left(&self) -> Option<std::time::Duration> {
         crate::budget::time_left()
     }
+
+    /// The remote transaction held for the local one under `key` (a
+    /// connection's identity: its server and user), begun by `open` the
+    /// first time ([`Remote`]); `None` where the read runs without the
+    /// local transaction's (a worker's thread, a call outside a session):
+    /// the connector then uses a transaction of its own.
+    pub fn transaction(
+        &self,
+        key: &str,
+        open: &mut dyn FnMut() -> Result<Box<dyn Remote>>,
+    ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let Some(held) = h.as_mut() else {
+                return Ok(None);
+            };
+            if let Some(r) = held.remotes.iter().find(|r| r.key == key) {
+                return Ok(Some(r.remote.handle()));
+            }
+            let remote = open()?;
+            let handle = remote.handle();
+            held.remotes.push(HeldRemote {
+                key: key.to_string(),
+                depth: held.depth,
+                remote,
+            });
+            Ok(Some(handle))
+        })
+    }
 }
 
 /// A kind of source (PLAN.md §M24).
@@ -570,6 +778,24 @@ pub trait Connector: Send + Sync {
     fn joins(&self, options: &Options, columns: &[SourceColumn], join: &Join) -> bool {
         let _ = (options, columns, join);
         false
+    }
+
+    /// Makes `change` to the source (`INSERT`, `UPDATE`, `DELETE` on a
+    /// foreign table), in the local transaction's remote one where it
+    /// holds one ([`Context::transaction`]); the rows changed.  Default:
+    /// refused (`0A000`).
+    fn modify(
+        &self,
+        cx: &Context,
+        options: &Options,
+        columns: &[SourceColumn],
+        change: &Change,
+    ) -> Result<u64> {
+        let _ = (cx, options, columns, change);
+        Err(Error::feature(format!(
+            "{} foreign tables cannot be written",
+            self.name()
+        )))
     }
 
     /// The chance to give each row of a read with [`Request::sample`]
@@ -1887,6 +2113,14 @@ impl Source {
             }
             Ok(row)
         })))
+    }
+
+    /// Makes `change` to it as the current user ([`Connector::modify`]):
+    /// its user mapping and locations as a read's.
+    pub fn modify(&self, call: &CallContext, change: &Change) -> Result<u64> {
+        let (c, o, admin) = self.opened(call)?;
+        let cx = context(call, &*c, &o, admin)?;
+        c.modify(&cx, &o, &self.columns, change)
     }
 
     /// Whether its connector may read it as columns (no I/O; not when it

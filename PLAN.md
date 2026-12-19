@@ -325,7 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
-| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y3 (2026-12-19) |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y4 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21345,7 +21345,7 @@ depth, then the table formats, then the rest.
   with an API of the test's own (the bearer each request carried) and
   files.  Precheck: the wasm tests' build (26 GB) removed after them
   (the owner's word; the disk filled twice that day).
-- **Y4 — PostgreSQL deeper.**  Aggregates and joins of two foreign
+- **Y4 — PostgreSQL deeper.** ✅ (2026-12-19, Y4a–Y4e)  Aggregates and joins of two foreign
   tables of one server sent to it; `ANALYZE` of a foreign table by
   sampling (`TABLESAMPLE`) into the planner's statistics; `INSERT`,
   `UPDATE`, `DELETE` on a foreign table; one snapshot per local
@@ -21407,6 +21407,33 @@ depth, then the table formats, then the rest.
     test's assumption wrong: a foreign table already had an estimate
     before `ANALYZE` (its last whole read's rows).  From postgres_fdw's
     documentation (`analyze_sampling`, PostgreSQL 16); its code not read.
+  - **Y4d writes, Y4e one snapshot** ✅ (2026-12-19), together: both
+    need a remote transaction that lives as long as the local one.
+    `foreign::Remote` (a connector's: handle, commit, rollback,
+    savepoints) kept in `foreign::Held` — the session's: a block's in
+    `Block::foreign`, an autocommit statement's for its attempt —
+    installed in a thread-local while the statement runs
+    (`install`/`uninstall`), found by `Context::transaction(key, open)`;
+    dropped, it rolls back.  The session commits it just before the KV
+    transaction (`40003` when the local commit then fails after a remote
+    write: `unknown_if` — autocommit's retry is for `40001` only), and
+    mirrors `SAVEPOINT`/`ROLLBACK TO`/`RELEASE` by depth (`nucleus_
+    savepoint_n`; a remote begun after the savepoint rolled back whole).
+    `foreign_write.rs`: `INSERT` rows evaluated here (the source query
+    bound against the columns' types, cast), `UPDATE`/`DELETE` as
+    `Change` with conjuncts the connector bids `Exact` and constant
+    values (parameters substituted, `optimizer::folded`), else `0A000`;
+    privileges as a table's; prepared forms described.  `postgres`:
+    `Held` (its client in a mutex, cursors numbered, `wrote`), a read a
+    cursor `nucleus_read_n` in it (`Reader::Own`/`Held`), `modify`
+    writing typed literals where both read the type alike and untyped
+    ones the column parses otherwise.  Tested against PostgreSQL 18:
+    writes, the remote default, a block's own writes seen and others'
+    not, rollback, savepoints (`ROLLBACK TO`, `RELEASE`), one snapshot
+    across a block's reads, a remote `23505` failing the block, the
+    refusals, privileges.  Not measured: correctness work.  From
+    postgres_fdw's documentation (transaction management, direct
+    modification); its code not read.
 - **Y5 — Delta Lake.**  A table's log (`_delta_log`: JSON commits and
   Parquet checkpoints) read to its files at a version, their partition
   values and statistics deciding files before they are opened, deletion

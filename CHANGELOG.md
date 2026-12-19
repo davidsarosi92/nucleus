@@ -40,6 +40,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
   own `TABLESAMPLE` for a large PostgreSQL table), the planner's
   estimates of its rows and conditions from them; `EXPLAIN` shows a
   foreign scan's estimated rows.
+- `INSERT`, `UPDATE` and `DELETE` on a PostgreSQL foreign table, in one
+  remote transaction with the local one: committed just before it,
+  rolled back with it, its savepoints shared; a block's reads of a
+  server share one snapshot and see its own writes.
 
 - The install scripts at `https://download.nucleusdb.org/install.sh`
   and `/install.ps1` (the newest release's); they download from the

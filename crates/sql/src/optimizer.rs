@@ -1522,7 +1522,7 @@ fn fold(e: &Expr, st: &Stats) -> Option<bool> {
 /// (`d < '1993-07-01'::date + '3 mons'::interval` becomes a comparison with
 /// a value): estimated from the statistics, compared with a segment's
 /// least and greatest, and computed once rather than per row.
-fn folded(p: Expr, st: &Stats) -> Expr {
+pub(crate) fn folded(p: Expr, st: &Stats) -> Expr {
     let value = |e: Box<Expr>| -> Box<Expr> {
         if matches!(*e, Expr::Literal(_)) || !constant(&e) {
             return e;
