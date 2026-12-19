@@ -276,8 +276,9 @@ jobs:
       # (scripts/release-mirror.sh: releases/<tag>/, latest/), where the
       # SPACES_BUCKET variable is set: its region in SPACES_REGION (fra1,
       # nyc3, …), the access key in the SPACES_KEY and SPACES_SECRET
-      # secrets.  Last: the GitHub release and the repositories are done
-      # whatever happens here.
+      # secrets, its public address (the CDN's subdomain) in SPACES_URL.
+      # Last: the GitHub release and the repositories are done whatever
+      # happens here.
       - name: The mirror on DigitalOcean Spaces
         if: ${{ vars.SPACES_BUCKET != '' }}
         env:
@@ -285,9 +286,10 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET }}
           BUCKET: ${{ vars.SPACES_BUCKET }}
           REGION: ${{ vars.SPACES_REGION }}
+          URL: ${{ vars.SPACES_URL }}
         run: |
           bash scripts/release-mirror.sh dist "$BUCKET" "https://$REGION.digitaloceanspaces.com" "$GITHUB_REF_NAME"
-          echo "https://$BUCKET.$REGION.digitaloceanspaces.com/releases/$GITHUB_REF_NAME/" >> "$GITHUB_STEP_SUMMARY"
+          echo "${URL:-https://$BUCKET.$REGION.digitaloceanspaces.com}/releases/$GITHUB_REF_NAME/" >> "$GITHUB_STEP_SUMMARY"
 
   # The container image, amd64 and arm64, from the static binaries
   # (packaging/Dockerfile): ghcr.io/<owner>/nucleus:<version> and :latest.

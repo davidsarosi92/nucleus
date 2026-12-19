@@ -2302,10 +2302,14 @@ dialogs (`packaging/windows`, drawn by `scripts/installer-art.py`).
 a release to a Spaces bucket, readable by anyone —
 `releases/<tag>/<file>` (never changed again) and `latest/<file>` (the
 newest release without a suffix such as `-rc.1`; `latest/VERSION` names
-it), at `https://<bucket>.<region>.digitaloceanspaces.com/`.  It runs
-where the repository's `SPACES_BUCKET` and `SPACES_REGION` variables and
-`SPACES_KEY` / `SPACES_SECRET` secrets (a Spaces access key) are set,
-after the GitHub release and the repositories.
+it), at **`https://download.nucleusdb.org/`** (the bucket `nucleus-storage`
+in `fra1`, through Spaces' CDN under that subdomain, its certificate
+Let's Encrypt's) — e.g.
+`https://download.nucleusdb.org/latest/SHA256SUMS`.  It runs where the
+`release` environment's `SPACES_BUCKET` and `SPACES_REGION` variables and
+`SPACES_KEY` / `SPACES_SECRET` secrets (a Spaces access key) are set
+(`SPACES_URL`: the address the run's summary names), after the GitHub
+release and the repositories; from 0.2.2 on.
 
 **The apt and dnf repositories** (§M28 D5; `scripts/package-repos.sh`):
 GitHub Pages of `davidsarosi92/nucleus-packages`,

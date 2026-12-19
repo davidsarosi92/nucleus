@@ -21725,7 +21725,12 @@ module and driver versions work with which server.
   the GitHub release and the repositories do not wait on it.  The apt
   and dnf repositories stay on GitHub Pages.  Tried against a local
   stand-in S3 (moto): three tags, `latest/` moved and pruned, the
-  objects public, their cache headers.
+  objects public, their cache headers.  First run with 0.2.2 (bucket
+  `nucleus-storage`, `fra1`): all 45 files, sums as the GitHub
+  release's; served at `https://download.nucleusdb.org/` through Spaces'
+  CDN (Let's Encrypt; `download` kept for files, `get.` for an install
+  script later, `packages.` for the repositories if they move).  0.2.1
+  is not there (its tag's workflow has no such step).
   - *Not verified before CI:* nothing of the policy was compiled locally
     (Docker hung that day); CI's first run is its first build.
 
