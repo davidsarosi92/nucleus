@@ -4088,6 +4088,19 @@ pub(crate) fn execute_statement(
             }
             Output::Command("DROP FOREIGN TABLE".into())
         }
+        Statement::Attach {
+            server,
+            name,
+            options,
+            if_not_exists,
+        } => {
+            crate::foreign::attach(txn, server, name, options, *if_not_exists)?;
+            Output::Command("ATTACH".into())
+        }
+        Statement::Detach { name, if_exists } => {
+            crate::foreign::detach(txn, name, *if_exists)?;
+            Output::Command("DETACH".into())
+        }
         Statement::ImportForeignSchema {
             remote,
             server,

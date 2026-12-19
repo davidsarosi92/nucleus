@@ -10,6 +10,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- `ATTACH SERVER sales AS sales_db OPTIONS (schema 'public')`: a
+  PostgreSQL or nucleus server's schema read as `sales_db.orders` with
+  nothing imported, its tables asked when first named; `DETACH`;
+  `nc_catalog.attached`.
 - `http_json` asks again when an API is busy or briefly down (`429`,
   `502`–`504`, by its `Retry-After`), sends POST bodies with key columns
   and page cursors in them (`method`, `body`), and keeps answers for a

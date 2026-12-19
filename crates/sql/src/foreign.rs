@@ -67,6 +67,8 @@ const MAPPINGS: [u8; 3] = [0x00, 0x29, 0x01];
 const TABLES: [u8; 3] = [0x00, 0x29, 0x02];
 /// A foreign table's statistics (`ANALYZE`), by its name.
 const STATISTICS: [u8; 3] = [0x00, 0x29, 0x03];
+/// Attached remote catalogs (`ATTACH SERVER s AS name`, §M24.5 Y8), by name.
+const ATTACHED: [u8; 3] = [0x00, 0x29, 0x04];
 const VERSION: u8 = 1;
 
 /// The role a user mapping for everyone is made for.
@@ -1034,6 +1036,52 @@ impl Mapping {
     }
 }
 
+/// A server's remote schema attached under a name (`ATTACH SERVER s AS
+/// name`, PLAN.md §M24.5 Y8): its tables read as `name.table`, their
+/// columns asked when first used, nothing imported.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attached {
+    /// The name its tables are read under.
+    pub name: String,
+    /// The server.
+    pub server: String,
+    /// Its maker.
+    pub owner: String,
+    /// Its options (`schema`: the remote schema; others each table's).
+    pub options: Vec<(String, String)>,
+}
+
+impl Attached {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        w.u8(VERSION)
+            .str(&self.name)
+            .str(&self.server)
+            .str(&self.owner);
+        write_options(&mut w, &self.options);
+        w.0
+    }
+
+    fn decode(b: &[u8]) -> Result<Attached> {
+        let mut r = Reader::new(b);
+        let _ = r.u8()?;
+        Ok(Attached {
+            name: r.str()?,
+            server: r.str()?,
+            owner: r.str()?,
+            options: read_options(&mut r)?,
+        })
+    }
+
+    /// The remote schema.
+    pub fn schema(&self) -> &str {
+        self.options
+            .iter()
+            .find(|(k, _)| k == "schema")
+            .map_or("public", |(_, v)| v.as_str())
+    }
+}
+
 impl ForeignTable {
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer(Vec::new());
@@ -1270,6 +1318,24 @@ pub fn drop_server(txn: &mut dyn KvTxn, name: &str, if_exists: bool, cascade: bo
                 .join(", ")
         ))
         .with_hint("use DROP ... CASCADE to drop the dependent objects too"));
+    }
+    let attached: Vec<Attached> = attachments(&*txn)?
+        .into_iter()
+        .filter(|a| a.server == name)
+        .collect();
+    if !attached.is_empty() && !cascade {
+        return Err(Error::dependent_objects(format!(
+            "cannot drop server \"{name}\" because attachments depend on it: {}",
+            attached
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .with_hint("use DROP ... CASCADE to drop the dependent objects too"));
+    }
+    for a in attached {
+        txn.delete(&key(&ATTACHED, &[&a.name]))?;
     }
     for t in using {
         drop_table(txn, &t.name, false)?;
@@ -1605,6 +1671,192 @@ pub fn analyze(
     };
     txn.put(&key(&STATISTICS, &[name]), &stats.encode())?;
     Ok(stats)
+}
+
+/// Names an attachment cannot take: the schemas of nucleus's own.
+const RESERVED_SCHEMAS: [&str; 5] = [
+    "public",
+    "pg_catalog",
+    "information_schema",
+    "nc_catalog",
+    "recurring",
+];
+
+/// Attachment `name`.
+pub fn attached(txn: &dyn KvTxn, name: &str) -> Result<Option<Attached>> {
+    txn.get(&key(&ATTACHED, &[name]))?
+        .map(|b| Attached::decode(&b))
+        .transpose()
+}
+
+/// Every attachment, by name.
+pub fn attachments(txn: &dyn KvTxn) -> Result<Vec<Attached>> {
+    scan_prefix(txn, &ATTACHED)?
+        .iter()
+        .map(|b| Attached::decode(b))
+        .collect()
+}
+
+/// `ATTACH SERVER s AS name [OPTIONS (schema 'remote', …)]`: the server's
+/// USAGE needed; nothing asked of the server yet.
+pub fn attach(
+    txn: &mut dyn KvTxn,
+    server_name: &str,
+    name: &str,
+    options: &[(String, String)],
+    if_not_exists: bool,
+) -> Result<()> {
+    let s = existing_server(&*txn, server_name)?;
+    privileges::Checker::new().require(
+        &*txn,
+        Kind::Server,
+        server_name,
+        privileges::USAGE,
+        None,
+    )?;
+    if RESERVED_SCHEMAS.contains(&name) {
+        return Err(Error::invalid_schema(format!(
+            "\"{name}\" is a schema of nucleus's own: attach under another name"
+        )));
+    }
+    if attached(&*txn, name)?.is_some() {
+        if if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::duplicate_object(format!(
+            "attachment \"{name}\" already exists"
+        )));
+    }
+    check_written(&*txn, options)?;
+    let c = connector(&s.wrapper)?;
+    let o = merged(&[&s.options, options]);
+    c.check(&o)?;
+    let a = Attached {
+        name: name.to_string(),
+        server: server_name.to_string(),
+        owner: access::current().user.clone(),
+        options: options.to_vec(),
+    };
+    txn.put(&key(&ATTACHED, &[name]), &a.encode())?;
+    Ok(())
+}
+
+/// `DETACH [IF EXISTS] name`: its maker's, or an administrator's.
+pub fn detach(txn: &mut dyn KvTxn, name: &str, if_exists: bool) -> Result<()> {
+    let Some(a) = attached(&*txn, name)? else {
+        if if_exists {
+            return Ok(());
+        }
+        return Err(Error::undefined_object(format!(
+            "attachment \"{name}\" does not exist"
+        )));
+    };
+    let who = access::current();
+    if !who.superuser && who.user != a.owner {
+        return Err(Error::insufficient_privilege(format!(
+            "must be the owner of attachment {name}"
+        )));
+    }
+    txn.delete(&key(&ATTACHED, &[name]))?;
+    forget_attached(name);
+    Ok(())
+}
+
+/// How long an attachment's remote tables are kept once asked.
+const ATTACHED_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
+
+type KeptTables = HashMap<Vec<u8>, (std::time::Instant, Arc<Vec<RemoteTable>>)>;
+
+/// The remote tables asked of attachments, by attachment, server, role
+/// and mapping (any change asks again).
+fn kept_tables() -> &'static std::sync::Mutex<KeptTables> {
+    static K: OnceLock<std::sync::Mutex<KeptTables>> = OnceLock::new();
+    K.get_or_init(Default::default)
+}
+
+fn forget_attached(name: &str) {
+    let mut k = kept_tables().lock().unwrap_or_else(|e| e.into_inner());
+    k.retain(|key, _| !key.starts_with(&key_of_attachment(name)));
+}
+
+fn key_of_attachment(name: &str) -> Vec<u8> {
+    let mut k = name.as_bytes().to_vec();
+    k.push(0);
+    k
+}
+
+/// The remote table `table` of attachment `a` as a source — `None` when
+/// the remote schema has no such table.  Reading needs the server's
+/// USAGE; the remote tables are asked of the server once a minute.
+pub fn attached_source(call: &CallContext, a: &Attached, table: &str) -> Result<Option<Source>> {
+    let txn = call.txn();
+    let s = existing_server(txn, &a.server)?;
+    privileges::Checker::new().require(txn, Kind::Server, &a.server, privileges::USAGE, None)?;
+    let user = access::current().user.clone();
+    let mapping = mapping_for(txn, &a.server, &user)?;
+    let rest: Vec<(String, String)> = a
+        .options
+        .iter()
+        .filter(|(k, _)| k != "schema")
+        .cloned()
+        .collect();
+    let o = merged(&[
+        &s.options,
+        mapping.as_ref().map_or(&[][..], |m| &m.options[..]),
+        &rest,
+    ]);
+    let c = connector(&s.wrapper)?;
+    let admin = access::current().superuser;
+    for l in c.locations(&o) {
+        allowed(txn, &l, admin)?;
+    }
+    let mut k = key_of_attachment(&a.name);
+    k.extend_from_slice(&a.encode());
+    k.extend_from_slice(&s.encode());
+    k.extend_from_slice(user.as_bytes());
+    k.push(0);
+    if let Some(m) = &mapping {
+        k.extend_from_slice(&m.encode());
+    }
+    let now = std::time::Instant::now();
+    let cached = {
+        let mut g = kept_tables().lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, (at, _)| now.duration_since(*at) < ATTACHED_KEPT);
+        g.get(&k).map(|(_, t)| t.clone())
+    };
+    let found = match cached {
+        Some(t) => t,
+        None => {
+            let cx = context(call, &*c, &o, admin)?;
+            let t = Arc::new(c.tables(&cx, &o, a.schema())?);
+            let mut g = kept_tables().lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() >= 256 {
+                g.clear();
+            }
+            g.insert(k, (now, t.clone()));
+            t
+        }
+    };
+    let Some(rt) = found.iter().find(|t| t.name == table) else {
+        return Ok(None);
+    };
+    let mut options = rt.options.clone();
+    for (k, v) in &rest {
+        if !options.iter().any(|(n, _)| n == k) {
+            options.push((k.clone(), v.clone()));
+        }
+    }
+    Ok(Some(Source {
+        name: format!("{}.{}", a.name, rt.name),
+        wrapper: s.wrapper,
+        server: Some(a.server.clone()),
+        options,
+        server_options: s.options,
+        columns: rt.columns.clone(),
+        aggregate: None,
+        join: None,
+        stats: None,
+    }))
 }
 
 /// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (…) | EXCEPT (…)] FROM SERVER

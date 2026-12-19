@@ -674,6 +674,25 @@ pub enum Statement {
         /// `IF EXISTS`.
         if_exists: bool,
     },
+    /// `ATTACH [IF NOT EXISTS] SERVER s AS name [OPTIONS (…)]` (PLAN.md
+    /// §M24.5 Y8): the server's remote schema read as `name.table`.
+    Attach {
+        /// The server.
+        server: String,
+        /// The name its tables are read under.
+        name: String,
+        /// `OPTIONS (…)`: `schema`, and each table's.
+        options: Vec<(String, String)>,
+        /// `IF NOT EXISTS`.
+        if_not_exists: bool,
+    },
+    /// `DETACH [IF EXISTS] name`.
+    Detach {
+        /// The attachment.
+        name: String,
+        /// `IF EXISTS`.
+        if_exists: bool,
+    },
     /// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (…) | EXCEPT (…)] FROM
     /// SERVER s INTO local [OPTIONS (…)]`.
     ImportForeignSchema {

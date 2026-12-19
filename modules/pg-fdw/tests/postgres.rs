@@ -1147,6 +1147,25 @@ fn connector(pg: &Pg) {
         ),
         vec![vec!["2500", "7815625.00", "2026-01-02", "2250"]]
     );
+    // The same schema attached (§M24.5 Y8): its tables by name, nothing
+    // imported; groups computed there as a foreign table's are.
+    s.execute("ATTACH SERVER shop AS lake OPTIONS (schema 'shop')")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*), sum(total), min(placed), count(note) FROM lake.orders"
+        ),
+        vec![vec!["2500", "7815625.00", "2026-01-02", "2250"]]
+    );
+    let plan = rows(
+        &mut s,
+        "EXPLAIN SELECT customer, count(*) FROM lake.orders GROUP BY customer",
+    )
+    .concat()
+    .join("\n");
+    assert!(plan.contains("Aggregate Sent:"), "{plan}");
+    s.execute("DETACH lake").unwrap();
     // Groups and aggregates computed there (§M24.5 Y4): EXPLAIN shows
     // them sent, the answer a local copy's.
     s.execute("CREATE TABLE orders_here AS SELECT * FROM orders")

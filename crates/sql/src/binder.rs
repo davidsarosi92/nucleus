@@ -1626,6 +1626,27 @@ impl<'a> Binder<'a> {
                     let source = crate::foreign::Source::of_table(self.txn, &ft)?;
                     return self.foreign_ref(source, &qual, columns);
                 }
+                // A table of an attached server's schema (§M24.5 Y8).
+                if let Some(sch) = schema.as_deref()
+                    && let Some(a) = crate::foreign::attached(self.txn, sch)?
+                {
+                    if sample.is_some() {
+                        return Err(not_a_table());
+                    }
+                    let call = crate::ext::CallContext::new(self.txn, self.registry);
+                    let source =
+                        crate::foreign::attached_source(&call, &a, name)?.ok_or_else(|| {
+                            Error::undefined_table(format!(
+                                "relation \"{sch}.{name}\" does not exist"
+                            ))
+                            .with_hint(format!(
+                                "{sch} is server {}'s schema {}: its tables are those it has",
+                                a.server,
+                                a.schema()
+                            ))
+                        })?;
+                    return self.foreign_ref(source, &qual, columns);
+                }
                 let user = match schema.as_deref() {
                     None => catalog::get_table(self.txn, name)?,
                     Some("public") => Some(self.table(name)?),

@@ -654,6 +654,83 @@ fn import_foreign_schema_makes_a_table_for_each() {
 }
 
 #[test]
+fn attached_schemas_are_read_by_name() {
+    let mut s = session();
+    s.execute(
+        "CREATE SERVER mem FOREIGN DATA WRAPPER memory OPTIONS (columns 'id int, name text', rows '1,a;2,b;3,c')",
+    )
+    .unwrap();
+    s.execute("ATTACH SERVER mem AS shop OPTIONS (schema 'sales')")
+        .unwrap();
+    // Its tables by name: nothing imported, the columns asked.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT name FROM shop.orders WHERE id > 1 ORDER BY id"
+        ),
+        vec![vec!["b"], vec!["c"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM shop.lines l JOIN shop.notes n ON l.id = n.id"
+        ),
+        vec![vec!["3"]]
+    );
+    assert_eq!(err(&mut s, "SELECT * FROM orders").code, "42P01");
+    let e = err(&mut s, "SELECT * FROM shop.nothing");
+    assert_eq!(e.code, "42P01", "{e}");
+    assert!(e.hint.unwrap_or_default().contains("schema sales"));
+    // The remote table's options reach the connector (its name there).
+    let explain = rows(&mut s, "EXPLAIN SELECT * FROM shop.orders")
+        .into_iter()
+        .map(|r| r.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(explain.contains("shop.orders"), "{explain}");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT name, server, schema, options FROM nc_catalog.attached"
+        ),
+        vec![vec!["shop", "mem", "sales", "{schema=sales}"]]
+    );
+    // Names nucleus keeps; one taken; the server's dependents.
+    assert_eq!(err(&mut s, "ATTACH SERVER mem AS public").code, "3F000");
+    assert_eq!(err(&mut s, "ATTACH SERVER mem AS shop").code, "42710");
+    s.execute("ATTACH IF NOT EXISTS SERVER mem AS shop")
+        .unwrap();
+    assert_eq!(err(&mut s, "ATTACH SERVER none AS x").code, "42704");
+    assert_eq!(err(&mut s, "DROP SERVER mem").code, "2BP01");
+    // Another role: the server's USAGE to attach and to read.
+    s.execute("CREATE ROLE bob LOGIN").unwrap();
+    s.execute("SET ROLE bob").unwrap();
+    assert_eq!(err(&mut s, "SELECT * FROM shop.orders").code, "42501");
+    assert_eq!(err(&mut s, "ATTACH SERVER mem AS mine").code, "42501");
+    assert_eq!(err(&mut s, "DETACH shop").code, "42501");
+    s.execute("RESET ROLE").unwrap();
+    s.execute("GRANT USAGE ON FOREIGN SERVER mem TO bob")
+        .unwrap();
+    s.execute("SET ROLE bob").unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM shop.orders"),
+        vec![vec!["3"]]
+    );
+    s.execute("RESET ROLE").unwrap();
+    // Detached: gone; the server free to go.
+    s.execute("DETACH shop").unwrap();
+    assert_eq!(err(&mut s, "SELECT * FROM shop.orders").code, "42P01");
+    assert_eq!(err(&mut s, "DETACH shop").code, "42704");
+    s.execute("DETACH IF EXISTS shop").unwrap();
+    s.execute("ATTACH SERVER mem AS again").unwrap();
+    s.execute("DROP SERVER mem CASCADE").unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM nc_catalog.attached"),
+        vec![vec!["0"]]
+    );
+}
+
+#[test]
 fn what_a_role_may_read() {
     let mut s = session();
     setup(&mut s);

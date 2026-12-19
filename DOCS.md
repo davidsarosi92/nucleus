@@ -11503,6 +11503,25 @@ GRANT USAGE ON FOREIGN SERVER sales TO analysts;
   mapping's.  No index, no write (§M24.5).
 - Role renames and `DROP ROLE` see servers, mappings and foreign tables.
 
+**A remote schema attached** (§M24.5 Y8).  `ATTACH [IF NOT EXISTS]
+SERVER sales AS sales_db [OPTIONS (schema 'public', …)]` makes the
+server's remote schema readable as `sales_db.orders`, `sales_db.lines`,
+… with nothing imported: the remote tables and their columns are asked
+of the server (its connector's `tables`, as `IMPORT FOREIGN SCHEMA`
+does) when a statement first names one, and kept a minute per
+attachment, server, role and mapping — a changed option asks again.
+Options other than `schema` go to each of its tables (merged over the
+server's and the mapping's).  A table the schema has not is `42P01`,
+the hint naming the server's schema.  Attaching and reading need the
+server's `USAGE`; `DETACH [IF EXISTS] name` is its maker's (or an
+administrator's); `DROP SERVER` keeps an attached server (`2BP01`)
+unless `CASCADE`.  The names of nucleus's own schemas (`public`,
+`pg_catalog`, `information_schema`, `nc_catalog`, `recurring`) are not
+attachment names (`3F000`).  `nc_catalog.attached` lists them (name,
+server, schema, owner, options).  An attached table is read, sent to and
+planned as a foreign table is (its conditions, aggregates and joins
+sent; no statistics until imported and `ANALYZE`d).
+
 **Files by name.**  `FROM 'data/orders.csv'` reads a file by its
 extension's connector; `read_csv('…', delimiter => ';')`,
 `read_parquet('s3://…')`, `read_ndjson('https://…')` name it, with

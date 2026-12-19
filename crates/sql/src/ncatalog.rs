@@ -27,6 +27,7 @@
 //! | `nc_catalog.user_mappings` | user mapping of a server — the current role's own and `PUBLIC`'s (an administrator's: all) |
 //! | `nc_catalog.foreign_tables` | foreign table: its server, connector and options |
 //! | `nc_catalog.foreign_columns` | column of a foreign table |
+//! | `nc_catalog.attached` | attached remote schema (`ATTACH SERVER s AS name`, PLAN.md §M24.5 Y8): its server, remote schema and options |
 //! | `nc_catalog.statistics` | analyzed column (`ANALYZE`) |
 //! | `nc_catalog.statistics_objects` | `CREATE STATISTICS` |
 //! | `nc_catalog.column_groups` | set of columns counted together (`ANALYZE`) |
@@ -340,6 +341,16 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
     (
         "user_mappings",
         &[("server", T), ("role", T), ("options", TA)],
+    ),
+    (
+        "attached",
+        &[
+            ("name", T),
+            ("server", T),
+            ("schema", T),
+            ("owner", T),
+            ("options", TA),
+        ],
     ),
     (
         "foreign_tables",
@@ -1463,6 +1474,17 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     text(m.server),
                     text(m.role),
                     options_array(&m.options),
+                ]);
+            }
+        }
+        "attached" => {
+            for a in crate::foreign::attachments(txn)? {
+                out.push(vec![
+                    text(a.name.clone()),
+                    text(a.server.clone()),
+                    text(a.schema().to_string()),
+                    text(a.owner),
+                    options_array(&a.options),
                 ]);
             }
         }

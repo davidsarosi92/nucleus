@@ -325,7 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
-| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y7 (2026-12-19) |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y8 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21512,9 +21512,29 @@ depth, then the table formats, then the rest.
   correctness work.  From RFC 9110 (`Retry-After`), the HTML standard's
   event stream format and the Model Context Protocol specification
   (2025-06-18); no client's code read.
-- **Y8 — a remote catalog attached.**  `ATTACH` of another nucleus or a
+- **Y8 — a remote catalog attached** ✅ (2026-12-19).  `ATTACH` of another nucleus or a
   PostgreSQL database: its schemas and tables reachable by name, their
-  columns asked when first used, not imported.
+  columns asked when first used, not imported.  As built: `ATTACH
+  [IF NOT EXISTS] SERVER s AS name [OPTIONS (schema 'remote', …)]`, a
+  catalog record (`foreign::Attached`, key `00 29 04`); the binder reads
+  `name.table` through `foreign::attached_source` — the connector's
+  `tables(schema)` (the same call `IMPORT FOREIGN SCHEMA` makes), kept
+  60 s by attachment, server, role and mapping (their encodings in the
+  key, so an `ALTER` asks again; `DETACH` forgets at once), the table
+  then a `Source` like a foreign table's (pushdown of conditions,
+  aggregates and joins unchanged).  USAGE on the server to attach and to
+  read; `DETACH` the maker's; `DROP SERVER` without `CASCADE` refused;
+  nucleus's own schema names refused; `nc_catalog.attached`.  One
+  attachment is one remote schema (a database's other schemas: another
+  attachment) — kept simple; `name.schema.table` three-part names were
+  not added.  Tested with the core's `memory` connector (reads, joins of
+  two attached tables, missing tables with the hint, roles, detach,
+  cascade) and against PostgreSQL (`lake.orders` read and its groups
+  sent).  Not measured: the first read of a table costs one `tables`
+  call (the remote catalog), the next ones none within the minute.
+  From DuckDB's documentation of `ATTACH` (a database attached by name,
+  its tables read as `name.table`) and PostgreSQL's `IMPORT FOREIGN
+  SCHEMA`; no source read.
 - **Y9 — the planner's costs of sources.**  Per-source startup and
   per-row costs (measured, kept), Bloom filters of a join's keys sent
   to a source instead of the keys when many; ranking fusion across

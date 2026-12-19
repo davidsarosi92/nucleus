@@ -1294,6 +1294,27 @@ impl<'a> Parser<'a> {
             }
             "create" => self.create(),
             "import" => self.import_foreign_schema(),
+            "attach" => {
+                self.pos += 1;
+                let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
+                self.expect_kw("server")?;
+                let server = self.ident()?;
+                self.expect_kw("as")?;
+                let name = self.ident()?;
+                let options = self.foreign_options()?;
+                Ok(Statement::Attach {
+                    server,
+                    name,
+                    options,
+                    if_not_exists,
+                })
+            }
+            "detach" => {
+                self.pos += 1;
+                let if_exists = self.eat_kws(&["if", "exists"]);
+                let name = self.ident()?;
+                Ok(Statement::Detach { name, if_exists })
+            }
             "refresh" => {
                 self.pos += 1;
                 self.expect_kw("materialized")?;
