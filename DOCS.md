@@ -6228,7 +6228,7 @@ runs is `55006`; another purpose (`secrets`, `subjects`, `backup`) is
 `0A000`, naming `nucleus keys <dir> rotate <purpose>`; a database in the
 clear is `0A000` too.
 
-`ANALYZE [table]` stores rows, and per column NULLs, distinct values and a
+`ANALYZE [table]` (a foreign table's too: §8.53) stores rows, and per column NULLs, distinct values and a
 16-bucket equi-depth histogram — from every row of a table up to 30 000
 rows, else from a uniform sample of 30 000 (reservoir sampling by Li's
 Algorithm L — the gap to the next row taken drawn at once, about
@@ -11745,6 +11745,19 @@ join's must all be sent.  The `postgres` connector joins on columns of
 the shared types but floating point and intervals (whose equality differs
 there), the right table's own options naming it (200 000 rows of a
 million joined to 50: 215 ms sent, 690 ms read and joined here).
+`ANALYZE name` of a foreign table makes the statistics a local table's
+`ANALYZE` makes (rows, NULLs, distinct values, histograms; no column
+groups) from a sample of its rows, needing `SELECT` on it: chosen by the
+source where its connector samples (`Connector::sampling`), else every
+row read and sampled here.  The planner then estimates the table's rows
+and its conditions' selectivity by them, as a local table's (`EXPLAIN`
+shows `(rows=…)`); before, it has the rows of the last whole read, or the
+connector's guess, and a tenth a condition.  The statistics go with the
+table (`DROP FOREIGN TABLE`) and are not used once its columns differ.
+The `postgres` connector samples a table PostgreSQL counts above 60 000
+rows (`pg_class.reltuples`) by `TABLESAMPLE BERNOULLI`, 30 000 of them
+(200 000 rows: 39 ms, the estimate of a tenth of them 20 854); a smaller
+or never-counted one is read whole.
 pgvector's `vector` columns are read as nucleus's `vector`.  The address is
 `postgres://host:port/dbname` to `external_urls`.
 

@@ -1287,7 +1287,7 @@ impl Plan {
                 filter,
                 limit,
                 order,
-                ..
+                estimate,
             } => {
                 let mut s = format!("Foreign Scan on {} using {}", source.name, source.wrapper);
                 if let Some(j) = &source.join {
@@ -1338,6 +1338,11 @@ impl Plan {
                 }
                 if let Some(f) = filter {
                     s.push_str(&format!(" Filter: {}", show(f)));
+                }
+                if let Some(e) = estimate
+                    && note.is_none()
+                {
+                    s.push_str(&format!(" (rows={e:.0})"));
                 }
                 s
             }

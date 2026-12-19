@@ -101,7 +101,7 @@ pub struct TableStats {
 }
 
 impl TableStats {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(STATS_VERSION)
             .u64(self.rows)
@@ -132,7 +132,7 @@ impl TableStats {
         w.0
     }
 
-    fn decode(b: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(b: &[u8]) -> Result<Self> {
         let mut r = Reader::new(b);
         let version = r.u8()?;
         if !(1..=STATS_VERSION).contains(&version) {
@@ -188,7 +188,7 @@ impl TableStats {
 
 /// Rows ANALYZE looks at, at most: a uniform sample of a larger table (as
 /// PostgreSQL's 30 000).
-const SAMPLE: usize = 30_000;
+pub(crate) const SAMPLE: usize = 30_000;
 /// The sampled rows past which `ANALYZE` works out its columns' statistics
 /// on the statement's workers.
 const PARALLEL_COLUMNS_ROWS: usize = 4096;
@@ -270,6 +270,50 @@ fn kept_column(txn: &dyn KvTxn, table: &Table, c: usize) -> Option<Vector> {
     crate::segment::decode(&txn.get(&k).ok()??).ok()
 }
 
+/// A column's statistics from `rows`, a sample of a table of `total`
+/// rows (`ANALYZE`'s, a foreign table's too).
+pub(crate) fn column_stats(rows: &[crate::types::Row], total: u64, c: usize) -> ColumnStats {
+    let scale = |n: u64| -> u64 {
+        if rows.is_empty() {
+            0
+        } else {
+            ((n as f64) * (total as f64) / (rows.len() as f64)).round() as u64
+        }
+    };
+    let mut vals: Vec<Value> = rows
+        .iter()
+        .map(|r| r[c].clone())
+        .filter(|v| !v.is_null())
+        .collect();
+    let correlation = correlation(&vals);
+    let nulls = scale((rows.len() - vals.len()) as u64);
+    let mut counts: HashMap<Value, u64> = HashMap::new();
+    for v in &vals {
+        *counts.entry(v.clone()).or_default() += 1;
+    }
+    let distinct = distinct_of(
+        vals.len(),
+        counts.values(),
+        (rows.len() as u64) < total,
+        total - nulls,
+    );
+    vals.sort_by(Value::sort_cmp);
+    let mut bounds = Vec::new();
+    if !vals.is_empty() {
+        for i in 0..=BUCKETS {
+            let at = (i * (vals.len() - 1)) / BUCKETS;
+            bounds.push(vals[at].clone());
+        }
+        bounds.dedup_by(|a, b| a.sort_cmp(b).is_eq());
+    }
+    ColumnStats {
+        nulls,
+        distinct,
+        bounds,
+        correlation,
+    }
+}
+
 /// Computes and stores the statistics of one table: from all its rows, or
 /// from a uniform sample of [`SAMPLE`] ([`Sample`], seeded once from the
 /// database's random numbers; the table's storage decodes only the rows it
@@ -283,47 +327,7 @@ pub fn analyze_table(txn: &mut dyn KvTxn, table: &Table) -> Result<TableStats> {
         let total = sample.seen();
         (sample.into_ordered_rows(), total)
     };
-    let scale = |n: u64| -> u64 {
-        if rows.is_empty() {
-            0
-        } else {
-            ((n as f64) * (total as f64) / (rows.len() as f64)).round() as u64
-        }
-    };
-    let column = |c: usize| {
-        let mut vals: Vec<Value> = rows
-            .iter()
-            .map(|r| r[c].clone())
-            .filter(|v| !v.is_null())
-            .collect();
-        let correlation = correlation(&vals);
-        let nulls = scale((rows.len() - vals.len()) as u64);
-        let mut counts: HashMap<Value, u64> = HashMap::new();
-        for v in &vals {
-            *counts.entry(v.clone()).or_default() += 1;
-        }
-        let distinct = distinct_of(
-            vals.len(),
-            counts.values(),
-            (rows.len() as u64) < total,
-            total - nulls,
-        );
-        vals.sort_by(Value::sort_cmp);
-        let mut bounds = Vec::new();
-        if !vals.is_empty() {
-            for i in 0..=BUCKETS {
-                let at = (i * (vals.len() - 1)) / BUCKETS;
-                bounds.push(vals[at].clone());
-            }
-            bounds.dedup_by(|a, b| a.sort_cmp(b).is_eq());
-        }
-        ColumnStats {
-            nulls,
-            distinct,
-            bounds,
-            correlation,
-        }
-    };
+    let column = |c: usize| column_stats(&rows, total, c);
     // Each column's on its own: on the statement's workers, a run of
     // columns each.
     let n = table.columns.len();
@@ -834,7 +838,7 @@ impl<'a> Stats<'a> {
     pub fn selectivity(&self, table: &Table, pred: &Expr) -> f64 {
         let stats = self.of(table);
         let sampled = |p: &Expr| self.sampled(table, p);
-        selectivity(table, stats.as_ref(), &sampled, pred).clamp(0.0, 1.0)
+        selectivity(Some(table), stats.as_ref(), &sampled, pred).clamp(0.0, 1.0)
     }
 
     /// The distinct combinations of columns `cols` of `table` (estimated),
@@ -942,12 +946,18 @@ fn volatile(e: &Expr) -> bool {
     found
 }
 
+/// The fraction of a foreign table's rows satisfying `pred` (over its
+/// columns), by its `ANALYZE`d statistics (PLAN.md §M24.5 Y4).
+pub(crate) fn foreign_selectivity(stats: &TableStats, pred: &Expr) -> f64 {
+    selectivity(None, Some(stats), &|_| None, pred).clamp(0.0, 1.0)
+}
+
 /// `pred`'s selectivity: from the statistics where they describe it (a
 /// column against a value, `IS NULL`, `IN`, ranges, equalities counted
 /// together), else on the kept sample rows (`sampled`), else
 /// PostgreSQL-like defaults.
 fn selectivity(
-    table: &Table,
+    table: Option<&Table>,
     stats: Option<&TableStats>,
     sampled: &dyn Fn(&Expr) -> Option<f64>,
     pred: &Expr,
@@ -956,11 +966,13 @@ fn selectivity(
     let col = |c: usize| stats.and_then(|s| s.columns.get(c));
     let non_null = |c: usize| col(c).map_or(1.0, |cs| 1.0 - cs.nulls as f64 / rows);
     let distinct = |c: usize| -> f64 {
-        let unique = (table.primary_key.len() == 1 && table.primary_key[0] == c)
-            || table
-                .indexes
-                .iter()
-                .any(|i| i.unique && i.key_columns() == Some(&[c][..]));
+        let unique = table.is_some_and(|table| {
+            (table.primary_key.len() == 1 && table.primary_key[0] == c)
+                || table
+                    .indexes
+                    .iter()
+                    .any(|i| i.unique && i.key_columns() == Some(&[c][..]))
+        });
         match col(c) {
             Some(cs) => (cs.distinct as f64).max(1.0),
             None if unique => rows,
@@ -1114,7 +1126,7 @@ fn equality(p: &Expr) -> Option<usize> {
 /// degree) * its own`, PostgreSQL's), else its own; the next always the
 /// likeliest.  Of the sets to start from (none, if no set is counted), the
 /// likeliest outcome.
-fn together(table: &Table, stats: Option<&TableStats>, eqs: &[(usize, f64)]) -> f64 {
+fn together(table: Option<&Table>, stats: Option<&TableStats>, eqs: &[(usize, f64)]) -> f64 {
     let product: f64 = eqs.iter().map(|e| e.1).product();
     if eqs.len() < 2 {
         return product;
@@ -1122,12 +1134,13 @@ fn together(table: &Table, stats: Option<&TableStats>, eqs: &[(usize, f64)]) -> 
     let cols: Vec<usize> = eqs.iter().map(|e| e.0).collect();
     let rows = stats.map_or(DEFAULT_ROWS, |s| s.rows as f64).max(1.0);
     let covers = |key: &[usize]| !key.is_empty() && key.iter().all(|c| cols.contains(c));
-    if covers(&table.primary_key)
-        || table
-            .indexes
-            .iter()
-            .any(|i| i.unique && i.key_columns().is_some_and(covers))
-    {
+    if table.is_some_and(|table| {
+        covers(&table.primary_key)
+            || table
+                .indexes
+                .iter()
+                .any(|i| i.unique && i.key_columns().is_some_and(covers))
+    }) {
         return 1.0 / rows;
     }
     let Some(s) = stats else { return product };

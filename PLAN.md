@@ -21388,6 +21388,25 @@ depth, then the table formats, then the rest.
     query's), `foreign_top_n` looks through one; merged.  From
     postgres_fdw's documentation (join pushdown, PostgreSQL 9.6); its
     code not read.
+  - **Y4c `ANALYZE`** ✅ (2026-12-19): `foreign::analyze` (`SELECT`
+    needed) reads a sample — `Connector::sampling` gives the chance a
+    row is chosen there (`Request::sample`), else every row is read —
+    through `stats::Sample`, and `stats::column_stats` (split from
+    `analyze_table`'s closure, the same code) makes each column's
+    statistics; kept under `00 29 03` by name, gone with `DROP FOREIGN
+    TABLE`, unused once the columns' count differs.  `Source::stats`
+    loads them with the table; the push of conditions estimates by
+    `stats::foreign_selectivity` (`selectivity` with no local table:
+    `Option<&Table>`, the unique keys then unknown).  `EXPLAIN` shows a
+    foreign scan's `(rows=…)`, as a sequential scan's.  The `postgres`
+    connector: `pg_class.reltuples` above twice the sample → `TABLESAMPLE
+    BERNOULLI (100·30000/reltuples)`; the rows read stand for 1/chance
+    as many.  Measured: 200 000 rows, `ANALYZE` 39 ms, `bucket < 10`
+    estimated 20 854 (20 000); `orders` (2500, read whole) `customer =
+    'c3' AND id > 2000` 71 (71; 25 before, a tenth a condition).  First
+    test's assumption wrong: a foreign table already had an estimate
+    before `ANALYZE` (its last whole read's rows).  From postgres_fdw's
+    documentation (`analyze_sampling`, PostgreSQL 16); its code not read.
 - **Y5 — Delta Lake.**  A table's log (`_delta_log`: JSON commits and
   Parquet checkpoints) read to its files at a version, their partition
   values and statistics deciding files before they are opened, deletion

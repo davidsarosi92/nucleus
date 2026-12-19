@@ -65,6 +65,8 @@ pub use crate::models::Options;
 const SERVERS: [u8; 3] = [0x00, 0x29, 0x00];
 const MAPPINGS: [u8; 3] = [0x00, 0x29, 0x01];
 const TABLES: [u8; 3] = [0x00, 0x29, 0x02];
+/// A foreign table's statistics (`ANALYZE`), by its name.
+const STATISTICS: [u8; 3] = [0x00, 0x29, 0x03];
 const VERSION: u8 = 1;
 
 /// The role a user mapping for everyone is made for.
@@ -310,6 +312,9 @@ pub struct Request {
     /// ([`Connector::joins`]): the columns, conjuncts and order are then
     /// the joined rows'.
     pub join: Option<Join>,
+    /// Rows chosen at random, each with this chance
+    /// ([`Connector::sampling`]; `ANALYZE`'s).
+    pub sample: Option<f64>,
 }
 
 /// An aggregate a connector may compute where the rows are (PLAN.md
@@ -565,6 +570,15 @@ pub trait Connector: Send + Sync {
     fn joins(&self, options: &Options, columns: &[SourceColumn], join: &Join) -> bool {
         let _ = (options, columns, join);
         false
+    }
+
+    /// The chance to give each row of a read with [`Request::sample`]
+    /// for about `size` of them to come back (`ANALYZE`'s sample; I/O
+    /// allowed: a catalog's count).  `None`: the connector does not
+    /// sample — every row is read, and sampled here.  Default: `None`.
+    fn sampling(&self, cx: &Context, options: &Options, size: usize) -> Result<Option<f64>> {
+        let _ = (cx, options, size);
+        Ok(None)
     }
 
     /// Roughly how many rows the source has, from the options alone.
@@ -1298,7 +1312,73 @@ pub fn drop_table(txn: &mut dyn KvTxn, name: &str, if_exists: bool) -> Result<()
         )));
     }
     txn.delete(&key(&TABLES, &[name]))?;
+    txn.delete(&key(&STATISTICS, &[name]))?;
     privileges::forget(txn, Kind::Table, name)
+}
+
+/// A foreign table's statistics, from its last `ANALYZE` (none when its
+/// columns have changed since).
+fn statistics(txn: &dyn KvTxn, t: &ForeignTable) -> Result<Option<crate::stats::TableStats>> {
+    let Some(b) = txn.get(&key(&STATISTICS, &[&t.name]))? else {
+        return Ok(None);
+    };
+    Ok(crate::stats::TableStats::decode(&b)
+        .ok()
+        .filter(|s| s.columns.len() == t.columns.len()))
+}
+
+/// `ANALYZE` of foreign table `name` (PLAN.md §M24.5 Y4): a sample of
+/// its rows — chosen by the source where its connector samples
+/// ([`Connector::sampling`]: PostgreSQL's `TABLESAMPLE`), else every row
+/// read and sampled here — made into the statistics a local table's
+/// `ANALYZE` makes (rows, NULLs, distinct values, histograms), kept for
+/// the planner's estimates.  Needs `SELECT` on it.
+pub fn analyze(
+    txn: &mut dyn KvTxn,
+    registry: &crate::ext::Registry,
+    name: &str,
+) -> Result<crate::stats::TableStats> {
+    let t = table(&*txn, name)?.ok_or_else(|| {
+        Error::undefined_table(format!("foreign table \"{name}\" does not exist"))
+    })?;
+    privileges::Checker::new().require(&*txn, Kind::Table, name, privileges::SELECT, None)?;
+    let stats = {
+        let call = CallContext::new(&*txn, registry);
+        let mut source = Source::of_table(&*txn, &t)?;
+        source.stats = None;
+        let (c, o, admin) = source.opened(&call)?;
+        let cx = context(&call, &*c, &o, admin)?;
+        let size = crate::stats::SAMPLE;
+        let chance = c.sampling(&cx, &o, size)?.filter(|p| *p > 0.0 && *p < 1.0);
+        let request = Request {
+            sample: chance,
+            ..Request::default()
+        };
+        let mut seed = [0u8; 8];
+        crate::datetime::random_bytes(&mut seed)?;
+        let mut sample = crate::stats::Sample::new(size, u64::from_le_bytes(seed));
+        for row in source.scan(&call, &request)? {
+            let row = row?;
+            sample.offer(|| Ok(row))?;
+        }
+        let seen = sample.seen();
+        let rows = sample.into_rows();
+        // Rows chosen there stand for 1/chance as many.
+        let total = match chance {
+            Some(p) => (seen as f64 / p).round() as u64,
+            None => seen,
+        };
+        crate::stats::TableStats {
+            rows: total,
+            columns: (0..t.columns.len())
+                .map(|i| crate::stats::column_stats(&rows, total, i))
+                .collect(),
+            groups: Vec::new(),
+            dependencies: Vec::new(),
+        }
+    };
+    txn.put(&key(&STATISTICS, &[name]), &stats.encode())?;
+    Ok(stats)
 }
 
 /// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (…) | EXCEPT (…)] FROM SERVER
@@ -1591,6 +1671,8 @@ pub struct Source {
     /// Another table of its server joined to it there (§M24.5 Y4); its
     /// columns are then both tables'.
     pub join: Option<Join>,
+    /// A foreign table's statistics, from its last `ANALYZE` (§M24.5 Y4).
+    pub stats: Option<std::sync::Arc<crate::stats::TableStats>>,
 }
 
 impl std::fmt::Debug for Source {
@@ -1614,6 +1696,7 @@ impl Source {
             columns: t.columns.clone(),
             aggregate: None,
             join: None,
+            stats: statistics(txn, t)?.map(std::sync::Arc::new),
         })
     }
 
@@ -1646,6 +1729,7 @@ impl Source {
             columns,
             aggregate: None,
             join: None,
+            stats: None,
         })
     }
 
@@ -1719,6 +1803,9 @@ impl Source {
         if self.join.is_some() {
             return None;
         }
+        if let Some(s) = &self.stats {
+            return Some(s.rows as f64);
+        }
         if let Some(n) = observed()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1773,7 +1860,8 @@ impl Source {
             key: (request.conjuncts.is_empty()
                 && request.limit.is_none()
                 && request.aggregate.is_none()
-                && request.join.is_none())
+                && request.join.is_none()
+                && request.sample.is_none())
             .then(|| self.identity()),
             count: 0,
         });

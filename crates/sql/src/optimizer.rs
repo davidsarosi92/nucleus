@@ -1806,6 +1806,11 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
                 conjuncts(f, &mut preds);
             }
             let preds: Vec<Expr> = preds.into_iter().map(|p| folded(p, st)).collect();
+            // By its statistics when it was analyzed (§M24.5 Y4).
+            let analyzed = source.stats.as_ref().map(|s| {
+                let all = conjunction(preds.clone());
+                (s.rows as f64) * all.map_or(1.0, |p| crate::stats::foreign_selectivity(s, &p))
+            });
             let mut kept = Vec::new();
             let offered: Vec<Option<crate::foreign::Conjunct>> = preds
                 .iter()
@@ -1834,10 +1839,14 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
                     _ => kept.push(p),
                 }
             }
-            let estimate = estimate.or_else(|| source.estimate()).map(|rows| {
-                // A tenth a condition, as a table without statistics.
-                (rows * 0.1f64.powi((sent.len() + kept.len()) as i32)).max(1.0)
-            });
+            let estimate = estimate
+                .or_else(|| analyzed.map(|e| e.max(1.0)))
+                .or_else(|| {
+                    source.estimate().map(|rows| {
+                        // A tenth a condition, as a table without statistics.
+                        (rows * 0.1f64.powi((sent.len() + kept.len()) as i32)).max(1.0)
+                    })
+                });
             Plan::Foreign {
                 source,
                 pushed: sent,

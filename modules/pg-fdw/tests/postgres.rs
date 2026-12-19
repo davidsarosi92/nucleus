@@ -1224,6 +1224,54 @@ fn connector(pg: &Pg) {
         "{plan}"
     );
     assert_eq!(rows(&mut s, q), rows(&mut s, &here(q)));
+    // ANALYZE of a foreign table (§M24.5 Y4): PostgreSQL's sample, its
+    // statistics the planner's.  Before: the rows of the last whole read,
+    // a tenth a condition.
+    let q = "SELECT id FROM orders WHERE customer = 'c3' AND id > 2000";
+    assert!(
+        explain(&mut s, q).contains("(rows=25)"),
+        "{}",
+        explain(&mut s, q)
+    );
+    s.execute("ANALYZE orders").unwrap();
+    let plan = explain(&mut s, q);
+    // 2500 rows, a seventh of them c3, a fifth of the ids above 2000:
+    // about 71 (every row read: the table is small).
+    let est: f64 = plan
+        .split("(rows=")
+        .nth(1)
+        .and_then(|r| r.split(')').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!((40.0..=110.0).contains(&est), "{plan}");
+    // A large table: sampled there (its count from PostgreSQL's catalog).
+    c.simple_query(
+        "CREATE TABLE shop.wide AS SELECT g AS id, g % 100 AS bucket FROM generate_series(1, 200000) g;
+         ANALYZE shop.wide;
+         GRANT SELECT ON shop.wide TO u_scram;",
+    )
+    .unwrap();
+    s.execute("IMPORT FOREIGN SCHEMA shop LIMIT TO (wide) FROM SERVER shop INTO public")
+        .unwrap();
+    s.execute("ANALYZE wide").unwrap();
+    let plan = explain(&mut s, "SELECT id FROM wide WHERE bucket < 10");
+    let est: f64 = plan
+        .split("(rows=")
+        .nth(1)
+        .and_then(|r| r.split(')').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!((14_000.0..=26_000.0).contains(&est), "{plan}");
+    // Its rows read once more: all of them, not the sample.
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM wide"),
+        vec![vec!["200000"]]
+    );
+    // Dropped with the table.
+    s.execute("DROP FOREIGN TABLE wide").unwrap();
+    s.execute("IMPORT FOREIGN SCHEMA shop LIMIT TO (wide) FROM SERVER shop INTO public")
+        .unwrap();
+    assert!(!explain(&mut s, "SELECT id FROM wide WHERE bucket < 10").contains("(rows="));
     // Text's extremes by bytes, whatever the remote column's collation.
     assert_eq!(
         rows(&mut s, "SELECT min(v), max(v) FROM \"Mixed Case\""),

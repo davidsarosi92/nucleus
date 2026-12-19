@@ -247,6 +247,7 @@ impl<C: Connector> Listed<C> {
             order: Vec::new(),
             aggregate: None,
             join: None,
+            sample: None,
         };
         Ok(Some(Plan {
             files: listed,

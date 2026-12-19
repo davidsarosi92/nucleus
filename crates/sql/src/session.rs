@@ -4351,7 +4351,12 @@ pub(crate) fn execute_statement(
             Output::Command("TRUNCATE TABLE".into())
         }
         Statement::Analyze(table) => {
-            crate::stats::analyze(txn, table.as_deref())?;
+            match table.as_deref() {
+                Some(name) if crate::foreign::table(&*txn, name)?.is_some() => {
+                    crate::foreign::analyze(txn, reg, name)?;
+                }
+                table => crate::stats::analyze(txn, table)?,
+            }
             Output::Command("ANALYZE".into())
         }
         Statement::Begin(_)

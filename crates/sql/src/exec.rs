@@ -123,6 +123,7 @@ pub(crate) fn foreign_request(plan: &Plan, ctx: &Ctx) -> crate::foreign::Request
         },
         aggregate: None,
         join: None,
+        sample: None,
     }
 }
 

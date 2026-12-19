@@ -420,6 +420,27 @@ impl Connector for Postgres {
             })
     }
 
+    /// The remote catalog's row count (`pg_class.reltuples`, as
+    /// PostgreSQL's own `ANALYZE` or `VACUUM` left it): `size` of them at
+    /// random by `TABLESAMPLE BERNOULLI` — none when the table is small or
+    /// was never counted (`-1`; every row is read then).
+    fn sampling(&self, cx: &Context, o: &Options, size: usize) -> Result<Option<f64>> {
+        let table = remote_table(o)?;
+        let mut client = connect(self, cx, o)?;
+        let r = client.query(
+            "SELECT c.reltuples::float8 FROM pg_catalog.pg_class c WHERE c.oid = $1::pg_catalog.regclass",
+            &[Some(table.as_str())],
+        )?;
+        client.close();
+        let rows: f64 = r
+            .rows
+            .first()
+            .and_then(|r| r[0].as_deref())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(-1.0);
+        Ok((rows > 2.0 * size as f64).then(|| size as f64 / rows))
+    }
+
     /// Inner and left joins on equal columns of a type whose equality is
     /// nucleus's, the right rows' conditions as sent alone.
     fn joins(&self, _: &Options, cols: &[SourceColumn], j: &Join) -> bool {
@@ -508,6 +529,13 @@ impl Connector for Postgres {
             }
         };
         let from = match &req.join {
+            // `ANALYZE`'s sample: each row with the chance asked.
+            None if let Some(p) = req.sample => {
+                format!(
+                    "{table} TABLESAMPLE BERNOULLI ({})",
+                    (p * 100.0).clamp(0.0, 100.0)
+                )
+            }
             None => table,
             Some(j) => {
                 let mut on: Vec<String> = j

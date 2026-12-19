@@ -36,6 +36,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - A join of two PostgreSQL foreign tables of one server (inner or left,
   on equal columns) done by PostgreSQL: the joined rows come back, read
   in one snapshot (a million rows joined to 50: 215 ms, not 690 ms).
+- `ANALYZE` of a foreign table: statistics from a sample (PostgreSQL's
+  own `TABLESAMPLE` for a large PostgreSQL table), the planner's
+  estimates of its rows and conditions from them; `EXPLAIN` shows a
+  foreign scan's estimated rows.
 
 - The install scripts at `https://download.nucleusdb.org/install.sh`
   and `/install.ps1` (the newest release's); they download from the
