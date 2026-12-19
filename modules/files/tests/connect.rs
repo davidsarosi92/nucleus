@@ -2023,3 +2023,440 @@ fn iceberg_tables_by_snapshot_with_deletes() {
     s.execute("CREATE FOREIGN TABLE nothing SERVER rest_ice OPTIONS (table 'db.none')")
         .unwrap_err();
 }
+
+/// What a test server was asked: method, target, headers, body.
+type Seen = Arc<std::sync::Mutex<Vec<(String, String, Vec<(String, String)>, String)>>>;
+
+/// A server answering each request (its body read) by `answer`: the
+/// status, headers (a `Content-Type` of its own, else JSON's) and body.
+fn serve_bodies(
+    answer: impl Fn(&str, &str, &[(String, String)], &str) -> (u16, Vec<(String, String)>, String)
+    + Send
+    + 'static,
+) -> (u16, Seen) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen: Seen = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for _ in 0..500 {
+            let Ok((mut c, _)) = l.accept() else { return };
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => break req.len(),
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            };
+            let head = String::from_utf8_lossy(&req[..head_end]).to_string();
+            let mut lines = head.split("\r\n");
+            let first: Vec<String> = lines
+                .next()
+                .unwrap_or("")
+                .split(' ')
+                .map(str::to_string)
+                .collect();
+            let headers: Vec<(String, String)> = lines
+                .filter_map(|l| l.split_once(':'))
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                .collect();
+            let len: usize = headers
+                .iter()
+                .find(|(k, _)| k == "content-length")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(0);
+            while req.len() < head_end + len {
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let body = String::from_utf8_lossy(&req[head_end..]).to_string();
+            let (method, target) = (
+                first.first().cloned().unwrap_or_default(),
+                first.get(1).cloned().unwrap_or_default(),
+            );
+            log.lock().unwrap().push((
+                method.clone(),
+                target.clone(),
+                headers.clone(),
+                body.clone(),
+            ));
+            let (status, extra, out_body) = answer(&method, &target, &headers, &body);
+            let mut out = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                out_body.len()
+            );
+            if !extra
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                out.push_str("Content-Type: application/json\r\n");
+            }
+            for (k, v) in extra {
+                out.push_str(&format!("{k}: {v}\r\n"));
+            }
+            out.push_str("\r\n");
+            out.push_str(&out_body);
+            let _ = c.write_all(out.as_bytes());
+        }
+    });
+    (port, seen)
+}
+
+#[test]
+fn http_json_retries_posts_and_keeps_answers() {
+    let mut s = session();
+    let flaky = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let f = flaky.clone();
+    let (port, seen) = serve_bodies(move |method, target, _, body| {
+        let ok = |b: &str| (200, vec![], b.to_string());
+        match (method, target) {
+            // Twice unavailable, then the items.
+            ("GET", "/flaky") => {
+                if f.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                    (503, vec![("Retry-After".into(), "0".into())], "{}".into())
+                } else {
+                    ok("[{\"id\": 1}, {\"id\": 2}]")
+                }
+            }
+            ("GET", "/busy") => (
+                429,
+                vec![("Retry-After".into(), "3600".into())],
+                "{}".into(),
+            ),
+            ("GET", "/down") => (503, vec![], "{}".into()),
+            ("GET", "/broken") => (500, vec![], "{}".into()),
+            ("GET", "/past") => {
+                if f.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    .is_multiple_of(2)
+                {
+                    (
+                        503,
+                        vec![("Retry-After".into(), "Sun, 06 Nov 1994 08:49:37 GMT".into())],
+                        "{}".into(),
+                    )
+                } else {
+                    ok("[{\"id\": 7}]")
+                }
+            }
+            ("GET", t) if t.starts_with("/kept") => ok("[{\"id\": 5}]"),
+            // A search API: the query and the cursor in the body.
+            ("POST", "/search") => {
+                let q = body
+                    .split("\"q\": \"")
+                    .nth(1)
+                    .and_then(|r| r.split('"').next());
+                let after = body.contains("\"after\": \"c2\"");
+                match (q, after) {
+                    (Some(q), false) => ok(&format!(
+                        "{{\"items\": [{{\"id\": 1, \"q\": \"{q}\"}}], \"next\": \"c2\"}}"
+                    )),
+                    (Some(q), true) => ok(&format!(
+                        "{{\"items\": [{{\"id\": 2, \"q\": \"{q}\"}}], \"next\": null}}"
+                    )),
+                    _ => (400, vec![], "{}".into()),
+                }
+            }
+            _ => (404, vec![], "{}".into()),
+        }
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let count = |seen: &Seen, t: &str| seen.lock().unwrap().iter().filter(|r| r.1 == t).count();
+    // Asked again after its Retry-After.
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT sum(id) FROM read_http_json('{base}/flaky', columns => 'id bigint')")
+        ),
+        "3"
+    );
+    assert_eq!(count(&seen, "/flaky"), 3);
+    // A date past: no wait.
+    flaky.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT sum(id) FROM read_http_json('{base}/past', columns => 'id bigint')")
+        ),
+        "7"
+    );
+    // A wait longer than allowed: at once, saying so.
+    let started = std::time::Instant::now();
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_http_json('{base}/busy', columns => 'id bigint')"
+        ))
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5), "{e}");
+    assert!(e.message.contains("HTTP 429"), "{e}");
+    assert!(
+        e.hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("retry_max_wait_ms"),
+        "{e:?}"
+    );
+    // Retries spent: the error and how often it was asked; 500 not asked
+    // again.
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_http_json('{base}/down', columns => 'id bigint', retries => '1', \
+             retry_max_wait_ms => '2000')"
+        ))
+        .unwrap_err();
+    assert!(
+        e.hint.as_deref().unwrap_or("").contains("asked 2 times"),
+        "{e:?}"
+    );
+    assert_eq!(count(&seen, "/down"), 2);
+    assert!(
+        s.execute(&format!(
+            "SELECT * FROM read_http_json('{base}/broken', columns => 'id bigint')"
+        ))
+        .is_err()
+    );
+    assert_eq!(count(&seen, "/broken"), 1);
+    // POST: key columns and the cursor in the body, not the query.
+    s.execute(&format!(
+        "CREATE SERVER search FOREIGN DATA WRAPPER http_json OPTIONS (base_url '{base}')"
+    ))
+    .unwrap();
+    s.execute(
+        "CREATE FOREIGN TABLE found (id bigint, q text) SERVER search OPTIONS (url '/search', \
+         method 'POST', body '{\"q\": {q}, \"after\": {cursor}}', params 'q', \
+         pagination 'cursor', next_path 'next', path 'items')",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id, q FROM found WHERE q IN ('x', 'y') ORDER BY q, id"
+        ),
+        vec![
+            vec!["1", "x"],
+            vec!["2", "x"],
+            vec!["1", "y"],
+            vec!["2", "y"]
+        ]
+    );
+    let posts: Vec<(String, String)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.0 == "POST")
+        .map(|r| (r.1.clone(), r.3.clone()))
+        .collect();
+    assert_eq!(
+        posts,
+        vec![
+            (
+                "/search".to_string(),
+                "{\"q\": \"x\", \"after\": null}".to_string()
+            ),
+            (
+                "/search".to_string(),
+                "{\"q\": \"x\", \"after\": \"c2\"}".to_string()
+            ),
+            (
+                "/search".to_string(),
+                "{\"q\": \"y\", \"after\": null}".to_string()
+            ),
+            (
+                "/search".to_string(),
+                "{\"q\": \"y\", \"after\": \"c2\"}".to_string()
+            ),
+        ]
+    );
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_http_json('{base}/search', body => '{{\"a\": 1}}')"
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "22023", "{e}");
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_http_json('{base}/search', method => 'POST', body => '{{\"a\": {{nope}}}}')"
+        ))
+        .unwrap_err();
+    assert!(e.message.contains("{nope}"), "{e}");
+    // Answers kept: asked once while kept, again after.
+    let q = format!(
+        "SELECT id FROM read_http_json('{base}/kept1', columns => 'id bigint', cache_ttl_ms => '60000')"
+    );
+    assert_eq!(one(&mut s, &q), "5");
+    assert_eq!(one(&mut s, &q), "5");
+    assert_eq!(count(&seen, "/kept1"), 1);
+    let q = format!(
+        "SELECT id FROM read_http_json('{base}/kept2', columns => 'id bigint', cache_ttl_ms => '30')"
+    );
+    assert_eq!(one(&mut s, &q), "5");
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(one(&mut s, &q), "5");
+    assert_eq!(count(&seen, "/kept2"), 2);
+}
+
+#[test]
+fn mcp_tools_as_tables() {
+    let mut s = session();
+    let (port, seen) = serve_bodies(move |method, _, headers, body| {
+        let header = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+        if method == "DELETE" {
+            return (200, vec![], String::new());
+        }
+        let id = body
+            .split("\"id\":")
+            .nth(1)
+            .map(|r| {
+                r.trim_start()
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let answer =
+            |result: String| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}");
+        if body.contains("\"method\":\"initialize\"") {
+            return (
+                200,
+                vec![("Mcp-Session-Id".into(), "s-1".into())],
+                answer(
+                    "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\
+                     \"serverInfo\":{\"name\":\"t\",\"version\":\"1\"}}"
+                        .into(),
+                ),
+            );
+        }
+        // Every later request in the session.
+        if header("mcp-session-id").as_deref() != Some("s-1") {
+            return (400, vec![], "{}".into());
+        }
+        if body.contains("notifications/initialized") {
+            return (202, vec![], String::new());
+        }
+        if body.contains("\"method\":\"tools/list\"") {
+            // Two pages, as server-sent events.
+            let result = if body.contains("\"cursor\":\"p2\"") {
+                "{\"tools\":[{\"name\":\"wipe\",\"description\":\"Deletes everything\",\
+                 \"inputSchema\":{\"type\":\"object\"}}]}"
+            } else {
+                "{\"tools\":[{\"name\":\"forecast\",\"title\":\"Forecast\",\
+                 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}},\
+                 \"annotations\":{\"readOnlyHint\":true}}],\"nextCursor\":\"p2\"}"
+            };
+            return (
+                200,
+                vec![("Content-Type".into(), "text/event-stream".into())],
+                format!(
+                    ": ping\n\nevent: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}}\n\n\
+                     event: message\ndata: {}\n\n",
+                    answer(result.into())
+                ),
+            );
+        }
+        if body.contains("\"name\":\"forecast\"") {
+            let city = body
+                .split("\"city\":\"")
+                .nth(1)
+                .and_then(|r| r.split('"').next())
+                .unwrap_or("Pécs")
+                .to_string();
+            if city == "Atlantis" {
+                return (
+                    200,
+                    vec![],
+                    answer(
+                        "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"no such city\"}]}"
+                            .into(),
+                    ),
+                );
+            }
+            let temp = city.len() as f64 + 0.5;
+            return (
+                200,
+                vec![],
+                answer(format!(
+                    "{{\"content\":[{{\"type\":\"text\",\"text\":\"…\"}}],\
+                     \"structuredContent\":{{\"temp\":{temp},\"sky\":\"clear\"}}}}"
+                )),
+            );
+        }
+        (200, vec![], answer("{\"content\":[]}".into()))
+    });
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    // The tools, every page.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT name, title, read_only FROM read_mcp('{url}') ORDER BY name")
+        ),
+        vec![
+            vec!["forecast", "Forecast", "t"],
+            vec!["wipe", "NULL", "NULL"]
+        ]
+    );
+    // A read-only tool's columns sampled by calling it.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT temp, sky FROM read_mcp('{url}', tool => 'forecast', \
+                 arguments => '{{\"city\": \"Pécs\"}}')"
+            )
+        ),
+        vec![vec!["5.5", "clear"]]
+    );
+    // Another tool is not called to learn its columns.
+    let e = s
+        .execute(&format!("SELECT * FROM read_mcp('{url}', tool => 'wipe')"))
+        .unwrap_err();
+    assert_eq!(e.code, "42P10", "{e}");
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.3.contains("\"name\":\"wipe\"")),
+        "wipe was called"
+    );
+    // Key columns as arguments, a call a value; the value filled in.
+    s.execute(&format!(
+        "CREATE SERVER tools FOREIGN DATA WRAPPER mcp OPTIONS (url '{url}')"
+    ))
+    .unwrap();
+    s.execute(
+        "CREATE FOREIGN TABLE weather (city text, temp float, sky text) SERVER tools \
+         OPTIONS (tool 'forecast', params 'city')",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT city, temp, sky FROM weather WHERE city IN ('Wien', 'Budapest') ORDER BY city"
+        ),
+        vec![
+            vec!["Budapest", "8.5", "clear"],
+            vec!["Wien", "4.5", "clear"]
+        ]
+    );
+    let e = s.execute("SELECT * FROM weather").unwrap_err();
+    assert_eq!(e.code, "42P10", "{e}");
+    // A tool's error result.
+    let e = s
+        .execute("SELECT * FROM weather WHERE city = 'Atlantis'")
+        .unwrap_err();
+    assert!(e.message.contains("no such city"), "{e}");
+    // Each session ended.
+    let deletes = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.0 == "DELETE")
+        .count();
+    assert!(deletes >= 4, "{deletes}");
+}

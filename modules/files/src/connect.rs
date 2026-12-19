@@ -36,10 +36,12 @@ mod hf;
 mod http_json;
 mod iceberg;
 mod listed;
+mod mcp;
 
 pub use delta::Delta;
 pub use http_json::HttpJson;
 pub use iceberg::Iceberg;
+pub use mcp::Mcp;
 
 /// The most bytes a compressed file or a JSON document is read into
 /// memory with.
@@ -2413,6 +2415,7 @@ pub fn connectors() -> Vec<Arc<dyn Connector>> {
         Arc::new(Delta),
         Arc::new(Iceberg),
         Arc::new(HttpJson),
+        Arc::new(Mcp),
     ]
 }
 

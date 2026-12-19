@@ -10,6 +10,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- `http_json` asks again when an API is busy or briefly down (`429`,
+  `502`–`504`, by its `Retry-After`), sends POST bodies with key columns
+  and page cursors in them (`method`, `body`), and keeps answers for a
+  while (`cache_ttl_ms`).
+- MCP servers' tools as tables: `read_mcp('https://…/mcp')` lists the
+  tools, `read_mcp(…, tool => 'search', arguments => '{…}')` or a foreign
+  table of the `mcp` wrapper reads a tool's results as rows, key columns
+  sent as arguments.
 - Apache Iceberg tables: `read_iceberg('s3://bucket/table')`, the
   `iceberg` wrapper or a REST catalog (`catalog_uri`), at any snapshot
   (`snapshot_id`, `as_of`), files pruned, position and equality deletes

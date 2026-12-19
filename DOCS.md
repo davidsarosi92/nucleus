@@ -11627,6 +11627,36 @@ Each file is then read by its connector alone — Parquet's row groups,
 a CSV's splits, as parts — the paths' columns constants of its batches.
 `SELECT region, count(*) FROM 's3://b/t/*/*.parquet' GROUP BY 1`.
 
+*APIs, again* (§M24.5 Y7; `connect/http_json.rs`).  `http_json` asks
+again on `429`, `502`, `503` and `504` (and, a GET, on a connection that
+fails): `retries` times (3), after the answer's `Retry-After` (seconds
+or a date) or 0.5 s doubling — never waiting longer than
+`retry_max_wait_ms` (30 s) a time nor past the statement's end, and
+saying how often it asked when it gives up.  `method 'POST'` sends
+`body`, a template: a key column's `{name}` is its value as JSON there
+(not in the query), and so are a page's parameters (`{cursor}`,
+`{offset}`, `{limit}`, `{page}` by their options' names; `null` on the
+first page) — `body '{"q": {q}, "after": {cursor}}'`.  `cache_ttl_ms`
+keeps answers that long, by method, URL, body and credential (512
+answers or 64 MiB, the oldest going), so a dashboard's repeated
+statement asks once.
+
+*MCP tools as tables* (§M24.5 Y7; `connect/mcp.rs`).  `read_mcp(url)`
+lists an MCP server's tools (`name`, `title`, `description`,
+`input_schema`, `output_schema`, `read_only`); `read_mcp(url, tool =>
+'search', arguments => '{"limit": 5}')`, or a foreign table of the `mcp`
+wrapper with its `tool`, reads a tool's result as rows — the items of
+its `structuredContent` (at `path`), else of its one JSON text, else its
+content blocks.  Key columns (`params 'city'`) bound by `=` or `IN` are
+sent as arguments, a call a value.  The server is spoken to over
+Streamable HTTP (`initialize`, its session id kept, `tools/list` every
+page, `tools/call`, answers as JSON or server-sent events; the session
+ended with `DELETE`).  Columns not declared are sampled by calling the
+tool only when the server marks it read-only (`readOnlyHint`): planning
+never runs a tool that may change something.  The secret goes as a
+bearer token (or in `header_name`), to the server's URL only; redirects
+are not followed.
+
 *Delta Lake* (§M24.5 Y5; `connect/delta.rs`).  `read_delta('s3://b/t')`,
 or a foreign table of the `delta` wrapper with its `location`, reads a
 Delta table: its log, `_delta_log/`, replayed from the newest complete
@@ -11665,7 +11695,8 @@ deletes are applied.  `moved_paths 'true'` reads a copied table.
 | `parquet` | `parquet`, `parq` | — |
 | `delta` | — | `version` (the newest) |
 | `iceberg` | — | `snapshot_id`, `as_of`, `moved_paths`; REST: `catalog_uri`, `warehouse`, `table`, `secret`, `oauth2` |
-| `http_json` | — | `url` (or a path under `base_url`), `path`, `pagination` and its options, `max_pages` (1000), `params`, `list_separator`, `columns`, `header_name`, `not_found` (`error`; `empty`), `timeout_ms` (30000, each request) |
+| `http_json` | — | `url` (or a path under `base_url`), `path`, `pagination` and its options, `max_pages` (1000), `params`, `list_separator`, `columns`, `header_name`, `not_found` (`error`; `empty`), `timeout_ms` (30000, each request), `method` (`GET`; `POST`), `body`, `content_type`, `retries` (3), `retry_max_wait_ms` (30000), `cache_ttl_ms` |
+| `mcp` | — | `url` (an MCP server's), `tool` (none: its tools), `arguments`, `params`, `path`, `columns`, `header_name` |
 
 Types: CSV's by its first 1000 rows (whole numbers without leading
 zeros, numbers, `true`/`false`, dates, timestamps, else text); JSON's by

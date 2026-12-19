@@ -26,7 +26,7 @@
 //! (dates in days, timestamps in microseconds); the conversion shifts
 //! them.  Nanosecond timestamps and times are floored to microseconds.
 
-mod assemble;
+pub(crate) mod assemble;
 mod bloom;
 mod encoding;
 mod meta;

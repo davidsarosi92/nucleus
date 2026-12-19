@@ -325,7 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
-| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y6 (2026-12-19) |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y7 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21485,9 +21485,33 @@ depth, then the table formats, then the rest.
   Snappy, a performance item), a partition 7 ms (11), bounds 7 ms (8.6).
   From the Iceberg spec, the REST OpenAPI document and the Avro spec;
   no reader's code read.
-- **Y7 — APIs and tools.**  `http_json`'s retries (429 and 5xx, by
+- **Y7 — APIs and tools** ✅ (2026-12-19).  `http_json`'s retries (429 and 5xx, by
   `Retry-After`), POST-bodied APIs, an answer cache with a time to live;
   an MCP server's tools as table functions.
+  `http_json`: `fetch` asks again (`ask` one request: `Asked::Again`
+  on 429/502/503/504 or a GET's failed connection) — `retries` (3),
+  `Retry-After` seconds or IMF-fixdate (days from the civil date by
+  Hinnant's formula), else 0.5 s·2ⁿ, bounded by `retry_max_wait_ms` and
+  the statement's deadline (an error at once, saying why, rather than a
+  wait that cannot end in time).  `method 'POST'`, `body` with `{name}`
+  placeholders checked at planning (a key column's or a page's
+  parameter); values as JSON (`assemble::json_value`), a page's
+  parameter in the body instead of the query when named there.  The
+  cache: SHA-256 of method, URL, body, secret and header name → the
+  answer, until its time; 512 entries / 64 MiB, oldest first.  `mcp`
+  (`connect/mcp.rs`): the 2025-06-18 lifecycle over Streamable HTTP, SSE
+  parsed, a server's own messages on the stream let be; tool list,
+  tool calls, results as items; sampling only of `readOnlyHint` tools.
+  Tested with servers in the tests: retries counted (Retry-After 0, a
+  past date, a wait too long refused at once, 500 not retried, retries
+  spent), POST bodies of two key values × two cursor pages exactly,
+  `body` without POST and an unknown placeholder refused, the cache's
+  one request and its expiry; MCP: two pages of tools as events, a
+  read-only tool sampled, another never called, key columns as
+  arguments, an error result, sessions ended.  Not measured:
+  correctness work.  From RFC 9110 (`Retry-After`), the HTML standard's
+  event stream format and the Model Context Protocol specification
+  (2025-06-18); no client's code read.
 - **Y8 — a remote catalog attached.**  `ATTACH` of another nucleus or a
   PostgreSQL database: its schemas and tables reachable by name, their
   columns asked when first used, not imported.

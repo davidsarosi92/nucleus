@@ -33,6 +33,19 @@
 //!   was asked for.
 //! - **Every** condition is checked on the rows here, so each is exact and
 //!   a `LIMIT` reaches the connector.
+//! - **POST** (`method 'POST'`, `body '{"q": {q}, "after": {cursor}}'`):
+//!   a key column's `{name}` in the body is its value as JSON there (not
+//!   in the query), and so is a page's parameter (`{cursor}`, `{offset}`,
+//!   `{limit}`, `{page}` — the names `cursor_param` and the others give;
+//!   `null` on the first page).
+//! - **Retries**: an answer `429`, `502`, `503` or `504`, or (a GET) a
+//!   connection that fails, is asked again — `retries` times (3), after
+//!   its `Retry-After` (seconds or a date) or 0.5 s, 1 s, 2 s, … — never
+//!   waiting past `retry_max_wait_ms` (30 s) a time nor the statement's
+//!   end.
+//! - **Cache** (`cache_ttl_ms`): an answer kept that long, by its method,
+//!   URL, body and credential, so a statement run again within it asks
+//!   nothing (512 answers or 64 MiB at most, the oldest going).
 //! - **Credentials**: the secret as `Authorization: Bearer …`, or as is in
 //!   the header `header_name` names (an API key); never sent to another
 //!   origin than the API's — a next page or a redirect there is refused.
@@ -40,7 +53,8 @@
 //!   the database's `external_urls`.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use nucleus_sql::ext::foreign::{
     Conjunct, Connector, Context, Location, Op, Options, Request, Rows, SourceColumn, Support,
@@ -57,6 +71,14 @@ const MAX_BINDINGS: usize = 1000;
 const MAX_PAGES: u64 = 1000;
 /// Items a page asks for (`offset` pagination), by default.
 const PAGE_SIZE: u64 = 100;
+/// Answers asked again at most, by default.
+const RETRIES: u64 = 3;
+/// The longest wait before asking again, by default (milliseconds).
+const MAX_WAIT_MS: u64 = 30_000;
+/// Answers the cache keeps at most.
+const CACHE_ENTRIES: usize = 512;
+/// The bytes of the answers the cache keeps at most.
+const CACHE_BYTES: usize = 64 << 20;
 
 /// How the next page is found.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,11 +104,11 @@ enum Paging {
 
 /// A key column: bound from the filters, sent as a parameter.
 #[derive(Clone, Debug, PartialEq)]
-struct Param {
-    column: String,
+pub(super) struct Param {
+    pub(super) column: String,
     /// Its name in the URL (`{name}`) or the query.
-    name: String,
-    optional: bool,
+    pub(super) name: String,
+    pub(super) optional: bool,
 }
 
 /// The options, read.
@@ -104,6 +126,14 @@ struct Api {
     header: Option<String>,
     not_found_empty: bool,
     declared: Option<Vec<SourceColumn>>,
+    /// `POST` (else `GET`).
+    post: bool,
+    /// The body's template (`POST`).
+    body: Option<String>,
+    content_type: String,
+    retries: u64,
+    max_wait: Duration,
+    cache_ttl: Option<Duration>,
 }
 
 fn text_option(o: &Options, name: &str, default: &str) -> String {
@@ -242,7 +272,48 @@ impl Api {
                 )));
             }
         };
+        let post = match text_option(o, "method", "GET")
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "GET" => false,
+            "POST" => true,
+            other => {
+                return Err(Error::invalid_parameter(format!(
+                    "method must be GET or POST, not \"{other}\""
+                )));
+            }
+        };
+        let body = o.get("body").map(str::to_string);
+        if body.is_some() && !post {
+            return Err(Error::invalid_parameter(
+                "a body is sent with method 'POST'",
+            ));
+        }
+        if let Some(b) = &body {
+            let names = paging_names(&paging);
+            for name in placeholders(b) {
+                if !params.iter().any(|p| p.name == name) && !names.contains(&name) {
+                    return Err(Error::invalid_parameter(format!(
+                        "body: {{{name}}} is no key column's nor a page's parameter"
+                    ))
+                    .with_hint(format!("name it in params: params '{name}'")));
+                }
+            }
+        }
         Ok(Api {
+            post,
+            body,
+            content_type: text_option(o, "content_type", "application/json"),
+            retries: o.number("retries", 0..=10)?.unwrap_or(RETRIES),
+            max_wait: Duration::from_millis(
+                o.number("retry_max_wait_ms", 0..=600_000)?
+                    .unwrap_or(MAX_WAIT_MS),
+            ),
+            cache_ttl: o
+                .number("cache_ttl_ms", 0..=86_400_000)?
+                .filter(|&t| t > 0)
+                .map(Duration::from_millis),
             url,
             path: o
                 .get("path")
@@ -277,8 +348,19 @@ impl Api {
         }
     }
 
-    /// The URL `next` fetches, from `base`.
+    /// The URL `next` fetches, from `base` (a page's parameter in the
+    /// body, when the body names it, instead).
     fn page_url(&self, base: &str, next: &Next) -> Option<String> {
+        let in_body = |name: &str| {
+            self.body
+                .as_deref()
+                .is_some_and(|b| b.contains(&format!("{{{name}}}")))
+        };
+        let with_query = |url: &str, pairs: &[(&String, &str)]| {
+            let kept: Vec<(&String, &str)> =
+                pairs.iter().copied().filter(|(k, _)| !in_body(k)).collect();
+            with_query(url, &kept)
+        };
         Some(match (next, &self.paging) {
             (Next::Done, _) => return None,
             (Next::Url(u), _) => u.clone(),
@@ -303,6 +385,46 @@ impl Api {
             },
             _ => return None,
         })
+    }
+
+    /// The body `next` sends: `body` (a binding's) with the page's
+    /// parameters put in (`null` where there is none yet).
+    fn page_body(&self, body: &str, next: &Next) -> String {
+        let mut vals: Vec<(String, String)> = paging_names(&self.paging)
+            .into_iter()
+            .map(|n| (n, "null".to_string()))
+            .collect();
+        let mut set = |name: &str, v: String| {
+            if let Some(x) = vals.iter_mut().find(|(n, _)| n == name) {
+                x.1 = v;
+            }
+        };
+        match (next, &self.paging) {
+            (Next::Token(t), Paging::Cursor { param, .. }) => {
+                let mut q = String::new();
+                crate::parquet::assemble::json_string(t, &mut q);
+                set(param, q);
+            }
+            (
+                Next::Offset(k),
+                Paging::Offset {
+                    offset_param,
+                    limit_param,
+                    size,
+                },
+            ) => {
+                set(offset_param, k.to_string());
+                set(limit_param, size.to_string());
+            }
+            (Next::Page(n), Paging::Page { param, size, .. }) => {
+                set(param, n.to_string());
+                if let Some((lp, s)) = size {
+                    set(lp, s.to_string());
+                }
+            }
+            _ => {}
+        }
+        fill(body, &vals)
     }
 
     /// What comes after a page of `n` items.
@@ -358,8 +480,66 @@ fn token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
+/// The names of a pagination's parameters.
+fn paging_names(p: &Paging) -> Vec<String> {
+    match p {
+        Paging::Cursor { param, .. } => vec![param.clone()],
+        Paging::Offset {
+            offset_param,
+            limit_param,
+            ..
+        } => vec![offset_param.clone(), limit_param.clone()],
+        Paging::Page { param, size, .. } => {
+            let mut v = vec![param.clone()];
+            if let Some((lp, _)) = size {
+                v.push(lp.clone());
+            }
+            v
+        }
+        Paging::None | Paging::Link => Vec::new(),
+    }
+}
+
+/// The `{name}`s of a template (a name: letters, digits, `_`, not
+/// starting with a digit — a JSON object's `{"…` is none).
+fn placeholders(t: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = t;
+    while let Some(i) = rest.find('{') {
+        rest = &rest[i + 1..];
+        let Some(j) = rest.find('}') else { break };
+        let name = &rest[..j];
+        if !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// `t` with each `{name}` of `vals` replaced by its text.
+fn fill(t: &str, vals: &[(String, String)]) -> String {
+    let mut out = t.to_string();
+    for (n, v) in vals {
+        out = out.replace(&format!("{{{n}}}"), v);
+    }
+    out
+}
+
+/// A key's value as JSON in a body (a joined list a string).
+fn json_text(text: &str, v: Option<&Value>) -> String {
+    let mut out = String::new();
+    match v {
+        Some(v) => crate::parquet::assemble::json_value(v, &mut out),
+        None => crate::parquet::assemble::json_string(text, &mut out),
+    }
+    out
+}
+
 /// `params 'owner, repo, state?, user_id=userId'`.
-fn params(s: &str) -> Result<Vec<Param>> {
+pub(super) fn params(s: &str) -> Result<Vec<Param>> {
     let mut out: Vec<Param> = Vec::new();
     for entry in s.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         let (col, name) = match entry.split_once('=') {
@@ -403,7 +583,7 @@ fn params(s: &str) -> Result<Vec<Param>> {
 }
 
 /// `columns 'id bigint, name text, at timestamp with time zone'`.
-fn declared(s: &str) -> Result<Vec<SourceColumn>> {
+pub(super) fn declared(s: &str) -> Result<Vec<SourceColumn>> {
     let mut out: Vec<SourceColumn> = Vec::new();
     for entry in s.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         let (name, ty) = match entry.strip_prefix('"') {
@@ -508,7 +688,7 @@ fn walk<'j>(doc: &'j Json, path: &str) -> Option<&'j Json> {
 
 /// The items of an answer: at `path` (nothing there is an error, `null`
 /// no items), else the answer; an array's elements, anything else one.
-fn items(doc: Json, path: Option<&str>, url: &str) -> Result<Vec<Json>> {
+pub(super) fn items(doc: Json, path: Option<&str>, url: &str) -> Result<Vec<Json>> {
     let at = match path {
         Some(p) => walk(&doc, p).cloned().ok_or_else(|| {
             Error::invalid_parameter(format!("{url}: the answer has nothing at {p}"))
@@ -608,21 +788,181 @@ fn link_next<'h>(values: impl Iterator<Item = &'h str>) -> Option<String> {
 
 /// An answer: the URL it came from (the last redirect's), its headers,
 /// its JSON.
+#[derive(Clone)]
 struct Answer {
     url: String,
     headers: Vec<(String, String)>,
     doc: Json,
 }
 
-/// GETs `url` of the API at `home`: `None` for a `404` read as no rows.
+/// A kept answer.
+struct Kept {
+    key: [u8; 32],
+    until: Instant,
+    size: usize,
+    answer: Arc<Answer>,
+}
+
+fn kept() -> &'static Mutex<VecDeque<Kept>> {
+    static K: OnceLock<Mutex<VecDeque<Kept>>> = OnceLock::new();
+    K.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// How long `Retry-After` says to wait: seconds, or an HTTP date (RFC
+/// 9110 §10.2.3; IMF-fixdate).
+fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
+    let v = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))?
+        .1
+        .trim()
+        .to_string();
+    if let Ok(s) = v.parse::<u64>() {
+        return Some(Duration::from_secs(s));
+    }
+    let at = http_date(&v)?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(Duration::from_secs(at.saturating_sub(now)))
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT` as seconds since 1970.
+fn http_date(v: &str) -> Option<u64> {
+    let p: Vec<&str> = v.split_whitespace().collect();
+    let [_, day, month, year, time, "GMT"] = p.as_slice() else {
+        return None;
+    };
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let m = months.iter().position(|x| x == month)? as i64 + 1;
+    let (d, y): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
+    let t: Vec<i64> = time
+        .split(':')
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
+    let [h, mi, sec] = t.as_slice() else {
+        return None;
+    };
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + sec).ok()
+}
+
+/// Asks `url` of the API at `home` (its `body` when a POST): `None` for a
+/// `404` read as no rows.  Asked again on the answers that say to, from
+/// the cache when kept.
 fn fetch(
     access: &Access,
     api: &Api,
     home: &str,
     url: &str,
+    body: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<Option<Answer>> {
     access.policy.check(&Location::Url(url.to_string()))?;
+    let key = api.cache_ttl.map(|_| {
+        let mut k = String::new();
+        for part in [
+            if api.post { "POST" } else { "GET" },
+            url,
+            body.unwrap_or(""),
+            access.secret.as_deref().unwrap_or(""),
+            api.header.as_deref().unwrap_or(""),
+        ] {
+            k.push_str(&part.len().to_string());
+            k.push(':');
+            k.push_str(part);
+        }
+        nucleus_sql::ext::sha256(k.as_bytes())
+    });
+    if let Some(key) = &key {
+        let mut g = kept().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        g.retain(|k| k.until > now);
+        if let Some(k) = g.iter().find(|k| k.key == *key) {
+            return Ok(Some((*k.answer).clone()));
+        }
+    }
+    let mut attempt = 0u64;
+    loop {
+        match ask(access, api, home, url, body, deadline)? {
+            Asked::Done(answer) => {
+                if let (Some(key), Some(ttl), Some(a)) = (key, api.cache_ttl, &answer) {
+                    let size = a.size;
+                    let mut g = kept().lock().unwrap_or_else(|e| e.into_inner());
+                    g.retain(|k| k.key != key);
+                    g.push_back(Kept {
+                        key,
+                        until: Instant::now() + ttl,
+                        size,
+                        answer: Arc::new(a.answer.clone()),
+                    });
+                    let mut total: usize = g.iter().map(|k| k.size).sum();
+                    while g.len() > CACHE_ENTRIES || total > CACHE_BYTES {
+                        let Some(old) = g.pop_front() else { break };
+                        total -= old.size;
+                    }
+                }
+                return Ok(answer.map(|a| a.answer));
+            }
+            Asked::Again(e, wait) => {
+                if attempt >= api.retries {
+                    return Err(e.with_hint(format!(
+                        "asked {} times; retries => 'n' asks more often",
+                        attempt + 1
+                    )));
+                }
+                let wait = wait.unwrap_or(Duration::from_millis(500 << attempt.min(16)));
+                if wait > api.max_wait {
+                    return Err(e.with_hint(format!(
+                        "the API asks to wait {} s, more than retry_max_wait_ms",
+                        wait.as_secs()
+                    )));
+                }
+                if let Some(d) = deadline
+                    && Instant::now() + wait >= d
+                {
+                    return Err(e.with_hint(
+                        "the API asks to wait past the statement's time: asked once more it could answer",
+                    ));
+                }
+                std::thread::sleep(wait);
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// An answer with its size (for the cache).
+struct Sized {
+    answer: Answer,
+    size: usize,
+}
+
+/// One request's outcome: an answer (`None`: a 404 read as no rows), or
+/// an error to ask again after (the wait the answer asked for).
+enum Asked {
+    Done(Option<Sized>),
+    Again(Error, Option<Duration>),
+}
+
+/// One request.
+fn ask(
+    access: &Access,
+    api: &Api,
+    home: &str,
+    url: &str,
+    body: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<Asked> {
     let target = nucleus_http::Url::parse(url).map_err(|e| io(url, e))?;
     let origin =
         nucleus_http::Url::parse(&home.replace(['{', '}'], "")).map_err(|e| io(home, e))?;
@@ -652,6 +992,9 @@ fn fetch(
     if let Some((h, v)) = &credential {
         headers.push((h, v.as_str()));
     }
+    if api.post {
+        headers.push(("Content-Type", api.content_type.as_str()));
+    }
     // A redirect: checked against the lists; to another origin only
     // without a secret in a header of the API's own (nucleus-http drops
     // `Authorization` there itself).
@@ -676,19 +1019,32 @@ fn fetch(
         allow: if private { Some(&allow_all) } else { None },
     };
     let request = nucleus_http::Request {
-        method: "GET",
+        method: if api.post { "POST" } else { "GET" },
         url,
         headers: &headers,
+        body: body.map(str::as_bytes).or(api.post.then_some(&b""[..])),
         timeout,
         total: Some(total),
         limit: PAGE_LIMIT,
         ..Default::default()
     };
-    let stream = nucleus_http::open(&request, &options).map_err(|e| io(url, e))?;
+    let stream = match nucleus_http::open(&request, &options) {
+        Ok(s) => s,
+        // A connection that failed: a GET asked again.
+        Err(e) if !api.post => return Ok(Asked::Again(io(url, e), None)),
+        Err(e) => return Err(io(url, e)),
+    };
     let meta = stream.meta.clone();
     let body = stream.bytes().map_err(|e| io(url, e))?;
     if meta.status == 404 && api.not_found_empty {
-        return Ok(None);
+        return Ok(Asked::Done(None));
+    }
+    if matches!(meta.status, 429 | 502 | 503 | 504) {
+        let wait = retry_after(&meta.headers);
+        return Ok(Asked::Again(
+            Error::io(format!("{url}: HTTP {}", meta.status)),
+            wait,
+        ));
     }
     if !(200..300).contains(&meta.status) {
         let answer = nucleus_http::Response {
@@ -715,11 +1071,14 @@ fn fetch(
         .map_err(|_| Error::untranslatable(format!("{url}: the answer is not UTF-8")))?;
     let doc = Json::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| Error::invalid_text(format!("{url}: the answer is not JSON: {e}")))?;
-    Ok(Some(Answer {
-        url: meta.url,
-        headers: meta.headers,
-        doc,
-    }))
+    Ok(Asked::Done(Some(Sized {
+        size: body.len(),
+        answer: Answer {
+            url: meta.url,
+            headers: meta.headers,
+            doc,
+        },
+    })))
 }
 
 /// The JSON `url` answers — a GET, or with `form` a POST of it
@@ -800,6 +1159,8 @@ pub(super) fn get_json(
 /// One series of pages: a binding of the key columns.
 struct Binding {
     base: String,
+    /// The body (a POST's), its key columns put in.
+    body: Option<String>,
     /// Key columns' values for items without them.
     fill: Vec<(usize, Value)>,
     next: Next,
@@ -811,13 +1172,16 @@ struct Binding {
 type Bound = (usize, String, Option<Value>);
 
 /// The URL of a binding: `{name}` replaced in the template, the rest in
-/// the query.
-fn bound_url(template: &str, params: &[Param], binding: &[Bound]) -> String {
+/// the query — but those the body names.
+fn bound_url(template: &str, params: &[Param], binding: &[Bound], body: Option<&str>) -> String {
     let mut url = template.to_string();
     let mut query: Vec<(&String, &str)> = Vec::new();
     for (p, text, _) in binding {
         let name = &params[*p].name;
         let slot = format!("{{{name}}}");
+        if body.is_some_and(|b| b.contains(&slot)) {
+            continue;
+        }
         if url.contains(&slot) {
             // `.` and `..` would be another path.
             let seg = if !text.is_empty() && text.bytes().all(|b| b == b'.') {
@@ -831,6 +1195,23 @@ fn bound_url(template: &str, params: &[Param], binding: &[Bound]) -> String {
         }
     }
     with_query(&url, &query)
+}
+
+/// The body of a binding: each key column's `{name}` its JSON (`null`
+/// when not bound).
+fn bound_body(template: &str, params: &[Param], binding: &[Bound]) -> String {
+    let vals: Vec<(String, String)> = params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let v = binding
+                .iter()
+                .find(|(b, _, _)| *b == i)
+                .map_or("null".to_string(), |(_, t, v)| json_text(t, v.as_ref()));
+            (p.name.clone(), v)
+        })
+        .collect();
+    fill(template, &vals)
 }
 
 /// A read's pages, fetched as their rows are asked for.
@@ -861,10 +1242,21 @@ impl Pager {
                         return Ok(false);
                     };
                     let template = self.api.url()?;
-                    let base = bound_url(template, &self.api.params, &binding);
+                    let base = bound_url(
+                        template,
+                        &self.api.params,
+                        &binding,
+                        self.api.body.as_deref(),
+                    );
+                    let body = self
+                        .api
+                        .body
+                        .as_deref()
+                        .map(|t| bound_body(t, &self.api.params, &binding));
                     Binding {
                         next: self.api.first(&base),
                         base,
+                        body,
                         fill: binding
                             .into_iter()
                             .filter_map(|(p, _, v)| Some((self.keys[p], v?)))
@@ -884,7 +1276,15 @@ impl Pager {
                 .with_hint("max_pages reads more; a LIMIT or a narrower filter reads fewer"));
             }
             b.pages += 1;
-            match fetch(&self.access, &self.api, &self.home, &url, self.deadline)? {
+            let body = b.body.as_deref().map(|t| self.api.page_body(t, &b.next));
+            match fetch(
+                &self.access,
+                &self.api,
+                &self.home,
+                &url,
+                body.as_deref(),
+                self.deadline,
+            )? {
                 None => b.next = Next::Done,
                 Some(answer) => {
                     let got = items(answer.doc.clone(), self.api.path.as_deref(), &answer.url)?;
@@ -944,7 +1344,7 @@ impl Iterator for Pager {
 
 /// The values a key column is bound to by the sent conjuncts: those of
 /// its `=` and `IN`s (all of them), `None` when it has none.
-fn bound_values(column: usize, conjuncts: &[Conjunct]) -> Option<Vec<Value>> {
+pub(super) fn bound_values(column: usize, conjuncts: &[Conjunct]) -> Option<Vec<Value>> {
     let same = |a: &Value, b: &Value| a.sql_eq(b).ok().flatten() == Some(true);
     let mut set: Option<Vec<Value>> = None;
     for c in conjuncts.iter().filter(|c| c.column() == column) {
@@ -1026,7 +1426,11 @@ impl Connector for HttpJson {
         let access = Access::new(cx, o);
         let deadline = cx.time_left().map(|t| Instant::now() + t);
         let first = api.page_url(&url, &api.first(&url)).unwrap_or(url.clone());
-        let sample = match fetch(&access, &api, &url, &first, deadline)? {
+        let body = api
+            .body
+            .as_deref()
+            .map(|t| api.page_body(&bound_body(t, &api.params, &[]), &api.first(&url)));
+        let sample = match fetch(&access, &api, &url, &first, body.as_deref(), deadline)? {
             Some(a) => {
                 let mut got = items(a.doc, api.path.as_deref(), &a.url)?;
                 got.truncate(SAMPLE_ROWS);
@@ -1213,12 +1617,18 @@ mod tests {
             bound_url(
                 "https://a.example/repos/{owner}/issues?per_page=5",
                 &p,
-                &[(0, "a b/c".into(), None), (1, "x&y=z".into(), None)]
+                &[(0, "a b/c".into(), None), (1, "x&y=z".into(), None)],
+                None
             ),
             "https://a.example/repos/a%20b%2Fc/issues?per_page=5&search=x%26y%3Dz"
         );
         assert_eq!(
-            bound_url("https://a.example/{owner}", &p, &[(0, "..".into(), None)]),
+            bound_url(
+                "https://a.example/{owner}",
+                &p,
+                &[(0, "..".into(), None)],
+                None
+            ),
             "https://a.example/%2E%2E"
         );
     }
