@@ -96,6 +96,27 @@ fn url_list(v: &str) -> Result<String> {
     Ok(v)
 }
 
+/// `prefix = secret` pairs, comma-separated (§M24.5 Y3): a place of
+/// foreign data (a directory, a URL) and the secret a read under it
+/// takes.
+fn secret_scopes(v: &str) -> Result<String> {
+    let v = list(v.trim().trim_matches('\''))?;
+    let mut out = Vec::new();
+    for pair in v.split(',').filter(|p| !p.is_empty()) {
+        match pair.rsplit_once('=') {
+            Some((p, s)) if !p.trim().is_empty() && !s.trim().is_empty() => {
+                out.push(format!("{} = {}", p.trim(), s.trim()));
+            }
+            _ => {
+                return Err(Error::invalid_parameter(format!(
+                    "{pair} is not prefix = secret"
+                )));
+            }
+        }
+    }
+    Ok(out.join(","))
+}
+
 /// URLs of any scheme with a host (`https://…`, `s3://bucket/…`,
 /// `postgres://host:port/db`): the sources federation may read.
 fn source_list(v: &str) -> Result<String> {
@@ -223,6 +244,18 @@ pub const KNOWN: &[Known] = &[
         default: "",
         description: "the statements that touch these tables are recorded, a comma-separated list",
         check: list,
+    },
+    Known {
+        name: "audit_sources",
+        default: "",
+        description: "the statements that read foreign data under these places (files' directories, URLs: prefixes, comma-separated) are recorded",
+        check: list,
+    },
+    Known {
+        name: "foreign_secrets",
+        default: "",
+        description: "secrets for places of foreign data, 'prefix = secret, …': a read under a prefix (the longest) that names no secret takes its secret, when the reader may use it",
+        check: secret_scopes,
     },
     Known {
         name: "model_urls",

@@ -325,7 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
-| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1, Y2 (2026-12-19) |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y3 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21331,7 +21331,20 @@ depth, then the table formats, then the rest.
   before any request.
 - **Y3 — what was read, and with whose secret.**  The audit log naming
   the sources a statement read; secrets scoped by a URL prefix (the
-  longest wins) beside a mapping's own.
+  longest wins) beside a mapping's own.  ✅ (2026-12-19) as database
+  settings, so no stored form changed: `foreign_secrets` ('prefix =
+  secret, …'; the longest prefix a read's places are under, when it
+  names no secret and the reader has `USAGE` — else none, not the next
+  shorter) applied where every read's context is made (`context`, so
+  the columns sampled when a table is made get it too — the first try
+  set it at the read only, and the sample went without); the audit
+  record's detail ends `-- read: …` (`audit::read_from` from
+  `Source::opened`, kept past `end_statement`; a URL's query and
+  user:password left out; twenty, then a count); `audit_sources`
+  (prefixes) makes a statement wanted as `audit_tables` does.  Tested
+  with an API of the test's own (the bearer each request carried) and
+  files.  Precheck: the wasm tests' build (26 GB) removed after them
+  (the owner's word; the disk filled twice that day).
 - **Y4 — PostgreSQL deeper.**  Aggregates and joins of two foreign
   tables of one server sent to it; `ANALYZE` of a foreign table by
   sampling (`TABLESAMPLE`) into the planner's statistics; `INSERT`,

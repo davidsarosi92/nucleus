@@ -16,6 +16,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   keys as columns, a condition on a key leaving its other files unread;
   `filename_column` adds each row's file.  Fixed: a pattern under an S3
   prefix (`s3://bucket/dir/*.csv`) listed the bucket's top instead.
+- The audit log names the places of foreign data a statement read
+  (files, patterns, URLs without their queries); `audit_sources`
+  records every statement reading under a prefix.  `foreign_secrets`
+  gives a secret to the reads under a prefix that name none (when the
+  reader may use it).
 - `hf://` reads files of the Hugging Face Hub (datasets, spaces, models;
   a revision after `@`), a pattern listing the repository's tree.
 - A CSV file's delimiter (`,`, tab, `;`, `|`) and header are guessed

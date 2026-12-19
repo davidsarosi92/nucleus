@@ -2048,6 +2048,7 @@ impl Session {
             Ok(_) => (true, String::new()),
             Err(e) => (false, e.code.to_string()),
         };
+        let detail = crate::audit::with_sources(detail);
         crate::audit::record_of(who, kind, ok, &code, &detail)
     }
 

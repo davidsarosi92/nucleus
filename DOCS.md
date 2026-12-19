@@ -11759,6 +11759,23 @@ or a listed URL (`Policy::private_addresses`; `nucleus-http`'s guard).
 The server's own credentials (its environment's `AWS_*`) are an
 administrator's only: anyone else's S3 read names a secret.
 
+**Secrets by place** (§M24.5 Y3).  `foreign_secrets` pairs places with
+secrets (`ALTER DATABASE nucleus SET foreign_secrets = 's3://lake/ =
+lake_key, https://api.example.com/ = api_token'`): a read that names no
+`secret` (in its options, its server's or its mapping's) takes the
+secret of the longest prefix one of its places is under — a file read
+by name too (`FROM 's3://lake/t/*.parquet'`) — when the reader has
+`USAGE` on it; else it reads without one.  A pair is `prefix = secret`
+(`22023` otherwise).
+
+**Reads in the audit log** (Y3).  A statement's record names, after its
+text, the places of foreign data it read (`-- read: s3://lake/t/*.parquet,
+https://api.example.com/items`): a file, a pattern as written, a URL
+without its query or a user and password before its host (which may hold
+a key), a server's address; twenty, then how many more.  `audit_sources`
+(prefixes, comma-separated) records every statement that reads under
+one, as `audit_tables` does for tables.
+
 ## 9. Server (`nucleus-server`)
 
 ```
@@ -12369,7 +12386,8 @@ statement that changes the catalog (`ddl`: tables, types, indexes, roles,
 grants, policies, tokens, rules, settings), always; statements as the
 database's settings ask (`audit_statements = all`, `audit_roles = 'a,b'`
 — those roles' and their members', `audit_tables = 't,u'` — those that
-touch these tables, by the privilege checks' lookups).  A record holds
+touch these tables, by the privilege checks' lookups, `audit_sources =
+'/data, s3://lake/'` — those that read foreign data under these, §8.53).  A record holds
 when, who (session and current user), the connection (address, front end,
 method, TLS, rule), what (the statement's text) and whether it went
 through (the SQLSTATE if not); a statement naming a secret or a

@@ -13,7 +13,9 @@
 #   scripts/precheck.sh --quick    # without the wasm tests (~30 s once built)
 #
 # The wasm tests run because some failures only show running there: a
-# test that starts a thread (WASI has none) builds and aborts.
+# test that starts a thread (WASI has none) builds and aborts.  Their
+# build (target/wasm32-wasip1/debug, 25 GB and more) is removed after
+# them — a full disk stopped the run before (KEEP_WASM=1 keeps it).
 #
 # Checked, as CI builds them (`RUSTFLAGS=-D warnings`, tests included):
 # x86_64-pc-windows-msvc and i686-unknown-linux-musl (the workspace),
@@ -103,6 +105,10 @@ if [ $wasm_tests = 1 ]; then
   export CARGO_TARGET_WASM32_WASIP1_RUNNER="node $root/scripts/wasi-run.mjs"
   step "wasm32-wasip1 tests" cargo test --locked --target wasm32-wasip1 \
     -p nucleus-platform -p nucleus-storage -p nucleus-txn -p nucleus-kv -p nucleus-sql
+  if [ "${KEEP_WASM:-0}" != 1 ] && [ -d "$root/target/wasm32-wasip1/debug" ]; then
+    rm -r "$root/target/wasm32-wasip1/debug"
+    echo "precheck: removed target/wasm32-wasip1/debug (KEEP_WASM=1 keeps it)"
+  fi
 fi
 
 if [ ${#failed[@]} -gt 0 ]; then

@@ -1486,3 +1486,125 @@ fn files_of_the_hugging_face_hub() {
         .unwrap_err();
     assert_eq!(e.code, "22023", "{e}");
 }
+
+// ---------------------------------------------------------------------
+// What was read, and with whose secret (§M24.5 Y3)
+// ---------------------------------------------------------------------
+
+#[test]
+fn reads_named_in_the_audit_log_and_secrets_by_place() {
+    let mut s = session();
+    let d = Dir::new("audited");
+    let f = d.file("a.csv", b"x\n1\n");
+    let last = "SELECT detail FROM nc_catalog.audit ORDER BY seq DESC LIMIT 1";
+    s.execute(&format!(
+        "ALTER DATABASE nucleus SET audit_sources = '{}'",
+        d.path()
+    ))
+    .unwrap();
+    assert_eq!(one(&mut s, &format!("SELECT x FROM '{f}'")), "1");
+    let detail = one(&mut s, last);
+    assert!(detail.ends_with(&format!("\n-- read: {f}")), "{detail}");
+    // Read elsewhere: not recorded.
+    let other = Dir::new("unaudited");
+    let g = other.file("b.csv", b"x\n2\n");
+    let before = one(&mut s, "SELECT count(*) FROM nc_catalog.audit");
+    assert_eq!(one(&mut s, &format!("SELECT x FROM '{g}'")), "2");
+    assert_eq!(one(&mut s, "SELECT count(*) FROM nc_catalog.audit"), before);
+
+    // A secret for a place: sent to it, by the longest prefix.
+    let (port, asked) = api(|_, _| (200, vec![], format!("{{\"data\": {}}}", items(1..=2))));
+    let base = format!("http://127.0.0.1:{port}");
+    s.execute("CREATE SECRET hub VALUE 'tok1'").unwrap();
+    s.execute("CREATE SECRET deeper VALUE 'tok2'").unwrap();
+    s.execute(&format!(
+        "ALTER DATABASE nucleus SET foreign_secrets = '{base}/ = hub, {base}/deep/ = deeper'"
+    ))
+    .unwrap();
+    s.execute(&format!(
+        "ALTER DATABASE nucleus SET audit_sources = '{base}/'"
+    ))
+    .unwrap();
+    let bearer = |asked: &Asked| -> Vec<Option<String>> {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, h)| {
+                h.iter()
+                    .find(|(k, _)| k == "authorization")
+                    .map(|(_, v)| v.clone())
+            })
+            .collect()
+    };
+    let read = |s: &mut Session, path: &str| {
+        one(
+            s,
+            &format!("SELECT count(*) FROM read_http_json('{base}{path}', path => 'data')"),
+        )
+    };
+    assert_eq!(read(&mut s, "/items?key=k1"), "2");
+    let sent = bearer(&asked);
+    assert!(
+        !sent.is_empty() && sent.iter().all(|b| b.as_deref() == Some("Bearer tok1")),
+        "{sent:?}"
+    );
+    // The URL's query, which may hold a key, is not in the log.
+    let detail = one(&mut s, last);
+    assert!(
+        detail.ends_with(&format!("\n-- read: {base}/items")),
+        "{detail}"
+    );
+    asked.lock().unwrap().clear();
+    assert_eq!(read(&mut s, "/deep/items"), "2");
+    assert!(
+        bearer(&asked)
+            .iter()
+            .all(|b| b.as_deref() == Some("Bearer tok2"))
+    );
+    // A secret named wins over the place's.
+    asked.lock().unwrap().clear();
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM read_http_json('{base}/deep/items', path => 'data', secret => 'hub')"
+            )
+        ),
+        "2"
+    );
+    assert!(
+        bearer(&asked)
+            .iter()
+            .all(|b| b.as_deref() == Some("Bearer tok1"))
+    );
+    // A reader who may not use the secret: none sent.
+    s.execute("CREATE ROLE carl LOGIN").unwrap();
+    s.execute(&format!(
+        "ALTER DATABASE nucleus SET external_urls = '{base}/'"
+    ))
+    .unwrap();
+    s.execute("SET ROLE carl").unwrap();
+    asked.lock().unwrap().clear();
+    assert_eq!(read(&mut s, "/items"), "2");
+    assert!(
+        bearer(&asked).iter().all(Option::is_none),
+        "{:?}",
+        bearer(&asked)
+    );
+    s.execute("RESET ROLE").unwrap();
+    s.execute("GRANT USAGE ON SECRET hub TO carl").unwrap();
+    s.execute("SET ROLE carl").unwrap();
+    asked.lock().unwrap().clear();
+    assert_eq!(read(&mut s, "/items"), "2");
+    assert!(
+        bearer(&asked)
+            .iter()
+            .all(|b| b.as_deref() == Some("Bearer tok1"))
+    );
+    s.execute("RESET ROLE").unwrap();
+    let e = s
+        .execute("ALTER DATABASE nucleus SET foreign_secrets = 'no pair here'")
+        .unwrap_err();
+    assert_eq!(e.code, "22023", "{e}");
+}

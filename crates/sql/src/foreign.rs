@@ -1120,7 +1120,7 @@ pub fn create_table(
     }
     if t.columns.is_empty() {
         let call = CallContext::new(&*txn, registry);
-        let cx = context(&call, &o, admin)?;
+        let cx = context(&call, &*c, &o, admin)?;
         t.columns = c.columns(&cx, &o)?;
         if t.columns.is_empty() {
             return Err(Error::invalid_parameter(format!(
@@ -1191,7 +1191,7 @@ pub fn import_schema(
     }
     let found = {
         let call = CallContext::new(&*txn, registry);
-        let cx = context(&call, &o, admin)?;
+        let cx = context(&call, &*c, &o, admin)?;
         c.tables(&cx, &o, remote)?
     };
     let mut made = Vec::new();
@@ -1363,7 +1363,7 @@ impl Policy {
 /// Whether `what` is `prefix` or below it: a path below a directory, a
 /// URL below a prefix — at a boundary (`/data` is not `/database`), and
 /// never through `..`.
-fn under(what: &str, prefix: &str) -> bool {
+pub(crate) fn under(what: &str, prefix: &str) -> bool {
     if what.split(['/', '\\']).any(|seg| seg == "..") {
         return false;
     }
@@ -1399,9 +1399,18 @@ pub fn allowed(txn: &dyn KvTxn, l: &Location, admin: bool) -> Result<()> {
     Policy::of(txn, admin).check(l)
 }
 
-fn context<'a>(call: &'a CallContext<'a>, options: &Options, admin: bool) -> Result<Context<'a>> {
-    let secret = match options.get("secret") {
-        Some(s) => Some(crate::secrets::reveal(call.txn(), s)?),
+fn context<'a>(
+    call: &'a CallContext<'a>,
+    c: &dyn Connector,
+    options: &Options,
+    admin: bool,
+) -> Result<Context<'a>> {
+    let name = match options.get("secret") {
+        Some(s) => Some(s.to_string()),
+        None => scoped_secret(call.txn(), &c.locations(options))?,
+    };
+    let secret = match name {
+        Some(s) => Some(crate::secrets::reveal(call.txn(), &s)?),
         None => None,
     };
     Ok(Context {
@@ -1473,7 +1482,7 @@ impl Source {
         for l in c.locations(&o) {
             allowed(call.txn(), &l, admin)?;
         }
-        let cx = context(call, &o, admin)?;
+        let cx = context(call, &*c, &o, admin)?;
         let columns = c.columns(&cx, &o)?;
         Ok(Source {
             name: location.to_string(),
@@ -1550,7 +1559,7 @@ impl Source {
     /// another type is cast, one that does not cast is an error).
     pub fn scan(&self, call: &CallContext, request: &Request) -> Result<Rows> {
         let (c, o, admin) = self.opened(call)?;
-        let cx = context(call, &o, admin)?;
+        let cx = context(call, &*c, &o, admin)?;
         let rows = c.scan(&cx, &o, &self.columns, request)?;
         let types: Vec<DataType> = self.columns.iter().map(|c| c.ty).collect();
         let names = self.names();
@@ -1600,7 +1609,7 @@ impl Source {
             return Ok(None);
         }
         let (c, o, admin) = self.opened(call)?;
-        let cx = context(call, &o, admin)?;
+        let cx = context(call, &*c, &o, admin)?;
         let Some(parts) = c.scan_columns(&cx, &o, &self.columns, request)? else {
             return Ok(None);
         };
@@ -1648,11 +1657,46 @@ impl Source {
             }
             None => Options(self.options.clone()),
         };
-        for l in c.locations(&o) {
-            allowed(txn, &l, who.superuser)?;
+        let locations = c.locations(&o);
+        for l in &locations {
+            allowed(txn, l, who.superuser)?;
+            let (Location::Path(p) | Location::Url(p)) = l;
+            crate::audit::read_from(p);
         }
         Ok((c, o, who.superuser))
     }
+}
+
+/// The secret `foreign_secrets` scopes to `locations` (§M24.5 Y3), for
+/// a read that names none: the longest prefix any of them is under —
+/// when the current user may use that secret, else none.
+fn scoped_secret(txn: &dyn KvTxn, locations: &[Location]) -> Result<Option<String>> {
+    let scopes = crate::dbsettings::get(txn, "foreign_secrets")?;
+    if scopes.is_empty() {
+        return Ok(None);
+    }
+    let mut best: Option<(&str, &str)> = None;
+    for pair in scopes.split(',') {
+        let Some((prefix, secret)) = pair.rsplit_once('=') else {
+            continue;
+        };
+        let (prefix, secret) = (prefix.trim(), secret.trim());
+        let applies = locations.iter().any(|l| {
+            let (Location::Path(p) | Location::Url(p)) = l;
+            under(p, prefix)
+        });
+        if applies && best.is_none_or(|(b, _)| prefix.len() > b.len()) {
+            best = Some((prefix, secret));
+        }
+    }
+    let Some((_, secret)) = best else {
+        return Ok(None);
+    };
+    let usable = crate::secrets::get(txn, secret)?.is_some()
+        && privileges::Checker::new()
+            .require(txn, Kind::Secret, secret, privileges::USAGE, None)
+            .is_ok();
+    Ok(usable.then(|| secret.to_string()))
 }
 
 /// The rows each source's last whole read returned (PLAN.md §M24 X8: the

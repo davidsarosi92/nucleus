@@ -429,6 +429,10 @@ pub fn check(txn: &dyn KvTxn) -> Result<Chain> {
 
 thread_local! {
     static TOUCHED: RefCell<Option<BTreeSet<String>>> = const { RefCell::new(None) };
+    /// The places of foreign data the statement read (PLAN.md §M24.5 Y3),
+    /// and the last ended statement's.
+    static SOURCES: RefCell<Option<BTreeSet<String>>> = const { RefCell::new(None) };
+    static LAST_SOURCES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
     /// A read being recorded (PLAN.md §M14.24 R5): the tables its checks
     /// looked at, and the commit its transaction read.
     static READ: RefCell<Option<(BTreeSet<String>, Option<String>)>> = const { RefCell::new(None) };
@@ -499,6 +503,46 @@ pub(crate) fn read_fields(detail: &str) -> Option<[String; 6]> {
 /// Starts noting the tables the next statement's checks look at.
 pub fn begin_statement() {
     TOUCHED.with(|t| *t.borrow_mut() = Some(BTreeSet::new()));
+    SOURCES.with(|s| *s.borrow_mut() = Some(BTreeSet::new()));
+}
+
+/// A place of foreign data read (a file, a pattern, a URL — its query
+/// and any user and password before its host left out, which may hold
+/// a key —, a server's address).
+pub fn read_from(location: &str) {
+    let shown = match location.split_once("://") {
+        Some((scheme, rest)) => {
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+            let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+            format!("{scheme}://{host}{path}")
+        }
+        None => location.to_string(),
+    };
+    SOURCES.with(|s| {
+        if let Some(set) = s.borrow_mut().as_mut() {
+            set.insert(shown);
+        }
+    });
+}
+
+/// The places the last ended statement read.
+pub fn sources() -> BTreeSet<String> {
+    LAST_SOURCES.with(|s| s.borrow().clone())
+}
+
+/// A statement's detail with the places it read named after it.
+pub fn with_sources(detail: String) -> String {
+    let read = sources();
+    if read.is_empty() {
+        return detail;
+    }
+    const SHOWN: usize = 20;
+    let mut list: Vec<&str> = read.iter().take(SHOWN).map(String::as_str).collect();
+    let more = read.len().saturating_sub(SHOWN);
+    let more = (more > 0).then(|| format!("… and {more} more"));
+    list.extend(more.as_deref());
+    format!("{detail}\n-- read: {}", list.join(", "))
 }
 
 /// A table a privilege check looked at.
@@ -540,6 +584,8 @@ pub(crate) fn noted() -> BTreeSet<String> {
 
 /// The tables noted since [`begin_statement`].
 pub fn end_statement() -> BTreeSet<String> {
+    let read = SOURCES.with(|s| s.borrow_mut().take().unwrap_or_default());
+    LAST_SOURCES.with(|s| *s.borrow_mut() = read);
     TOUCHED.with(|t| t.borrow_mut().take().unwrap_or_default())
 }
 
@@ -564,7 +610,15 @@ pub fn wanted(
             return Ok(true);
         }
     }
-    Ok(names(&crate::dbsettings::get(txn, "audit_tables")?).any(|t| tables.contains(t)))
+    if names(&crate::dbsettings::get(txn, "audit_tables")?).any(|t| tables.contains(t)) {
+        return Ok(true);
+    }
+    let watched = crate::dbsettings::get(txn, "audit_sources")?;
+    if watched.is_empty() {
+        return Ok(false);
+    }
+    let read = sources();
+    Ok(names(&watched).any(|p| read.iter().any(|r| crate::foreign::under(r, p))))
 }
 
 #[cfg(test)]
