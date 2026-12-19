@@ -102,6 +102,9 @@ pub struct NodeTransport {
     /// ([`Transport::finished`], gh #36), and its end's wake-up.
     finishing: Mutex<std::collections::HashSet<TxnId>>,
     finished: std::sync::Condvar,
+    /// Its reads asked of the nearest member first (a snapshot's in the
+    /// past, §M25 G4).
+    near: bool,
 }
 
 impl std::fmt::Debug for NodeTransport {
@@ -130,7 +133,12 @@ impl NodeTransport {
         );
         let mut tries = 0;
         loop {
-            match reply(self.node.call(call, 0)) {
+            let r = if self.near && read {
+                self.node.call_near(call)
+            } else {
+                self.node.call(call, 0)
+            };
+            match reply(r) {
                 Err(Fault::Ambiguous) if read && tries < READ_TRIES => tries += 1,
                 r => return r,
             }
@@ -349,6 +357,8 @@ fn reply(r: Reply) -> std::result::Result<TxnOut, Fault> {
 #[derive(Debug)]
 pub struct ClusterKv {
     t: Arc<NodeTransport>,
+    /// The transport of snapshots in the past: reads near (§M25 G4).
+    near: Arc<NodeTransport>,
     watch: Arc<Watch>,
 }
 
@@ -371,13 +381,18 @@ impl Watch {
 impl ClusterKv {
     /// Over `node`'s cluster.
     pub fn new(node: Arc<KvNode>) -> std::io::Result<Self> {
-        Ok(Self {
-            t: Arc::new(NodeTransport {
+        let transport = |node, near| {
+            Ok::<_, std::io::Error>(Arc::new(NodeTransport {
                 node,
                 platform: RealPlatform::new()?,
                 finishing: Mutex::default(),
                 finished: std::sync::Condvar::new(),
-            }),
+                near,
+            }))
+        };
+        Ok(Self {
+            t: transport(Arc::clone(&node), false)?,
+            near: transport(node, true)?,
             watch: Arc::default(),
         })
     }
@@ -385,10 +400,19 @@ impl ClusterKv {
 
 impl Kv for ClusterKv {
     fn begin(&self, opts: TxnOptions) -> Result<Box<dyn KvTxn>> {
-        if opts.at.is_some() {
-            return Err(Error::Storage(
-                "a snapshot at a timestamp is not served on a cluster yet (§M21)".into(),
-            ));
+        // A snapshot in the past (`AS OF`, §M25 G4): read-only at its
+        // timestamp, read near — every version is kept on a cluster (no
+        // MVCC collection yet), so any past one is whole.
+        if let Some(at) = opts.at {
+            let ts = Hybrid::from_raw(u64::from(at));
+            return Ok(Box::new(ClusterTxn {
+                ts: at,
+                txn: Mutex::new(Some(Txn::at(Arc::clone(&self.near), ts))),
+                t: Arc::clone(&self.near),
+                read_only: true,
+                watch: Arc::clone(&self.watch),
+                wrote_watched: false,
+            }));
         }
         let txn = block_on(Txn::begin(Arc::clone(&self.t), None)).map_err(|e| error(e, &[]))?;
         Ok(Box::new(ClusterTxn {
@@ -403,6 +427,26 @@ impl Kv for ClusterKv {
 
     fn watch(&self, start: &[u8], end: &[u8]) {
         lock(&self.watch.spans).push((start.to_vec(), end.to_vec()));
+    }
+
+    /// The snapshot of `time` (§M25 G4): its hybrid timestamp — a
+    /// cluster's of hybrid clocks only (an oracle's say nothing of the
+    /// wall).  Not after now.
+    fn snapshot_at(&self, time: SystemTime) -> Result<Timestamp> {
+        if !matches!(
+            self.t.node.status().source,
+            Some(nucleus_raft::time::Source::Hlc { .. })
+        ) {
+            return Err(Error::Storage(
+                "AS OF a time is served on a cluster of hybrid clocks (`nucleus cluster init \
+                 --timestamps hlc`); this one takes its timestamps from an oracle"
+                    .into(),
+            ));
+        }
+        let micros = time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+        Ok(Timestamp::from(Hybrid::at(micros).raw()))
     }
 
     fn wall_clock(&self) -> SystemTime {

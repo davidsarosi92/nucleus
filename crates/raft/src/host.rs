@@ -38,6 +38,39 @@ use crate::{NodeId, Role};
 /// Client ids a host runs calls on, each one command out at a time.
 pub const LANES: u64 = 16;
 
+/// How far behind its wall a leader closes a range read in the past
+/// (PLAN.md §M25 G3): writes after are pushed above `now − CLOSE_LAG_US`
+/// — only a transaction running longer meets it.  (CockroachDB's target
+/// is 3 s.)
+pub const CLOSE_LAG_US: u64 = 2_000_000;
+
+/// How often a range read in the past is closed again.
+const CLOSE_EVERY: Duration = Duration::from_millis(200);
+
+/// How long a range is closed after a read in the past reached its
+/// leader: a member serving such reads itself sends none; when its
+/// floor falls behind, the next comes to the leader and starts it again.
+const FOLLOWED_FOR: Duration = Duration::from_secs(60);
+
+/// How far in the past a follower read reads (§M25 G4): its floor, a
+/// closing every [`CLOSE_EVERY`] [`CLOSE_LAG_US`] behind, has passed it
+/// on a member caught up.
+pub const FOLLOWER_READ_LAG_US: u64 = 3_000_000;
+
+/// Whether `op` reads at a timestamp a closed range's members may serve:
+/// [`CLOSE_LAG_US`] or more behind `wall`.
+fn reads_past(op: &TxnOp, wall: u64) -> bool {
+    match op {
+        TxnOp::Read { ts, limit, .. }
+        | TxnOp::Reads { ts, limit, .. }
+        | TxnOp::Scan { ts, limit, .. }
+        | TxnOp::Scans { ts, limit, .. } => {
+            ts.max(limit).micros().saturating_add(CLOSE_LAG_US) <= wall
+        }
+        _ => false,
+    }
+}
+
 /// How a host reaches other nodes.
 pub trait Outbox: Send + 'static {
     /// Frame `frame` (encoded) to node `to`, at `address` (empty: not
@@ -133,6 +166,9 @@ pub struct Status {
     pub snapshots: u64,
     /// Snapshots its ranges' members installed, since it started.
     pub installs: u64,
+    /// Reads its members answered without leading their range, below its
+    /// closed floor (§M25 G4), since it started.
+    pub follower_reads: u64,
     /// The cluster's level, as the driver last told it (0: not yet;
     /// PLAN.md §M29 U5).
     pub level: u32,
@@ -276,12 +312,14 @@ impl Host {
             .name(format!("raft node {:x}", node.id()))
             .spawn(move || {
                 let clock = Clock::new(config.tick, Instant::now());
+                let lanes = Lanes::new();
+                let closer = (lanes.base + LANES.next_power_of_two(), 0);
                 let mut run = Run {
                     node,
                     outbox: Box::new(outbox),
                     config,
                     status: s,
-                    lanes: Lanes::new(),
+                    lanes,
                     ticks: 0,
                     join_at: 0,
                     times: BTreeMap::new(),
@@ -290,6 +328,9 @@ impl Host {
                     clock,
                     next_time: 0,
                     unreadable: (0, None),
+                    followed: BTreeMap::new(),
+                    closed_at: BTreeMap::new(),
+                    closer,
                 };
                 run.run(&rx);
             })
@@ -348,6 +389,44 @@ impl Host {
     pub fn range_end(&self, key: &[u8]) -> Option<Vec<u8>> {
         let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
         s.directory.as_ref()?.range_of(key)?.desc.end.clone()
+    }
+
+    /// The voter of the range holding `key` nearest this node, with its
+    /// address (PLAN.md §M25 G4): the one sharing the most of this node's
+    /// outermost locality tiers, heard lately — `None` if this node holds
+    /// a member of it (which answers or sends on itself), or none is
+    /// nearer than its leader.
+    pub fn nearest_of(&self, key: &[u8]) -> Option<(NodeId, Vec<u8>)> {
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if s.led.iter().any(|(d, _)| d.contains(key)) {
+            return None;
+        }
+        let d = s.directory.as_ref()?;
+        let r = d.range_of(key)?;
+        let locality = |n: NodeId| {
+            d.nodes
+                .iter()
+                .find(|(m, _)| *m == n)
+                .map(|(_, rec)| &rec.locality[..])
+        };
+        let mine = locality(s.node)?;
+        let near = |n: NodeId| locality(n).map_or(0, |l| crate::driver::shared(mine, l));
+        let heard = |n: NodeId| {
+            s.silent
+                .iter()
+                .find(|(m, _)| *m == n)
+                .is_none_or(|&(_, t)| t < SILENT_TICKS)
+        };
+        let best = r
+            .voters
+            .iter()
+            .copied()
+            .filter(|&v| v != s.node && heard(v))
+            .max_by_key(|&v| (near(v), Some(v) == r.leader))?;
+        if r.leader.is_some_and(|l| near(l) >= near(best)) {
+            return None;
+        }
+        Some((best, d.address(best)?.to_vec()))
     }
 
     /// The leader of the range holding `key`, as this node knows: its
@@ -504,6 +583,12 @@ struct Run {
     /// Frames that did not decode since the last said so, and when it
     /// was said (§M29 U3).
     unreadable: (u64, Option<Instant>),
+    /// Ranges led here read in the past lately, closed until (§M25 G3).
+    followed: BTreeMap<GroupId, Instant>,
+    /// When each was last closed.
+    closed_at: BTreeMap<GroupId, Instant>,
+    /// The client id its closings go as, and its last number.
+    closer: (u64, u64),
 }
 
 /// A request to the driver taken here: answered once the driver of
@@ -920,12 +1005,77 @@ impl Run {
         for (id, count) in again {
             self.ask_time(id, count);
         }
+        self.close_followed();
         self.dispatch();
         if !self.drain() {
             return false;
         }
         self.publish();
         true
+    }
+
+    /// The ranges read in the past lately that this node leads closed
+    /// (PLAN.md §M25 G3): every [`CLOSE_EVERY`], an empty scan at `wall −
+    /// CLOSE_LAG_US` by no transaction proposed — a command every build
+    /// applies, raising the range's floor on every member, so each serves
+    /// reads below it ([`Node::closed_read`]).  Hybrid clocks only: an
+    /// oracle's timestamps say nothing of the wall.
+    fn close_followed(&mut self) {
+        if self.followed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.followed.retain(|_, until| *until > now);
+        let closed_at = &mut self.closed_at;
+        let followed = &self.followed;
+        closed_at.retain(|g, _| followed.contains_key(g));
+        let wall = self.node.wall();
+        if !matches!(self.node.source(), Some(Source::Hlc { .. })) || wall <= CLOSE_LAG_US {
+            return;
+        }
+        let at = Hybrid::at(wall - CLOSE_LAG_US);
+        let due: Vec<GroupId> = self
+            .followed
+            .keys()
+            .copied()
+            .filter(|g| {
+                self.closed_at
+                    .get(g)
+                    .is_none_or(|&t| now >= t + CLOSE_EVERY)
+            })
+            .collect();
+        for g in due {
+            let Some(app) = self.node.apps.get(&g).filter(|a| a.ready) else {
+                continue;
+            };
+            let range = app.range();
+            if range.frozen || range.floor.ts >= at {
+                continue;
+            }
+            let start = range.desc.start.clone();
+            let Some(raft) = self.node.raft_mut(g) else {
+                continue;
+            };
+            if raft.role() != Role::Leader {
+                continue;
+            }
+            self.closer.1 += 1;
+            let cmd = Command {
+                client: self.closer.0,
+                seq: self.closer.1,
+                op: Op::Txn(TxnOp::Scan {
+                    start: start.clone(),
+                    end: Some(start),
+                    ts: at,
+                    limit: at,
+                    txn: None,
+                    max: 1,
+                }),
+            };
+            if raft.propose(cmd.encode()).is_ok() {
+                self.closed_at.insert(g, now);
+            }
+        }
     }
 
     /// Calls waiting started on the lanes free.
@@ -954,6 +1104,29 @@ impl Run {
                 let _ = w.reply.send(Answer::Elsewhere(elsewhere));
                 continue;
             };
+            let leads = self.node.raft_mut(g).expect("held").role() == Role::Leader;
+            if let Op::Txn(t) = &w.op {
+                if !leads {
+                    // Below the range's closed floor: answered here, as
+                    // the leader would (§M25 G4).
+                    let read = self.node.closed_read(g, t);
+                    match self.fail(read) {
+                        Some(Some(out)) => {
+                            let _ = w.reply.send(Answer::Done(Some(out.encode())));
+                            continue;
+                        }
+                        Some(None) => {}
+                        None => {
+                            let _ = w.reply.send(Answer::Unknown);
+                            continue;
+                        }
+                    }
+                } else if reads_past(t, self.node.wall()) {
+                    // Read in the past: closed a while, so its members
+                    // serve such reads (§M25 G3).
+                    self.followed.insert(g, Instant::now() + FOLLOWED_FOR);
+                }
+            }
             let raft = self.node.raft_mut(g).expect("held");
             if raft.role() != Role::Leader {
                 let leader = raft.leader();
@@ -1138,10 +1311,11 @@ impl Run {
 
     fn events(&mut self) {
         let counts = self.node.take_counts();
-        if counts.snapshots > 0 || counts.installs > 0 {
+        if counts.snapshots > 0 || counts.installs > 0 || counts.follower_reads > 0 {
             let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
             s.snapshots += counts.snapshots;
             s.installs += counts.installs;
+            s.follower_reads += counts.follower_reads;
         }
         for e in self.node.take_events() {
             match e {

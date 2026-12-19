@@ -1219,6 +1219,11 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
         )
         .expect("nc_place registers");
         r.add_function(
+            &["follower_read_timestamp"],
+            std::sync::Arc::new(nucleus_server::kvnode::FollowerReadTimestamp),
+        )
+        .expect("follower_read_timestamp registers");
+        r.add_function(
             &["nc_promote"],
             std::sync::Arc::new(nucleus_server::replication::Promote),
         )

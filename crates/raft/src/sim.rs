@@ -544,6 +544,9 @@ pub struct Stats {
     pub lease_reads: u64,
     /// Reads asked by ReadIndex.
     pub index_reads: u64,
+    /// Reads in the past answered by a member not leading its range, below
+    /// its closed floor (§M25 G4).
+    pub follower_reads: u64,
     /// Packets sent between nodes.
     pub packets: u64,
     /// Raft messages they carried.
@@ -683,6 +686,11 @@ pub struct Cluster {
     rng: SplitMix64,
     /// Where the proposer last heard each group's leader is.
     client_target: BTreeMap<GroupId, NodeId>,
+    /// Each node's closings' last number and time (§M25 G3).
+    closers: BTreeMap<NodeId, (u64, Micros)>,
+    /// Leaders close their ranges: in [`chaos`](Self::chaos) (settling,
+    /// the logs must come to rest).
+    closing: bool,
     next_command: u64,
     /// The terms some node led, by group, and when first seen leading.
     led: BTreeMap<(GroupId, Term), Micros>,
@@ -855,6 +863,8 @@ impl Cluster {
             stats: Stats::default(),
             rng,
             client_target: BTreeMap::new(),
+            closers: BTreeMap::new(),
+            closing: false,
             next_command: 0,
             led: BTreeMap::new(),
             trace: std::env::var_os("NUCLEUS_SIM_TRACE").is_some(),
@@ -1334,6 +1344,56 @@ impl Cluster {
         }
     }
 
+    /// Node `id`'s ranges it leads closed every [`txn::CLOSE_EVERY`],
+    /// [`txn::CLOSE_LAG`] behind its wall, as a host closes a range read
+    /// in the past (§M25 G3) — here every range, while transactions run:
+    /// an empty scan by no transaction, raising the range's floor on its
+    /// every member.
+    fn close_ranges(&mut self, id: NodeId) {
+        let now = self.now;
+        let (seq, last) = self.closers.entry(id).or_insert((0, 0));
+        if now < *last + txn::CLOSE_EVERY {
+            return;
+        }
+        *last = now;
+        let n = self.nodes.get_mut(&id).expect("a node");
+        let wall = n.node.wall();
+        if wall <= txn::CLOSE_LAG {
+            return;
+        }
+        let at = Hybrid::at(wall - txn::CLOSE_LAG);
+        let led: Vec<(GroupId, Vec<u8>)> = n
+            .node
+            .apps
+            .iter()
+            .filter(|&(&g, a)| {
+                g != crate::driver::SYSTEM
+                    && a.ready
+                    && !a.range().frozen
+                    && a.range().floor.ts < at
+                    && n.node.raft(g).is_some_and(|r| r.role() == Role::Leader)
+            })
+            .map(|(&g, a)| (g, a.range().desc.start.clone()))
+            .collect();
+        for (g, start) in led {
+            *seq += 1;
+            let cmd = Command {
+                client: (1 << 62) | (0xFFFF_0000 + id),
+                seq: *seq,
+                op: Op::Txn(crate::mvcc::TxnOp::Scan {
+                    start: start.clone(),
+                    end: Some(start),
+                    ts: at,
+                    limit: at,
+                    txn: None,
+                    max: 1,
+                }),
+            };
+            let _ = n.node.raft_mut(g).expect("a group").propose(cmd.encode());
+        }
+        self.drain(id);
+    }
+
     /// Runs one event (the earliest due: a packet, then a tick); whether
     /// there was one by `until`.
     pub fn step(&mut self, until: Micros) -> bool {
@@ -1411,6 +1471,9 @@ impl Cluster {
             n.next_tick += n.period;
             n.node.tick();
             self.drain(id);
+            if self.closing && self.txn_clients() > 0 && matches!(self.source, Source::Hlc { .. }) {
+                self.close_ranges(id);
+            }
             if self.nodes[&id].apply_lag {
                 let lagging: Vec<GroupId> = self.nodes[&id]
                     .node
@@ -1647,6 +1710,7 @@ impl Cluster {
 
     /// A run of `millis` of faults and proposals, as `seed` drew them.
     pub fn chaos(&mut self, millis: u64, faults_per_second: u64, proposals_per_second: u64) {
+        self.closing = true;
         let end = self.now + millis * 1_000;
         let mut next_fault = self.now + self.exp(faults_per_second);
         let mut next_propose = self.now + self.exp(proposals_per_second);
@@ -1724,6 +1788,7 @@ impl Cluster {
     /// leader, commit a new command and bring every node to it within
     /// `millis`.  The simulated time it took.
     pub fn settle(&mut self, millis: u64) -> Micros {
+        self.closing = false;
         self.net.heal();
         self.net.faults = Faults::CALM;
         for n in self.nodes.values_mut() {

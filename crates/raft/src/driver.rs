@@ -613,7 +613,7 @@ fn tiers(locality: &[u8]) -> Vec<&[u8]> {
 }
 
 /// How many of their outermost tiers two localities share.
-fn shared(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn shared(a: &[u8], b: &[u8]) -> usize {
     tiers(a)
         .iter()
         .zip(tiers(b).iter())

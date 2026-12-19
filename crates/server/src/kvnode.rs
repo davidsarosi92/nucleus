@@ -613,6 +613,31 @@ impl KvNode {
         }
     }
 
+    /// `op`, a read at a past timestamp (PLAN.md §M25 G4), asked of the
+    /// nearest member of its key's range first: this node's own if it
+    /// holds one (its host answers below the range's closed floor, else
+    /// sends it on), else the voter sharing most of this node's locality
+    /// ([`Host::nearest_of`]) — which answers it, or sends it on to the
+    /// leader; failing that, as [`call`](Self::call).
+    pub fn call_near(&self, op: &WireOp) -> Reply {
+        let key = match op {
+            WireOp::Txn { op } | WireOp::TxnWhere { op, .. } => {
+                TxnOp::from_bytes(op).map(|t| t.key().to_vec())
+            }
+            _ => None,
+        };
+        if let Some(key) = key
+            && let Some((_, address)) = self.host.nearest_of(&key)
+        {
+            let address = String::from_utf8_lossy(&address).into_owned();
+            let until = Instant::now() + 2 * self.call_timeout;
+            if let Ok(r @ Reply::Done(_)) = self.forward(&address, op, 1, until, None) {
+                return r;
+            }
+        }
+        self.call(op, 0)
+    }
+
     /// `op` asked of the node at `address`.
     /// A connection to it is a free one kept, else a new one while fewer
     /// than [`LIVE`] are open, else the first given back — waited for up to
@@ -865,6 +890,7 @@ impl nucleus_sql::ext::CatalogView for NodesView {
             ("release", T::Text),
             ("reads_level", T::BigInt),
             ("cluster_level", T::BigInt),
+            ("follower_reads", T::BigInt),
         ]
         .into_iter()
         .map(|(n, t)| (n.to_string(), t))
@@ -931,6 +957,12 @@ impl nucleus_sql::ext::CatalogView for NodesView {
                         V::Null
                     } else {
                         bigint(u64::from(s.level))
+                    },
+                    // (This node's own only: another's not told.)
+                    if n == s.node {
+                        bigint(s.follower_reads)
+                    } else {
+                        V::Null
                     },
                 ]
             })
@@ -1376,5 +1408,46 @@ impl nucleus_sql::ext::ScalarFunction for Place {
             "this server's node does not run the driver: ask the one that does{}",
             at.unwrap_or_default()
         )))
+    }
+}
+
+/// `follower_read_timestamp()` (PLAN.md §M25 G4, CockroachDB's name): a
+/// time far enough in the past that a range read there lately is closed
+/// past it on its members — `FROM t AS OF SYSTEM TIME
+/// follower_read_timestamp()` read by the nearest member of each range,
+/// not its leader.  Now (the clock's) less
+/// [`host::FOLLOWER_READ_LAG_US`].
+pub struct FollowerReadTimestamp;
+
+impl nucleus_sql::ext::ScalarFunction for FollowerReadTimestamp {
+    fn name(&self) -> &str {
+        "follower_read_timestamp"
+    }
+
+    fn arity(&self) -> std::ops::RangeInclusive<usize> {
+        0..=0
+    }
+
+    fn resolve(
+        &self,
+        _: &[nucleus_sql::ext::ArgInfo],
+    ) -> nucleus_sql::Result<nucleus_sql::ext::Signature> {
+        Ok(nucleus_sql::ext::Signature::new(
+            Vec::new(),
+            nucleus_sql::ext::Returns::Type(Some(nucleus_sql::DataType::TimestampTz)),
+        ))
+    }
+
+    fn volatility(&self) -> nucleus_sql::ext::Volatility {
+        nucleus_sql::ext::Volatility::Volatile
+    }
+
+    fn call(
+        &self,
+        cx: &nucleus_sql::ext::CallContext<'_>,
+        _: &[nucleus_sql::Value],
+    ) -> nucleus_sql::Result<nucleus_sql::Value> {
+        let lag = i64::try_from(host::FOLLOWER_READ_LAG_US).expect("small");
+        Ok(nucleus_sql::Value::TimestampTz(cx.clock()? - lag))
     }
 }

@@ -10,6 +10,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- On a cluster of hybrid clocks, `FROM t AS OF SYSTEM TIME
+  follower_read_timestamp()` (or any time in the past) is read by the
+  nearest member of each range, not its leader: a leader closes a range
+  read in the past 2 s behind its clock, and each member then answers
+  reads below that itself (`nc_catalog.nodes.follower_reads`).
 - `nc_place(table, replicas, require, lead)` places a cluster's table:
   its replicas' count and the localities they must stand in, and where
   its leaders go (`'region=eu'`); the cluster splits its ranges at the

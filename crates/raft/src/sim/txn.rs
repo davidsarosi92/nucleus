@@ -152,7 +152,22 @@ pub struct Done {
     pub attempts: u32,
     /// Why its attempts before the last were aborted.
     pub retried: Vec<&'static str>,
+    /// A read-only one at a time in the past (§M25 G4: `AS OF`), read
+    /// where its ranges' members are, closed past it — or else their
+    /// leaders: serializable at its timestamp, but stale by design.
+    pub past: bool,
 }
+
+/// How far in the past a simulated client reads its past transactions
+/// (§M25 G4), beyond the clocks' bound: the leaders close their ranges
+/// [`CLOSE_LAG`] behind every [`CLOSE_EVERY`].
+pub(super) const PAST_LAG: Micros = 60_000;
+
+/// How far behind its wall a simulated leader closes its ranges.
+pub(super) const CLOSE_LAG: Micros = 20_000;
+
+/// How often a simulated leader closes its ranges.
+pub(super) const CLOSE_EVERY: Micros = 5_000;
 
 /// What a client asks of the simulation.
 #[derive(Debug)]
@@ -191,6 +206,8 @@ struct Port {
     id: u64,
     /// One in this many parallel commits' coordinators dies (0: none).
     die: u64,
+    /// It reads in the past at times (hybrid clocks: §M25 G4).
+    past: bool,
 }
 
 /// A wait on the simulation's answer to `want`.
@@ -508,6 +525,16 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
                 }
             })
             .collect();
+        // One in six, with hybrid clocks: its reads only, in the past
+        // (§M25 G4).
+        let past = t.0.borrow().past && t.below(6) == 0;
+        let plan: Vec<Plan> = if past {
+            plan.into_iter()
+                .filter(|p| !matches!(p, Plan::Append(..)))
+                .collect()
+        } else {
+            plan
+        };
         let call = t.0.borrow().now;
         let mut rank = None;
         let mut attempts = 0;
@@ -515,7 +542,17 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
         let mut rest = None;
         let (ended, mops) = loop {
             attempts += 1;
-            let mut txn = match Txn::begin(&t, rank).await {
+            let begun = if past {
+                let (now, off) = {
+                    let p = t.0.borrow();
+                    (p.now, p.max_offset)
+                };
+                let ts = Hybrid::at(EPOCH + now.saturating_sub(PAST_LAG + 2 * off));
+                Ok(Txn::at(&t, ts))
+            } else {
+                Txn::begin(&t, rank).await
+            };
+            let mut txn = match begun {
                 Ok(x) => x,
                 Err(e) => break (Ended::Failed(e.to_string()), Vec::new()),
             };
@@ -557,6 +594,7 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
                 mops,
                 attempts,
                 retried,
+                past,
             });
         }
         // After the answer: the commit's rest done — or not, its
@@ -566,6 +604,17 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
         {
             c.finish(&t).await;
         }
+    }
+}
+
+/// Whether `op` reads [`PAST_LAG`]'s half or more behind `wall` (micros).
+fn reads_past(op: &TxnOp, wall: Micros) -> bool {
+    match op {
+        TxnOp::Read { ts, limit, .. }
+        | TxnOp::Reads { ts, limit, .. }
+        | TxnOp::Scan { ts, limit, .. }
+        | TxnOp::Scans { ts, limit, .. } => ts.max(limit).micros() + PAST_LAG / 2 <= wall,
+        _ => false,
     }
 }
 
@@ -653,6 +702,7 @@ impl Cluster {
                 done: Vec::new(),
                 id,
                 die: self.txns.die,
+                past: matches!(self.source, Source::Hlc { .. }),
             }));
             let task = Box::pin(client(
                 SimTransport(port.clone()),
@@ -906,11 +956,14 @@ impl Cluster {
         if ids.is_empty() {
             return;
         }
+        // A read in the past, sent the first time: to any node (§M25 G4).
+        let first = o.sent_to.is_empty();
+        let past = first && reads_past(&op, EPOCH + self.now);
         let target = c
             .target
             .get(&g)
             .copied()
-            .filter(|t| ids.contains(t))
+            .filter(|t| ids.contains(t) && !past)
             .unwrap_or_else(|| ids[self.rng.below(ids.len() as u64) as usize]);
         let cmd = o.cmd.clone();
         let n = self.nodes.get_mut(&target).expect("a node");
@@ -924,6 +977,29 @@ impl Cluster {
             return;
         }
         o.sent_to.push(target);
+        // Below the range's floor here: answered by its member, leading it
+        // or not, as a host does (§M25 G4).
+        let t = self.now as i64;
+        n.node.set_wall(
+            (crate::sim::EPOCH as i64 + t + n.wall_offset + t / 1_000_000 * n.wall_drift) as u64,
+        );
+        let leads = n
+            .node
+            .raft(g)
+            .is_some_and(|r| r.role() == crate::Role::Leader);
+        if !leads {
+            match n.node.closed_read(g, &op) {
+                Ok(Some(out)) => {
+                    self.stats.follower_reads += 1;
+                    let (client, seq) = (cmd.client, cmd.seq);
+                    self.txn_answer(i, client, target, seq, Some(out.encode()));
+                    return;
+                }
+                Ok(None) => {}
+                // (The store failed: as a crash, the node's round finds it.)
+                Err(_) => return,
+            }
+        }
         // A read answered by the lease, a write pushed above the reads it
         // served (gh #37) — as a host does before it proposes, its wall
         // told first.
@@ -962,6 +1038,13 @@ impl Cluster {
             .propose(cmd.encode())
             .err();
         let c = &mut self.txns.clients[i];
+        // (Sent to a member at random, refused there: to the leader next.)
+        if past
+            && refused.is_some()
+            && let Some(o) = c.outs[lane].as_mut()
+        {
+            o.sent_to.clear();
+        }
         match refused {
             Some(e) => {
                 match e.leader {
@@ -1067,7 +1150,18 @@ impl Cluster {
     /// The transactions' history checked (see the module's notes): a
     /// summary, or what is wrong.
     pub fn check_txns(&self) -> Result<String, String> {
-        check(&self.txns.history, self.source)
+        let past = self
+            .txns
+            .history
+            .iter()
+            .filter(|d| d.past && matches!(d.ended, Ended::Committed(_)))
+            .count();
+        check(&self.txns.history, self.source).map(|s| {
+            format!(
+                "{s}; {past} in the past, {} of their reads by members not leading",
+                self.stats.follower_reads
+            )
+        })
     }
 }
 
@@ -1318,7 +1412,7 @@ pub fn check(history: &[Done], source: Source) -> Result<String, String> {
                             .mops
                             .iter()
                             .any(|m| matches!(m, Mop::Append(x, _) if *x == k));
-                        if appends && da.ret < db.call && ta > tb {
+                        if appends && da.ret < db.call && ta > tb && !db.past {
                             return Err(format!(
                                 "a stale read of key {k}: client {}'s transaction answered at {} with {ta}, client {}'s asked at {} read at {tb}",
                                 da.client, da.ret, db.client, db.call

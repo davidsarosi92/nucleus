@@ -369,6 +369,27 @@ impl<T: Transport> Txn<T> {
         })
     }
 
+    /// A read-only transaction at `ts`, a timestamp in the past (PLAN.md
+    /// §M25 G4: `AS OF`) — nothing uncertain, the reader named its time:
+    /// what its transport reads there, a member near it may answer when
+    /// its range is closed past `ts` ([`crate::node::Node::closed_read`]).
+    pub fn at(t: T, ts: Hybrid) -> Self {
+        let start = t.now().micros();
+        let id = t.txn_id();
+        Self {
+            t,
+            id,
+            rank: ts,
+            ts,
+            limit: ts,
+            deadline: start + DEADLINE,
+            reads: Vec::new(),
+            seen: BTreeMap::new(),
+            writes: BTreeMap::new(),
+            calls: 0,
+        }
+    }
+
     /// Its id.
     pub fn id(&self) -> TxnId {
         self.id

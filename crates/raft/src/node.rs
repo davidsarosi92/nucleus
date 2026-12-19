@@ -253,6 +253,9 @@ pub struct Counts {
     /// Transactional writes pushed above a lease read's mark here before
     /// they were proposed.
     pub lease_pushes: u64,
+    /// Reads served by a member that does not lead its range, below the
+    /// range's closed floor (§M25 G4).
+    pub follower_reads: u64,
 }
 
 /// What [`Node::lease_txn`] made of a transactional command.
@@ -1425,6 +1428,63 @@ impl Node {
             }
             op => Leased::Propose(op),
         })
+    }
+
+    /// Read `op` answered by this node's member of `g`, leading it or not
+    /// (PLAN.md §M25 G4): a read at a timestamp at or below the range's
+    /// floor as applied here — every write the log applies after the
+    /// floor rose lands above it (pushed on every member alike), and every
+    /// one before is applied — answered as the leader would: no read mark
+    /// needed, none can come below it.  An intent at or below the read's
+    /// timestamp is answered as such (the reader resolves it, as from the
+    /// leader).  `None`: not one — not a read, its timestamp (or its
+    /// uncertainty's limit) above the floor, its keys not here.
+    pub fn closed_read(
+        &mut self,
+        g: GroupId,
+        op: &crate::mvcc::TxnOp,
+    ) -> Fallible<Option<crate::mvcc::TxnOut>> {
+        use crate::mvcc::TxnOp;
+        let at = match op {
+            TxnOp::Read { ts, limit, .. }
+            | TxnOp::Reads { ts, limit, .. }
+            | TxnOp::Scan { ts, limit, .. }
+            | TxnOp::Scans { ts, limit, .. } => (*ts).max(*limit),
+            _ => return Ok(None),
+        };
+        let Some(app) = self.apps.get(&g).filter(|a| a.ready) else {
+            return Ok(None);
+        };
+        let range = app.range();
+        let floor = range.floor;
+        // (A write by the floor's own transaction may land at its
+        // timestamp: below it only, then.)
+        let closed = at < floor.ts || (at == floor.ts && floor.txn == 0);
+        let past = |end: Option<&[u8]>| match (end, range.desc.end.as_deref()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(e), Some(mine)) => e > mine,
+        };
+        if !closed
+            || range.frozen
+            || !op.keys().iter().all(|k| range.serves(k))
+            || op.end().is_some_and(past)
+        {
+            return Ok(None);
+        }
+        let mut scratch = floor;
+        let out = self
+            .db
+            .read_mut(|t| crate::mvcc::evaluate_read(t, &mut scratch, op, &mut |_, _, _| {}))?;
+        if out.is_some() {
+            self.counts.follower_reads += 1;
+        }
+        Ok(out)
+    }
+
+    /// The micros of the wall clock as last told (0: not yet).
+    pub fn wall(&self) -> u64 {
+        self.wall
     }
 
     /// Group `g`'s lease floor here (gh #37), set as its lease began —

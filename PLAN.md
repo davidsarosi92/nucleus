@@ -326,7 +326,7 @@ are marked ✅.
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
 | | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ✅ Y1–Y10 (2026-12-19) |
-| | M25 | Multi-region (changefeeds moved to M16.5) | 🔄 G1–G2 ✅ (2026-12-19: placement by SQL, leader preferences) |
+| | M25 | Multi-region (changefeeds moved to M16.5) | ✅ G1–G5 (2026-12-19: placement by SQL, leader preferences, closed timestamps, follower reads) |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2 (2026-12-16 … 18); open: signing (Certum, Apple), D3 registries, D4 Docker Hub, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
@@ -21604,7 +21604,7 @@ milestone); hybrid plans between an embedded nucleus and a server;
 Airbyte/Singer sources; data movement to a source; symmetric hash
 joins; Substrait.
 
-### §M25 — Multi-region 🔄
+### §M25 — Multi-region ✅
 
 - Multi-region placement, follower reads.  (Changefeeds moved to §M16.5.)
 
@@ -21658,17 +21658,35 @@ no write can come at or below a closed timestamp.  Steps:
   `editions/nucleus/tests/placement.rs` — three servers in zones a, b,
   c: every leader to zone b, then a table's own range (split at its
   edges) led in zone c, in 9 s.
-- [ ] **G3 — closed timestamps**: a leader closes its range at `now −
-  lag` — every later write pushed above it (its read cache's floor) —
-  and says so in its log; each replica records the closed timestamp it
-  applied.  A new Raft command: the first gate (`closed_timestamps`,
-  level 2).
-- [ ] **G4 — follower reads**: a read-only transaction at a timestamp
-  (`AS OF SYSTEM TIME`, bounded staleness) served by the nearest replica
-  whose closed timestamp covers it; an intent at or below it sends the
-  read to the leader.
-- [ ] **G5 — tests across regions**: the simulator with regions and
-  their latencies; real processes.
+- [x] **G3 — closed timestamps** (2026-12-19): no new command after all.
+  A range's scan floor already pushes every write the log applies after
+  it above it, on every member (the push is the apply's), so raising it
+  closes the range: a leader closes a range read 2 s or more in the past
+  — every 200 ms, for a minute after such a read — by an empty scan by
+  no transaction at `wall − 2 s`, a command every build applies.  The
+  first gate (level 2), which the owner agreed to for this step
+  (2026-12-19), was not needed: databases stay at level 1.  Hybrid
+  clocks only.
+- [x] **G4 — follower reads** (2026-12-19): `Node::closed_read` — a read
+  at or below a member's floor answered there as the leader would, no
+  mark left; `Txn::at` (read-only, nothing uncertain); `ClusterKv`
+  serves `AS OF` (every version is kept on a cluster) through a
+  transport reading near (`KvNode::call_near`, `Host::nearest_of`: its
+  own member, else the voter sharing most of its locality); an older
+  node sends it on as before.  `follower_read_timestamp()` (now − 3 s);
+  `nc_catalog.nodes.follower_reads`.
+- [x] **G5 — tests** (2026-12-19): the simulator's clients read in the
+  past one transaction in six (hybrid clocks) at random members while
+  the leaders close every range in `chaos` — 2000 seeds of faults
+  serializable (68 286 transactions; the stale-read check passes over
+  reads in the past, stale by design); a member answering 50 ms above
+  its floor fails at seed 18.  `placement.rs`: a read in the past
+  through zone a's server, leading nothing, answered by its own member.
+  Not measured here: the latency saved across real regions — one
+  machine has none; that is §M27's (cloud runs, the owner's).
+  Later: a side transport closing idle ranges without log entries
+  (CockroachDB's), bounded-staleness reads, MVCC collection on a
+  cluster that keeps what follower reads need.
 
 The first production release comes after the whole plan (decided
 2026-11-15), and what prepares it comes last: audits of the final code

@@ -5,7 +5,9 @@
 //! processes on 127.0.0.1 in zones a, b and c, nodes of the cluster's
 //! ranges, serving SQL on them (`--cluster-sql`).  `nc_place()` puts
 //! every range's leader in zone b — then one table's in zone c, its
-//! ranges split off at its edges.
+//! ranges split off at its edges.  A read in the past (`AS OF SYSTEM
+//! TIME`) is then answered by zone a's own member, which leads nothing
+//! (§M25 G3, G4).
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -161,6 +163,8 @@ fn leaders_go_where_placement_says() {
             &at(0),
             "--locality",
             "zone=a",
+            "--timestamps",
+            "hlc",
         ])
         .output()
         .unwrap();
@@ -268,5 +272,43 @@ fn leaders_go_where_placement_says() {
             Value::Int(3)
         );
     }
+    // A time in the past read through zone a's server, which leads
+    // nothing of the table: its own member answers once the range is
+    // closed past it (the first read sent to the leader starts that).
+    until_ok(sql_ports[0], "INSERT INTO placed VALUES (4)", limit);
+    let t0 = text(&until_ok(sql_ports[0], "SELECT now()::text", limit)[0][0]);
+    until_ok(sql_ports[0], "INSERT INTO placed VALUES (5)", limit);
+    std::thread::sleep(Duration::from_millis(3500));
+    let served = || match &until_ok(
+        node_ports[0],
+        "SELECT follower_reads FROM nc_catalog.nodes WHERE self",
+        limit,
+    )[0][0]
+    {
+        Value::Int(n) => *n,
+        other => panic!("not a count: {other:?}"),
+    };
+    let before = served();
+    let past = format!("SELECT count(*) FROM placed AS OF SYSTEM TIME '{t0}'");
+    until(
+        "a read in the past answered by zone a's own member",
+        limit,
+        &|| {
+            let r = until_ok(sql_ports[0], &past, limit);
+            assert_eq!(r[0][0], Value::Int(4), "as of {t0}");
+            served() > before
+        },
+    );
+    // The same through every server.
+    for &p in &sql_ports {
+        assert_eq!(until_ok(p, &past, limit)[0][0], Value::Int(4));
+    }
+    // follower_read_timestamp(): 3 s ago, past both rows.
+    let r = until_ok(
+        sql_ports[0],
+        "SELECT count(*) FROM placed AS OF SYSTEM TIME follower_read_timestamp()",
+        limit,
+    );
+    assert_eq!(r[0][0], Value::Int(5));
     let _ = std::fs::remove_dir_all(&root);
 }

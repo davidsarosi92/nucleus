@@ -3535,7 +3535,9 @@ them — its node's directory, not asked of the driver:
   packet from it; null: never — nodes that share no range need not
   talk), `release` (its build's, as it said; null: not yet),
   `reads_level` (the newest level its build reads), `cluster_level` (the
-  cluster's, as this node was told; null: not yet) — §M29 U5.
+  cluster's, as this node was told; null: not yet) — §M29 U5;
+  `follower_reads` (this node's own: reads its members answered without
+  leading their range, §M25 G4; null for the others).
 - **`nc_catalog.cluster_ranges`**: `range_id`, `start_key`, `end_key`
   (null: the last), `voters` (ids, comma-separated), `leader` (the node
   that last reported it), `role` (this node's member: `leader`,
@@ -3768,7 +3770,46 @@ catalog and the tables under `01` in ranges spread over the nodes, so
 a table made through one server is there through every other.  The
 node's own port (`--listen`) keeps its logins on the server's own
 store: the nodes' traffic never waits for the cluster it carries.
-Not yet served there: snapshots at a timestamp (`AS OF`).
+
+**Reads in the past, by the nearest member** (§M25 G3, G4; CockroachDB's
+closed timestamps and follower reads, TiDB's stale reads, Spanner's safe
+time).  `FROM t AS OF SYSTEM TIME expr` (and `BEGIN … AS OF`, the
+session's `read_as_of`) is served on a cluster of hybrid clocks
+(`--timestamps hlc`; an oracle's timestamps say nothing of the wall:
+refused there): a read-only transaction at that time (`Txn::at`: nothing
+uncertain — the reader named its time), every version being kept (no
+MVCC collection on a cluster yet).  `follower_read_timestamp()` is now
+less 3 s.
+- *A range's floor closes it.*  A range's scan floor (the whole range's
+  read mark, raised by scans) pushes every write the log applies after
+  it above it — on every member alike, the push being the apply's — and
+  each member has applied every write before.  A read at or below a
+  member's floor (below, if the floor's own transaction could write at
+  it) is answered by that member as the leader would, leaving no mark:
+  none can come below (`Node::closed_read`; an intent there is answered
+  as one, the reader resolving it).
+- *Closing.*  A leader that serves a read 2 s or more in the past closes
+  its range for a minute: every 200 ms an empty scan by no transaction
+  at `wall − 2 s` (`host::CLOSE_LAG_US`), a command every build applies —
+  no new format, no gate.  A member serving such reads itself sends the
+  leader none; when its floor falls behind, the next read reaches the
+  leader and starts it again.  Only a transaction running over 2 s
+  meets the floor (pushed, as by any read).
+- *The nearest member.*  A transaction in the past reads through
+  `KvNode::call_near`: this node's own member if it holds one, else the
+  voter sharing most of its locality's outermost tiers
+  (`Host::nearest_of`), which answers or sends it on to the leader.  A
+  node of an older build answers as before (it sends it on), so a mixed
+  cluster reads right.
+- `nc_catalog.nodes.follower_reads`: the reads this node's members
+  answered without leading their range.
+
+Tests: the simulator's clients read in the past one transaction in
+six (with hybrid clocks), at random members, while the leaders close
+every range — 2000 seeds of faults serializable (a member answering
+50 ms above its floor fails at seed 18); `placement.rs`: a read in the
+past through zone a's server, which leads nothing, answered by its own
+member, the same through every server.
 
 The catalog's cache (§M14.20 W8) holds on the cluster too (§M22 Q0):
 a commit that writes the catalog also writes the *catalog's epoch*
