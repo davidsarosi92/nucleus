@@ -21730,7 +21730,10 @@ module and driver versions work with which server.
   release's; served at `https://download.nucleusdb.org/` through Spaces'
   CDN (Let's Encrypt; `download` kept for files, `get.` for an install
   script later, `packages.` for the repositories if they move).  0.2.1
-  is not there (its tag's workflow has no such step).
+  is not there (its tag's workflow has no such step).  After it the
+  workflow starts the website's `releases.yml` (2026-12-19), which links
+  the download page to the mirror; started, not pushed to, so the token
+  here cannot change the website.  Runs first with the next release.
   - *Not verified before CI:* nothing of the policy was compiled locally
     (Docker hung that day); CI's first run is its first build.
 

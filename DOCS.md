@@ -2309,7 +2309,12 @@ Let's Encrypt's) — e.g.
 `release` environment's `SPACES_BUCKET` and `SPACES_REGION` variables and
 `SPACES_KEY` / `SPACES_SECRET` secrets (a Spaces access key) are set
 (`SPACES_URL`: the address the run's summary names), after the GitHub
-release and the repositories; from 0.2.2 on.
+release and the repositories; from 0.2.2 on.  The workflow then starts
+the website's own (`releases.yml` of `davidsarosi92/nucleus-web`), which
+links the download page to the new files: with the `release`
+environment's `WEB_DISPATCH_TOKEN`, a fine-grained token of that
+repository alone with "Actions: write".  Without it, or when it has
+expired, the run warns and the website's daily run finds the release.
 
 **The apt and dnf repositories** (§M28 D5; `scripts/package-repos.sh`):
 GitHub Pages of `davidsarosi92/nucleus-packages`,

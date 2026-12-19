@@ -290,6 +290,21 @@ jobs:
         run: |
           bash scripts/release-mirror.sh dist "$BUCKET" "https://$REGION.digitaloceanspaces.com" "$GITHUB_REF_NAME"
           echo "${URL:-https://$BUCKET.$REGION.digitaloceanspaces.com}/releases/$GITHUB_REF_NAME/" >> "$GITHUB_STEP_SUMMARY"
+      # The website's download page (davidsarosi92/nucleus-web): its own
+      # workflow started, which reads the release and the mirror above.
+      # WEB_DISPATCH_TOKEN: a fine-grained token of that repository alone,
+      # "Actions: write" — it starts the workflow, it cannot push.  Not
+      # set, refused or expired: a warning, and the website's daily run
+      # finds the release.
+      - name: The website's download page
+        env:
+          GH_TOKEN: ${{ secrets.WEB_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::WEB_DISPATCH_TOKEN is not set: the website finds this release on its daily run"
+          elif ! gh api --method POST repos/davidsarosi92/nucleus-web/actions/workflows/releases.yml/dispatches -f ref=main; then
+            echo "::warning::the website's workflow was not started (WEB_DISPATCH_TOKEN expired?): it finds this release on its daily run"
+          fi
 
   # The container image, amd64 and arm64, from the static binaries
   # (packaging/Dockerfile): ghcr.io/<owner>/nucleus:<version> and :latest.
