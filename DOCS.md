@@ -11715,7 +11715,7 @@ certificate, `require` and `prefer` encrypt), `connect_timeout`,
 the remote catalog (tables, views, materialized views, foreign and
 partitioned tables).  Each read is one `REPEATABLE READ READ ONLY`
 transaction, its rows by a cursor; two foreign tables of one server in
-one statement are two snapshots (§M24.5).  Sent: a conjunct on a column
+one statement are two snapshots unless their join was sent (§M24.5).  Sent: a conjunct on a column
 of a type both read alike (booleans, numbers, text, dates and times,
 intervals) against a typed literal — `=`, `<>`, `IN` and `IS NULL` as
 written, ranges and `[I]LIKE` on text under `COLLATE "C"` (nucleus
@@ -11734,6 +11734,17 @@ and intervals — not `DISTINCT`, an aggregate's `ORDER BY`, or an
 expression's (over a million rows, 50 groups: 160 ms sent, 620 ms read
 and grouped here).  `sum` of bigints is nucleus's type, bigint, out of
 range an error as here.
+A join of two foreign tables of one server — inner or left, on equal
+columns, each side's conditions all sent — is sent as one
+(`Connector::joins`): the scan returns the joined rows (one query, one
+snapshot), `EXPLAIN` shows `Join Sent: JOIN customers ON orders.customer
+= customers.name AND customers.region = 'r1'` (the right side's
+conditions in `ON`, a left join's too), and a top-n or limit above it is
+sent with it.  An inner join's other conditions are checked here; a left
+join's must all be sent.  The `postgres` connector joins on columns of
+the shared types but floating point and intervals (whose equality differs
+there), the right table's own options naming it (200 000 rows of a
+million joined to 50: 215 ms sent, 690 ms read and joined here).
 pgvector's `vector` columns are read as nucleus's `vector`.  The address is
 `postgres://host:port/dbname` to `external_urls`.
 

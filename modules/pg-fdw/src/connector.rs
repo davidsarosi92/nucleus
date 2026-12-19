@@ -40,8 +40,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nucleus_sql::ext::foreign::{
-    AggFunc, Aggregation, Conjunct, Connector, Context, Location, Op, Options, Order, OrderKey,
-    RemoteTable, Request, Rows, SourceColumn, Support,
+    AggFunc, Aggregation, Conjunct, Connector, Context, Join, JoinKind, Location, Op, Options,
+    Order, OrderKey, RemoteTable, Request, Rows, SourceColumn, Support,
 };
 use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 
@@ -217,8 +217,17 @@ fn literal(v: &Value, t: DataType) -> Option<String> {
 /// A conjunct as SQL over the remote columns, when PostgreSQL decides it
 /// as nucleus does.
 fn deparse(c: &Conjunct, cols: &[SourceColumn]) -> Option<String> {
-    let col = &cols[c.column()];
-    let name = quote_ident(&col.name);
+    deparse_as(c, cols, &|i| quote_ident(&cols[i].name))
+}
+
+/// [`deparse`], column `i` written `name(i)` (a join's qualified).
+fn deparse_as(
+    c: &Conjunct,
+    cols: &[SourceColumn],
+    name: &dyn Fn(usize) -> String,
+) -> Option<String> {
+    let col = cols.get(c.column())?;
+    let name = name(c.column());
     sql_type(col.ty)?;
     let text = col.ty == DataType::Text;
     let collated = |s: String| {
@@ -288,8 +297,17 @@ fn remote_type(oid: Option<&str>, name: Option<&str>) -> DataType {
 /// nucleus does: a column of a shared type (text by its bytes), or a
 /// pgvector distance to a constant.
 fn deparse_order(o: &Order, cols: &[SourceColumn]) -> Option<String> {
+    deparse_order_as(o, cols, &|i| quote_ident(&cols[i].name))
+}
+
+/// [`deparse_order`], column `i` written `name(i)`.
+fn deparse_order_as(
+    o: &Order,
+    cols: &[SourceColumn],
+    name: &dyn Fn(usize) -> String,
+) -> Option<String> {
     let col = cols.get(o.column())?;
-    let name = quote_ident(&col.name);
+    let name = name(o.column());
     let mut s = match &o.key {
         OrderKey::Column(_) => {
             sql_type(col.ty)?;
@@ -316,6 +334,13 @@ fn deparse_order(o: &Order, cols: &[SourceColumn]) -> Option<String> {
         " NULLS LAST"
     });
     Some(s)
+}
+
+/// Whether PostgreSQL's equality of `t` is nucleus's (groups, join keys):
+/// a shared type but floating point (`NaN = NaN` there) and intervals
+/// (`'1 day' = '24 hours'` there).
+fn same_equality(t: DataType) -> bool {
+    sql_type(t).is_some() && !matches!(t, DataType::Real | DataType::Float | DataType::Interval)
 }
 
 /// The columns of a remote table, by its catalog.
@@ -368,11 +393,9 @@ impl Connector for Postgres {
     /// point (equality under deterministic collations is the same).
     fn aggregates(&self, _: &Options, cols: &[SourceColumn], a: &Aggregation) -> bool {
         use DataType as T;
-        let groupable =
-            |t: DataType| sql_type(t).is_some() && !matches!(t, T::Real | T::Float | T::Interval);
         a.group
             .iter()
-            .all(|&g| cols.get(g).is_some_and(|c| groupable(c.ty)))
+            .all(|&g| cols.get(g).is_some_and(|c| same_equality(c.ty)))
             && a.aggs.iter().all(|c| {
                 let col = c.column.and_then(|i| cols.get(i));
                 match (c.func, col) {
@@ -395,6 +418,20 @@ impl Connector for Postgres {
                     _ => false,
                 }
             })
+    }
+
+    /// Inner and left joins on equal columns of a type whose equality is
+    /// nucleus's, the right rows' conditions as sent alone.
+    fn joins(&self, _: &Options, cols: &[SourceColumn], j: &Join) -> bool {
+        remote_table(&j.right).is_ok()
+            && j.keys.iter().all(|&(l, r)| {
+                l < j.left_width
+                    && cols
+                        .get(l)
+                        .zip(cols.get(r))
+                        .is_some_and(|(a, b)| a.ty == b.ty && same_equality(a.ty))
+            })
+            && j.right_conjuncts.iter().all(|c| deparse(c, cols).is_some())
     }
 
     fn bid(&self, _: &Options, cols: &[SourceColumn], c: &Conjunct) -> Support {
@@ -458,18 +495,53 @@ impl Connector for Postgres {
     ) -> Result<Rows> {
         let table = remote_table(o)?;
         let fetch = o.number("fetch_size", 1..=1_000_000)?.unwrap_or(10_000);
+        // A column's name: a join's qualified by its table (`l`, `r`).
+        let left_width = req.join.as_ref().map(|j| j.left_width);
+        let q = |i: usize| -> String {
+            match left_width {
+                Some(w) => format!(
+                    "{}.{}",
+                    if i < w { "l" } else { "r" },
+                    quote_ident(&cols[i].name)
+                ),
+                None => quote_ident(&cols[i].name),
+            }
+        };
+        let from = match &req.join {
+            None => table,
+            Some(j) => {
+                let mut on: Vec<String> = j
+                    .keys
+                    .iter()
+                    .map(|&(l, r)| format!("{} = {}", q(l), q(r)))
+                    .collect();
+                for c in &j.right_conjuncts {
+                    on.push(deparse_as(c, cols, &q).ok_or_else(|| {
+                        Error::internal(format!("a join condition that cannot be written: {c:?}"))
+                    })?);
+                }
+                format!(
+                    "{table} AS l {} JOIN {} AS r ON {}",
+                    match j.kind {
+                        JoinKind::Inner => "INNER",
+                        JoinKind::Left => "LEFT",
+                    },
+                    remote_table(&j.right)?,
+                    on.join(" AND ")
+                )
+            }
+        };
         // The columns read (the others NULL here, not sent for) — or the
         // groups' and the aggregates' (§M24.5 Y4).
         let (read, list, group_by) = match &req.aggregate {
             Some(a) => {
-                let mut items: Vec<String> =
-                    a.group.iter().map(|&g| quote_ident(&cols[g].name)).collect();
+                let mut items: Vec<String> = a.group.iter().map(|&g| q(g)).collect();
                 let group_by = items.join(", ");
                 for c in &a.aggs {
                     items.push(match c.column {
                         None => "count(*)".to_string(),
                         Some(i) => {
-                            let name = quote_ident(&cols[i].name);
+                            let name = q(i);
                             let collated = matches!(c.func, AggFunc::Min | AggFunc::Max)
                                 && cols[i].ty == DataType::Text;
                             if collated {
@@ -488,20 +560,17 @@ impl Connector for Postgres {
                 let list = if read.is_empty() {
                     "NULL".to_string()
                 } else {
-                    read.iter()
-                        .map(|&i| quote_ident(&cols[i].name))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    read.iter().map(|&i| q(i)).collect::<Vec<_>>().join(", ")
                 };
                 (read, list, None)
             }
         };
-        let mut sql = format!("SELECT {list} FROM {table}");
+        let mut sql = format!("SELECT {list} FROM {from}");
         let conds: Vec<String> = req
             .conjuncts
             .iter()
             .map(|c| {
-                deparse(c, cols).ok_or_else(|| {
+                deparse_as(c, cols, &q).ok_or_else(|| {
                     Error::internal(format!("a condition sent that cannot be written: {c:?}"))
                 })
             })
@@ -519,7 +588,7 @@ impl Connector for Postgres {
                 .order
                 .iter()
                 .map(|o| {
-                    deparse_order(o, cols).ok_or_else(|| {
+                    deparse_order_as(o, cols, &q).ok_or_else(|| {
                         Error::internal(format!("an order sent that cannot be written: {o:?}"))
                     })
                 })

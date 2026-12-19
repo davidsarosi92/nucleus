@@ -33,6 +33,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `max` computed by PostgreSQL when they are right above it: the groups
   come back, not the rows (a million rows in 50 groups: 160 ms, not
   620 ms).
+- A join of two PostgreSQL foreign tables of one server (inner or left,
+  on equal columns) done by PostgreSQL: the joined rows come back, read
+  in one snapshot (a million rows joined to 50: 215 ms, not 690 ms).
 
 - The install scripts at `https://download.nucleusdb.org/install.sh`
   and `/install.ps1` (the newest release's); they download from the

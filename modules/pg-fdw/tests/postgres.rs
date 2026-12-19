@@ -1188,6 +1188,42 @@ fn connector(pg: &Pg) {
             "{q}"
         );
     }
+    // A join of two of the server's tables sent to it (§M24.5 Y4), the
+    // answer a local copy's.
+    c.simple_query(
+        "CREATE TABLE shop.customers (name text PRIMARY KEY, region text, since date);
+         INSERT INTO shop.customers VALUES ('c0', 'north', '2020-01-01'), ('c1', 'south', '2021-05-01'),
+           ('c2', 'north', NULL), ('c3', 'east', '2019-03-03'), ('c4', 'south', '2022-02-02'), ('c6', 'west', '2018-08-08');
+         GRANT SELECT ON shop.customers TO u_scram;",
+    )
+    .unwrap();
+    s.execute("IMPORT FOREIGN SCHEMA shop LIMIT TO (customers) FROM SERVER shop INTO public")
+        .unwrap();
+    s.execute("CREATE TABLE customers_here AS SELECT * FROM customers")
+        .unwrap();
+    let here = |q: &str| {
+        q.replace("FROM orders", "FROM orders_here")
+            .replace("JOIN customers", "JOIN customers_here")
+    };
+    for q in [
+        "SELECT o.id, c.region FROM orders o JOIN customers c ON c.name = o.customer WHERE o.id <= 20 AND c.region = 'north' ORDER BY o.id",
+        "SELECT o.id, c.region, c.since FROM orders o LEFT JOIN customers c ON c.name = o.customer AND c.region <> 'south' WHERE o.id <= 15 ORDER BY 1",
+        "SELECT count(*), count(c.region) FROM orders o LEFT JOIN customers c ON o.customer = c.name",
+        "SELECT c.region, count(*), sum(o.total) FROM orders o JOIN customers c ON c.name = o.customer GROUP BY 1 ORDER BY 1",
+        "SELECT o.id, c.name FROM orders o JOIN customers c ON c.name = o.customer AND o.id > length(c.region) * 3 WHERE o.id <= 40 ORDER BY 1",
+    ] {
+        let plan = explain(&mut s, q);
+        assert!(plan.contains("Join Sent:"), "{q}: {plan}");
+        assert_eq!(rows(&mut s, q), rows(&mut s, &here(q)), "{q}");
+    }
+    // A top-n over the join, sent with it.
+    let q = "SELECT o.id, c.region FROM orders o JOIN customers c ON c.name = o.customer ORDER BY o.id DESC LIMIT 3";
+    let plan = explain(&mut s, q);
+    assert!(
+        plan.contains("Join Sent:") && plan.contains("Limit Sent: 3"),
+        "{plan}"
+    );
+    assert_eq!(rows(&mut s, q), rows(&mut s, &here(q)));
     // Text's extremes by bytes, whatever the remote column's collation.
     assert_eq!(
         rows(&mut s, "SELECT min(v), max(v) FROM \"Mixed Case\""),

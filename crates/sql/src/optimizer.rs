@@ -43,10 +43,190 @@ pub fn optimize(plan: Plan, txn: &dyn KvTxn) -> Plan {
     let plan = lookups(crate::eager::eager(plan, &stats), &stats);
     let plan = crate::narrow::narrow(sorted(crate::distinct::two_level(plan)));
     let plan = crate::hybrid::fused(plan);
-    foreign_limits(foreign_aggregates(postponed(ranked(
+    foreign_limits(foreign_aggregates(foreign_joins(postponed(ranked(
         method_filters(adaptive(same_rows(plan), &stats)),
         &stats,
-    ))))
+    )))))
+}
+
+/// A join of two foreign tables of one server (inner or left, on
+/// equalities of their columns, each side's conditions all sent, a
+/// projection of columns between allowed) sent to it when its connector
+/// takes it (PLAN.md §M24.5 Y4): one scan of the joined rows, a
+/// projection above in the join's own column order.  An inner join's
+/// other conditions are checked above it; a left join's must all be
+/// sent.
+fn foreign_joins(plan: Plan) -> Plan {
+    let plan = map_children(plan, &foreign_joins);
+    // A projection over the joined scan's: one (a limit's order then
+    // reaches the scan, `foreign_top_n` looking through one).
+    if let Plan::Project { input, exprs } = plan {
+        return match *input {
+            Plan::Project {
+                input: scan,
+                exprs: under,
+            } if matches!(&*scan, Plan::Foreign { source, .. } if source.join.is_some()) => {
+                Plan::Project {
+                    input: scan,
+                    exprs: exprs
+                        .iter()
+                        .map(|e| e.map_columns(&|i| under[i].clone()))
+                        .collect(),
+                }
+            }
+            input => Plan::Project {
+                input: Box::new(input),
+                exprs,
+            },
+        };
+    }
+    let Plan::Join {
+        left,
+        right,
+        kind,
+        on,
+        algo,
+    } = plan
+    else {
+        return plan;
+    };
+    match joined_scan(&left, &right, kind, on.as_ref()) {
+        Some(p) => p,
+        None => Plan::Join {
+            left,
+            right,
+            kind,
+            on,
+            algo,
+        },
+    }
+}
+
+/// A foreign scan as a join's side: the columns it gives the join (by
+/// position among the table's), the scan's source and conditions sent.
+type ForeignSide<'a> = (
+    Vec<usize>,
+    &'a crate::foreign::Source,
+    &'a [crate::foreign::Conjunct],
+    Option<f64>,
+);
+
+fn foreign_side(p: &Plan) -> Option<ForeignSide<'_>> {
+    let (exprs, scan) = match p {
+        Plan::Project { input, exprs } => (Some(exprs), &**input),
+        p => (None, p),
+    };
+    let Plan::Foreign {
+        source,
+        pushed,
+        filter: None,
+        limit: None,
+        order,
+        estimate,
+    } = scan
+    else {
+        return None;
+    };
+    if !order.is_empty() || source.aggregate.is_some() || source.join.is_some() {
+        return None;
+    }
+    let cols = match exprs {
+        Some(es) => es
+            .iter()
+            .map(|e| match e {
+                Expr::Column(c) if *c < source.columns.len() => Some(*c),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?,
+        None => (0..source.columns.len()).collect(),
+    };
+    Some((cols, source, pushed, *estimate))
+}
+
+fn joined_scan(left: &Plan, right: &Plan, kind: JoinType, on: Option<&Expr>) -> Option<Plan> {
+    use crate::foreign::{Join, JoinKind};
+    let kind = match kind {
+        JoinType::Inner => JoinKind::Inner,
+        JoinType::Left => JoinKind::Left,
+        _ => return None,
+    };
+    let (lcols, ls, lpushed, lest) = foreign_side(left)?;
+    let (rcols, rs, rpushed, rest) = foreign_side(right)?;
+    if ls.wrapper != rs.wrapper || ls.server.is_none() || ls.server != rs.server {
+        return None;
+    }
+    let lw = lcols.len();
+    let width = ls.columns.len();
+    // A join output column's position among the joined columns.
+    let at = |i: usize| -> Option<usize> {
+        if i < lw {
+            lcols.get(i).copied()
+        } else {
+            rcols.get(i - lw).map(|c| c + width)
+        }
+    };
+    let mut keys = Vec::new();
+    let mut rest_on = Vec::new();
+    let mut preds = Vec::new();
+    if let Some(on) = on {
+        conjuncts(on.clone(), &mut preds);
+    }
+    for p in preds {
+        if let Expr::Binary(BinaryOp::Eq, a, b) = &p
+            && let (Expr::Column(a), Expr::Column(b)) = (&**a, &**b)
+        {
+            let (a, b) = if a < b { (*a, *b) } else { (*b, *a) };
+            if a < lw && b >= lw {
+                keys.push((at(a)?, at(b)?));
+                continue;
+            }
+        }
+        rest_on.push(p);
+    }
+    if keys.is_empty() || (kind == JoinKind::Left && !rest_on.is_empty()) {
+        return None;
+    }
+    let mut columns = ls.columns.clone();
+    columns.extend(rs.columns.iter().cloned());
+    if keys.iter().any(|&(l, r)| columns[l].ty != columns[r].ty) {
+        return None;
+    }
+    let join = Join {
+        kind,
+        right: crate::foreign::Options(rs.options.clone()),
+        right_name: rs.name.clone(),
+        left_width: width,
+        keys,
+        right_conjuncts: rpushed.iter().map(|c| c.moved(width)).collect(),
+    };
+    if !ls.joins(&columns, &join) {
+        return None;
+    }
+    let mut source = ls.clone();
+    source.columns = columns;
+    source.join = Some(join);
+    let estimate = match (lest, rest) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    };
+    let scan = Plan::Foreign {
+        source: Box::new(source),
+        pushed: lpushed.to_vec(),
+        filter: None,
+        limit: None,
+        order: Vec::new(),
+        estimate,
+    };
+    let exprs = (0..lw + rcols.len())
+        .map(|i| at(i).map(Expr::Column))
+        .collect::<Option<Vec<_>>>()?;
+    Some(filtered(
+        Plan::Project {
+            input: Box::new(scan),
+            exprs,
+        },
+        rest_on,
+    ))
 }
 
 /// `GROUP BY` and aggregates right above a foreign table (a projection
@@ -84,7 +264,7 @@ fn aggregated(input: &Plan, group: &[Expr], aggs: &[crate::plan::Agg]) -> Option
     else {
         return None;
     };
-    if !order.is_empty() || source.aggregate.is_some() {
+    if !order.is_empty() || source.aggregate.is_some() || source.join.is_some() {
         return None;
     }
     let column = |e: &Expr| -> Option<usize> {
@@ -1609,9 +1789,7 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
             )
         }
         // A scan that aggregates: its rows are groups, checked here.
-        p @ Plan::Foreign { .. }
-            if matches!(&p, Plan::Foreign { source, .. } if source.aggregate.is_some()) =>
-        {
+        p @ Plan::Foreign { .. } if matches!(&p, Plan::Foreign { source, .. } if source.aggregate.is_some()) => {
             filtered(p, preds)
         }
         // A foreign table: each conjunct offered to its connector (PLAN.md

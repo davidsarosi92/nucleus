@@ -21367,6 +21367,27 @@ depth, then the table formats, then the rest.
     (3.9×); `count(*), sum` without groups 85 / 443 ms (5.2×).  From
     postgres_fdw's documentation (aggregate pushdown, PostgreSQL 10);
     its code not read.
+  - **Y4b joins** ✅ (2026-12-19): `Connector::joins`, `Request::join`
+    (`Join`: inner or left, the right table's options, key pairs, the
+    right rows' conjuncts for `ON`); `optimizer::foreign_joins` makes a
+    join of two `Foreign` sides of one wrapper and server (projections
+    of columns between, no filter, limit or order left) one scan of both
+    tables' columns, a projection above in the join's order (merged with
+    one over it, so a top-n reaches the scan) and an inner join's other
+    conditions as a filter above.  `Conjunct::moved` shifts the right's
+    conjuncts; `Source::names` qualifies a join's columns by table; a
+    joined scan gives no estimate and records none.  The `postgres`
+    connector writes `FROM l INNER|LEFT JOIN r ON …`, every column
+    qualified (`deparse_as`, `deparse_order_as`); keys of the shared
+    types whose equality is nucleus's (`same_equality`: not floating
+    point — `NaN = NaN` there — nor intervals).  Measured against
+    PostgreSQL 18, a million rows joined to 50 with a condition on the
+    50 (200 000 rows out): 215–230 ms sent, 680–710 ms with both read
+    and hash-joined here (3.1×).  First try: the top-n above a sent join
+    was not sent — two projections stacked (the join's own and the
+    query's), `foreign_top_n` looks through one; merged.  From
+    postgres_fdw's documentation (join pushdown, PostgreSQL 9.6); its
+    code not read.
 - **Y5 — Delta Lake.**  A table's log (`_delta_log`: JSON commits and
   Parquet checkpoints) read to its files at a version, their partition
   values and statistics deciding files before they are opened, deletion

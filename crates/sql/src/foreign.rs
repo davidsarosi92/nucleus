@@ -158,6 +158,19 @@ pub enum Conjunct {
 }
 
 impl Conjunct {
+    /// It over column `column + by` (a joined table's columns after the
+    /// other's).
+    pub fn moved(&self, by: usize) -> Conjunct {
+        let mut c = self.clone();
+        match &mut c {
+            Conjunct::Compare { column, .. }
+            | Conjunct::IsNull { column, .. }
+            | Conjunct::In { column, .. }
+            | Conjunct::Like { column, .. } => *column += by,
+        }
+        c
+    }
+
     /// Its column.
     pub fn column(&self) -> usize {
         match self {
@@ -293,6 +306,10 @@ pub struct Request {
     /// its rows are then the groups' (the conjuncts filter the table's
     /// rows before; the limit counts groups).
     pub aggregate: Option<Aggregation>,
+    /// Another table of the server joined to this one
+    /// ([`Connector::joins`]): the columns, conjuncts and order are then
+    /// the joined rows'.
+    pub join: Option<Join>,
 }
 
 /// An aggregate a connector may compute where the rows are (PLAN.md
@@ -341,6 +358,38 @@ pub struct Aggregation {
     pub group: Vec<usize>,
     /// The aggregates.
     pub aggs: Vec<AggCall>,
+}
+
+/// How two tables are joined ([`Join`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    /// `JOIN`: the pairs that match.
+    Inner,
+    /// `LEFT JOIN`: those, and each left row no right row matches, its
+    /// right columns NULL.
+    Left,
+}
+
+/// A join of two tables of one server sent to it (PLAN.md §M24.5 Y4):
+/// the read's table on the left, this one's on the right, their columns
+/// one after the other (the right's from `left_width`).  The request's
+/// conjuncts are tested on the joined rows (`WHERE`); `right_conjuncts`
+/// choose the right rows before they are joined (`ON`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Join {
+    /// Inner or left.
+    pub kind: JoinKind,
+    /// The right table's own options (its name there).
+    pub right: Options,
+    /// The right table's name here (as `EXPLAIN` shows it).
+    pub right_name: String,
+    /// How many columns the left table has.
+    pub left_width: usize,
+    /// The pairs of columns equal (a left column, a right one; positions
+    /// among the joined columns).
+    pub keys: Vec<(usize, usize)>,
+    /// The right rows' conditions (positions among the joined columns).
+    pub right_conjuncts: Vec<Conjunct>,
 }
 
 impl Aggregation {
@@ -506,6 +555,15 @@ pub trait Connector: Send + Sync {
         aggregation: &Aggregation,
     ) -> bool {
         let _ = (options, columns, aggregation);
+        false
+    }
+
+    /// Whether it joins the table of `options` to another of its server
+    /// as `join` says, where the rows are, with the answer nucleus's
+    /// join would give (`columns`: both tables', the left's first).
+    /// Default: no.
+    fn joins(&self, options: &Options, columns: &[SourceColumn], join: &Join) -> bool {
+        let _ = (options, columns, join);
         false
     }
 
@@ -1530,6 +1588,9 @@ pub struct Source {
     /// Groups and aggregates its connector computes (§M24.5 Y4), and the
     /// columns it then returns (the groups', the aggregates').
     pub aggregate: Option<(Aggregation, Vec<SourceColumn>)>,
+    /// Another table of its server joined to it there (§M24.5 Y4); its
+    /// columns are then both tables'.
+    pub join: Option<Join>,
 }
 
 impl std::fmt::Debug for Source {
@@ -1552,6 +1613,7 @@ impl Source {
             server_options: s.options,
             columns: t.columns.clone(),
             aggregate: None,
+            join: None,
         })
     }
 
@@ -1583,12 +1645,34 @@ impl Source {
             server_options: Vec::new(),
             columns,
             aggregate: None,
+            join: None,
         })
     }
 
-    /// Its column names (the table's).
+    /// Its column names (the table's; a join's by their tables').
     pub fn names(&self) -> Vec<String> {
-        self.columns.iter().map(|c| c.name.clone()).collect()
+        match &self.join {
+            None => self.columns.iter().map(|c| c.name.clone()).collect(),
+            Some(j) => self
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let t = if i < j.left_width {
+                        &self.name
+                    } else {
+                        &j.right_name
+                    };
+                    format!("{t}.{}", c.name)
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether its connector joins the table to another of its server
+    /// as `join` says (no I/O); `columns` both tables'.
+    pub fn joins(&self, columns: &[SourceColumn], join: &Join) -> bool {
+        connector(&self.wrapper).is_ok_and(|c| c.joins(&self.plan_options(), columns, join))
     }
 
     /// The columns a read returns: the table's, or the groups' and the
@@ -1632,6 +1716,9 @@ impl Source {
     /// Roughly how many rows it has: as many as its last whole read
     /// returned, else its connector's guess.
     pub fn estimate(&self) -> Option<f64> {
+        if self.join.is_some() {
+            return None;
+        }
         if let Some(n) = observed()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1672,6 +1759,7 @@ impl Source {
             request.aggregate = Some(a.clone());
             request.columns = None;
         }
+        request.join.clone_from(&self.join);
         let request = &request;
         let rows = c.scan(&cx, &o, &self.columns, request)?;
         let types: Vec<DataType> = self.output().iter().map(|c| c.ty).collect();
@@ -1684,7 +1772,8 @@ impl Source {
             // (Not a read of groups: they are not the table's rows.)
             key: (request.conjuncts.is_empty()
                 && request.limit.is_none()
-                && request.aggregate.is_none())
+                && request.aggregate.is_none()
+                && request.join.is_none())
             .then(|| self.identity()),
             count: 0,
         });

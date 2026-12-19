@@ -1290,6 +1290,24 @@ impl Plan {
                 ..
             } => {
                 let mut s = format!("Foreign Scan on {} using {}", source.name, source.wrapper);
+                if let Some(j) = &source.join {
+                    let names = source.names();
+                    let keys: Vec<String> = j
+                        .keys
+                        .iter()
+                        .map(|&(l, r)| format!("{} = {}", names[l], names[r]))
+                        .chain(j.right_conjuncts.iter().map(|c| c.show(&names)))
+                        .collect();
+                    s.push_str(&format!(
+                        " Join Sent: {} {} ON {}",
+                        match j.kind {
+                            crate::foreign::JoinKind::Inner => "JOIN",
+                            crate::foreign::JoinKind::Left => "LEFT JOIN",
+                        },
+                        j.right_name,
+                        keys.join(" AND ")
+                    ));
+                }
                 if !pushed.is_empty() {
                     let names = source.names();
                     s.push_str(&format!(

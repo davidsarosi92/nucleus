@@ -122,6 +122,7 @@ pub(crate) fn foreign_request(plan: &Plan, ctx: &Ctx) -> crate::foreign::Request
             Vec::new()
         },
         aggregate: None,
+        join: None,
     }
 }
 
