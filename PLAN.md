@@ -329,7 +329,7 @@ are marked ✅.
 | | M25 | Multi-region (changefeeds moved to M16.5) | ✅ G1–G5 (2026-12-19: placement by SQL, leader preferences, closed timestamps, follower reads) |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⏳ A2a–A2f ✅ (2026-12-19: the confidential mode, mock-tested; A2g on the hardware); A1, A3 wait (outside parties) |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
-| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2 (2026-12-16 … 18); D3 registries and D4 Docker Hub coded (2026-12-19: each publishes once its account is set); open: signing (Certum, Apple), the registries' accounts, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
+| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2, 0.3.0 (2026-12-16 … 19); D3 registries and D4 Docker Hub coded (2026-12-19: each publishes once its account is set); open: signing (Certum, Apple), the registries' accounts, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
 | | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ✅ (2026-12-15) study written (D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults), U7 ✅ (docs/upgrading.md, the release notes' upgrade part); from the first release on, its corpus checked by every later build |
 
 ---
@@ -22344,6 +22344,15 @@ module and driver versions work with which server.
   0.2.2 no change of code, released to try the installer's logo and
   the Spaces mirror below in the release workflow — both worked on the
   first run.  What each changed: `CHANGELOG.md`.
+
+  *0.3.0 (2026-12-19):* §M24.5, §M25 and §M26 A2, the install scripts
+  at the mirror's top (`download.nucleusdb.org/install.sh`,
+  `install.ps1`), and D3/D4 coded.  `compat.py release` stopped the
+  first tag: the 22 modules whose only change was their requirement on
+  nucleus's crates (^0.2.0 → ^0.3.0) were still 0.1.1 — raised to
+  0.1.2 (04fb271f), since a module that needs server 0.3 is not the one
+  that needed 0.2.  Lesson: run it before the release commit's
+  precheck, not only before the tag.
 
   *apt and dnf repositories (2026-12-16):* `scripts/package-repos.sh`,
   on GitHub Pages of a repository of their own
