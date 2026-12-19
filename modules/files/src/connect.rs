@@ -31,6 +31,7 @@ use nucleus_sql::ext::{DataType, Error, Result, Row, Sel, Value, Vector, VectorB
 
 use crate::ByteSource;
 
+mod hf;
 mod http_json;
 mod listed;
 
@@ -96,6 +97,18 @@ impl Access {
     /// a `*` or `?` in any part of its path, `**` any run of directories
     /// (none among them) — in name order.
     fn expand(&self, location: &str) -> Result<Vec<String>> {
+        if let Some(h) = hf::Hf::parse(location) {
+            let names = hf::expand(self, location, &h?)?;
+            for n in &names {
+                self.policy.check(&location_of(n))?;
+            }
+            if names.is_empty() {
+                return Err(Error::undefined_object(format!(
+                    "no file matches {location}"
+                )));
+            }
+            return Ok(names);
+        }
         // Where the path starts: after a URL's host or bucket.
         let start = match location.find("://") {
             Some(i) if location.starts_with("file://") => i + 3,
@@ -200,6 +213,13 @@ impl Access {
     /// The bytes of `location`.
     fn open(&self, location: &str) -> Result<Arc<dyn ByteSource>> {
         self.policy.check(&location_of(location))?;
+        if let Some(h) = hf::Hf::parse(location) {
+            let h = h?;
+            return Ok(Arc::new(HttpSource::open(
+                self.clone(),
+                &h.url(self, &h.path),
+            )?));
+        }
         if location.starts_with("s3://") {
             let s3 = self.s3(location)?;
             let (_, key) = split_s3(location);
@@ -368,6 +388,10 @@ impl ByteSource for S3Source {
         Ok(self.len)
     }
 
+    fn version(&self) -> Option<String> {
+        (!self.etag.is_empty()).then(|| format!("{}:{}", self.len, self.etag))
+    }
+
     fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
         let len = len.min(self.len.saturating_sub(offset) as usize);
         if len == 0 {
@@ -458,6 +482,10 @@ fn http<T>(
 impl ByteSource for HttpSource {
     fn len(&self) -> std::io::Result<u64> {
         Ok(self.len)
+    }
+
+    fn version(&self) -> Option<String> {
+        self.etag.as_ref().map(|e| format!("{}:{e}", self.len))
     }
 
     fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
@@ -717,6 +745,114 @@ impl Dialect {
             skip: o.number("skip", 0..=1_000_000)?.unwrap_or(0),
         })
     }
+}
+
+/// How much of a CSV file its dialect is guessed from.
+const SNIFF_BYTES: usize = 64 * 1024;
+
+/// The delimiters a file without one named is tried with.
+const SNIFF_DELIMITERS: [u8; 4] = *b",\t;|";
+
+/// The dialect of the CSV file `file`: `o`'s, its delimiter and header
+/// guessed from its first 64 KiB where `o` names none (§M24.5 Y2).  The
+/// delimiter: of `,` tab `;` `|`, the one that splits the most of the
+/// first records into the same number of fields, more than one (`,`
+/// when none does); `.tsv` files tab.  The header: there unless a
+/// column's later values are all of a type (a number, a date, …) that
+/// its first value is not.
+fn dialect(access: &Access, o: &Options, file: &str) -> Result<Dialect> {
+    let mut d = Dialect::of(o)?;
+    let delimiter = o.get("delimiter").is_none();
+    let header = o.get("header").is_none();
+    if delimiter && file.to_ascii_lowercase().contains(".tsv") {
+        d.delimiter = b'\t';
+        if !header {
+            return Ok(d);
+        }
+    } else if !delimiter && !header {
+        return Ok(d);
+    }
+    let mut sample = Vec::with_capacity(SNIFF_BYTES);
+    reader(access, file)?
+        .take(SNIFF_BYTES as u64)
+        .read_to_end(&mut sample)
+        .map_err(|e| io(file, e))?;
+    // Whole lines only (a sample cut in a line would read it short).
+    if sample.len() == SNIFF_BYTES
+        && let Some(end) = sample.iter().rposition(|&b| b == b'\n')
+    {
+        sample.truncate(end + 1);
+    }
+    let base = d.clone();
+    let records = |delimiter: u8| -> Vec<Record> {
+        let mut t = base.clone();
+        t.delimiter = delimiter;
+        let mut r = Records::new(Box::new(std::io::Cursor::new(sample.clone())), t);
+        let mut out = Vec::new();
+        for _ in 0..base.skip {
+            if !matches!(r.next_record(), Ok(Some(_))) {
+                return out;
+            }
+        }
+        while out.len() < 50 {
+            match r.next_record() {
+                Ok(Some(rec)) => out.push(rec),
+                _ => break,
+            }
+        }
+        out
+    };
+    if delimiter && !file.to_ascii_lowercase().contains(".tsv") {
+        // (records of the commonest width, that width), the best kept.
+        let mut best = (0usize, 1usize, d.delimiter);
+        for c in SNIFF_DELIMITERS {
+            let recs = records(c);
+            let mut widths: Vec<usize> = recs.iter().map(Vec::len).collect();
+            widths.sort_unstable();
+            let mut mode = (0usize, 1usize);
+            let mut i = 0;
+            while i < widths.len() {
+                let j = widths[i..].iter().take_while(|&&w| w == widths[i]).count();
+                if j > mode.0 || (j == mode.0 && widths[i] > mode.1) {
+                    mode = (j, widths[i]);
+                }
+                i += j;
+            }
+            if mode.1 > 1 && (mode.0, mode.1) > (best.0, best.1) {
+                best = (mode.0, mode.1, c);
+            }
+        }
+        d.delimiter = best.2;
+    }
+    if header {
+        let recs = records(d.delimiter);
+        d.header = match recs.split_first() {
+            None => true,
+            Some((_, [])) => true,
+            Some((first, rest)) => {
+                let mut typed_column = false;
+                let mut first_fits = true;
+                for (i, (v, quoted)) in first.iter().enumerate() {
+                    let texts: Vec<&str> = rest
+                        .iter()
+                        .filter_map(|r| r.get(i))
+                        .filter(|(t, q)| *q || *t != d.null)
+                        .map(|(t, _)| t.as_str())
+                        .collect();
+                    let ty = infer(&texts);
+                    if ty == DataType::Text || texts.is_empty() {
+                        continue;
+                    }
+                    typed_column = true;
+                    if *quoted || typed(v, ty, "", 0).is_err() || v.is_empty() {
+                        first_fits = false;
+                    }
+                }
+                !typed_column || !first_fits
+            }
+        };
+    }
+    Ok(d)
 }
 
 /// A record's fields: the text, and whether it was quoted (a quoted
@@ -1233,12 +1369,8 @@ impl Connector for Csv {
 
     fn columns(&self, cx: &Context, o: &Options) -> Result<Vec<SourceColumn>> {
         let access = Access::new(cx, o);
-        let mut d = Dialect::of(o)?;
-        let l = location(o)?;
-        if o.get("delimiter").is_none() && l.to_ascii_lowercase().contains(".tsv") {
-            d.delimiter = b'\t';
-        }
-        let first = access.expand(l)?.remove(0);
+        let first = access.expand(location(o)?)?.remove(0);
+        let d = dialect(&access, o, &first)?;
         csv_columns(&access, &first, &d)
     }
 
@@ -1256,11 +1388,7 @@ impl Connector for Csv {
         req: &Request,
     ) -> Result<Option<Vec<Part>>> {
         let access = Access::new(cx, o);
-        let mut d = Dialect::of(o)?;
         let l = location(o)?.to_string();
-        if o.get("delimiter").is_none() && l.to_ascii_lowercase().contains(".tsv") {
-            d.delimiter = b'\t';
-        }
         let wanted: Arc<[bool]> = (0..cols.len())
             .map(|i| req.reads(i) || req.conjuncts.iter().any(|c| c.column() == i))
             .collect();
@@ -1280,6 +1408,7 @@ impl Connector for Csv {
         };
         let mut parts: Vec<Part> = Vec::new();
         for file in access.expand(&l)? {
+            let d = dialect(&access, o, &file)?;
             let part = |range, end, map: Option<Arc<[Option<usize>]>>| CsvPart {
                 access: access.clone(),
                 file: file.as_str().into(),
@@ -1336,12 +1465,10 @@ impl Connector for Csv {
         req: &Request,
     ) -> Result<Rows> {
         let access = Access::new(cx, o);
-        let mut d = Dialect::of(o)?;
         let l = location(o)?.to_string();
-        if o.get("delimiter").is_none() && l.to_ascii_lowercase().contains(".tsv") {
-            d.delimiter = b'\t';
-        }
         let files = access.expand(&l)?;
+        let null = Dialect::of(o)?.null;
+        let o = o.clone();
         let cols = cols.to_vec();
         let wanted: Vec<bool> = (0..cols.len())
             .map(|i| req.reads(i) || req.conjuncts.iter().any(|c| c.column() == i))
@@ -1357,6 +1484,7 @@ impl Connector for Csv {
                 if current.is_none() {
                     let file = files.next()?;
                     let opened = (|| -> Result<_> {
+                        let d = dialect(&access, &o, &file)?;
                         let mut r = Records::new(reader(&access, &file)?, d.clone());
                         for _ in 0..d.skip {
                             r.next_record()?;
@@ -1389,7 +1517,7 @@ impl Connector for Csv {
                     }
                     let v = match map[i].and_then(|j| rec.get(j)) {
                         None => Value::Null,
-                        Some((t, false)) if *t == d.null => Value::Null,
+                        Some((t, false)) if *t == null => Value::Null,
                         Some((t, _)) => match typed(t, c.ty, &c.name, line) {
                             Ok(v) => v,
                             Err(e) => {
@@ -1953,7 +2081,7 @@ impl Connector for Parquet {
     fn columns(&self, cx: &Context, o: &Options) -> Result<Vec<SourceColumn>> {
         let access = Access::new(cx, o);
         let first = access.expand(location(o)?)?.remove(0);
-        let f = crate::parquet::ParquetFile::open(access.open(&first)?).map_err(bad)?;
+        let f = crate::parquet::ParquetFile::open_at(access.open(&first)?, &first).map_err(bad)?;
         Ok(f.columns()
             .iter()
             .map(|c| SourceColumn {
@@ -1987,8 +2115,9 @@ impl Connector for Parquet {
         let cols: Arc<[SourceColumn]> = cols.into();
         let mut parts: Vec<Part> = Vec::new();
         for name in files {
-            let file =
-                Arc::new(crate::parquet::ParquetFile::open(access.open(&name)?).map_err(bad)?);
+            let file = Arc::new(
+                crate::parquet::ParquetFile::open_at(access.open(&name)?, &name).map_err(bad)?,
+            );
             let map: Arc<[Option<usize>]> = cols
                 .iter()
                 .map(|c| file.columns().iter().position(|p| p.name == c.name))
@@ -2048,8 +2177,8 @@ impl Connector for Parquet {
                 if file.is_none() {
                     let name = files.next()?;
                     let opened = (|| -> Result<_> {
-                        let f =
-                            crate::parquet::ParquetFile::open(access.open(&name)?).map_err(bad)?;
+                        let f = crate::parquet::ParquetFile::open_at(access.open(&name)?, &name)
+                            .map_err(bad)?;
                         let map = cols
                             .iter()
                             .map(|c| f.columns().iter().position(|p| p.name == c.name))

@@ -16,6 +16,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
   keys as columns, a condition on a key leaving its other files unread;
   `filename_column` adds each row's file.  Fixed: a pattern under an S3
   prefix (`s3://bucket/dir/*.csv`) listed the bucket's top instead.
+- `hf://` reads files of the Hugging Face Hub (datasets, spaces, models;
+  a revision after `@`), a pattern listing the repository's tree.
+- A CSV file's delimiter (`,`, tab, `;`, `|`) and header are guessed
+  from its start where the options name none.
+- A Parquet file's footer is kept while the file is unchanged: a
+  statement over the same files reads each footer once (over S3, a third
+  fewer requests).
 
 - The install scripts at `https://download.nucleusdb.org/install.sh`
   and `/install.ps1` (the newest release's); they download from the

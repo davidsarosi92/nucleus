@@ -11584,7 +11584,32 @@ among them), reads every file it matches in name order (a directory
 tree walked — a directory a link names not entered by `**` —, an S3
 prefix listed; a million entries at most), with the first file's
 columns, others' by name.  `.gz` (read whole, up to 1 GiB) and `.zst`
-(streamed) are decompressed.
+(streamed) are decompressed.  `hf://` names a file of the Hugging Face
+Hub (§M24.5 Y2; `connect/hf.rs`) as the Hub's own libraries do —
+`hf://datasets/owner/name[@revision]/path` (a branch, a tag, a commit;
+`refs%2Fconvert%2Fparquet` for the Hub's Parquet copies), `hf://spaces/…`,
+a model's `hf://owner/name/…` — read from its `resolve` address as any
+URL; a pattern lists the repository's tree through the Hub's API (every
+page).  A user mapping's secret is sent as the token; `endpoint` (else
+`HF_ENDPOINT`) names a mirror.  For a reader who is not an
+administrator, `external_urls` lists the `hf://` prefix and the hosts
+the Hub redirects files to.  `SELECT count(*) FROM
+'hf://datasets/stanfordnlp/imdb/plain_text/test-*.parquet'`.
+
+*A CSV file's dialect* (Y2): where the options name no `delimiter`,
+the first 64 KiB of each file decide it — of `,`, tab, `;` and `|`, the
+one splitting the most of the first 50 records into the same number of
+fields, more than one (`,` when none does; tab for `.tsv`); where they
+name no `header`, the file has one unless every column whose later
+values are all of a type other than text (a number, a date, …) has a
+first value of that type too (then the columns are `column1`, …).
+
+*Parquet footers kept* (Y2): a file's footer, read and checked, is kept
+(256 at most, the least recently used going) by its location and its
+version — a local file's length and time of change, an object's ETag —
+so a statement reads it once while the file is the same, not once a
+statement: over S3, 50 files of a pattern read with 154 requests the
+first time, 103 after.
 
 *The paths' columns* (§M24.5 Y1; `connect/listed.rs`, over `csv`,
 `ndjson`, `json` and `parquet`).  When every file a pattern matches has

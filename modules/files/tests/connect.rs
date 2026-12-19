@@ -1275,3 +1275,214 @@ fn parquet_partitions_read_as_columns() {
         &format!("SELECT count(*) FROM '{p}' WHERE region = 'eu'"),
     );
 }
+
+// ---------------------------------------------------------------------
+// A CSV file's dialect guessed (§M24.5 Y2)
+// ---------------------------------------------------------------------
+
+#[test]
+fn csv_delimiters_and_headers_are_guessed() {
+    let mut s = session();
+    let d = Dir::new("sniff");
+    // Semicolons (as spreadsheets in many locales write), pipes, tabs.
+    let semi = d.file(
+        "semi.csv",
+        b"id;name;price\n1;apple;1,5\n2;\"pear; green\";2\n",
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT id, name, price FROM '{semi}' ORDER BY id")
+        ),
+        vec![vec!["1", "apple", "1,5"], vec!["2", "pear; green", "2"]]
+    );
+    let pipe = d.file("pipe.txt.csv", b"a|b\n1|x\n2|y\n");
+    assert_eq!(one(&mut s, &format!("SELECT sum(a) FROM '{pipe}'")), "3");
+    let tab = d.file("tab.csv", b"a\tb\n1\tx, y\n");
+    assert_eq!(one(&mut s, &format!("SELECT b FROM '{tab}'")), "x, y");
+    // No header: the first line's values are of the columns' types.
+    let bare = d.file("bare.csv", b"1,apple,2026-01-01\n2,pear,2026-01-02\n");
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT column1 + 1, column2, column3 + 1 FROM '{bare}' ORDER BY 1")
+        ),
+        vec![
+            vec!["2", "apple", "2026-01-02"],
+            vec!["3", "pear", "2026-01-03"]
+        ]
+    );
+    // A header of names over numbers; text only: a header.
+    let named = d.file("named.csv", b"x,y\n1,2\n");
+    assert_eq!(one(&mut s, &format!("SELECT x + y FROM '{named}'")), "3");
+    let words = d.file("words.csv", b"a,b\nc,d\n");
+    assert_eq!(one(&mut s, &format!("SELECT b FROM '{words}'")), "d");
+    // What the options say is kept.
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT count(*) FROM read_csv('{bare}', header => 'true')")
+        ),
+        "1"
+    );
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT column1 FROM read_csv('{semi}', delimiter => ',', header => 'false') LIMIT 1"
+            )
+        ),
+        "id;name;price"
+    );
+}
+
+#[test]
+fn a_parquet_footer_kept_is_one_of_the_file_as_it_is() {
+    let mut s = session();
+    let d = Dir::new("footer");
+    let a = std::fs::read(fixture("parquet-testing/alltypes_plain.parquet")).unwrap();
+    let b = std::fs::read(fixture("generated/types_v1_snappy.parquet")).unwrap();
+    let f = d.file("t.parquet", &a);
+    let q = format!("SELECT count(*) FROM '{f}'");
+    assert_eq!(one(&mut s, &q), "8");
+    // Kept: the same answer, the footer not read again.
+    assert_eq!(one(&mut s, &q), "8");
+    // Another file at the same place: its own footer.
+    std::fs::write(&f, &b).unwrap();
+    let n = one(&mut s, &q);
+    assert_ne!(n, "8");
+    std::fs::write(&f, &a).unwrap();
+    assert_eq!(one(&mut s, &q), "8");
+}
+
+// ---------------------------------------------------------------------
+// hf://: the Hugging Face Hub (§M24.5 Y2)
+// ---------------------------------------------------------------------
+
+/// A Hub on 127.0.0.1 with `files` (path → bytes) in the dataset
+/// `o/n` at the revision `main`: its tree (one entry a page, by a `Link`
+/// header's cursor, as the Hub pages) and each file's `resolve`
+/// address (ranges, HEAD).  What it was asked is kept.
+fn hub(files: Vec<(&'static str, Vec<u8>)>) -> (u16, Asked) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let asked: Asked = Arc::default();
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for _ in 0..400 {
+            let Ok((mut c, _)) = l.accept() else { return };
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&req).to_string();
+            let target = text.split(' ').nth(1).unwrap_or("").to_string();
+            log.lock().unwrap().push((target.clone(), Vec::new()));
+            let head = text.starts_with("HEAD");
+            let (status, extra, body): (&str, String, Vec<u8>) = if let Some(q) =
+                target.strip_prefix("/api/datasets/o/n/tree/main/data?recursive=true")
+            {
+                let at: usize = q.strip_prefix("&cursor=").map_or(0, |c| c.parse().unwrap());
+                let item = |p: &str| format!(r#"{{"type":"file","path":"{p}","size":1}}"#);
+                let mut page = vec![r#"{"type":"directory","path":"data/sub"}"#.to_string()];
+                page.extend(files.get(at).map(|(p, _)| item(p)));
+                let link = if at + 1 < files.len() {
+                    format!(
+                        "Link: </api/datasets/o/n/tree/main/data?recursive=true&cursor={}>; rel=\"next\"\r\n",
+                        at + 1
+                    )
+                } else {
+                    String::new()
+                };
+                ("200 OK", link, format!("[{}]", page.join(",")).into_bytes())
+            } else if let Some(p) = target.strip_prefix("/datasets/o/n/resolve/main/") {
+                match files.iter().find(|(f, _)| *f == p) {
+                    None => ("404 Not Found", String::new(), Vec::new()),
+                    Some((_, b)) => {
+                        let range = text.lines().find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(str::to_string)
+                        });
+                        match range {
+                            Some(r) => {
+                                let (a, z) = r.trim().split_once('-').unwrap();
+                                let a: usize = a.parse().unwrap();
+                                let z = z.parse::<usize>().unwrap().min(b.len() - 1);
+                                (
+                                    "206 Partial Content",
+                                    format!("Content-Range: bytes {a}-{z}/{}\r\n", b.len()),
+                                    b[a..=z].to_vec(),
+                                )
+                            }
+                            None => ("200 OK", String::new(), b.clone()),
+                        }
+                    }
+                }
+            } else {
+                ("404 Not Found", String::new(), Vec::new())
+            };
+            let mut out = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"e1\"\r\nAccept-Ranges: bytes\r\n{extra}Connection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            if !head {
+                out.extend_from_slice(&body);
+            }
+            let _ = c.write_all(&out);
+        }
+    });
+    (port, asked)
+}
+
+#[test]
+fn files_of_the_hugging_face_hub() {
+    let mut s = session();
+    let parquet = std::fs::read(fixture("parquet-testing/alltypes_plain.parquet")).unwrap();
+    let (port, asked) = hub(vec![
+        ("data/train-0.parquet", parquet.clone()),
+        ("data/train-1.parquet", parquet),
+        ("data/notes.csv", b"a,b\n1,x\n2,y\n".to_vec()),
+    ]);
+    let at = format!("endpoint => 'http://127.0.0.1:{port}'");
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT b FROM read_csv('hf://datasets/o/n/data/notes.csv', {at}) WHERE a = 2"
+            )
+        ),
+        "y"
+    );
+    // A pattern: the tree listed, every page of it.
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM read_parquet('hf://datasets/o/n/data/*.parquet', {at}) WHERE id > 3"
+            )
+        ),
+        "8"
+    );
+    assert!(
+        targets(&asked).iter().any(|t| t.contains("cursor=2")),
+        "{:?}",
+        targets(&asked)
+    );
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_csv('hf://datasets/o/n/data/missing.csv', {at})"
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "42704", "{e}");
+    let e = s
+        .execute("SELECT * FROM 'hf://datasets/o/data.csv'")
+        .unwrap_err();
+    assert_eq!(e.code, "22023", "{e}");
+}

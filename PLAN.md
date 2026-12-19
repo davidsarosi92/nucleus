@@ -325,7 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
-| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1 (2026-12-19) |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1, Y2 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21312,7 +21312,23 @@ depth, then the table formats, then the rest.
 - **Y2 — files: what is read once.**  A cache of Parquet footers and
   their statistics (by location and its version — size and mtime, an
   ETag), CSV dialect sniffing (delimiter, quote, header), `hf://`
-  (Hugging Face datasets, by their HTTPS paths).
+  (Hugging Face datasets, by their HTTPS paths).  ✅ (2026-12-19)
+  `Footer` split from `ParquetFile` and kept by location and
+  `ByteSource::version` (a file's length and mtime, an ETag; 256, least
+  recently used out) — measured over moto's S3, 50 files of a pattern:
+  154 requests the first statement, 103 each after (the footers' GETs
+  gone; the HEADs stay, they give the version).  `dialect` guesses a
+  CSV's delimiter (`,` tab `;` `|`: the most first records of one
+  width, above one) and header (none when every typed column's first
+  value is of its type) from 64 KiB, per file; an option named wins.
+  `connect/hf.rs`: `hf://` locations (`datasets/`, `spaces/`, models;
+  `@revision`, a `/` in it as `%2F`), files from `resolve`, patterns by
+  the tree API (`?recursive=true`, paged by `Link`), the `endpoint`
+  option or `HF_ENDPOINT` for a mirror; tested against a Hub of the
+  test's own and once against the real one (`stanfordnlp/imdb`'s test
+  split: 25,000 rows, 5 s).  Found: `hf://datasets/o/x.csv` (no file)
+  read as the repository `o/x.csv` and went to the Hub — refused now,
+  before any request.
 - **Y3 — what was read, and with whose secret.**  The audit log naming
   the sources a statement read; secrets scoped by a URL prefix (the
   longest wins) beside a mapping's own.

@@ -124,12 +124,42 @@ pub struct PageStats {
 /// A Parquet file opened: its footer read.
 pub struct ParquetFile {
     source: Arc<dyn ByteSource>,
+    footer: Arc<Footer>,
+}
+
+/// A file's footer, read and checked: what [`ParquetFile`] reads by,
+/// shared by the opens of a file that has not changed ([`footers`]).
+pub struct Footer {
     len: u64,
     meta: FileMeta,
     schema: Schema,
     columns: Vec<Column>,
     shapes: Vec<Shape>,
     row_groups: Vec<RowGroupInfo>,
+}
+
+impl std::ops::Deref for ParquetFile {
+    type Target = Footer;
+
+    fn deref(&self) -> &Footer {
+        &self.footer
+    }
+}
+
+/// The footers kept: a clock of uses, and by key the last use and the
+/// footer.
+type Footers = (u64, std::collections::HashMap<String, (u64, Arc<Footer>)>);
+
+/// The most footers kept.
+const FOOTERS_KEPT: usize = 256;
+
+/// Footers read, by a file's location and version (§M24.5 Y2): a
+/// statement over the same files reads and parses each footer once, not
+/// once a statement — the read a round trip for a file over HTTP or S3.
+/// The least recently used goes when full.
+fn footers() -> &'static std::sync::Mutex<Footers> {
+    static F: std::sync::OnceLock<std::sync::Mutex<Footers>> = std::sync::OnceLock::new();
+    F.get_or_init(Default::default)
 }
 
 impl std::fmt::Debug for ParquetFile {
@@ -168,6 +198,59 @@ enum Probe {
 impl ParquetFile {
     /// Opens a Parquet file: reads and checks its footer.
     pub fn open(source: Arc<dyn ByteSource>) -> Result<ParquetFile> {
+        let footer = Arc::new(Footer::parse(&*source)?);
+        Ok(ParquetFile { source, footer })
+    }
+
+    /// Opens the Parquet file at `location`: its footer kept from an
+    /// earlier open while the source's version ([`ByteSource::version`])
+    /// is the same, else read (and kept).  A source without a version is
+    /// read each time.
+    pub fn open_at(source: Arc<dyn ByteSource>, location: &str) -> Result<ParquetFile> {
+        let Some(version) = source.version() else {
+            return ParquetFile::open(source);
+        };
+        let key = format!("{location}\0{version}");
+        let lock = || footers().lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut g = lock();
+            g.0 += 1;
+            let tick = g.0;
+            if let Some((used, f)) = g.1.get_mut(&key) {
+                *used = tick;
+                let footer = f.clone();
+                return Ok(ParquetFile { source, footer });
+            }
+        }
+        let footer = Arc::new(Footer::parse(&*source)?);
+        let mut g = lock();
+        if g.1.len() >= FOOTERS_KEPT {
+            // The file's older versions, then the least recently used.
+            let stale: Vec<String> =
+                g.1.keys()
+                    .filter(|k| k.split('\0').next() == Some(location))
+                    .cloned()
+                    .collect();
+            for k in stale {
+                g.1.remove(&k);
+            }
+            if g.1.len() >= FOOTERS_KEPT
+                && let Some(oldest) =
+                    g.1.iter()
+                        .min_by_key(|(_, (u, _))| *u)
+                        .map(|(k, _)| k.clone())
+            {
+                g.1.remove(&oldest);
+            }
+        }
+        let tick = g.0;
+        g.1.insert(key, (tick, footer.clone()));
+        Ok(ParquetFile { source, footer })
+    }
+}
+
+impl Footer {
+    fn parse(source: &dyn ByteSource) -> Result<Footer> {
         let len = source.len()?;
         if len < 12 {
             return Err(corrupt("too short for a Parquet file"));
@@ -223,8 +306,7 @@ impl ParquetFile {
             });
             shapes.push(shape);
         }
-        let mut f = ParquetFile {
-            source,
+        let mut f = Footer {
             len,
             meta,
             schema,
@@ -236,6 +318,51 @@ impl ParquetFile {
             .map(|g| f.row_group_info(g))
             .collect::<Result<_>>()?;
         Ok(f)
+    }
+
+    fn row_group_info(&self, rg: usize) -> Result<RowGroupInfo> {
+        let g = &self.meta.row_groups[rg];
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for c in 0..self.columns.len() {
+            let node = &self.schema.nodes[self.schema.top[c]];
+            let mut st = ColumnStats::default();
+            for l in node.first_leaf..node.end_leaf {
+                let ch = &g.columns[l];
+                if let Some(m) = &ch.meta {
+                    st.compressed_size += u64::try_from(m.total_compressed_size).unwrap_or(0);
+                    st.has_bloom_filter |= m.bloom_filter_offset.is_some();
+                }
+                st.has_page_index |= ch.offset_index_offset.is_some();
+            }
+            if let Some(l) = self.scalar_leaf(c) {
+                let leaf = &self.schema.leaves[l];
+                if let Some(s) = g.columns[l]
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.statistics.as_ref())
+                {
+                    st.null_count = s.null_count.and_then(|v| u64::try_from(v).ok());
+                    st.distinct_count = s.distinct_count.and_then(|v| u64::try_from(v).ok());
+                    let (min, max) = self.bounds(
+                        l,
+                        s.min_value.as_deref(),
+                        s.max_value.as_deref(),
+                        s.min.as_deref(),
+                        s.max.as_deref(),
+                    );
+                    st.min = min;
+                    st.max = max;
+                    st.may_contain_nan = is_float(leaf) && s.nan_count != Some(0);
+                } else {
+                    st.may_contain_nan = is_float(leaf);
+                }
+            }
+            columns.push(st);
+        }
+        Ok(RowGroupInfo {
+            num_rows: to_u64(g.num_rows, "row count")?,
+            columns,
+        })
     }
 
     /// The top-level columns.
@@ -289,51 +416,6 @@ impl ParquetFile {
             return None;
         }
         self.schema.nodes[self.schema.top[column]].leaf
-    }
-
-    fn row_group_info(&self, rg: usize) -> Result<RowGroupInfo> {
-        let g = &self.meta.row_groups[rg];
-        let mut columns = Vec::with_capacity(self.columns.len());
-        for c in 0..self.columns.len() {
-            let node = &self.schema.nodes[self.schema.top[c]];
-            let mut st = ColumnStats::default();
-            for l in node.first_leaf..node.end_leaf {
-                let ch = &g.columns[l];
-                if let Some(m) = &ch.meta {
-                    st.compressed_size += u64::try_from(m.total_compressed_size).unwrap_or(0);
-                    st.has_bloom_filter |= m.bloom_filter_offset.is_some();
-                }
-                st.has_page_index |= ch.offset_index_offset.is_some();
-            }
-            if let Some(l) = self.scalar_leaf(c) {
-                let leaf = &self.schema.leaves[l];
-                if let Some(s) = g.columns[l]
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.statistics.as_ref())
-                {
-                    st.null_count = s.null_count.and_then(|v| u64::try_from(v).ok());
-                    st.distinct_count = s.distinct_count.and_then(|v| u64::try_from(v).ok());
-                    let (min, max) = self.bounds(
-                        l,
-                        s.min_value.as_deref(),
-                        s.max_value.as_deref(),
-                        s.min.as_deref(),
-                        s.max.as_deref(),
-                    );
-                    st.min = min;
-                    st.max = max;
-                    st.may_contain_nan = is_float(leaf) && s.nan_count != Some(0);
-                } else {
-                    st.may_contain_nan = is_float(leaf);
-                }
-            }
-            columns.push(st);
-        }
-        Ok(RowGroupInfo {
-            num_rows: to_u64(g.num_rows, "row count")?,
-            columns,
-        })
     }
 
     /// The sort order `min_value` / `max_value` (and the page index)
@@ -395,7 +477,9 @@ impl ParquetFile {
         };
         (conv(min), conv(max))
     }
+}
 
+impl ParquetFile {
     /// The bytes of a column chunk's pages (`range`: only these, with
     /// the dictionary before them).
     fn read_chunk(

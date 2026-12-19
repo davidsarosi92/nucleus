@@ -42,11 +42,22 @@ pub trait ByteSource: Send + Sync {
 
     /// `len` bytes from `offset`.
     fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>>;
+
+    /// What changes when the bytes do — a local file's length and time
+    /// of change, an object's ETag — so what was read of them may be
+    /// kept; `None`: nothing to tell (nothing is kept).
+    fn version(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<T: ByteSource + ?Sized> ByteSource for Arc<T> {
     fn len(&self) -> std::io::Result<u64> {
         (**self).len()
+    }
+
+    fn version(&self) -> Option<String> {
+        (**self).version()
     }
 
     fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
@@ -82,6 +93,16 @@ impl FileSource {
 impl ByteSource for FileSource {
     fn len(&self) -> std::io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    fn version(&self) -> Option<String> {
+        let m = self.file.metadata().ok()?;
+        let t = m
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(format!("{}:{}", m.len(), t.as_nanos()))
     }
 
     #[cfg(unix)]
