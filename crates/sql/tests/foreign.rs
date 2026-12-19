@@ -78,7 +78,8 @@ impl Connector for Memory {
         match c {
             Conjunct::Compare { op: Op::Eq, .. }
             | Conjunct::In { .. }
-            | Conjunct::IsNull { .. } => Support::Exact,
+            | Conjunct::IsNull { .. }
+            | Conjunct::Bloom { .. } => Support::Exact,
             Conjunct::Compare { .. } => Support::Inexact,
             Conjunct::Like { .. } => Support::No,
         }
@@ -104,6 +105,9 @@ impl Connector for Memory {
             req.clone(),
             cx.secret().map(|s| s.expose().to_string()),
         ));
+        if let Some(ms) = o.get("delay_ms") {
+            std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
+        }
         let declared = columns_of(o)?;
         let mut out: Vec<Row> = Vec::new();
         for line in o
@@ -137,7 +141,8 @@ impl Connector for Memory {
             let all = req.conjuncts.iter().all(|c| match c {
                 Conjunct::Compare { op: Op::Eq, .. }
                 | Conjunct::In { .. }
-                | Conjunct::IsNull { .. } => matches(c, &typed),
+                | Conjunct::IsNull { .. }
+                | Conjunct::Bloom { .. } => matches(c, &typed),
                 _ => true,
             });
             if all {
@@ -731,6 +736,136 @@ fn attached_schemas_are_read_by_name() {
 }
 
 #[test]
+fn many_keys_go_as_a_bloom_filter_and_reads_are_timed() {
+    let mut s = session();
+    // 6000 remote rows; 3000 local keys, every other one of them there.
+    let remote: Vec<String> = (1..=6000).map(|i| format!("{i},n{i}")).collect();
+    s.execute(&format!(
+        "CREATE SERVER slow FOREIGN DATA WRAPPER memory OPTIONS (columns 'id int, name text', rows '{}', delay_ms '20')",
+        remote.join(";")
+    ))
+    .unwrap();
+    s.execute("CREATE FOREIGN TABLE far (id int, name text) SERVER slow")
+        .unwrap();
+    s.execute("CREATE TABLE near (k int)").unwrap();
+    s.execute("INSERT INTO near SELECT g * 4 FROM generate_series(1, 3000) g")
+        .unwrap();
+    seen().lock().unwrap().clear();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*), sum(f.id) FROM near n JOIN far f ON f.id = n.k"
+        ),
+        vec![vec!["1500", "4503000"]]
+    );
+    // Sent: the keys' range and a filter of the 3000 (not an IN of them).
+    // (Other tests read at the same time: this one's read by its keys.)
+    let sent = seen().lock().unwrap().clone();
+    let (filter, req) = sent
+        .iter()
+        .find_map(|(_, r, _)| {
+            r.conjuncts.iter().find_map(|c| match c {
+                Conjunct::Bloom { filter, .. } if filter.keys() == 3000 => {
+                    Some((filter.clone(), r.clone()))
+                }
+                _ => None,
+            })
+        })
+        .expect("a read sent a filter of the 3000 keys");
+    assert_eq!(filter.keys(), 3000);
+    assert!(filter.bytes().len() <= 3000 * 2, "{}", filter.bytes().len());
+    assert!(
+        req.conjuncts
+            .iter()
+            .any(|c| matches!(c, Conjunct::Compare { op: Op::Ge, .. }))
+    );
+    // Every key passes; few others (about 0.5 %).
+    for k in 1..=3000 {
+        assert!(filter.may_contain(&Value::Int(k * 4)));
+    }
+    let others = (1..=20_000)
+        .filter(|i| i % 4 != 0 && filter.may_contain(&Value::Int(*i)))
+        .count();
+    assert!(others < 300, "{others} of 15000 others pass");
+    // Another type's value is cast before it is tested.
+    assert!(filter.may_contain(&Value::Text("8".into())));
+    // A few keys go as IN still.
+    s.execute("CREATE TABLE few (k int)").unwrap();
+    s.execute("INSERT INTO few VALUES (2), (3), (5)").unwrap();
+    seen().lock().unwrap().clear();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM few JOIN far f ON f.id = few.k"
+        ),
+        vec![vec!["3"]]
+    );
+    let sent = seen().lock().unwrap().clone();
+    let few = sent
+        .iter()
+        .find(|(_, r, _)| {
+            r.conjuncts
+                .iter()
+                .any(|c| matches!(c, Conjunct::In { values, .. } if values.len() == 3))
+        })
+        .expect("the three keys sent as IN");
+    assert!(
+        few.1
+            .conjuncts
+            .iter()
+            .all(|c| !matches!(c, Conjunct::Bloom { .. })),
+        "{:?}",
+        few.1.conjuncts
+    );
+    // Its reads were timed: until the first row the delay at least.
+    let costs = rows(
+        &mut s,
+        "SELECT reads, startup_ms >= 20, row_us IS NOT NULL FROM nc_catalog.foreign_costs WHERE source = 'server slow'",
+    );
+    assert_eq!(costs.len(), 1, "{costs:?}");
+    assert!(costs[0][0].parse::<i64>().unwrap() >= 2, "{costs:?}");
+    assert_eq!(costs[0][1], "t", "{costs:?}");
+    s.execute("CREATE TABLE mid (id int PRIMARY KEY, g int)")
+        .unwrap();
+    s.execute("INSERT INTO mid SELECT g, g % 10 FROM generate_series(1, 20000) g")
+        .unwrap();
+    s.execute("ANALYZE").unwrap();
+    // The slow source (its startup and rows measured) is joined last, to
+    // the local rows that join: bound to their keys.
+    for (q, want) in [
+        (
+            "SELECT count(*) FROM far f JOIN mid m ON m.id = f.id JOIN few ON few.k = m.id",
+            "3",
+        ),
+        (
+            "SELECT count(*) FROM far f JOIN mid m ON m.id = f.id WHERE m.g = 3",
+            "600",
+        ),
+    ] {
+        let plan = rows(&mut s, &format!("EXPLAIN {q}")).concat().join("\n");
+        assert!(
+            plan.lines().last().unwrap().contains("Foreign Scan on far"),
+            "{plan}"
+        );
+        assert_eq!(rows(&mut s, q), vec![vec![want]]);
+    }
+    // bloom_contains: where a filter is sent (another nucleus) it is
+    // tested so.
+    let zeros = "00".repeat(32);
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT bloom_contains('\\x{zeros}'::bytea, 1)")
+        ),
+        vec![vec!["f"]]
+    );
+    assert_eq!(
+        err(&mut s, "SELECT bloom_contains('\\x00'::bytea, 1)").code,
+        "22023"
+    );
+}
+
+#[test]
 fn what_a_role_may_read() {
     let mut s = session();
     setup(&mut s);
@@ -905,7 +1040,8 @@ fn a_join_sends_its_keys_to_the_foreign_side() {
             values: vec![]
         }]
     );
-    // More keys than a list takes: their range.
+    // More keys than a list takes: their range, and a Bloom filter of
+    // them (§M24.5 Y9).
     s.execute("CREATE TABLE many (id int)").unwrap();
     s.execute("INSERT INTO many SELECT g FROM generate_series(2, 1502) g")
         .unwrap();
@@ -918,7 +1054,7 @@ fn a_join_sends_its_keys_to_the_foreign_side() {
             vec![vec!["3"]]
         );
     });
-    assert_eq!(requests[0].0.conjuncts.len(), 2, "{:?}", requests[0].0);
+    assert_eq!(requests[0].0.conjuncts.len(), 3, "{:?}", requests[0].0);
 }
 
 /// A connector that reads columns gives the rows one that reads rows

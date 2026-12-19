@@ -288,6 +288,30 @@ fn another_nucleus() {
         ),
         vec![vec!["20"]]
     );
+    // More local keys than an IN takes (§M24.5 Y9): their range and a
+    // Bloom filter of them, tested there by bloom_contains — the remote
+    // returns the rows that join (and the filter's few others), not all.
+    s.execute("CREATE TABLE picked (id bigint)").unwrap();
+    s.execute("INSERT INTO picked SELECT g * 2 FROM generate_series(1, 1500) g")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*), sum(o.total) FROM picked p JOIN orders o ON o.id = p.id"
+        ),
+        vec![vec!["1250", "3909375.00"]]
+    );
+    s.execute(
+        "CREATE FOREIGN TABLE their_statements SERVER hq OPTIONS (schema_name 'nc_catalog', table_name 'statements')",
+    )
+    .unwrap();
+    let sent = rows(
+        &mut s,
+        "SELECT rows_returned FROM their_statements WHERE query LIKE '%bloom' || '_contains($%\"id\")%'",
+    );
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let n: i64 = sent[0][0].parse().unwrap();
+    assert!((1250..1400).contains(&n), "{n} rows came back");
     // A table made by naming it: its columns asked of the remote catalog.
     s.execute("CREATE FOREIGN TABLE o2 SERVER hq OPTIONS (table_name 'orders')")
         .unwrap();

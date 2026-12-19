@@ -904,7 +904,8 @@ fn moved(c: &Conjunct, to: usize) -> Conjunct {
         Conjunct::Compare { column, .. }
         | Conjunct::IsNull { column, .. }
         | Conjunct::In { column, .. }
-        | Conjunct::Like { column, .. } => *column = to,
+        | Conjunct::Like { column, .. }
+        | Conjunct::Bloom { column, .. } => *column = to,
     }
     c
 }

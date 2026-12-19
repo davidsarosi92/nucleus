@@ -3132,7 +3132,7 @@ impl<'a> JoinSpec<'a> {
 
 /// A bind join reads at most this many rows of its local side before its
 /// foreign side; more, and the foreign side is read whole.
-const BIND_ROWS: usize = 100_000;
+pub(crate) const BIND_ROWS: usize = 100_000;
 
 /// Joins `left` with `right`: the right input is stashed (past work_mem in
 /// scratch space), then joined in memory, by a grace hash join (both sides

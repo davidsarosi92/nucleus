@@ -150,6 +150,7 @@ impl Module for Builtin {
         crate::buckets::register(r)?;
         crate::timeseries::register(r)?;
         crate::hll::register(r)?;
+        crate::foreign::register_functions(r)?;
         crate::ddsketch::register(r)?;
         crate::topk::register(r)?;
         crate::sample::register(r)?;

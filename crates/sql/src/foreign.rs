@@ -159,6 +159,17 @@ pub enum Conjunct {
         /// `ILIKE`.
         case_insensitive: bool,
     },
+    /// The column's value may be one of a join's keys (PLAN.md §M24.5
+    /// Y9): too many to send as `IN`, sent as a Bloom filter — a row it
+    /// keeps may still join nothing.  Made only for a join's keys, never
+    /// of a statement's conditions; a connector that cannot test it bids
+    /// `Support::No`.
+    Bloom {
+        /// The column.
+        column: usize,
+        /// The keys.
+        filter: KeyFilter,
+    },
 }
 
 impl Conjunct {
@@ -170,7 +181,8 @@ impl Conjunct {
             Conjunct::Compare { column, .. }
             | Conjunct::IsNull { column, .. }
             | Conjunct::In { column, .. }
-            | Conjunct::Like { column, .. } => *column += by,
+            | Conjunct::Like { column, .. }
+            | Conjunct::Bloom { column, .. } => *column += by,
         }
         c
     }
@@ -181,7 +193,8 @@ impl Conjunct {
             Conjunct::Compare { column, .. }
             | Conjunct::IsNull { column, .. }
             | Conjunct::In { column, .. }
-            | Conjunct::Like { column, .. } => *column,
+            | Conjunct::Like { column, .. }
+            | Conjunct::Bloom { column, .. } => *column,
         }
     }
 
@@ -211,6 +224,12 @@ impl Conjunct {
                 n(column),
                 if *case_insensitive { "ILIKE" } else { "LIKE" },
                 literal(&Value::Text(pattern.clone()))
+            ),
+            Conjunct::Bloom { column, filter } => format!(
+                "{} IN bloom({} keys, {} bytes)",
+                n(column),
+                filter.keys(),
+                filter.bytes().len()
             ),
         }
     }
@@ -2296,6 +2315,24 @@ impl Source {
             .estimate(&self.plan_options())
     }
 
+    /// Its measured costs' key (PLAN.md §M24.5 Y9): its server's, else
+    /// its connector's and name's.
+    pub fn cost_key(&self) -> String {
+        match &self.server {
+            Some(s) => format!("server {s}"),
+            None => format!("{} {}", self.wrapper, self.name),
+        }
+    }
+
+    /// Its measured costs, when it was read before (in this process).
+    pub fn cost(&self) -> Option<SourceCost> {
+        costs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.cost_key())
+            .copied()
+    }
+
     /// What it reads, as a key: its connector, server and options.
     fn identity(&self) -> String {
         let mut k = format!(
@@ -2326,6 +2363,7 @@ impl Source {
         }
         request.join.clone_from(&self.join);
         let request = &request;
+        let started = std::time::Instant::now();
         let rows = c.scan(&cx, &o, &self.columns, request)?;
         let types: Vec<DataType> = self.output().iter().map(|c| c.ty).collect();
         let names: Vec<String> = self.output().iter().map(|c| c.name.clone()).collect();
@@ -2342,6 +2380,12 @@ impl Source {
                 && request.sample.is_none())
             .then(|| self.identity()),
             count: 0,
+            clock: Clock {
+                key: self.cost_key(),
+                started,
+                first: None,
+                inside: std::time::Duration::ZERO,
+            },
         });
         Ok(Box::new(rows.map(move |r| {
             let mut row = r?;
@@ -2392,10 +2436,15 @@ impl Source {
         }
         let (c, o, admin) = self.opened(call)?;
         let cx = context(call, &*c, &o, admin)?;
+        let started = std::time::Instant::now();
         let Some(parts) = c.scan_columns(&cx, &o, &self.columns, request)? else {
             return Ok(None);
         };
         let shared = std::sync::Arc::new(Columned {
+            cost_key: self.cost_key(),
+            started,
+            first_ns: std::sync::atomic::AtomicU64::new(0),
+            busy_ns: std::sync::atomic::AtomicU64::new(0),
             source: self.name.clone(),
             columns: self.columns.clone(),
             key: request.conjuncts.is_empty().then(|| self.identity()),
@@ -2488,18 +2537,111 @@ fn observed() -> &'static std::sync::Mutex<HashMap<String, u64>> {
     O.get_or_init(Default::default)
 }
 
+/// A source's measured costs (PLAN.md §M24.5 Y9): what its reads took
+/// until their first row, and a row after — moving averages of its last
+/// reads, kept while the process runs.  The planner weighs a source's
+/// rows by them ([`crate::optimizer`]'s join order).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceCost {
+    /// Reads measured.
+    pub reads: u64,
+    /// Until a read's first row, µs.
+    pub startup_us: f64,
+    /// A row after it, µs (`None`: no read gave a second row).
+    pub row_us: Option<f64>,
+}
+
+/// How much a new read moves a cost.
+const COST_WEIGHT: f64 = 0.3;
+
+fn costs() -> &'static std::sync::Mutex<HashMap<String, SourceCost>> {
+    static C: OnceLock<std::sync::Mutex<HashMap<String, SourceCost>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// A read's times recorded: its first row after `startup`, then `row_us`
+/// a row over `rows` rows (a per-row time of fewer than 16 rows is not
+/// taken: their fetch is mostly the first's).
+fn record_cost(key: String, startup: std::time::Duration, row_us: Option<f64>, rows: u64) {
+    let startup_us = startup.as_secs_f64() * 1e6;
+    let row_us = row_us.filter(|_| rows >= 16);
+    let mut c = costs().lock().unwrap_or_else(|e| e.into_inner());
+    if c.len() > 10_000 {
+        c.clear();
+    }
+    let mix = |old: f64, new: f64| old + COST_WEIGHT * (new - old);
+    c.entry(key)
+        .and_modify(|k| {
+            k.reads += 1;
+            k.startup_us = mix(k.startup_us, startup_us);
+            k.row_us = match (k.row_us, row_us) {
+                (Some(o), Some(n)) => Some(mix(o, n)),
+                (o, n) => n.or(o),
+            };
+        })
+        .or_insert(SourceCost {
+            reads: 1,
+            startup_us,
+            row_us,
+        });
+}
+
+/// Every source's measured costs, by key (`nc_catalog.foreign_costs`).
+pub fn source_costs() -> Vec<(String, SourceCost)> {
+    let mut v: Vec<(String, SourceCost)> = costs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, c)| (k.clone(), *c))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
 /// A source's rows, counted; the count kept when they end.
 struct Observed {
     rows: Rows,
     key: Option<String>,
     count: u64,
+    clock: Clock,
+}
+
+/// A read's times (PLAN.md §M24.5 Y9): until its first row, and inside
+/// the source after it — not the time its rows spend above.
+struct Clock {
+    key: String,
+    started: std::time::Instant,
+    first: Option<std::time::Duration>,
+    inside: std::time::Duration,
+}
+
+impl Drop for Observed {
+    fn drop(&mut self) {
+        if let Some(first) = self.clock.first {
+            let rows = self.count.saturating_sub(1);
+            record_cost(
+                std::mem::take(&mut self.clock.key),
+                first,
+                (rows > 0).then(|| self.clock.inside.as_secs_f64() * 1e6 / rows as f64),
+                rows,
+            );
+        }
+    }
 }
 
 impl Iterator for Observed {
     type Item = Result<Row>;
 
     fn next(&mut self) -> Option<Result<Row>> {
+        let t = std::time::Instant::now();
         let r = self.rows.next();
+        match self.clock.first {
+            None if matches!(r, Some(Ok(_))) => {
+                self.clock.first = Some(self.clock.started.elapsed())
+            }
+            Some(_) => self.clock.inside += t.elapsed(),
+            None => {}
+        }
         match &r {
             Some(Ok(_)) => self.count += 1,
             Some(Err(_)) => self.key = None,
@@ -2520,6 +2662,13 @@ impl Iterator for Observed {
 /// What the parts of a read as columns share: its counts, for the next
 /// plans' estimates (as [`Observed`] counts a read as rows).
 struct Columned {
+    /// Its costs' key, when it began, its first batch's time (ns, 0: none
+    /// yet) and its parts' time inside the source after (PLAN.md §M24.5
+    /// Y9).
+    cost_key: String,
+    started: std::time::Instant,
+    first_ns: std::sync::atomic::AtomicU64,
+    busy_ns: std::sync::atomic::AtomicU64,
     source: String,
     columns: Vec<SourceColumn>,
     /// The source's identity, for a whole read.
@@ -2534,6 +2683,16 @@ impl Columned {
     /// Every part ended: the rows counted, unless one failed.
     fn ended(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        let first = self.first_ns.load(Relaxed);
+        if first > 0 && !self.failed.load(Relaxed) {
+            let rows = self.rows.load(Relaxed);
+            record_cost(
+                self.cost_key.clone(),
+                std::time::Duration::from_nanos(first),
+                (rows > 0).then(|| self.busy_ns.load(Relaxed) as f64 / 1e3 / rows as f64),
+                rows,
+            );
+        }
         if let Some(k) = &self.key
             && !self.failed.load(Relaxed)
         {
@@ -2659,7 +2818,21 @@ impl Iterator for CheckedPart {
         if self.done {
             return None;
         }
-        match self.part.next() {
+        let t = std::time::Instant::now();
+        let next = self.part.next();
+        let spent = t.elapsed().as_nanos() as u64;
+        if matches!(next, Some(Ok(_))) {
+            let since = (self.shared.started.elapsed().as_nanos() as u64).max(1);
+            if self
+                .shared
+                .first_ns
+                .compare_exchange(0, since, Relaxed, Relaxed)
+                .is_err()
+            {
+                self.shared.busy_ns.fetch_add(spent, Relaxed);
+            }
+        }
+        match next {
             Some(Ok(c)) => {
                 let c = self.shared.checked(c);
                 match &c {
@@ -2893,6 +3066,7 @@ fn holds(c: &Conjunct, v: &Value) -> bool {
             Value::Text(s) => crate::expr::like(s, pattern),
             _ => false,
         },
+        Conjunct::Bloom { filter, .. } => filter.may_contain(v),
     }
 }
 
@@ -2926,7 +3100,7 @@ pub fn may_match(c: &Conjunct, min: &Value, max: &Value, nulls: Option<u64>, row
                 (Some(Less), _) | (_, Some(Greater))
             )
         }),
-        Conjunct::Like { .. } => true,
+        Conjunct::Like { .. } | Conjunct::Bloom { .. } => true,
     }
 }
 
@@ -2940,8 +3114,12 @@ fn cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 // ---------------------------------------------------------------------
 
 /// Up to this many distinct keys are sent as `IN (…)`; more, as their
-/// range.
+/// range and a Bloom filter of them.
 pub(crate) const BIND_LIST: usize = 1000;
+
+/// Up to this many distinct keys make a Bloom filter (a bind join's local
+/// side is read only so far: `exec`'s `BIND_ROWS`); more, the range alone.
+pub(crate) const BIND_FILTER: usize = 100_000;
 
 /// The foreign scans `col` of `plan`'s rows comes from unchanged, with
 /// nothing between that keeps a row a join would drop: each scan and its
@@ -2992,7 +3170,7 @@ pub(crate) fn feeds_foreign(plan: &crate::plan::Plan, keys: &[crate::expr::Expr]
 }
 
 /// The distinct values of each key over `rows` (a row with a NULL key
-/// left out: it joins nothing), each list cut at `BIND_LIST + 1`, with
+/// left out: it joins nothing), each list cut past `BIND_FILTER`, with
 /// each key's least and greatest — `None` for a key whose values did not
 /// evaluate or compare.
 pub(crate) struct KeySet {
@@ -3040,7 +3218,7 @@ pub(crate) fn key_sets<'r>(
                 set.max = Some(v.clone());
             }
             if !set.over && seen.insert(v.clone()) {
-                if set.values.len() == BIND_LIST {
+                if set.values.len() == BIND_FILTER {
                     set.over = true;
                     set.values = Vec::new();
                     seen.clear();
@@ -3064,11 +3242,11 @@ fn key_conjuncts(set: &KeySet, column: usize, ty: DataType) -> Vec<Conjunct> {
             values: Vec::new(),
         }];
     };
-    if !set.over {
+    if !set.over && set.values.len() <= BIND_LIST {
         let values: Option<Vec<Value>> = set.values.iter().map(cast).collect();
         return values.map_or_else(Vec::new, |values| vec![Conjunct::In { column, values }]);
     }
-    match (cast(min), set.max.as_ref().and_then(cast)) {
+    let mut out = match (cast(min), set.max.as_ref().and_then(cast)) {
         (Some(lo), Some(hi)) => vec![
             Conjunct::Compare {
                 column,
@@ -3082,7 +3260,184 @@ fn key_conjuncts(set: &KeySet, column: usize, ty: DataType) -> Vec<Conjunct> {
             },
         ],
         _ => Vec::new(),
+    };
+    if !set.over {
+        let values: Option<Vec<Value>> = set.values.iter().map(cast).collect();
+        if let Some(values) = values {
+            out.push(Conjunct::Bloom {
+                column,
+                filter: KeyFilter::of(ty, &values),
+            });
+        }
     }
+    out
+}
+
+// ---------------------------------------------------------------------
+// A join's many keys as a Bloom filter (PLAN.md §M24.5 Y9)
+// ---------------------------------------------------------------------
+
+/// A key's bits in a [`KeyFilter`]: about 0.5 % of other values pass.
+const FILTER_BITS_PER_KEY: usize = 12;
+
+/// Odd salts, a bit of a block's word each (Parquet's split-block
+/// filter's, so its layout is one known elsewhere).
+const FILTER_SALT: [u32; 8] = [
+    0x47b6_137b,
+    0x4497_4d91,
+    0x8824_ad5b,
+    0xa2b7_289d,
+    0x7054_95c7,
+    0x2df1_424b,
+    0x9efc_4947,
+    0x5c6b_fb31,
+];
+
+/// A set of keys as a split-block Bloom filter (Putze, Sanders and
+/// Singler's cache-efficient blocked filters, in Parquet's layout):
+/// 256-bit blocks of eight 32-bit little-endian words; a key's
+/// [`crate::stablehash::hash_value`] — the same on every machine and
+/// version — picks a block by its high 32 bits and a bit in each word by
+/// its low 32 bits times a salt.  Its keys are of one type (`ty`): a
+/// value tested is first cast to it.  `bloom_contains(filter, value)`
+/// tests a value where the filter was sent (another nucleus).
+#[derive(Clone, PartialEq)]
+pub struct KeyFilter {
+    ty: DataType,
+    bytes: Arc<[u8]>,
+    keys: usize,
+}
+
+impl std::fmt::Debug for KeyFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "KeyFilter({} keys, {} bytes)",
+            self.keys,
+            self.bytes.len()
+        )
+    }
+}
+
+impl KeyFilter {
+    /// The filter of `keys`, values of `ty` (none NULL).
+    pub fn of(ty: DataType, keys: &[Value]) -> KeyFilter {
+        let blocks = (keys.len() * FILTER_BITS_PER_KEY).div_ceil(256).max(1);
+        let mut words = vec![0u32; blocks * 8];
+        for k in keys {
+            let h = crate::stablehash::hash_value(k);
+            let (i, x) = filter_block(h, blocks);
+            for (w, s) in words[i * 8..i * 8 + 8].iter_mut().zip(FILTER_SALT) {
+                *w |= 1 << (x.wrapping_mul(s) >> 27);
+            }
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        KeyFilter {
+            ty,
+            bytes: bytes.into(),
+            keys: keys.len(),
+        }
+    }
+
+    /// Its keys' type.
+    pub fn ty(&self) -> DataType {
+        self.ty
+    }
+
+    /// Its bytes: what is sent, and what `bloom_contains` takes.
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+
+    /// How many keys made it.
+    pub fn keys(&self) -> usize {
+        self.keys
+    }
+
+    /// Whether `v` may be one of its keys (`false`: certainly not; a value
+    /// that does not cast to its type: may).
+    pub fn may_contain(&self, v: &Value) -> bool {
+        if v.is_null() {
+            return false;
+        }
+        let h = if v.data_type() == Some(self.ty) {
+            crate::stablehash::hash_value(v)
+        } else {
+            match v.clone().cast(self.ty) {
+                Ok(c) if !c.is_null() => crate::stablehash::hash_value(&c),
+                _ => return true,
+            }
+        };
+        filter_has(&self.bytes, h).unwrap_or(true)
+    }
+}
+
+/// The block (of `blocks`) a hash goes to, and the word bits' source.
+fn filter_block(h: u64, blocks: usize) -> (usize, u32) {
+    ((((h >> 32) * blocks as u64) >> 32) as usize, h as u32)
+}
+
+/// Whether a filter's `bytes` may hold hash `h` — `None` when they are not
+/// a filter (empty, or not whole blocks).
+pub fn filter_has(bytes: &[u8], h: u64) -> Option<bool> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(32) {
+        return None;
+    }
+    let (i, x) = filter_block(h, bytes.len() / 32);
+    let block = &bytes[i * 32..i * 32 + 32];
+    Some(FILTER_SALT.iter().enumerate().all(|(j, &s)| {
+        let w = u32::from_le_bytes(block[j * 4..j * 4 + 4].try_into().unwrap());
+        w & (1 << (x.wrapping_mul(s) >> 27)) != 0
+    }))
+}
+
+/// `bloom_contains(filter bytea, value)`: whether `value` may be one of
+/// the keys of a [`KeyFilter`]'s bytes (`false`: certainly not) — how
+/// another nucleus tests the filter a join's keys were sent as.
+struct BloomContains;
+
+impl crate::ext::ScalarFunction for BloomContains {
+    fn name(&self) -> &str {
+        "bloom_contains"
+    }
+    fn arity(&self) -> std::ops::RangeInclusive<usize> {
+        2..=2
+    }
+    fn resolve(&self, args: &[crate::ext::ArgInfo]) -> Result<crate::ext::Signature> {
+        use crate::ext::{Arg, Returns, Signature};
+        if args[0].ty.is_some_and(|t| t != DataType::Bytea) {
+            return Err(Error::undefined_function(format!(
+                "function bloom_contains({}, …) does not exist",
+                args[0].ty.unwrap()
+            ))
+            .with_hint("bloom_contains takes a filter's bytes (bytea) and a value."));
+        }
+        Ok(Signature::new(
+            vec![Arg::Untyped(DataType::Bytea), Arg::Keep],
+            Returns::Type(Some(DataType::Bool)),
+        ))
+    }
+    fn volatility(&self) -> crate::ext::Volatility {
+        crate::ext::Volatility::Immutable
+    }
+    fn call(&self, _: &CallContext<'_>, args: &[Value]) -> Result<Value> {
+        let Value::Bytea(b) = &args[0] else {
+            return Ok(Value::Null);
+        };
+        if args[1].is_null() {
+            return Ok(Value::Bool(false));
+        }
+        filter_has(b, crate::stablehash::hash_value(&args[1]))
+            .map(Value::Bool)
+            .ok_or_else(|| {
+                Error::invalid_parameter("a Bloom filter's bytes are whole 32-byte blocks")
+            })
+    }
+}
+
+/// Registers `bloom_contains`.
+pub(crate) fn register_functions(r: &mut crate::ext::Registry) -> Result<()> {
+    r.add_function(&["bloom_contains"], Arc::new(BloomContains))
 }
 
 /// Hands a join's keys (`sets`, of its side's `keys`) to the foreign scans
@@ -3121,5 +3476,33 @@ pub(crate) fn bind_keys(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_filter_keeps_its_keys_and_few_others() {
+        let keys: Vec<Value> = (1..=50_000).map(|g| Value::Int(g * 20)).collect();
+        let f = KeyFilter::of(DataType::BigInt, &keys);
+        assert_eq!(f.bytes().len(), 75_008);
+        assert!(keys.iter().all(|k| f.may_contain(k)));
+        let others = (1..=1_000_000i64)
+            .filter(|i| i % 20 != 0 && f.may_contain(&Value::Int(*i)))
+            .count();
+        // 0.53 % measured; Bloom's bound for 12 bits a key, blocked: ~1 %.
+        assert!(others < 9_500, "{others} of 950000 pass");
+        assert!(!f.may_contain(&Value::Null));
+        // The bytes alone, as another nucleus tests them.
+        let h = crate::stablehash::hash_value(&Value::Int(40));
+        assert_eq!(filter_has(f.bytes(), h), Some(true));
+        assert_eq!(filter_has(&f.bytes()[..31], h), None);
+        assert_eq!(filter_has(&[], h), None);
+        // No keys: one empty block, nothing passes.
+        let none = KeyFilter::of(DataType::Text, &[]);
+        assert_eq!(none.bytes().len(), 32);
+        assert!(!none.may_contain(&Value::Text("x".into())));
     }
 }

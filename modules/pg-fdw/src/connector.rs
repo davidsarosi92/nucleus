@@ -241,6 +241,8 @@ fn deparse_as(
         }
     };
     Some(match c {
+        // PostgreSQL has no test of a Bloom filter: the keys' range goes.
+        Conjunct::Bloom { .. } => return None,
         Conjunct::IsNull { negated, .. } => {
             format!("{name} IS {}NULL", if *negated { "NOT " } else { "" })
         }

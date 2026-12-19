@@ -280,6 +280,11 @@ fn sendable(cols: &[SourceColumn], c: &Conjunct) -> bool {
             ) && values_cross(std::slice::from_ref(value))
         }
         (DataType::Enum(_), Conjunct::Like { .. }) => false,
+        // A join's keys as a Bloom filter (§M24.5 Y9), tested there by
+        // `bloom_contains` on the value as declared here (a char(n)'s
+        // trimmed text would hash as text: not sent).
+        (DataType::Enum(_) | DataType::Char, Conjunct::Bloom { .. }) => false,
+        (_, Conjunct::Bloom { .. }) => true,
         (_, Conjunct::Compare { value, .. }) => values_cross(std::slice::from_ref(value)),
         (_, Conjunct::In { values, .. }) => values.len() <= MAX_IN && values_cross(values),
         (_, Conjunct::Like { .. }) => true,
@@ -336,6 +341,7 @@ fn condition(
     cols: &[SourceColumn],
     remote: &[Option<DataType>],
     params: &mut Vec<Remote>,
+    bloom: bool,
 ) -> Result<String> {
     let i = c.column();
     let col = &cols[i];
@@ -371,7 +377,46 @@ fn condition(
             if *case_insensitive { "ILIKE" } else { "LIKE" },
             bind(&Value::Text(pattern.clone()))?
         ),
+        // A remote without `bloom_contains` (an older nucleus): every row —
+        // a join's keys, the join drops the rest.
+        Conjunct::Bloom { .. } if !bloom => "TRUE".to_string(),
+        Conjunct::Bloom { filter, .. } => format!(
+            "bloom_contains({}, {})",
+            bind(&Value::Bytea(filter.bytes().clone()))?,
+            subject(col, remote[i])
+        ),
     })
+}
+
+/// How long whether a remote has `bloom_contains` is kept.
+const BLOOM_PROBE_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether the remote at `at` tests Bloom filters (`bloom_contains`, a
+/// nucleus since 0.3.0): asked once — a call on an empty filter — and
+/// kept ten minutes.  Asked outside a transaction (a failed call leaves
+/// the connection usable).
+fn tests_blooms(client: &mut Client, at: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Probes = Mutex<HashMap<String, (std::time::Instant, bool)>>;
+    static P: OnceLock<Probes> = OnceLock::new();
+    let probes = P.get_or_init(Default::default);
+    if let Some((when, yes)) = probes.lock().unwrap_or_else(|e| e.into_inner()).get(at)
+        && when.elapsed() < BLOOM_PROBE_KEPT
+    {
+        return *yes;
+    }
+    let empty = Value::Bytea(vec![0u8; 32].into());
+    let yes = match to_remote(&empty) {
+        Ok(p) => client.execute("SELECT bloom_contains($1, 1)", &[p]).is_ok(),
+        Err(_) => false,
+    };
+    let mut g = probes.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() > 1000 {
+        g.clear();
+    }
+    g.insert(at.to_string(), (std::time::Instant::now(), yes));
+    yes
 }
 
 /// The remote types of the columns `which` (by the remote's own answer
@@ -550,6 +595,14 @@ impl Connector for Nucleus {
                 .join(", ")
         };
         let mut client = connect(self, cx, o)?;
+        let bloom = req
+            .conjuncts
+            .iter()
+            .any(|c| matches!(c, Conjunct::Bloom { .. }))
+            && tests_blooms(
+                &mut client,
+                &format!("{}:{}", o.get("host").unwrap_or(""), port(o)?),
+            );
         client
             .execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])
             .map_err(remote)?;
@@ -570,7 +623,7 @@ impl Connector for Nucleus {
         let conds: Vec<String> = req
             .conjuncts
             .iter()
-            .map(|c| condition(c, cols, &types, &mut params))
+            .map(|c| condition(c, cols, &types, &mut params, bloom))
             .collect::<Result<_>>()?;
         let mut sql = format!("SELECT {list} FROM {table}");
         if !conds.is_empty() {
@@ -745,7 +798,7 @@ mod tests {
         ];
         let remote = [Some(DataType::BigInt), Some(DataType::Integer), None];
         let mut params = Vec::new();
-        let w = |c: Conjunct, params: &mut Vec<Remote>| condition(&c, &cols, &remote, params);
+        let w = |c: Conjunct, params: &mut Vec<Remote>| condition(&c, &cols, &remote, params, true);
         assert_eq!(
             w(
                 Conjunct::Compare {

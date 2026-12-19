@@ -6389,6 +6389,8 @@ catalog when scanned (D13), registered by the built-in module (§8.12).
 | `nc_catalog.user_mappings` | `server`, `role`, `options` — the current role's own and `PUBLIC`'s; an administrator's: all |
 | `nc_catalog.foreign_tables` | `name`, `server`, `wrapper`, `owner`, `columns`, `options` |
 | `nc_catalog.foreign_columns` | `table_name`, `name`, `type`, `nullable`, `position` |
+| `nc_catalog.foreign_costs` | `source`, `reads`, `startup_ms`, `row_us` (§M24.5 Y9) |
+| `nc_catalog.attached` | `name`, `server`, `schema`, `owner`, `options` (§M24.5 Y8) |
 | `nc_catalog.statistics` | `table_id`, `table_name`, `column_name`, `rows`, `nulls`, `distinct_values`, `histogram` |
 | `nc_catalog.statistics_objects` | `table_id`, `table_name`, `name`, `columns` — each `CREATE STATISTICS` |
 | `nc_catalog.column_groups` | `table_id`, `table_name`, `columns`, `distinct_values` — each set of columns `ANALYZE` counted together |
@@ -11565,11 +11567,34 @@ is local reads the left side first — while it has at most 100 000 rows —
 and sends its distinct keys with the right side's read.  A *dynamic
 filter*: a foreign left side of an inner or semi join gets the keys of
 the right side's table.  Up to 1000 distinct keys go as `IN (…)` (none:
-an empty `IN`, nothing read), more as their least and greatest value.
-Joins with a foreign side run a row at a time (the vectorized hash
-joins make their table before the other side is read).  A source's
-estimate is the row count its last whole read returned (this process),
-else its connector's guess.
+an empty `IN`, nothing read), more as their least and greatest value
+and — up to 100 000 — as a Bloom filter of them (§M24.5 Y9:
+`Conjunct::Bloom`, a `foreign::KeyFilter`): a split-block filter in
+Parquet's layout, 12 bits a key (about 0.5 % of other values pass; 75 KB
+for 50 000 keys), over each key's `stablehash` — the same on every
+machine and version, an `int` and a `bigint` alike — cast to the
+column's type first.  A file's connector tests it on the rows it reads;
+another nucleus (`nucleus` wrapper) tests it there with
+`bloom_contains(filter bytea, value)` — asked once whether the remote
+has it (one before 0.3.0 reads the range); PostgreSQL gets the range
+only.  Measured (two nucleus over loopback, 1 000 000 remote rows, 50 000
+local keys spread over them): 55 023 rows sent instead of 1 000 000,
+149 ms instead of 414.  Joins with a foreign side run a row at a time
+(the vectorized hash joins make their table before the other side is
+read).  A source's estimate is the row count its last whole read
+returned (this process), else its connector's guess.
+
+*A source's costs* (§M24.5 Y9).  Each read is timed: until its first row
+(connecting, the remote's planning, the first fetch) and a row after —
+the time inside the source, not above it.  Moving averages (the last
+reads weigh 0.3) are kept by server (a file read by name: by its
+connector and location) while the process runs, shown in
+`nc_catalog.foreign_costs` (`source`, `reads`, `startup_ms`, `row_us`).
+The join order weighs them: a foreign scan's rows cost its measured
+time a row against a local row's (0.05 µs; unmeasured, a row a row),
+plus its startup; one joined to local rows few enough for a bind join
+reads only the rows that join, so a slow source is joined after the
+local joins that narrow its keys.
 
 **Read as columns** (gh #54).  A connector whose `batches` says so is
 planned for the vectorized executor (§M14.20): a `Plan::Foreign`

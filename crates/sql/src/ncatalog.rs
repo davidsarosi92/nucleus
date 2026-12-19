@@ -27,6 +27,7 @@
 //! | `nc_catalog.user_mappings` | user mapping of a server — the current role's own and `PUBLIC`'s (an administrator's: all) |
 //! | `nc_catalog.foreign_tables` | foreign table: its server, connector and options |
 //! | `nc_catalog.foreign_columns` | column of a foreign table |
+//! | `nc_catalog.foreign_costs` | a foreign source's measured costs (PLAN.md §M24.5 Y9): reads, until the first row, a row after — this process's |
 //! | `nc_catalog.attached` | attached remote schema (`ATTACH SERVER s AS name`, PLAN.md §M24.5 Y8): its server, remote schema and options |
 //! | `nc_catalog.statistics` | analyzed column (`ANALYZE`) |
 //! | `nc_catalog.statistics_objects` | `CREATE STATISTICS` |
@@ -341,6 +342,15 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
     (
         "user_mappings",
         &[("server", T), ("role", T), ("options", TA)],
+    ),
+    (
+        "foreign_costs",
+        &[
+            ("source", T),
+            ("reads", I),
+            ("startup_ms", F),
+            ("row_us", F),
+        ],
     ),
     (
         "attached",
@@ -1474,6 +1484,16 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     text(m.server),
                     text(m.role),
                     options_array(&m.options),
+                ]);
+            }
+        }
+        "foreign_costs" => {
+            for (k, c) in crate::foreign::source_costs() {
+                out.push(vec![
+                    text(k),
+                    Value::Int(c.reads as i64),
+                    Value::Float(c.startup_us / 1e3),
+                    c.row_us.map_or(Value::Null, Value::Float),
                 ]);
             }
         }

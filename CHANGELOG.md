@@ -10,6 +10,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- A join with many local keys (over 1000, up to 100 000) sends a foreign
+  source a Bloom filter of them besides their range: files test it as
+  they read, another nucleus with the new `bloom_contains(filter,
+  value)` — 1 000 000 remote rows and 50 000 keys: 55 023 rows sent, not
+  all, 2.8× faster over loopback.
+- Foreign reads are timed (until the first row, a row after) and kept
+  by source: `nc_catalog.foreign_costs`; the join order weighs a slow
+  source's rows by them.
 - `ATTACH SERVER sales AS sales_db OPTIONS (schema 'public')`: a
   PostgreSQL or nucleus server's schema read as `sales_db.orders` with
   nothing imported, its tables asked when first named; `DETACH`;

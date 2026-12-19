@@ -325,7 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
-| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y8 (2026-12-19) |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y9 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21535,10 +21535,37 @@ depth, then the table formats, then the rest.
   From DuckDB's documentation of `ATTACH` (a database attached by name,
   its tables read as `name.table`) and PostgreSQL's `IMPORT FOREIGN
   SCHEMA`; no source read.
-- **Y9 — the planner's costs of sources.**  Per-source startup and
+- **Y9 — the planner's costs of sources** ✅ (2026-12-19).  Per-source startup and
   per-row costs (measured, kept), Bloom filters of a join's keys sent
   to a source instead of the keys when many; ranking fusion across
-  sources inside `IndexMethod::rank`.
+  sources inside `IndexMethod::rank`.  As built: `Source::scan` and
+  `scan_columns` time a read (until the first row; inside the source
+  after it, summed over parts), `record_cost` keeps an EWMA (weight 0.3)
+  by server or connector+location, `nc_catalog.foreign_costs`;
+  `reorder_leaves` costs a foreign leaf `startup + rows × row_us/0.05`
+  (local rows; unmeasured `rows`) and, joined as the right side to a
+  local subtree of ≤ `BIND_ROWS` rows, only `min(rows, out)` of it (the
+  bind join's read) — a slow source goes after the local joins that
+  narrow it (tested: three leaves, the foreign one last).  Keys: past
+  `BIND_LIST` (1000) and up to `BIND_FILTER` (100 000) the range and a
+  `Conjunct::Bloom` (`KeyFilter`: split-block, Parquet's salts and
+  layout, 12 bits a key, `stablehash` of the value cast to the column's
+  type); files test it with `matches`, `nucleus` sends
+  `bloom_contains($n, col)` after probing the remote once (10 minutes
+  kept; an older remote reads the range), `postgres` does not take it.
+  Measured, two nucleus over loopback (release; 1 000 000 remote rows,
+  50 000 local keys every 20th): 55 023 rows sent (0.53 % false
+  positives, 75 KB filter) instead of 1 000 000 — 149 ms instead of 414;
+  `bloom_contains` costs the remote ~35 ns a row (88 ms against 53 for
+  a plain filter over 1 M rows).  Ranking fusion inside
+  `IndexMethod::rank` not done: rankings of several sources already fuse
+  in SQL (`row_number()` per source's top-k, reciprocal rank fusion —
+  DOCS), and a rank over an outside list needs `rank` to take one — left
+  for when a source ranks by an index of its own.  From Putze, Sanders
+  and Singler ("Cache-, Hash- and Space-Efficient Bloom Filters", 2007)
+  and Parquet's `BloomFilter.md` (the split-block layout, already read
+  for Parquet), Bloom joins (Mackert and Lohman's R* measurements,
+  1986: semijoin keys as a bit vector); no source code read.
 - **Y10 — PostgreSQL's changes as a live copy.**  Logical replication
   (`pgoutput`) into a local table, kept within a freshness the table
   states; reads of it local.

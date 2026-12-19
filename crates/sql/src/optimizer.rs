@@ -2469,6 +2469,28 @@ pub(crate) fn origin(plan: &Plan, col: usize) -> Option<(&Table, usize)> {
     }
 }
 
+/// What a local row costs to read, µs: the unit a foreign source's
+/// measured costs are weighed in.
+const LOCAL_ROW_US: f64 = 0.05;
+
+/// A foreign scan's read (under filters and projections) in local rows:
+/// its startup and a row's — `(0, 1)` while unmeasured; `None` for a
+/// plan that is not one (or one its source computes groups or joins of).
+fn foreign_read_cost(plan: &Plan) -> Option<(f64, f64)> {
+    match plan {
+        Plan::Foreign { source, .. } if source.aggregate.is_none() && source.join.is_none() => {
+            Some(source.cost().map_or((0.0, 1.0), |c| {
+                (
+                    c.startup_us / LOCAL_ROW_US,
+                    c.row_us.map_or(1.0, |r| (r / LOCAL_ROW_US).max(1.0)),
+                )
+            }))
+        }
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => foreign_read_cost(input),
+        _ => None,
+    }
+}
+
 /// Estimated output rows of a plan.
 pub(crate) fn estimate(plan: &Plan, st: &Stats) -> f64 {
     match plan {
@@ -3274,6 +3296,18 @@ fn reorder_leaves(leaves: Vec<(Plan, usize)>, conds: Vec<Expr>, st: &Stats) -> O
         .iter()
         .map(|(p, _)| estimate(p, st).max(1.0))
         .collect();
+    // A foreign leaf's read, in local rows (PLAN.md §M24.5 Y9): its
+    // measured time until its first row and a row after, against a local
+    // row's; unmeasured, a row a row.
+    let foreign: Vec<Option<(f64, f64)>> =
+        leaves.iter().map(|(p, _)| foreign_read_cost(p)).collect();
+    let foreign_mask: usize = (0..n)
+        .filter(|&i| foreign[i].is_some())
+        .fold(0, |m, i| m | (1 << i));
+    let leaf_cost = |i: usize, rows: f64| match foreign[i] {
+        Some((startup, per_row)) => startup + rows * per_row,
+        None => rows,
+    };
     let full = (1usize << n) - 1;
     let rows_of = |mask: usize| -> f64 {
         let mut r: f64 = (0..n)
@@ -3302,7 +3336,7 @@ fn reorder_leaves(leaves: Vec<(Plan, usize)>, conds: Vec<Expr>, st: &Stats) -> O
     for allow_cross in [false, true] {
         let mut best: Vec<Option<(f64, Tree)>> = vec![None; full + 1];
         for i in 0..n {
-            best[1 << i] = Some((leaf_rows[i], Tree::Leaf(i)));
+            best[1 << i] = Some((leaf_cost(i, leaf_rows[i]), Tree::Leaf(i)));
         }
         for &mask in &masks {
             let out = rows_of(mask);
@@ -3316,7 +3350,21 @@ fn reorder_leaves(leaves: Vec<(Plan, usize)>, conds: Vec<Expr>, st: &Stats) -> O
                     if let (Some((ca, ta)), Some((cb, tb))) = (&best[a], &best[b]) {
                         let joined = connected(a, b);
                         if joined || cross {
-                            let (ra, rb) = (rows_of(a), rows_of(b));
+                            let (ra, mut rb) = (rows_of(a), rows_of(b));
+                            let mut cb = *cb;
+                            // A bind join (§M24 X8): a foreign leaf
+                            // joined to local rows few enough is sent
+                            // their keys — it reads the rows that join.
+                            if joined
+                                && b.is_power_of_two()
+                                && b & foreign_mask != 0
+                                && a & foreign_mask == 0
+                                && ra <= crate::exec::BIND_ROWS as f64
+                            {
+                                let j = b.trailing_zeros() as usize;
+                                rb = rb.min(out);
+                                cb = leaf_cost(j, rb);
+                            }
                             let step = if joined { ra + 1.5 * rb + out } else { ra * rb };
                             let cost = ca + cb + step;
                             if best[mask].as_ref().is_none_or(|(c, _)| cost < *c) {
