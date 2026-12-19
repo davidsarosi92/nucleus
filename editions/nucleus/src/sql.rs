@@ -1214,6 +1214,11 @@ pub(crate) fn registry() -> std::sync::Arc<nucleus_sql::ext::Registry> {
         )
         .expect("nc_decommission registers");
         r.add_function(
+            &["nc_place"],
+            std::sync::Arc::new(nucleus_server::kvnode::Place),
+        )
+        .expect("nc_place registers");
+        r.add_function(
             &["nc_promote"],
             std::sync::Arc::new(nucleus_server::replication::Promote),
         )

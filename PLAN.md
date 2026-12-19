@@ -326,7 +326,7 @@ are marked ✅.
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
 | | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ✅ Y1–Y10 (2026-12-19) |
-| | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
+| | M25 | Multi-region (changefeeds moved to M16.5) | 🔄 G1–G2 ✅ (2026-12-19: placement by SQL, leader preferences) |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2 (2026-12-16 … 18); open: signing (Certum, Apple), D3 registries, D4 Docker Hub, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
@@ -21604,9 +21604,71 @@ milestone); hybrid plans between an embedded nucleus and a server;
 Airbyte/Singer sources; data movement to a source; symmetric hash
 joins; Substrait.
 
-### §M25 — Multi-region ⏸
+### §M25 — Multi-region 🔄
 
 - Multi-region placement, follower reads.  (Changefeeds moved to §M16.5.)
+
+**Study (2026-12-19).**  What a cluster across regions needs from
+what §M18–§M23 built: placement rules exist (the driver's `Rule`:
+`replicas`, `require` tiers, diversity ranking, §M20) but only a
+simulator could set them; leaders went wherever evening put them; a
+read went to its range's leader, one region's round trip from a
+client in another.  Read from their documentation and papers (no
+source read):
+- *CockroachDB*: zone configurations (`num_replicas`, `constraints`,
+  `lease_preferences`), multi-region SQL (`PRIMARY REGION`, `REGIONAL BY
+  TABLE`/`ROW`, `GLOBAL` tables written at future timestamps); closed
+  timestamps — a leaseholder promises no write below `now − 3 s`,
+  carried in its log and, for idle ranges, a side transport — and
+  follower reads at `follower_read_timestamp()`; bounded staleness
+  reads (`with_max_staleness`).
+- *TiDB*: placement policies (`PRIMARY_REGION`, `LEADER_CONSTRAINTS`,
+  `FOLLOWERS`), stale reads (`AS OF TIMESTAMP`, `tidb_read_staleness`)
+  served by any replica past its resolved timestamp; follower reads by
+  ReadIndex (fresh, still a round trip to the leader).
+- *Spanner*: a database's leader region; every replica's *safe time*
+  (`t_safe`, from Paxos and prepared transactions) serving reads at a
+  timestamp below it; bounded staleness.
+- *YugabyteDB*: preferred leader zones; follower reads with a staleness
+  bound.
+- Not taken: FoundationDB's satellite logs (a log system nucleus does
+  not have); Spanner's commit wait (TrueTime, D29).
+
+Taken, written fresh: placement told by SQL; leader preferences beside
+the replica constraints; closed timestamps carried in the range's log,
+recorded by each replica as it applies them; reads at a timestamp at
+or below one served by the nearest replica, which leaves no read mark —
+no write can come at or below a closed timestamp.  Steps:
+
+- [x] **G1 — placement told by SQL** (2026-12-19): `nc_place(table,
+  replicas, require, lead)` — a table's span (`NULL`: the whole SQL
+  keyspace) gets a rule: `replicas` voters (1–7) on nodes whose locality
+  holds every `require` tier (`'region=eu'`), its leaders where `lead`
+  says.  Asked of the driver's server, as `nc_decommission()`; the table
+  looked up in the cluster's catalog whatever the session's port.  The
+  driver splits a range a rule's edge falls inside (`Driver::rule_edge`,
+  a split asked for: kept from merges), so each range is one rule's.
+- [x] **G2 — leader preferences** (2026-12-19): `Rule::lead`, tiers its
+  ranges' leaders stand in — a record of its own beside the rule's
+  (`00 28 09`, which a build before passes over: no gate).  A leader
+  elsewhere is handed to its voter there before any evening, and
+  evening then moves leaderships only among those voters; with no voter
+  there, a replica is added there and takes the most crowded voter's
+  place, and stays.  Tests: `driver::tests::leaders_go_where_their_rule_wants_them`;
+  `editions/nucleus/tests/placement.rs` — three servers in zones a, b,
+  c: every leader to zone b, then a table's own range (split at its
+  edges) led in zone c, in 9 s.
+- [ ] **G3 — closed timestamps**: a leader closes its range at `now −
+  lag` — every later write pushed above it (its read cache's floor) —
+  and says so in its log; each replica records the closed timestamp it
+  applied.  A new Raft command: the first gate (`closed_timestamps`,
+  level 2).
+- [ ] **G4 — follower reads**: a read-only transaction at a timestamp
+  (`AS OF SYSTEM TIME`, bounded staleness) served by the nearest replica
+  whose closed timestamp covers it; an intent at or below it sends the
+  read to the leader.
+- [ ] **G5 — tests across regions**: the simulator with regions and
+  their latencies; real processes.
 
 The first production release comes after the whole plan (decided
 2026-11-15), and what prepares it comes last: audits of the final code

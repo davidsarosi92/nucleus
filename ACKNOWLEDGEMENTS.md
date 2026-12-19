@@ -175,6 +175,8 @@ checked against.
 - **The φ accrual failure detector (Hayashibara, Défago, Yared and Katayama, SRDS 2004; Cassandra's and Akka's documentation); etcd's tuning guide (the election timeout well past a sync and a round trip)** — every node judging each peer by the longest gap it was heard with lately, a follower's election timeout, its vote's hold and a leader's CheckQuorum window stretched to it. Written fresh in `nucleus_raft::multi` (`MultiNode::patience`) and `nucleus_raft::core` (`Raft::set_patience`). gh #51.
 - **Jepsen (Kyle Kingsbury; its documentation and analyses): the nemesis (kills, pauses, one-way partitions, slow links, one fault at a time), the bank and register workloads, independent keys, `:info` for an unknown outcome; Knossos and Elle through elle-cli** — the Jepsen-style tests on real server processes, written fresh in `editions/nucleus/tests/jepsen.rs`. §M23 B5.
 
+- **CockroachDB's zone configurations (`num_replicas`, `constraints`, `lease_preferences`) and multi-region SQL; TiDB's placement policies (`PRIMARY_REGION`, `LEADER_CONSTRAINTS`); YugabyteDB's preferred leader zones; Spanner's leader region (from their documentation)** — placement told by SQL per table, leaders preferred where a rule says, a voter added there when none is. Written fresh in `nucleus_raft::driver` (`Rule::lead`, `Driver::rule_edge`) and `nucleus_server::kvnode::Place`. §M25 G1, G2.
+
 ## Compression and encodings
 
 - **LZ4's block format, its decoder's wild copy and compressor's match extension** — the `lz` codec. §M14.20 V5/W7; §M14.28 L4b.

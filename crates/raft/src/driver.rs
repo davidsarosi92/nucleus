@@ -99,6 +99,9 @@ const TIME: u8 = 0x07;
 /// A range's start kept from automatic merges: the right range of a split
 /// asked for (PLAN.md §M23 B3), by its id.
 const KEPT: u8 = 0x08;
+/// A rule's leaders' tiers (PLAN.md §M25 G2), by the rule's start — a
+/// record of its own, which a node of an older release passes over.
+const LEAD: u8 = 0x09;
 
 fn record(kind: u8, id: Option<u64>) -> Vec<u8> {
     let mut k = PREFIX.to_vec();
@@ -484,6 +487,9 @@ pub struct Rule {
     pub replicas: u8,
     /// Tiers every replica's node must stand in (`key=value` each).
     pub require: Vec<Vec<u8>>,
+    /// Tiers its ranges' leaders should stand in (PLAN.md §M25 G2): a
+    /// leader elsewhere hands over to a voter there (none: anywhere).
+    pub lead: Vec<Vec<u8>>,
 }
 
 impl Rule {
@@ -494,7 +500,50 @@ impl Rule {
             end: None,
             replicas,
             require: Vec::new(),
+            lead: Vec::new(),
         }
+    }
+
+    /// Its records: the rule's, and its leaders' tiers' (removed when
+    /// none).
+    fn writes(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        let lead = (!self.lead.is_empty()).then(|| {
+            let mut w = Writer::default();
+            w.u8(1);
+            w.u32(u32::try_from(self.lead.len()).expect("few"));
+            for t in &self.lead {
+                w.bytes(t);
+            }
+            w.0
+        });
+        vec![(self.key(), Some(self.encode())), (self.lead_key(), lead)]
+    }
+
+    /// Its records removed.
+    fn removals(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        vec![(self.key(), None), (self.lead_key(), None)]
+    }
+
+    fn lead_key(&self) -> Vec<u8> {
+        let mut k = record(LEAD, None);
+        k.extend_from_slice(&self.start);
+        k
+    }
+
+    fn decode_lead(v: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let mut r = Reader::new(v);
+        (r.u8()? == 1).then_some(())?;
+        let mut lead = Vec::new();
+        for _ in 0..r.u32()? {
+            lead.push(r.bytes()?.to_vec());
+        }
+        r.done().then_some(lead)
+    }
+
+    /// Whether a leader of `locality` stands where it wants its leaders.
+    pub fn prefers(&self, locality: &[u8]) -> bool {
+        let tiers = tiers(locality);
+        self.lead.iter().all(|t| tiers.contains(&&t[..]))
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -533,6 +582,7 @@ impl Rule {
             end,
             replicas,
             require,
+            lead: Vec::new(),
         })
     }
 
@@ -1040,6 +1090,12 @@ impl Driver {
                 Rule::decode(start, &v).ok_or_else(|| corrupt("rule"))?,
             );
         }
+        for (k, v) in scan(LEAD)? {
+            let start = &k[PREFIX.len() + 1..];
+            if let Some(r) = rules.get_mut(start) {
+                r.lead = Rule::decode_lead(&v).ok_or_else(|| corrupt("rule's leaders"))?;
+            }
+        }
         let mut kept = BTreeSet::new();
         for (k, _) in scan(KEPT)? {
             kept.insert(id_of(&k)?);
@@ -1325,11 +1381,11 @@ impl Driver {
                     .collect();
                 for o in overlapping {
                     self.rules.remove(&o.start);
-                    writes.push((o.key(), None));
+                    writes.extend(o.removals());
                     if o.start < rule.start {
                         let mut left = o.clone();
                         left.end = Some(rule.start.clone());
-                        writes.push((left.key(), Some(left.encode())));
+                        writes.extend(left.writes());
                         self.rules.insert(left.start.clone(), left);
                     }
                     if let Some(end) = &rule.end
@@ -1337,13 +1393,13 @@ impl Driver {
                     {
                         let mut right = o.clone();
                         right.start = end.clone();
-                        writes.push((right.key(), Some(right.encode())));
+                        writes.extend(right.writes());
                         self.rules.insert(right.start.clone(), right);
                     }
                 }
                 // (A key removed and written again in one batch: the
                 // last write wins.)
-                writes.push((rule.key(), Some(rule.encode())));
+                writes.extend(rule.writes());
                 self.rules.insert(rule.start.clone(), rule);
                 self.queue(writes);
             }
@@ -1622,6 +1678,14 @@ impl Driver {
             self.requests.push_back(Request::Split { range, at });
             return;
         }
+        // A rule's edge inside a range (PLAN.md §M25 G1): split there, so
+        // each range is one rule's (and kept: asked for, not by size).
+        if self.requests.is_empty()
+            && let Some((range, at)) = self.rule_edge()
+        {
+            self.requests.push_back(Request::Split { range, at });
+            return;
+        }
         let m = self.merging;
         if m.below_bytes == 0 || m.below_rate == 0 {
             return;
@@ -1652,6 +1716,25 @@ impl Driver {
         if let Some(left) = merge {
             self.requests.push_back(Request::Merge { left });
         }
+    }
+
+    /// A range a rule's edge falls inside, and the edge (none of the
+    /// system range's).
+    fn rule_edge(&self) -> Option<(GroupId, Vec<u8>)> {
+        let edges = self
+            .rules
+            .values()
+            .flat_map(|r| std::iter::once(r.start.clone()).chain(r.end.clone()));
+        for at in edges {
+            let inside = self
+                .ranges
+                .values()
+                .find(|d| d.id != SYSTEM && d.start < at && d.end.as_ref().is_none_or(|e| at < *e));
+            if let Some(d) = inside {
+                return Some((d.id, at));
+            }
+        }
+        None
     }
 
     /// The next change asked begun: its intent written (a split's new
@@ -2108,6 +2191,14 @@ impl Driver {
             let mut v = voters.clone();
             if let Some(b) = bad {
                 v.retain(|&x| x != b);
+            } else if voters.len() >= want
+                && self.lead_home(&rule, voters).is_none()
+                && rule.prefers(self.locality(l))
+            {
+                // Where its rule wants its leader, which no voter is
+                // (§M25 G2): in the place of the most crowded voter.
+                let w = self.most_crowded(voters);
+                v.retain(|&x| x != w);
             } else if voters.len() >= want {
                 // Not wanted any more — unless a voter may yet be found
                 // dead (a driver just elected, a node silent a while):
@@ -2141,11 +2232,41 @@ impl Driver {
                 None => Placement::Wait,
             };
         }
+        // No voter where its rule wants its leader (§M25 G2): a learner
+        // there, to take a voter's place.
+        if self.lead_home(&rule, voters).is_none()
+            && let Some(t) = self
+                .nodes
+                .keys()
+                .copied()
+                .filter(|&n| {
+                    !voters.contains(&n)
+                        && self.fit(n, &rule)
+                        && self.liveness(n) == Liveness::Live
+                        && !self.slow.contains(&n)
+                        && rule.prefers(self.locality(n))
+                })
+                .min_by_key(|&n| (load.get(&n).copied().unwrap_or(0), n))
+        {
+            return Placement::Move(voters.clone(), vec![t]);
+        }
+        // (The one voter where its leader is wanted stays.)
+        let home = self
+            .lead_home(&rule, voters)
+            .filter(|_| !rule.lead.is_empty());
         if voters.len() > want {
             // The most crowded, then the most loaded, goes.
             let out = voters
                 .iter()
                 .copied()
+                .filter(|&v| {
+                    Some(v) != home
+                        || voters
+                            .iter()
+                            .filter(|&&x| rule.prefers(self.locality(x)))
+                            .count()
+                            > 1
+                })
                 .max_by_key(|&v| {
                     (
                         self.crowding(v, voters),
@@ -2163,7 +2284,14 @@ impl Driver {
         // Each swap lowers the localities the voters share, so swaps end.
         let worst = self.most_crowded(voters);
         let keep: Vec<NodeId> = voters.iter().copied().filter(|&v| v != worst).collect();
-        if let Some(t) = self.target(&rule, &keep, voters, &load)
+        let sole_home = home == Some(worst)
+            && voters
+                .iter()
+                .filter(|&&x| rule.prefers(self.locality(x)))
+                .count()
+                == 1;
+        if !sole_home
+            && let Some(t) = self.target(&rule, &keep, voters, &load)
             && !self.slow.contains(&t)
             && self.crowding(t, &keep) < self.crowding(worst, &keep)
         {
@@ -2217,6 +2345,19 @@ impl Driver {
     }
 
     /// The voter sharing the most of its locality with the others.
+    /// Node `n`'s locality (none known: empty).
+    fn locality(&self, n: NodeId) -> &[u8] {
+        self.nodes.get(&n).map_or(&[][..], |r| &r.locality[..])
+    }
+
+    /// A voter where `rule` wants its leaders (any, when it names none).
+    fn lead_home(&self, rule: &Rule, voters: &[NodeId]) -> Option<NodeId> {
+        voters
+            .iter()
+            .copied()
+            .find(|&v| rule.prefers(self.locality(v)))
+    }
+
     fn most_crowded(&self, voters: &[NodeId]) -> NodeId {
         voters
             .iter()
@@ -2534,6 +2675,11 @@ impl Driver {
                 continue;
             };
             let rule = self.rule_of(g);
+            let loc = |v: NodeId| self.nodes.get(&v).map_or(&[][..], |r| &r.locality[..]);
+            // A leader where its rule does not want it (§M25 G2): handed
+            // to a voter where it does; else leaderships go only among
+            // those.
+            let misplaced = !rule.prefers(loc(from));
             let to = r
                 .voters
                 .iter()
@@ -2543,14 +2689,18 @@ impl Driver {
                         && self.fit(v, &rule)
                         && self.liveness(v) == Liveness::Live
                         && !self.slow.contains(&v)
+                        && rule.prefers(loc(v))
                 })
                 .min_by_key(|&v| (n(v), v));
             let Some(to) = to else {
                 continue;
             };
-            // Off a slow node before all (the gap counted as the most).
+            // Off a slow node before all (the gap counted as the most),
+            // then to where its rule wants it.
             let gain = if shed {
                 usize::MAX
+            } else if misplaced {
+                usize::MAX - 1
             } else if uneven(n(from), n(to)) {
                 n(from) - n(to)
             } else {
@@ -3378,8 +3528,16 @@ mod tests {
     /// Every range reported by `leaders[i]` (range i + 1) with `voters`,
     /// nodes 1–4 in zones of their own heard.
     fn reported_by(leaders: [NodeId; 3], voters: &[NodeId]) -> Driver {
+        reported_by_under(leaders, voters, None)
+    }
+
+    /// [`reported_by`] with `rule` asked first.
+    fn reported_by_under(leaders: [NodeId; 3], voters: &[NodeId], rule: Option<Rule>) -> Driver {
         let db = store();
         let mut d = load(&db);
+        if let Some(r) = rule {
+            d.request(Request::Rule(r));
+        }
         let ranges = [
             system_desc(),
             desc(2, &[1], Some(&[5])),
@@ -3562,6 +3720,48 @@ mod tests {
         );
     }
 
+    /// A rule's leaders' tiers (§M25 G2): a range led elsewhere is handed
+    /// to its voter there, before any evening; evening then keeps to
+    /// those voters.  A rule's edge inside a range asks it split there
+    /// (§M25 G1).
+    #[test]
+    fn leaders_go_where_their_rule_wants_them() {
+        let mut rule = Rule::everywhere(3);
+        rule.lead = vec![b"zone=3".to_vec()];
+        let mut d = reported_by_under([1, 2, 3], &[1, 2, 3], Some(rule));
+        let leads: Vec<_> = sends(&d.tick(30))
+            .into_iter()
+            .filter(|(_, c)| matches!(c, Control::Lead { .. }))
+            .collect();
+        // Range 2 to node 3; range 3 is there; the system range stays
+        // with the driver.
+        assert_eq!(leads, [(2, Control::Lead { range: 2, to: 3 })]);
+        assert_eq!(d.leader_counts().get(&3), Some(&2));
+        // Node 3 leading both is not uneven against nodes it may not go to.
+        assert!(d.lead_move(&d.leader_counts()).is_none());
+        // A rule over [3, 4): range 2 (from 1 to 5) split at 3 first.
+        let mut part = Rule::everywhere(3);
+        part.start = vec![3];
+        part.end = Some(vec![4]);
+        d.request(Request::Rule(part));
+        assert_eq!(d.rule_edge(), Some((2, vec![3])));
+
+        // No voter where the leaders are wanted: a learner there, swapped
+        // in for the most crowded voter once caught up, and kept.
+        let at = [(1, "zone=a"), (2, "zone=a"), (3, "zone=b"), (4, "zone=c")];
+        let mut lead = Rule::everywhere(3);
+        lead.lead = vec![b"zone=c".to_vec()];
+        let mut d = placing(&at, &[1, 2, 3], &[], &[]);
+        d.request(Request::Rule(lead.clone()));
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 2, 3], vec![4]));
+        let mut d = placing(&at, &[1, 2, 3], &[4], &[4]);
+        d.request(Request::Rule(lead.clone()));
+        assert_eq!(d.placement(2), Placement::Move(vec![1, 3, 4], vec![]));
+        let mut d = placing(&at, &[1, 3, 4], &[], &[]);
+        d.request(Request::Rule(lead));
+        assert_eq!(d.placement(2), Placement::Placed);
+    }
+
     /// A new replica goes where it adds diversity — another region over
     /// another zone of the same — then where fewest replicas are; nodes
     /// a rule excludes are never chosen.
@@ -3707,6 +3907,7 @@ mod tests {
             end: Some(vec![4]),
             replicas: 5,
             require: vec![b"region=eu".to_vec()],
+            lead: vec![b"region=eu".to_vec(), b"zone=a".to_vec()],
         };
         d.request(Request::Rule(rule.clone()));
         let out = d.tick(0);
@@ -3724,6 +3925,7 @@ mod tests {
                 (vec![4], None, 3),
             ]
         );
+        // Its leaders' tiers too (a record of their own).
         assert_eq!(load(&db).rules()[&vec![3]], rule);
         // Range 2 starts at 1: the first rule's.
         assert_eq!(d.rule_of(2).replicas, 3);

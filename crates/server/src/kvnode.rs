@@ -1246,3 +1246,135 @@ impl Outbox for Peers {
         }
     }
 }
+
+/// `nc_place(table, replicas, require, lead)` (PLAN.md §M25 G1): where a
+/// table's ranges go — `replicas` voters (1 to 7), on nodes whose
+/// locality holds every tier of `require` (`'region=eu'`; several
+/// comma-separated; `''` anywhere), led where `lead` says (`''`
+/// anywhere).  A NULL table: every table's (the whole SQL keyspace; a
+/// table's own rule stays over it).  The cluster splits its ranges at the
+/// table's edges and moves its replicas and leaders so.  Run on the
+/// server whose node runs the driver, as `nc_decommission()`.  A
+/// superuser's.
+pub struct Place;
+
+/// Tiers from their text: `key=value`, comma-separated.
+fn tiers_of(what: &str, s: Option<&nucleus_sql::Value>) -> nucleus_sql::Result<Vec<Vec<u8>>> {
+    let text = match s {
+        Some(nucleus_sql::Value::Text(t)) => t.as_str(),
+        _ => "",
+    };
+    let mut out = Vec::new();
+    for t in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        match t.split_once('=') {
+            Some((k, v)) if !k.is_empty() && !v.is_empty() && !v.contains('=') => {
+                out.push(t.as_bytes().to_vec());
+            }
+            _ => {
+                return Err(nucleus_sql::Error::invalid_parameter(format!(
+                    "{what} tier {t:?}: a locality's tier is key=value (region=eu)"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl nucleus_sql::ext::ScalarFunction for Place {
+    fn name(&self) -> &str {
+        "nc_place"
+    }
+
+    fn arity(&self) -> std::ops::RangeInclusive<usize> {
+        4..=4
+    }
+
+    fn resolve(
+        &self,
+        _: &[nucleus_sql::ext::ArgInfo],
+    ) -> nucleus_sql::Result<nucleus_sql::ext::Signature> {
+        use nucleus_sql::DataType as T;
+        use nucleus_sql::ext::Arg::Convert;
+        Ok(nucleus_sql::ext::Signature::new(
+            vec![
+                Convert(T::Text),
+                Convert(T::BigInt),
+                Convert(T::Text),
+                Convert(T::Text),
+            ],
+            nucleus_sql::ext::Returns::Type(Some(T::Text)),
+        ))
+    }
+
+    fn strict(&self) -> bool {
+        false
+    }
+
+    fn volatility(&self) -> nucleus_sql::ext::Volatility {
+        nucleus_sql::ext::Volatility::Volatile
+    }
+
+    fn call(
+        &self,
+        _: &nucleus_sql::ext::CallContext<'_>,
+        args: &[nucleus_sql::Value],
+    ) -> nucleus_sql::Result<nucleus_sql::Value> {
+        use nucleus_sql::Value as V;
+        nucleus_sql::ext::require_superuser("nc_place()")?;
+        let bad = nucleus_sql::Error::invalid_parameter;
+        let replicas = match args.get(1) {
+            Some(V::Int(n)) if (1..=7).contains(n) => *n as u8,
+            _ => return Err(bad("nc_place(): replicas is 1 to 7")),
+        };
+        let require = tiers_of("require", args.get(2))?;
+        let lead = tiers_of("lead", args.get(3))?;
+        let pre = nucleus_sql::Error::prerequisite;
+        let Some(k) = published() else {
+            return Err(pre("this server runs no node of the cluster's ranges"));
+        };
+        let (start, end) = match args.first() {
+            Some(V::Text(name)) => {
+                // (The cluster's catalog, whichever port this session is
+                // on: a table of the server's own store is not the
+                // cluster's.)
+                let kv = crate::clusterkv::ClusterKv::new(Arc::clone(&k))
+                    .map_err(|e| nucleus_sql::Error::internal(e.to_string()))?;
+                let txn = nucleus_kv::Kv::begin(&kv, nucleus_kv::TxnOptions::read_only())?;
+                let t = nucleus_sql::catalog::get_table(&*txn, name)?.ok_or_else(|| {
+                    nucleus_sql::Error::undefined_table(format!(
+                        "relation \"{name}\" does not exist"
+                    ))
+                })?;
+                let p = t.data_prefix();
+                let mut start = vec![0x01];
+                start.extend_from_slice(&p);
+                let mut end = vec![0x01];
+                end.extend_from_slice(&nucleus_kv::prefix_end(&p).expect("a table's prefix"));
+                (start, Some(end))
+            }
+            _ => (vec![0x01], None),
+        };
+        let rule = nucleus_raft::driver::Rule {
+            start,
+            end,
+            replicas,
+            require,
+            lead,
+        };
+        if k.ask(Request::Rule(rule)) {
+            return Ok(V::Text("placed".into()));
+        }
+        let s = k.status();
+        let at = s.driver_hint.and_then(|h| {
+            let d = s.directory.as_ref()?;
+            Some(format!(
+                " — node {h}, at {}",
+                String::from_utf8_lossy(d.address(h)?)
+            ))
+        });
+        Err(pre(&format!(
+            "this server's node does not run the driver: ask the one that does{}",
+            at.unwrap_or_default()
+        )))
+    }
+}

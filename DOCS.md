@@ -3554,6 +3554,21 @@ them — its node's directory, not asked of the driver:
   (again, if the driver moved), and with `--wait` follows the node's
   voters down to gone.  The leaving node may be the driver's own: the
   system range moves off it, and the driver with it.
+- **`nc_place(table, replicas, require, lead)`** (a superuser, §M25 G1,
+  G2): where a table's ranges go — `replicas` voters (1 to 7) on nodes
+  whose `--locality` holds every tier of `require` (`'region=eu'`,
+  several comma-separated, `''` anywhere), their leaders on nodes
+  holding every tier of `lead`.  A `NULL` table: the whole SQL keyspace
+  (a table's own rule stays over it).  The table is the cluster's (looked
+  up in its catalog, whichever port the session is on); asked of the
+  driver's server, as `nc_decommission()`.  A rule cuts back those it
+  overlaps; the driver splits a range a rule's edge falls inside
+  (asked for, so kept from merges), so each range is one rule's.  A
+  leader where its rule does not want it is handed to a voter where it
+  does, before leaderships are evened — evening then keeps to those
+  voters; with no voter there, a replica is added there in the place of
+  the most crowded voter.  The leaders' tiers are a record of their own
+  beside the rule's (`00 28 09`), which a build before passes over.
 
 **Timestamps for transactions** (`nucleus_raft::time`, §M21 T1, D29).
 A cluster takes them from one of two sources, chosen at `nucleus cluster

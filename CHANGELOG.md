@@ -10,6 +10,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- `nc_place(table, replicas, require, lead)` places a cluster's table:
+  its replicas' count and the localities they must stand in, and where
+  its leaders go (`'region=eu'`); the cluster splits its ranges at the
+  table's edges and moves replicas and leaders so (`NULL`: every
+  table).
 - A PostgreSQL foreign table can be read from a live copy:
   `OPTIONS (live_slot '…', publication '…', freshness_ms '…')` — read
   once, then kept by logical replication (`pgoutput`), reads within the
