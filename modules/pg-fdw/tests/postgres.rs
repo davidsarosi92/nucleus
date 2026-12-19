@@ -1147,6 +1147,52 @@ fn connector(pg: &Pg) {
         ),
         vec![vec!["2500", "7815625.00", "2026-01-02", "2250"]]
     );
+    // Groups and aggregates computed there (§M24.5 Y4): EXPLAIN shows
+    // them sent, the answer a local copy's.
+    s.execute("CREATE TABLE orders_here AS SELECT * FROM orders")
+        .unwrap();
+    let explain = |s: &mut Session, q: &str| -> String {
+        let p: Vec<Vec<String>> = rows(s, &format!("EXPLAIN {q}"));
+        p.concat().join("\n")
+    };
+    for q in [
+        "SELECT customer, count(*), sum(total), min(placed), max(note) FROM orders WHERE id > 100 GROUP BY customer ORDER BY customer",
+        "SELECT count(*), count(note), sum(id), max(customer) FROM orders WHERE placed < '2026-03-01'",
+        "SELECT customer, count(*) FROM orders GROUP BY customer HAVING count(*) > 357 ORDER BY 1",
+        "SELECT placed, count(*) FROM orders WHERE id <= 10 GROUP BY placed ORDER BY placed LIMIT 3",
+        "SELECT count(*), sum(total) FROM orders WHERE id > 5000",
+        "SELECT customer, count(*) FROM orders WHERE id > 5000 GROUP BY customer",
+        "SELECT note IS NULL, n FROM (SELECT note, count(*) AS n FROM orders GROUP BY note) t WHERE n > 1",
+    ] {
+        let plan = explain(&mut s, q);
+        assert!(plan.contains("Aggregate Sent:"), "{q}: {plan}");
+        assert_eq!(
+            rows(&mut s, q),
+            rows(&mut s, &q.replace("FROM orders", "FROM orders_here")),
+            "{q}"
+        );
+    }
+    // Not sent: what PostgreSQL would compute otherwise, or nucleus
+    // cannot say.
+    for q in [
+        "SELECT avg(total) FROM orders",
+        "SELECT count(DISTINCT customer) FROM orders",
+        "SELECT sum(id * 2) FROM orders",
+        "SELECT customer, count(*) FROM orders WHERE note LIKE '%5' OR id = 3 GROUP BY 1 ORDER BY 1",
+    ] {
+        let plan = explain(&mut s, q);
+        assert!(!plan.contains("Aggregate Sent:"), "{q}: {plan}");
+        assert_eq!(
+            rows(&mut s, q),
+            rows(&mut s, &q.replace("FROM orders", "FROM orders_here")),
+            "{q}"
+        );
+    }
+    // Text's extremes by bytes, whatever the remote column's collation.
+    assert_eq!(
+        rows(&mut s, "SELECT min(v), max(v) FROM \"Mixed Case\""),
+        vec![vec!["B", "b"]]
+    );
     // Conditions sent (EXPLAIN shows them), the answer as nucleus's own.
     let q = "SELECT id, customer FROM orders WHERE id BETWEEN 10 AND 12 AND customer <> 'c3' ORDER BY id";
     assert_eq!(

@@ -40,8 +40,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nucleus_sql::ext::foreign::{
-    Conjunct, Connector, Context, Location, Op, Options, Order, OrderKey, RemoteTable, Request,
-    Rows, SourceColumn, Support,
+    AggFunc, Aggregation, Conjunct, Connector, Context, Location, Op, Options, Order, OrderKey,
+    RemoteTable, Request, Rows, SourceColumn, Support,
 };
 use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 
@@ -360,6 +360,43 @@ impl Connector for Postgres {
         url(o).map(Location::Url).into_iter().collect()
     }
 
+    /// Counts of anything; sums of whole numbers and `numeric` (exact
+    /// in both — not of floating point, whose sums depend on the order
+    /// added and which nucleus sums exactly); minimums and maximums of
+    /// numbers but floating point, dates, times and text (by bytes,
+    /// `COLLATE "C"`); grouped by columns of a shared type but floating
+    /// point (equality under deterministic collations is the same).
+    fn aggregates(&self, _: &Options, cols: &[SourceColumn], a: &Aggregation) -> bool {
+        use DataType as T;
+        let groupable =
+            |t: DataType| sql_type(t).is_some() && !matches!(t, T::Real | T::Float | T::Interval);
+        a.group
+            .iter()
+            .all(|&g| cols.get(g).is_some_and(|c| groupable(c.ty)))
+            && a.aggs.iter().all(|c| {
+                let col = c.column.and_then(|i| cols.get(i));
+                match (c.func, col) {
+                    (AggFunc::Count, _) => c.column.is_none() || col.is_some(),
+                    (AggFunc::Sum, Some(col)) => {
+                        matches!(col.ty, T::SmallInt | T::Integer | T::BigInt | T::Numeric)
+                    }
+                    (AggFunc::Min | AggFunc::Max, Some(col)) => matches!(
+                        col.ty,
+                        T::SmallInt
+                            | T::Integer
+                            | T::BigInt
+                            | T::Numeric
+                            | T::Text
+                            | T::Date
+                            | T::Time
+                            | T::Timestamp
+                            | T::TimestampTz
+                    ),
+                    _ => false,
+                }
+            })
+    }
+
     fn bid(&self, _: &Options, cols: &[SourceColumn], c: &Conjunct) -> Support {
         if deparse(c, cols).is_some() {
             Support::Exact
@@ -421,15 +458,43 @@ impl Connector for Postgres {
     ) -> Result<Rows> {
         let table = remote_table(o)?;
         let fetch = o.number("fetch_size", 1..=1_000_000)?.unwrap_or(10_000);
-        // The columns read (the others NULL here, not sent for).
-        let read: Vec<usize> = (0..cols.len()).filter(|&i| req.reads(i)).collect();
-        let list = if read.is_empty() {
-            "NULL".to_string()
-        } else {
-            read.iter()
-                .map(|&i| quote_ident(&cols[i].name))
-                .collect::<Vec<_>>()
-                .join(", ")
+        // The columns read (the others NULL here, not sent for) — or the
+        // groups' and the aggregates' (§M24.5 Y4).
+        let (read, list, group_by) = match &req.aggregate {
+            Some(a) => {
+                let mut items: Vec<String> =
+                    a.group.iter().map(|&g| quote_ident(&cols[g].name)).collect();
+                let group_by = items.join(", ");
+                for c in &a.aggs {
+                    items.push(match c.column {
+                        None => "count(*)".to_string(),
+                        Some(i) => {
+                            let name = quote_ident(&cols[i].name);
+                            let collated = matches!(c.func, AggFunc::Min | AggFunc::Max)
+                                && cols[i].ty == DataType::Text;
+                            if collated {
+                                format!("{}({name} COLLATE \"C\")", c.func.sql())
+                            } else {
+                                format!("{}({name})", c.func.sql())
+                            }
+                        }
+                    });
+                }
+                let read: Vec<usize> = (0..items.len()).collect();
+                (read, items.join(", "), Some(group_by))
+            }
+            None => {
+                let read: Vec<usize> = (0..cols.len()).filter(|&i| req.reads(i)).collect();
+                let list = if read.is_empty() {
+                    "NULL".to_string()
+                } else {
+                    read.iter()
+                        .map(|&i| quote_ident(&cols[i].name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                (read, list, None)
+            }
         };
         let mut sql = format!("SELECT {list} FROM {table}");
         let conds: Vec<String> = req
@@ -444,6 +509,10 @@ impl Connector for Postgres {
         if !conds.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&conds.join(" AND "));
+        }
+        if let Some(g) = group_by.filter(|g| !g.is_empty()) {
+            sql.push_str(" GROUP BY ");
+            sql.push_str(&g);
         }
         if !req.order.is_empty() {
             let keys: Vec<String> = req
@@ -464,7 +533,10 @@ impl Connector for Postgres {
         let mut client = connect(self, cx, o)?;
         client.begin(Isolation::RepeatableRead, true)?;
         client.execute(&format!("DECLARE nucleus_read NO SCROLL CURSOR FOR {sql}"))?;
-        let width = cols.len();
+        let width = match &req.aggregate {
+            Some(a) => a.group.len() + a.aggs.len(),
+            None => cols.len(),
+        };
         let mut converter: Option<RowConverter> = None;
         let mut batch: std::vec::IntoIter<Vec<Value>> = Vec::new().into_iter();
         let mut client = Some(client);

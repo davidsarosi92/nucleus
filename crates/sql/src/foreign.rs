@@ -289,6 +289,79 @@ pub struct Request {
     /// The order wanted, with `limit` (a top-n the connector took: the
     /// first `limit` rows by it, in it).  Empty: any order.
     pub order: Vec<Order>,
+    /// Groups and aggregates the connector took ([`Connector::aggregates`]):
+    /// its rows are then the groups' (the conjuncts filter the table's
+    /// rows before; the limit counts groups).
+    pub aggregate: Option<Aggregation>,
+}
+
+/// An aggregate a connector may compute where the rows are (PLAN.md
+/// §M24.5 Y4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggFunc {
+    /// `count(*)`, `count(column)`.
+    Count,
+    /// `sum(column)`.
+    Sum,
+    /// `min(column)`.
+    Min,
+    /// `max(column)`.
+    Max,
+}
+
+impl AggFunc {
+    /// Its SQL name.
+    pub fn sql(self) -> &'static str {
+        match self {
+            AggFunc::Count => "count",
+            AggFunc::Sum => "sum",
+            AggFunc::Min => "min",
+            AggFunc::Max => "max",
+        }
+    }
+}
+
+/// One aggregate of an [`Aggregation`]: its function over a column (a
+/// position among the table's), or `count(*)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggCall {
+    /// The function.
+    pub func: AggFunc,
+    /// Its column; `None`: `count(*)`.
+    pub column: Option<usize>,
+}
+
+/// `GROUP BY` and aggregates sent to a source: the rows it returns are
+/// one a group (one in all without groups), each the group's columns'
+/// values then each aggregate's, as PostgreSQL's `SELECT g…, agg… FROM t
+/// WHERE … GROUP BY g…` gives them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aggregation {
+    /// The columns grouped by (positions among the table's).
+    pub group: Vec<usize>,
+    /// The aggregates.
+    pub aggs: Vec<AggCall>,
+}
+
+impl Aggregation {
+    /// It shown, the columns named by `names`.
+    pub fn show(&self, names: &[String]) -> String {
+        let n = |c: usize| names.get(c).cloned().unwrap_or_else(|| format!("#{c}"));
+        let aggs: Vec<String> = self
+            .aggs
+            .iter()
+            .map(|a| match a.column {
+                None => "count(*)".to_string(),
+                Some(c) => format!("{}({})", a.func.sql(), n(c)),
+            })
+            .collect();
+        let mut s = aggs.join(", ");
+        if !self.group.is_empty() {
+            let g: Vec<String> = self.group.iter().map(|&c| n(c)).collect();
+            s.push_str(&format!(" GROUP BY {}", g.join(", ")));
+        }
+        s
+    }
 }
 
 impl Request {
@@ -419,6 +492,20 @@ pub trait Connector: Send + Sync {
     /// asked — or decline.  Default: no.
     fn sorts(&self, options: &Options, columns: &[SourceColumn], order: &[Order]) -> bool {
         let _ = (options, columns, order);
+        false
+    }
+
+    /// Whether it computes `aggregation` where the rows are, as
+    /// PostgreSQL would (the same groups and values nucleus's own
+    /// aggregates give); a read then asks it in [`Request::aggregate`].
+    /// Default: no.
+    fn aggregates(
+        &self,
+        options: &Options,
+        columns: &[SourceColumn],
+        aggregation: &Aggregation,
+    ) -> bool {
+        let _ = (options, columns, aggregation);
         false
     }
 
@@ -1440,6 +1527,9 @@ pub struct Source {
     pub server_options: Vec<(String, String)>,
     /// Its columns.
     pub columns: Vec<SourceColumn>,
+    /// Groups and aggregates its connector computes (§M24.5 Y4), and the
+    /// columns it then returns (the groups', the aggregates').
+    pub aggregate: Option<(Aggregation, Vec<SourceColumn>)>,
 }
 
 impl std::fmt::Debug for Source {
@@ -1461,6 +1551,7 @@ impl Source {
             options: t.options.clone(),
             server_options: s.options,
             columns: t.columns.clone(),
+            aggregate: None,
         })
     }
 
@@ -1491,12 +1582,28 @@ impl Source {
             options: all,
             server_options: Vec::new(),
             columns,
+            aggregate: None,
         })
     }
 
-    /// Its column names.
+    /// Its column names (the table's).
     pub fn names(&self) -> Vec<String> {
         self.columns.iter().map(|c| c.name.clone()).collect()
+    }
+
+    /// The columns a read returns: the table's, or the groups' and the
+    /// aggregates' when its connector aggregates.
+    pub fn output(&self) -> &[SourceColumn] {
+        match &self.aggregate {
+            Some((_, out)) => out,
+            None => &self.columns,
+        }
+    }
+
+    /// Whether its connector computes `aggregation` (no I/O).
+    pub fn aggregates(&self, aggregation: &Aggregation) -> bool {
+        connector(&self.wrapper)
+            .is_ok_and(|c| c.aggregates(&self.plan_options(), &self.columns, aggregation))
     }
 
     /// The options the connector plans with: the server's, then the
@@ -1560,15 +1667,25 @@ impl Source {
     pub fn scan(&self, call: &CallContext, request: &Request) -> Result<Rows> {
         let (c, o, admin) = self.opened(call)?;
         let cx = context(call, &*c, &o, admin)?;
+        let mut request = request.clone();
+        if let Some((a, _)) = &self.aggregate {
+            request.aggregate = Some(a.clone());
+            request.columns = None;
+        }
+        let request = &request;
         let rows = c.scan(&cx, &o, &self.columns, request)?;
-        let types: Vec<DataType> = self.columns.iter().map(|c| c.ty).collect();
-        let names = self.names();
+        let types: Vec<DataType> = self.output().iter().map(|c| c.ty).collect();
+        let names: Vec<String> = self.output().iter().map(|c| c.name.clone()).collect();
         let width = types.len();
         let source = self.name.clone();
         // A whole read's rows, counted for the next plans' estimates.
         let rows: Rows = Box::new(Observed {
             rows,
-            key: (request.conjuncts.is_empty() && request.limit.is_none()).then(|| self.identity()),
+            // (Not a read of groups: they are not the table's rows.)
+            key: (request.conjuncts.is_empty()
+                && request.limit.is_none()
+                && request.aggregate.is_none())
+            .then(|| self.identity()),
             count: 0,
         });
         Ok(Box::new(rows.map(move |r| {
@@ -1595,9 +1712,11 @@ impl Source {
         })))
     }
 
-    /// Whether its connector may read it as columns (no I/O).
+    /// Whether its connector may read it as columns (no I/O; not when it
+    /// aggregates).
     pub fn batches(&self) -> bool {
-        connector(&self.wrapper).is_ok_and(|c| c.batches(&self.plan_options()))
+        self.aggregate.is_none()
+            && connector(&self.wrapper).is_ok_and(|c| c.batches(&self.plan_options()))
     }
 
     /// [`scan`](Self::scan) as columns ([`Connector::scan_columns`]): the
@@ -1605,7 +1724,7 @@ impl Source {
     /// cast, as a row's are).  `None` when the connector reads it as rows
     /// only (or under a limit).
     pub fn scan_columns(&self, call: &CallContext, request: &Request) -> Result<Option<Vec<Part>>> {
-        if request.limit.is_some() {
+        if request.limit.is_some() || self.aggregate.is_some() {
             return Ok(None);
         }
         let (c, o, admin) = self.opened(call)?;
@@ -2171,6 +2290,7 @@ fn foreign_sources<'p>(
 ) -> bool {
     use crate::plan::{JoinType, Plan};
     match plan {
+        Plan::Foreign { source, .. } if source.aggregate.is_some() => false,
         Plan::Foreign { .. } => {
             out.push((plan, col));
             true

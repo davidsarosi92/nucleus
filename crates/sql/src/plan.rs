@@ -1002,7 +1002,7 @@ impl Plan {
             Plan::Recursive { base, .. } => base.width(),
             Plan::WorkTable { width, .. } | Plan::Function { width, .. } => *width,
             Plan::View { view } => view.columns().len(),
-            Plan::Foreign { source, .. } => source.columns.len(),
+            Plan::Foreign { source, .. } => source.output().len(),
         }
     }
 
@@ -1311,6 +1311,9 @@ impl Plan {
                             .collect::<Vec<_>>()
                             .join(", ")
                     ));
+                }
+                if let Some((a, _)) = &source.aggregate {
+                    s.push_str(&format!(" Aggregate Sent: {}", a.show(&source.names())));
                 }
                 if let Some(l) = limit {
                     s.push_str(&format!(" Limit Sent: {l}"));

@@ -43,10 +43,123 @@ pub fn optimize(plan: Plan, txn: &dyn KvTxn) -> Plan {
     let plan = lookups(crate::eager::eager(plan, &stats), &stats);
     let plan = crate::narrow::narrow(sorted(crate::distinct::two_level(plan)));
     let plan = crate::hybrid::fused(plan);
-    foreign_limits(postponed(ranked(
+    foreign_limits(foreign_aggregates(postponed(ranked(
         method_filters(adaptive(same_rows(plan), &stats)),
         &stats,
-    )))
+    ))))
+}
+
+/// `GROUP BY` and aggregates right above a foreign table (a projection
+/// of its columns between) sent to its connector when it takes them
+/// (PLAN.md §M24.5 Y4): `count`, `sum`, `min`, `max` of columns, grouped
+/// by columns, every condition sent before (none checked here) — the
+/// scan then returns the groups.
+fn foreign_aggregates(plan: Plan) -> Plan {
+    let plan = map_children(plan, &foreign_aggregates);
+    let Plan::Aggregate { input, group, aggs } = plan else {
+        return plan;
+    };
+    match aggregated(&input, &group, &aggs) {
+        Some(p) => p,
+        None => Plan::Aggregate { input, group, aggs },
+    }
+}
+
+/// The foreign scan computing `group` and `aggs` over `input`, if its
+/// connector takes them.
+fn aggregated(input: &Plan, group: &[Expr], aggs: &[crate::plan::Agg]) -> Option<Plan> {
+    use crate::foreign::{AggCall, AggFunc, Aggregation, SourceColumn};
+    let (exprs, scan) = match input {
+        Plan::Project { input, exprs } => (Some(exprs), &**input),
+        p => (None, p),
+    };
+    let Plan::Foreign {
+        source,
+        pushed,
+        filter: None,
+        limit: None,
+        order,
+        estimate,
+    } = scan
+    else {
+        return None;
+    };
+    if !order.is_empty() || source.aggregate.is_some() {
+        return None;
+    }
+    let column = |e: &Expr| -> Option<usize> {
+        let e = match exprs {
+            Some(es) => match e {
+                Expr::Column(i) => es.get(*i)?,
+                _ => return None,
+            },
+            None => e,
+        };
+        match e {
+            Expr::Column(c) if *c < source.columns.len() => Some(*c),
+            _ => None,
+        }
+    };
+    let groups: Vec<usize> = group.iter().map(column).collect::<Option<_>>()?;
+    let mut calls = Vec::with_capacity(aggs.len());
+    let mut out: Vec<SourceColumn> = groups.iter().map(|&g| source.columns[g].clone()).collect();
+    for a in aggs {
+        if a.distinct || !a.order.is_empty() {
+            return None;
+        }
+        let func = match a.func.name() {
+            "count" => AggFunc::Count,
+            "sum" => AggFunc::Sum,
+            "min" => AggFunc::Min,
+            "max" => AggFunc::Max,
+            _ => return None,
+        };
+        let col = match (func, a.args.as_slice()) {
+            (AggFunc::Count, []) => None,
+            (_, [arg]) => Some(column(arg)?),
+            _ => return None,
+        };
+        let info: Vec<crate::ext::ArgInfo> = col
+            .iter()
+            .map(|&c| crate::ext::ArgInfo {
+                ty: Some(source.columns[c].ty),
+                text_literal: false,
+            })
+            .collect();
+        let ty = match a.func.resolve(&info).ok()?.returns {
+            crate::ext::Returns::Type(Some(t)) => t,
+            crate::ext::Returns::Common => source.columns[col?].ty,
+            _ => return None,
+        };
+        out.push(SourceColumn {
+            name: func.sql().to_string(),
+            ty,
+            nullable: true,
+        });
+        calls.push(AggCall { func, column: col });
+    }
+    let aggregation = Aggregation {
+        group: groups,
+        aggs: calls,
+    };
+    if !source.aggregates(&aggregation) {
+        return None;
+    }
+    let estimate = if aggregation.group.is_empty() {
+        Some(1.0)
+    } else {
+        estimate.map(|e| (e * 0.1).max(1.0))
+    };
+    let mut source = source.clone();
+    source.aggregate = Some((aggregation, out));
+    Some(Plan::Foreign {
+        source,
+        pushed: pushed.clone(),
+        filter: None,
+        limit: None,
+        order: Vec::new(),
+        estimate,
+    })
 }
 
 /// The values only the output needs computed after the limit, on the
@@ -1495,6 +1608,12 @@ fn push_into(plan: Plan, mut preds: Vec<Expr>, st: &Stats) -> Plan {
                 above,
             )
         }
+        // A scan that aggregates: its rows are groups, checked here.
+        p @ Plan::Foreign { .. }
+            if matches!(&p, Plan::Foreign { source, .. } if source.aggregate.is_some()) =>
+        {
+            filtered(p, preds)
+        }
         // A foreign table: each conjunct offered to its connector (PLAN.md
         // §M24) — sent if it bids, checked here unless it bid exact.
         Plan::Foreign {
@@ -1616,7 +1735,7 @@ fn foreign_top_n(input: &mut Plan, keys: &[crate::plan::SortKey], n: u64) {
     else {
         return;
     };
-    if !order.is_empty() {
+    if !order.is_empty() || source.aggregate.is_some() {
         return;
     }
     let resolve = |e: &Expr| -> Option<Expr> {

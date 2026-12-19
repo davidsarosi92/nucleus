@@ -11721,6 +11721,19 @@ intervals) against a typed literal — `=`, `<>`, `IN` and `IS NULL` as
 written, ranges and `[I]LIKE` on text under `COLLATE "C"` (nucleus
 orders text by its bytes; a remote column has its own collation) — and
 a `LIMIT` when everything was sent, with its order (a top-n, above).
+`GROUP BY` and aggregates right above a foreign table whose conditions
+were all sent (`Connector::aggregates`, no I/O) are sent too: the scan
+returns the groups, `EXPLAIN` shows `Aggregate Sent: count(*), sum(total)
+GROUP BY customer`, and `HAVING`, ordering and what else the query
+computes stay here.  The `postgres` connector takes `count(*)` and
+`count` of any column, `sum` of whole numbers and `numeric` (exact in
+both; not floating point's, which depends on the order added), `min` and
+`max` of numbers but floating point, dates, times and text (by bytes,
+`COLLATE "C"`), grouped by columns of the shared types but floating point
+and intervals — not `DISTINCT`, an aggregate's `ORDER BY`, or an
+expression's (over a million rows, 50 groups: 160 ms sent, 620 ms read
+and grouped here).  `sum` of bigints is nucleus's type, bigint, out of
+range an error as here.
 pgvector's `vector` columns are read as nucleus's `vector`.  The address is
 `postgres://host:port/dbname` to `external_urls`.
 

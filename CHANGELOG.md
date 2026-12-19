@@ -29,6 +29,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   statement over the same files reads each footer once (over S3, a third
   fewer requests).
 
+- A PostgreSQL foreign table's `GROUP BY` and `count`, `sum`, `min`,
+  `max` computed by PostgreSQL when they are right above it: the groups
+  come back, not the rows (a million rows in 50 groups: 160 ms, not
+  620 ms).
+
 - The install scripts at `https://download.nucleusdb.org/install.sh`
   and `/install.ps1` (the newest release's); they download from the
   release mirror, from the GitHub release when the mirror lacks a

@@ -46,6 +46,7 @@ checked against.
 - **Apache Hive's and Spark's partitioned layout (`key=value` directories, `__HIVE_DEFAULT_PARTITION__`); DuckDB's `hive_partitioning` and `filename` options (their documentation)** — a pattern's directories as columns, files decided by them before they are read, the file's name as a column. §M24.5 Y1.
 - **DuckDB's CSV sniffer and Python's `csv.Sniffer` (their documentation)** — a CSV file's delimiter chosen by the most consistent field count of its first records, its header by a first row whose values are not of the columns' types. §M24.5 Y2.
 - **The Hugging Face Hub's `hf://` paths (huggingface_hub's `HfFileSystem`, its documentation) and its tree API** — files of a repository by name and revision, patterns over its tree. §M24.5 Y2.
+- **postgres_fdw's aggregate pushdown (PostgreSQL 10, its documentation)** — `GROUP BY` and aggregates over a foreign table sent to its server, the groups returned; which aggregates and types are sent decided here (exact sums only, text's extremes under `COLLATE "C"`). §M24.5 Y4.
 - **DuckDB's `USING KEY` (Hirn & Grust, "A Fix for the Fixation on Fixpoints", CIDR 2023; DuckDB 2.0's meaning)** — a recursive query's rows kept as a table by key. §M14.34 G3.
 - **HyPer / Umbra's iterations; Datalog engines and Soufflé** — each round chooses its join by the rows the last one gave. §M14.34 G1.
 - **SQL/PGQ (ISO/IEC 9075-16:2023)** — `CREATE PROPERTY GRAPH`, `GRAPH_TABLE`, its patterns, labels and defaults, and what they mean. §M14.34 G4.

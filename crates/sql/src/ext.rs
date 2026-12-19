@@ -102,8 +102,9 @@ pub mod catalog {
 /// Federation's connector contract (PLAN.md §M24, [`crate::foreign`]).
 pub mod foreign {
     pub use crate::foreign::{
-        Columns, Conjunct, Connector, Context, Location, Op, Options, Order, OrderKey, Part,
-        Policy, RemoteTable, Request, Rows, SourceColumn, Support, matches, may_match, select,
+        AggCall, AggFunc, Aggregation, Columns, Conjunct, Connector, Context, Location, Op,
+        Options, Order, OrderKey, Part, Policy, RemoteTable, Request, Rows, SourceColumn, Support,
+        matches, may_match, select,
     };
 }
 

@@ -245,6 +245,7 @@ impl<C: Connector> Listed<C> {
                 .collect(),
             limit: req.limit,
             order: Vec::new(),
+            aggregate: None,
         };
         Ok(Some(Plan {
             files: listed,

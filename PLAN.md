@@ -21350,6 +21350,23 @@ depth, then the table formats, then the rest.
   sampling (`TABLESAMPLE`) into the planner's statistics; `INSERT`,
   `UPDATE`, `DELETE` on a foreign table; one snapshot per local
   transaction shared by its reads of a server.
+  - **Y4a aggregates** ✅ (2026-12-19): `Connector::aggregates` (no
+    I/O) and `Request::aggregate` (`Aggregation`: group columns,
+    `count`/`sum`/`min`/`max` of columns); `optimizer::foreign_aggregates`
+    turns an `Aggregate` right above a `Foreign` (a projection of
+    columns between, every condition sent, no limit or order) into the
+    scan of the groups, its output columns typed by nucleus's own
+    aggregates (`Source::output`).  An aggregating scan is read as rows,
+    is not a bind join's side, and its groups are not counted as the
+    table's rows for estimates.  The `postgres` connector sends only
+    what PostgreSQL computes as nucleus does: no floating-point sums
+    (order-dependent there, exact here), text's extremes under
+    `COLLATE "C"`, no float or interval groups.  Measured against
+    PostgreSQL 18 (local, release build), a million rows: 50 groups
+    `count(*), sum(numeric)` 160 ms sent / 620 ms read and grouped here
+    (3.9×); `count(*), sum` without groups 85 / 443 ms (5.2×).  From
+    postgres_fdw's documentation (aggregate pushdown, PostgreSQL 10);
+    its code not read.
 - **Y5 — Delta Lake.**  A table's log (`_delta_log`: JSON commits and
   Parquet checkpoints) read to its files at a version, their partition
   values and statistics deciding files before they are opened, deletion

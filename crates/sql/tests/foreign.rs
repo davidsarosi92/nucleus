@@ -261,6 +261,7 @@ impl Connector for Columnar {
             conjuncts: Vec::new(),
             limit: None,
             order: Vec::new(),
+            aggregate: None,
         };
         let rows: Vec<Row> = Memory.scan(cx, o, cols, &all)?.collect::<Result<_>>()?;
         let mut parts: Vec<Part> = Vec::new();
