@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use nucleus_sql::ext::foreign::{
     AggFunc, Aggregation, Change, Conjunct, Connector, Context, Join, JoinKind, Location, Op,
-    Options, Order, OrderKey, Remote, RemoteTable, Request, Rows, SourceColumn, Support,
+    Options, Order, OrderKey, Remote, RemoteTable, Request, Rows, SourceColumn, Support, matches,
 };
 use nucleus_sql::ext::{DataType, Error, Result, TypeRef, Value};
 
@@ -131,6 +131,34 @@ fn remote_table(o: &Options) -> Result<String> {
         Some((s, n)) => format!("{}.{}", quote_ident(s), quote_ident(n)),
         None => format!("public.{}", quote_ident(t)),
     })
+}
+
+/// The remote table's schema and name, unquoted.
+fn table_parts(o: &Options) -> Result<(String, String)> {
+    if let Some(t) = o.get("table_name") {
+        return Ok((
+            o.get("schema_name").unwrap_or("public").to_string(),
+            t.to_string(),
+        ));
+    }
+    let t = need(o, "table")?;
+    Ok(match t.split_once('.') {
+        Some((s, n)) => (s.to_string(), n.to_string()),
+        None => ("public".to_string(), t.to_string()),
+    })
+}
+
+/// A live copy's identity (§M24.5 Y10): its server, database, table and
+/// slot.
+fn live_id(o: &Options, live: &crate::live::Live) -> Result<String> {
+    let (s, t) = table_parts(o)?;
+    Ok(format!(
+        "{}:{}/{}/{s}.{t}/{}",
+        o.get("host").unwrap_or(""),
+        port(o)?,
+        o.get("dbname").unwrap_or(""),
+        live.slot
+    ))
 }
 
 /// A connection for this read, its session pinned.
@@ -530,12 +558,73 @@ impl Postgres {
     }
 }
 
+impl Postgres {
+    /// Whether the local transaction holds a remote one with this server
+    /// that wrote (none is begun to find out).
+    fn wrote_there(&self, cx: &Context, o: &Options) -> bool {
+        let id: Vec<&str> = ["host", "port", "dbname", "user", "sslmode", "secret"]
+            .iter()
+            .map(|k| o.get(k).unwrap_or(""))
+            .collect();
+        let key = format!("postgres\u{0}{}", id.join("\u{0}"));
+        let mut none = || -> Result<Box<dyn Remote>> { Err(Error::internal("none held")) };
+        matches!(
+            cx.transaction(&key, &mut none),
+            Ok(Some(h)) if h.downcast_ref::<Held>().is_some_and(|h| h.wrote.load(Relaxed))
+        )
+    }
+
+    /// A read of a live copy (§M24.5 Y10): its rows, fresh within its
+    /// freshness, the conditions tested here, the columns not asked
+    /// NULL, a sample's rows each with its chance.
+    fn live_scan(
+        &self,
+        cx: &Context,
+        o: &Options,
+        cols: &[SourceColumn],
+        req: &Request,
+        live: &crate::live::Live,
+    ) -> Result<Rows> {
+        let (schema, name) = table_parts(o)?;
+        let id = live_id(o, live)?;
+        let mut connect = || connect(self, cx, o);
+        let all = crate::live::rows(&id, live, &schema, &name, cols, &mut connect)?;
+        let mut out = Vec::new();
+        for (n, mut row) in all.into_iter().enumerate() {
+            if !req.conjuncts.iter().all(|c| matches(c, &row)) {
+                continue;
+            }
+            if let Some(p) = req.sample {
+                // A fixed spread of the positions (a sample, not a secret).
+                let h = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11;
+                if (h as f64) / ((1u64 << 53) as f64) >= p {
+                    continue;
+                }
+            }
+            for (i, v) in row.iter_mut().enumerate() {
+                if !req.reads(i) {
+                    *v = Value::Null;
+                }
+            }
+            out.push(row);
+            if req.order.is_empty() && req.limit.is_some_and(|l| out.len() as u64 >= l) {
+                break;
+            }
+        }
+        Ok(Box::new(out.into_iter().map(Ok)))
+    }
+}
+
 impl Connector for Postgres {
     fn name(&self) -> &str {
         "postgres"
     }
 
-    fn sorts(&self, _: &Options, cols: &[SourceColumn], order: &[Order]) -> bool {
+    fn sorts(&self, o: &Options, cols: &[SourceColumn], order: &[Order]) -> bool {
+        // A live copy's rows are sorted here.
+        if o.get("live_slot").is_some() {
+            return false;
+        }
         order.iter().all(|o| deparse_order(o, cols).is_some())
     }
 
@@ -546,6 +635,7 @@ impl Connector for Postgres {
         }
         o.number("fetch_size", 1..=1_000_000)?;
         o.number("connect_timeout", 1..=3600)?;
+        crate::live::Live::of(o)?;
         Ok(())
     }
 
@@ -559,7 +649,10 @@ impl Connector for Postgres {
     /// numbers but floating point, dates, times and text (by bytes,
     /// `COLLATE "C"`); grouped by columns of a shared type but floating
     /// point (equality under deterministic collations is the same).
-    fn aggregates(&self, _: &Options, cols: &[SourceColumn], a: &Aggregation) -> bool {
+    fn aggregates(&self, o: &Options, cols: &[SourceColumn], a: &Aggregation) -> bool {
+        if o.get("live_slot").is_some() {
+            return false;
+        }
         use DataType as T;
         a.group
             .iter()
@@ -619,6 +712,13 @@ impl Connector for Postgres {
         cols: &[SourceColumn],
         change: &Change,
     ) -> Result<u64> {
+        // A live copy's next read takes the changes, its freshness aside —
+        // committed with their WAL written (logical decoding reads that
+        // far), whatever the server's synchronous_commit.
+        let live = crate::live::Live::of(o)?;
+        if let Some(live) = &live {
+            crate::live::touched(&live_id(o, live)?);
+        }
         let table = remote_table(o)?;
         let conds = |cs: &[Conjunct]| -> Result<String> {
             if cs.is_empty() {
@@ -689,6 +789,11 @@ impl Connector for Postgres {
                 vec![format!("DELETE FROM {table}{}", conds(conjuncts)?)]
             }
         };
+        let statements: Vec<String> = live
+            .iter()
+            .map(|_| "SET LOCAL synchronous_commit = on".to_string())
+            .chain(statements)
+            .collect();
         match self.held(cx, o)? {
             Some(held) => {
                 held.wrote.store(true, Relaxed);
@@ -724,7 +829,10 @@ impl Connector for Postgres {
 
     /// Inner and left joins on equal columns of a type whose equality is
     /// nucleus's, the right rows' conditions as sent alone.
-    fn joins(&self, _: &Options, cols: &[SourceColumn], j: &Join) -> bool {
+    fn joins(&self, o: &Options, cols: &[SourceColumn], j: &Join) -> bool {
+        if o.get("live_slot").is_some() || j.right.get("live_slot").is_some() {
+            return false;
+        }
         remote_table(&j.right).is_ok()
             && j.keys.iter().all(|&(l, r)| {
                 l < j.left_width
@@ -736,7 +844,17 @@ impl Connector for Postgres {
             && j.right_conjuncts.iter().all(|c| deparse(c, cols).is_some())
     }
 
-    fn bid(&self, _: &Options, cols: &[SourceColumn], c: &Conjunct) -> Support {
+    /// A live copy's rows, once read.
+    fn estimate(&self, o: &Options) -> Option<f64> {
+        let live = crate::live::Live::of(o).ok()??;
+        crate::live::rows_held(&live_id(o, &live).ok()?).map(|n| n as f64)
+    }
+
+    fn bid(&self, o: &Options, cols: &[SourceColumn], c: &Conjunct) -> Support {
+        // A live copy tests every condition on its rows here.
+        if o.get("live_slot").is_some() {
+            return Support::Exact;
+        }
         if deparse(c, cols).is_some() {
             Support::Exact
         } else {
@@ -795,6 +913,15 @@ impl Connector for Postgres {
         cols: &[SourceColumn],
         req: &Request,
     ) -> Result<Rows> {
+        if let Some(live) = crate::live::Live::of(o)?
+            && req.aggregate.is_none()
+            && req.join.is_none()
+            // A transaction that wrote there reads there (its own writes
+            // seen).
+            && !self.wrote_there(cx, o)
+        {
+            return self.live_scan(cx, o, cols, req, &live);
+        }
         let table = remote_table(o)?;
         let fetch = o.number("fetch_size", 1..=1_000_000)?.unwrap_or(10_000);
         // A column's name: a join's qualified by its table (`l`, `r`).

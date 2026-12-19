@@ -11834,6 +11834,44 @@ remote writes stay, and autocommit does not run the statement again.  A
 read on a worker's thread, or outside a session, has a transaction of its
 own.
 
+*A live copy* (§M24.5 Y10; `live.rs`).  `OPTIONS (live_slot 'slot',
+publication 'pub' [, freshness_ms '1000'])` on a foreign table reads it
+from a copy held in this process, kept by PostgreSQL's logical
+replication:
+
+```sql
+-- there: CREATE PUBLICATION items_pub FOR TABLE shop.items;
+--        ALTER ROLE reader REPLICATION;   (and wal_level = logical)
+CREATE FOREIGN TABLE items (id int, name text, qty int) SERVER sales
+    OPTIONS (table 'shop.items', live_slot 'nucleus_items',
+             publication 'items_pub', freshness_ms '5000');
+```
+
+The first read makes the slot (`pg_create_logical_replication_slot(…,
+'pgoutput')`) when there is none, reads the table whole, then takes the
+slot's changes; a later read takes them first when the copy is older
+than `freshness_ms` — it sees the table as of at most that long ago, and
+the reads in between ask PostgreSQL nothing (a 2500-row table's
+filtered aggregate: 0.37 ms against 8.75 ms read there).  The changes
+come by SQL, `pg_logical_slot_get_binary_changes(slot, …,
+'proto_version', '1', 'publication_names', pub)`, `pgoutput`'s messages
+decoded here (relation, insert, update — a key changed too — delete,
+truncate; transactions rolled back never come).  Every change puts a
+whole row or removes a key, so the changes the first read already holds
+apply again harmlessly.  Rows are found by the table's primary key (one
+without is `0A000`); an unchanged TOAST value of a row the copy lacks,
+or a column it no longer has, reads the table anew.  Conditions,
+aggregates, joins and order are computed here on the copy.  A write
+through nucleus marks the copy stale (its next read takes the changes)
+and commits with `synchronous_commit = on` — logical decoding reads the
+WAL written, so a server's asynchronous commits reach the copy only
+after its WAL writer runs; a transaction that wrote reads PostgreSQL
+itself.  The slot is the copy's: taking its changes consumes them (one
+slot and publication a copy; other tables' changes are let go).  The
+copy lives as long as the process — a restart reads the table anew,
+the slot's changes since applied to it; dropping the slot is
+PostgreSQL's (`pg_drop_replication_slot`).
+
 Writes: `INSERT` (its rows made here — `VALUES` or a query, a column not
 named the remote default — sent 500 rows a statement), `UPDATE … SET
 column = value` and `DELETE`, their `WHERE` sent whole: every condition

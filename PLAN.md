@@ -325,7 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
-| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y9 (2026-12-19) |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ✅ Y1–Y10 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21280,7 +21280,7 @@ partitions, a footer and statistics cache, dialect sniffing, a
 costs, Bloom filters sent; ranking fusion across sources inside
 `IndexMethod::rank`; X10's retries, POST-bodied APIs and answer cache.
 
-### §M24.5 — Federation, the rest ⏳
+### §M24.5 — Federation, the rest ✅
 
 Numbered 2026-12-19, at the owner's word ("everything that is coding
 and can be done now, for the next release"): §M24's "Later" and what
@@ -21566,9 +21566,36 @@ depth, then the table formats, then the rest.
   and Parquet's `BloomFilter.md` (the split-block layout, already read
   for Parquet), Bloom joins (Mackert and Lohman's R* measurements,
   1986: semijoin keys as a bit vector); no source code read.
-- **Y10 — PostgreSQL's changes as a live copy.**  Logical replication
+- **Y10 — PostgreSQL's changes as a live copy** ✅ (2026-12-19).  Logical replication
   (`pgoutput`) into a local table, kept within a freshness the table
-  states; reads of it local.
+  states; reads of it local.  As built (`modules/pg-fdw/src/live.rs`): a
+  foreign table's `live_slot`, `publication`, `freshness_ms` (1000); the
+  copy is held in the process (rows by the primary key's texts, values
+  typed as declared), not a stored table — kept simple: a stored copy
+  would need the connector to write local tables, which no connector
+  does; a restart reads the table anew, which the idempotent changes
+  make correct.  The changes by SQL
+  (`pg_logical_slot_get_binary_changes`, protocol 1) rather than the
+  replication protocol's `START_REPLICATION` (CopyBoth): the same
+  messages through the client the connector has, pulled when a read
+  finds the copy older than its freshness.  Snapshot before the first
+  changes: each change a whole row put or a key removed, applied in
+  commit order, so the copy is the table as of the last change taken.
+  Reads within the freshness ask nothing; conditions (`Exact`, tested
+  by `matches`), aggregates, joins and sorts are not sent (computed on
+  the copy); ANALYZE's sample spread by position.  Writes through
+  nucleus mark it stale and commit with `synchronous_commit = on` (found
+  while testing: a server's asynchronous commits are not decoded before
+  their WAL is written — the test server runs `synchronous_commit =
+  off`); a transaction that wrote reads PostgreSQL.  Tested against
+  PostgreSQL 18 (`wal_level = logical`): a snapshot; inserts, updates,
+  a key moved, deletes, a rolled-back transaction; reads within the
+  freshness not asking; a write through nucleus seen next; TRUNCATE; a
+  table without a key `0A000`.  Measured (release, loopback): a
+  2500-row table's filtered `count`/`sum` 0.37 ms from the copy against
+  8.75 ms read there.  From PostgreSQL's documentation: "Logical
+  Replication Message Formats" and the logical decoding SQL interface;
+  no source read.
 
 Not in this milestone, recorded: materialized acceleration chosen by the
 planner (reflections); a foreign table's vector index kept by embedding

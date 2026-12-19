@@ -29,6 +29,7 @@
 pub mod client;
 pub mod connector;
 pub mod convert;
+mod live;
 pub mod quote;
 
 pub use client::{Client, Config, Error, SslMode};

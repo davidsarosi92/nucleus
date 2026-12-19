@@ -200,6 +200,9 @@ impl Pg {
             .args(["-c", "ssl=on"])
             .args(["-c", "shared_buffers=16MB", "-c", "max_connections=30"])
             .args(["-c", "fsync=off", "-c", "synchronous_commit=off"])
+            // Logical replication, for a live copy (§M24.5 Y10).
+            .args(["-c", "wal_level=logical", "-c", "max_replication_slots=4"])
+            .args(["-c", "max_wal_senders=4"])
             .env("LC_ALL", "en_US.UTF-8")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -1558,4 +1561,116 @@ fn connector(pg: &Pg) {
         vec![vec!["2500"]]
     );
     s.execute("RESET ROLE").unwrap();
+
+    // A live copy (§M24.5 Y10): the table read once, then its changes by
+    // logical replication; reads within the freshness ask nothing.
+    c.simple_query(
+        "CREATE TABLE shop.stock (id int4 PRIMARY KEY, name text, qty int4, note text);
+         INSERT INTO shop.stock VALUES (1, 'apple', 3, NULL), (2, 'pear', 5, 'ripe'), (3, 'fig', 1, NULL);
+         GRANT SELECT, INSERT ON shop.stock TO u_scram;
+         CREATE PUBLICATION stock_pub FOR TABLE shop.stock;
+         ALTER ROLE u_scram REPLICATION;",
+    )
+    .unwrap();
+    // (Logical decoding reads the WAL written: this server's
+    // synchronous_commit = off would hold a commit back until its WAL
+    // writer runs.)
+    c.simple_query("SET synchronous_commit = on").unwrap();
+    s.execute(
+        "CREATE FOREIGN TABLE stock (id int, name text, qty int, note text) SERVER shop \
+         OPTIONS (table 'shop.stock', live_slot 'nucleus_stock', publication 'stock_pub', freshness_ms '0')",
+    )
+    .unwrap();
+    let all = |s: &mut Session| rows(s, "SELECT id, name, qty, note FROM stock ORDER BY id");
+    assert_eq!(
+        all(&mut s),
+        vec![
+            vec!["1", "apple", "3", "NULL"],
+            vec!["2", "pear", "5", "ripe"],
+            vec!["3", "fig", "1", "NULL"]
+        ]
+    );
+    // Inserts, updates (a key changed too), deletes there: here at the
+    // next read.
+    c.simple_query(
+        "INSERT INTO shop.stock VALUES (4, 'kiwi', 9, 'new');
+         UPDATE shop.stock SET qty = qty + 10 WHERE id = 1;
+         UPDATE shop.stock SET id = 30, note = 'moved' WHERE id = 3;
+         DELETE FROM shop.stock WHERE id = 2;",
+    )
+    .unwrap();
+    // (A transaction rolled back: nothing of it.)
+    c.simple_query("BEGIN").unwrap();
+    c.simple_query("INSERT INTO shop.stock VALUES (5, 'lime', 0, NULL)")
+        .unwrap();
+    c.simple_query("ROLLBACK").unwrap();
+    assert_eq!(
+        all(&mut s),
+        vec![
+            vec!["1", "apple", "13", "NULL"],
+            vec!["4", "kiwi", "9", "new"],
+            vec!["30", "fig", "1", "moved"]
+        ]
+    );
+    // Conditions, a join, an aggregate: on the copy, here.
+    assert_eq!(
+        rows(&mut s, "SELECT count(*), sum(qty) FROM stock WHERE qty > 5"),
+        vec![vec!["2", "22"]]
+    );
+    let plan = rows(&mut s, "EXPLAIN SELECT count(*) FROM stock")
+        .concat()
+        .join("\n");
+    assert!(!plan.contains("Aggregate Sent"), "{plan}");
+    // Within its freshness a read asks nothing: a change there is not
+    // seen until the freshness is past.
+    s.execute("DROP FOREIGN TABLE stock").unwrap();
+    s.execute(
+        "CREATE FOREIGN TABLE stock (id int, name text, qty int, note text) SERVER shop \
+         OPTIONS (table 'shop.stock', live_slot 'nucleus_stock', publication 'stock_pub', freshness_ms '600000')",
+    )
+    .unwrap();
+    assert_eq!(all(&mut s).len(), 3);
+    c.simple_query("INSERT INTO shop.stock VALUES (6, 'plum', 2, NULL)")
+        .unwrap();
+    assert_eq!(all(&mut s).len(), 3);
+    // A write through nucleus: the next read takes the changes.
+    s.execute("INSERT INTO stock VALUES (7, 'date', 4, NULL)")
+        .unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM stock ORDER BY id"),
+        vec![vec!["1"], vec!["4"], vec!["6"], vec!["7"], vec!["30"]]
+    );
+    // TRUNCATE there empties it.
+    s.execute("DROP FOREIGN TABLE stock").unwrap();
+    s.execute(
+        "CREATE FOREIGN TABLE stock (id int, name text, qty int, note text) SERVER shop \
+         OPTIONS (table 'shop.stock', live_slot 'nucleus_stock', publication 'stock_pub', freshness_ms '0')",
+    )
+    .unwrap();
+    c.simple_query("TRUNCATE shop.stock").unwrap();
+    assert!(all(&mut s).is_empty());
+    c.simple_query("INSERT INTO shop.stock VALUES (8, 'yuzu', 1, NULL)")
+        .unwrap();
+    assert_eq!(all(&mut s), vec![vec!["8", "yuzu", "1", "NULL"]]);
+    // A table without a primary key, a publication without a slot.
+    c.simple_query("CREATE TABLE shop.nokey (a int4); GRANT SELECT ON shop.nokey TO u_scram;")
+        .unwrap();
+    s.execute(
+        "CREATE FOREIGN TABLE nokey (a int) SERVER shop \
+         OPTIONS (table 'shop.nokey', live_slot 'nucleus_nokey', publication 'stock_pub')",
+    )
+    .unwrap();
+    assert_eq!(s.execute("SELECT * FROM nokey").unwrap_err().code, "0A000");
+    assert_eq!(
+        s.execute(
+            "CREATE FOREIGN TABLE bad (a int) SERVER shop OPTIONS (table 'shop.nokey', publication 'p')"
+        )
+        .unwrap_err()
+        .code,
+        "22023"
+    );
+    c.simple_query(
+        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'nucleus_%'",
+    )
+    .unwrap();
 }
