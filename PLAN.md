@@ -325,6 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21278,6 +21279,76 @@ partitions, a footer and statistics cache, dialect sniffing, a
 `filename` column, parallel splits; per-source startup and per-row
 costs, Bloom filters sent; ranking fusion across sources inside
 `IndexMethod::rank`; X10's retries, POST-bodied APIs and answer cache.
+
+### §M24.5 — Federation, the rest ⏳
+
+Numbered 2026-12-19, at the owner's word ("everything that is coding
+and can be done now, for the next release"): §M24's "Later" and what
+its steps did not take, as steps.  The order puts first what serves
+the most reads (files: the form AI data comes in), then PostgreSQL's
+depth, then the table formats, then the rest.
+
+- **Y1 — files at any depth, their paths' columns.**  A `*` or `?` in
+  any part of a location's path, `**` any run of directories; a
+  directory's `key=value` part a column (hive partitioning, as Hive and
+  Spark write and DuckDB reads: on when every file has the same keys,
+  `hive_partitioning` to say), typed by its values as a CSV's columns
+  are, `__HIVE_DEFAULT_PARTITION__` NULL, `%xx` decoded; a condition on
+  such a column decides each file before it is opened; the file's
+  location a column (`filename_column 'name'`).  One layer over the
+  CSV, NDJSON, JSON and Parquet connectors, each asked for one file.
+  ✅ (2026-12-19) `modules/files/src/connect/listed.rs` (`Listed<C>`
+  over each file connector), `Access::expand` walking a tree or an S3
+  prefix (`glob_path`, `walk`; at most a million entries).  Found: a
+  pattern under an S3 prefix listed the bucket's top (`s3://b/d/*.csv`
+  matched `b`'s own keys) — the client was made for the bucket, the
+  prefix dropped; fixed, and `scripts/s3-test.sh` now reads a
+  partitioned tree from rclone's S3 (`*/*/part-*.csv`, `**`, a file
+  that fails to parse left unread by a key's condition).  A path's
+  `?` was taken for a URL's query when the connector was chosen by the
+  extension (`year=202?/*.csv`: "no connector"); a URL's only now.
+  From DuckDB's documentation (`hive_partitioning`, `filename`) and
+  Hive's layout; DuckDB's code not read.
+- **Y2 — files: what is read once.**  A cache of Parquet footers and
+  their statistics (by location and its version — size and mtime, an
+  ETag), CSV dialect sniffing (delimiter, quote, header), `hf://`
+  (Hugging Face datasets, by their HTTPS paths).
+- **Y3 — what was read, and with whose secret.**  The audit log naming
+  the sources a statement read; secrets scoped by a URL prefix (the
+  longest wins) beside a mapping's own.
+- **Y4 — PostgreSQL deeper.**  Aggregates and joins of two foreign
+  tables of one server sent to it; `ANALYZE` of a foreign table by
+  sampling (`TABLESAMPLE`) into the planner's statistics; `INSERT`,
+  `UPDATE`, `DELETE` on a foreign table; one snapshot per local
+  transaction shared by its reads of a server.
+- **Y5 — Delta Lake.**  A table's log (`_delta_log`: JSON commits and
+  Parquet checkpoints) read to its files at a version, their partition
+  values and statistics deciding files before they are opened, deletion
+  vectors applied; time travel by version.
+- **Y6 — Iceberg.**  A table by its metadata file or through a REST
+  catalog: snapshots, manifest lists and manifests (Avro, a reader of
+  the module's own), partition specs and column statistics deciding
+  files, position and equality deletes; time travel by snapshot.
+- **Y7 — APIs and tools.**  `http_json`'s retries (429 and 5xx, by
+  `Retry-After`), POST-bodied APIs, an answer cache with a time to live;
+  an MCP server's tools as table functions.
+- **Y8 — a remote catalog attached.**  `ATTACH` of another nucleus or a
+  PostgreSQL database: its schemas and tables reachable by name, their
+  columns asked when first used, not imported.
+- **Y9 — the planner's costs of sources.**  Per-source startup and
+  per-row costs (measured, kept), Bloom filters of a join's keys sent
+  to a source instead of the keys when many; ranking fusion across
+  sources inside `IndexMethod::rank`.
+- **Y10 — PostgreSQL's changes as a live copy.**  Logical replication
+  (`pgoutput`) into a local table, kept within a freshness the table
+  states; reads of it local.
+
+Not in this milestone, recorded: materialized acceleration chosen by the
+planner (reflections); a foreign table's vector index kept by embedding
+its rows on read; ADBC and Arrow Flight SQL (Arrow's formats: their own
+milestone); hybrid plans between an embedded nucleus and a server;
+Airbyte/Singer sources; data movement to a source; symmetric hash
+joins; Substrait.
 
 ### §M25 — Multi-region ⏸
 

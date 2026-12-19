@@ -10,6 +10,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Files by a pattern at any depth: `*` and `?` in any part of a path,
+  `**` for any run of directories, local and on S3.  Partitioned files
+  (`year=2025/month=3/…`, as Hive and Spark write them) read with their
+  keys as columns, a condition on a key leaving its other files unread;
+  `filename_column` adds each row's file.  Fixed: a pattern under an S3
+  prefix (`s3://bucket/dir/*.csv`) listed the bucket's top instead.
+
 - The install scripts at `https://download.nucleusdb.org/install.sh`
   and `/install.ps1` (the newest release's); they download from the
   release mirror, from the GitHub release when the mirror lacks a

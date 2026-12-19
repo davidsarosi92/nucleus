@@ -1101,3 +1101,177 @@ fn http_json_errors_secrets_and_what_may_be_read() {
     assert_eq!(targets(&asked), ["/ok/leaves"]);
     s.execute("RESET ROLE").unwrap();
 }
+
+// ---------------------------------------------------------------------
+// Patterns at any depth, hive partitions, file names (§M24.5 Y1)
+// ---------------------------------------------------------------------
+
+#[test]
+fn hive_partitions_and_file_names() {
+    let mut s = session();
+    let d = Dir::new("hive");
+    let put = |rel: &str, data: &[u8]| {
+        let p = d.0.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    };
+    put("year=2024/month=1/a.csv", b"id,v\n1,a\n2,b\n");
+    put("year=2024/month=2/b.csv", b"id,v\n3,c\n");
+    put("year=2025/month=1/c.csv", b"id,v\n4,d\n");
+    put("year=2025/month=1/notes.txt", b"not a table");
+    // Read only when a condition on the year does not rule it out.
+    put("year=2026/month=1/bad.csv", b"id,v\nnot a number,e\n");
+    let p = format!("{}/*/*/*.csv", d.path());
+    let deep = format!("{}/**/*.csv", d.path());
+    let few = format!("{}/year=202?/*/*.csv", d.path());
+    // The keys as columns typed by their values; a condition on one
+    // sends no file it rules out to be read.
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT year + 1, month, id, v FROM '{p}' WHERE year <= 2025 ORDER BY id")
+        ),
+        vec![
+            vec!["2025", "1", "1", "a"],
+            vec!["2025", "1", "2", "b"],
+            vec!["2025", "2", "3", "c"],
+            vec!["2026", "1", "4", "d"],
+        ]
+    );
+    // count(*) reads no column: every file counted, none parsed.
+    assert_eq!(one(&mut s, &format!("SELECT count(*) FROM '{p}'")), "5");
+    let e = s
+        .execute(&format!("SELECT sum(id) FROM '{p}'"))
+        .unwrap_err();
+    assert_eq!(e.code, "22P02", "{e}");
+    assert!(e.message.contains("bad.csv"), "{e}");
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT count(*) FROM '{deep}' WHERE year IN (2024, 2025)")
+        ),
+        "4"
+    );
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT sum(id) FROM '{few}' WHERE year < 2026 AND month = 1")
+        ),
+        "7"
+    );
+    // The same as columns, on one thread and several.
+    alike(
+        &mut s,
+        &format!(
+            "SELECT year, month, count(*), sum(id) FROM '{p}' WHERE year <> 2026 GROUP BY 1, 2 ORDER BY 1, 2"
+        ),
+    );
+    // The file's location as a column; the keys left out when asked.
+    let name = one(
+        &mut s,
+        &format!(
+            "SELECT f FROM read_csv('{p}', filename_column => 'f') WHERE year < 2026 AND id = 3"
+        ),
+    );
+    assert!(name.ends_with("/year=2024/month=2/b.csv"), "{name}");
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM read_csv('{p}', filename_column => 'f') \
+                 WHERE f LIKE '%month=2%'"
+            )
+        ),
+        "1"
+    );
+    let plain = rows(
+        &mut s,
+        &format!(
+            "SELECT * FROM read_csv('{}/year=2024/*/*.csv', hive_partitioning => 'false') ORDER BY id",
+            d.path()
+        ),
+    );
+    assert_eq!(plain, vec![vec!["1", "a"], vec!["2", "b"], vec!["3", "c"]]);
+    // A foreign table: its columns asked of the files once.
+    s.execute("CREATE SERVER files FOREIGN DATA WRAPPER csv")
+        .unwrap();
+    s.execute(&format!(
+        "CREATE FOREIGN TABLE parts SERVER files OPTIONS (location '{p}', filename_column 'source')"
+    ))
+    .unwrap();
+    assert_eq!(
+        one(
+            &mut s,
+            "SELECT string_agg(name || ' ' || type, ', ' ORDER BY position) \
+             FROM nc_catalog.foreign_columns WHERE table_name = 'parts'"
+        ),
+        "id bigint, v text, year bigint, month bigint, source text"
+    );
+    assert_eq!(
+        one(&mut s, "SELECT max(id) FROM parts WHERE year = 2025"),
+        "4"
+    );
+    // NULL's partition, Hive's name for it; keys escaped as Hive writes them.
+    put("k=__HIVE_DEFAULT_PARTITION__/x.csv", b"a\n1\n");
+    put("k=a%2Fb/y.csv", b"a\n2\n");
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT k, a FROM '{}/k=*/*.csv' ORDER BY a", d.path())
+        ),
+        vec![vec!["NULL", "1"], vec!["a/b", "2"]]
+    );
+    // A key that is also a column, and files whose keys differ.
+    put("dup/id=1/z.csv", b"id\n5\n");
+    let e = s
+        .execute(&format!("SELECT * FROM '{}/dup/*/*.csv'", d.path()))
+        .unwrap_err();
+    assert_eq!(e.code, "22023", "{e}");
+    assert_eq!(
+        one(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM read_csv('{}/dup/*/*.csv', hive_partitioning => 'false')",
+                d.path()
+            )
+        ),
+        "1"
+    );
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_csv('{}/**/*.csv', hive_partitioning => 'true')",
+            d.path()
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "22023", "{e}");
+}
+
+#[test]
+fn parquet_partitions_read_as_columns() {
+    let mut s = session();
+    let d = Dir::new("hive-parquet");
+    let f = std::fs::read(fixture("parquet-testing/alltypes_plain.parquet")).unwrap();
+    for (k, v) in [("region", "eu"), ("region", "us")] {
+        let dir = d.0.join(format!("{k}={v}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("part-0.parquet"), &f).unwrap();
+    }
+    let p = format!("{}/*/*.parquet", d.path());
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT region, count(*), sum(id) FROM '{p}' GROUP BY 1 ORDER BY 1")
+        ),
+        vec![vec!["eu", "8", "28"], vec!["us", "8", "28"]]
+    );
+    alike(
+        &mut s,
+        &format!(
+            "SELECT region, id, bool_col FROM '{p}' WHERE region = 'us' AND id > 3 ORDER BY id"
+        ),
+    );
+    alike(
+        &mut s,
+        &format!("SELECT count(*) FROM '{p}' WHERE region = 'eu'"),
+    );
+}

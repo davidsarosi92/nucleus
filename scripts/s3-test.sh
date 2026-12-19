@@ -32,6 +32,15 @@ fail() {
 }
 
 mkdir -p "$work/store/bkt"
+# Files for the reads by pattern (below), made before the server starts:
+# it caches what its directories list.
+for y in 2024 2025; do
+  for m in 1 2; do
+    mkdir -p "$work/store/bkt/hive/year=$y/month=$m"
+    printf 'id,v\n%s,a\n%s,b\n' "$y$m" "$y${m}0" >"$work/store/bkt/hive/year=$y/month=$m/part-0.csv"
+  done
+done
+printf 'id\nnot a number\n' >"$work/store/bkt/hive/year=2025/month=2/bad.csv"
 "$rclone" serve s3 --auth-key test-key,test-secret --addr 127.0.0.1:29000 "$work/store" \
   >"$work/rclone.log" 2>&1 &
 pid=$!
@@ -81,4 +90,17 @@ fi
 "$nucleus" restore s3://bkt/enc "$work/r5" --backup-key "$work/backup.key" >>"$work/restore.log" 2>&1 ||
   fail "the encrypted restore failed"
 test "$(count "$work/r5")" = "$last" || fail "the encrypted restore holds $(count "$work/r5"), not $last"
-echo "the s3 test passed: $first then $last, restored from the store, encrypted too"
+echo "== files read from there: a pattern at any depth, its directories' keys as columns"
+files() { # <query>: its one value (its output, an error's too, in sql.log)
+  local out
+  out=$("$nucleus" sql :memory: -c "$1" 2>&1) || true
+  printf '%s\n' "$out" >>"$work/sql.log"
+  printf '%s\n' "$out" | sed -n 3p | tr -d ' '
+}
+got=$(files "SELECT count(*) || '/' || sum(id) || '/' || sum(year) FROM 's3://bkt/hive/*/*/part-*.csv' WHERE year = 2024")
+test "$got" = "4/445313/8096" || fail "the partitioned read gave '$got'"
+got=$(files "SELECT count(*) FROM 's3://bkt/hive/**/*.csv' WHERE month = 1")
+test "$got" = "4" || fail "the read by ** gave '$got'"
+got=$(files "SELECT min(f) FROM read_csv('s3://bkt/hive/**/part-*.csv', filename_column => 'f')")
+test "$got" = "s3://bkt/hive/year=2024/month=1/part-0.csv" || fail "the file's name read as '$got'"
+echo "the s3 test passed: $first then $last, restored from the store, encrypted too; files read by pattern"

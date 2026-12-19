@@ -517,7 +517,14 @@ pub fn connector(name: &str) -> Result<Arc<dyn Connector>> {
 /// The connector that reads files ending in `.ext` (`FROM 'x.ext'`).
 pub fn by_extension(path: &str) -> Option<Arc<dyn Connector>> {
     let lower = path.to_ascii_lowercase();
-    let base = lower.split(['?', '#']).next().unwrap_or(&lower);
+    // A URL's query and fragment are no part of its name; a path's `?`
+    // is a pattern's.
+    let url = lower.contains("://") && !lower.starts_with("file://");
+    let base = if url {
+        lower.split(['?', '#']).next().unwrap_or(&lower)
+    } else {
+        &lower
+    };
     // `x.csv.gz`: the extension before a compression's.
     let mut parts: Vec<&str> = base.rsplit('/').next().unwrap_or(base).split('.').collect();
     if parts.len() > 2 && matches!(parts.last(), Some(&("gz" | "zst" | "zstd"))) {

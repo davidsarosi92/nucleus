@@ -11579,9 +11579,28 @@ read), the join itself a row at a time.
 answer held, so a file that changes mid-read is an error, not a mix) or
 `s3://bucket/key` (the server's `region`, `endpoint` and
 `access_key_id` options, the secret its secret key).  A `*` or `?` in
-the last part reads every file it matches in name order (an S3 prefix
-listed), with the first file's columns, others' by name.  `.gz` (read
-whole, up to 1 GiB) and `.zst` (streamed) are decompressed.
+any part of the path, or a part `**` (any run of directories, none
+among them), reads every file it matches in name order (a directory
+tree walked — a directory a link names not entered by `**` —, an S3
+prefix listed; a million entries at most), with the first file's
+columns, others' by name.  `.gz` (read whole, up to 1 GiB) and `.zst`
+(streamed) are decompressed.
+
+*The paths' columns* (§M24.5 Y1; `connect/listed.rs`, over `csv`,
+`ndjson`, `json` and `parquet`).  When every file a pattern matches has
+the same `key=value` directories — as Hive and Spark write a table
+partitioned by them (`sales/year=2025/month=3/part-0.parquet`) — each
+key is a column after the files' own, typed by its values as a CSV's
+columns are (`year` a `bigint`); `__HIVE_DEFAULT_PARTITION__` is NULL,
+`%xx` is decoded.  `hive_partitioning 'false'` reads without them,
+`'true'` refuses files whose keys differ; a key that is also a column
+of the files is refused (`22023`) until one is chosen.  A condition on
+such a column decides each file before it is opened: `WHERE year =
+2025` reads none of 2024's.  `filename_column 'f'` adds the file's
+location as the text column `f` (its conditions decide files too).
+Each file is then read by its connector alone — Parquet's row groups,
+a CSV's splits, as parts — the paths' columns constants of its batches.
+`SELECT region, count(*) FROM 's3://b/t/*/*.parquet' GROUP BY 1`.
 
 | Connector | Extensions | Options |
 |---|---|---|

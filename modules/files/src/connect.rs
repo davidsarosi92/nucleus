@@ -6,9 +6,11 @@
 //! `http_json` ([`HttpJson`]), a paged HTTP JSON API's items.
 //!
 //! A location is a path (`/data/orders.csv`, `file:///data/…`), an
-//! `https://` URL or an `s3://bucket/key`; a `*` or `?` in its last part
-//! names every file it matches (a directory's, an S3 prefix's), read in
-//! name order with the first one's columns.  `.gz` and `.zst` files are
+//! `https://` URL or an `s3://bucket/key`; a `*` or `?` in any part of
+//! its path, or `**` (any run of directories), names every file it
+//! matches (a directory tree's, an S3 prefix's), read in name order with
+//! the first one's columns — and, by `listed`, the `key=value` parts of
+//! their directories as columns (hive partitioning) and their names.  `.gz` and `.zst` files are
 //! decompressed (CSV, NDJSON, JSON).
 //!
 //! Each connector filters its rows itself — a condition it is offered is
@@ -30,6 +32,7 @@ use nucleus_sql::ext::{DataType, Error, Result, Row, Sel, Value, Vector, VectorB
 use crate::ByteSource;
 
 mod http_json;
+mod listed;
 
 pub use http_json::HttpJson;
 
@@ -89,52 +92,82 @@ impl Access {
             .map(|(_, v)| v.as_str())
     }
 
-    /// The files `location` names: itself, or those its pattern matches.
+    /// The files `location` names: itself, or those its pattern matches —
+    /// a `*` or `?` in any part of its path, `**` any run of directories
+    /// (none among them) — in name order.
     fn expand(&self, location: &str) -> Result<Vec<String>> {
-        let (dir, last) = match location.rfind('/') {
-            Some(i) => (&location[..i], &location[i + 1..]),
-            None => (".", location),
+        // Where the path starts: after a URL's host or bucket.
+        let start = match location.find("://") {
+            Some(i) if location.starts_with("file://") => i + 3,
+            Some(i) => location[i + 3..]
+                .find('/')
+                .map_or(location.len(), |j| i + 3 + j + 1),
+            None => 0,
         };
-        if !last.contains(['*', '?']) {
+        let parts: Vec<&str> = location[start..].split('/').collect();
+        let Some(first) = parts.iter().position(|p| p.contains(['*', '?'])) else {
             return Ok(vec![location.to_string()]);
+        };
+        if location.starts_with("https://") || location.starts_with("http://") {
+            return Err(Error::feature(
+                "a pattern in a URL (an HTTP server lists no files)",
+            ));
         }
+        let pattern = &parts[first..];
+        // The directory before the first part with a wildcard.
+        let fixed = parts[..first].join("/");
+        let root = format!("{}{fixed}", &location[..start]);
         let mut names: Vec<String> = if location.starts_with("s3://") {
-            let s3 = self.s3(&format!("{dir}/"))?;
+            let root = root.trim_end_matches('/');
+            let s3 = self.s3(root)?;
+            // The keys below the root's (a bucket's keys, its name left
+            // out), matched part by part.
+            let (bucket, below) = split_s3(root);
+            let below = if below.is_empty() {
+                below
+            } else {
+                format!("{below}/")
+            };
             let mut out = Vec::new();
             let mut next = None;
             for _ in 0..10_000 {
                 let page = s3
-                    .list_objects("", next.as_deref(), None)
+                    .list_objects(&below, next.as_deref(), None)
                     .map_err(|e| io(location, e))?;
-                out.extend(
-                    page.objects
-                        .into_iter()
-                        .filter(|o| !o.key.contains('/') && glob(last, &o.key))
-                        .map(|o| format!("{dir}/{}", o.key)),
-                );
+                out.extend(page.objects.into_iter().filter_map(|o| {
+                    let rel = o.key.strip_prefix(below.as_str())?;
+                    let parts: Vec<&str> = rel.split('/').collect();
+                    (!rel.ends_with('/') && glob_path(pattern, &parts))
+                        .then(|| format!("{bucket}/{}", o.key))
+                }));
                 match page.next {
                     Some(n) => next = Some(n),
                     None => break,
                 }
             }
             out
-        } else if location.starts_with("https://") || location.starts_with("http://") {
-            return Err(Error::feature(
-                "a pattern in a URL (an HTTP server lists no files)",
-            ));
         } else {
-            let path = dir.strip_prefix("file://").unwrap_or(dir);
-            let mut out = Vec::new();
-            for e in std::fs::read_dir(path).map_err(|e| io(dir, e))? {
-                let e = e.map_err(|e| io(dir, e))?;
-                let name = e.file_name().to_string_lossy().into_owned();
-                if e.file_type().map(|t| t.is_file()).unwrap_or(false) && glob(last, &name) {
-                    out.push(format!("{dir}/{name}"));
-                }
-            }
-            out
+            // "*.csv": the current directory's ("./a.csv"); "/*.csv": the
+            // root's.
+            let (dir, shown) = match fixed.as_str() {
+                "" if first > 0 => ("/".to_string(), root.trim_end_matches('/').to_string()),
+                "" => (".".to_string(), format!("{root}.")),
+                _ => (fixed.clone(), root.clone()),
+            };
+            let mut rel = Vec::new();
+            let mut seen = 0;
+            walk(
+                std::path::Path::new(&dir),
+                "",
+                pattern,
+                &mut rel,
+                &mut seen,
+                location,
+            )?;
+            rel.into_iter().map(|r| format!("{shown}/{r}")).collect()
         };
         names.sort();
+        names.dedup();
         for n in &names {
             self.policy.check(&location_of(n))?;
         }
@@ -235,6 +268,91 @@ fn glob(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
     at(&p, &n)
+}
+
+/// The most directory entries a pattern's listing looks at.
+const LIST_LIMIT: usize = 1_000_000;
+
+/// Whether a path's parts match a pattern's: each part by [`glob`], a
+/// `**` any run of parts (none among them).
+fn glob_path(pattern: &[&str], parts: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => parts.is_empty(),
+        Some((&"**", rest)) => (0..=parts.len()).any(|i| glob_path(rest, &parts[i..])),
+        Some((p, rest)) => parts
+            .split_first()
+            .is_some_and(|(n, more)| glob(p, n) && glob_path(rest, more)),
+    }
+}
+
+/// The files below the local directory `dir` whose path below it
+/// matches `pattern`'s parts (as [`glob_path`]), added to `out` as paths
+/// below it (`rel`'s).  A directory a link names is not entered by `**`.
+fn walk(
+    dir: &std::path::Path,
+    rel: &str,
+    pattern: &[&str],
+    out: &mut Vec<String>,
+    seen: &mut usize,
+    location: &str,
+) -> Result<()> {
+    let Some((first, rest)) = pattern.split_first() else {
+        return Ok(());
+    };
+    // (name, a directory, a file — what a link names)
+    let mut entries = Vec::new();
+    let read = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        // The first directory missing: the pattern's error; one below
+        // it: nothing there.
+        Err(e) if !rel.is_empty() && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(&dir.to_string_lossy(), e)),
+    };
+    for e in read {
+        let e = e.map_err(|e| io(&dir.to_string_lossy(), e))?;
+        *seen += 1;
+        if *seen > LIST_LIMIT {
+            return Err(Error::program_limit(format!(
+                "{location} lists more than {LIST_LIMIT} files and directories"
+            )));
+        }
+        let t = e.file_type().map_err(|e| io(&dir.to_string_lossy(), e))?;
+        let file = t.is_file() || (t.is_symlink() && e.path().is_file());
+        entries.push((
+            e.file_name().to_string_lossy().into_owned(),
+            t.is_dir(),
+            file,
+        ));
+    }
+    let below = |n: &str| {
+        if rel.is_empty() {
+            n.to_string()
+        } else {
+            format!("{rel}/{n}")
+        }
+    };
+    if *first == "**" {
+        walk(dir, rel, rest, out, seen, location)?;
+        for (n, is_dir, _) in &entries {
+            if *is_dir {
+                walk(&dir.join(n), &below(n), pattern, out, seen, location)?;
+            }
+        }
+    } else if rest.is_empty() {
+        out.extend(
+            entries
+                .iter()
+                .filter(|(n, _, file)| *file && glob(first, n))
+                .map(|(n, _, _)| below(n)),
+        );
+    } else {
+        for (n, is_dir, _) in &entries {
+            if *is_dir && glob(first, n) {
+                walk(&dir.join(n), &below(n), rest, out, seen, location)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct S3Source {
@@ -2121,10 +2239,10 @@ pub fn register(r: &mut nucleus_sql::ext::Registry) -> Result<()> {
 /// The connectors, for a registry.
 pub fn connectors() -> Vec<Arc<dyn Connector>> {
     vec![
-        Arc::new(Csv),
-        Arc::new(JsonFiles::lines()),
-        Arc::new(JsonFiles::document()),
-        Arc::new(Parquet),
+        Arc::new(listed::Listed(Csv)),
+        Arc::new(listed::Listed(JsonFiles::lines())),
+        Arc::new(listed::Listed(JsonFiles::document())),
+        Arc::new(listed::Listed(Parquet)),
         Arc::new(HttpJson),
     ]
 }
