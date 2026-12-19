@@ -12,8 +12,20 @@
   <licenses>
     <license>
       <name>MIT</name>
+      <url>https://opensource.org/license/mit</url>
     </license>
   </licenses>
+  <!-- What Maven Central asks of every pom (PLAN.md §M28 D3). -->
+  <developers>
+    <developer>
+      <name>Dávid Sárosi</name>
+      <url>https://github.com/davidsarosi92</url>
+    </developer>
+  </developers>
+  <scm>
+    <url>https://github.com/davidsarosi92/nucleus-java</url>
+    <connection>scm:git:https://github.com/davidsarosi92/nucleus-java.git</connection>
+  </scm>
   <build>
     <!-- The licence in the jar (PLAN.md §M28): META-INF/LICENSE. -->
     <resources>
@@ -26,6 +38,43 @@
       </resource>
     </resources>
   </build>
+  <!-- `mvn -P release package`: the sources and javadoc jars Maven Central
+       wants beside the jar (release.yml's maven job). -->
+  <profiles>
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <version>3.3.1</version>
+            <executions>
+              <execution>
+                <id>sources</id>
+                <goals><goal>jar-no-fork</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <version>3.11.2</version>
+            <configuration>
+              <doclint>none</doclint>
+              <quiet>true</quiet>
+            </configuration>
+            <executions>
+              <execution>
+                <id>javadoc</id>
+                <goals><goal>jar</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

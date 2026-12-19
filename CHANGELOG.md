@@ -10,6 +10,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Releases publish the drivers to their registries — crates.io
+  (`nucleus-client` and the MIT crates it needs), npm (`nucleus-db`, the
+  embedded edition's addon as `nucleus-db-<platform>-<arch>`), PyPI
+  (`nucleus-db`, a wheel per platform), Maven Central
+  (`io.github.davidsarosi92:nucleus-client`, `:nucleus-android`),
+  SwiftPM (`nucleus-swift`'s tags) and pub.dev (`nucleus_db`) — and the
+  image to Docker Hub with its SBOM and provenance, each once its
+  account is set up.
 - The root key can be released only to an attested trusted execution
   environment: `--root-kms attested-aws-kms:<key>` (a Nitro enclave,
   KMS's key policy on its measurement), `attested-azure-kv:<vault>/<key>/

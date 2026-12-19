@@ -17,7 +17,6 @@ import argparse
 import base64
 import hashlib
 import os
-import platform
 import re
 import subprocess
 import sys
@@ -33,23 +32,54 @@ def version():
     return re.search(r'^version = "([^"]+)"', text, re.M).group(1)
 
 
+def kind(lib):
+    """The library's format: elf, macho or pe (by its first bytes)."""
+    head = open(lib, "rb").read(4)
+    if head == b"\x7fELF":
+        return "elf"
+    if head[:2] == b"MZ":
+        return "pe"
+    if head in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+        return "macho"
+    sys.exit(f"build_wheel.py: {lib} is not a shared library (ELF, Mach-O or PE)")
+
+
+def arch_of(lib, k):
+    """The library's processor: x86_64, aarch64 (or arm64 for Mach-O)."""
+    b = open(lib, "rb").read(4096)
+    if k == "elf":
+        machine = int.from_bytes(b[18:20], "little")
+        return {62: "x86_64", 183: "aarch64"}.get(machine) or sys.exit(f"{lib}: ELF machine {machine}")
+    if k == "macho":
+        cpu = int.from_bytes(b[4:8], "little")
+        return {0x01000007: "x86_64", 0x0100000C: "arm64"}.get(cpu) or sys.exit(f"{lib}: Mach-O cpu {cpu:#x}")
+    pe = int.from_bytes(b[0x3C:0x40], "little")
+    machine = int.from_bytes(b[pe + 4:pe + 6], "little")
+    return {0x8664: "x86_64", 0xAA64: "aarch64"}.get(machine) or sys.exit(f"{lib}: PE machine {machine:#x}")
+
+
+def glibc_needed(lib):
+    """The newest glibc symbol version the library refers to (as
+    auditwheel finds it): the manylinux tag it can claim."""
+    found = re.findall(rb"GLIBC_2\.(\d+)", open(lib, "rb").read())
+    return max((int(m) for m in found), default=17)
+
+
 def platform_tag(lib):
-    """The wheel's platform tag, from the library's own format."""
-    machine = platform.machine().lower()
-    if sys.platform == "darwin":
-        arch = "arm64" if machine in ("arm64", "aarch64") else "x86_64"
+    """The wheel's platform tag, from the library's own format — so a
+    wheel for another platform is built from its library anywhere."""
+    k = kind(lib)
+    arch = arch_of(lib, k)
+    if k == "macho":
         # Rust's oldest macOS for each architecture, unless told another.
         target = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or ("11.0" if arch == "arm64" else "10.12")
         major, minor = (target.split(".") + ["0"])[:2]
         return f"macosx_{major}_{minor}_{arch}"
-    if sys.platform == "win32":
-        return "win_arm64" if machine in ("arm64", "aarch64") else "win_amd64"
-    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
-    libc, ver = platform.libc_ver()
-    if libc == "glibc":
-        major, minor = ver.split(".")[:2]
-        return f"manylinux_{major}_{minor}_{arch}"
-    return f"musllinux_1_2_{arch}"
+    if k == "pe":
+        return "win_arm64" if arch == "aarch64" else "win_amd64"
+    if b"musl" in open(lib, "rb").read():
+        return f"musllinux_1_2_{arch}"
+    return f"manylinux_2_{glibc_needed(lib)}_{arch}"
 
 
 def record_line(name, data):
@@ -66,8 +96,8 @@ def main():
 
     v = version()
     plat = a.plat or platform_tag(a.lib)
-    lib_name = {"darwin": "libnucleus_embedded.dylib", "win32": "nucleus_embedded.dll"}.get(
-        sys.platform, "libnucleus_embedded.so")
+    lib_name = {"macho": "libnucleus_embedded.dylib", "pe": "nucleus_embedded.dll"}.get(
+        kind(a.lib), "libnucleus_embedded.so")
     files = {}
     pkg = os.path.join(HERE, "nucleus")
     for name in sorted(os.listdir(pkg)):

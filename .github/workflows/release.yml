@@ -307,10 +307,15 @@ jobs:
           fi
 
   # The container image, amd64 and arm64, from the static binaries
-  # (packaging/Dockerfile): ghcr.io/<owner>/nucleus:<version> and :latest.
+  # (packaging/Dockerfile): ghcr.io/<owner>/nucleus:<version> and :latest,
+  # and on Docker Hub too where DOCKERHUB_REPO is set (PLAN.md §M28 D4:
+  # the variable names the repository, nucleusdb/nucleus; the
+  # DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets, a token that may
+  # push to it).  The SBOM and the build's provenance attached to each.
   image:
     needs: package
     runs-on: ubuntu-latest
+    environment: release
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -324,10 +329,376 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - uses: docker/login-action@v3
+        if: ${{ vars.DOCKERHUB_REPO != '' }}
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Build and push
+        env:
+          HUB: ${{ vars.DOCKERHUB_REPO }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nucleus"
+          v=${GITHUB_REF_NAME#v}
+          tags=()
+          for image in "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nucleus" ${HUB:+"$HUB"}; do
+            tags+=(-t "$image:$v" -t "$image:latest")
+          done
           docker buildx build --platform linux/amd64,linux/arm64 -f packaging/Dockerfile \
             --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
-            --label org.opencontainers.image.version="${GITHUB_REF_NAME#v}" \
-            -t "$image:${GITHUB_REF_NAME#v}" -t "$image:latest" --push ctx
+            --label org.opencontainers.image.version="$v" \
+            --sbom=true --provenance=mode=max \
+            "${tags[@]}" --push ctx
+      # Docker Hub's page: packaging/DOCKERHUB.md, its repository's name
+      # as set.
+      - name: Docker Hub's description
+        if: ${{ vars.DOCKERHUB_REPO != '' }}
+        env:
+          HUB: ${{ vars.DOCKERHUB_REPO }}
+          USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          sed "s#nucleusdb/nucleus#$HUB#g" packaging/DOCKERHUB.md > "$RUNNER_TEMP/readme.md"
+          jwt=$(jq -n --arg u "$USERNAME" --arg p "$TOKEN" '{username: $u, password: $p}' |
+            curl -fsS -H 'Content-Type: application/json' -d @- https://hub.docker.com/v2/users/login | jq -r .token)
+          jq -n --rawfile d "$RUNNER_TEMP/readme.md" \
+            '{description: "One database for SQL, documents, vectors, text search, time series and graphs", full_description: $d}' |
+            curl -fsS -X PATCH -H "Authorization: JWT $jwt" -H 'Content-Type: application/json' -d @- \
+              "https://hub.docker.com/v2/repositories/$HUB/" > /dev/null
+          echo "https://hub.docker.com/r/$HUB" >> "$GITHUB_STEP_SUMMARY"
+
+  # --- the language registries (PLAN.md §M28 D3) -------------------------
+  #
+  # Each registry's job runs where its PUBLISH_<REGISTRY> variable is
+  # 'true' — a repository variable (a job's `if` is read before its
+  # environment's are); the owner's account made, its trust or token set
+  # in the release environment —, after the
+  # GitHub release.  Each package is published only if the registry does
+  # not have its version (scripts/registries.py published): a driver that
+  # kept its version publishes nothing, and a job run again publishes
+  # nothing twice.  Where the registry trusts GitHub's OIDC identity
+  # (PyPI, npm's provenance, crates.io, pub.dev) no long-lived token is
+  # needed past the first version.
+
+  # crates.io: the MIT crates a Rust program needs to reach a server —
+  # nucleus-crypto, nucleus-wire, nucleus-client (the server's own crates
+  # are not published: AGPL, the repository is their source).
+  # CARGO_REGISTRY_TOKEN: a token for the first version; then crates.io's
+  # trusted publishing (this repository, release.yml, the release
+  # environment) gives a short-lived one.
+  crates:
+    needs: release
+    if: ${{ vars.PUBLISH_CRATES == 'true' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+        continue-on-error: true
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          crates=()
+          while read -r registry name version; do
+            [ "$registry" = crates ] || continue
+            if python3 scripts/registries.py published crates "$name" "$version"; then
+              echo "$name $version: on crates.io already"
+            else
+              crates+=(-p "$name")
+            fi
+          done < <(python3 scripts/registries.py versions)
+          [ ${#crates[@]} -eq 0 ] || cargo publish --locked "${crates[@]}"
+
+  # npm: nucleus-db (the driver, the database in WebAssembly for a
+  # browser) and the embedded edition's addon, one package per platform
+  # (nucleus-db-<platform>-<arch>, its optional dependencies: npm installs
+  # the one that runs there).  With provenance (Sigstore, this workflow's
+  # identity).  NPM_TOKEN: an automation token for the first versions;
+  # then npm's trusted publishing needs none.
+  npm-native:
+    name: npm addon (${{ matrix.platform }})
+    needs: versions
+    if: ${{ vars.PUBLISH_NPM == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest,    platform: linux-x64 }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { os: macos-latest,     platform: darwin-arm64 }
+          - { os: macos-15-intel,   platform: darwin-x64 }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: |
+          drivers/js/native/build.sh
+          [ "$(node -p 'process.platform + "-" + process.arch')" = "${{ matrix.platform }}" ]
+          python3 scripts/registries.py npm-native "drivers/js/native/${{ matrix.platform }}/nucleus.node" \
+            "${{ matrix.platform }}" "$RUNNER_TEMP/pkg"
+          mkdir -p dist-npm
+          (cd "$RUNNER_TEMP/pkg" && npm pack --silent --pack-destination "$GITHUB_WORKSPACE/dist-npm")
+          python3 scripts/package-notices.py database dist-npm/*.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ matrix.platform }}
+          path: dist-npm/*.tgz
+
+  npm:
+    needs: [release, npm-native]
+    if: ${{ vars.PUBLISH_NPM == 'true' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustup target add wasm32-wasip1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: dist-npm
+          merge-multiple: true
+      - name: The driver's package
+        run: |
+          npm install -g npm@latest --silent
+          drivers/js/wasm/build.sh
+          plats=()
+          for f in dist-npm/nucleus-db-*.tgz; do
+            f=${f##*/nucleus-db-}
+            plats+=("${f%-*}")
+          done
+          python3 scripts/registries.py npm-optional drivers/js/package.json "${plats[@]}"
+          (cd drivers/js && npm install --no-package-lock --no-audit --no-fund --silent && npx tsc \
+            && npm pack --silent --pack-destination ../../dist-npm)
+          python3 scripts/package-notices.py both dist-npm/nucleus-db-[0-9]*.tgz
+          ls -l dist-npm
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # The addons first: the driver's optional dependencies name them.
+          natives=()
+          for f in dist-npm/nucleus-db-*.tgz; do
+            case ${f##*/} in nucleus-db-[0-9]*) main=$f ;; *) natives+=("$f") ;; esac
+          done
+          for f in "${natives[@]}" "$main"; do
+            name=$(tar -xOzf "$f" package/package.json | jq -r .name)
+            version=$(tar -xOzf "$f" package/package.json | jq -r .version)
+            if python3 scripts/registries.py published npm "$name" "$version"; then
+              echo "$name $version: on npm already"
+            else
+              npm publish "$f" --provenance --access public
+            fi
+          done
+
+  # PyPI: nucleus-db, a wheel per platform with the embedded edition
+  # inside (the engines the dart-engines job built: Linux x64 and arm64,
+  # macOS arm64 and x64, Windows x64) and the pure-Python one (a server's
+  # driver anywhere else).  Trusted publishing: PyPI's publisher for this
+  # repository, release.yml, the release environment (a pending one
+  # before the first version) — no token; the attestations Sigstore's.
+  pypi:
+    needs: release
+    if: ${{ vars.PUBLISH_PYPI == 'true' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dart-engines-*
+          path: engines
+          merge-multiple: true
+      - name: Wheels
+        id: wheels
+        run: |
+          read -r _ name version < <(python3 scripts/registries.py versions | grep '^pypi ')
+          if python3 scripts/registries.py published pypi "$name" "$version"; then
+            echo "$name $version: on PyPI already"
+            exit 0
+          fi
+          python3 scripts/registries.py wheels engines dist-py
+          for w in dist-py/*.whl; do
+            case $w in *-any.whl) python3 scripts/package-notices.py driver "$w" ;;
+                       *) python3 scripts/package-notices.py both "$w" ;; esac
+          done
+          ls -l dist-py
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        if: steps.wheels.outputs.publish == 'true'
+        with:
+          packages-dir: dist-py
+
+  # Maven Central: io.github.davidsarosi92:nucleus-client (the Java
+  # driver) and :nucleus-android (the AAR: the engine for each Android
+  # ABI and the Java driver), each with its sources and javadoc jars,
+  # signed with the release key, uploaded as a Central Portal bundle.
+  # MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_PASSWORD: a portal user token
+  # (the io.github.davidsarosi92 namespace verified there).
+  maven:
+    needs: release
+    if: ${{ vars.PUBLISH_MAVEN == 'true' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          printf '%s' "$GPG_PASSPHRASE" > "$RUNNER_TEMP/gpg-pass"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+      - name: Bundles
+        env:
+          NUCLEUS_GPG_KEY: ${{ secrets.GPG_KEY_ID }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          export NUCLEUS_GPG_PASSPHRASE_FILE="$RUNNER_TEMP/gpg-pass"
+          mkdir -p dist-maven
+          mapfile -t rows < <(python3 scripts/registries.py versions | grep '^maven ')
+          for row in "${rows[@]}"; do
+            read -r _ name version <<< "$row"
+            artifact=${name#*:}
+            if python3 scripts/registries.py published maven "$name" "$version"; then
+              echo "$name $version: on Maven Central already"
+              continue
+            fi
+            case $artifact in
+              nucleus-client)
+                (cd drivers/java && mvn -q -B -P release package -Dmaven.test.skip=true)
+                python3 scripts/package-notices.py driver drivers/java/target/nucleus-client-*.jar
+                python3 scripts/registries.py maven-bundle "dist-maven/$artifact.zip" "$artifact" drivers/java/pom.xml \
+                  drivers/java/target/nucleus-client-"$version".jar drivers/java/target/nucleus-client-"$version"-*.jar ;;
+              nucleus-android)
+                drivers/android/build-native.sh
+                (cd drivers/android && ./gradlew --no-daemon :nucleus:assembleRelease)
+                python3 scripts/package-notices.py both drivers/android/nucleus/build/outputs/aar/nucleus-release.aar
+                python3 scripts/registries.py android-files drivers/android/nucleus/build/outputs/aar/nucleus-release.aar "$RUNNER_TEMP/android"
+                python3 scripts/registries.py maven-bundle "dist-maven/$artifact.zip" "$artifact" \
+                  "$RUNNER_TEMP/android/$artifact-$version.pom" "$RUNNER_TEMP/android/$artifact-$version".aar \
+                  "$RUNNER_TEMP/android/$artifact-$version"-*.jar ;;
+            esac
+          done
+      - name: Upload
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          for b in dist-maven/*.zip; do
+            [ -e "$b" ] || continue
+            python3 scripts/registries.py maven-upload "$b"
+          done
+
+  # Swift Package Manager: a package is a tagged repository.  The
+  # XCFramework (the engine for iOS, the simulator and macOS) zipped and
+  # attached to this release; nucleus-swift (the mirror, §M28 D2) tagged
+  # with the Swift driver's version, on a commit of its own whose
+  # Package.swift names that zip by its URL and checksum (main stays the
+  # mirror's).  DRIVERS_MIRROR_TOKEN: as the mirror workflow's, a secret
+  # of the release environment too.
+  swift:
+    needs: release
+    if: ${{ vars.PUBLISH_SWIFT == 'true' }}
+    runs-on: macos-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+      - name: Tagged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOKEN: ${{ secrets.DRIVERS_MIRROR_TOKEN }}
+        run: |
+          read -r _ _ version < <(python3 scripts/registries.py versions | grep '^swift ')
+          url="https://x-access-token:$TOKEN@github.com/${GITHUB_REPOSITORY%%/*}/nucleus-swift.git"
+          if [ -n "$(git ls-remote --tags "$url" "refs/tags/$version")" ]; then
+            echo "nucleus-swift $version: tagged already"
+            exit 0
+          fi
+          drivers/swift/build-xcframework.sh
+          python3 scripts/package-notices.py database drivers/swift/NucleusEmbedded.xcframework
+          zip="NucleusEmbedded-$version.xcframework.zip"
+          (cd drivers/swift && ditto -c -k --keepParent NucleusEmbedded.xcframework "$RUNNER_TEMP/$zip")
+          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/$zip" --repo "$GITHUB_REPOSITORY" --clobber
+          python3 scripts/drivers-mirror.py snapshot swift "$RUNNER_TEMP/mirror" --upto "$GITHUB_SHA"
+          cd "$RUNNER_TEMP/mirror/nucleus-swift"
+          python3 "$GITHUB_WORKSPACE/scripts/registries.py" swift-package Package.swift "$RUNNER_TEMP/$zip" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$zip"
+          git add -A
+          tree=$(git write-tree)
+          parent=()
+          if [ -n "$(git ls-remote --heads "$url" main)" ]; then
+            git fetch -q "$url" main
+            parent=(-p FETCH_HEAD)
+          fi
+          commit=$(git -c user.name="nucleus release" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit-tree "$tree" "${parent[@]}" \
+            -m "nucleus-swift $version (nucleus $GITHUB_REF_NAME): the engine from the release" \
+            -m "nucleus-commit: $GITHUB_SHA")
+          git tag "$version" "$commit"
+          git push -q "$url" "refs/tags/$version"
+
+  # pub.dev: nucleus_db, by publish-dart.yml (pub.dev takes a package
+  # only from the workflow its admin page names; started here, with
+  # "publishing from workflow_dispatch events" enabled there), which puts
+  # this release's dart-engines.json in as hook/engines.json.  The first
+  # version is published by hand (pub.dev's rule), the same way.
+  pub:
+    needs: release
+    if: ${{ vars.PUBLISH_PUB == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - name: Started
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          read -r _ name version < <(python3 scripts/registries.py versions | grep '^pub ')
+          if python3 scripts/registries.py published pub "$name" "$version"; then
+            echo "$name $version: on pub.dev already"
+          else
+            gh workflow run publish-dart.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f release="$GITHUB_REF_NAME"
+          fi

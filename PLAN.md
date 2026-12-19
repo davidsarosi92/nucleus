@@ -329,7 +329,7 @@ are marked ✅.
 | | M25 | Multi-region (changefeeds moved to M16.5) | ✅ G1–G5 (2026-12-19: placement by SQL, leader preferences, closed timestamps, follower reads) |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⏳ A2a–A2f ✅ (2026-12-19: the confidential mode, mock-tested; A2g on the hardware); A1, A3 wait (outside parties) |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
-| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2 (2026-12-16 … 18); open: signing (Certum, Apple), D3 registries, D4 Docker Hub, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
+| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2 (2026-12-16 … 18); D3 registries and D4 Docker Hub coded (2026-12-19: each publishes once its account is set); open: signing (Certum, Apple), the registries' accounts, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
 | | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ✅ (2026-12-15) study written (D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults), U7 ✅ (docs/upgrading.md, the release notes' upgrade part); from the first release on, its corpus checked by every later build |
 
 ---
@@ -22049,6 +22049,74 @@ module and driver versions work with which server.
   Hub too (an official-style `nucleus` repository: tags per version,
   `latest`, the README with `docker run` lines), its SBOM and
   provenance attached.
+
+  *D3 and D4 as built (2026-12-19; the code — the accounts, tokens and
+  trusted publishers are the owner's, and nothing is published until
+  each is set):* `scripts/registries.py` and six jobs of `release.yml`
+  after the release (crates, npm-native + npm, pypi, maven, swift, pub)
+  and `publish-dart.yml`; the image job pushing to Docker Hub as well.
+  Each job runs where its repository variable `PUBLISH_<REGISTRY>` is
+  `true`, and asks the registry first whether the version is there (its
+  public API: crates.io, npm's registry, PyPI's JSON, Maven Central's
+  repository, pub.dev's), so a driver that kept its version and a job
+  run again publish nothing.  What each registry got, and why:
+  - *crates.io*: the three MIT crates a Rust program needs (`nucleus-
+    crypto`, `-wire`, `-client`); the server's crates stay unpublished
+    (AGPL, the repository is their source; the LICENSE / COPYRIGHT
+    question above does not arise).  The client's dev-dependencies made
+    path-only (a dev-dependency without a version is left out of the
+    published crate), its tests and examples excluded; `cargo publish
+    --dry-run` of the three (cargo's multi-package publish, which
+    resolves them against each other before any is uploaded) in CI's
+    provenance job.  Token for the first version, crates.io's trusted
+    publishing (`rust-lang/crates-io-auth-action`) after.
+  - *npm*: per platform, as PLAN said: `nucleus-db-<platform>-<arch>`
+    holding the addon (`native/build.sh` on four runners; `os`, `cpu`,
+    `libc: glibc`), named by the driver's `optionalDependencies` at
+    publish time (written then, so `npm install` in the repository never
+    asks the registry for them) — the layout esbuild and swc document
+    for their binaries; the driver's `loadAddon` already looked for that
+    name.  Windows has no addon yet (`build.sh` is Unix's): the driver
+    there is the server's.  `--provenance`.
+  - *PyPI*: a wheel per platform from the `dart-engines` job's
+    libraries (the same `nce_*` library the wheel loads by ctypes), so
+    no second build: `build_wheel.py` now takes the platform tag from
+    the library's own header (ELF machine, Mach-O CPU type, PE machine;
+    the manylinux tag from the newest `GLIBC_2.x` symbol version it
+    names, as auditwheel reasons) instead of the machine it runs on;
+    plus the pure-Python wheel.  Trusted publishing (a pending
+    publisher works before the project exists), Sigstore attestations.
+  - *Maven Central*: the Central Portal's bundle (Maven's layout, each
+    file with `.asc`, `.md5`, `.sha1`) uploaded to its publisher API,
+    `publishingType=AUTOMATIC`; the pom given what Central requires
+    (licence URL, developers, scm); `mvn -P release` makes the sources
+    and javadoc jars (checked in a `maven:3-eclipse-temurin-17`
+    container here); the AAR's pom, sources jar and a README-only
+    javadoc jar (Central's documented rule for a library documented
+    elsewhere) by `registries.py android-files`.  Signed with the
+    release key (`gpg --detach-sign` to stdout; checked with a
+    throwaway key: `gpg --verify` good).
+  - *SwiftPM*: no registry — a package is a tagged repository with
+    `Package.swift` at its root, which `nucleus-swift` (the mirror) is.
+    The tag is a commit of its own whose parent is the mirror's main
+    (main itself is left to the mirror): the snapshot at the release's commit, its
+    `Package.swift` naming the release's XCFramework zip by URL and
+    SHA-256 (SwiftPM's checksum of a binary target).
+  - *pub.dev*: the name `nucleus` is another package's (found asking
+    pub.dev); ours was `nucleus_db` already.  pub.dev publishes only
+    from the workflow its admin page names, triggered by a tag push or
+    (an option there) by workflow_dispatch; `release.yml` starts
+    `publish-dart.yml` (GITHUB_TOKEN may dispatch), which puts the
+    release's `dart-engines.json` in as `hook/engines.json` (DF3's
+    "Open: the engine's licence files" — they go in as `engine/`).
+    pub.dev wants the first version published by hand.
+  - *Docker Hub (D4)*: the one buildx run tags both registries, with
+    `--sbom=true --provenance=mode=max`; the page from
+    `packaging/DOCKERHUB.md` through Docker Hub's API (the repository's
+    name substituted).
+  Not done: NuGet and Go (no such drivers); a Windows npm addon; the
+  publish runs themselves (no account yet) — the first release with an
+  account set is the test, so each job is written to be re-run safely.
 - **D5 — native installers built in CI.**  Windows: an MSI (WiX v5 —
   v6 and later fall under FireGiant's Open Source Maintenance Fee), with
   the service (§M14.35 SV3) registered and started by default, its

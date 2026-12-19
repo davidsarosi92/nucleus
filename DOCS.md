@@ -2347,6 +2347,42 @@ targeted policy, `nucleus-selinux` comes with it), and gpgv on the
 indexes.  A noarch package (`nucleus-selinux`) goes into every
 architecture's directory, since dnf reads only `$basearch`'s.
 
+**The language registries and Docker Hub** (§M28 D3, D4;
+`scripts/registries.py`, `release.yml`'s jobs after the release).  Each
+registry's job runs where the repository's `PUBLISH_<REGISTRY>`
+variable is `true` (a repository variable: a job's condition is read
+before its environment's), its secrets the `release` environment's,
+and publishes a package only if
+the registry lacks its version (`registries.py published <registry>
+<name> <version>`): a driver that kept its version publishes nothing, a
+job run again nothing twice.
+
+| Registry | Packages | Signed, trusted | The owner sets |
+|---|---|---|---|
+| crates.io (`PUBLISH_CRATES`) | `nucleus-crypto`, `nucleus-wire`, `nucleus-client` (MIT; the server's crates stay unpublished) | trusted publishing (OIDC) after the first version | `CARGO_REGISTRY_TOKEN` for the first; then the trusted publisher (`release.yml`, environment `release`) |
+| npm (`PUBLISH_NPM`) | `nucleus-db` and `nucleus-db-<platform>-<arch>` (the embedded addon for linux-x64, linux-arm64, darwin-arm64, darwin-x64; `os`/`cpu`/`libc`, the driver's optional dependencies, as the driver's `loadAddon` looks for) | provenance (Sigstore) | `NPM_TOKEN` (an automation token), or npm's trusted publisher |
+| PyPI (`PUBLISH_PYPI`) | `nucleus-db`: a wheel per platform with the engine (manylinux x86_64 and aarch64 by the glibc the library needs, macOS arm64 and x86_64, Windows amd64) and the pure-Python one | trusted publishing, attestations | a (pending) trusted publisher: this repository, `release.yml`, `release` |
+| Maven Central (`PUBLISH_MAVEN`) | `io.github.davidsarosi92:nucleus-client` (the jar, `mvn -P release`'s sources and javadoc jars) and `:nucleus-android` (the AAR, its pom, sources, a README as javadoc) | GPG (the release key), a Central Portal bundle with `.asc`, `.md5`, `.sha1` | `MAVEN_CENTRAL_USERNAME` / `MAVEN_CENTRAL_PASSWORD` (a portal user token; the namespace verified) |
+| SwiftPM (`PUBLISH_SWIFT`) | `nucleus-swift` (the mirror) tagged with the Swift driver's version: a commit on its main whose `Package.swift` names the release's `NucleusEmbedded-<v>.xcframework.zip` by URL and checksum | the checksum (SHA-256) | `DRIVERS_MIRROR_TOKEN` in `release` too |
+| pub.dev (`PUBLISH_PUB`) | `nucleus_db`, by `publish-dart.yml` (started by the release): the release's `dart-engines.json` as `hook/engines.json`, the engine's notices in `engine/` | pub.dev's trust in the workflow | the first version by hand; then "automated publishing" from `publish-dart.yml` with workflow_dispatch enabled |
+
+`registries.py`'s other commands make the packages: `wheels` (from the
+`dart-engines` job's libraries; `build_wheel.py` reads the platform from
+the library itself — ELF, Mach-O or PE —, so any runner builds any
+platform's wheel), `npm-native`, `npm-optional`, `android-files`,
+`maven-bundle`, `maven-upload` and `swift-package`; each package's
+notices are checked by `package-notices.py` before it is published.
+CI packs and builds the three crates from their packages alone (`cargo
+publish --dry-run`: the client's dev-dependencies are path-only, so the
+crate needs none of the AGPL crates).
+
+The image goes to Docker Hub as well where `DOCKERHUB_REPO` is set
+(`nucleusdb/nucleus`, with the `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`
+secrets): the same build, both registries' `<version>` and `latest`
+tags, its SBOM and build provenance (`--sbom=true
+--provenance=mode=max`) attached, and the repository's page written
+from `packaging/DOCKERHUB.md`.
+
 **Red Hat Enterprise Linux** (§M28 D5, gh #52).  Supported: RHEL 8, 9
 and 10 and their rebuilds (Rocky Linux, AlmaLinux, Oracle Linux, CentOS
 Stream), x86_64 and aarch64, and Fedora.  The `.rpm` is built by rpm

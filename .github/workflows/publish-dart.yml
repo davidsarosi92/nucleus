@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The Dart and Flutter driver, nucleus_db, published on pub.dev (PLAN.md
+# §M28 D3).  Started by release.yml's pub job with a release's tag (or by
+# hand, for the first version pub.dev wants published by its owner):
+# the release's dart-engines.json put in as hook/engines.json — where the
+# build hook finds each target's engine and the sum it must have — and
+# the database's notices beside the driver's (the engine the hook
+# downloads is AGPL-3.0-only), then published by pub.dev's trust in
+# this workflow (its admin page: this repository, "publishing from
+# workflow_dispatch events" enabled; no token).
+name: publish-dart
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "The release whose engines the package names (v0.3.0, …)"
+        required: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release }}
+      - uses: dart-lang/setup-dart@v1
+      - name: The release's engines and notices
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern dart-engines.json --dir "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/dart-engines.json" drivers/dart/hook/engines.json
+          cat drivers/dart/hook/engines.json
+          mkdir -p drivers/dart/engine
+          cp LICENSE drivers/dart/engine/COPYING
+          cp COPYRIGHT THIRD_PARTY.md drivers/dart/engine/
+          printf '%s\n' "The embedded engine this package's build hook downloads (hook/engines.json) is nucleus's" \
+            "database: AGPL-3.0-only, its terms in COPYING and COPYRIGHT, the third-party notices in" \
+            "THIRD_PARTY.md and in the release's THIRD_PARTY_CRATES.md.  The driver itself is MIT (../LICENSE)." \
+            > drivers/dart/engine/README.md
+      - name: Publish
+        working-directory: drivers/dart
+        run: |
+          dart pub get
+          dart pub publish --force

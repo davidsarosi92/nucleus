@@ -5,21 +5,28 @@ version.workspace = true
 edition.workspace = true
 license = "MIT"
 repository.workspace = true
+keywords = ["database", "nucleus", "driver", "client"]
+categories = ["database"]
+# Its tests and examples need the repository (the server beside them):
+# left out of the published crate (PLAN.md §M28 D3).
+exclude = ["tests/", "examples/"]
 
 [dependencies]
 nucleus-crypto.workspace = true
 nucleus-wire.workspace = true
 
 [dev-dependencies]
-nucleus-kv.workspace = true
-nucleus-platform.workspace = true
-# Path only: the server uses this crate (its members' traffic), so a
-# versioned dev-dependency would be a cycle `cargo package` cannot order;
-# without a version it is left out of the package (its tests need the
-# repository).
+# Path only: without a version a dev-dependency is left out of the
+# published crate (PLAN.md §M28 D3), so crates.io needs only this crate's
+# own dependencies — the MIT ones; its tests need the repository.  (The
+# server's must be path only anyway: it uses this crate, its members'
+# traffic, and a versioned dev-dependency would be a cycle `cargo
+# package` cannot order.)
+nucleus-kv = { path = "../kv" }
+nucleus-platform = { path = "../platform" }
 nucleus-server = { path = "../server" }
-nucleus-sql.workspace = true
-nucleus-testkit.workspace = true
+nucleus-sql = { path = "../sql" }
+nucleus-testkit = { path = "../testkit" }
 
 [lints]
 workspace = true
