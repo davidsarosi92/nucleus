@@ -50,6 +50,7 @@ nucleus-vault-transit = { version = "0.1.0", path = "modules/vault-transit" }
 nucleus-gcp-kms = { version = "0.1.0", path = "modules/gcp-kms" }
 nucleus-azure-kv = { version = "0.1.0", path = "modules/azure-kv" }
 nucleus-pkcs11 = { version = "0.1.0", path = "modules/pkcs11" }
+nucleus-confidential = { version = "0.1.0", path = "modules/confidential" }
 nucleus-signals = { version = "0.1.0", path = "modules/signals" }
 nucleus-service = { version = "0.1.0", path = "modules/service" }
 nucleus-pg-fdw = { version = "0.1.0", path = "modules/pg-fdw" }

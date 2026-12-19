@@ -59,6 +59,7 @@
 | `modules/ncp-fdw` | `nucleus-ncp-fdw` | federation with another nucleus: the `nucleus` connector, a remote table read over `ncp` with `nucleus-client` (every condition and limit sent with bound parameters, one snapshot a read, values crossing as themselves; its own README) | §M24 |
 | `modules/pkcs11` | `nucleus-pkcs11` | the keyring's root key in an HSM or any PKCS#11 token (`--root-kms 'pkcs11:token=<t>;object=<k>?module-path=<lib>&pin-source=<file>'`, RFC 7512): data keys encrypted in the token by an AES-256 key with AES-GCM, the purpose as additional authenticated data; through `cryptoki`; tests against SoftHSM2 | §M14.30 |
 | `modules/azure-kv` | `nucleus-azure-kv` | the keyring's root key in Azure Key Vault (`--root-kms azure-kv:<vault>/<key>`): data keys encrypted by the vault's RSA key (RSA-OAEP-256), the purpose bound inside; tokens from a service principal, workload identity or a managed identity; a stand-in Key Vault for tests (`mock`) | §M14.30 |
+| `modules/confidential` | `nucleus-confidential` | the keyring's root released only to an attested TEE (`--root-kms attested-aws-kms:…`, `attested-azure-kv:…`, `attested-kbs:…`): a key made in the TEE bound into its evidence (configfs-tsm for SEV-SNP and TDX, the Nitro Secure Module), the secret wrapped to it by AWS KMS for a recipient, Key Vault's release after Azure Attestation, or a Trustee key broker; `confidential()` for `nucleus server --confidential`; stand-ins (`mock`) | §M26 A2 |
 | `modules/gcp-kms` | `nucleus-gcp-kms` | the keyring's root key in Google Cloud KMS (`--root-kms gcp-kms:projects/…/cryptoKeys/<k>`): data keys encrypted there, the purpose as additional authenticated data; tokens from application default credentials; a stand-in Cloud KMS for tests (`mock`) | §M14.30 |
 | `modules/vault-transit` | `nucleus-vault-transit` | the keyring's root key in Vault's or OpenBao's Transit engine (`--root-kms vault-transit:[<mount>/]<key>`): data keys encrypted there, the purpose as associated data; a stand-in engine for tests (`mock`) | §M14.30 |
 | `modules/aws-kms` | `nucleus-aws-kms` | the keyring's root key in AWS KMS (`--root-kms aws-kms:<key>`): data keys wrapped by `Encrypt`, unwrapped by `Decrypt`; a stand-in KMS for tests (`mock`) | §M14.30 |
@@ -12344,6 +12345,53 @@ database-managed root alone, which a lost disk takes with it).
 previous, `id`, `custody`, `location`, `created`) and `nucleus keys
 <dir> list` show the hierarchy — never a key.  A root the keyring names
 and that is not there is an error, never replaced by a new one.
+
+*Released by attestation* (§M26 A2, `modules/confidential`).  A root can
+be released only to an attested trusted execution environment: the
+server runs inside an AMD SEV-SNP or Intel TDX guest or an AWS Nitro
+enclave, and the service holding the root gives it out only to code
+whose measurement its policy names.  For each release a key is made
+inside the TEE (RSA-3072).  The TEE's evidence binds the key: Linux's
+configfs-tsm (`/sys/kernel/config/tsm/report`) for SNP and TDX, the
+Nitro Secure Module for Nitro.  The service answers with the secret
+wrapped to the key.  Three schemes:
+- `attested-aws-kms:<key>`.  Data keys are wrapped by KMS's `Encrypt`.
+  Each one is unwrapped by `Decrypt` with a `Recipient` (the attestation
+  document carrying the key, `RSAES_OAEP_SHA_256`), and the key policy's
+  `kms:RecipientAttestation:ImageSha384` / `:PCR<n>` conditions decide.
+  KMS answers `CiphertextForRecipient`, CMS EnvelopedData to the key.
+  An answer with a plaintext is refused.
+- `attested-azure-kv:<vault>/<key>/<version>?maa=<endpoint>`.  The SNP
+  report's data is SHA-256 of a JWKS holding the key.  Azure
+  Attestation's `attest/SevSnpVm` gives a token.  Key Vault's `release`,
+  given the token, answers the key wrapped to it (`RSA_AES_KEY_WRAP_256`:
+  RSA-OAEP of an AES key, then AES-KWP).  The key's release policy
+  decides on the token's claims.
+- `attested-kbs:<url>/<repository>/<type>/<tag>`.  Trustee's RCAR
+  (`auth`, `attest`, `resource`).  The report data is SHA-384 of the
+  runtime data `{tee-pubkey, nonce, additional-evidence}` canonicalized
+  by JCS.  The evidence is the SNP report in the `sev` crate's JSON or
+  TDX's quote.  The resource comes as a JWE (`RSA-OAEP-256`, `A256GCM`).
+
+The released key of the last two is the root itself, in memory only.
+Such a root's kind is `attested:<platform>`.  `nucleus server
+--confidential` refuses to start:
+- without such a root (not a test TEE's);
+- without `--tls-cert`;
+- with `--insecure` or `--no-auth`.
+
+It opens the root once, at start.  `?tee=tsm`, `tee=tsm:<dir>` or
+`tee=nsm` names the TEE; by default it is the one the machine has.
+
+Tested against stand-ins (the `mock` feature), each of which refuses a
+report of another measurement or another chip.  Runs on the hardware
+are the owner's.  Not yet:
+- Azure's confidential VMs under a paravisor, which report through the
+  vTPM;
+- published per-release measurements;
+- plain connections refused on every front end.
+
+All of these are A2g's.
 
 *Rotation* (K1e; the server stopped — `nucleus keys` takes the
 database's lock).  `nucleus keys <dir> rotate-root` with the new root

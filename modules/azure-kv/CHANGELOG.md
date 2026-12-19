@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `AzureKeyVault::unchecked`, `call`, `vault` and `key` public, for
+  `nucleus-confidential`'s key release (PLAN.md §M26 A2).
+
 ## 0.1.1 — 2026-12-17 (preview)
 
 - Built against nucleus 0.2.0 (its crates' requirements raised).

@@ -120,8 +120,9 @@ impl AwsKms {
 
     /// One call of KMS's JSON API, signed; retried a few times when KMS or
     /// the network says to try again.  KMS's error by its type and
-    /// message.
-    fn call(&self, action: &str, body: &Value) -> Result<Value, String> {
+    /// message.  (Public for the attested release of PLAN.md §M26 A2,
+    /// `nucleus-confidential`.)
+    pub fn call(&self, action: &str, body: &Value) -> Result<Value, String> {
         let body = body.to_string();
         let payload = nucleus_aws::payload_hash(body.as_bytes());
         let host = nucleus_aws::host_of(&self.endpoint).to_string();
@@ -185,7 +186,8 @@ impl AwsKms {
         }
     }
 
-    fn context(purpose: &str) -> Value {
+    /// The encryption context a data key for `purpose` is wrapped under.
+    pub fn context(purpose: &str) -> Value {
         json!({ PURPOSE: purpose })
     }
 }

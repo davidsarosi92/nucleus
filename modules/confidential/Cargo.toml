@@ -1,0 +1,55 @@
+[package]
+name = "nucleus-confidential"
+description = "nucleus's root key released only to an attested trusted execution environment: AWS Nitro Enclaves with KMS, AMD SEV-SNP with Azure Attestation and Key Vault, SEV-SNP or TDX with a Trustee key broker"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/davidsarosi92/nucleus"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+
+# The extension API this module is written for (nucleus_sql::ext::API_VERSION;
+# PLAN.md §M28 D1, docs/compatibility.md).
+[package.metadata.nucleus]
+extension-api = 1
+
+[dependencies]
+nucleus-aws-kms = { version = "0.1.0", path = "../aws-kms" }
+nucleus-azure-kv = { version = "0.1.0", path = "../azure-kv" }
+nucleus-crypto = { version = "0.2.0", path = "../../crates/crypto" }
+nucleus-http = { version = "0.1.0", path = "../http" }
+nucleus-server = { version = "0.2.0", path = "../../crates/server" }
+nucleus-sql = { version = "0.2.0", path = "../../crates/sql" }
+serde_json = "1"
+# The key made in the TEE and what is wrapped to it (RustCrypto; PLAN.md
+# §M26 A2: the core stays dependency-free, the module takes these).
+rsa = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
+aes = "0.9"
+cbc = "0.2"
+aes-kw = "0.3"
+aes-gcm = "0.11"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+
+# The Nitro Secure Module is asked by an ioctl, which a module may not
+# make itself (unsafe_code = "forbid"): AWS's crate makes it.
+[target.'cfg(target_os = "linux")'.dependencies]
+aws-nitro-enclaves-nsm-api = "0.5"
+serde_bytes = "0.11"
+
+[dev-dependencies]
+nucleus-aws-kms = { version = "0.1.0", path = "../aws-kms", features = ["mock"] }
+nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
+
+[features]
+# Stand-ins for KMS, Azure Attestation with Key Vault, a Trustee key
+# broker and a TEE, on loopback ports, for tests (this crate's and others').
+mock = ["nucleus-aws-kms/mock"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

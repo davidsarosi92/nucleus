@@ -38,11 +38,17 @@ impl MockKey {
     }
 }
 
+/// What answers a `Decrypt` that names a recipient (an attested
+/// enclave, PLAN.md §M26 A2): the request's `Recipient` and the plaintext
+/// give `CiphertextForRecipient`, or KMS's error (its type and message).
+pub type Recipient = Arc<dyn Fn(&Value, &[u8]) -> Result<Vec<u8>, (String, String)> + Send + Sync>;
+
 #[derive(Default)]
 struct State {
     keys: Vec<MockKey>,
     /// Every call answered: its action and the key's id.
     calls: Vec<String>,
+    recipient: Option<Recipient>,
 }
 
 /// A stand-in KMS, serving until dropped with the process.
@@ -71,6 +77,12 @@ impl Mock {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets `Decrypt` take a `Recipient`, answered by `r` (without one,
+    /// a recipient is refused as KMS refuses a malformed one).
+    pub fn set_recipient(&self, r: Recipient) {
+        self.lock().recipient = Some(r);
     }
 
     /// A new key known also as `alias` (`alias/…`); its ARN.
@@ -314,6 +326,32 @@ fn serve(mut c: TcpStream, state: &Mutex<State>) {
                 && blob[at + 1..at + 33] == tag(&key.id, &context);
             if !ok {
                 return error(&mut c, 400, "InvalidCiphertextException", "");
+            }
+            if !req["Recipient"].is_null() {
+                let r = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recipient
+                    .clone();
+                let Some(r) = r else {
+                    return error(
+                        &mut c,
+                        400,
+                        "ValidationException",
+                        "Recipient not supported",
+                    );
+                };
+                return match r(&req["Recipient"], &pad(&key.id, &blob[at + 33..])) {
+                    Ok(ct) => answer(
+                        &mut c,
+                        200,
+                        &json!({
+                            "CiphertextForRecipient": base64_encode(&ct),
+                            "KeyId": key.arn(),
+                        }),
+                    ),
+                    Err((kind, message)) => error(&mut c, 400, &kind, &message),
+                };
             }
             answer(
                 &mut c,

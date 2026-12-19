@@ -1,0 +1,14 @@
+# Changelog
+
+## Unreleased
+
+- The root key released only to an attested TEE (PLAN.md §M26 A2):
+  - `--root-kms attested-aws-kms:<key>`: AWS Nitro Enclaves and KMS's
+    `Decrypt` for a recipient.
+  - `attested-azure-kv:<vault>/<key>/<version>?maa=…`: SEV-SNP, Azure
+    Attestation and Key Vault's `release`.
+  - `attested-kbs:<url>/<repository>/<type>/<tag>`: SEV-SNP or TDX and a
+    Trustee key broker.
+  - Evidence from configfs-tsm or the Nitro Secure Module.
+  - `confidential()` for `nucleus server --confidential`.
+  - Stand-ins behind the `mock` feature.

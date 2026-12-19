@@ -60,6 +60,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut user = DEFAULT_USER.to_string();
     let mut log_queries = false;
     let mut insecure = false;
+    let mut confidential = false;
     let mut upgrade = nucleus_kv::UpgradeOptions::default();
     let (mut tls_cert, mut tls_key, mut tls_client_ca) = (None, None, None::<String>);
     let (mut oidc_issuer, mut oidc_audience, mut oidc_jwks) = (None, None, None::<String>);
@@ -260,6 +261,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 upgrade.set(&f[2..], v)?;
             }
             "--insecure" => insecure = true,
+            "--confidential" => confidential = true,
             // Under a service manager (PLAN.md §M14.35): read by
             // `supervise::serve` before this.
             "--service" => {}
@@ -426,6 +428,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             other => return Err(format!("server: unknown option {other}")),
         }
+    }
+    // Inside an attested TEE (PLAN.md §M26 A2e): the root released by
+    // attestation, connections over TLS terminated here, authentication.
+    if confidential {
+        if insecure {
+            return Err("server: --confidential and --insecure do not go together".into());
+        }
+        if password.is_none() {
+            return Err("server: --confidential and --no-auth do not go together".into());
+        }
+        if tls_cert.is_none() || tls_key.is_none() {
+            return Err("server: --confidential needs --tls-cert and --tls-key (TLS terminated inside the TEE)".into());
+        }
+        key_options
+            .confidential(nucleus_confidential::confidential)
+            .map_err(|e| format!("server: --confidential: {e}"))?;
+        nucleus_platform::log!(
+            "nucleus: confidential: the root released to this TEE by attestation"
+        );
     }
     let schedule = match (backup_to, backup_every) {
         (Some(to), Some(every)) => {

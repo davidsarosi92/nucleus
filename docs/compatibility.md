@@ -77,6 +77,7 @@ extension API it is written for.
 | `aws` | 0.1.1 | 1 | yes |
 | `aws-kms` | 0.1.1 | 1 | yes |
 | `azure-kv` | 0.1.1 | 1 | yes |
+| `confidential` | 0.1.0 | 1 | yes |
 | `console` | 0.1.1 | 1 | yes |
 | `embeddings` | 0.1.1 | 1 | yes |
 | `files` | 0.1.0 | 1 | yes |

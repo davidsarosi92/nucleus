@@ -327,7 +327,7 @@ are marked ✅.
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
 | | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ✅ Y1–Y10 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ✅ G1–G5 (2026-12-19: placement by SQL, leader preferences, closed timestamps, follower reads) |
-| | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
+| | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⏳ A2a–A2f ✅ (2026-12-19: the confidential mode, mock-tested; A2g on the hardware); A1, A3 wait (outside parties) |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2 (2026-12-16 … 18); open: signing (Certum, Apple), D3 registries, D4 Docker Hub, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
 | | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ✅ (2026-12-15) study written (D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults), U7 ✅ (docs/upgrading.md, the release notes' upgrade part); from the first release on, its corpus checked by every later build |
@@ -21695,7 +21695,7 @@ packages (§M28) — done earlier, each would be done twice or go stale.
 Meanwhile CI keeps building and installing the packages and the image
 it builds now (§M14.17 E1), so the release machinery does not rot.
 
-### §M26 — Assurance from outside ⬜
+### §M26 — Assurance from outside ⏳
 
 What nucleus's own tests cannot give (§M14.29 gave the rest: reporting,
 fuzzing in CI, Elle on one node), on the code as it will be released.
@@ -21720,6 +21720,107 @@ Encrypted with secure enclaves, Signal's SGX contact discovery, AWS
 KMS's Nitro attestation conditions.  This, with K4 and K5, is the
 answer for keeping memories of an AI model's users that its provider
 cannot read.
+
+**A2 — the study (2026-12-19).**  Three platforms were asked for, behind
+one interface.  Each gives the same thing: a secret released by a service outside
+the machine only to code whose measurement that service's policy names,
+the secret wrapped to a key made inside the TEE for this one release.
+They differ in where the evidence comes from and in who checks it:
+
+| | evidence | checked by | the secret comes back |
+|---|---|---|---|
+| AWS Nitro Enclaves | the NSM's attestation document (COSE_Sign1, CBOR: `module_id`, `digest`, `timestamp`, `pcrs`, `certificate`, `cabundle`, `public_key`, `user_data`, `nonce`) | AWS KMS, by the key policy's `kms:RecipientAttestation:ImageSha384` / `:PCR<n>` conditions | `Decrypt` with `Recipient {AttestationDocument, KeyEncryptionAlgorithm: RSAES_OAEP_SHA_256}` answers `CiphertextForRecipient` (and no `Plaintext`), encrypted to the document's `public_key` |
+| Azure (SEV-SNP) | an SNP report whose `REPORT_DATA` is SHA-256 of the runtime data, a JWKS holding the TEE's key; the VCEK chain | Microsoft Azure Attestation (`POST /attest/SevSnpVm`: `report`, `runtimeData {data, dataType: JSON}`, `nonce`) → a token; Key Vault's release policy (`{"version": "1.0.0", "anyOf": [{"authority", "allOf": [{"claim", "equals"}]}]}`) on its claims | `POST /keys/{name}/{version}/release` (`target` the token, `enc` `CKM_RSA_AES_KEY_WRAP`, `RSA_AES_KEY_WRAP_256` or `_384`): the key wrapped to the first key of the token's `x-ms-runtime.keys` — RSA-OAEP of a transient AES key, then AES Key Wrap with Padding of the key, concatenated |
+| Generic SEV-SNP / TDX (Trustee) | Linux's configfs-tsm (`/sys/kernel/config/tsm/report/<name>/`: `inblob` up to 64 bytes in, `outblob` the report out, `provider` `sev_guest` or `tdx_guest`, `generation` against a race, `auxblob` SNP's certificate table) | Trustee's KBS and attestation service, by its policies (RCAR: `POST /kbs/v0/auth` → a challenge's `nonce` and the `kbs-session-id` cookie → `POST /kbs/v0/attest` with `runtime-data {nonce, tee-pubkey}` and `tee-evidence {primary_evidence, additional_evidence}`) | `GET /kbs/v0/resource/<repository>/<type>/<tag>`: a flattened JWE (`protected`, `encrypted_key`, `iv`, `ciphertext`, `tag`), `RSA-OAEP-256` and `A256GCM`, the protected header base64url as the AAD |
+
+The binding of the TEE's key into the evidence: Nitro carries it as the
+document's `public_key` (DER); MAA checks that SHA-256 of the runtime
+data equals the report's report data; Trustee hashes the JSON
+`{"tee-pubkey", "nonce", "additional-evidence"}` canonicalized by RFC
+8785 (JCS) with SHA-384 (SHA-512 for IBM SE), the digest zero-padded to
+the report's 64 bytes.
+
+What the documentation did not say, and where it came from: the
+documentation of AWS (KMS's `Decrypt`, `RecipientInfo`, the enclaves
+guide, the condition keys), Microsoft (Key Vault's release, the policy
+grammar, MAA's `SevSnpVm`, the BYOK specification), Trustee's protocol
+document and the kernel's configfs-tsm ABI were read.  They leave out
+three things, which were taken elsewhere, as said here:
+- `CiphertextForRecipient`'s format.  It is CMS EnvelopedData (RFC
+  5652): RSAES-OAEP SHA-256 key transport, AES-256-CBC content.  This is
+  known of the Nitro SDK but stated by none of AWS's pages, so it is to
+  be checked on an enclave.
+- Trustee's wire forms: the JCS hash, the zero padding, the JSON names
+  (`primary_evidence`, `tee-pubkey`'s `n`/`e`), the JWE's `alg`/`enc`, and
+  the SNP evidence as the `sev` crate's serde form (a JSON object of the
+  report's fields, byte arrays as arrays of numbers).  These came from
+  reading Trustee's, guest-components' and `sev`'s source, for the
+  formats only.  No code was taken.
+- The SNP report's layout (offsets of `REPORT_DATA` 0x50, `MEASUREMENT`
+  0x90, `HOST_DATA` 0xC0, the signature at 0x2A0): from AMD's SEV-SNP
+  ABI specification.
+
+Not done, and why: on Azure's confidential VMs today the guest sits under
+a paravisor and gets its report only through the vTPM (the HCL report at
+NV index 0x01400001).  The key Key Vault wraps to is then the vTPM's,
+used through TPM commands.  That path needs the hardware to be built
+against, so it is a later step (A2g), and A2c serves SNP guests that ask
+the firmware themselves.  The Nitro NSM is reached by an ioctl, which
+modules may not do (`unsafe_code = "forbid"`), so AWS's
+`aws-nitro-enclaves-nsm-api` crate does it (Apache-2.0, Linux only).
+RSA, AES-CBC, AES-KWP and AES-GCM come from RustCrypto's crates (MIT or
+Apache-2.0): the core stays dependency-free and the module takes them,
+as `tls` takes rustls.
+
+**A2's steps** (A2a–A2f ✅ 2026-12-19, mock-tested; A2g waits for the
+hardware).  All in a module, `modules/confidential` (`nucleus-confidential`).
+- **A2a.**  The interface.  An `Evidence` source asked for a report over 64
+  bytes (configfs-tsm, the NSM, or a test's).  A key made in the TEE
+  for one release (RSA-3072).  A root released by an attested service is
+  a `KeyProvider` whose kind is `attested:<platform>`.
+- **A2b.**  `--root-kms attested-aws-kms:<key>`: data keys wrapped by KMS's
+  `Encrypt`, unwrapped by `Decrypt` with the recipient's attestation.
+- **A2c.**  `--root-kms attested-azure-kv:<vault>/<key>/<version>?maa=<endpoint>`:
+  the root is the released key.
+- **A2d.**  `--root-kms attested-kbs:<url>/<repository>/<type>/<tag>`: the
+  root is the released resource.
+- **A2e.**  `nucleus server --confidential`, which refuses to start:
+  - without an attested root (`attested:*`, not a test TEE's);
+  - without `--tls-cert`;
+  - with `--insecure` or `--no-auth`.
+- **A2f.**  Stand-ins (`mock`) for KMS, MAA with Key Vault, and the KBS.
+  Each checks a measurement against its policy, as the real ones do, and
+  each refuses a binary whose measurement differs: §M26's "done when",
+  tested with mocks.
+- **A2g (later, on the hardware).**
+  - Azure's paravisor path (the vTPM's report and key).
+  - A run on each platform.
+  - Measurements published per release, from a reproducible build (the
+    enclave image's PCR0 for Nitro; the launch measurement of an image
+    for SNP and TDX).
+  - The plain connections refused on every front end under
+    `--confidential` (TLS only, not "TLS for clients that ask").
+
+**A2 as built (2026-12-19).**  Each of the three releases is tested
+against a stand-in that checks a measurement against its policy:
+- a Nitro document's PCR0 against KMS's conditions;
+- the SNP launch measurement in MAA's token against Key Vault's release
+  policy;
+- the SNP measurement or TDX's MRTD in Trustee's evidence.
+
+Each stand-in also refuses a report another chip signed.  The
+`--confidential` refusals are tested through the binary (`cli.rs`
+`a_confidential_server_wants_an_attested_root`).  What crosses the wire
+is in the services' forms, so a real service may still differ where the
+documentation was silent.  These are to be checked on the hardware
+(A2g):
+- `CiphertextForRecipient`'s CMS;
+- the certificate table's GUID byte order (both orders are read);
+- the order of MAA's VCEK chain;
+- whether MAA's `attest/SevSnpVm` wants a bearer token (none is sent).
+
+RSA key generation (3072 bits) took 81–355 ms (5 runs, a release build, this Mac); KBS and
+Azure release once at start, and KMS once per data key opened.
 
 **A3 — an independent security audit through OSTIF** (the Open Source
 Technology Improvement Fund, which arranges and funds audits of open

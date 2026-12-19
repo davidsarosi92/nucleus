@@ -50,6 +50,7 @@ nucleus-vault-transit.workspace = true
 nucleus-gcp-kms.workspace = true
 nucleus-azure-kv.workspace = true
 nucleus-pkcs11.workspace = true
+nucleus-confidential.workspace = true
 nucleus-embeddings.workspace = true
 nucleus-local-models.workspace = true
 

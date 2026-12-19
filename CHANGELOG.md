@@ -10,6 +10,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- The root key can be released only to an attested trusted execution
+  environment: `--root-kms attested-aws-kms:<key>` (a Nitro enclave,
+  KMS's key policy on its measurement), `attested-azure-kv:<vault>/<key>/
+  <version>?maa=…` (an SEV-SNP guest, Azure Attestation and Key Vault's
+  release policy), `attested-kbs:<url>/<repository>/<type>/<tag>` (SEV-SNP
+  or TDX, a Trustee key broker); `nucleus server --confidential` refuses
+  to start without such a root, TLS and authentication (the new
+  `nucleus-confidential` module).
 - On a cluster of hybrid clocks, `FROM t AS OF SYSTEM TIME
   follower_read_timestamp()` (or any time in the past) is read by the
   nearest member of each range, not its leader: a leader closes a range

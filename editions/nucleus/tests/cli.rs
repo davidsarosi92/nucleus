@@ -1950,6 +1950,59 @@ fn keys_encrypt() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `nucleus server --confidential` (PLAN.md §M26 A2e) refuses to start
+/// without TLS, with --insecure or --no-auth, without a root, and with a
+/// root a KMS holds that is not released by attestation.
+#[test]
+fn a_confidential_server_wants_an_attested_root() {
+    use nucleus_aws_kms::mock::Mock;
+    let kms = Mock::start();
+    kms.add_key("alias/plain");
+    let env = kms.env_vars();
+    let dir = temp_dir("confidential");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("db");
+    let dbs = db.to_str().unwrap();
+    let tls = ["--tls-cert", "cert.pem", "--tls-key", "key.pem"];
+    let server = |more: &[&str]| {
+        nucleus_with(
+            &[
+                &["server", dbs, "--listen", "127.0.0.1:0", "--confidential"][..],
+                more,
+            ]
+            .concat(),
+            "",
+            &env,
+        )
+    };
+    let (ok, out) = server(&[]);
+    assert!(
+        !ok && out.contains("--confidential needs --tls-cert"),
+        "{out}"
+    );
+    let (ok, out) = server(&[&tls[..], &["--insecure"]].concat());
+    assert!(
+        !ok && out.contains("--insecure do not go together"),
+        "{out}"
+    );
+    let (ok, out) = server(&[&tls[..], &["--no-auth"]].concat());
+    assert!(!ok && out.contains("--no-auth do not go together"), "{out}");
+    let (ok, out) = server(&tls);
+    assert!(!ok && out.contains("released by attestation"), "{out}");
+    let (ok, out) = server(&[&tls[..], &["--root-kms", "aws-kms:alias/plain"]].concat());
+    assert!(!ok && out.contains("not released by attestation"), "{out}");
+    let (ok, out) = server(
+        &[
+            &tls[..],
+            &["--root-kms", "attested-kbs:https://kbs.example/a/b"],
+        ]
+        .concat(),
+    );
+    assert!(!ok && out.contains("<repository>/<type>/<tag>"), "{out}");
+    assert!(!db.exists(), "a refused server made its database");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_root_key_in_kms() {
     use nucleus_aws_kms::mock::Mock;

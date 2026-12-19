@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `AwsKms::call` and `AwsKms::context` public, and the stand-in's
+  `set_recipient` (a `Decrypt` for an attested recipient), for
+  `nucleus-confidential` (PLAN.md §M26 A2).
+
 ## 0.1.1 — 2026-12-17 (preview)
 
 - Built against nucleus 0.2.0 (its crates' requirements raised).

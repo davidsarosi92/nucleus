@@ -331,6 +331,7 @@ checked against.
 - **Crypto-shredding (Verraes; Akka; Axon)** — per-subject keys destroyed by `FORGET`. §M14.24 R6.
 - **Apple Advanced Data Protection; Signal's PIN-derived keys; pgsodium / Supabase Vault** — keys held by users and outside the data. §M14.30; §M14.22.
 - **OWASP's PBKDF2 rounds** — §M14.30 K1a.
+- **AWS Nitro Enclaves and KMS's attestation for a recipient (`Recipient`, `CiphertextForRecipient`, `kms:RecipientAttestation:*`); Microsoft Azure Attestation and Key Vault's secure key release (`attest/SevSnpVm`, `release`, CKM_RSA_AES_KEY_WRAP); Confidential Containers' Trustee key broker and its RCAR protocol; Linux's configfs-tsm ABI; AMD's SEV-SNP firmware ABI (the report's layout); RFC 5652 CMS, RFC 7516 JWE, RFC 8785 JCS, RFC 5649 AES-KWP; Apple's Private Cloud Compute (from their documentation; Trustee's, guest-components' and the `sev` crate's source read for the wire formats only)** — a root released only to an attested TEE, a key made in it for each release. Written fresh in `modules/confidential` (RustCrypto's `rsa`, `aes`, `cbc`, `aes-kw`, `aes-gcm` and AWS's `aws-nitro-enclaves-nsm-api` used as dependencies). §M26 A2.
 
 ## AI memory (§M14.24)
 

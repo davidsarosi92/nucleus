@@ -21,9 +21,27 @@ pub const OPTIONS: &str = "[--root-key <file> | --root-key-env <var> | --root-pa
                       | --root-kms vault-transit:[<mount>/]<key>
                       | --root-kms gcp-kms:projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>
                       | --root-kms azure-kv:<vault>/<key>
-                      | --root-kms 'pkcs11:token=<t>;object=<k>?module-path=<lib>&pin-source=<file>']
+                      | --root-kms 'pkcs11:token=<t>;object=<k>?module-path=<lib>&pin-source=<file>'
+                      | --root-kms attested-aws-kms:<key>
+                      | --root-kms 'attested-azure-kv:<vault>/<key>/<version>?maa=<endpoint>'
+                      | --root-kms attested-kbs:<url>/<repository>/<type>/<tag>]
                      [--old-key-files remove|keep|manual] [--encrypt-backups yes|no]
                      [--encrypt-data yes|no]";
+
+/// A root opened once and held.
+struct Opened(Arc<dyn keyring::KeyProvider>);
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.describe())
+    }
+}
+
+impl keyring::ProviderHandle for Opened {
+    fn provider(&self) -> Arc<dyn keyring::KeyProvider> {
+        Arc::clone(&self.0)
+    }
+}
 
 /// The key options given.
 #[derive(Default)]
@@ -60,7 +78,7 @@ impl KeyOptions {
             "--root-key-env" => Root::Env(value("a variable's name")?),
             "--root-passphrase-env" => Root::Passphrase(value("a variable's name")?),
             "--root-kms" => Root::Kms(value(
-                "a KMS key (aws-kms:, vault-transit:, gcp-kms:, azure-kv:, pkcs11:<key>)",
+                "a KMS key (aws-kms:, vault-transit:, gcp-kms:, azure-kv:, pkcs11:, attested-…:<key>)",
             )?),
             "--old-key-files" => {
                 self.old_files = Some(match value("remove, keep or manual")?.as_str() {
@@ -93,6 +111,25 @@ impl KeyOptions {
         }
         self.root = Some(root);
         Ok(true)
+    }
+
+    /// For a confidential server (PLAN.md §M26 A2e): the root opened now
+    /// — a KMS's, released by attestation as `check` says —, and held, so
+    /// it is released once.
+    pub fn confidential(
+        &mut self,
+        check: fn(&Arc<dyn keyring::KeyProvider>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(Root::Kms(uri)) = &self.root else {
+            return Err(
+                "--confidential needs the root released by attestation: --root-kms attested-…:<key>"
+                    .into(),
+            );
+        };
+        let root = keyring::open_kms(uri)?;
+        check(&root)?;
+        self.root = Some(Root::Provider(Arc::new(Opened(root))));
+        Ok(())
     }
 
     /// The settings for data directory `dir`: the root given, else

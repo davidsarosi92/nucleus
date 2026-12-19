@@ -335,13 +335,7 @@ impl AzureKeyVault {
     /// The key `name` names, its credentials found by `env` (the
     /// process's environment, or a test's), read from Key Vault.
     pub fn new(name: &str, env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let (vault, key) = split_name(name)?;
-        let kv = Self {
-            vault,
-            key,
-            source: Source::find(&env)?,
-            token: Mutex::new(None),
-        };
+        let kv = Self::unchecked(name, env)?;
         let r = kv.call("GET", "", None)?;
         let kty = r["key"]["kty"].as_str().unwrap_or("");
         if kty != "RSA" && kty != "RSA-HSM" {
@@ -364,6 +358,29 @@ impl AzureKeyVault {
         Ok(kv)
     }
 
+    /// The key `name` names, with the credentials `env` finds, not read:
+    /// for a key that is released rather than used here (PLAN.md §M26
+    /// A2, `nucleus-confidential`), which reading would not check.
+    pub fn unchecked(name: &str, env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let (vault, key) = split_name(name)?;
+        Ok(Self {
+            vault,
+            key,
+            source: Source::find(&env)?,
+            token: Mutex::new(None),
+        })
+    }
+
+    /// The vault's URL (`https://myvault.vault.azure.net`).
+    pub fn vault(&self) -> &str {
+        &self.vault
+    }
+
+    /// The key's name.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     fn token(&self) -> Result<String, String> {
         let mut t = self.token.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = t.as_ref()
@@ -380,8 +397,8 @@ impl AzureKeyVault {
     }
 
     /// One call of Key Vault's REST API on the key (`suffix`: `""`,
-    /// `/encrypt`, `/<version>/decrypt`).
-    fn call(&self, method: &str, suffix: &str, body: Option<&Value>) -> Result<Value, String> {
+    /// `/encrypt`, `/<version>/decrypt`, `/<version>/release`).
+    pub fn call(&self, method: &str, suffix: &str, body: Option<&Value>) -> Result<Value, String> {
         let url = format!(
             "{}/keys/{}{suffix}?api-version={API_VERSION}",
             self.vault, self.key

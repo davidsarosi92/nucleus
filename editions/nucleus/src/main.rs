@@ -113,6 +113,7 @@ usage:
                       [--ldap-search-dn <dn> --ldap-search-password <pw>])
                       [--ldap-starttls] [--ldap-ca <pem file>]]
                      [--trusted-proxy <cidr> …] [--max-connections <n>] [--insecure]
+                     [--confidential]
                      [--sync ordered|full] [--wal minimal|full] [--cache <size>]
                      [--index-cache <size>] [--secrets-key <file>] [--subject-keys <file>]
                      [--history <duration>] [--ranges [--range-split <size>]
@@ -207,8 +208,13 @@ usage:
                                     AZURE_TENANT_ID, AZURE_CLIENT_ID, … or
                                     a managed identity; pkcs11:token=<t>;
                                     object=<k>?module-path=<lib>&pin-source=
-                                    <file>, an HSM's AES key) — by default
-                                    <dir>.root-key, made at first use;
+                                    <file>, an HSM's AES key; attested-aws-kms:,
+                                    attested-azure-kv:, attested-kbs: a root
+                                    released only to this TEE's measurement)
+                                    — by default <dir>.root-key, made at
+                                    first use; --confidential: inside an
+                                    attested TEE, refuses to start without
+                                    an attested-…: root, TLS, authentication;
                                     --old-key-files: the key files of before
                                     (<dir>.secrets-key, …)
                                     taken into the keyring and removed (the
@@ -370,6 +376,7 @@ fn main() -> ExitCode {
     nucleus_gcp_kms::register();
     nucleus_azure_kv::register();
     nucleus_pkcs11::register();
+    nucleus_confidential::register();
     // The commands that take a directory first: their help is this one
     // (not a database named `--help`).
     if matches!(
