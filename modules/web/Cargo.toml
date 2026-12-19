@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-web"
 description = "nucleus where TCP cannot go: the nucleus protocol over WebSocket and HTTP, for browsers and edge runtimes"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"

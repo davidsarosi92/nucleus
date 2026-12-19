@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-prometheus"
 description = "Prometheus for nucleus: the metrics served as GET /metrics (text exposition and OpenMetrics), with liveness and readiness checks"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"

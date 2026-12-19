@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-s3"
 description = "Backups of nucleus in S3-compatible object storage (AWS S3, MinIO, R2, …), signed with AWS Signature Version 4"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"

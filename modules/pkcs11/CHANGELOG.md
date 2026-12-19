@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-19 (preview)
+
+- Built against nucleus 0.3.0 (its crates' requirements raised).
+
 ## 0.1.1 — 2026-12-17 (preview)
 
 - Built against nucleus 0.2.0 (its crates' requirements raised).

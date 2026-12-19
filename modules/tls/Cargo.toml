@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-tls"
 description = "TLS for nucleus: rustls for the server's front ends and for the Rust client"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"

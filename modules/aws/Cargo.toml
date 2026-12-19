@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-aws"
 description = "What nucleus's AWS modules share: requests signed with AWS Signature Version 4, and the credentials, region and endpoints of the environment"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
