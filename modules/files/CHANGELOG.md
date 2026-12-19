@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-19 (preview)
+
+- Files by a pattern at any depth (`*`, `?`, `**`), local and on S3;
+  Hive-style partitioned files read with their keys as columns, a
+  condition on a key leaving files unread; `filename_column`.  Fixed: a
+  pattern under an S3 prefix listed the bucket's top (PLAN.md §M24.5 Y1).
+- `hf://`: the Hugging Face Hub's files; a CSV's delimiter and header
+  guessed; Parquet footers kept while a file is unchanged (Y2).
+- The audit log names the places read; `audit_sources`,
+  `foreign_secrets` (Y3).
+- Delta Lake (`read_delta`, the `delta` wrapper) and Apache Iceberg
+  (`read_iceberg`, the `iceberg` wrapper, REST catalogs) tables, at any
+  version or snapshot, deletes applied (Y5, Y6).
+- `http_json` retries, POST bodies, an answer cache; MCP servers' tools
+  as tables (`read_mcp`, the `mcp` wrapper) (Y7).
+- A join's many keys tested as a Bloom filter while reading; reads timed
+  by source (`nc_catalog.foreign_costs`) (Y9).
+
 ## 0.1.0 — 2026-12-17 (preview)
 
 - A Parquet reader of nucleus's own, from the format's specification

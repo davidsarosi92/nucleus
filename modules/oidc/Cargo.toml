@@ -15,8 +15,8 @@ extension-api = 1
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
-nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
-nucleus-server = { version = "0.2.0", path = "../../crates/server" }
+nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
+nucleus-server = { version = "0.3.0", path = "../../crates/server" }
 # Token signatures (RS*, PS*, ES256, ES384, EdDSA).
 ring = "0.17"
 # The tokens, the keys and the issuer's metadata are JSON.
@@ -25,7 +25,7 @@ serde_json = "1"
 nucleus-http = { version = "0.1.0", path = "../http" }
 
 [dev-dependencies]
-nucleus-client = { version = "0.2.0", path = "../../crates/client" }
+nucleus-client = { version = "0.3.0", path = "../../crates/client" }
 
 [lints.rust]
 unsafe_code = "forbid"

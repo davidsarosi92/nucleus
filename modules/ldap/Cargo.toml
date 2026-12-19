@@ -15,14 +15,14 @@ extension-api = 1
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
-nucleus-server = { version = "0.2.0", path = "../../crates/server" }
+nucleus-server = { version = "0.3.0", path = "../../crates/server" }
 # LDAPS and StartTLS.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 
 [dev-dependencies]
-nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
-nucleus-client = { version = "0.2.0", path = "../../crates/client" }
+nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
+nucleus-client = { version = "0.3.0", path = "../../crates/client" }
 rcgen = "0.13"
 
 [lints.rust]

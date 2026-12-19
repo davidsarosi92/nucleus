@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-19 (preview)
+
 - Releases publish the drivers to their registries — crates.io
   (`nucleus-client` and the MIT crates it needs), npm (`nucleus-db`, the
   embedded edition's addon as `nucleus-db-<platform>-<arch>`), PyPI

@@ -15,12 +15,12 @@ extension-api = 1
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
-nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
-nucleus-sql = { version = "0.2.0", path = "../../crates/sql" }
-nucleus-server = { version = "0.2.0", path = "../../crates/server" }
+nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
+nucleus-sql = { version = "0.3.0", path = "../../crates/sql" }
+nucleus-server = { version = "0.3.0", path = "../../crates/server" }
 
 [dev-dependencies]
-nucleus-platform = { version = "0.2.0", path = "../../crates/platform" }
+nucleus-platform = { version = "0.3.0", path = "../../crates/platform" }
 
 [lints.rust]
 unsafe_code = "forbid"

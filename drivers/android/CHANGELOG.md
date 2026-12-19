@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-19 (preview)
+
+- The Java driver's 0.1.1 inside; the AAR published on Maven Central as
+  `io.github.davidsarosi92:nucleus-android` with its pom, sources and
+  javadoc jars (nucleus PLAN.md §M28 D3).
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - The library's own version, `version` in `gradle.properties` (0.1.0;

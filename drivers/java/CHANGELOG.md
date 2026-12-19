@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-19 (preview)
+
+- The pom carries what Maven Central asks (the licence's URL, the
+  developer, the source repository); `mvn -P release package` makes the
+  sources and javadoc jars beside the jar (nucleus PLAN.md §M28 D3).
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - The jar carries the MIT licence's text, `META-INF/LICENSE` (nucleus

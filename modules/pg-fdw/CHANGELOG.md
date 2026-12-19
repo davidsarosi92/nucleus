@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-19 (preview)
+
+- `GROUP BY` and `count`, `sum`, `min`, `max` right above a foreign
+  table computed by PostgreSQL; a join of two foreign tables of one
+  server done there (PLAN.md §M24.5 Y4a, Y4b).
+- `ANALYZE` of a foreign table, PostgreSQL's `TABLESAMPLE` for a large
+  one (Y4c).
+- `INSERT`, `UPDATE`, `DELETE` in one remote transaction with the local
+  one (Y4d, Y4e).
+- `ATTACH SERVER … AS …`: a remote schema read by name (Y8).
+- A join's many keys as a Bloom filter; reads timed (Y9).
+- A live copy kept by logical replication (`live_slot`, `publication`,
+  `freshness_ms`) (Y10).
+
 ## 0.1.0 — 2026-12-17 (preview)
 
 - A client of PostgreSQL's frontend/backend protocol v3 for federation

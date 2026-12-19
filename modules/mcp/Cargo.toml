@@ -20,16 +20,16 @@ extension-api = 1
 # MCP is JSON-RPC 2.0.
 serde_json = "1"
 nucleus-http-serve = { version = "0.1.0", path = "../http-serve", optional = true }
-nucleus-sql = { version = "0.2.0", path = "../../crates/sql", optional = true }
+nucleus-sql = { version = "0.3.0", path = "../../crates/sql", optional = true }
 nucleus-web = { version = "0.1.0", path = "../web", optional = true }
 
 [features]
 http = ["dep:nucleus-http-serve", "dep:nucleus-sql", "dep:nucleus-web"]
 
 [dev-dependencies]
-nucleus-crypto = { version = "0.2.0", path = "../../crates/crypto" }
-nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
-nucleus-server = { version = "0.2.0", path = "../../crates/server" }
+nucleus-crypto = { version = "0.3.0", path = "../../crates/crypto" }
+nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
+nucleus-server = { version = "0.3.0", path = "../../crates/server" }
 nucleus-web = { version = "0.1.0", path = "../web" }
 
 [[test]]

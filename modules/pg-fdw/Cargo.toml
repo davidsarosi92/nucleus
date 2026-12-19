@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-pg-fdw"
 description = "Federation with PostgreSQL for nucleus: a client of PostgreSQL's frontend/backend protocol v3, and its text values read as nucleus's"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license = "AGPL-3.0-only"
 repository.workspace = true
@@ -16,12 +16,12 @@ extension-api = 1
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
-nucleus-sql = { version = "0.2.0", path = "../../crates/sql" }
+nucleus-sql = { version = "0.3.0", path = "../../crates/sql" }
 # SCRAM-SHA-256 and MD5.
-nucleus-crypto = { version = "0.2.0", path = "../../crates/crypto" }
+nucleus-crypto = { version = "0.3.0", path = "../../crates/crypto" }
 # The `Tls` trait only: TLS itself is a module's (`nucleus-tls`), so this
 # crate carries no TLS library.
-nucleus-client = { version = "0.2.0", path = "../../crates/client" }
+nucleus-client = { version = "0.3.0", path = "../../crates/client" }
 # The address guard (`is_public`): a role other than an administrator
 # reaches no private address unless it is listed.
 nucleus-http = { version = "0.1.0", path = "../http" }
@@ -30,8 +30,8 @@ getrandom = "0.4.3"
 
 [dev-dependencies]
 # A nucleus session reading through the connector.
-nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
-nucleus-platform = { version = "0.2.0", path = "../../crates/platform" }
+nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
+nucleus-platform = { version = "0.3.0", path = "../../crates/platform" }
 # TLS against a real PostgreSQL in the tests.
 nucleus-tls = { version = "0.1.0", path = "../tls" }
 rcgen = "0.13"

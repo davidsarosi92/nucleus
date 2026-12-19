@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-19 (preview)
+
 - `AzureKeyVault::unchecked`, `call`, `vault` and `key` public, for
   `nucleus-confidential`'s key release (PLAN.md §M26 A2).
 

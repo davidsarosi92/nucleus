@@ -87,8 +87,8 @@ checkout, `cargo build --release -p nucleus-cli` gives you
 `target/release/nucleus`.  A release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/davidsarosi92/nucleus/main/scripts/install.sh | sh   # Linux, macOS
-irm https://raw.githubusercontent.com/davidsarosi92/nucleus/main/scripts/install.ps1 | iex        # Windows
+curl -fsSL https://download.nucleusdb.org/install.sh | sh   # Linux, macOS
+irm https://download.nucleusdb.org/install.ps1 | iex        # Windows
 docker run --rm -it ghcr.io/davidsarosi92/nucleus sql :memory:                                     # a container
 ```
 

@@ -16,10 +16,10 @@ extension-api = 1
 [dependencies]
 nucleus-aws-kms = { version = "0.1.0", path = "../aws-kms" }
 nucleus-azure-kv = { version = "0.1.0", path = "../azure-kv" }
-nucleus-crypto = { version = "0.2.0", path = "../../crates/crypto" }
+nucleus-crypto = { version = "0.3.0", path = "../../crates/crypto" }
 nucleus-http = { version = "0.1.0", path = "../http" }
-nucleus-server = { version = "0.2.0", path = "../../crates/server" }
-nucleus-sql = { version = "0.2.0", path = "../../crates/sql" }
+nucleus-server = { version = "0.3.0", path = "../../crates/server" }
+nucleus-sql = { version = "0.3.0", path = "../../crates/sql" }
 serde_json = "1"
 # The key made in the TEE and what is wrapped to it (RustCrypto; PLAN.md
 # §M26 A2: the core stays dependency-free, the module takes these).
@@ -40,7 +40,7 @@ serde_bytes = "0.11"
 
 [dev-dependencies]
 nucleus-aws-kms = { version = "0.1.0", path = "../aws-kms", features = ["mock"] }
-nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
+nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
 
 [features]
 # Stand-ins for KMS, Azure Attestation with Key Vault, a Trustee key

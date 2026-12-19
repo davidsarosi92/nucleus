@@ -16,7 +16,7 @@ extension-api = 1
 [dependencies]
 nucleus-aws = { version = "0.1.0", path = "../aws" }
 nucleus-http = { version = "0.1.0", path = "../http" }
-nucleus-sql = { version = "0.2.0", path = "../../crates/sql" }
+nucleus-sql = { version = "0.3.0", path = "../../crates/sql" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -26,4 +26,4 @@ missing_docs = "warn"
 all = { level = "warn", priority = -1 }
 
 [dev-dependencies]
-nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
+nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }

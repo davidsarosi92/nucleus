@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-19 (preview)
+
+- The wheel's platform tag read from the engine library itself (ELF,
+  Mach-O or PE; manylinux by the newest glibc symbol it needs), so a
+  wheel for any platform is built anywhere — the release's wheels for
+  PyPI (nucleus PLAN.md §M28 D3).
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - The wheel carries `THIRD_PARTY_CRATES.md` in its `.dist-info`: the

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-19 (preview)
+
 - The root key released only to an attested TEE (PLAN.md §M26 A2):
   - `--root-kms attested-aws-kms:<key>`: AWS Nitro Enclaves and KMS's
     `Decrypt` for a recipient.

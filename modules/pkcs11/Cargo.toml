@@ -17,10 +17,10 @@ extension-api = 1
 # PKCS#11's C interface behind a safe API (the module's library loaded at
 # run time): the unsafe code is cryptoki's, not ours.
 cryptoki = "0.12"
-nucleus-server = { version = "0.2.0", path = "../../crates/server" }
+nucleus-server = { version = "0.3.0", path = "../../crates/server" }
 
 [dev-dependencies]
-nucleus-kv = { version = "0.2.0", path = "../../crates/kv" }
+nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
 
 [lints.rust]
 unsafe_code = "forbid"

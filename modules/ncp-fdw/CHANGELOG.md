@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-19 (preview)
+
+- A join's many keys sent to the other nucleus as a Bloom filter
+  (`bloom_contains`), beside their range (PLAN.md §M24.5 Y9).
+
 ## 0.1.0 — 2026-12-17 (preview)
 
 - The `nucleus` connector (`Nucleus`, PLAN.md §M24 X7): a table of

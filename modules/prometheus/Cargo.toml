@@ -14,8 +14,8 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LIC
 extension-api = 1
 
 [dependencies]
-nucleus-platform = { version = "0.2.0", path = "../../crates/platform" }
-nucleus-server = { version = "0.2.0", path = "../../crates/server" }
+nucleus-platform = { version = "0.3.0", path = "../../crates/platform" }
+nucleus-server = { version = "0.3.0", path = "../../crates/server" }
 
 [lints.rust]
 unsafe_code = "forbid"
