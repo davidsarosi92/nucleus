@@ -3,10 +3,11 @@
 
 # Installs nucleus on Windows (PLAN.md §M14.17 E1):
 #
-#   irm https://raw.githubusercontent.com/davidsarosi92/nucleus/main/scripts/install.ps1 | iex
+#   irm https://download.nucleusdb.org/install.ps1 | iex
 #
-# The release's Windows archive, its SHA-256 checked against the release's
-# SHA256SUMS, its binaries (nucleus.exe, ncsql.exe) put in
+# The release's Windows archive — from the release mirror
+# (download.nucleusdb.org, §M28 D5), else from the GitHub release —, its
+# SHA-256 checked against the release's SHA256SUMS, its binaries (nucleus.exe, ncsql.exe) put in
 # $env:NUCLEUS_INSTALL\bin (default %LOCALAPPDATA%\nucleus\bin), which is
 # added to the user's PATH.
 #
@@ -28,12 +29,16 @@ $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
 }
 $suffix = "-windows-$arch.zip"
 
+# Where from: the mirror first, the GitHub release if the mirror lacks
+# the release (one before 0.2.2) or does not answer.
+$mirror = 'https://download.nucleusdb.org'
 if ($env:NUCLEUS_DOWNLOAD_URL) {
-    $base = $env:NUCLEUS_DOWNLOAD_URL.TrimEnd('/', '\')
+    $bases = @($env:NUCLEUS_DOWNLOAD_URL.TrimEnd('/', '\'))
 } elseif ($env:NUCLEUS_VERSION) {
-    $base = "https://github.com/$repo/releases/download/v$($env:NUCLEUS_VERSION.TrimStart('v'))"
+    $v = $env:NUCLEUS_VERSION.TrimStart('v')
+    $bases = @("$mirror/releases/v$v", "https://github.com/$repo/releases/download/v$v")
 } else {
-    $base = "https://github.com/$repo/releases/latest/download"
+    $bases = @("$mirror/latest", "https://github.com/$repo/releases/latest/download")
 }
 
 function Get-File($from, $to) {
@@ -51,7 +56,12 @@ function Get-File($from, $to) {
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("nucleus-install-" + [Guid]::NewGuid())
 New-Item -ItemType Directory $tmp | Out-Null
 try {
-    Get-File "$base/SHA256SUMS" "$tmp\SHA256SUMS"
+    $base = $null
+    foreach ($b in $bases) {
+        try { Get-File "$b/SHA256SUMS" "$tmp\SHA256SUMS"; $base = $b; break }
+        catch { Write-Host "no SHA256SUMS at $b" }
+    }
+    if (-not $base) { throw "install.ps1: could not download the release's SHA256SUMS" }
     $line = Get-Content "$tmp\SHA256SUMS" |
         Where-Object { $_ -match "^([0-9a-f]{64}) [ *](nucleus-[0-9][^ ]*$([regex]::Escape($suffix)))$" } |
         Select-Object -First 1

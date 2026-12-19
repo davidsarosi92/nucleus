@@ -20886,7 +20886,7 @@ is fixed or documented as the guarantee it is.
 
 ## §F4 — Above
 
-### §M24 — Federation / connectors ⏳
+### §M24 — Federation / connectors ✅
 
 - External data sources under the query layer (FDW-style): other SQL
   databases, CSV/Parquet, another nucleus cluster.
@@ -21367,7 +21367,7 @@ result is not the aim).
 test build; a second fresh instance reproduces each published number
 within its interval; and the leaderboard entries are merged upstream.
 
-### §M28 — Releases and distribution ⬜
+### §M28 — Releases and distribution ⏳
 
 Planned 2026-11-15, at the owner's request: the last steps before the
 first production release.
@@ -21734,6 +21734,14 @@ module and driver versions work with which server.
   workflow starts the website's `releases.yml` (2026-12-19), which links
   the download page to the mirror; started, not pushed to, so the token
   here cannot change the website.  Runs first with the next release.
+  The newest release's `install.sh` and `install.ps1` go to the top of
+  the bucket too (2026-12-19; as text, which `irm … | iex` needs):
+  `curl -fsSL https://download.nucleusdb.org/install.sh | sh`; no `get.`
+  subdomain (one CDN, the same file; one can point there later).  The
+  scripts download from the mirror, from GitHub when it lacks the
+  release.  Tried: the mirror script against moto (types, cache, the
+  public ACL), the script installing 0.2.2 from the mirror and 0.2.1
+  (not mirrored) from GitHub.
   - *Not verified before CI:* nothing of the policy was compiled locally
     (Docker hung that day); CI's first run is its first build.
 

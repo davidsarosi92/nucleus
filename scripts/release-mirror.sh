@@ -12,6 +12,8 @@
 #   latest/…           the newest release's files (one without a suffix:
 #                      not v1.0.0-rc.1), the older ones' removed;
 #                      latest/VERSION names its tag
+#   install.sh,        the newest release's install scripts, at the top:
+#   install.ps1        curl -fsSL https://download.nucleusdb.org/install.sh | sh
 #
 # With the aws command (on GitHub's runners) and its credentials in
 # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY:
@@ -43,5 +45,11 @@ case "$tag" in
     s3 sync "$dist/" "s3://$bucket/latest/" --delete --acl public-read \
       --cache-control "public, max-age=300"
     rm "$dist/VERSION"
-    echo "release-mirror: latest/ is $tag" ;;
+    # As text, which irm hands to iex as a string (bytes it would not).
+    here=$(cd "$(dirname "$0")" && pwd)
+    for f in install.sh install.ps1; do
+      s3 cp "$here/$f" "s3://$bucket/$f" --acl public-read \
+        --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"
+    done
+    echo "release-mirror: latest/ is $tag, install.sh and install.ps1 at the top" ;;
 esac

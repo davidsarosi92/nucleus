@@ -10,6 +10,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- The install scripts at `https://download.nucleusdb.org/install.sh`
+  and `/install.ps1` (the newest release's); they download from the
+  release mirror, from the GitHub release when the mirror lacks a
+  release (before 0.2.2) or does not answer.
+
 ## 0.2.2 — 2026-12-18 (preview)
 
 - The Windows installer shows nucleus's logo: its icon in Programs and

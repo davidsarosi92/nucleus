@@ -4,10 +4,11 @@
 
 # Installs nucleus on Linux or macOS (PLAN.md §M14.17 E1):
 #
-#   curl -fsSL https://raw.githubusercontent.com/davidsarosi92/nucleus/main/scripts/install.sh | sh
+#   curl -fsSL https://download.nucleusdb.org/install.sh | sh
 #
-# The platform's archive of a release, its SHA-256 checked against the
-# release's SHA256SUMS, its binaries (nucleus, ncsql) put in
+# The platform's archive of a release — from the release mirror
+# (download.nucleusdb.org, §M28 D5), else from the GitHub release —, its
+# SHA-256 checked against the release's SHA256SUMS, its binaries (nucleus, ncsql) put in
 # $NUCLEUS_INSTALL/bin (default ~/.nucleus/bin).  Nothing outside that
 # directory is changed: the shell's PATH is told, not edited.
 #
@@ -46,12 +47,15 @@ case $os in
     suffix="-macos-$arch.tar.gz" ;;
 esac
 
+# Where from: the mirror first, the GitHub release if the mirror lacks
+# the release (one before 0.2.2) or does not answer.
+mirror=https://download.nucleusdb.org
 if [ -n "${NUCLEUS_DOWNLOAD_URL:-}" ]; then
-  base=${NUCLEUS_DOWNLOAD_URL%/}
+  bases=${NUCLEUS_DOWNLOAD_URL%/}
 elif [ -n "${NUCLEUS_VERSION:-}" ]; then
-  base="https://github.com/$repo/releases/download/v${NUCLEUS_VERSION#v}"
+  bases="$mirror/releases/v${NUCLEUS_VERSION#v} https://github.com/$repo/releases/download/v${NUCLEUS_VERSION#v}"
 else
-  base="https://github.com/$repo/releases/latest/download"
+  bases="$mirror/latest https://github.com/$repo/releases/latest/download"
 fi
 
 if command -v curl >/dev/null 2>&1; then
@@ -80,7 +84,12 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
-fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || fail "could not download $base/SHA256SUMS"
+base=
+for b in $bases; do
+  if fetch "$b/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then base=$b; break; fi
+  say "no SHA256SUMS at $b"
+done
+[ -n "$base" ] || fail "could not download the release's SHA256SUMS"
 # The release's archive for this platform: nucleus-<version><suffix>
 # (after "  ", or " *": a sum made in binary mode, as Windows' sha256sum's).
 line=$(grep -E " [ *]nucleus-[0-9][^ ]*$(printf '%s' "$suffix" | sed 's/\./\\./g')\$" "$tmp/SHA256SUMS" | head -1) ||

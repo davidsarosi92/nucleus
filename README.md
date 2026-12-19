@@ -82,9 +82,9 @@ against theirs.  The method and every number are in
 
 ## Quick start
 
-No release is tagged yet.  Build from a checkout with `cargo build
---release -p nucleus-cli`, which gives you `target/release/nucleus`.  Once
-releases exist:
+Releases are previews for now (not for production use); from a
+checkout, `cargo build --release -p nucleus-cli` gives you
+`target/release/nucleus`.  A release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/davidsarosi92/nucleus/main/scripts/install.sh | sh   # Linux, macOS

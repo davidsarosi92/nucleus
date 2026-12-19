@@ -2242,7 +2242,8 @@ Rosetta too —, check its SHA-256 and put the binaries in
 `~/.nucleus/bin` (`%LOCALAPPDATA%\nucleus\bin`, added to the user's
 PATH; `install.sh` tells the PATH, edits nothing): `NUCLEUS_VERSION`,
 `NUCLEUS_INSTALL` and `NUCLEUS_DOWNLOAD_URL` (a mirror or a directory)
-change where from and to.  CI runs them on every push against the
+change where from and to; by default they download from the release
+mirror, else from the GitHub release (below).  CI runs them on every push against the
 packages it just built (Linux musl, macOS, Windows), installs the
 `.deb` and, in Fedora and Red Hat's UBI 8, 9 and 10 containers, the
 `.rpm` (`scripts/rhel-test.sh`, below), and builds and runs the
@@ -2305,7 +2306,13 @@ newest release without a suffix such as `-rc.1`; `latest/VERSION` names
 it), at **`https://download.nucleusdb.org/`** (the bucket `nucleus-storage`
 in `fra1`, through Spaces' CDN under that subdomain, its certificate
 Let's Encrypt's) — e.g.
-`https://download.nucleusdb.org/latest/SHA256SUMS`.  It runs where the
+`https://download.nucleusdb.org/latest/SHA256SUMS` —, and the newest
+release's `install.sh` and `install.ps1` at its top (as text, which
+`irm … | iex` needs): `curl -fsSL https://download.nucleusdb.org/install.sh
+| sh`, `irm https://download.nucleusdb.org/install.ps1 | iex`; the
+scripts download from the mirror (`releases/v<version>/` for
+`NUCLEUS_VERSION`), from the GitHub release when the mirror lacks it
+(a release before 0.2.2) or does not answer.  It runs where the
 `release` environment's `SPACES_BUCKET` and `SPACES_REGION` variables and
 `SPACES_KEY` / `SPACES_SECRET` secrets (a Spaces access key) are set
 (`SPACES_URL`: the address the run's summary names), after the GitHub
