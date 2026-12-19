@@ -10,6 +10,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Delta Lake tables: `read_delta('s3://bucket/table')` or a foreign
+  table of the `delta` wrapper reads a table at its newest version or
+  any earlier one (`version`), its checkpoints and commits, partition
+  values and statistics leaving files unread, deletion vectors applied.
 - Files by a pattern at any depth: `*` and `?` in any part of a path,
   `**` for any run of directories, local and on S3.  Partitioned files
   (`year=2025/month=3/…`, as Hive and Spark write them) read with their

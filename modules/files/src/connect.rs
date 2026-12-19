@@ -31,10 +31,12 @@ use nucleus_sql::ext::{DataType, Error, Result, Row, Sel, Value, Vector, VectorB
 
 use crate::ByteSource;
 
+mod delta;
 mod hf;
 mod http_json;
 mod listed;
 
+pub use delta::Delta;
 pub use http_json::HttpJson;
 
 /// The most bytes a compressed file or a JSON document is read into
@@ -97,15 +99,22 @@ impl Access {
     /// a `*` or `?` in any part of its path, `**` any run of directories
     /// (none among them) — in name order.
     fn expand(&self, location: &str) -> Result<Vec<String>> {
+        let names = self.list(location)?;
+        if names.is_empty() {
+            return Err(Error::undefined_object(format!(
+                "no file matches {location}"
+            )));
+        }
+        Ok(names)
+    }
+
+    /// The files `location` names, as [`Access::expand`] — none when its
+    /// pattern matches none.
+    fn list(&self, location: &str) -> Result<Vec<String>> {
         if let Some(h) = hf::Hf::parse(location) {
             let names = hf::expand(self, location, &h?)?;
             for n in &names {
                 self.policy.check(&location_of(n))?;
-            }
-            if names.is_empty() {
-                return Err(Error::undefined_object(format!(
-                    "no file matches {location}"
-                )));
             }
             return Ok(names);
         }
@@ -183,11 +192,6 @@ impl Access {
         names.dedup();
         for n in &names {
             self.policy.check(&location_of(n))?;
-        }
-        if names.is_empty() {
-            return Err(Error::undefined_object(format!(
-                "no file matches {location}"
-            )));
         }
         Ok(names)
     }
@@ -2372,6 +2376,7 @@ pub fn connectors() -> Vec<Arc<dyn Connector>> {
         Arc::new(listed::Listed(JsonFiles::lines())),
         Arc::new(listed::Listed(JsonFiles::document())),
         Arc::new(listed::Listed(Parquet)),
+        Arc::new(Delta),
         Arc::new(HttpJson),
     ]
 }

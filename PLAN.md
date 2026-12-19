@@ -325,7 +325,7 @@ are marked ✅.
 | | M23 | Rebalancing, fault tolerance, Jepsen-style tests | ✅ (2026-12-10) study and D31; B1 leadership transfer, B2 replicas and leaderships evened out, B3 splits by size and load (merges back), B4 slow nodes shed their leaderships, B5 Jepsen-style tests on real processes (bank, Elle, registers; no anomaly; a restart's memory fixed, #40), B6 measured (#41 for F3's end) |
 | | M23.5 | Jepsen's own analysis of the distributed guarantees, published | ◐ prepared (2026-12-10): `docs/jepsen.md`, the brief; the analysis is the owner's to commission |
 | **F4 — Above** | M24 | Federation / connectors | ✅ (2026-12-17) X1–X12: connectors for files (CSV, NDJSON, JSON, Parquet of its own; local, HTTP, S3), PostgreSQL, another nucleus, HTTP JSON APIs; bids, top-n, bind joins, MCP resources; the rest recorded for §M24.5 |
-| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y4 (2026-12-19) |
+| | M24.5 | Federation, the rest: files at any depth and partitioned, Delta Lake, Iceberg, PostgreSQL deeper, ATTACH, live copies (numbered 2026-12-19) | ⏳ Y1–Y5 (2026-12-19) |
 | | M25 | Multi-region (changefeeds moved to M16.5) | ⏸ |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⬜ |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
@@ -21434,10 +21434,42 @@ depth, then the table formats, then the rest.
     refusals, privileges.  Not measured: correctness work.  From
     postgres_fdw's documentation (transaction management, direct
     modification); its code not read.
-- **Y5 — Delta Lake.**  A table's log (`_delta_log`: JSON commits and
-  Parquet checkpoints) read to its files at a version, their partition
-  values and statistics deciding files before they are opened, deletion
-  vectors applied; time travel by version.
+- **Y5 — Delta Lake** ✅ (2026-12-19).  A table's log (`_delta_log`:
+  JSON commits and Parquet checkpoints) read to its files at a version,
+  their partition values and statistics deciding files before they are
+  opened, deletion vectors applied; time travel by version.
+  `modules/files/src/connect/delta.rs`, the `delta` connector
+  (`read_delta('…', version => 'n')`, a foreign table's `version`): the
+  newest complete checkpoint at or below the version (one file or its
+  parts, its `protocol`/`metaData`/`add`/`remove` columns read as JSON —
+  the Parquet reader's nested values already are), then the commits
+  after it, each numbered (a gap refused); a file live by its path and
+  deletion vector.  The schema's types (nested ones as JSON text, arrays
+  of primitives as arrays), column mapping's physical names (files,
+  partition values and statistics by them).  Partition values typed and
+  checked before a file is opened; `stats` (`numRecords`, `minValues`,
+  `maxValues`, `nullCount`) through `foreign::may_match`, as a row
+  group's — not timestamps (cut to milliseconds) nor strings of 32
+  characters or more (cut).  Deletion vectors: Z85 (inline, or a UUID's
+  file name after a prefix), the file's size and CRC-32 checked, the
+  64-bit roaring bitmap in its portable form (array, bitmap and run
+  containers); such a file read as rows, in order, its positions left
+  out and its conditions checked here (the others by columns, Parquet's
+  row groups as parts).  Refused (`0A000`): reader version above 3, a
+  reader feature not known (`typeWidening`, `v2Checkpoint`, variants…).
+  `Access::list`: a pattern matching none is no error there.  Tested
+  against delta-rs (`deltalake` 1.7, `tests/gen_delta.py`): ten versions
+  of two tables — appends, a delete rewriting files, a checkpoint,
+  deletion vectors inline and in a file (written by the generator; delta-
+  rs reads them alike) — each version's rows and sums as delta-rs reads
+  them; files ruled out shown unopened (their data deleted, the reads
+  not needing them still answer).  Measured, 2 000 000 rows in 32 files
+  (four partitions), warm, against delta-rs's DataFusion engine:
+  `count(*), sum(amount)` 6.1 ms (6.8), `WHERE region = 'eu'` 0.6 ms
+  (2.1), `WHERE id BETWEEN …` (statistics: 4 files of 32) 2.9 ms (4.0).
+  From the Delta protocol's specification (`PROTOCOL.md`), the roaring
+  bitmaps' format specification and ZeroMQ's RFC 32 (Z85); no reader's
+  code read.
 - **Y6 — Iceberg.**  A table by its metadata file or through a REST
   catalog: snapshots, manifest lists and manifests (Avro, a reader of
   the module's own), partition specs and column statistics deciding

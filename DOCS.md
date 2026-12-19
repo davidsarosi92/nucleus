@@ -11627,12 +11627,33 @@ Each file is then read by its connector alone — Parquet's row groups,
 a CSV's splits, as parts — the paths' columns constants of its batches.
 `SELECT region, count(*) FROM 's3://b/t/*/*.parquet' GROUP BY 1`.
 
+*Delta Lake* (§M24.5 Y5; `connect/delta.rs`).  `read_delta('s3://b/t')`,
+or a foreign table of the `delta` wrapper with its `location`, reads a
+Delta table: its log, `_delta_log/`, replayed from the newest complete
+checkpoint at or below the version read (Parquet, one file or its parts)
+through the commits after it (JSON, numbered; a gap is an error) to the
+files live then, each with its partition values, statistics and
+deletion vector.  `version 'n'` reads an earlier version (time travel;
+`42704` past the newest).  The columns are the schema's — nested types
+as JSON text, arrays of primitives as arrays, column mapping's physical
+names followed.  A condition on a partition column decides each file by
+its value; others by the file's `minValues`, `maxValues` and
+`nullCount` (not timestamps', cut to milliseconds, nor strings' of 32
+characters or more): a file they rule out is not opened.  A deletion
+vector (inline, or in its own file, its size and checksum checked)
+leaves out the rows it names; such a file is read as rows, the others
+as Parquet's row groups.  A table needing reader version 4 or a reader
+feature not known here (`typeWidening`, `v2Checkpoint`, …) is refused
+(`0A000`).  `SELECT region, sum(amount) FROM read_delta('s3://lake/sales',
+version => '41') GROUP BY 1`.
+
 | Connector | Extensions | Options |
 |---|---|---|
 | `csv` | `csv`, `tsv` | `delimiter` (`,`; `\t` for `.tsv`), `quote`, `escape`, `header` (true), `null` (an unquoted empty field), `skip`, `compression` |
 | `ndjson` | `ndjson`, `jsonl` | `compression` |
 | `json` | `json` | `path` (`data.items`: where the rows are) |
 | `parquet` | `parquet`, `parq` | — |
+| `delta` | — | `version` (the newest) |
 | `http_json` | — | `url` (or a path under `base_url`), `path`, `pagination` and its options, `max_pages` (1000), `params`, `list_separator`, `columns`, `header_name`, `not_found` (`error`; `empty`), `timeout_ms` (30000, each request) |
 
 Types: CSV's by its first 1000 rows (whole numbers without leading

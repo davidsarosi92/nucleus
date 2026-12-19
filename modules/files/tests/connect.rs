@@ -1608,3 +1608,180 @@ fn reads_named_in_the_audit_log_and_secrets_by_place() {
         .unwrap_err();
     assert_eq!(e.code, "22023", "{e}");
 }
+
+/// A directory copied, its files and subdirectories.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let t = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &t);
+        } else {
+            std::fs::copy(e.path(), t).unwrap();
+        }
+    }
+}
+
+#[test]
+fn delta_tables_by_version_with_deletion_vectors() {
+    let mut s = session();
+    let expected = std::fs::read_to_string(fixture("delta/expected.txt")).unwrap();
+    let mut newest = std::collections::BTreeMap::new();
+    // Every version of each table as delta-rs reads it: a checkpoint, a
+    // delete rewriting files, deletion vectors inline and in a file.
+    for line in expected.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        let (table, version, amount, ids) = (f[0], f[1], f[2], f[3]);
+        let root = fixture(&format!("delta/{table}"));
+        let got: Vec<String> = rows(
+            &mut s,
+            &format!("SELECT id FROM read_delta('{root}', version => '{version}') ORDER BY id"),
+        )
+        .into_iter()
+        .map(|mut r| r.remove(0))
+        .collect();
+        assert_eq!(got.join(","), ids, "{table} at {version}");
+        let sum: f64 = one(
+            &mut s,
+            &format!("SELECT sum(amount) FROM read_delta('{root}', version => '{version}')"),
+        )
+        .parse()
+        .unwrap();
+        assert!(
+            (sum - amount.parse::<f64>().unwrap()).abs() < 1e-6,
+            "{table} at {version}"
+        );
+        newest.insert(table.to_string(), (ids.to_string(), version.to_string()));
+    }
+    // The newest without a version; the partition column typed, NULL
+    // where Hive's default partition is.
+    let sales = fixture("delta/sales");
+    let (ids, _) = &newest["sales"];
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT count(*) FROM read_delta('{sales}')")
+        ),
+        ids.split(',').count().to_string()
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT region, count(*) FROM read_delta('{sales}') GROUP BY 1 ORDER BY 1 NULLS LAST"
+            )
+        ),
+        vec![
+            vec!["ap", "15"],
+            vec!["eu", "12"],
+            vec!["us", "15"],
+            vec!["NULL", "18"]
+        ]
+    );
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT count(*) FROM read_delta('{sales}') WHERE region IS NULL")
+        ),
+        "18"
+    );
+    // Rows and columns agree, with deletion vectors (read as rows) and
+    // without (version 3).
+    for v in ["3", "5"] {
+        alike(
+            &mut s,
+            &format!(
+                "SELECT region, count(*), sum(id), min(day), max(note) FROM \
+                 read_delta('{sales}', version => '{v}') WHERE id > 7 GROUP BY 1 ORDER BY 1"
+            ),
+        );
+    }
+    // As a foreign table; its columns asked of the log.
+    s.execute("CREATE SERVER lake FOREIGN DATA WRAPPER delta")
+        .unwrap();
+    s.execute(&format!(
+        "CREATE FOREIGN TABLE sales_v1 SERVER lake OPTIONS (location '{sales}', version '1')"
+    ))
+    .unwrap();
+    assert_eq!(one(&mut s, "SELECT count(*) FROM sales_v1"), "60");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT name, type FROM nc_catalog.foreign_columns \
+             WHERE table_name = 'sales_v1' ORDER BY position"
+        ),
+        vec![
+            vec!["id", "bigint"],
+            vec!["region", "text"],
+            vec!["amount", "double precision"],
+            vec!["day", "date"],
+            vec!["note", "text"]
+        ]
+    );
+    // A version past the newest.
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_delta('{sales}', version => '99')"
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "42704", "{e}");
+    assert!(e.message.contains("no version 99"), "{e}");
+    // Files a partition's value or the statistics rule out are not
+    // opened: their data gone, the reads that need them fail, the others
+    // do not.
+    let d = Dir::new("delta");
+    let copy = d.0.join("plain");
+    copy_dir(Path::new(&fixture("delta/plain")), &copy);
+    let copy_s = copy.to_string_lossy().replace('\\', "/");
+    let first = one(
+        &mut s,
+        &format!(
+            "SELECT f FROM read_parquet('{copy_s}/*.parquet', filename_column => 'f') WHERE id = 0"
+        ),
+    );
+    std::fs::remove_file(&first).unwrap();
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT count(*) FROM read_delta('{copy_s}') WHERE id >= 100")
+        ),
+        "300"
+    );
+    assert!(
+        s.execute(&format!(
+            "SELECT count(*) FROM read_delta('{copy_s}') WHERE id < 50"
+        ))
+        .is_err()
+    );
+    let copy = d.0.join("sales");
+    copy_dir(Path::new(&sales), &copy);
+    let copy_s = copy.to_string_lossy().replace('\\', "/");
+    for f in std::fs::read_dir(copy.join("region=us")).unwrap() {
+        std::fs::remove_file(f.unwrap().path()).unwrap();
+    }
+    assert_eq!(
+        one(
+            &mut s,
+            &format!("SELECT count(*) FROM read_delta('{copy_s}') WHERE region IN ('eu', 'ap')")
+        ),
+        "27"
+    );
+    // A table whose reader needs a feature not known here.
+    let odd = d.0.join("odd");
+    std::fs::create_dir_all(odd.join("_delta_log")).unwrap();
+    std::fs::write(
+        odd.join("_delta_log/00000000000000000000.json"),
+        "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\
+         \"readerFeatures\":[\"typeWidening\"],\"writerFeatures\":[]}}\n",
+    )
+    .unwrap();
+    let e = s
+        .execute(&format!(
+            "SELECT * FROM read_delta('{}')",
+            odd.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "0A000", "{e}");
+    assert!(e.message.contains("typeWidening"), "{e}");
+}

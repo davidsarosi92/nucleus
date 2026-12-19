@@ -43,6 +43,7 @@ checked against.
 ## Recursive queries and graphs
 
 - **SQL:1999 `SEARCH` / `CYCLE`, as PostgreSQL 14 has them** — written as the rewrite PostgreSQL's documentation gives as their meaning. §M14.34 G2.
+- **The Delta Lake protocol (delta-io/delta, `PROTOCOL.md`); the roaring bitmaps' portable format (RoaringFormatSpec); ZeroMQ's Z85 (RFC 32)** — a Delta table read from its log at a version: checkpoints and commits replayed, partition values and file statistics deciding files, deletion vectors (Z85, the 64-bit roaring bitmap) applied. Written fresh in `modules/files/src/connect/delta.rs`; delta-rs (`deltalake`) used only to write and read the tests' tables. §M24.5 Y5.
 - **Apache Hive's and Spark's partitioned layout (`key=value` directories, `__HIVE_DEFAULT_PARTITION__`); DuckDB's `hive_partitioning` and `filename` options (their documentation)** — a pattern's directories as columns, files decided by them before they are read, the file's name as a column. §M24.5 Y1.
 - **DuckDB's CSV sniffer and Python's `csv.Sniffer` (their documentation)** — a CSV file's delimiter chosen by the most consistent field count of its first records, its header by a first row whose values are not of the columns' types. §M24.5 Y2.
 - **The Hugging Face Hub's `hf://` paths (huggingface_hub's `HfFileSystem`, its documentation) and its tree API** — files of a repository by name and revision, patterns over its tree. §M24.5 Y2.
