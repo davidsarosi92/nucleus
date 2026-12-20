@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.3.1 — 2026-12-20 (preview)
+
 - The apt repository: on Debian 14 and Ubuntu 26.04, which have a
   package named `nucleus` of their own (a periodic table, with a higher
   version), `apt install nucleus` installed that one.  The repository
