@@ -108,6 +108,10 @@ if command -v apt-get >/dev/null 2>&1; then
   install -d -m 755 /etc/apt/keyrings
   fetch -o /etc/apt/keyrings/nucleus.asc "$NUCLEUS_REPO_URL/nucleus.asc"
   fetch -o /etc/apt/sources.list.d/nucleus.sources "$NUCLEUS_REPO_URL/nucleus.sources"
+  # Debian 14 and Ubuntu 26.04 have a package of the same name (a periodic
+  # table, a higher version): the pin keeps apt to this repository's (its
+  # Release's Origin; the repository's nucleus.pref, written here).
+  printf 'Package: nucleus\nPin: release o=nucleus\nPin-Priority: 1001\n' >/etc/apt/preferences.d/nucleus.pref
   apt-get update -q
   NUCLEUS_SERVICE=no apt-get install -y -q "nucleus${NUCLEUS_VERSION:+=$NUCLEUS_VERSION}"
 elif command -v dnf >/dev/null 2>&1; then
@@ -116,6 +120,8 @@ elif command -v dnf >/dev/null 2>&1; then
 else
   fail "neither apt-get nor dnf here: an Ubuntu, Debian, Rocky, AlmaLinux, Fedora or CentOS Stream image"
 fi
+nucleus --version 2>/dev/null | grep -q '^protocol ' ||
+  fail "the nucleus installed is not the database (another package of that name?)"
 # SELinux (Rocky, AlmaLinux, …): the volume's files labelled as the
 # policy nucleus-selinux just loaded says, before the server writes there.
 if [ -n "$NUCLEUS_VOLUME" ] && command -v restorecon >/dev/null 2>&1; then

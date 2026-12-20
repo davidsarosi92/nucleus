@@ -50,6 +50,7 @@ out=$(docker run --rm --network host -e NUCLEUS_SERVICE=no debian:stable-slim sh
   install -d /etc/apt/keyrings
   curl -fsSLo /etc/apt/keyrings/nucleus.asc $base/nucleus.asc
   curl -fsSLo /etc/apt/sources.list.d/nucleus.sources $base/nucleus.sources
+  curl -fsSLo /etc/apt/preferences.d/nucleus.pref $base/nucleus.pref
   apt-get update -qq
   apt-get install -y -qq nucleus >/dev/null
   nucleus sql :memory: -c \"$first\"")

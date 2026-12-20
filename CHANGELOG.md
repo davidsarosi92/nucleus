@@ -10,6 +10,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- The apt repository: on Debian 14 and Ubuntu 26.04, which have a
+  package named `nucleus` of their own (a periodic table, with a higher
+  version), `apt install nucleus` installed that one.  The repository
+  now publishes a pin, `nucleus.pref`, for `/etc/apt/preferences.d`; its
+  page, the documentation and the DigitalOcean script set it.
+
 - DigitalOcean: `packaging/digitalocean/user-data.sh`, a Droplet's user
   data that puts the database on a Block Storage volume, installs nucleus
   from the signed repository and runs it as the service on the Droplet's

@@ -53,7 +53,7 @@ cleanup() {
   [ -n "$aside" ] && as_root mv "$aside" "$home"
   # The repository, served only while the test runs: no later apt or dnf
   # run of this machine should look for it.
-  as_root rm -f /etc/apt/sources.list.d/nucleus.sources /etc/apt/keyrings/nucleus.asc /etc/yum.repos.d/nucleus.repo
+  as_root rm -f /etc/apt/sources.list.d/nucleus.sources /etc/apt/preferences.d/nucleus.pref /etc/apt/keyrings/nucleus.asc /etc/yum.repos.d/nucleus.repo
   rm -f "$work/volume.img" "$work/meta/metadata/v1/interfaces/private/0/ipv4/address"
 }
 trap cleanup EXIT

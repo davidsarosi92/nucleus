@@ -13,6 +13,10 @@
 #          the noarch ones (nucleus-selinux) in every architecture's
 #   nucleus.asc        the public key
 #   nucleus.sources    apt's source (deb822), signed by nucleus.asc
+#   nucleus.pref       apt's pin: nucleus from this repository, not the
+#                      distribution's package of that name (Debian 14 and
+#                      Ubuntu 26.04 have a periodic table, versions 3-3
+#                      and 2-1, which apt would take over 0.x)
 #   nucleus.repo       dnf's
 #   index.html         how to use them
 #
@@ -110,6 +114,14 @@ Suites: stable
 Components: main
 Signed-By: /etc/apt/keyrings/nucleus.asc
 EOF
+cat > "$tree/nucleus.pref" <<EOF
+Explanation: nucleus, the database, from its own repository (its Release's
+Explanation: Origin is nucleus), not the distribution's package of the same
+Explanation: name: from Debian 14 and Ubuntu 26.04 on, a periodic table.
+Package: nucleus
+Pin: release o=nucleus
+Pin-Priority: 1001
+EOF
 cat > "$tree/nucleus.repo" <<EOF
 [nucleus]
 name=nucleus
@@ -143,6 +155,7 @@ cat > "$tree/index.html" <<EOF
 <pre>sudo install -d /etc/apt/keyrings
 sudo curl -fsSLo /etc/apt/keyrings/nucleus.asc $base/nucleus.asc
 sudo curl -fsSLo /etc/apt/sources.list.d/nucleus.sources $base/nucleus.sources
+sudo curl -fsSLo /etc/apt/preferences.d/nucleus.pref $base/nucleus.pref
 sudo apt update &amp;&amp; sudo apt install nucleus</pre>
 <h2>Fedora, RHEL</h2>
 <pre>sudo curl -fsSLo /etc/yum.repos.d/nucleus.repo $base/nucleus.repo

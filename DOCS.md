@@ -2332,7 +2332,11 @@ environment's): the release's `.deb` packages in `apt/pool/main` with
 `dists/stable` (amd64, arm64, i386; `InRelease` and `Release.gpg`), its
 `.rpm` packages, each signed, in `rpm/<basearch>` with `repodata`
 (`repomd.xml.asc`); the public key `nucleus.asc`, apt's
-`nucleus.sources` (deb822, `Signed-By`), dnf's `nucleus.repo`
+`nucleus.sources` (deb822, `Signed-By`), apt's pin `nucleus.pref`
+(`Pin: release o=nucleus`, priority 1001: Debian 14 and Ubuntu 26.04
+have a package named `nucleus` of their own, a periodic table, whose
+version 3-3 or 2-1 apt would take over 0.x — it did on CI's Ubuntu
+26.04 runner), dnf's `nucleus.repo`
 (`gpgcheck`, `repo_gpgcheck`) and a page telling how — and linking the
 newest `.msi` and `.pkg` in their release.  The newest five versions are
 kept.  The release key: "nucleus release signing", RSA-4096, sign only
