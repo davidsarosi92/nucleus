@@ -329,7 +329,7 @@ are marked ✅.
 | | M25 | Multi-region (changefeeds moved to M16.5) | ✅ G1–G5 (2026-12-19: placement by SQL, leader preferences, closed timestamps, follower reads) |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⏳ A2a–A2f ✅ (2026-12-19: the confidential mode, mock-tested; A2g on the hardware); A1, A3 wait (outside parties) |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
-| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2, 0.3.0 (2026-12-16 … 19); D3 registries and D4 Docker Hub coded (2026-12-19: each publishes once its account is set); open: signing (Certum, Apple), the registries' accounts, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
+| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18), a Droplet's user data (2026-12-20); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2, 0.3.0 (2026-12-16 … 19); D3 registries and D4 Docker Hub coded (2026-12-19: each publishes once its account is set); open: signing (Certum, Apple), the registries' accounts, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
 | | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ✅ (2026-12-15) study written (D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults), U7 ✅ (docs/upgrading.md, the release notes' upgrade part); from the first release on, its corpus checked by every later build |
 
 ---
@@ -22316,6 +22316,29 @@ module and driver versions work with which server.
   release.  Tried: the mirror script against moto (types, cache, the
   public ACL), the script installing 0.2.2 from the mirror and 0.2.1
   (not mirrored) from GitHub.
+
+  *A DigitalOcean Droplet's user data (2026-12-20, the owner's word):*
+  Managed Databases take no engine of others', not even in one's own
+  project, so a Droplet: `packaging/digitalocean/user-data.sh`, run by
+  cloud-init at the first boot — a Block Storage volume formatted only
+  when empty and mounted at the service's home by UUID (DigitalOcean's
+  own `/mnt` mount moved), the service requiring it; the package from
+  the apt or dnf repository, the service on the VPC address from the
+  metadata service; `ufw` / `firewalld` opened.  No password in the
+  user data (the metadata service serves it to any program on the
+  Droplet): the service's random one.  How-to: `docs/digitalocean.md`
+  (volume moves, Spaces backups by a systemd drop-in's
+  `EnvironmentFile`, upgrades).  Tested by `scripts/digitalocean-test.sh`
+  in `package-repos-test.sh` on CI's runner (a loop device, a stub
+  metadata service; first boot, again, a new Droplet with the volume)
+  and by hand in Ubuntu 24.04 and Rocky Linux 9 containers with systemd
+  against the published repository (Rocky's container lacked
+  `systemd-fsck`, which a Droplet's image has: `systemd-udev`).  Not
+  run on a real Droplet yet.  *From where:* DigitalOcean's
+  documentation of volumes (the `/dev/disk/by-id/scsi-0DO_Volume_<name>`
+  path, its `fstab` options) and of the metadata service.  The
+  Marketplace 1-Click (a Packer-built image, the vendor's review) is
+  the next step, the vendor application the owner's.
   - *Not verified before CI:* nothing of the policy was compiled locally
     (Docker hung that day); CI's first run is its first build.
 

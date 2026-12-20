@@ -11,7 +11,9 @@
 # signature (and dnf each package's: the key imported), as the page tells
 # users to set them up; the signatures verified by gpgv.  Where the
 # packages include nucleus-selinux, a UBI 9 with SELinux's targeted policy
-# gets it too, recommended by nucleus.
+# gets it too, recommended by nucleus.  Where the machine runs systemd
+# (CI's runner), packaging/digitalocean/user-data.sh is run on it
+# (scripts/digitalocean-test.sh).
 #
 # On Linux with docker, apt-ftparchive, createrepo_c, rpmsign, gpg:
 #
@@ -99,6 +101,12 @@ for d in "$work"/tree/rpm/*/; do
   gpgv --keyring "$work/key.gpg" "$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml" 2>"$work/gpgv.err" ||
     { cat "$work/gpgv.err" >&2; echo "package-repos-test: $d's repomd.xml signature does not verify" >&2; exit 1; }
 done
+# The DigitalOcean user data (docs/digitalocean.md) from this repository,
+# on this machine as on a Droplet's first boot: CI's runner has systemd.
+if [ -d /run/systemd/system ] && command -v apt-get >/dev/null; then
+  echo "== DigitalOcean user data"
+  bash "$root/scripts/digitalocean-test.sh" "$base"
+fi
 kill $server 2>/dev/null || true
 rm -r "$work"
 echo "package-repos-test: all passed"

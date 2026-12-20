@@ -10,6 +10,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- DigitalOcean: `packaging/digitalocean/user-data.sh`, a Droplet's user
+  data that puts the database on a Block Storage volume, installs nucleus
+  from the signed repository and runs it as the service on the Droplet's
+  VPC address; how-to in `docs/digitalocean.md`, tested in CI by
+  `scripts/digitalocean-test.sh`.
+
 ## 0.3.0 — 2026-12-19 (preview)
 
 - Releases publish the drivers to their registries — crates.io

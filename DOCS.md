@@ -2347,6 +2347,30 @@ targeted policy, `nucleus-selinux` comes with it), and gpgv on the
 indexes.  A noarch package (`nucleus-selinux`) goes into every
 architecture's directory, since dnf reads only `$basearch`'s.
 
+**On a DigitalOcean Droplet** (§M28 D5; `packaging/digitalocean/user-data.sh`,
+how-to: `docs/digitalocean.md`).  DigitalOcean's Managed Databases run
+its own engines only; nucleus runs on a Droplet, set up at its first
+boot by the script given as its user data (cloud-init runs it as root):
+a Block Storage volume, when named, formatted only when it has no
+filesystem and mounted at `/var/lib/nucleus` by its UUID (`nofail`;
+one mounted by DigitalOcean under `/mnt` moved there, its `fstab` line
+commented out), the service requiring the mount (a drop-in's
+`RequiresMountsFor`); the package from the apt or dnf repository above
+(`NUCLEUS_SERVICE=no`), then `nucleus service install --listen` on the
+Droplet's VPC address from the metadata service (or `local`, `public`,
+an address); the port allowed in `ufw` (on the VPC's interface) or
+`firewalld` when one runs.  The first password is the service's random
+one, never in the user data (any program on the Droplet reads that from
+the metadata service).  Run again it applies changed settings and keeps
+the data; a volume moved to a new Droplet keeps its database and users.
+`scripts/digitalocean-test.sh`, in `package-repos-test.sh` on CI's
+runner (systemd): a loop device as the volume, a stub of the metadata
+service — the first boot, a second run, a new Droplet given the volume
+as DigitalOcean mounts it; run by hand in Ubuntu 24.04 and Rocky Linux 9
+containers against the published repository.
+
+> **New in 0.3.1.** `packaging/digitalocean/user-data.sh` sets up nucleus on a DigitalOcean Droplet at its first boot (`docs/digitalocean.md`).
+
 **The language registries and Docker Hub** (§M28 D3, D4;
 `scripts/registries.py`, `release.yml`'s jobs after the release).  Each
 registry's job runs where the repository's `PUBLISH_<REGISTRY>`
