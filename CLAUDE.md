@@ -69,6 +69,28 @@ against PostgreSQL) is fine; reading its source to write ours is the
 grey zone — prefer its documentation and papers, and when its source
 was read, say so in `PLAN.md`.
 
+## Say since when: notes on versions in the documentation
+
+The website shows the documentation by series (0.3, 0.2), one for all the
+releases of a series: what differs between them is in the text.  When a
+change reaches users — a statement, an option, a function, a default, a
+limit, an API — write a note where `DOCS.md` (or `docs/*.md`, a driver's
+README) describes it, in the same commit, as a quote of its own that
+opens so:
+
+```
+> **New in 0.3.1.** `nc_place` takes a list of regions.
+```
+
+`New`, `Changed`, `Deprecated` or `Removed`, `in`, the version it will be
+released in (the one `CHANGELOG.md`'s "Unreleased" becomes), a full stop
+— the website recognizes exactly that form.  One or two sentences: what
+differs for who uses it, for `Changed` also how it was.  Not for what
+nobody outside sees (internals, speed alone, tests), nor for a fix that
+makes it do what was already written; those are `CHANGELOG.md`'s, where
+every change goes as before.  If the version changes before the release,
+the notes change with it.
+
 ## Before a push
 
 Run `scripts/precheck.sh` (about 5 minutes; `--quick` skips the wasm
