@@ -10,6 +10,19 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- `nucleus sql` (and `ncsql`, and the other commands that connect): given
+  no password and refused the default, it asks for one on a terminal,
+  its echo off, and tries again — `docker exec -it … nucleus sql` in a
+  server's container failed with "password authentication failed".
+
+- Packages: `THIRD_PARTY_CRATES.md` (the licences of the crates compiled
+  in) was readable by its owner alone in the tarballs, the `.deb` and the
+  container image (0600, from a temporary file); now 0644, and
+  `scripts/package.sh` refuses a package with a file not readable by all.
+
+- The container image carries OCI's labels for its licence, commit, time,
+  title, description and links.
+
 ## 0.3.1 — 2026-12-20 (preview)
 
 - The apt repository: on Debian 14 and Ubuntu 26.04, which have a

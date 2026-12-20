@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- PyPI's page: classifiers, keywords and links (documentation, source,
+  issues, changelog); the README's links to the licences absolute, as
+  PyPI shows it.
+
 ## 0.1.1 — 2026-12-19 (preview)
 
 - The wheel's platform tag read from the engine library itself (ELF,

@@ -111,9 +111,27 @@ def main():
         f"Name: {NAME}\nVersion: {v}\n"
         "Summary: Python driver for the nucleus database, with the embedded edition "
         "(a database in this process)\n"
-        "Home-page: https://github.com/davidsarosi92/nucleus\n"
         "License: MIT AND AGPL-3.0-only\nRequires-Python: >=3.8\n"
-        "Description-Content-Type: text/markdown\n\n" + readme).encode()
+        "Keywords: database,sql,nucleus,vector,embedded\n"
+        # As pyproject.toml's, the engine's licence and kind added.
+        + "".join(f"Classifier: {c}\n" for c in (
+            "Development Status :: 4 - Beta",
+            "Intended Audience :: Developers",
+            "License :: OSI Approved :: MIT License",
+            "License :: OSI Approved :: GNU Affero General Public License v3",
+            "Programming Language :: Python :: 3",
+            "Programming Language :: Python :: 3 :: Only",
+            "Topic :: Database",
+            "Topic :: Database :: Database Engines/Servers",
+            "Topic :: Database :: Front-Ends"))
+        + "".join(f"Project-URL: {k}, {u}\n" for k, u in (
+            ("Homepage", "https://nucleusdb.org/"),
+            ("Documentation", "https://nucleusdb.org/docs/drivers/python"),
+            ("Source", "https://github.com/davidsarosi92/nucleus/tree/main/drivers/python"),
+            ("Issues", "https://github.com/davidsarosi92/nucleus/issues"),
+            ("Changelog",
+             "https://github.com/davidsarosi92/nucleus/blob/main/drivers/python/CHANGELOG.md")))
+        + "Description-Content-Type: text/markdown\n\n" + readme).encode()
     files[f"{info}/WHEEL"] = (
         "Wheel-Version: 1.0\nGenerator: nucleus build_wheel.py\nRoot-Is-Purelib: false\n"
         f"Tag: py3-none-{plat}\n").encode()

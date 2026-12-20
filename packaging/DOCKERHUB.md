@@ -34,6 +34,10 @@ docker run -d --name nucleus -e NUCLEUS_PASSWORD=… -p 20035:20035 -v nucleus:/
 docker exec -it nucleus nucleus sql -h localhost -U nucleus
 ```
 
+`nucleus sql` asks for the password there (0.3.2 and later); without a
+terminal, give it in `NCPASSWORD`: `docker exec -i -e NCPASSWORD=… nucleus
+nucleus sql -h localhost -U nucleus < script.sql`.
+
 PostgreSQL's protocol too, for psql and existing drivers:
 
 ```sh

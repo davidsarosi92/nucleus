@@ -51,7 +51,7 @@ usage: ncsql [<dir>] [options]          (also: nucleus sql …)
   -p, --port <port>
   -U, --user <name>         (default nucleus)
   -d, --database <name>     (default nucleus; a branch's name for a branch)
-      --password <pw>       or NCPASSWORD (default nucleus)
+      --password <pw>       or NCPASSWORD (default nucleus; refused, asked on a terminal)
       --tls                 TLS, the server's certificate checked (Mozilla's roots)
       --tls-ca <pem file>   TLS, the certificate checked against this CA
       --tls-no-verify       TLS without checking the certificate (encrypted only)
@@ -1080,15 +1080,17 @@ impl Target {
         if self.dir.is_some() && self.remote {
             return Err("give a directory or a server, not both".into());
         }
-        if let Some(pw) = self
+        let password = self
             .explicit_password
-            .or_else(|| std::env::var("NCPASSWORD").ok())
-        {
+            .or_else(|| std::env::var("NCPASSWORD").ok());
+        let ask = password.is_none();
+        if let Some(pw) = password {
             cfg.password = Some(pw);
         }
         if cfg.token.is_none() {
             cfg.token = std::env::var("NCTOKEN").ok();
         }
+        let ask = ask && cfg.token.is_none();
         Ok(match self.dir {
             Some(dir) => {
                 let db = open_local(&dir, &self.keys)?;
@@ -1112,11 +1114,33 @@ impl Target {
                     dir,
                 }
             }
-            None => Backend::Remote(
-                Client::connect(cfg.clone())
-                    .map_err(|e| format!("cannot connect to {}:{}: {e}", cfg.host, cfg.port))?,
-            ),
+            None => Backend::Remote(connect(cfg, ask)?),
         })
+    }
+}
+
+/// Connects to the server.  Refused the default password where none was
+/// given (`--password`, `NCPASSWORD`, `--token`) and asked on a terminal,
+/// asks for one there, its echo off, and tries once more — as psql asks
+/// (`docker exec -it … nucleus sql` in a server's container, whose
+/// password is not the default).
+fn connect(mut cfg: Config, ask: bool) -> Result<Client> {
+    let failed = |e: &dyn std::fmt::Display, cfg: &Config| {
+        format!("cannot connect to {}:{}: {e}", cfg.host, cfg.port)
+    };
+    match Client::connect(cfg.clone()) {
+        Ok(client) => Ok(client),
+        Err(nucleus_client::Error::Server(e)) if ask && e.code == "28P01" => {
+            let prompt = format!("password for {}: ", cfg.user);
+            match nucleus_platform::terminal::read_password(&prompt).map_err(|e| e.to_string())? {
+                Some(pw) => {
+                    cfg.password = Some(pw);
+                    Client::connect(cfg.clone()).map_err(|e| failed(&e, &cfg))
+                }
+                None => Err(failed(&e, &cfg)),
+            }
+        }
+        Err(e) => Err(failed(&e, &cfg)),
     }
 }
 

@@ -1907,7 +1907,15 @@ of input is rolled back.  `crates/cli/tests/cli.rs` drives the binaries.
 **`ncsql`** (§M14.6) is nucleus's SQL shell: with a directory it opens
 that database itself; otherwise it connects to a nucleus server over the
 nucleus protocol (default `127.0.0.1:20035`, user, password and database
-`nucleus`; the password also from `NCPASSWORD`).  An error prints its hint
+`nucleus`; the password also from `NCPASSWORD`).  Given no password
+(`--password`, `NCPASSWORD`, `--token`) and refused the default, it asks
+for one on a terminal — its echo off — and tries once more, as psql asks;
+the default's try counts as a failed login (§M14.25's throttle), cleared
+by the one that succeeds.
+
+> **New in 0.3.2.** `nucleus sql` and `ncsql` ask for the password on a terminal when the server refuses the default, instead of failing.
+
+An error prints its hint
 on a `HINT:` line.  Statements end with `;` (a script on stdin,
 or one `-c` command); the prompt shows `*` in a transaction block and `!`
 in a failed one.  A line beginning `db.` is a request on a collection's

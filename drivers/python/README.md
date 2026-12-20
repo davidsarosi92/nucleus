@@ -228,7 +228,7 @@ cluster").
 
 ## Licence
 
-The driver: MIT — see [LICENSE](LICENSE).  The embedded edition's library in the wheel is the database,
-AGPL-3.0-only (the repository's [COPYRIGHT](../../COPYRIGHT)): a program that
+The driver: MIT — see [LICENSE](https://github.com/davidsarosi92/nucleus/blob/main/drivers/python/LICENSE).  The embedded edition's library in the wheel is the database,
+AGPL-3.0-only (the repository's [COPYRIGHT](https://github.com/davidsarosi92/nucleus/blob/main/COPYRIGHT)): a program that
 opens a database in its own process with it is a work based on the
 database; one that only reaches a nucleus server is not.

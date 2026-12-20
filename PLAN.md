@@ -22356,7 +22356,18 @@ module and driver versions work with which server.
   (`nucleusdb/nucleus`, the account `nucleusdb`; 0.3.0 pushed there
   first by re-running v0.3.0's `image` job) and PyPI (`nucleus-db`, a
   pending trusted publisher — a skipped job cannot be re-run, so its
-  first upload is this release's).
+  first upload is this release's).  Its files checked afterwards as a
+  user gets them (the owner's ask): the wheels' tags against their
+  libraries (glibc 2.34 at most, macOS 10.12 / 11.0, no CRT DLL), RECORD
+  hashes, installs on Python 3.8 and 3.13 and Alpine; the image's
+  manifest, user, shutdown, restart, every command its page gives.  Two
+  faults found: the page's `docker exec -it … nucleus sql` was refused
+  (the shell neither read `NUCLEUS_PASSWORD` nor asked — it now asks on
+  a terminal, as psql does), and `THIRD_PARTY_CRATES.md` was 0600 in
+  the tarballs, the `.deb` and the image (a `mktemp` file copied;
+  `package.sh` now refuses any file not readable by all).  Lesson: run
+  a release's published artifacts as their pages say, as another user
+  than their builder.
   - *Not verified before CI:* nothing of the policy was compiled locally
     (Docker hung that day); CI's first run is its first build.
 

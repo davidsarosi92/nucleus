@@ -11,6 +11,13 @@
 #   docker run --rm -it <image> sql :memory:
 FROM gcr.io/distroless/static-debian12:nonroot
 ARG TARGETPLATFORM
+# OCI's annotations; the release's version, commit and time added by
+# release.yml's build.
+LABEL org.opencontainers.image.title="nucleus" \
+      org.opencontainers.image.description="One database for SQL, documents, vectors, text search, time series and graphs" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.url="https://nucleusdb.org/" \
+      org.opencontainers.image.documentation="https://nucleusdb.org/docs/"
 # nucleus alone: ncsql is `nucleus sql`.
 COPY --chmod=755 ${TARGETPLATFORM}/nucleus /usr/local/bin/
 # Its licence (AGPL-3.0-only), COPYRIGHT and the third-party notices.

@@ -36,6 +36,7 @@ pub mod real;
 mod rng;
 pub mod sim;
 pub mod slots;
+pub mod terminal;
 pub mod trace;
 
 pub use rng::SplitMix64;

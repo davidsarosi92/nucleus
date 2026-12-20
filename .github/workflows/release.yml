@@ -346,6 +346,8 @@ jobs:
           docker buildx build --platform linux/amd64,linux/arm64 -f packaging/Dockerfile \
             --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
             --label org.opencontainers.image.version="$v" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.created="$(git log -1 --format=%cI)" \
             --sbom=true --provenance=mode=max \
             "${tags[@]}" --push ctx
       # Docker Hub's page: packaging/DOCKERHUB.md, its repository's name

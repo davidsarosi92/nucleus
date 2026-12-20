@@ -9,9 +9,25 @@ description = "Python driver for the nucleus database (the nucleus protocol, ncp
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.8"
+keywords = ["database", "sql", "nucleus", "vector", "embedded"]
+# The same in build_wheel.py's METADATA (the wheels with the engine).
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Database",
+    "Topic :: Database :: Front-Ends",
+]
 
 [project.urls]
-Homepage = "https://github.com/davidsarosi92/nucleus"
+Homepage = "https://nucleusdb.org/"
+Documentation = "https://nucleusdb.org/docs/drivers/python"
+Source = "https://github.com/davidsarosi92/nucleus/tree/main/drivers/python"
+Issues = "https://github.com/davidsarosi92/nucleus/issues"
+Changelog = "https://github.com/davidsarosi92/nucleus/blob/main/drivers/python/CHANGELOG.md"
 
 [tool.setuptools]
 packages = ["nucleus"]

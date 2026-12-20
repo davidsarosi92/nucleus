@@ -157,8 +157,19 @@ out=$(cd "$out" && pwd)
 py=
 for c in python3 python; do "$c" -c 'import sys' 2>/dev/null && { py=$c; break; }; done
 [ -n "$py" ] || { echo "package.sh: no Python for scripts/sbom.py" >&2; exit 1; }
-crates=$(mktemp)
+# Made in a directory of its own and given 0644: mktemp's file is 0600,
+# and cp keeps that — 0.3.1's tarballs, .deb and image carried it
+# readable by its owner alone.
+cratesdir=$(mktemp -d)
+crates=$cratesdir/THIRD_PARTY_CRATES.md
 "$py" "$root/scripts/sbom.py" notices "$crates"
+chmod 644 "$crates"
+# Every file of a package readable by all: what it installs is for every
+# user of the machine (a container's too, run as another user than root).
+all_readable() {
+  unreadable=$(find "$1" -type f ! -perm -444)
+  [ -z "$unreadable" ] || { echo "package.sh: not readable by all:" "$unreadable" >&2; exit 1; }
+}
 summary="A database: SQL, documents, vectors and text search in one engine"
 for kind in $kinds; do
   stage=$(mktemp -d)
@@ -187,6 +198,7 @@ CONTROL
       # in place, by `nucleus service install` — its settings and data
       # kept by an upgrade and by a removal.
       service_scripts deb "$pkg/DEBIAN"
+      all_readable "$pkg"
       dpkg-deb --root-owner-group -Zgzip --build "$pkg" "$out/$file" >/dev/null
       rm -rf "$stage"; echo "$out/$file"; continue ;;
     rpm)
@@ -289,6 +301,7 @@ SPEC
       echo "package.sh: no wix, no .msi" >&2
     fi
   else
+    all_readable "$stage/$name"
     tar -C "$stage" -czf "$out/$file" "$name"
     # The installer (PLAN.md §M28 D5): the programs, and the service by
     # default (packaging/macos, scripts/macos-pkg.sh).
@@ -304,3 +317,4 @@ SPEC
   rm -rf "$stage"
   echo "$out/$file"
 done
+rm -r "$cratesdir"
