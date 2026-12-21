@@ -1152,9 +1152,10 @@ fn a_promoted_replica_is_the_primary_of_a_new_epoch() {
         nucleus_sql::types::Value::Int(3)
     );
 
-    // b, of the old primary: at the fork or before it, new to a — seeded
-    // again; and once it has what the old primary wrote after the fork,
-    // past it.
+    // b, of the old primary: at the fork or before it, new to a —
+    // refused; and once it has what the old primary wrote after the fork,
+    // past it — it seeds itself again from a, what the old primary wrote
+    // after the fork gone (gh #57: no more refused for good).
     let (b, bf) = following(&bdb, aaddr, "b");
     let e = refused(&b);
     assert!(e.contains("is new here") && e.contains("55000"), "{e}");
@@ -1166,11 +1167,40 @@ fn a_promoted_replica_is_the_primary_of_a_new_epoch() {
     b.stop();
     bf.join().unwrap();
     drop(b);
+    let mut bs = session(&bdb);
+    assert_eq!(
+        one(&mut bs, "SELECT count(*) FROM t WHERE id = 102"),
+        nucleus_sql::types::Value::Int(1)
+    );
     let (b, bf) = following(&bdb, aaddr, "b");
-    let e = refused(&b);
-    assert!(e.contains("forks") && e.contains("55000"), "{e}");
+    asess.execute("INSERT INTO t VALUES (202, 'on a')").unwrap();
+    caught_up(&adb, &b);
+    assert_eq!(b.seeds(), 1);
+    assert_eq!(
+        nucleus_server::replication::epochs(&bdb).unwrap(),
+        vec![(1, u64::from(fork))]
+    );
+    assert_eq!(
+        one(
+            &mut bs,
+            "SELECT string_agg(id::text, ',' ORDER BY id) FROM t WHERE id > 100"
+        ),
+        nucleus_sql::types::Value::Text("101,200,201,202".into())
+    );
+    assert_eq!(
+        one(&mut bs, "SELECT count(*) FROM t"),
+        one(&mut asess, "SELECT count(*) FROM t")
+    );
+    // Following on: a's next commit there too.
+    asess.execute("INSERT INTO t VALUES (203, 'on a')").unwrap();
+    caught_up(&adb, &b);
+    assert_eq!(
+        one(&mut bs, "SELECT count(*) FROM t WHERE id = 203"),
+        nucleus_sql::types::Value::Int(1)
+    );
     b.stop();
     bf.join().unwrap();
+    drop(bs);
 
     // c, of epoch 1, sent to the old primary: it steps down.
     c.stop();

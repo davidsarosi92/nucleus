@@ -13491,7 +13491,14 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
     `stepped down`.
   - A replica whose last commit is past the fork of the epoch after its
     own has commits the new primary never had (its old primary's, after
-    the promotion): it is told to be seeded again.
+    the promotion): it is told so (`55000`) and **seeds itself again**
+    from that primary — its database replaced in one commit by the
+    primary's snapshot, as PostgreSQL's `pg_rewind` would rewind it —
+    and follows on (gh #57).
+
+    > **Changed in 0.4.3.** A replica whose history went past a promoted
+    > primary's fork seeds itself again from it; before, it was refused
+    > until seeded again by hand, in a new directory.
   - **The other replicas of the old primary** follow the promoted one
     from where they are, without a seed (§M17.5 R4b, PostgreSQL's
     failover slots). Each heartbeat names the primary's other slots and
@@ -13514,6 +13521,10 @@ a transaction's state, a new table listed, the logout — in CI on Linux.
     the whole log and its replication side ready, and it serves them once
     promoted.
   The old primary must not take writes after a promotion: stop it first.
+  Once it takes none (its lease out, stepped down), it commits nothing of
+  its own either: a login's audit record goes to its log, as on a
+  replica, rather than being committed by a transaction begun before
+  (gh #57).
   In asynchronous replication what it committed that the promoted replica
   did not have is lost, as on PostgreSQL and MySQL; in synchronous
   replication it could not have answered such a commit.
@@ -13769,9 +13780,10 @@ A third test checks failover. A replica promoted is the primary of epoch
 1, forked at its last commit, its position gone, and it takes writes;
 before that it served no replica. A new replica seeded from it has epoch
 1 and the promoted history, without what the old primary wrote after the
-fork. Another replica of the old primary is told to be seeded again,
-first as new to the promoted primary, then — having taken the old
-primary's write after the fork — as past the fork. A replica of epoch 1
+fork. Another replica of the old primary is told to be seeded again
+as new to the promoted primary; then, having taken the old primary's
+write after the fork, it seeds itself again from the promoted one, that
+write gone, and follows on. A replica of epoch 1
 sent to the old primary makes it step down: its writes then fail with
 `25006`. A fourth checks failover slots: a replica stopped while its
 sibling's log moves on past it (checkpoints) follows the sibling, once

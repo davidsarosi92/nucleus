@@ -954,6 +954,12 @@ impl Session {
                 Ok(())
             });
             match r {
+                // It stopped taking writes meanwhile (its lease ran out,
+                // it stepped down): as a replica's.
+                Err(e) if e.code == "25006" && self.kv.is_replica() => {
+                    crate::audit::to_log(&record);
+                    return Ok(());
+                }
                 Err(e) if e.code == "40001" && attempt < 20 => {
                     attempt += 1;
                     self.kv.back_off(attempt);

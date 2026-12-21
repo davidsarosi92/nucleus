@@ -659,6 +659,34 @@ fn a_synchronous_commit_is_seen_once_its_replicas_have_it() {
     assert!(e.visible() >= d);
 }
 
+/// A server that takes no writes (a replica, a primary whose lease ran
+/// out or that stepped down) commits none of its own either — no audit
+/// record a replica still following it would take past where a new
+/// primary's history forks (gh #57); begun before, it fails at its commit.
+#[test]
+fn a_server_taking_no_writes_commits_nothing_of_its_own() {
+    let p = Arc::new(SimPlatform::new(11));
+    let e = open(&p);
+    let mut early = e.begin_local();
+    early.put(b"a", b"1").unwrap();
+    e.set_replica(true);
+    assert!(matches!(early.commit(), Err(nucleus_txn::Error::ReadOnly)));
+    // Begun since, it takes no write at all.
+    let mut t = e.begin_local();
+    assert!(matches!(
+        t.put(b"b", b"2"),
+        Err(nucleus_txn::Error::ReadOnly)
+    ));
+    e.set_replica(false);
+    let mut t = e.begin_local();
+    t.put(b"c", b"3").unwrap();
+    t.commit().unwrap();
+    let r = e.begin();
+    assert_eq!(r.get(b"a").unwrap(), None);
+    assert_eq!(r.get(b"b").unwrap(), None);
+    assert_eq!(r.get(b"c").unwrap(), Some(b"3".to_vec()));
+}
+
 /// A primary that stops taking writes (a replica now: its lease lost,
 /// stepped down) lets go of its commits waiting for the replicas (§M17.5
 /// R4, issue #29): each fails as of unknown outcome and stays unseen

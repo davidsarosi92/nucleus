@@ -4958,9 +4958,11 @@ impl Transaction {
         let (ts, lsn, appended, hit) = {
             let mut last = lock(&engine.commit);
             // Its lease ran out, or it stepped down, since it began: a
-            // commit now may be after another primary's first (one the
-            // server makes for itself, [`Engine::begin_local`], goes on).
-            if !self.applier && !self.local && engine.is_replica() {
+            // commit now may be after another primary's first — one the
+            // server makes for itself ([`Engine::begin_local`]) too: a
+            // replica still following this server would take it, past
+            // where the new primary's history forks (gh #57).
+            if !self.applier && engine.is_replica() {
                 return Err(Error::ReadOnly);
             }
             let wm = engine.current_watermark();

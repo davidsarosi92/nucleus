@@ -1150,7 +1150,7 @@ impl Primary {
                         out,
                         "55000",
                         format!(
-                            "the replica has commit {after}, past where epoch {epoch}'s history forks from this primary's ({fork})"
+                            "the replica has commit {after}, {DIVERGED} {epoch}'s history forks from this primary's ({fork})"
                         ),
                         "seed the replica again",
                     );
@@ -1645,6 +1645,10 @@ fn read_position(v: &[u8]) -> Option<(u64, u64, String)> {
     Some((restart, ts, slot))
 }
 
+/// What a primary says to a replica whose history went past where its
+/// own forks (in the error the replica, seeing it, seeds itself again).
+const DIVERGED: &str = "past where epoch";
+
 fn client_error(e: nucleus_client::Error) -> String {
     e.to_string()
 }
@@ -1918,7 +1922,7 @@ impl Replica {
     /// Seeds it: the primary's snapshot, one commit at its timestamp; then
     /// it follows from there on that connection.
     fn seed(self: &Arc<Self>) -> Result<(), String> {
-        let mut stream = self.take_seed()?;
+        let mut stream = self.take_seed(false)?;
         // Following on the same connection.
         let me = Arc::clone(self);
         let h = std::thread::Builder::new()
@@ -1932,8 +1936,10 @@ impl Replica {
         Ok(())
     }
 
-    /// The seed, applied: the connection to follow on.
-    fn take_seed(&self) -> Result<nucleus_client::ReplicationStream, String> {
+    /// The seed, applied: the connection to follow on.  `over`: over
+    /// what the database holds — a history past where its new primary's
+    /// forks (gh #57), every key of it deleted in the seed's commit.
+    fn take_seed(&self, over: bool) -> Result<nucleus_client::ReplicationStream, String> {
         let mut stream = self.connect(&Start::Seed)?;
         self.seeds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let (ts, time, restart) = match stream.receive().map_err(client_error)? {
@@ -1945,6 +1951,25 @@ impl Replica {
         let engine = self.db.engine();
         let lsn = engine.log_span().1;
         let mut t = engine.begin_replicated();
+        if over {
+            // Its commit is at the seed's timestamp, after every one
+            // here: once the new primary is past this one's last.
+            let last = u64::from(engine.last_commit());
+            if ts <= last {
+                return Err(format!(
+                    "seeding again: the primary's snapshot ({ts}) is not past this replica's last commit ({last}) yet"
+                ));
+            }
+            let keys: Vec<Vec<u8>> = t
+                .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+                .map_err(|e| e.to_string())?
+                .map(|r| r.map(|(k, _)| k))
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?;
+            for k in keys {
+                t.delete(&k).map_err(|e| e.to_string())?;
+            }
+        }
         loop {
             match stream.receive().map_err(client_error)? {
                 Message::Routes(routes) => make_routes(&self.db, &routes)?,
@@ -1971,6 +1996,13 @@ impl Replica {
         t.begin_history();
         t.commit_replicated(Timestamp::from(ts), time)
             .map_err(|e| e.to_string())?;
+        if over {
+            lock(&self.start).take();
+            lock(&self.lsns).clear();
+            crate::log!(
+                "nucleus: replica: seeded again at {ts}: its history went past where its primary's forks"
+            );
+        }
         self.note_lsn(ts, lsn);
         {
             let mut s = lock(&self.state);
@@ -2189,6 +2221,12 @@ impl Replica {
 
     fn follow_on(self: &Arc<Self>) {
         let mut wait = Duration::from_millis(100);
+        // Told its history went past where its primary's forks: what it
+        // holds past the fork is not the new primary's (its old primary's
+        // commits while a promotion by hand took place) — seeded again
+        // from that primary, as PostgreSQL's pg_rewind would have it
+        // rewound (gh #57).
+        let mut diverged = false;
         loop {
             while lock(&self.state).connected {
                 if self.wait(Duration::from_millis(50)) {
@@ -2206,7 +2244,8 @@ impl Replica {
             }
             let r = (|| {
                 let mut stream = match self.position()? {
-                    None => self.take_seed()?,
+                    _ if diverged => self.take_seed(true)?,
+                    None => self.take_seed(false)?,
                     Some((restart, after, _)) => {
                         let epoch = epoch_of(&epochs(&self.db)?);
                         let system = system_id(&self.db)?;
@@ -2218,6 +2257,7 @@ impl Replica {
                         })?
                     }
                 };
+                diverged = false;
                 wait = Duration::from_millis(100);
                 self.apply(&mut stream)
             })();
@@ -2225,7 +2265,15 @@ impl Replica {
                 let c = self.source();
                 crate::log!("nucleus: replica: {}:{}: {e}", c.host, c.port);
             }
+            diverged = matches!(&r, Err(e) if e.contains(DIVERGED));
             self.note_end(r);
+            // Seeded again from the member that said so.
+            if diverged {
+                if self.wait(Duration::from_millis(20)) {
+                    return;
+                }
+                continue;
+            }
             if !self.next_source() {
                 if self.wait(Duration::from_millis(20)) {
                     return;

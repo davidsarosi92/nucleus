@@ -24,6 +24,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - Parquet and Avro read Zstandard with a decoder of nucleus's own (RFC
   8878), 2.8 times as fast as before (gh #56; `nucleus-files`).  A new
   fuzz target, `codecs`, gives every decompressor any bytes.
+- A replica whose history went past a promoted primary's fork (it took
+  its old primary's commits after a promotion by hand) seeds itself
+  again from the new primary and follows on; before, it was refused
+  (`55000`) until seeded again by hand.  A primary taking no writes (its
+  lease out, stepped down) commits no record of its own either: a
+  login's audit record begun before goes to its log (gh #57).
 - Tests: the failover test checks its synchronous commit by the commit's
   own timestamp, not the database's last — a login's audit record, which
   waits for no replica, may come after it (gh #48).  The cluster tests

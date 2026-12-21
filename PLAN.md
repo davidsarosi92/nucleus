@@ -24575,3 +24575,26 @@ fails part-way left recoverable.
   for silent.  Also found: the `cli` tests' command helper had no time
   limit (CI waited 2.5 h on a `cluster decommission --wait` that never
   ended, gh #46): commands are killed after 300 s.
+- **2026-12-21** — **gh #48 closed, gh #57** (0.4.3).  #48 was the
+  test's: a `debug/48` workflow looping the failover test on CI's
+  runners under load (150 runs) found the replica holding the test's
+  INSERT every time it failed; the commit it lacked was the database's
+  last, a login's audit record, which by design waits for no replica
+  (`begin_local`, R3).  The test now checks its own commit.  The same
+  runs showed two faults, #57: after a promotion by hand, the old
+  primary, its lease not yet out, still committed such records of its
+  own — a local commit begun before the replica's grant passed the
+  engine's gate, which spared local commits — and a third replica took
+  them, past the new primary's fork, and was refused (`55000`) for good.
+  Now (1) the gate spares only the applier: a local commit begun before
+  the server stopped taking writes fails at its commit, and the session
+  writes the audit record to the server's log, as a replica does
+  (`a_server_taking_no_writes_commits_nothing_of_its_own`); (2) a
+  replica told its history went past the fork seeds itself again from
+  that primary, its database replaced in one commit by the snapshot
+  (every key of its own deleted, at the seed's timestamp, after every
+  commit it had) — PostgreSQL's `pg_rewind` for the idea (its
+  documentation), simpler: a whole seed, not the changed pages — and
+  follows on (`a_promoted_replica_is_the_primary_of_a_new_epoch` now
+  expects it).  Retried from the same member, not the next: an old
+  primary in the member list would seed it with the old history.
