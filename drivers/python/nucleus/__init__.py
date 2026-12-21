@@ -669,7 +669,7 @@ class Connection:
     (see ``connect``)."""
 
     # True: a json value comes as its text, for a caller that decodes it
-    # itself — Django's JSONField, with its own decoder (django-nucleus-db).
+    # itself — Django's JSONField, with its own decoder (django-nucleus).
     json_as_text = False
 
     def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, user="nucleus",
