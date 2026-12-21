@@ -45,7 +45,6 @@ environment's.  Off, the job is skipped and nothing else changes.
 | `DOCKERHUB_USERNAME` | the Docker Hub account that pushes (`nucleusdb`) | `image` | logs in to Docker Hub | the image goes to GHCR only |
 | `DOCKERHUB_TOKEN` | a Docker Hub personal access token of that account (read, write) | `image` | pushes `nucleusdb/nucleus` and writes its page from `packaging/DOCKERHUB.md` | as above |
 | `CARGO_REGISTRY_TOKEN` | a crates.io API token (scopes publish-new, publish-update; crates `nucleus-*`) | `crates` | publishes `nucleus-crypto`, `nucleus-wire`, `nucleus-client` the first time | the job fails while `PUBLISH_CRATES` is on |
-| `NPM_TOKEN` | an npm granular token (read and write, the packages; 2FA bypass for automation) | `npm-native`, `npm` | publishes `nucleus-db` and `nucleus-db-<platform>-<arch>` | as above |
 | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD` | a Central Portal user token (its two halves) | `maven` | uploads the signed bundles of `org.nucleusdb:nucleus-client` and `:nucleus-android` | as above |
 | `DRIVERS_MIRROR_TOKEN` | the mirror's token (below), set here too | `swift` | tags `nucleus-swift` for SwiftPM | as above (`PUBLISH_SWIFT` is off until it is set) |
 
@@ -69,7 +68,8 @@ environment's.  Off, the job is skipped and nothing else changes.
 | Where | Setting | Why |
 |---|---|---|
 | PyPI | trusted (pending, until the first upload) publishers of `nucleus-db` (and `django-nucleus-db`): this repository, `release.yml`, environment `release` | PyPI trusts the workflow's OIDC identity: no token |
-| crates.io, npm | after the first version: each package's trusted publisher (this repository, `release.yml`, `release`); then the tokens above are deleted | short-lived credentials instead of long-lived tokens |
+| npm | each package's trusted publisher (`nucleus-db` and the four `nucleus-db-<platform>-<arch>`): this repository, `release.yml`, environment `release`; publishing access "require two-factor authentication and disallow tokens" | npm trusts the workflow's OIDC identity: no token.  The first versions (0.4.1) went up with a granular token (`NPM_TOKEN`, 2FA bypass), deleted since: a package must exist before it trusts a publisher |
+| crates.io | after the first version: each crate's trusted publisher (this repository, `release.yml`, `release`); then `CARGO_REGISTRY_TOKEN` is deleted | short-lived credentials instead of a long-lived token |
 | Maven Central | the namespace `org.nucleusdb`, verified by a DNS TXT record on `nucleusdb.org` (DigitalOcean's DNS) | Central publishes a group only to its verified owner |
 | keyserver.ubuntu.com | the release key's public half | Central checks the bundles' signatures against a public keyserver |
 | Docker Hub | the organization `nucleusdb`, its repository `nucleus` | the image's public name |

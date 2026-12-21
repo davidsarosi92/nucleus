@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-21 (preview)
+
+- Published by npm's trusted publishing (the release workflow's OIDC
+  identity, no token), with provenance as before; nothing else differs
+  from 0.1.0.
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - The package carries the database's `COPYRIGHT` (`wasm/COPYRIGHT`) beside

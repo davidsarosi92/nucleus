@@ -10,6 +10,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.4.2 — 2026-12-21 (preview)
+
+- The release publishes to npm by npm's trusted publishing: no token
+  (`docs/release-secrets.md`); `nucleus-db` 0.1.1 and its addons the
+  first versions so published.  The server and its crates as 0.4.1.
+
 ## 0.4.1 — 2026-12-21 (preview)
 
 - The release publishes the npm packages (`nucleus-db` and its

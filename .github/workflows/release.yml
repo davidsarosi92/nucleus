@@ -421,8 +421,10 @@ jobs:
   # browser) and the embedded edition's addon, one package per platform
   # (nucleus-db-<platform>-<arch>, its optional dependencies: npm installs
   # the one that runs there).  With provenance (Sigstore, this workflow's
-  # identity).  NPM_TOKEN: an automation token for the first versions;
-  # then npm's trusted publishing needs none.
+  # identity).  Published by npm's trusted publishing: each package
+  # trusts this workflow's OIDC identity (release.yml, environment
+  # release), no token.  The first versions (0.4.1) took NPM_TOKEN, since
+  # a package must exist before it can trust a publisher.
   npm-native:
     name: npm addon (${{ matrix.platform }})
     needs: versions
@@ -494,8 +496,6 @@ jobs:
           python3 scripts/package-notices.py both dist-npm/nucleus-db-[0-9]*.tgz
           ls -l dist-npm
       - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           # The addons first: the driver's optional dependencies name them.
           natives=()
