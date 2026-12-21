@@ -22022,7 +22022,8 @@ module and driver versions work with which server.
   - *Pushed by CI:* `.github/workflows/mirror.yml`, on every push to
     main, with the `DRIVERS_MIRROR_TOKEN` secret of the `mirror`
     environment, main only (a fine-grained token,
-    Contents read and write on the seven repositories); without it the
+    Contents read and write on the drivers' repositories — nine since
+    2026-12-21, the Hibernate dialect's and Django's backend's added); without it the
     job says so and stops.  Locally, `drivers-mirror.py export all
     ../nucleus-drivers` keeps working copies in sync.
   - *From where:* Copybara's (Google) origin-to-destination

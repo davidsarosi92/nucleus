@@ -2054,7 +2054,8 @@ the version.
 **The drivers' own repositories (§M28 D2).**  Each driver is developed
 here and mirrored, read-only, to a repository of its own —
 `nucleus-android`, `nucleus-c`, `nucleus-cpp`, `nucleus-java`,
-`nucleus-js`, `nucleus-python`, `nucleus-swift` — by
+`nucleus-js`, `nucleus-python`, `nucleus-swift`, and the frameworks'
+`nucleus-hibernate` and `nucleus-django` — by
 `scripts/drivers-mirror.py` (`list`, `export <driver|all> <repo>`,
 `snapshot <driver|all> <folder>`).  A mirror's root is the driver's
 folder, with what it uses from beside it (the encrypted columns'
