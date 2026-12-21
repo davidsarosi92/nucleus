@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Dávid Sárosi
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Decompressors, each written from its format's specification (Zstandard
-//! excepted: the `ruzstd` crate).  Every one is told the size its output
-//! must have, never writes past it, and fails on input that does not
-//! give exactly that.
+//! Decompressors, each written from its format's specification.  Every
+//! one is told the size its output must have (or the most it may have),
+//! never writes past it, and fails on input that does not give exactly
+//! that.
 
 pub mod deflate;
 pub mod lz4;
 pub mod snappy;
+pub mod zstd;
 
 use crate::{Result, corrupt, unsupported};
 
@@ -92,29 +93,12 @@ pub fn decompress(codec: Codec, input: &[u8], len: usize) -> Result<Vec<u8>> {
 }
 
 fn zstd(input: &[u8], len: usize) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; len];
-    let mut dec = ruzstd::decoding::FrameDecoder::new();
-    let n = dec
-        .decode_all(input, &mut out)
-        .map_err(|e| corrupt(format!("ZSTD: {e}")))?;
-    out.truncate(n);
-    Ok(out)
+    zstd::decompress(input, len)
 }
 
 /// A Zstandard frame of a size not known before: at most `limit` bytes.
 pub fn zstd_up_to(input: &[u8], limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut src = input;
-    let dec = ruzstd::decoding::StreamingDecoder::new(&mut src)
-        .map_err(|e| corrupt(format!("ZSTD: {e}")))?;
-    let mut out = Vec::new();
-    dec.take(limit as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| corrupt(format!("ZSTD: {e}")))?;
-    if out.len() > limit {
-        return Err(corrupt("ZSTD: more than the limit"));
-    }
-    Ok(out)
+    zstd::decompress_up_to(input, limit)
 }
 
 #[cfg(test)]

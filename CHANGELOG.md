@@ -17,6 +17,15 @@ release's notes list what changed in them (`scripts/compat.py release`).
   statement: deeply nested parentheses were quadratic in their depth
   (found by the `sql_parse` fuzzer: 3000 levels took 123 ms, and over
   10 s in its instrumented build; now 0.5 ms).
+- Parquet and Avro read Zstandard with a decoder of nucleus's own (RFC
+  8878), 2.8 times as fast as before (gh #56; `nucleus-files`).  A new
+  fuzz target, `codecs`, gives every decompressor any bytes.
+- Tests: the failover test checks its synchronous commit by the commit's
+  own timestamp, not the database's last — a login's audit record, which
+  waits for no replica, may come after it (gh #48).  The cluster tests
+  of `editions/nucleus` take their servers' ports outside the systems'
+  ephemeral ranges, as `cli.rs` already did (a Jepsen run's node found
+  its port taken).
 - Tests: the write watch's waiter test times its wait from before the
   writer starts, so a writer already asleep when `spawn` returns no
   longer makes it fail.

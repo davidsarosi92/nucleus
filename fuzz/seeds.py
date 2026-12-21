@@ -21,6 +21,9 @@ reaches deep without guessing a protocol's framing first:
   with its precompiled normalizer), `config.json` with the weights of a
   tiny encoder, and pooling configurations.  The tokenizers are cut from
   the models in --models (`bench/embed`'s downloads), when they are there.
+- codecs: Zstandard frames of the reference implementation
+  (modules/files/tests/data/zstd), a gzip member, a Snappy block and an
+  LZ4 block, each with its size.
 - ncp, pg_wire: what real clients send — nucleus's Python driver and
   psycopg — recorded through a proxy in front of --server, when given.
 
@@ -30,6 +33,7 @@ statements or a protocol change.
 
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -448,6 +452,27 @@ def model_files(models):
         write(d, f"2-{k}", b"\x02" + json.dumps(p).encode())
 
 
+# --- codecs ---------------------------------------------------------------------
+
+def codecs():
+    d = out_dir("codecs")
+    head = lambda mode, n: bytes([mode]) + n.to_bytes(3, "little")
+    text = open(os.path.join(ROOT, "LICENSES", "MIT.txt"), "rb").read()
+    zstd = os.path.join(ROOT, "modules", "files", "tests", "data", "zstd")
+    # The sizes tests/gen_zstd.py's inputs have.
+    numbers = 3000 * 16
+    for name, n in [("text-19", None), ("numbers-1", numbers), ("zeros-3", 200000),
+                    ("noise-1", 2000)]:
+        frame = open(os.path.join(zstd, name + ".zst"), "rb").read()
+        if n is None:
+            n = len(open(os.path.join(ROOT, "LICENSES", "AGPL-3.0-only.txt"), "rb").read())
+        write(d, f"zstd-{name}", head(4, min(n, 1 << 20)) + frame)
+    write(d, "gzip", head(1, len(text)) + gzip.compress(text, mtime=0))
+    lit = text[:50]
+    write(d, "snappy", head(0, len(lit)) + bytes([len(lit), (len(lit) - 1) << 2]) + lit)
+    write(d, "lz4", head(3, 14) + bytes([14 << 4]) + text[:14])
+
+
 # --- ncp and pg_wire, recorded -------------------------------------------------
 
 class Recorder:
@@ -633,6 +658,7 @@ def main():
     jwt()
     disk()
     model_files(a.models)
+    codecs()
     if a.server:
         wire(a.server)
     write_manifests()

@@ -1,0 +1,7 @@
+gzip
+lz4
+snappy
+zstd-noise-1
+zstd-numbers-1
+zstd-text-19
+zstd-zeros-3

@@ -25,6 +25,9 @@ nucleus-storage = { path = "../crates/storage" }
 nucleus-pg-compat = { path = "../modules/pg-compat" }
 nucleus-oidc = { path = "../modules/oidc" }
 nucleus-local-models = { path = "../modules/local-models" }
+nucleus-files = { path = "../modules/files" }
+# The other Zstandard decoder the `codecs` target checks against.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # Signs the tokens the `jwt` target makes (as an issuer would).
 ring = "0.17"
 
@@ -104,6 +107,13 @@ bench = false
 [[bin]]
 name = "model_files"
 path = "fuzz_targets/model_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codecs"
+path = "fuzz_targets/codecs.rs"
 test = false
 doc = false
 bench = false

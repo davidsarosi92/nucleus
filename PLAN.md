@@ -21485,6 +21485,17 @@ depth, then the table formats, then the rest.
   Snappy, a performance item), a partition 7 ms (11), bounds 7 ms (8.6).
   From the Iceberg spec, the REST OpenAPI document and the Avro spec;
   no reader's code read.
+  *ZSTD (gh #56, 2026-12-21):* the 32 files read on one thread took
+  162 ms, 140 of them in `ruzstd` (286 MB/s; the reference
+  implementation's tool decodes the same pages at about 1240 MB/s).  A
+  decoder of our own from RFC 8878 (`codec/zstd.rs`): FSE cells that
+  carry their code's value and extra bits, one reload of the 64-bit
+  backward reader a sequence, literals and matches copied 16 bytes at a
+  time into an output with slack, four Huffman streams decoded in turn —
+  795 MB/s, the read 71 ms.  Tried and dropped: decoding a block's
+  sequences before executing them (650 MB/s), repeated offsets without
+  branches (760).  Checked against the reference tool's frames (levels
+  1, 3, 19) and, in the `codecs` fuzz target, against `ruzstd`.
 - **Y7 — APIs and tools** ✅ (2026-12-19).  `http_json`'s retries (429 and 5xx, by
   `Retry-After`), POST-bodied APIs, an answer cache with a time to live;
   an MCP server's tools as table functions.

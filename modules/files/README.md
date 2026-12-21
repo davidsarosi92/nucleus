@@ -33,10 +33,10 @@ for (g, rg) in file.row_groups().iter().enumerate() {
   DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT.  Not yet:
   ALP, encrypted files, column chunks in other files.
 - **Codecs**: UNCOMPRESSED, SNAPPY, GZIP (several members), LZ4_RAW, the
-  deprecated LZ4 (Hadoop's framing, or a bare block) — decompressors of
-  this crate's own, from their formats' descriptions — and ZSTD through
-  the `ruzstd` crate.  BROTLI and LZO are refused with an
-  "unsupported codec" error.
+  deprecated LZ4 (Hadoop's framing, or a bare block) and ZSTD —
+  decompressors of this crate's own, from their formats' descriptions
+  (a whole `.zst` file read as a stream goes through the `ruzstd`
+  crate).  BROTLI and LZO are refused with an "unsupported codec" error.
 - **Types**: Parquet's logical types (and the legacy converted types)
   mapped to SQL ones — integers, `real` / `double precision` (FLOAT16
   too), `numeric` (DECIMAL; `text` beyond 38 digits; unsigned 64-bit

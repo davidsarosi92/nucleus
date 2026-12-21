@@ -102,8 +102,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "nucleus-aws"
+version = "0.1.3"
+dependencies = [
+ "nucleus-sql",
+]
+
+[[package]]
+name = "nucleus-client"
+version = "0.4.2"
+dependencies = [
+ "nucleus-crypto",
+ "nucleus-wire",
+]
+
+[[package]]
 name = "nucleus-crypto"
-version = "0.1.0"
+version = "0.4.2"
+
+[[package]]
+name = "nucleus-files"
+version = "0.1.2"
+dependencies = [
+ "nucleus-http",
+ "nucleus-s3",
+ "nucleus-sql",
+ "ruzstd",
+]
 
 [[package]]
 name = "nucleus-fuzz"
@@ -111,6 +136,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "nucleus-crypto",
+ "nucleus-files",
  "nucleus-kv",
  "nucleus-local-models",
  "nucleus-oidc",
@@ -120,11 +146,12 @@ dependencies = [
  "nucleus-sql",
  "nucleus-storage",
  "ring",
+ "ruzstd",
 ]
 
 [[package]]
 name = "nucleus-http"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustls",
  "webpki-roots",
@@ -132,11 +159,11 @@ dependencies = [
 
 [[package]]
 name = "nucleus-kernels"
-version = "0.1.0"
+version = "0.4.2"
 
 [[package]]
 name = "nucleus-kv"
-version = "0.1.0"
+version = "0.4.2"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",
@@ -145,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-local-models"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "nucleus-http",
  "nucleus-platform",
@@ -155,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-oidc"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "nucleus-http",
  "nucleus-kv",
@@ -166,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-pg-compat"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "nucleus-kv",
  "nucleus-server",
@@ -175,25 +202,57 @@ dependencies = [
 
 [[package]]
 name = "nucleus-platform"
-version = "0.1.0"
+version = "0.4.2"
 dependencies = [
  "getrandom 0.4.3",
 ]
 
 [[package]]
-name = "nucleus-server"
-version = "0.1.0"
+name = "nucleus-raft"
+version = "0.4.2"
 dependencies = [
+ "nucleus-kernels",
+ "nucleus-kv",
+ "nucleus-platform",
+ "nucleus-range",
+ "nucleus-storage",
+]
+
+[[package]]
+name = "nucleus-range"
+version = "0.4.2"
+dependencies = [
+ "nucleus-kv",
+ "nucleus-platform",
+]
+
+[[package]]
+name = "nucleus-s3"
+version = "0.1.3"
+dependencies = [
+ "nucleus-aws",
+ "nucleus-http",
+ "nucleus-sql",
+]
+
+[[package]]
+name = "nucleus-server"
+version = "0.4.2"
+dependencies = [
+ "nucleus-client",
  "nucleus-crypto",
  "nucleus-kv",
  "nucleus-platform",
+ "nucleus-raft",
  "nucleus-sql",
+ "nucleus-storage",
+ "nucleus-txn",
  "nucleus-wire",
 ]
 
 [[package]]
 name = "nucleus-sql"
-version = "0.1.0"
+version = "0.4.2"
 dependencies = [
  "nucleus-crypto",
  "nucleus-kernels",
@@ -204,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-storage"
-version = "0.1.0"
+version = "0.4.2"
 dependencies = [
  "nucleus-crypto",
  "nucleus-kernels",
@@ -213,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-txn"
-version = "0.1.0"
+version = "0.4.2"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",
@@ -221,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-wire"
-version = "0.1.0"
+version = "0.4.2"
 
 [[package]]
 name = "once_cell"
@@ -329,6 +388,12 @@ dependencies = [
  "rustls-pki-types",
  "untrusted",
 ]
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "serde"

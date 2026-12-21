@@ -18,6 +18,7 @@ allocation past the limit is a finding.
 | `jwt` | OIDC identity tokens before they are trusted, the claims of signed ones, the issuer's key set |
 | `disk` | a real database's files (pages, WAL) patched — checksums sealed again, or not — then opened, checked and read |
 | `model_files` | a local model's `tokenizer.json`, `config.json` with `model.safetensors` (the encoder built and run), pooling |
+| `codecs` | Parquet's, Avro's and compressed files' decompressors (Snappy, gzip, LZ4, Zstandard); Zstandard as the `ruzstd` crate reads it |
 
 ## Running
 

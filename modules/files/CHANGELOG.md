@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Zstandard is decompressed by a decoder of the module's own, written
+  from RFC 8878: 2.8 times as fast as `ruzstd` on PyIceberg's pages
+  (285 → 795 MB/s), reading 32 ZSTD Parquet files on one thread in 71 ms
+  instead of 162 (gh #56).  A `.zst` file read as a stream still goes
+  through `ruzstd`.
+
 ## 0.1.2 — 2026-12-21 (preview)
 
 - Built against nucleus 0.4.0 (its crates' requirements raised).

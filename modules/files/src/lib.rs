@@ -10,8 +10,9 @@
 //!   format but ALP, nested columns (Dremel's levels), statistics, the
 //!   page index and split-block Bloom filters.
 //! - [`codec`]: the decompressors Parquet's pages need — Snappy, LZ4
-//!   (block format, and Hadoop's framing of it), DEFLATE / gzip of nucleus's
-//!   own, Zstandard through the `ruzstd` crate.
+//!   (block format, and Hadoop's framing of it), DEFLATE / gzip and
+//!   Zstandard of nucleus's own (a `.zst` file read as a stream through
+//!   the `ruzstd` crate).
 //!
 //! Bytes come from a [`ByteSource`]: anything that can read a range by
 //! offset — a local file ([`FileSource`]), memory ([`MemSource`]), or an
