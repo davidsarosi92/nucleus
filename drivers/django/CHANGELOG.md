@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-21 (preview)
+
+- On PyPI, as `django-nucleus-db` (`django-nucleus` was taken there):
+  `pip install django-nucleus-db`.  The package, and `ENGINE`, are
+  still `django_nucleus`.  Its licence given as an SPDX expression.
+
 ## 0.1.0 — 2026-12-21 (preview)
 
 - The first version, a preview: `ENGINE: "django_nucleus"`, against a

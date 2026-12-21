@@ -68,7 +68,7 @@ environment's.  Off, the job is skipped and nothing else changes.
 
 | Where | Setting | Why |
 |---|---|---|
-| PyPI | trusted (pending, until the first upload) publishers of `nucleus-db` (and `django-nucleus`): this repository, `release.yml`, environment `release` | PyPI trusts the workflow's OIDC identity: no token |
+| PyPI | trusted (pending, until the first upload) publishers of `nucleus-db` (and `django-nucleus-db`): this repository, `release.yml`, environment `release` | PyPI trusts the workflow's OIDC identity: no token |
 | crates.io, npm | after the first version: each package's trusted publisher (this repository, `release.yml`, `release`); then the tokens above are deleted | short-lived credentials instead of long-lived tokens |
 | Maven Central | the namespace `org.nucleusdb`, verified by a DNS TXT record on `nucleusdb.org` (DigitalOcean's DNS) | Central publishes a group only to its verified owner |
 | keyserver.ubuntu.com | the release key's public half | Central checks the bundles' signatures against a public keyserver |

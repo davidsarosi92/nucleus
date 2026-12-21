@@ -1,4 +1,4 @@
-# django-nucleus
+# django-nucleus-db
 
 > **New in 0.4.0.** Django's database backend for nucleus, a preview.
 
@@ -6,6 +6,13 @@ nucleus as a Django database, over the Python driver (`nucleus-db`):
 against a server, or a database inside the process (the embedded
 engine) — no server to run, as SQLite is used, but nucleus's SQL.
 Django 6.1, Python 3.12+, nucleus 0.4.0 or later.
+
+```sh
+pip install django-nucleus-db
+```
+
+(`django-nucleus` was taken on PyPI; the package, and `ENGINE`, are
+`django_nucleus`.)
 
 ```python
 DATABASES = {
@@ -41,7 +48,7 @@ A preview: Django's own test suite runs on it (tests/README.md) with a
 few dozen of its 2,300 tests in the apps tried still failing — mostly
 arithmetic between durations and dates whose parameter types nucleus
 does not infer yet, `JSONField`'s SQL-null against JSON-null cases and
-`EXPLAIN`'s formats.  Not on PyPI yet.
+`EXPLAIN`'s formats.
 
 ## Licence
 

@@ -22412,8 +22412,8 @@ module and driver versions work with which server.
     Spring Data repositories, paging, rollback): all pass.  `ALTER TABLE
     IF EXISTS` not added to the engine (its online-DDL paths branch on
     the statement); the dialect drops tables `CASCADE` instead.
-  - **Django** (`drivers/django`, `django-nucleus` 0.1.0, a preview, not
-    on PyPI until its pending publisher is set): Django's own suite in
+  - **Django** (`drivers/django`, `django-nucleus-db` 0.1.0, a preview, on
+    PyPI from 0.4.1 — `django-nucleus` was taken there): Django's own suite in
     the apps tried (2,331 tests): 55 still fail — parameter types in
     duration arithmetic, JSON's SQL-null cases, `EXPLAIN` formats; the
     two blocking `select_for_update` tests skipped with their reason.

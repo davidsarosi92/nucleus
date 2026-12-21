@@ -1,4 +1,4 @@
-# Django's test suite on django-nucleus
+# Django's test suite on django-nucleus-db
 
 The backend's features (`django_nucleus/features.py`) were set by
 running Django's own test suite against nucleus, a database in the

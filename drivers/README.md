@@ -87,7 +87,7 @@ JavaScript (`connect("file:app.db")`, also in a browser), iOS
 same API as against a server.
 
 Frameworks: [`django/`](django) — Django's database backend
-(`django-nucleus`, over the Python driver); [`hibernate/`](hibernate) —
+(`django-nucleus-db`, over the Python driver); [`hibernate/`](hibernate) —
 Hibernate's dialect (`org.nucleusdb:nucleus-hibernate`, over the Java
 driver's JDBC driver): Hibernate ORM, JPA, Spring Data JPA and Spring
 Boot.

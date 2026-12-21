@@ -540,7 +540,7 @@ jobs:
       - name: Wheels
         id: wheels
         run: |
-          read -r _ name version < <(python3 scripts/registries.py versions | grep '^pypi ')
+          read -r _ name version < <(python3 scripts/registries.py versions | grep '^pypi nucleus-db ')
           if python3 scripts/registries.py published pypi "$name" "$version"; then
             echo "$name $version: on PyPI already"
             exit 0
@@ -556,6 +556,38 @@ jobs:
         if: steps.wheels.outputs.publish == 'true'
         with:
           packages-dir: dist-py
+
+  # PyPI: django-nucleus-db, Django's backend (pure Python, over
+  # nucleus-db).  A job of its own, so that its upload and nucleus-db's
+  # fail apart.  Its trusted publisher: this repository, release.yml,
+  # the release environment (docs/release-secrets.md).
+  pypi-django:
+    needs: release
+    if: ${{ vars.PUBLISH_PYPI == 'true' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Package
+        id: package
+        run: |
+          read -r _ name version < <(python3 scripts/registries.py versions | grep '^pypi django-nucleus-db ')
+          if python3 scripts/registries.py published pypi "$name" "$version"; then
+            echo "$name $version: on PyPI already"
+            exit 0
+          fi
+          python3 -m pip install --quiet build
+          python3 -m build drivers/django -o dist-django
+          python3 scripts/package-notices.py driver dist-django/*
+          ls -l dist-django
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        if: steps.package.outputs.publish == 'true'
+        with:
+          packages-dir: dist-django
 
   # Maven Central: org.nucleusdb:nucleus-client (the Java
   # driver, with JDBC), :nucleus-hibernate (the Hibernate dialect) and

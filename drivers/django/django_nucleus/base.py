@@ -295,7 +295,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         name = params.pop("embedded", None)
         if name is not None:
             connection = embedded_database(name).connect(
-                user=params["user"], client_name="django-nucleus"
+                user=params["user"], client_name="django-nucleus-db"
             )
         else:
             connection = Database.connect(**params)

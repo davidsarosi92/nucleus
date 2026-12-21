@@ -14,8 +14,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 - The release publishes the npm packages (`nucleus-db` and its
   addons): 0.4.0's npm job stopped before uploading any, npm 11 having
-  taken the tarball's path for a GitHub repository.  Nothing else
-  differs from 0.4.0.
+  taken the tarball's path for a GitHub repository.  The server and
+  its crates as 0.4.0.
+- Django's backend on PyPI, as `django-nucleus-db` 0.1.1
+  (`drivers/django/CHANGELOG.md`).
 
 ## 0.4.0 — 2026-12-21 (preview)
 

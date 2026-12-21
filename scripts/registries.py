@@ -84,6 +84,7 @@ def versions():
     out += [
         ("npm", "nucleus-db", driver_version("js")),
         ("pypi", "nucleus-db", driver_version("python")),
+        ("pypi", "django-nucleus-db", driver_version("django")),
         ("maven", f"{GROUP}:nucleus-client", driver_version("java")),
         ("maven", f"{GROUP}:nucleus-hibernate", driver_version("hibernate")),
         ("maven", f"{GROUP}:nucleus-android", driver_version("android")),
