@@ -1,0 +1,19 @@
+{
+  "name": "nucleus-example-express",
+  "version": "0.1.0",
+  "private": true,
+  "description": "An Express application on nucleus, its settings from the environment",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.ts",
+    "test": "node --env-file-if-exists=.env --test test/*.test.ts"
+  },
+  "dependencies": {
+    "express": "^5.2.1",
+    "nucleus-db": "^0.1.1"
+  }
+}

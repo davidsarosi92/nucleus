@@ -5,7 +5,7 @@
 # Starts `nucleus server` (default credentials) on a free port and runs the
 # drivers' test suites and the examples against it (PLAN.md §M14.8).
 #
-#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|hibernate|c|cpp|swift|dart|python-embedded|js-embedded|js-wasm|codegen ...]
+#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|hibernate|c|cpp|swift|dart|python-embedded|js-embedded|js-wasm|codegen|apps ...]
 #
 # Without a list it runs every language whose toolchain is installed.
 # python-embedded and js-embedded (PLAN.md §M14.23) run the Python and
@@ -192,6 +192,60 @@ for lang in "${langs[@]}"; do
       # XCFramework is built (drivers/swift/build-xcframework.sh).
       swift test --package-path "$root/drivers/swift" --scratch-path "$work/swift" 2>&1 | grep -E "^Test Suite 'All tests'|Executed|error" | tail -3
       swift run --package-path "$root/examples/swift-cli" --scratch-path "$work/swift-example" quickstart ;;
+    apps)
+      # The example applications (examples/*/README.md), each against this
+      # server as a deployment would run it: first with the defaults, then
+      # with TLS, a client certificate (the password wrong: the certificate
+      # logs in) and a cluster's list whose first member does not answer —
+      # the settings from the environment as they would be set.  Built on
+      # this checkout's drivers.
+      [ ${#tls[@]} -gt 0 ] || { echo "apps: openssl is needed (TLS)"; exit 1; }
+      plain=(env -u NUCLEUS_TLS_CA -u NUCLEUS_TLS_CERT -u NUCLEUS_TLS_KEY)
+      full=(env NUCLEUS_PASSWORD=wrong NUCLEUS_POOL_SIZE=2 BOOKSHELF_EXPECT_HOST="localhost:$port")
+      url="nucleus://nucleus@127.0.0.1:$port/nucleus"
+      urls="nucleus://nucleus@127.0.0.1:1,localhost:$port/nucleus"
+      echo "app: spring-boot"
+      (cd "$root/drivers/java" && mvn -q -B install -Dmaven.test.skip=true)
+      (cd "$root/drivers/hibernate" && mvn -q -B install -Dmaven.test.skip=true)
+      (
+        cd "$root/examples/spring-boot"
+        "${plain[@]}" mvn -q -B test
+        SPRING_PROFILES_ACTIVE=tls,mtls NUCLEUS_JDBC_URL="jdbc:nucleus://127.0.0.1:1,localhost:$port/nucleus" \
+          "${full[@]}" mvn -q -B test
+        rm -r target
+      )
+      echo "app: django"
+      python3 -m venv "$work/django"
+      "$work/django/bin/pip" install -q "Django>=6.1,<6.2"
+      (
+        cd "$root/examples/django"
+        export PYTHONPATH="$root/drivers/python:$root/drivers/django"
+        "${plain[@]}" "$work/django/bin/python" manage.py test
+        NUCLEUS_PORT=1 NUCLEUS_HOSTS="localhost:$port" "${full[@]}" "$work/django/bin/python" manage.py test
+      )
+      echo "app: express"
+      (cd "$root/drivers/js" && npm install --no-package-lock --no-audit --no-fund --silent && npx tsc)
+      (
+        cd "$root/examples/express"
+        npm install --no-package-lock --no-audit --no-fund --silent
+        npm install --no-save --no-package-lock --no-audit --no-fund --silent "$root/drivers/js"
+        NUCLEUS_URL=$url "${plain[@]}" npm test --silent
+        NUCLEUS_URL=$urls "${full[@]}" npm test --silent
+      )
+      echo "app: axum"
+      (
+        cd "$root/examples/axum"
+        export CARGO_TARGET_DIR="$root/target/examples"
+        "${plain[@]}" cargo test -q --locked
+        NUCLEUS_PORT=1 NUCLEUS_HOSTS="localhost:$port" "${full[@]}" cargo test -q --locked
+      )
+      echo "app: python-service"
+      (
+        cd "$root/examples/python-service"
+        export PYTHONPATH="$root/drivers/python"
+        NUCLEUS_URL=$url "${plain[@]}" python3 -m unittest -q test_bookshelf
+        NUCLEUS_URL=$urls "${full[@]}" python3 -m unittest -q test_bookshelf
+      ) ;;
     mirror-*)
       # A driver's own repository (PLAN.md §M28 D2): its tree at HEAD as
       # scripts/drivers-mirror.py makes it, standing alone, its tests run

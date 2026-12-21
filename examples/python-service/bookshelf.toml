@@ -1,0 +1,26 @@
+# bookshelf's settings.  The environment's NUCLEUS_* variables win over
+# what is here (README.md), so one file serves every place it runs and the
+# password stays out of it.
+
+[nucleus]
+# One server — or a cluster: its members, the primary found among them
+# and found again after a failover:
+#   url = "nucleus://nucleus@db1:20035,db2:20035,db3:20035/nucleus"
+url = "nucleus://nucleus@127.0.0.1:20035/nucleus"
+# Seconds to wait for a connection.
+timeout = 10
+# TLS: the server's certificate checked against this CA (PEM); tls = true
+# without a CA checks it against the system's CAs.
+# tls_ca = "/etc/nucleus/ca.pem"
+# A client certificate (mutual TLS): it logs its user in without a password.
+# tls_cert = "/etc/nucleus/client.pem"
+# tls_key = "/etc/nucleus/client.key"
+
+[pool]
+# Connections kept for writes (the primary) and for reads (a replica when
+# the cluster has one, else the primary).
+size = 10
+
+[http]
+host = "127.0.0.1"
+port = 8000

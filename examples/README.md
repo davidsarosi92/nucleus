@@ -22,6 +22,26 @@ target/release/nucleus server ./mydb
 | Swift | `swift run --package-path examples/swift-cli quickstart` |
 | C++ | `cc -std=c99 -c drivers/c/nucleus.c -o nucleus.o && c++ -std=c++17 -Idrivers/c -Idrivers/cpp examples/cpp/quickstart.cpp nucleus.o -o quickstart && ./quickstart` |
 
+**Applications, their settings from the environment** — the same
+bookshelf service (`GET`/`POST /books`, `GET /about`: the settings as it
+runs with them) in five stacks, each with a test against a server and a
+table of what it reads — where, who, TLS and a client certificate, a
+cluster's members, the pool:
+
+> **New in 0.4.3.** The example applications.
+
+| Stack | Folder | Run |
+|-------|--------|-----|
+| Spring Boot 4, Spring Data JPA, Hibernate, HikariCP | [`spring-boot/`](spring-boot) | `mvn spring-boot:run`, `mvn test` |
+| Django 6.1 (a replica for reads by a router) | [`django/`](django) | `python3 manage.py runserver`, `… test` |
+| Express 5 on Node.js (`.env`) | [`express/`](express) | `npm start`, `npm test` |
+| Axum on Tokio | [`axum/`](axum) | `cargo run`, `cargo test` |
+| Python, the standard library (a TOML file) | [`python-service/`](python-service) | `python3 bookshelf.py` |
+
+CI runs each with the defaults and again with TLS, a client certificate
+and a cluster's list whose first member does not answer
+(`scripts/driver-tests.sh <nucleus> apps`).
+
 **In a Flutter app:** [`flutter/`](flutter) keeps notes in a box on a
 database inside the app (Android, iOS, macOS, Linux, Windows, the web);
 its README says how to run it.

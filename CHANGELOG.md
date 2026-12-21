@@ -14,6 +14,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 - The release publishes to crates.io by trusted publishing alone, as to
   npm: no token (`docs/release-secrets.md`).
+- Example applications whose settings come from the environment — where,
+  who, TLS and a client certificate, a cluster's members, a pool — on
+  Spring Boot, Django, Express, Axum and Python's standard library
+  (`examples/README.md`), each tested against a server with the defaults
+  and with TLS, a client certificate and a cluster's list
+  (`scripts/driver-tests.sh … apps`, in CI).
 - The Hibernate dialect and Django's backend have read-only repositories
   of their own too, `nucleus-hibernate` and `nucleus-django`, mirrored
   from `drivers/` (`scripts/drivers-mirror.py`).

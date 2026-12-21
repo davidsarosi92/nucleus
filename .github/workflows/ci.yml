@@ -253,7 +253,7 @@ jobs:
         # On failure the log's end is also an annotation (job logs need admin).
         run: |
           set -o pipefail
-          if ! scripts/driver-tests.sh target/release/nucleus rust python js java hibernate c cpp swift dart python-embedded js-embedded dart-embedded js-wasm dart-web codegen \
+          if ! scripts/driver-tests.sh target/release/nucleus rust python js java hibernate c cpp swift dart python-embedded js-embedded dart-embedded js-wasm dart-web codegen apps \
               mirror-python mirror-js mirror-java mirror-c mirror-cpp mirror-swift mirror-dart 2>&1 | tee drivers.log; then
             # An annotation keeps about 4 KB: the log's last 3,800 bytes, where the failure is.
             tail -c 3800 drivers.log > failures.txt
