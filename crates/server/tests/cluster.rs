@@ -1116,10 +1116,17 @@ fn a_failover_under_load_loses_no_answered_commit() {
     );
     // Synchronous: a commit there returns once the other replica, now
     // following it, has it.
-    sql(c.db(new), "INSERT INTO t VALUES (400, 'new')").unwrap();
-    let last = u64::from(c.db(new).engine().last_commit());
-    // (gh #48: seen failing twice in CI, never here — what the replica,
-    // the slots and the waiting commits were then, and a moment after.)
+    // (Its own commit: not the database's last, which may be a login's
+    // audit record since — a commit that waits for no replica, PLAN.md
+    // §M17.5 R3 — gh #48.)
+    let last = {
+        let kv: Arc<dyn Kv> = Arc::new(c.db(new).clone());
+        let mut s = nucleus_sql::Session::new(kv);
+        s.execute("INSERT INTO t VALUES (400, 'new')").unwrap();
+        s.last_commit()
+    };
+    // (What the replica, the slots and the waiting commits were, and a
+    // moment after, if it ever fails.)
     if c.r(other).state().applied < last {
         let state = c.r(other).state();
         let slots = c.nodes[new].p.as_ref().map(|p| p.slots());
