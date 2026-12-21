@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-21 (preview)
+
+- Built against nucleus 0.4.0 (its crates' requirements raised).
+
 ## 0.1.1 — 2026-12-19 (preview)
 
 - Files by a pattern at any depth (`*`, `?`, `**`), local and on S3;

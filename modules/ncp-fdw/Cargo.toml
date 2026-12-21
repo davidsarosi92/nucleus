@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-ncp-fdw"
 description = "Federation with another nucleus: a table of a nucleus server as a foreign table, read over the nucleus protocol (ncp)"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 license = "AGPL-3.0-only"
 repository.workspace = true
@@ -16,10 +16,10 @@ extension-api = 1
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
-nucleus-sql = { version = "0.3.0", path = "../../crates/sql" }
+nucleus-sql = { version = "0.4.0", path = "../../crates/sql" }
 # The remote server's driver: the nucleus protocol, typed values both ways.
 # TLS through its `Tls` trait (a module's: `nucleus-tls`).
-nucleus-client = { version = "0.3.0", path = "../../crates/client" }
+nucleus-client = { version = "0.4.0", path = "../../crates/client" }
 # The address guard (`is_public`): a role other than an administrator
 # reaches no private address unless it is listed.
 nucleus-http = { version = "0.1.0", path = "../http" }
@@ -27,9 +27,9 @@ nucleus-http = { version = "0.1.0", path = "../http" }
 [dev-dependencies]
 # A real nucleus server in the test process, and a local session reading
 # it through the connector.
-nucleus-server = { version = "0.3.0", path = "../../crates/server" }
-nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
-nucleus-platform = { version = "0.3.0", path = "../../crates/platform" }
+nucleus-server = { version = "0.4.0", path = "../../crates/server" }
+nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
+nucleus-platform = { version = "0.4.0", path = "../../crates/platform" }
 
 [lints.rust]
 unsafe_code = "forbid"

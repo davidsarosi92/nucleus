@@ -15,7 +15,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
 adb="$sdk/platform-tools/adb"
-app=io.github.davidsarosi92.nucleus.notes
+app=org.nucleusdb.notes
 (cd "$root/drivers/android" && ./gradlew -q :notes:assembleDebug)
 "$adb" wait-for-device
 "$adb" install -r "$root/examples/android/notes/build/outputs/apk/debug/notes-debug.apk" >/dev/null

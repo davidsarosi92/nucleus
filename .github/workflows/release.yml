@@ -555,12 +555,13 @@ jobs:
         with:
           packages-dir: dist-py
 
-  # Maven Central: io.github.davidsarosi92:nucleus-client (the Java
-  # driver) and :nucleus-android (the AAR: the engine for each Android
-  # ABI and the Java driver), each with its sources and javadoc jars,
+  # Maven Central: org.nucleusdb:nucleus-client (the Java
+  # driver, with JDBC), :nucleus-hibernate (the Hibernate dialect) and
+  # :nucleus-android (the AAR: the engine for each Android ABI and the
+  # Java driver), each with its sources and javadoc jars,
   # signed with the release key, uploaded as a Central Portal bundle.
   # MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_PASSWORD: a portal user token
-  # (the io.github.davidsarosi92 namespace verified there).
+  # (the org.nucleusdb namespace verified there).
   maven:
     needs: release
     if: ${{ vars.PUBLISH_MAVEN == 'true' }}
@@ -602,10 +603,16 @@ jobs:
             fi
             case $artifact in
               nucleus-client)
-                (cd drivers/java && mvn -q -B -P release package -Dmaven.test.skip=true)
+                # Installed too: the Hibernate dialect after it builds on it.
+                (cd drivers/java && mvn -q -B -P release install -Dmaven.test.skip=true)
                 python3 scripts/package-notices.py driver drivers/java/target/nucleus-client-*.jar
                 python3 scripts/registries.py maven-bundle "dist-maven/$artifact.zip" "$artifact" drivers/java/pom.xml \
                   drivers/java/target/nucleus-client-"$version".jar drivers/java/target/nucleus-client-"$version"-*.jar ;;
+              nucleus-hibernate)
+                (cd drivers/hibernate && mvn -q -B -P release package -Dmaven.test.skip=true)
+                python3 scripts/package-notices.py driver drivers/hibernate/target/nucleus-hibernate-*.jar
+                python3 scripts/registries.py maven-bundle "dist-maven/$artifact.zip" "$artifact" drivers/hibernate/pom.xml \
+                  drivers/hibernate/target/nucleus-hibernate-"$version".jar drivers/hibernate/target/nucleus-hibernate-"$version"-*.jar ;;
               nucleus-android)
                 drivers/android/build-native.sh
                 (cd drivers/android && ./gradlew --no-daemon :nucleus:assembleRelease)

@@ -785,6 +785,25 @@ impl Session {
         }
     }
 
+    /// The session's time zone (its `TimeZone` setting): what its values'
+    /// text is written in outside a statement (a client's rows,
+    /// [`crate::tz::with_zone`]).
+    pub fn time_zone(&self) -> crate::tz::Tz {
+        self.settings
+            .get("timezone")
+            .map_or(crate::tz::Tz::UTC, |s| crate::tz::of_setting(s))
+    }
+
+    /// Sets the session's time zone (a client's start-up `TimeZone`):
+    /// false, unchanged, for a zone it does not know.
+    pub fn set_time_zone(&mut self, zone: &str) -> bool {
+        if crate::tz::setting_zone(zone).is_none() {
+            return false;
+        }
+        self.settings.insert("timezone".into(), zone.to_string());
+        true
+    }
+
     /// Who the session's statements run as.
     pub fn who(&self) -> &crate::access::Who {
         &self.who
@@ -1590,6 +1609,21 @@ impl Session {
                 if name == "work_mem" {
                     crate::dbsettings::memory(value)?;
                 }
+                if name == "timezone" {
+                    // `DEFAULT` / `LOCAL`: UTC, the server's.
+                    if ["default", "local"].contains(&value.to_ascii_lowercase().as_str()) {
+                        self.settings.remove("timezone");
+                        return Ok(Output::Command("SET".into()));
+                    }
+                    if crate::tz::setting_zone(value).is_none() {
+                        return Err(Error::invalid_parameter(format!(
+                            "invalid value for parameter \"TimeZone\": \"{value}\""
+                        ))
+                        .with_hint(
+                            "A zone's name (Europe/Budapest), UTC, or a POSIX string (UTC+3, EST5EDT).",
+                        ));
+                    }
+                }
                 if name == TRACEPARENT
                     && !value.is_empty()
                     && nucleus_platform::trace::parse_traceparent(value).is_none()
@@ -1664,6 +1698,11 @@ impl Session {
                     }
                     "server_version" => "16.0 (nucleus)".into(),
                     "server_encoding" | "client_encoding" => "UTF8".into(),
+                    "timezone" => self
+                        .settings
+                        .get("timezone")
+                        .cloned()
+                        .unwrap_or_else(|| "UTC".into()),
                     other => self.settings.get(other).cloned().ok_or_else(|| {
                         Error::undefined_object(format!(
                             "unrecognized configuration parameter \"{other}\""
@@ -2023,6 +2062,7 @@ impl Session {
         !matches!(
             stmt,
             Statement::Query(_)
+                | Statement::Locking(_)
                 | Statement::Insert { .. }
                 | Statement::Update { .. }
                 | Statement::Delete { .. }
@@ -2373,6 +2413,9 @@ impl Session {
                 }
                 Self::columns_in(binder, txn, body)?
             }
+            Statement::Locking(q) => {
+                Self::columns_in(binder, txn, &Statement::Query((**q).clone()))?
+            }
             Statement::Query(q) => {
                 let b = binder.query(q)?;
                 Some(
@@ -2517,12 +2560,13 @@ impl Session {
             }
             Statement::Update {
                 table,
+                alias,
                 assignments,
                 filter,
                 returning,
             } => {
                 let t = catalog::table(txn, table)?;
-                let scope = dml::table_scope(&t);
+                let scope = dml::table_scope_as(&t, alias.as_deref());
                 for (col, e) in assignments {
                     let e = match t.column(col) {
                         Some(c) => dml::assigned(&t, c, e)?,
@@ -2537,18 +2581,19 @@ impl Session {
                 if let Some(f) = filter {
                     binder.condition(f, &scope)?;
                 }
-                returning_columns(binder, txn, table, None, returning)?
+                returning_columns(binder, txn, table, alias.as_deref(), returning)?
             }
             Statement::Delete {
                 table,
+                alias,
                 filter,
                 returning,
             } => {
                 let t = catalog::table(txn, table)?;
                 if let Some(f) = filter {
-                    binder.condition(f, &dml::table_scope(&t))?;
+                    binder.condition(f, &dml::table_scope_as(&t, alias.as_deref()))?;
                 }
-                returning_columns(binder, txn, table, None, returning)?
+                returning_columns(binder, txn, table, alias.as_deref(), returning)?
             }
             _ => None,
         })
@@ -2632,6 +2677,7 @@ fn modify(
         ),
         Statement::Update {
             table,
+            alias,
             assignments,
             filter,
             returning,
@@ -2639,6 +2685,7 @@ fn modify(
             txn,
             reg,
             table,
+            alias.as_deref(),
             assignments,
             filter.as_ref(),
             returning,
@@ -2647,9 +2694,19 @@ fn modify(
         ),
         Statement::Delete {
             table,
+            alias,
             filter,
             returning,
-        } => dml::delete(txn, reg, table, filter.as_ref(), returning, params, given),
+        } => dml::delete(
+            txn,
+            reg,
+            table,
+            alias.as_deref(),
+            filter.as_ref(),
+            returning,
+            params,
+            given,
+        ),
         _ => Err(Error::internal("not an INSERT, UPDATE or DELETE")),
     }
 }
@@ -2961,6 +3018,19 @@ pub(crate) fn execute_statement(
             }
             Output::Command("ALTER TABLE".into())
         }
+        Statement::Locking(q) => {
+            // A lock is for a write to come (PostgreSQL's refusal too).
+            crate::sequences::read_write("SELECT FOR UPDATE")?;
+            // The rows of every table it reads: premises of the commit.
+            let mut names = Vec::new();
+            crate::ast::query_tables(q, &mut names);
+            for name in names {
+                if let Ok(t) = crate::catalog::table(&*txn, &name) {
+                    crate::dml::rows_are_premise(&*txn, &t)?;
+                }
+            }
+            return execute_statement(txn, reg, &Statement::Query((**q).clone()), params, sink);
+        }
         Statement::Query(q) => {
             let ro: &dyn KvTxn = &*txn;
             let text = crate::catalog_cache::statement_text();
@@ -3197,6 +3267,9 @@ pub(crate) fn execute_statement(
             let ro: &dyn KvTxn = &*txn;
             let plan = match &**inner {
                 Statement::Query(q) => optimize(Binder::new(ro, reg).checked().query(q)?.plan, ro),
+                Statement::Locking(q) => {
+                    optimize(Binder::new(ro, reg).checked().query(q)?.plan, ro)
+                }
                 Statement::Update { table, filter, .. }
                 | Statement::Delete { table, filter, .. } => {
                     dml::explain_scan(ro, reg, table, filter.as_ref())?
@@ -4744,7 +4817,7 @@ fn truncate(
         }
     }
     for j in order {
-        dml::delete(txn, reg, &all[j].name, None, &[], params, &[])?;
+        dml::delete(txn, reg, &all[j].name, None, None, &[], params, &[])?;
     }
     if restart {
         for t in &all {

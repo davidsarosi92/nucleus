@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nucleus-db"
-version = "0.1.1"
+version = "0.2.0"
 description = "Python driver for the nucleus database (the nucleus protocol, ncp)"
 readme = "README.md"
 license = { text = "MIT" }

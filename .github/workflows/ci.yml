@@ -253,7 +253,7 @@ jobs:
         # On failure the log's end is also an annotation (job logs need admin).
         run: |
           set -o pipefail
-          if ! scripts/driver-tests.sh target/release/nucleus rust python js java c cpp swift dart python-embedded js-embedded dart-embedded js-wasm dart-web codegen \
+          if ! scripts/driver-tests.sh target/release/nucleus rust python js java hibernate c cpp swift dart python-embedded js-embedded dart-embedded js-wasm dart-web codegen \
               mirror-python mirror-js mirror-java mirror-c mirror-cpp mirror-swift mirror-dart 2>&1 | tee drivers.log; then
             # An annotation keeps about 4 KB: the log's last 3,800 bytes, where the failure is.
             tail -c 3800 drivers.log > failures.txt
@@ -307,9 +307,10 @@ jobs:
         run: |
           python3 drivers/python/build_wheel.py target/release/libnucleus_embedded.so --out dist-drivers
           (cd drivers/js && npm pack --silent --pack-destination ../../dist-drivers)
-          (cd drivers/java && mvn -q -B package -Dmaven.test.skip=true)
+          (cd drivers/java && mvn -q -B install -Dmaven.test.skip=true)
+          (cd drivers/hibernate && mvn -q -B package -Dmaven.test.skip=true)
           python3 scripts/package-notices.py both dist-drivers/*.whl dist-drivers/*.tgz
-          python3 scripts/package-notices.py driver drivers/java/target/nucleus-client-*.jar
+          python3 scripts/package-notices.py driver drivers/java/target/nucleus-client-*.jar drivers/hibernate/target/nucleus-hibernate-*.jar
       # Each driver against a primary and two replicas, the primary killed
       # (PLAN.md §M17.5 R5).
       - name: Cluster tests

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-21 (preview)
+
+- A JDBC 4.2 driver in the same jar, without dependencies:
+  `org.nucleusdb.jdbc.NucleusDriver` (found by `DriverManager` itself),
+  URLs `jdbc:nucleus://host[:port][,…]/database?…`,
+  `NucleusDataSource`; prepared statements with `?` and the JDBC
+  escapes, transactions, savepoints, isolation, generated keys,
+  batches, streamed results by a fetch size, `DatabaseMetaData` from
+  `nc_catalog`, SQLSTATEs as `SQLException` subclasses.  It behaves as
+  pgjdbc where JDBC leaves room (taken from pgjdbc's documentation), so
+  that Hibernate (`org.nucleusdb:nucleus-hibernate`), Spring Boot and
+  other JDBC tools work on it.  Not in the Android library.
+- The package and the Maven group are `org.nucleusdb`
+  (`org.nucleusdb:nucleus-client`), nucleus's own domain, before the
+  first version on Maven Central; they were `io.github.davidsarosi92.nucleus`
+  and `io.github.davidsarosi92`.  `import io.github.davidsarosi92.nucleus.*`
+  becomes `import org.nucleusdb.*`.
+
 ## 0.1.1 — 2026-12-19 (preview)
 
 - The pom carries what Maven Central asks (the licence's URL, the

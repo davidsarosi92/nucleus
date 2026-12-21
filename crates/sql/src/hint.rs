@@ -63,7 +63,8 @@ pub fn names(
     if !candidates.is_empty() && candidates.len() <= 12 {
         let mut list: Vec<&str> = candidates.to_vec();
         list.dedup();
-        return Some(format!("The {what}s here: {}.", list.join(", ")));
+        let es = if what.ends_with('s') { "es" } else { "s" };
+        return Some(format!("The {what}{es} here: {}.", list.join(", ")));
     }
     otherwise.map(str::to_string)
 }

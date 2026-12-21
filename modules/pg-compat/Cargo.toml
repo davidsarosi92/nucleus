@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-pg-compat"
 description = "PostgreSQL compatibility for nucleus: the PostgreSQL protocol, pg_catalog and information_schema, the pg_* functions"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -15,14 +15,14 @@ extension-api = 1
 # A module depends on nucleus's public API crates only, by version (the
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
-nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
-nucleus-sql = { version = "0.3.0", path = "../../crates/sql" }
-nucleus-server = { version = "0.3.0", path = "../../crates/server" }
+nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
+nucleus-sql = { version = "0.4.0", path = "../../crates/sql" }
+nucleus-server = { version = "0.4.0", path = "../../crates/server" }
 
 [dev-dependencies]
-nucleus-client = { version = "0.3.0", path = "../../crates/client" }
-nucleus-platform = { version = "0.3.0", path = "../../crates/platform" }
-nucleus-testkit = { version = "0.3.0", path = "../../crates/testkit" }
+nucleus-client = { version = "0.4.0", path = "../../crates/client" }
+nucleus-platform = { version = "0.4.0", path = "../../crates/platform" }
+nucleus-testkit = { version = "0.4.0", path = "../../crates/testkit" }
 postgres = "0.19.14"
 
 [lints.rust]

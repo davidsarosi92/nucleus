@@ -1343,7 +1343,7 @@ impl ScalarFunction for SeqFn {
     }
 }
 
-fn read_write(what: &str) -> Result<()> {
+pub(crate) fn read_write(what: &str) -> Result<()> {
     if session(|s| s.read_only) {
         return Err(Error::read_only(format!(
             "cannot execute {what} in a read-only transaction"

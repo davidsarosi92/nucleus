@@ -84,7 +84,7 @@ for lang in "${langs[@]}"; do
       "$work/c-build/test_nucleus" ;;
     java)
       javac -Xlint:all -Werror -d "$work/java" $(find "$root/drivers/java/src" -name '*.java')
-      java -cp "$work/java" io.github.davidsarosi92.nucleus.NucleusTest ;;
+      java -cp "$work/java" org.nucleusdb.NucleusTest ;;
     python)
       python3 "$root/drivers/python/tests/test_nucleus.py" -v Cluster ;;
     js)

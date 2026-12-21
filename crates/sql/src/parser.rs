@@ -1642,6 +1642,44 @@ impl<'a> Parser<'a> {
             };
             return Ok(Statement::SetRole(role));
         }
+        // SET TIME ZONE 'name' | LOCAL | DEFAULT | INTERVAL '…' [HOUR TO
+        // MINUTE] | hours east (a number): the TimeZone setting; a number
+        // or interval kept as PostgreSQL shows it (`<+05:30>-05:30`).
+        if self.peek_kw("time") && self.peek_kw_at(1, "zone") {
+            self.pos += 2;
+            let negative = self.eat_op("-");
+            let value = match self.next() {
+                Some(Token::Str(s)) => s,
+                Some(Token::Word(w)) if w == "local" || w == "default" => w,
+                Some(Token::Word(w)) if w == "interval" => {
+                    let Some(Token::Str(s)) = self.next() else {
+                        return Err(self.error("expected the interval's text"));
+                    };
+                    if self.eat_kw("hour") {
+                        self.expect_kw("to")?;
+                        self.expect_kw("minute")?;
+                    }
+                    let iv = crate::datetime::parse_interval(&s)?;
+                    if iv.months != 0 || iv.days != 0 {
+                        return Err(Error::invalid_parameter(format!(
+                            "invalid interval value for time zone: \"{s}\""
+                        )));
+                    }
+                    let east = iv.micros / 1_000_000 * if negative { -1 } else { 1 };
+                    east_zone(east)
+                }
+                Some(Token::Number(n)) => {
+                    let hours: f64 = n.parse().map_err(|_| self.error("expected hours"))?;
+                    let east = (hours * 3600.0).round() as i64 * if negative { -1 } else { 1 };
+                    east_zone(east)
+                }
+                _ => return Err(self.error("expected a time zone")),
+            };
+            return Ok(Statement::Set {
+                name: "timezone".into(),
+                value,
+            });
+        }
         // A dotted name (`nucleus.tenant`): a custom setting.
         let mut name = self.ident()?;
         while self.eat_op(".") {
@@ -4045,6 +4083,7 @@ impl<'a> Parser<'a> {
     fn update(&mut self) -> Result<Statement> {
         self.expect_kw("update")?;
         let table = self.relation()?;
+        let alias = self.dml_alias("set")?;
         self.expect_kw("set")?;
         let assignments = self.assignments()?;
         let filter = if self.eat_kw("where") {
@@ -4054,16 +4093,35 @@ impl<'a> Parser<'a> {
         };
         Ok(Statement::Update {
             table,
+            alias,
             assignments,
             filter,
             returning: self.returning()?,
         })
     }
 
+    /// `[AS] alias` after `UPDATE t` / `DELETE FROM t` (not the keyword
+    /// `next` that follows, nor `RETURNING`).
+    fn dml_alias(&mut self, next: &str) -> Result<Option<String>> {
+        if self.eat_kw("as") {
+            return Ok(Some(self.ident()?));
+        }
+        match self.peek() {
+            Some(Token::Word(w))
+                if w != next && w != "returning" && !RESERVED.contains(&w.as_str()) =>
+            {
+                Ok(Some(self.ident()?))
+            }
+            Some(Token::Quoted(_)) => Ok(Some(self.ident()?)),
+            _ => Ok(None),
+        }
+    }
+
     fn delete(&mut self) -> Result<Statement> {
         self.expect_kw("delete")?;
         self.expect_kw("from")?;
         let table = self.relation()?;
+        let alias = self.dml_alias("where")?;
         let filter = if self.eat_kw("where") {
             Some(self.expr()?)
         } else {
@@ -4071,6 +4129,7 @@ impl<'a> Parser<'a> {
         };
         Ok(Statement::Delete {
             table,
+            alias,
             filter,
             returning: self.returning()?,
         })
@@ -4526,9 +4585,60 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Whether a query starts here (inside parentheses).
+    /// Whether a query starts here (inside parentheses): `SELECT`,
+    /// `VALUES`, `WITH`, or a parenthesised query a set operation, an
+    /// `ORDER BY` or a `LIMIT` goes on from (`((SELECT 1) UNION (SELECT
+    /// 2))`).
     fn at_query(&self) -> bool {
-        self.peek_kw("select") || self.peek_kw("values") || self.peek_kw("with")
+        self.query_at(0, 0)
+    }
+
+    /// [`at_query`](Self::at_query) `n` tokens ahead; `depth`: the
+    /// parentheses looked into (a bound, so nesting costs no more).
+    fn query_at(&self, n: usize, depth: usize) -> bool {
+        if self.peek_kw_at(n, "select")
+            || self.peek_kw_at(n, "values")
+            || self.peek_kw_at(n, "with")
+        {
+            return true;
+        }
+        if depth >= 32 || self.peek_at(n) != Some(&Token::Op("(")) {
+            return false;
+        }
+        // The group's closing parenthesis, and what follows it.
+        let mut level = 0usize;
+        let mut close = None;
+        for (i, (t, _)) in self.toks[self.pos + n..].iter().enumerate() {
+            match t {
+                Token::Op("(") => level += 1,
+                Token::Op(")") => {
+                    level -= 1;
+                    if level == 0 {
+                        close = Some(n + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else { return false };
+        let goes_on = [
+            ")",
+            "union",
+            "except",
+            "intersect",
+            "order",
+            "limit",
+            "offset",
+            "fetch",
+        ]
+        .iter()
+        .any(|k| match self.peek_at(close + 1) {
+            Some(Token::Op(o)) => o == k,
+            Some(t) => t.is(k),
+            None => false,
+        });
+        goes_on && self.query_at(n + 1, depth + 1)
     }
 
     fn query(&mut self) -> Result<Query> {
@@ -4543,6 +4653,12 @@ impl<'a> Parser<'a> {
     /// `CREATE TABLE name AS` of it (PostgreSQL's).
     fn query_statement(&mut self) -> Result<Statement> {
         let query = Box::new(self.query()?);
+        if self.locking_clause()? {
+            if self.into.is_some() {
+                return Err(self.error("SELECT … INTO with FOR UPDATE"));
+            }
+            return Ok(Statement::Locking(query));
+        }
         Ok(match self.into.take() {
             Some(name) => Statement::CreateTableAs {
                 name,
@@ -4554,6 +4670,43 @@ impl<'a> Parser<'a> {
             },
             None => Statement::Query(*query),
         })
+    }
+
+    /// `FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE } [OF t, …]
+    /// [NOWAIT]`, one or more: whether there was one.  `SKIP LOCKED` is
+    /// refused (nucleus does not lock rows; a queue claims them).
+    fn locking_clause(&mut self) -> Result<bool> {
+        let mut any = false;
+        while self.peek_kw("for")
+            && ["update", "no", "share", "key"]
+                .iter()
+                .any(|k| self.peek_kw_at(1, k))
+        {
+            self.pos += 1;
+            let ok = self.eat_kw("update")
+                || self.eat_kws(&["no", "key", "update"])
+                || self.eat_kw("share")
+                || self.eat_kws(&["key", "share"]);
+            if !ok {
+                return Err(self.error("expected UPDATE, NO KEY UPDATE, SHARE or KEY SHARE"));
+            }
+            if self.eat_kw("of") {
+                loop {
+                    self.relation()?;
+                    if !self.eat_op(",") {
+                        break;
+                    }
+                }
+            }
+            if self.eat_kws(&["skip", "locked"]) {
+                return Err(Error::feature(
+                    "SKIP LOCKED is not supported: nucleus does not lock rows (a queue's CLAIM takes rows for one worker)",
+                ));
+            }
+            let _ = self.eat_kw("nowait");
+            any = true;
+        }
+        Ok(any)
     }
 
     /// After a select list: `INTO [TABLE] name`, only in the statement's
@@ -4616,6 +4769,25 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("offset") {
                 offset = Some(self.expr()?);
                 let _ = self.eat_kw("rows") || self.eat_kw("row");
+            } else if limit.is_none() && self.eat_kw("fetch") {
+                // SQL's FETCH { FIRST | NEXT } [n] { ROW | ROWS } ONLY: a limit
+                // (one row without n).
+                if !(self.eat_kw("first") || self.eat_kw("next")) {
+                    return Err(self.error("expected FIRST or NEXT"));
+                }
+                let n = if self.peek_kw("row") || self.peek_kw("rows") {
+                    Expr::Literal(Value::Int(1))
+                } else {
+                    self.expr()?
+                };
+                if !(self.eat_kw("rows") || self.eat_kw("row")) {
+                    return Err(self.error("expected ROWS"));
+                }
+                if self.eat_kws(&["with", "ties"]) {
+                    return Err(Error::feature("FETCH … WITH TIES is not supported"));
+                }
+                self.expect_kw("only")?;
+                limit = Some(n);
             }
         }
         Ok(Query {
@@ -4647,12 +4819,27 @@ impl<'a> Parser<'a> {
         if self.eat_op("(") {
             let q = self.query()?;
             self.expect_op(")")?;
-            if q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none() {
+            if q.with.is_none() && q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none()
+            {
                 return Ok(q.body);
             }
-            return Err(Error::feature(
-                "ORDER BY / LIMIT inside a parenthesised set operation member",
-            ));
+            // A member with its own WITH, ORDER BY or LIMIT: the rows of
+            // that query, `SELECT * FROM (query) AS __member`.
+            return Ok(SetExpr::Select(Box::new(Select {
+                distinct: false,
+                distinct_on: Vec::new(),
+                items: vec![SelectItem::Wildcard],
+                from: vec![TableRef::Subquery {
+                    query: Box::new(q),
+                    alias: "__member".into(),
+                    columns: Vec::new(),
+                }],
+                filter: None,
+                group_by: Vec::new(),
+                grouping_sets: None,
+                having: None,
+                windows: Vec::new(),
+            })));
         }
         if self.eat_kw("values") {
             let mut rows = Vec::new();
@@ -4870,6 +5057,14 @@ impl<'a> Parser<'a> {
     fn alias(&mut self) -> Result<Option<String>> {
         if self.eat_kw("as") {
             return Ok(Some(self.ident()?));
+        }
+        // `FOR UPDATE` and the like: a locking clause, not an alias `for`.
+        if self.peek_kw("for")
+            && ["update", "no", "share", "key"]
+                .iter()
+                .any(|k| self.peek_kw_at(1, k))
+        {
+            return Ok(None);
         }
         // `ASOF JOIN` / `ASOF LEFT JOIN`: not an alias `asof`.
         if self.peek_kw("asof") && (self.peek_kw_at(1, "join") || self.peek_kw_at(1, "left")) {
@@ -6788,6 +6983,10 @@ impl<'a> Parser<'a> {
                 "and" => (PREC_AND, Infix::Binary(BinaryOp::And)),
                 "is" => (PREC_IS, Infix::Is),
                 "in" => (PREC_IN, Infix::In(false)),
+                "at" if self.peek_kw_at(1, "time") && self.peek_kw_at(2, "zone") => {
+                    (PREC_AT, Infix::AtZone(false))
+                }
+                "at" if self.peek_kw_at(1, "local") => (PREC_AT, Infix::AtZone(true)),
                 "between" => (PREC_IN, Infix::Between(false)),
                 "like" => (PREC_IN, Infix::Like(false, false)),
                 "ilike" => (PREC_IN, Infix::Like(false, true)),
@@ -6817,6 +7016,7 @@ impl<'a> Parser<'a> {
                 let (prec, op) = binary_operator(op)?;
                 (prec, Infix::Binary(op))
             }
+            Token::UserOp(o) if o == "^" => (PREC_EXP, Infix::User),
             // Any other operator: PostgreSQL's precedence for them.
             Token::UserOp(_) => (PREC_CONCAT, Infix::User),
             _ => return None,
@@ -6826,6 +7026,33 @@ impl<'a> Parser<'a> {
     fn apply_infix(&mut self, left: Expr, prec: u8, kind: Infix) -> Result<Expr> {
         let boxed = Box::new(left);
         Ok(match kind {
+            // timezone(zone, x), as PostgreSQL reads it; `AT LOCAL` the
+            // session's zone.
+            Infix::AtZone(local) => {
+                self.pos += if local { 2 } else { 3 };
+                let zone = if local {
+                    Expr::Function {
+                        name: "current_setting".into(),
+                        args: vec![Expr::Literal(Value::Text("TimeZone".into()))],
+                        distinct: false,
+                        star: false,
+                        order_by: Vec::new(),
+                        within_group: false,
+                        filter: None,
+                    }
+                } else {
+                    self.expr_prec(prec + 1)?
+                };
+                Expr::Function {
+                    name: "timezone".into(),
+                    args: vec![zone, *boxed],
+                    distinct: false,
+                    star: false,
+                    order_by: Vec::new(),
+                    within_group: false,
+                    filter: None,
+                }
+            }
             Infix::User => {
                 let Some(Token::UserOp(op)) = self.next() else {
                     unreachable!("peeked")
@@ -6992,7 +7219,20 @@ impl<'a> Parser<'a> {
             }
             Infix::Like(negated, case_insensitive) => {
                 self.pos += if negated { 2 } else { 1 };
-                let pattern = self.expr_prec(PREC_IN + 1)?;
+                let mut pattern = self.expr_prec(PREC_IN + 1)?;
+                // `ESCAPE c`: the pattern rewritten with `\` its escape.
+                if self.eat_kw("escape") {
+                    let escape = self.expr_prec(PREC_IN + 1)?;
+                    pattern = Expr::Function {
+                        name: "like_escape".into(),
+                        args: vec![pattern, escape],
+                        distinct: false,
+                        star: false,
+                        order_by: Vec::new(),
+                        within_group: false,
+                        filter: None,
+                    };
+                }
                 Expr::Like {
                     expr: boxed,
                     pattern: Box::new(pattern),
@@ -7046,6 +7286,8 @@ enum Infix {
     Like(bool, bool),
     /// A [`Token::UserOp`].
     User,
+    /// `AT TIME ZONE zone` (false) or `AT LOCAL` (true).
+    AtZone(bool),
 }
 
 const PREC_OR: u8 = 1;
@@ -7057,7 +7299,11 @@ const PREC_IN: u8 = 6;
 const PREC_CONCAT: u8 = 7;
 const PREC_ADD: u8 = 8;
 const PREC_MUL: u8 = 9;
-const PREC_UNARY: u8 = 10;
+/// `^`: above `*` and `/`, below a sign (`-2 ^ 2` is 4), as PostgreSQL's.
+const PREC_EXP: u8 = 10;
+/// `AT TIME ZONE`: above `^`, below a sign.
+const PREC_AT: u8 = 11;
+const PREC_UNARY: u8 = 12;
 
 fn show(t: &Token) -> String {
     match t {
@@ -7370,6 +7616,14 @@ fn select_query(items: Vec<JtItem>, from: TableRef) -> Query {
         limit: None,
         offset: None,
     }
+}
+
+/// A zone `east` seconds east of UTC as a POSIX string, the form
+/// PostgreSQL shows a numeric `SET TIME ZONE` in (`<+05:30>-05:30`).
+fn east_zone(east: i64) -> String {
+    let name = crate::tz::offset_text(east as i32);
+    let west = crate::tz::offset_text(-east as i32);
+    format!("<{name}>{west}")
 }
 
 #[cfg(test)]

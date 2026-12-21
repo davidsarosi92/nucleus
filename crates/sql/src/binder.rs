@@ -308,6 +308,47 @@ type Typed = (Expr, Option<DataType>);
 
 /// Whether `e` calls an aggregate of `r` (not looking into subqueries; a
 /// window call's own function is not one, its arguments may hold one).
+/// `x`, bound over the rows a grouping takes, over its groups: each
+/// column it reads — its correlated subqueries' too — the group key that
+/// is that column.
+fn regrouped(g: &Grouping, x: &Expr) -> Result<Expr> {
+    let missing = std::cell::Cell::new(None);
+    let y = x.map_columns(&|c| group_key(g, c, &missing));
+    match missing.get() {
+        None => Ok(y),
+        Some(c) => Err(not_grouped(g, c)),
+    }
+}
+
+/// A correlated subquery's plan, bound over the rows a grouping takes,
+/// reading its groups instead ([`regrouped`]).
+fn regrouped_plan(g: &Grouping, plan: &Plan) -> Result<Plan> {
+    let missing = std::cell::Cell::new(None);
+    let mut plan = plan.clone();
+    plan.remap_level(1, &|c| group_key(g, c, &missing));
+    match missing.get() {
+        None => Ok(plan),
+        Some(c) => Err(not_grouped(g, c)),
+    }
+}
+
+fn group_key(g: &Grouping, c: usize, missing: &std::cell::Cell<Option<usize>>) -> Expr {
+    match g.group.iter().position(|k| *k == Expr::Column(c)) {
+        Some(gi) => Expr::Column(gi),
+        None => {
+            missing.set(Some(c));
+            Expr::Column(c)
+        }
+    }
+}
+
+fn not_grouped(g: &Grouping, c: usize) -> Error {
+    Error::grouping(format!(
+        "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+        g.from.cols[c].name
+    ))
+}
+
 fn contains_agg(r: &Registry, e: &ast::Expr) -> bool {
     any_node(
         e,
@@ -2667,10 +2708,7 @@ impl<'a> Binder<'a> {
     fn grouped_column(&mut self, g: &mut Grouping, i: usize) -> Result<Expr> {
         match g.group.iter().position(|x| *x == Expr::Column(i)) {
             Some(gi) => Ok(Expr::Column(gi)),
-            None => Err(Error::grouping(format!(
-                "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
-                g.from.cols[i].name
-            ))),
+            None => Err(not_grouped(g, i)),
         }
     }
 
@@ -2945,6 +2983,10 @@ impl<'a> Binder<'a> {
             if let Some(gi) = g.group.iter().position(|y| *y == x) {
                 return Ok((Expr::Column(gi), g.group_types[gi]));
             }
+            if x.has_subquery() {
+                // Its correlated subqueries read the group's row.
+                return regrouped(g, &x).map(|x| (x, t));
+            }
             let cols = x.columns();
             if cols.is_empty() {
                 return Ok((x, t)); // constants, parameters, outer references
@@ -2952,6 +2994,39 @@ impl<'a> Binder<'a> {
             if let A::Column { .. } = e {
                 return self.grouped_column(g, cols[0]).map(|x| (x, t));
             }
+        }
+        // `x IN (query)` over groups: `x` a group's key or aggregate, the
+        // query bound as everywhere else (`expr_with` would hand the whole
+        // of it back here, never its parts).
+        if let A::InSubquery {
+            expr,
+            query,
+            negated,
+        } = e
+        {
+            let from = g.from.clone();
+            if let A::Row(fields) = &**expr {
+                let (_, s, _) = self.subquery(query, &from)?;
+                if s.cols.len() != fields.len() {
+                    return Err(Error::syntax(if s.cols.len() > fields.len() {
+                        "subquery has too many columns"
+                    } else {
+                        "subquery has too few columns"
+                    }));
+                }
+                let x = crate::rows::in_subquery(fields, query, *negated);
+                return self.grouped_expr(&x, g);
+            }
+            // The operand holds an aggregate (else bound above).
+            let x = self.grouped_expr(expr, g)?;
+            let (mut x, t) = self.in_subquery(x, query, *negated, &from)?;
+            if let Expr::Subquery(s) = &mut x
+                && s.correlated
+            {
+                let p = regrouped_plan(g, &s.plan)?;
+                s.plan = p;
+            }
+            return Ok((x, t));
         }
         // Rebuild from grouped parts.
         let mut sub = |p: &ast::Expr, me: &mut Self| me.grouped_expr(p, g);
@@ -3621,24 +3696,36 @@ impl<'a> Binder<'a> {
                     let x = crate::rows::in_subquery(fields, query, *negated);
                     return Ok(Some(self.expr(&x, scope)?));
                 }
-                let (x, xt) = self.expr(expr, scope)?;
-                let (plan, s, correlated) = self.subquery(query, scope)?;
-                if s.cols.len() != 1 {
-                    return Err(Error::syntax("subquery has too many columns"));
-                }
-                comparable(xt, s.cols[0].ty)?;
-                require(xt.or(s.cols[0].ty), &[Need::Equality], "IN")?;
-                (
-                    Expr::Subquery(Box::new(SubPlan::new(
-                        SubKind::In(Box::new(x), *negated),
-                        plan,
-                        correlated,
-                    ))),
-                    Some(DataType::Bool),
-                )
+                let x = self.expr(expr, scope)?;
+                self.in_subquery(x, query, *negated, scope)?
             }
             _ => return Ok(None),
         }))
+    }
+
+    /// `x IN (query)`, its operand `x` bound already: over the rows of a
+    /// query, or over its groups (where `x` is a group's key or aggregate).
+    fn in_subquery(
+        &mut self,
+        (x, xt): Typed,
+        query: &ast::Query,
+        negated: bool,
+        scope: &Scope,
+    ) -> Result<Typed> {
+        let (plan, s, correlated) = self.subquery(query, scope)?;
+        if s.cols.len() != 1 {
+            return Err(Error::syntax("subquery has too many columns"));
+        }
+        comparable(xt, s.cols[0].ty)?;
+        require(xt.or(s.cols[0].ty), &[Need::Equality], "IN")?;
+        Ok((
+            Expr::Subquery(Box::new(SubPlan::new(
+                SubKind::In(Box::new(x), negated),
+                plan,
+                correlated,
+            ))),
+            Some(DataType::Bool),
+        ))
     }
 
     /// The structural part of binding: children through `sub`.
@@ -4313,6 +4400,11 @@ impl<'a> Binder<'a> {
                     })?;
                 return self.call(f, vec![l, r]);
             }
+        }
+        // `x ^ y` of numbers: power(x, y), PostgreSQL's operator (a module
+        // may define `^` for its own types, found above).
+        if op == "^" && [lt, rt].iter().all(|t| t.is_none_or(DataType::is_number)) {
+            return self.call(crate::builtin::func(crate::expr::Func::Power), vec![l, r]);
         }
         Err(Error::undefined_function(format!(
             "operator does not exist: {} {op} {}",

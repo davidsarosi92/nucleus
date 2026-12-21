@@ -33,6 +33,7 @@ nucleus's programs and libraries travel with them: every package carries
 | Apache Parquet test files (test data), and what pyarrow reads from them | `modules/files/tests/data/parquet-testing/` (`*.parquet`, `*.csv`, `*.bin`), `modules/files/tests/data/expected/parquet-testing/` | apache/parquet-testing at dd09f35, `data/`, unchanged | Apache-2.0 (below) |
 | Gradle wrapper | `drivers/android/gradlew`, `drivers/android/gradlew.bat`, `drivers/android/gradle/wrapper/gradle-wrapper.jar` | Gradle, <https://gradle.org> | Apache-2.0 (below) |
 | English stop words (33 words) | `crates/sql/src/text/mod.rs` (`LUCENE_ENGLISH`) | Apache Lucene, `EnglishAnalyzer.ENGLISH_STOP_WORDS_SET` | Apache-2.0 (below) |
+| The time zone database (generated data) | `crates/sql/src/tz/tzdata.bin` (by `scripts/gen-tzdata.py` from a compiled zoneinfo directory) | IANA's tz database 2026f, <https://www.iana.org/time-zones> | Public domain (below; `LicenseRef-Public-Domain-tz`) |
 | `erf` approximation's coefficients | `crates/kernels/src/neural.rs` (`erf`) | Eigen, <https://eigen.tuxfamily.org> (also XLA's) | MPL-2.0, <https://mozilla.org/MPL/2.0/> (the coefficients only; the code is nucleus's) |
 | `expf` polynomial and constants | `crates/kernels/src/neural.rs` (`exp`) | Cephes Math Library, <https://netlib.org/cephes/>; Stephen L. Moshier | Cephes' terms, below (`LicenseRef-Cephes`; the constants only; the code is nucleus's) |
 
@@ -313,6 +314,16 @@ What you see here may be used freely but it comes with no support or
 guarantee.
 
    Stephen L. Moshier
+```
+
+## The time zone database (tz)
+
+In the public domain, as its `LICENSE` file states
+(also `LICENSES/LicenseRef-Public-Domain-tz.txt`):
+
+```
+Unless specified below, all files in the tz code and data (including
+this LICENSE file) are in the public domain.
 ```
 
 ## Mozilla Public License 2.0 (Eigen)

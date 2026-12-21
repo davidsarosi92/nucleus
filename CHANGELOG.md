@@ -10,6 +10,45 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-21 (preview)
+
+- Time zones: the IANA database compiled in (and POSIX rules); `SET TIME
+  ZONE` (`SET timezone`, `SHOW timezone`), a `timestamptz` written and
+  read in the session's zone, `AT TIME ZONE` / `AT LOCAL` /
+  `timezone()`, `date_trunc(unit, x, zone)`, `timestamptz ± interval`
+  across daylight saving by the local calendar, `extract` and the casts
+  to `date` / `time` / `timestamp` on the local clock, a `timestamptz`
+  compared with a `date` or a `timestamp` as the local time — PostgreSQL's
+  rules throughout.  A PostgreSQL client's startup `TimeZone` is taken.
+  Sessions were in UTC.
+- Mathematical functions: `exp`, `ln`, `log` (and `log(b, x)`), `log10`,
+  `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `pi`,
+  `degrees`, `radians`, and the `^` operator; `chr`, `ascii`; `sha1`,
+  `sha224`, `sha384`, `sha512`.
+- `statement_timestamp()` is each statement's start (it was the
+  transaction's, as `now()`).
+- Forms ORMs write: a parenthesised member of `UNION` / `EXCEPT` /
+  `INTERSECT` with its own `ORDER BY` and `LIMIT`; `OFFSET n ROWS FETCH
+  FIRST n ROWS ONLY`; `LIKE … ESCAPE c` (and `like_escape`); `UPDATE t
+  alias` and `DELETE FROM t alias`; `SELECT … FOR UPDATE | NO KEY UPDATE
+  | SHARE | KEY SHARE [OF t] [NOWAIT]`, the tables read made premises of
+  the commit (nothing waits; a concurrent write fails one of the two
+  with `40001`); `date_trunc` of an interval (and of a time).
+  `date_trunc`'s unknown unit is `22023`, as PostgreSQL's (it was
+  `0A000`).
+- Drivers: the Java driver is a JDBC driver too (`jdbc:nucleus://…`), and
+  there is a Hibernate dialect (`org.nucleusdb:nucleus-hibernate`) and a
+  Django backend (`django-nucleus`, a preview) — Spring Boot, JPA and
+  Django on nucleus.
+- The Java and Android drivers' Maven group and packages are
+  `org.nucleusdb` (`org.nucleusdb:nucleus-client`, `:nucleus-android`),
+  nucleus's own domain, before their first version on Maven Central;
+  `nucleus codegen`'s Java names them so.
+- A grouped query's `x IN (subquery)` (in its select list or `HAVING`)
+  no longer overflows the stack, and a correlated subquery there reads
+  the group's key, not the column at its place before grouping (it
+  panicked, or read another column).
+
 - `nucleus sql` (and `ncsql`, and the other commands that connect): given
   no password and refused the default, it asks for one on a terminal,
   its echo off, and tries again — `docker exec -it … nucleus sql` in a

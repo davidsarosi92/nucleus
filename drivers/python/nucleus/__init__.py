@@ -64,14 +64,43 @@ __all__ = [
     "connect", "open", "Database", "Connection", "Cursor", "Stream", "Batches", "Batch", "ColumnBatch",
     "Result", "Column", "Interval", "Ext", "Json", "SparseVector",
     "Collection", "UpdateResult", "Subscription",
-    "Error", "InterfaceError", "DatabaseError", "DataError",
-    "OperationalError", "IntegrityError", "ProgrammingError",
+    "Warning", "Error", "InterfaceError", "DatabaseError", "DataError",
+    "OperationalError", "IntegrityError", "InternalError", "ProgrammingError",
     "NotSupportedError", "DEFAULT_PORT", "DEFAULT_FETCH",
+    "Binary", "Date", "Time", "Timestamp", "DateFromTicks", "TimeFromTicks", "TimestampFromTicks",
 ]
 
 apilevel = "2.0"
 threadsafety = 1
 paramstyle = "numeric"  # $1, $2, ...
+
+# DB-API 2.0's type constructors: the Python values the driver binds.
+Binary = bytes
+
+
+def Date(year, month, day):
+    return _dt.date(year, month, day)
+
+
+def Time(hour, minute, second):
+    return _dt.time(hour, minute, second)
+
+
+def Timestamp(year, month, day, hour, minute, second):
+    return _dt.datetime(year, month, day, hour, minute, second)
+
+
+def DateFromTicks(ticks):
+    return _dt.date.fromtimestamp(ticks)
+
+
+def TimeFromTicks(ticks):
+    return _dt.datetime.fromtimestamp(ticks).time()
+
+
+def TimestampFromTicks(ticks):
+    return _dt.datetime.fromtimestamp(ticks)
+
 
 # 2: registered types (uuid, modules' types) arrive in their binary form;
 # 3: smallint, integer, real, bytea, time, inet and cidr in theirs;
@@ -115,6 +144,11 @@ def _is_rollback(sql):
     return m is not None and m.group(1).lower() in ("rollback", "abort")
 
 
+class Warning(Exception):  # noqa: A001 — DB-API 2.0's name
+    """DB-API 2.0's warning class; nucleus raises none (a notice is not an
+    exception)."""
+
+
 class Error(Exception):
     """A nucleus error; ``code`` is the SQLSTATE (or None), ``hint`` what
     to do about it (or None): the name meant, the cast that would work."""
@@ -147,6 +181,11 @@ class IntegrityError(DatabaseError):
     """A constraint: class 23."""
 
 
+class InternalError(DatabaseError):
+    """The transaction's state or the engine's own: classes 25 (a statement
+    in a failed or the wrong kind of block), 2D, XX."""
+
+
 class ProgrammingError(DatabaseError):
     """Syntax, names, types: class 42."""
 
@@ -163,6 +202,7 @@ def _server_error(r):
         "22": DataError, "23": IntegrityError, "42": ProgrammingError,
         "0A": NotSupportedError, "08": OperationalError,
         "28": OperationalError, "40": OperationalError, "57": OperationalError,
+        "25": InternalError, "2D": InternalError, "XX": InternalError,
     }.get(code[:2], DatabaseError)
     return cls(message, code, hint)
 
@@ -449,9 +489,11 @@ def _encode_ext(out, name, data):
 
 
 class _Reader:
-    def __init__(self, b):
+    def __init__(self, b, json_text=False):
         self.b = b
         self.at = 0
+        # json as its text, not decoded (Connection.json_as_text).
+        self.json_text = json_text
 
     def take(self, n):
         if self.at + n > len(self.b):
@@ -529,7 +571,7 @@ class _Reader:
             if name == "vector":
                 return _vector_of(data)
             if name == "json":
-                return _json.loads(data)
+                return data.decode("utf-8") if self.json_text else _json.loads(data)
             if name == "sparsevec" and n >= 8:
                 sv = _sparse_of(data)
                 if sv is not None:
@@ -625,6 +667,10 @@ class _Scram:
 class Connection:
     """A connection to a nucleus server, or to a database in this process
     (see ``connect``)."""
+
+    # True: a json value comes as its text, for a caller that decodes it
+    # itself — Django's JSONField, with its own decoder (django-nucleus).
+    json_as_text = False
 
     def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, user="nucleus",
                  password="nucleus", database="nucleus", timeout=10.0,
@@ -978,7 +1024,7 @@ class Connection:
         columns, rows = None, []
         while True:
             kind, payload = self._read()
-            r = _Reader(payload)
+            r = _Reader(payload, self.json_as_text)
             if kind == b"C":
                 columns = _columns(r)
                 rows = []
@@ -1830,7 +1876,7 @@ class Stream:
         return self
 
     def __next__(self):
-        r = _Reader(self._next_body())
+        r = _Reader(self._next_body(), self._conn.json_as_text)
         return _row(r, self.columns)
 
     def _next_body(self):

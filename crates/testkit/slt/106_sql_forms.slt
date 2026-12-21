@@ -1,0 +1,121 @@
+# SQL forms ORMs write (0.4.0), as PostgreSQL's: FETCH FIRST, LIKE …
+# ESCAPE, an alias of UPDATE's and DELETE's table, SELECT … FOR UPDATE.
+
+statement ok
+CREATE TABLE f106 (id int PRIMARY KEY, title text, n int)
+
+statement ok
+INSERT INTO f106 VALUES (1, 'a%b', 10), (2, 'a_b', 20), (3, 'axb', 30), (4, 'a!b', 40), (5, 'a\b', 50)
+
+# OFFSET n ROWS FETCH { FIRST | NEXT } [n] { ROW | ROWS } ONLY
+query I
+SELECT id FROM f106 ORDER BY id OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY
+----
+2
+3
+
+query I
+SELECT id FROM f106 ORDER BY id FETCH NEXT ROW ONLY
+----
+1
+
+query I
+SELECT id FROM f106 ORDER BY id DESC FETCH FIRST 2 ROW ONLY OFFSET 1 ROW
+----
+4
+3
+
+query I
+SELECT count(*) FROM (SELECT id FROM f106 ORDER BY id FETCH FIRST 0 ROWS ONLY) s
+----
+0
+
+# LIKE … ESCAPE: the escape character, or none
+query I
+SELECT id FROM f106 WHERE title LIKE 'a!%b' ESCAPE '!' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM f106 WHERE title LIKE 'a#_b' ESCAPE '#' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM f106 WHERE title LIKE 'a!!b' ESCAPE '!' ORDER BY id
+----
+4
+
+query I
+SELECT id FROM f106 WHERE title LIKE 'a\b' ESCAPE '' ORDER BY id
+----
+5
+
+query I
+SELECT id FROM f106 WHERE title NOT LIKE 'a_b' ESCAPE '' ORDER BY id
+----
+
+query I
+SELECT id FROM f106 WHERE title ILIKE 'A!%B' ESCAPE '!' ORDER BY id
+----
+1
+
+statement error 22025
+SELECT 'ab' LIKE 'a!' ESCAPE '!'
+
+statement error 22025
+SELECT 'ab' LIKE 'ab' ESCAPE 'xy'
+
+# UPDATE t [AS] alias, DELETE FROM t [AS] alias
+query I
+UPDATE f106 b SET n = b.n * 2 WHERE b.id = 1 RETURNING b.n
+----
+20
+
+query I
+UPDATE f106 AS b SET n = 0 WHERE b.title = 'axb' RETURNING id
+----
+3
+
+query I
+DELETE FROM f106 x WHERE x.id = 5 RETURNING x.id
+----
+5
+
+statement error 42P01
+UPDATE f106 b SET n = f106.n
+
+# SELECT … FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF t] [NOWAIT]
+query II
+SELECT id, n FROM f106 WHERE id = 1 FOR UPDATE
+----
+1 20
+
+query I
+SELECT b.id FROM f106 b WHERE b.id < 3 ORDER BY b.id FOR NO KEY UPDATE OF b NOWAIT
+----
+1
+2
+
+query I
+SELECT id FROM f106 ORDER BY id LIMIT 1 FOR SHARE
+----
+1
+
+query I
+SELECT a.id FROM f106 a JOIN f106 c ON c.id = a.id WHERE a.id = 2 FOR KEY SHARE OF a FOR UPDATE OF c
+----
+2
+
+# A lock is for a write to come: not in a read-only transaction
+statement ok
+BEGIN READ ONLY
+
+statement error 25006
+SELECT id FROM f106 FOR UPDATE
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE f106

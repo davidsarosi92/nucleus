@@ -78,6 +78,9 @@ pub use crate::stats::Sample;
 pub use crate::storage::{BatchSource, NewRow, RowIter, Scan as StorageScan, TableStorage};
 pub use crate::text::{Analyzer, Token};
 pub use crate::types::{DataType, Row, Value};
+/// A time zone, and a closure run with values written and cast in one
+/// (what a protocol module does outside a statement).
+pub use crate::tz::{Tz as TimeZone, with_zone};
 /// The vectorized executor's columns, as batch capabilities see them.
 pub use crate::vector::{Batch, Mantissas, Sel, TimeKind, Vector, VectorBuilder};
 /// HMAC-SHA-256 (`nucleus-crypto`'s), for a module to sign a request.

@@ -3,8 +3,8 @@
 
 // The Java nucleus codegen makes (scripts/driver-tests.sh codegen): it
 // compiles (-Xlint:all -Werror) and its records take the rows.
-import io.github.davidsarosi92.nucleus.Config;
-import io.github.davidsarosi92.nucleus.NucleusClient;
+import org.nucleusdb.Config;
+import org.nucleusdb.NucleusClient;
 import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.List;

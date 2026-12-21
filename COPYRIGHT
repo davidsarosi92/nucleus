@@ -86,6 +86,11 @@ drivers/android/gradlew, gradlew.bat and gradle/wrapper/gradle-wrapper.jar:
 the Gradle wrapper (https://gradle.org).  Copyright (c) 2015-2021 the
 original authors.  Apache License 2.0.
 
+crates/sql/src/tz/tzdata.bin: the time zone database's data
+(https://www.iana.org/time-zones, release 2026f), compiled into
+nucleus's own format by scripts/gen-tzdata.py.  In the public domain
+(LICENSES/LicenseRef-Public-Domain-tz.txt).
+
 Smaller pieces, marked in their files (SPDX-SnippetBegin … SnippetEnd):
 Apache Lucene's 33 English stop words (crates/sql/src/text/mod.rs;
 Copyright The Apache Software Foundation; Apache License 2.0); in

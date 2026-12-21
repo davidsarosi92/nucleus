@@ -162,3 +162,57 @@ query T
 SELECT array_agg(DISTINCT name ORDER BY name) FROM regions
 ----
 {north,south,west}
+
+# `x IN (query)` over groups, x a group's key or aggregate (it recursed
+# without end before, the stack overflowing).
+query TB
+SELECT region, region IN (SELECT name FROM regions) FROM sales GROUP BY region ORDER BY region
+----
+east false
+north true
+south true
+
+query TB
+SELECT region, count(*) IN (SELECT 2) FROM sales GROUP BY region ORDER BY region
+----
+east false
+north true
+south true
+
+query T
+SELECT region FROM sales GROUP BY region HAVING count(*) > 5 OR region IN (SELECT name FROM regions WHERE name <> 'south') ORDER BY region
+----
+north
+
+query TB
+SELECT region, (region, 1) IN (SELECT name, 1 FROM regions) FROM sales GROUP BY region ORDER BY region
+----
+east false
+north true
+south true
+
+# Correlated subqueries over groups read the group's key (the column at
+# its place before grouping was read before).
+query TB
+SELECT region, EXISTS (SELECT 1 FROM regions WHERE name = s.region) FROM sales s GROUP BY region ORDER BY region
+----
+east false
+north true
+south true
+
+query TI
+SELECT region, (SELECT budget FROM regions WHERE name = s.region) FROM sales s GROUP BY region ORDER BY region
+----
+east NULL
+north 100
+south 50
+
+query TB
+SELECT region, count(*) IN (SELECT 2 FROM regions WHERE name = s.region) FROM sales s GROUP BY region ORDER BY region
+----
+east false
+north true
+south true
+
+statement error must appear in the GROUP BY clause
+SELECT region, EXISTS (SELECT 1 FROM regions WHERE name = s.product) FROM sales s GROUP BY region

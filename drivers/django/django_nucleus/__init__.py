@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: MIT
+
+"""django-nucleus: nucleus as a Django database — ``ENGINE: "django_nucleus"``."""
+
+__version__ = "0.1.0"

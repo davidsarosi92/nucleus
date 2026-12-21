@@ -1,0 +1,115 @@
+# Mathematical functions, ^, chr / ascii, the SHA-2 digests, statement
+# timestamps and parenthesised set operations (0.4.0), as PostgreSQL's.
+
+query RRRRR
+SELECT exp(1), ln(10), log(1000), log10(0.01), log(2, 1024)
+----
+2.718 2.303 3.000 -2.000 10.000
+
+query RRRRRR
+SELECT sin(pi() / 2), cos(0), tan(pi() / 4), cot(pi() / 4), atan2(1, 1), asin(1)
+----
+1.000 1.000 1.000 1.000 0.785 1.571
+
+query RRRR
+SELECT acos(0), atan(1), degrees(pi()), radians(180)
+----
+1.571 0.785 180.000 3.142
+
+# ^ binds tighter than * and looser than a sign; it is left-associative
+query RRRR
+SELECT 2 ^ 3 ^ 2, -2 ^ 2, 2 * 3 ^ 2, 2.5 ^ 2
+----
+64.000 4.000 18.000 6.250
+
+statement error 2201E
+SELECT ln(0)
+
+statement error 2201E
+SELECT log10(-1)
+
+statement error 22003
+SELECT asin(2)
+
+statement error 22003
+SELECT exp(1000)
+
+query TTII
+SELECT chr(65), chr(337), ascii('ő'), ascii('')
+----
+A ő 337 0
+
+statement error 54000
+SELECT chr(0)
+
+# nucleus-only: PostgreSQL has sha1 in pgcrypto's digest() only
+query T
+SELECT encode(sha1('abc'), 'hex')
+----
+a9993e364706816aba3e25717850c26c9cd0d89d
+
+query T
+SELECT encode(sha224('abc'), 'hex')
+----
+23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7
+
+query T
+SELECT encode(sha384('abc'), 'hex')
+----
+cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7
+
+query T
+SELECT encode(sha512('abc'), 'hex')
+----
+ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+
+# statement_timestamp(): one value for the whole statement, not before
+# the transaction's
+query BB
+SELECT statement_timestamp() = statement_timestamp(), statement_timestamp() >= now()
+----
+true true
+
+statement ok
+CREATE TABLE s (a int)
+
+statement ok
+INSERT INTO s VALUES (1), (2), (3), (4)
+
+# Parenthesised members of set operations, with their own ORDER BY,
+# LIMIT and WITH
+query I rowsort
+(SELECT a FROM s WHERE a < 3) UNION (SELECT a FROM s WHERE a > 3)
+----
+1
+2
+4
+
+query I
+(SELECT a FROM s ORDER BY a DESC LIMIT 1) UNION ALL (SELECT a FROM s ORDER BY a LIMIT 1) ORDER BY 1
+----
+1
+4
+
+query I rowsort
+SELECT a FROM ((SELECT a FROM s) EXCEPT (SELECT a FROM s WHERE a = 2)) t
+----
+1
+3
+4
+
+query I rowsort
+SELECT a FROM s WHERE a IN ((SELECT 1) UNION (SELECT 4))
+----
+1
+4
+
+query I
+(WITH w AS (SELECT max(a) AS m FROM s) SELECT m FROM w) INTERSECT (SELECT a FROM s)
+----
+4
+
+query I
+SELECT ((SELECT 1) + 1)
+----
+2

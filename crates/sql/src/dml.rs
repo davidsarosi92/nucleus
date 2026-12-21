@@ -1656,14 +1656,6 @@ fn duplicate(name: &str) -> Error {
     ))
 }
 
-fn returning(
-    binder: &mut Binder,
-    items: &[SelectItem],
-    table: &Table,
-) -> Result<Option<(Vec<Expr>, Vec<(String, Option<DataType>)>)>> {
-    returning_as(binder, items, table, None)
-}
-
 fn returning_as(
     binder: &mut Binder,
     items: &[SelectItem],
@@ -2344,12 +2336,13 @@ fn arbiters(binder: &mut Binder, t: &Table, target: &ast::ConflictTarget) -> Res
 pub fn bind_filter(
     binder: &mut Binder,
     table: &Table,
+    alias: Option<&str>,
     filter: Option<&ast::Expr>,
 ) -> Result<(Access, Option<Expr>)> {
     let Some(f) = filter else {
         return Ok((Access::Full, None));
     };
-    let pred = binder.condition(f, &table_scope(table))?;
+    let pred = binder.condition(f, &table_scope_as(table, alias))?;
     let mut parts = Vec::new();
     conjuncts(pred, &mut parts);
     let stats = crate::stats::Stats::new(binder.txn());
@@ -2365,6 +2358,7 @@ pub fn update(
     txn: &mut dyn KvTxn,
     reg: &Registry,
     table: &str,
+    alias: Option<&str>,
     assignments: &[(String, ast::Expr)],
     filter: Option<&ast::Expr>,
     returning_items: &[SelectItem],
@@ -2384,7 +2378,7 @@ pub fn update(
         let ro: &dyn KvTxn = &*txn;
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
-        let scope = table_scope(&t);
+        let scope = table_scope_as(&t, alias);
         let mut sets = Vec::new();
         for (col, e) in assignments {
             let c = t.column(col).ok_or_else(|| {
@@ -2408,8 +2402,8 @@ pub fn update(
             let e = assigned(&t, c, e)?;
             sets.push((c, binder.expr(&e, &scope)?.0));
         }
-        let (access, pred) = bind_filter(&mut binder, &t, filter)?;
-        let ret = returning(&mut binder, returning_items, &t)?;
+        let (access, pred) = bind_filter(&mut binder, &t, alias, filter)?;
+        let ret = returning_as(&mut binder, returning_items, &t, alias)?;
         let using = row_policy(&binder, &t, crate::policies::Command::Update)?;
         let check = new_row_check(&binder, &t, crate::policies::Command::Update)?;
         let writer = Writer::new(ro, reg, t.clone())?;
@@ -2888,10 +2882,12 @@ pub fn delete_rows(
 }
 
 /// `DELETE`.
+#[allow(clippy::too_many_arguments)]
 pub fn delete(
     txn: &mut dyn KvTxn,
     reg: &Registry,
     table: &str,
+    alias: Option<&str>,
     filter: Option<&ast::Expr>,
     returning_items: &[SelectItem],
     params: &[Value],
@@ -2907,8 +2903,8 @@ pub fn delete(
         if let Some(c) = binder.checker() {
             c.require(ro, Kind::Table, &t.name, DELETE, None)?;
         }
-        let (access, pred) = bind_filter(&mut binder, &t, filter)?;
-        let ret = returning(&mut binder, returning_items, &t)?;
+        let (access, pred) = bind_filter(&mut binder, &t, alias, filter)?;
+        let ret = returning_as(&mut binder, returning_items, &t, alias)?;
         let using = row_policy(&binder, &t, crate::policies::Command::Delete)?;
         let mut ctx = Ctx::new(ro, reg, params);
         // Only the rows' keys wanted: found so.
@@ -3501,7 +3497,7 @@ pub fn explain_scan(
 ) -> Result<Plan> {
     let t = catalog::table(txn, table)?;
     let mut binder = Binder::new(txn, reg).checked();
-    let (access, filter) = bind_filter(&mut binder, &t, filter)?;
+    let (access, filter) = bind_filter(&mut binder, &t, None, filter)?;
     Ok(Plan::Scan {
         table: t,
         access,

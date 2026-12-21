@@ -1,5 +1,9 @@
 # The Java driver
 
+> **Changed in 0.4.0.** The package and the Maven group are
+> `org.nucleusdb` (`org.nucleusdb:nucleus-client`); they were
+> `io.github.davidsarosi92.nucleus` and `io.github.davidsarosi92`.
+
 Plain Java 17+, no dependencies (`pom.xml` for Maven users; the classes
 also compile with `javac` alone).
 
@@ -163,6 +167,67 @@ refused with `08007` — a `ROLLBACK` passes — and the one after runs on
 the new primary.  What the session set (`SET`, prepared statements) does
 not come along; the commit token does (nucleus DOCS.md §9 "Clients of a
 cluster").
+
+## JDBC
+
+> **New in 0.4.0.** The driver is a JDBC 4.2 driver too:
+> `org.nucleusdb.jdbc.NucleusDriver`, URLs `jdbc:nucleus://…`.
+
+The same jar, still without dependencies; `DriverManager` finds it by
+itself (`META-INF/services/java.sql.Driver`), and
+`org.nucleusdb.jdbc.NucleusDataSource` is a `DataSource` for pools.
+
+```java
+try (Connection c = DriverManager.getConnection("jdbc:nucleus://127.0.0.1:20035/nucleus", "nucleus", "nucleus");
+     PreparedStatement ps = c.prepareStatement("SELECT id, name FROM t WHERE id > ?")) {
+    ps.setInt(1, 10);
+    try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) System.out.println(rs.getInt(1) + " " + rs.getString("name"));
+    }
+}
+```
+
+The URL: `jdbc:nucleus://host[:port][,host2[:port]…]/database[?key=value&…]`;
+the keys (or `Properties` of the same names): `user`, `password`, `token`,
+`tls` (or `ssl`), `tlsCa` (or `sslrootcert`), `tlsVerify`, `tlsCert` and
+`tlsKey`, `target` and `loadBalance` (a cluster, as above), `timeout`
+(seconds to connect), `applicationName`, `timeZone` — the session's zone,
+the JVM's by default (`server` keeps the server's).
+
+What it does as pgjdbc does, so that tools written for PostgreSQL's
+driver find their way: `?` parameters (`??` a question mark) and the
+JDBC escapes (`{d '…'}`, `{ts '…'}`, `{fn …}`, `{oj …}`, `{escape …}`);
+auto-commit off begins a transaction at the first statement after a
+commit; savepoints; isolation `READ COMMITTED` / `REPEATABLE READ` /
+`SERIALIZABLE` and read-only; generated keys (`RETURNING`); batches sent
+in one round trip; a `java.sql.Timestamp` parameter sent with its offset
+(a `timestamptz` takes the instant, a `timestamp` the wall clock); a fetch
+size streaming a result with auto-commit off; `setQueryTimeout`
+(`statement_timeout`).  SQLSTATEs map to `SQLException` subclasses
+(`23xxx` integrity, `40001` and `40P01` `SQLTransactionRollbackException`
+— run the transaction again —, `42xxx` syntax, `08xxx` connection).
+`DatabaseMetaData` reads `nc_catalog` (tables, columns, keys, indexes,
+types).  `connection.unwrap(NucleusClient.class)` gives the driver's own
+client — documents, streams, queues, live queries, sync.  Not in the
+Android library (Android's `java.sql` lacks parts of it).
+
+### Spring Boot, Hibernate, JPA
+
+[`org.nucleusdb:nucleus-hibernate`](../hibernate) is Hibernate's dialect
+for nucleus; with it Hibernate ORM, JPA and Spring Data JPA work on
+nucleus (Spring Boot 3.5 and 4).  Spring Boot needs the driver's class
+named, as it does not know the URL:
+
+```properties
+spring.datasource.url=jdbc:nucleus://127.0.0.1:20035/nucleus
+spring.datasource.driver-class-name=org.nucleusdb.jdbc.NucleusDriver
+spring.datasource.username=nucleus
+spring.datasource.password=nucleus
+```
+
+Plain JDBC tools (Spring's `JdbcTemplate`, jOOQ in its PostgreSQL
+dialect, Flyway's plain SQL migrations, HikariCP) take the driver as any
+other.
 
 ## Licence
 

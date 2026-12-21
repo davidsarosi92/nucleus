@@ -57,7 +57,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import compat  # noqa: E402
 
-GROUP = "io.github.davidsarosi92"
+GROUP = "org.nucleusdb"
 # The crates published (MIT: the client and what it needs), in order.
 CRATES = ["nucleus-crypto", "nucleus-wire", "nucleus-client"]
 # The engines a wheel is made of (scripts/dart-engines.sh's names).
@@ -85,6 +85,7 @@ def versions():
         ("npm", "nucleus-db", driver_version("js")),
         ("pypi", "nucleus-db", driver_version("python")),
         ("maven", f"{GROUP}:nucleus-client", driver_version("java")),
+        ("maven", f"{GROUP}:nucleus-hibernate", driver_version("hibernate")),
         ("maven", f"{GROUP}:nucleus-android", driver_version("android")),
         ("pub", "nucleus_db", driver_version("dart")),
         ("swift", "nucleus-swift", driver_version("swift")),
@@ -309,6 +310,9 @@ def android_files(aar, out):
     with zipfile.ZipFile(base + "-sources.jar", "w", zipfile.ZIP_DEFLATED) as z:
         for r in roots:
             for d, _, names in sorted(os.walk(r)):
+                # The JDBC driver is not in the Android library (no java.sql there).
+                if os.sep + os.path.join("org", "nucleusdb", "jdbc") in d:
+                    continue
                 for n in sorted(names):
                     full = os.path.join(d, n)
                     z.write(full, os.path.relpath(full, r))

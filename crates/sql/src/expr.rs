@@ -206,8 +206,49 @@ pub enum Func {
     Mod,
     /// `now()`, `current_timestamp`: the transaction's start.
     Now,
+    /// `statement_timestamp()`: the statement's start.
+    StatementTimestamp,
     /// `clock_timestamp()`: the clock.
     ClockTimestamp,
+    /// `exp(x)`.
+    Exp,
+    /// `ln(x)`.
+    Ln,
+    /// `log(x)` (base 10), `log(b, x)`.
+    Log,
+    /// `log10(x)`.
+    Log10,
+    /// `sin(x)`, of radians.
+    Sin,
+    /// `cos(x)`.
+    Cos,
+    /// `tan(x)`.
+    Tan,
+    /// `cot(x)`.
+    Cot,
+    /// `asin(x)`, in radians.
+    Asin,
+    /// `acos(x)`.
+    Acos,
+    /// `atan(x)`.
+    Atan,
+    /// `atan2(y, x)`.
+    Atan2,
+    /// `pi()`.
+    Pi,
+    /// `degrees(radians)`.
+    Degrees,
+    /// `radians(degrees)`.
+    Radians,
+    /// `timezone(zone, x)`, `x AT TIME ZONE zone`.
+    Timezone,
+    /// `chr(code)`: the character of a code point.
+    Chr,
+    /// `ascii(text)`: its first character's code point.
+    Ascii,
+    /// `like_escape(pattern, escape)`, `LIKE … ESCAPE`: the pattern with
+    /// `\` its escape.
+    LikeEscape,
     /// `current_date`.
     CurrentDate,
     /// `localtimestamp`.
@@ -302,6 +343,26 @@ impl Func {
             Func::Mod => "mod",
             Func::Now => "now",
             Func::ClockTimestamp => "clock_timestamp",
+            Func::StatementTimestamp => "statement_timestamp",
+            Func::Exp => "exp",
+            Func::Ln => "ln",
+            Func::Log => "log",
+            Func::Log10 => "log10",
+            Func::Sin => "sin",
+            Func::Cos => "cos",
+            Func::Tan => "tan",
+            Func::Cot => "cot",
+            Func::Asin => "asin",
+            Func::Acos => "acos",
+            Func::Atan => "atan",
+            Func::Atan2 => "atan2",
+            Func::Pi => "pi",
+            Func::Degrees => "degrees",
+            Func::Radians => "radians",
+            Func::Chr => "chr",
+            Func::Timezone => "timezone",
+            Func::Ascii => "ascii",
+            Func::LikeEscape => "like_escape",
             Func::CurrentDate => "current_date",
             Func::LocalTimestamp => "localtimestamp",
             Func::LocalTime => "localtime",
@@ -1349,10 +1410,10 @@ fn datetime_arith(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
             if t.as_timestamp().is_some() =>
         {
             let i = if op == Sub { i.checked_neg()? } else { i };
-            let ts = dt::ts_add(t.as_timestamp().expect("checked"), i)?;
+            let at = t.as_timestamp().expect("checked");
             match t {
-                Value::TimestampTz(_) => Value::TimestampTz(ts),
-                _ => Value::Timestamp(ts),
+                Value::TimestampTz(_) => Value::TimestampTz(dt::tstz_add(at, i)?),
+                _ => Value::Timestamp(dt::ts_add(at, i)?),
             }
         }
         (Sub, x, y) if x.as_timestamp().is_some() && y.as_timestamp().is_some() => {
@@ -1413,6 +1474,44 @@ pub(crate) fn check_float(
     Ok(())
 }
 
+/// A zone argument (`AT TIME ZONE`'s, `date_trunc`'s third): a zone's
+/// name, an abbreviation or a POSIX string; or an interval (east).
+fn zone_arg(v: &Value) -> Result<crate::tz::Tz> {
+    match v {
+        Value::Text(s) => crate::tz::named(s)
+            .ok_or_else(|| Error::invalid_parameter(format!("time zone \"{s}\" not recognized"))),
+        Value::Interval(i) => {
+            if i.months != 0 || i.days != 0 {
+                return Err(Error::invalid_parameter(format!(
+                    "interval time zone \"{}\" must not include months or days",
+                    i
+                )));
+            }
+            Ok(crate::tz::Tz::Fixed((i.micros / 1_000_000) as i32))
+        }
+        v => Err(Error::undefined_function(format!(
+            "function timezone({}, …) does not exist",
+            type_name(v)
+        ))),
+    }
+}
+
+/// The natural logarithm (or base 10's) of `x`, PostgreSQL's errors for
+/// zero and negatives.
+fn log_of(x: f64, ten: bool) -> Result<f64> {
+    if x == 0.0 {
+        return Err(Error::invalid_argument_for_log(
+            "cannot take logarithm of zero",
+        ));
+    }
+    if x < 0.0 {
+        return Err(Error::invalid_argument_for_log(
+            "cannot take logarithm of a negative number",
+        ));
+    }
+    Ok(if ten { x.log10() } else { x.ln() })
+}
+
 fn as_f64(v: &Value) -> f64 {
     match v {
         Value::Int(i) => *i as f64,
@@ -1457,6 +1556,46 @@ pub fn with_regex<T>(
         }
         Ok(f(&cache[&key]))
     })
+}
+
+/// A `LIKE` pattern whose escape is `escape` (one character, or none: the
+/// empty string) as one whose escape is `\\`, as PostgreSQL's
+/// `like_escape`.
+pub fn like_escape(pattern: &str, escape: &str) -> Result<String> {
+    let mut e = escape.chars();
+    let esc = match (e.next(), e.next()) {
+        (None, _) => None,
+        (Some(c), None) => Some(c),
+        _ => {
+            return Err(Error::invalid_escape(
+                "invalid escape string: it must be empty or one character",
+            ));
+        }
+    };
+    if esc == Some('\\') {
+        return Ok(pattern.to_string());
+    }
+    let mut out = String::with_capacity(pattern.len() + 4);
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if Some(c) == esc {
+            out.push('\\');
+            match chars.next() {
+                Some(n) => out.push(n),
+                None => {
+                    return Err(Error::invalid_escape(
+                        "LIKE pattern must not end with escape character",
+                    ));
+                }
+            }
+        } else if c == '\\' {
+            // A backslash of the pattern's own is a character.
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 /// SQL `LIKE`: `%` any run, `_` any one character, `\` escapes.
@@ -1583,9 +1722,12 @@ pub(crate) fn func(f: Func, mut args: Vec<Value>) -> Result<Value> {
         }
         Func::Now => return Ok(Value::TimestampTz(dt::now()?)),
         Func::ClockTimestamp => return Ok(Value::TimestampTz(dt::clock()?)),
-        Func::CurrentDate => return Ok(Value::Date(dt::ts_to_date(dt::now()?))),
-        Func::LocalTimestamp => return Ok(Value::Timestamp(dt::now()?)),
-        Func::LocalTime => return Ok(Value::Time(dt::time_of_ts(dt::now()?))),
+        Func::StatementTimestamp => return Ok(Value::TimestampTz(dt::statement()?)),
+        Func::Pi => return Ok(Value::Float(std::f64::consts::PI)),
+        // The session's local date and time.
+        Func::CurrentDate => return Ok(Value::Date(dt::ts_to_date(dt::local(dt::now()?)))),
+        Func::LocalTimestamp => return Ok(Value::Timestamp(dt::local(dt::now()?))),
+        Func::LocalTime => return Ok(Value::Time(dt::time_of_ts(dt::local(dt::now()?)))),
         Func::CurrentUser => return Ok(Value::Text(crate::access::current().user.clone())),
         Func::SessionUser => {
             return Ok(Value::Text(crate::access::current().session_user.clone()));
@@ -1737,6 +1879,77 @@ pub(crate) fn func(f: Func, mut args: Vec<Value>) -> Result<Value> {
             Value::Float(x.sqrt())
         }
         Func::Power => Value::Float(as_f64(&args[0]).powf(as_f64(&args[1]))),
+        Func::Exp => {
+            let y = as_f64(&args[0]).exp();
+            if y.is_infinite() {
+                return Err(Error::out_of_range("value out of range: overflow"));
+            }
+            Value::Float(y)
+        }
+        Func::Ln | Func::Log10 => Value::Float(log_of(as_f64(&args[0]), f == Func::Log10)?),
+        Func::Log => match &args[..] {
+            [x] => Value::Float(log_of(as_f64(x), true)?),
+            [b, x] => {
+                let (b, x) = (log_of(as_f64(b), false)?, log_of(as_f64(x), false)?);
+                if b == 0.0 {
+                    return Err(Error::division_by_zero("division by zero"));
+                }
+                Value::Float(x / b)
+            }
+            _ => return Err(Error::internal("log's arguments")),
+        },
+        Func::Sin => Value::Float(as_f64(&args[0]).sin()),
+        Func::Cos => Value::Float(as_f64(&args[0]).cos()),
+        Func::Tan => Value::Float(as_f64(&args[0]).tan()),
+        Func::Cot => Value::Float(1.0 / as_f64(&args[0]).tan()),
+        Func::Asin | Func::Acos => {
+            let x = as_f64(&args[0]);
+            if !(-1.0..=1.0).contains(&x) {
+                return Err(Error::out_of_range("input is out of range"));
+            }
+            Value::Float(if f == Func::Asin { x.asin() } else { x.acos() })
+        }
+        Func::Atan => Value::Float(as_f64(&args[0]).atan()),
+        Func::Atan2 => Value::Float(as_f64(&args[0]).atan2(as_f64(&args[1]))),
+        Func::Degrees => Value::Float(as_f64(&args[0]).to_degrees()),
+        Func::Radians => Value::Float(as_f64(&args[0]).to_radians()),
+        Func::Chr => {
+            let n = int(&args[0])?;
+            if n == 0 {
+                return Err(Error::program_limit("null character not permitted"));
+            }
+            let c = u32::try_from(n).ok().and_then(char::from_u32);
+            match c {
+                Some(c) => Value::Text(c.to_string()),
+                None => {
+                    return Err(Error::program_limit(if n < 0 {
+                        "character number must be positive".to_string()
+                    } else {
+                        format!("requested character not valid for encoding: {n}")
+                    }));
+                }
+            }
+        }
+        Func::Timezone => {
+            let zone = zone_arg(&args[0])?;
+            match &args[1] {
+                Value::TimestampTz(t) => Value::Timestamp(zone.to_local(*t)),
+                Value::Timestamp(t) => Value::TimestampTz(zone.to_utc(*t)),
+                v => {
+                    return Err(Error::undefined_function(format!(
+                        "function timezone(text, {}) does not exist",
+                        type_name(v)
+                    )));
+                }
+            }
+        }
+        Func::LikeEscape => Value::Text(like_escape(&text(&args[0])?, &text(&args[1])?)?),
+        Func::Ascii => Value::Int(
+            text(&args[0])?
+                .chars()
+                .next()
+                .map_or(0, |c| i64::from(u32::from(c))),
+        ),
         Func::Trunc => {
             let digits = args.get(1).map(int).transpose()?.unwrap_or(0);
             match &args[0] {
@@ -1785,10 +1998,28 @@ pub(crate) fn func(f: Func, mut args: Vec<Value>) -> Result<Value> {
         }
         Func::DateTrunc => {
             let unit = text(&args[0])?;
+            // A timestamptz is cut on its local clock: the session's zone,
+            // or the one named third.
+            let zone = match args.get(2) {
+                Some(z) => zone_arg(z)?,
+                None => crate::tz::session(),
+            };
+            let on_clock = |t: i64| -> Result<i64> {
+                Ok(zone.to_utc(dt::date_trunc(&unit, zone.to_local(t))?))
+            };
             match &args[1] {
                 Value::Timestamp(t) => Value::Timestamp(dt::date_trunc(&unit, *t)?),
-                Value::TimestampTz(t) => Value::TimestampTz(dt::date_trunc(&unit, *t)?),
-                Value::Date(d) => Value::TimestampTz(dt::date_trunc(&unit, dt::date_to_ts(*d))?),
+                Value::TimestampTz(t) => Value::TimestampTz(on_clock(*t)?),
+                Value::Date(d) => Value::TimestampTz(on_clock(dt::from_local(dt::date_to_ts(*d)))?),
+                Value::Interval(i) => Value::Interval(dt::interval_trunc(&unit, *i)?),
+                Value::Time(t) => Value::Interval(dt::interval_trunc(
+                    &unit,
+                    dt::Interval {
+                        months: 0,
+                        days: 0,
+                        micros: *t,
+                    },
+                )?),
                 v => {
                     return Err(Error::undefined_function(format!(
                         "function date_trunc(text, {}) does not exist",
@@ -1815,8 +2046,16 @@ pub(crate) fn func(f: Func, mut args: Vec<Value>) -> Result<Value> {
                     ))
                 })
             };
+            // A timestamptz's fields are its local time's.
+            let ts = |v: &Value| match v {
+                Value::TimestampTz(t) => Ok(dt::local(*t)),
+                v => ts(v),
+            };
             let (a, b) = match args.as_slice() {
-                [b] => (dt::date_to_ts(dt::ts_to_date(dt::now()?)), ts(b)?),
+                [b] => (
+                    dt::date_to_ts(dt::ts_to_date(dt::local(dt::now()?))),
+                    ts(b)?,
+                ),
                 [a, b, ..] => (ts(a)?, ts(b)?),
                 [] => unreachable!("arity checked"),
             };

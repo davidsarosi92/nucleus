@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-21 (preview)
+
+- The Java driver's 0.2.0 inside, its JDBC classes left out (Android's
+  `java.sql` lacks parts of what they need).
+- The package and the Maven group are `org.nucleusdb.android` and
+  `org.nucleusdb` (`org.nucleusdb:nucleus-android`), before the first
+  version on Maven Central; they were `io.github.davidsarosi92.nucleus.android`
+  and `io.github.davidsarosi92`.
+
 ## 0.1.1 — 2026-12-19 (preview)
 
 - The Java driver's 0.1.1 inside; the AAR published on Maven Central as

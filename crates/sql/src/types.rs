@@ -451,6 +451,14 @@ impl Value {
                 }
                 a.len().cmp(&b.len())
             }
+            // A date or timestamp against a timestamptz: its local time in
+            // the session's zone, as an instant.
+            (Value::TimestampTz(a), b @ (Value::Date(_) | Value::Timestamp(_))) => {
+                a.cmp(&datetime::from_local(b.as_timestamp().expect("a date")))
+            }
+            (a @ (Value::Date(_) | Value::Timestamp(_)), Value::TimestampTz(b)) => {
+                datetime::from_local(a.as_timestamp().expect("a date")).cmp(b)
+            }
             (a, b) if a.as_timestamp().is_some() && b.as_timestamp().is_some() => {
                 a.as_timestamp().cmp(&b.as_timestamp())
             }
@@ -602,8 +610,10 @@ impl Value {
             (Value::Text(s), DataType::Cidr) => Value::Cidr(crate::inet::parse_cidr(&s)?),
             (Value::Inet(n), DataType::Cidr) => Value::Cidr(n.network()),
             (Value::Cidr(n), DataType::Inet) => Value::Inet(n),
-            (Value::Timestamp(t) | Value::TimestampTz(t), DataType::Time) => {
-                Value::Time(datetime::time_of_ts(t))
+            (Value::Timestamp(t), DataType::Time) => Value::Time(datetime::time_of_ts(t)),
+            // A timestamptz's local date and time, in the session's zone.
+            (Value::TimestampTz(t), DataType::Time) => {
+                Value::Time(datetime::time_of_ts(datetime::local(t)))
             }
             (Value::Interval(i), DataType::Time) => Value::Time(datetime::time_add(0, i)),
             (Value::Time(t), DataType::Interval) => Value::Interval(Interval {
@@ -618,13 +628,18 @@ impl Value {
                 Value::TimestampTz(datetime::parse_timestamp(&s, true)?)
             }
             (Value::Text(s), DataType::Interval) => Value::Interval(datetime::parse_interval(&s)?),
-            (Value::Timestamp(t) | Value::TimestampTz(t), DataType::Date) => {
-                Value::Date(datetime::ts_to_date(t))
+            (Value::Timestamp(t), DataType::Date) => Value::Date(datetime::ts_to_date(t)),
+            (Value::TimestampTz(t), DataType::Date) => {
+                Value::Date(datetime::ts_to_date(datetime::local(t)))
             }
             (Value::Date(d), DataType::Timestamp) => Value::Timestamp(datetime::date_to_ts(d)),
-            (Value::Date(d), DataType::TimestampTz) => Value::TimestampTz(datetime::date_to_ts(d)),
-            (Value::Timestamp(t), DataType::TimestampTz) => Value::TimestampTz(t),
-            (Value::TimestampTz(t), DataType::Timestamp) => Value::Timestamp(t),
+            (Value::Date(d), DataType::TimestampTz) => {
+                Value::TimestampTz(datetime::from_local(datetime::date_to_ts(d)))
+            }
+            (Value::Timestamp(t), DataType::TimestampTz) => {
+                Value::TimestampTz(datetime::from_local(t))
+            }
+            (Value::TimestampTz(t), DataType::Timestamp) => Value::Timestamp(datetime::local(t)),
             (Value::Int(i), DataType::Float) => Value::Float(i as f64),
             (Value::Float(f), t) if t.is_integer() => {
                 // Rounded half to even, as PostgreSQL's `rint`.

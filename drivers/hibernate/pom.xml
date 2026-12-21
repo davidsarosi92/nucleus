@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.nucleusdb</groupId>
+  <artifactId>nucleus-hibernate</artifactId>
+  <version>0.1.0</version>
+  <name>nucleus Hibernate dialect</name>
+  <description>Hibernate ORM (and JPA, Spring Data JPA) on the nucleus database: its dialect, found by itself</description>
+  <url>https://github.com/davidsarosi92/nucleus</url>
+  <licenses>
+    <license>
+      <name>MIT</name>
+      <url>https://opensource.org/license/mit</url>
+    </license>
+  </licenses>
+  <developers>
+    <developer>
+      <name>Dávid Sárosi</name>
+      <url>https://github.com/davidsarosi92</url>
+    </developer>
+  </developers>
+  <scm>
+    <url>https://github.com/davidsarosi92/nucleus</url>
+    <connection>scm:git:https://github.com/davidsarosi92/nucleus.git</connection>
+  </scm>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <!-- Built against 7.x (Spring Boot 4); it runs on 6.6 too (Spring Boot 3.5). -->
+    <hibernate.version>7.4.18.Final</hibernate.version>
+  </properties>
+  <dependencies>
+    <!-- The application brings its Hibernate. -->
+    <dependency>
+      <groupId>org.hibernate.orm</groupId>
+      <artifactId>hibernate-core</artifactId>
+      <version>${hibernate.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <!-- The tests' JSON mapping (an application brings its own, Spring Boot Jackson). -->
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <version>2.19.2</version>
+      <scope>test</scope>
+    </dependency>
+    <!-- The JDBC driver comes with the dialect. -->
+    <dependency>
+      <groupId>org.nucleusdb</groupId>
+      <artifactId>nucleus-client</artifactId>
+      <version>0.2.0</version>
+    </dependency>
+  </dependencies>
+  <build>
+    <resources>
+      <!-- META-INF/services: the dialect resolver Hibernate finds. -->
+      <resource>
+        <directory>src/main/resources</directory>
+      </resource>
+      <resource>
+        <directory>${project.basedir}</directory>
+        <includes>
+          <include>LICENSE</include>
+        </includes>
+        <targetPath>META-INF</targetPath>
+      </resource>
+    </resources>
+  </build>
+  <profiles>
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <version>3.3.1</version>
+            <executions>
+              <execution>
+                <id>sources</id>
+                <goals><goal>jar-no-fork</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <version>3.11.2</version>
+            <configuration>
+              <doclint>none</doclint>
+              <quiet>true</quiet>
+            </configuration>
+            <executions>
+              <execution>
+                <id>javadoc</id>
+                <goals><goal>jar</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
+</project>

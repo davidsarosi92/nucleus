@@ -159,12 +159,19 @@ pub fn ts_to_date(ts: i64) -> i32 {
 // ------------------------------------------------------------------- now
 
 thread_local! {
-    static NOW: RefCell<Option<(i64, Arc<dyn Kv>)>> = const { RefCell::new(None) };
+    /// The transaction's time, the clock, and the statement's time.
+    static NOW: RefCell<Option<(i64, Arc<dyn Kv>, i64)>> = const { RefCell::new(None) };
 }
 
-/// The statement's time and clock (to run its work on other threads with
-/// them).
+/// The transaction's time and the clock (the database the statement runs
+/// in).
 pub fn current() -> Option<(i64, Arc<dyn Kv>)> {
+    NOW.with(|n| n.borrow().as_ref().map(|(ts, kv, _)| (*ts, kv.clone())))
+}
+
+/// The transaction's time, the clock and the statement's time — to run
+/// the statement's work on other threads with them ([`with_times`]).
+pub fn current_times() -> Option<(i64, Arc<dyn Kv>, i64)> {
     NOW.with(|n| n.borrow().clone())
 }
 
@@ -183,7 +190,14 @@ fn no_clock() -> Error {
 
 /// The current transaction's timestamp (`now()`), fixed by [`with_now`].
 pub fn now() -> Result<i64> {
-    NOW.with(|n| n.borrow().as_ref().map(|(ts, _)| *ts))
+    NOW.with(|n| n.borrow().as_ref().map(|(ts, _, _)| *ts))
+        .ok_or_else(no_clock)
+}
+
+/// The current statement's start (`statement_timestamp()`): read from the
+/// clock when the outermost [`with_now`] began.
+pub fn statement() -> Result<i64> {
+    NOW.with(|n| n.borrow().as_ref().map(|(_, _, st)| *st))
         .ok_or_else(no_clock)
 }
 
@@ -193,7 +207,7 @@ pub fn clock() -> Result<i64> {
     NOW.with(|n| {
         n.borrow()
             .as_ref()
-            .map(|(_, kv)| from_system(kv.wall_clock()))
+            .map(|(_, kv, _)| from_system(kv.wall_clock()))
     })
     .ok_or_else(no_clock)
 }
@@ -201,7 +215,7 @@ pub fn clock() -> Result<i64> {
 /// Unpredictable bytes from the database's platform ([`Kv::random_bytes`]).
 pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
     NOW.with(|n| match n.borrow().as_ref() {
-        Some((_, kv)) => {
+        Some((_, kv, _)) => {
             kv.random_bytes(buf);
             Ok(())
         }
@@ -211,12 +225,22 @@ pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
 
 /// The database the current statement runs in.
 pub fn current_kv() -> Option<Arc<dyn Kv>> {
-    NOW.with(|n| n.borrow().as_ref().map(|(_, kv)| kv.clone()))
+    NOW.with(|n| n.borrow().as_ref().map(|(_, kv, _)| kv.clone()))
 }
 
 /// Runs `f` with `now()` fixed at `ts` and `clock()` reading `kv`'s clock.
+/// The statement's time is the clock's now, or the enclosing call's.
 pub fn with_now<R>(ts: i64, kv: &Arc<dyn Kv>, f: impl FnOnce() -> R) -> R {
-    let prev = NOW.with(|n| n.replace(Some((ts, kv.clone()))));
+    let st = NOW
+        .with(|n| n.borrow().as_ref().map(|(_, _, st)| *st))
+        .unwrap_or_else(|| from_system(kv.wall_clock()));
+    with_times(ts, kv, st, f)
+}
+
+/// Runs `f` with `now()` at `ts`, `statement_timestamp()` at `st` and
+/// `clock()` reading `kv`'s clock (another thread's, [`current_times`]).
+pub fn with_times<R>(ts: i64, kv: &Arc<dyn Kv>, st: i64, f: impl FnOnce() -> R) -> R {
+    let prev = NOW.with(|n| n.replace(Some((ts, kv.clone(), st))));
     let r = f();
     NOW.with(|n| n.replace(prev));
     r
@@ -369,13 +393,39 @@ pub fn parse_timestamp(s: &str, with_tz: bool) -> Result<i64> {
     } else {
         parse_time(time).ok_or_else(|| bad_input(ty, s))?
     };
-    let offset = parse_zone(zone).ok_or_else(|| bad_input(ty, s))?;
     let local = date_to_ts(date) + micros;
+    // A zone written in it: an offset, an abbreviation or a zone's name
+    // (ignored by a timestamp without one, as PostgreSQL does); else the
+    // session's.
+    let zone = zone.trim();
+    let tz = if zone.is_empty() {
+        None
+    } else {
+        Some(input_zone(zone).ok_or_else(|| bad_input(ty, s))?)
+    };
     check_ts(if with_tz {
-        local - offset * USECS_PER_SEC
+        tz.unwrap_or_else(crate::tz::session).to_utc(local)
     } else {
         local
     })
+}
+
+/// A zone written in a timestamp: `+02`, `Z`, `CET`, `Europe/Budapest`.
+fn input_zone(z: &str) -> Option<crate::tz::Tz> {
+    match parse_zone(z) {
+        Some(o) => Some(crate::tz::Tz::Fixed(o as i32)),
+        None => crate::tz::named(z),
+    }
+}
+
+/// The session's local time of the instant `ts` (a timestamptz's).
+pub fn local(ts: i64) -> i64 {
+    crate::tz::session().to_local(ts)
+}
+
+/// The instant of the session's local time `local`.
+pub fn from_local(local: i64) -> i64 {
+    crate::tz::session().to_utc(local)
 }
 
 // ---------------------------------------------------------------- output
@@ -404,18 +454,27 @@ fn seconds_text(sec: u32, micros: u32) -> String {
     }
 }
 
-/// A timestamp as `YYYY-MM-DD HH:MM:SS[.ffffff]` (and `+00` with a zone).
+/// A timestamp as `YYYY-MM-DD HH:MM:SS[.ffffff]`; with a zone, in the
+/// session's, its offset after it (`+01`, `+05:30`).
 pub fn format_timestamp(ts: i64, with_tz: bool) -> String {
+    let (ts, zone) = if with_tz {
+        let o = crate::tz::session().offset_at(ts);
+        (
+            ts.saturating_add(i64::from(o) * USECS_PER_SEC),
+            crate::tz::offset_text(o),
+        )
+    } else {
+        (ts, String::new())
+    };
     let f = fields(ts);
     let (year, bc) = year_text(f.year);
     format!(
-        "{year}-{:02}-{:02} {:02}:{:02}:{}{}{bc}",
+        "{year}-{:02}-{:02} {:02}:{:02}:{}{zone}{bc}",
         f.month,
         f.day,
         f.hour,
         f.minute,
         seconds_text(f.second, f.micros),
-        if with_tz { "+00" } else { "" }
     )
 }
 
@@ -926,6 +985,27 @@ pub fn ts_add(ts: i64, iv: Interval) -> Result<i64> {
     check_ts(ts)
 }
 
+/// `timestamptz + interval`: months and days on the session's calendar
+/// (a day across a change of offset is 23 or 25 hours), then the time.
+pub fn tstz_add(ts: i64, iv: Interval) -> Result<i64> {
+    let tz = crate::tz::session();
+    if matches!(tz, crate::tz::Tz::Fixed(_)) || (iv.months == 0 && iv.days == 0) {
+        return ts_add(ts, iv);
+    }
+    let local = ts_add(
+        tz.to_local(ts),
+        Interval {
+            months: iv.months,
+            days: iv.days,
+            micros: 0,
+        },
+    )?;
+    tz.to_utc(local)
+        .checked_add(iv.micros)
+        .ok_or_else(|| Error::datetime_overflow("timestamp out of range"))
+        .and_then(check_ts)
+}
+
 /// `a - b` for timestamps: the difference in days and time.
 pub fn ts_diff(a: i64, b: i64) -> Result<Interval> {
     let micros = a
@@ -1173,16 +1253,28 @@ pub fn extract_ts(unit: &str, ts: i64, with_tz: bool) -> Result<Decimal> {
         "timestamp without time zone"
     };
     let unit = canonical_unit(unit);
+    // A timestamptz's fields are its local time's in the session's zone.
+    let (epoch, offset) = (
+        ts,
+        if with_tz {
+            crate::tz::session().offset_at(ts)
+        } else {
+            0
+        },
+    );
+    let ts = ts.saturating_add(i64::from(offset) * USECS_PER_SEC);
     let f = fields(ts);
     let usec_of_minute = i64::from(f.second) * USECS_PER_SEC + i64::from(f.micros);
     Ok(match unit.as_str() {
-        "epoch" => scaled(ts + UNIX_TO_PG_DAYS * USECS_PER_DAY, 6),
+        "epoch" => scaled(epoch + UNIX_TO_PG_DAYS * USECS_PER_DAY, 6),
         "microseconds" => int(usec_of_minute),
         "milliseconds" => scaled(usec_of_minute, 3),
         "second" => scaled(usec_of_minute, 6),
         "minute" => int(i64::from(f.minute)),
         "hour" => int(i64::from(f.hour)),
-        "timezone" | "timezone_hour" | "timezone_minute" if with_tz => int(0),
+        "timezone" if with_tz => int(i64::from(offset)),
+        "timezone_hour" if with_tz => int(i64::from(offset / 3600)),
+        "timezone_minute" if with_tz => int(i64::from(offset / 60 % 60)),
         _ => date_field(&unit, ts_to_date(ts), ty)?.ok_or_else(|| unsupported(&unit, ty))?,
     })
 }
@@ -1249,11 +1341,64 @@ pub fn date_trunc(unit: &str, ts: i64) -> Result<i64> {
             };
             at(c, 1, 1)?
         }
-        _ => {
-            return Err(Error::feature(format!(
-                "unit \"{unit}\" not supported for type timestamp"
-            )));
-        }
+        _ => return Err(unknown_unit(&unit, "timestamp")),
+    })
+}
+
+/// A unit `date_trunc` does not cut `ty` by: `0A000` for a unit of time
+/// (`week` of an interval), `22023` for any other word (PostgreSQL's two).
+fn unknown_unit(unit: &str, ty: &str) -> Error {
+    const KNOWN: &[&str] = &[
+        "microseconds",
+        "milliseconds",
+        "second",
+        "minute",
+        "hour",
+        "day",
+        "week",
+        "month",
+        "quarter",
+        "year",
+        "decade",
+        "century",
+        "millennium",
+    ];
+    if KNOWN.contains(&unit) {
+        unsupported(unit, ty)
+    } else {
+        Error::invalid_parameter(format!("unit \"{unit}\" not recognized for type {ty}"))
+    }
+}
+
+/// `date_trunc(unit, interval)`: the fields below `unit` zero, as
+/// PostgreSQL's — the time part cut toward zero, `month` and above keep
+/// only the months (whole quarters, years, …); `week` is not a unit of an
+/// interval.
+pub fn interval_trunc(unit: &str, i: Interval) -> Result<Interval> {
+    let unit = canonical_unit(unit);
+    let cut = |by: i64| Interval {
+        micros: i.micros - i.micros % by,
+        ..i
+    };
+    let months = |by: i32| Interval {
+        months: i.months - i.months % by,
+        days: 0,
+        micros: 0,
+    };
+    Ok(match unit.as_str() {
+        "microseconds" => i,
+        "milliseconds" => cut(1000),
+        "second" => cut(USECS_PER_SEC),
+        "minute" => cut(USECS_PER_MINUTE),
+        "hour" => cut(USECS_PER_HOUR),
+        "day" => Interval { micros: 0, ..i },
+        "month" => months(1),
+        "quarter" => months(3),
+        "year" => months(12),
+        "decade" => months(120),
+        "century" => months(1200),
+        "millennium" => months(12000),
+        _ => return Err(unknown_unit(&unit, "interval")),
     })
 }
 

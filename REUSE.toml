@@ -41,6 +41,12 @@ SPDX-License-Identifier = "AGPL-3.0-only"
 # Third-party (THIRD_PARTY.md).
 
 [[annotations]]
+path = "crates/sql/src/tz/tzdata.bin"
+precedence = "override"
+SPDX-FileCopyrightText = "The tz database's contributors (IANA; public domain)"
+SPDX-License-Identifier = "LicenseRef-Public-Domain-tz"
+
+[[annotations]]
 path = [
     "crates/sql/src/text/snowball/**",
     "crates/sql/src/text/stop_words.rs",

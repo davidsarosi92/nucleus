@@ -155,6 +155,12 @@ pub(crate) enum Backend {
     Remote(Client),
 }
 
+thread_local! {
+    /// A remote session's time zone, as `SHOW timezone` last told.
+    static REMOTE_ZONE: std::cell::RefCell<nucleus_sql::tz::Tz> =
+        const { std::cell::RefCell::new(nucleus_sql::tz::Tz::UTC) };
+}
+
 impl Backend {
     /// Runs `sql`; stops at the first failing statement.  `Err` only for a
     /// lost connection.
@@ -174,20 +180,24 @@ impl Backend {
                 let mut out = Vec::new();
                 for (stmt, text) in stmts.iter() {
                     session.note_text(text);
+                    // Its timestamptz values written in the session's zone.
+                    let zone = session.time_zone();
                     match session.run(stmt, &[]) {
                         Ok(Output::Command(tag)) => out.push(Ok(Res::Command(tag))),
-                        Ok(Output::Rows { columns, rows }) => out.push(Ok(Res::Rows(Table {
-                            types: columns.iter().map(|c| c.ty.name().to_string()).collect(),
-                            columns: columns.into_iter().map(|c| c.name).collect(),
-                            rows: rows
-                                .into_iter()
-                                .map(|r| {
-                                    r.into_iter()
-                                        .map(|v| (!v.is_null()).then(|| v.render()))
-                                        .collect()
-                                })
-                                .collect(),
-                        }))),
+                        Ok(Output::Rows { columns, rows }) => {
+                            out.push(Ok(Res::Rows(nucleus_sql::tz::with_zone(zone, || Table {
+                                types: columns.iter().map(|c| c.ty.name().to_string()).collect(),
+                                columns: columns.into_iter().map(|c| c.name).collect(),
+                                rows: rows
+                                    .into_iter()
+                                    .map(|r| {
+                                        r.into_iter()
+                                            .map(|v| (!v.is_null()).then(|| v.render()))
+                                            .collect()
+                                    })
+                                    .collect(),
+                            }))))
+                        }
                         Err(e) => {
                             out.push(Err(Failure {
                                 code: e.code.into(),
@@ -200,58 +210,87 @@ impl Backend {
                 }
                 Ok(out)
             }
-            Backend::Remote(c) => Ok(c
-                .query(sql, &[], Format::Text)
-                .map_err(|e| format!("connection lost: {e}"))?
-                .into_iter()
-                .map(|r| match r {
-                    Ok(r) if r.has_rows => Ok(Res::Rows(Table {
-                        types: r
-                            .columns
-                            .iter()
-                            .map(|c| {
-                                use nucleus_client::Type as T;
-                                match c.ty {
-                                    T::Bool => "boolean",
-                                    T::SmallInt => "smallint",
-                                    T::Integer => "integer",
-                                    T::Int => "bigint",
-                                    T::Real => "real",
-                                    T::Float => "double precision",
-                                    T::Json => "json",
-                                    _ => "text",
-                                }
-                                .to_string()
-                            })
-                            .collect(),
-                        columns: r.columns.into_iter().map(|c| c.name).collect(),
-                        rows: r
-                            .rows
-                            .into_iter()
-                            .map(|row| {
-                                row.into_iter()
-                                    .map(|v| match v {
-                                        Value::Null => None,
-                                        Value::Text(s) => Some(s),
-                                        v => Some(v.to_string()),
-                                    })
-                                    .collect()
-                            })
-                            .collect(),
-                    })),
-                    // nucleus's command tags: the command, and the row
-                    // count where it means something.
-                    Ok(r) => Ok(Res::Command(match r.command.as_str() {
-                        "INSERT" | "UPDATE" | "DELETE" => format!("{} {}", r.command, r.count),
-                        _ => r.command,
-                    })),
-                    Err(e) => Err(Failure {
-                        code: e.code,
-                        message: e.message,
-                        hint: e.hint,
-                    }),
-                })
-                .collect()),
+            Backend::Remote(c) => {
+                let results = c
+                    .query(sql, &[], Format::Text)
+                    .map_err(|e| format!("connection lost: {e}"))?;
+                // The server's session zone, asked again after a SET or a
+                // RESET (it sends instants; the shell writes them there).
+                if results.iter().any(|r| {
+                    r.as_ref()
+                        .is_ok_and(|r| r.command == "SET" || r.command == "RESET")
+                }) {
+                    let zone = c
+                        .query("SHOW timezone", &[], Format::Text)
+                        .ok()
+                        .and_then(|r| r.into_iter().next())
+                        .and_then(|r| r.ok())
+                        .and_then(|r| r.rows.into_iter().next())
+                        .and_then(|row| row.into_iter().next())
+                        .and_then(|v| match v {
+                            Value::Text(s) => nucleus_sql::tz::setting_zone(&s),
+                            _ => None,
+                        })
+                        .unwrap_or(nucleus_sql::tz::Tz::UTC);
+                    REMOTE_ZONE.with(|z| *z.borrow_mut() = zone);
+                }
+                let zone = REMOTE_ZONE.with(|z| z.borrow().clone());
+                Ok(results
+                    .into_iter()
+                    .map(|r| match r {
+                        Ok(r) if r.has_rows => Ok(Res::Rows(Table {
+                            types: r
+                                .columns
+                                .iter()
+                                .map(|c| {
+                                    use nucleus_client::Type as T;
+                                    match c.ty {
+                                        T::Bool => "boolean",
+                                        T::SmallInt => "smallint",
+                                        T::Integer => "integer",
+                                        T::Int => "bigint",
+                                        T::Real => "real",
+                                        T::Float => "double precision",
+                                        T::Json => "json",
+                                        _ => "text",
+                                    }
+                                    .to_string()
+                                })
+                                .collect(),
+                            columns: r.columns.into_iter().map(|c| c.name).collect(),
+                            rows: r
+                                .rows
+                                .into_iter()
+                                .map(|row| {
+                                    row.into_iter()
+                                        .map(|v| match v {
+                                            Value::Null => None,
+                                            Value::Text(s) => Some(s),
+                                            Value::TimestampTz(t) => Some(
+                                                nucleus_sql::tz::with_zone(zone.clone(), || {
+                                                    nucleus_sql::datetime::format_timestamp(t, true)
+                                                }),
+                                            ),
+                                            v => Some(v.to_string()),
+                                        })
+                                        .collect()
+                                })
+                                .collect(),
+                        })),
+                        // nucleus's command tags: the command, and the row
+                        // count where it means something.
+                        Ok(r) => Ok(Res::Command(match r.command.as_str() {
+                            "INSERT" | "UPDATE" | "DELETE" => format!("{} {}", r.command, r.count),
+                            _ => r.command,
+                        })),
+                        Err(e) => Err(Failure {
+                            code: e.code,
+                            message: e.message,
+                            hint: e.hint,
+                        }),
+                    })
+                    .collect())
+            }
         }
     }
 

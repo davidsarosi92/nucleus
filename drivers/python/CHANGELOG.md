@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-21 (preview)
+
+- DB-API 2.0's whole surface: the `Warning` and `InternalError` classes
+  (SQLSTATE classes 25, 2D and XX raise `InternalError`), the type
+  constructors `Binary`, `Date`, `Time`, `Timestamp` and their
+  `…FromTicks` forms — what frameworks over DB-API drivers (Django's
+  `django-nucleus` backend) look for.
 - PyPI's page: classifiers, keywords and links (documentation, source,
   issues, changelog); the README's links to the licences absolute, as
   PyPI shows it.

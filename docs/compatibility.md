@@ -9,11 +9,11 @@ Which versions of nucleus's parts work together, in this tree (PLAN.md
 drivers of each release tested against the oldest and the newest server
 they claim (CI).
 
-## The server — 0.3.1
+## The server — 0.4.0
 
 |  | version |
 |---|---|
-| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.3.1 |
+| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.4.0 |
 | The client protocol (ncp; `crates/wire`) | speaks 1–16 |
 | The store (pager and WAL; `crates/storage`) | reads formats 1–4, writes 4 |
 | The extension API (modules; `nucleus_sql::ext`) | 1 |
@@ -74,37 +74,37 @@ extension API it is written for.
 
 | module | version | extension API | with this server |
 |---|---|---|---|
-| `aws` | 0.1.2 | 1 | yes |
-| `aws-kms` | 0.1.2 | 1 | yes |
-| `azure-kv` | 0.1.2 | 1 | yes |
-| `confidential` | 0.1.0 | 1 | yes |
-| `console` | 0.1.2 | 1 | yes |
-| `embeddings` | 0.1.2 | 1 | yes |
-| `files` | 0.1.1 | 1 | yes |
-| `gcp-kms` | 0.1.2 | 1 | yes |
-| `graphql` | 0.1.2 | 1 | yes |
-| `grpc` | 0.1.2 | 1 | yes |
+| `aws` | 0.1.3 | 1 | yes |
+| `aws-kms` | 0.1.3 | 1 | yes |
+| `azure-kv` | 0.1.3 | 1 | yes |
+| `confidential` | 0.1.1 | 1 | yes |
+| `console` | 0.1.3 | 1 | yes |
+| `embeddings` | 0.1.3 | 1 | yes |
+| `files` | 0.1.2 | 1 | yes |
+| `gcp-kms` | 0.1.3 | 1 | yes |
+| `graphql` | 0.1.3 | 1 | yes |
+| `grpc` | 0.1.3 | 1 | yes |
 | `http` | 0.1.1 | 1 | yes |
-| `http-serve` | 0.1.2 | 1 | yes |
-| `ldap` | 0.1.2 | 1 | yes |
-| `local-models` | 0.1.2 | 1 | yes |
-| `mcp` | 0.1.2 | 1 | yes |
-| `mongo-compat` | 0.1.2 | 1 | yes |
-| `ncp-fdw` | 0.1.1 | 1 | yes |
-| `ndjson` | 0.1.2 | 1 | yes |
-| `oidc` | 0.1.2 | 1 | yes |
-| `otlp` | 0.1.2 | 1 | yes |
-| `pg-compat` | 0.1.2 | 1 | yes |
-| `pg-fdw` | 0.1.1 | 1 | yes |
-| `pkcs11` | 0.1.2 | 1 | yes |
-| `prometheus` | 0.1.2 | 1 | yes |
-| `rest` | 0.1.2 | 1 | yes |
-| `s3` | 0.1.2 | 1 | yes |
+| `http-serve` | 0.1.3 | 1 | yes |
+| `ldap` | 0.1.3 | 1 | yes |
+| `local-models` | 0.1.3 | 1 | yes |
+| `mcp` | 0.1.3 | 1 | yes |
+| `mongo-compat` | 0.1.3 | 1 | yes |
+| `ncp-fdw` | 0.1.2 | 1 | yes |
+| `ndjson` | 0.1.3 | 1 | yes |
+| `oidc` | 0.1.3 | 1 | yes |
+| `otlp` | 0.1.3 | 1 | yes |
+| `pg-compat` | 0.1.3 | 1 | yes |
+| `pg-fdw` | 0.1.2 | 1 | yes |
+| `pkcs11` | 0.1.3 | 1 | yes |
+| `prometheus` | 0.1.3 | 1 | yes |
+| `rest` | 0.1.3 | 1 | yes |
+| `s3` | 0.1.3 | 1 | yes |
 | `service` | 0.1.0 | 1 | yes |
 | `signals` | 0.1.0 | 1 | yes |
-| `tls` | 0.1.2 | 1 | yes |
-| `vault-transit` | 0.1.2 | 1 | yes |
-| `web` | 0.1.2 | 1 | yes |
+| `tls` | 0.1.3 | 1 | yes |
+| `vault-transit` | 0.1.3 | 1 | yes |
+| `web` | 0.1.3 | 1 | yes |
 
 ## Drivers
 
@@ -113,11 +113,13 @@ a server they agree on the lower of theirs.
 
 | driver | version | speaks protocol | with this server | embedded engine |
 |---|---|---|---|---|
-| Rust (`nucleus-client`) | 0.3.1 | 16 | protocol 16 | — |
-| Python | 0.1.1 | 12 | protocol 12 | this release's (store 1–4) |
+| Rust (`nucleus-client`) | 0.4.0 | 16 | protocol 16 | — |
+| Python | 0.2.0 | 12 | protocol 12 | this release's (store 1–4) |
+| Django backend | 0.1.0 | 12 | protocol 12 | — |
 | JavaScript / TypeScript | 0.1.0 | 12 | protocol 12 | this release's (store 1–4) |
-| Java | 0.1.1 | 12 | protocol 12 | — |
-| Android | 0.1.1 | 12 | protocol 12 | this release's (store 1–4) |
+| Java | 0.2.0 | 12 | protocol 12 | — |
+| Hibernate dialect | 0.1.0 | 12 | protocol 12 | — |
+| Android | 0.2.0 | 12 | protocol 12 | this release's (store 1–4) |
 | C | 0.1.0 | 12 | protocol 12 | — |
 | C++ | 0.1.0 | 12 | protocol 12 | — |
 | Swift | 0.1.0 | 12 | protocol 12 | this release's (store 1–4) |

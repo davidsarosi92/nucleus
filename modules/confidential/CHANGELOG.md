@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-21 (preview)
+
+- Built against nucleus 0.4.0 (its crates' requirements raised).
+
 ## 0.1.0 — 2026-12-19 (preview)
 
 - The root key released only to an attested TEE (PLAN.md §M26 A2):

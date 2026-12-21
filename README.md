@@ -12,8 +12,9 @@ nucleus is one system with many services rather than a stack of
 databases glued together.  A row, its embedding, its text index and the
 change feed that follows it all commit in the same transaction and obey
 the same roles and row-level security.  It speaks its own protocol, with
-drivers for Rust, Python, JavaScript/TypeScript, Java, C, C++, Swift and
-Dart/Flutter.
+drivers for Rust, Python, JavaScript/TypeScript, Java (JDBC too), C, C++,
+Swift and Dart/Flutter, and Hibernate (Spring Boot, JPA) and Django
+on top.
 PostgreSQL's and MongoDB's wire protocols are optional modules, so `psql`,
 pgvector's clients and `mongosh` work too.  The same engine also runs
 inside a program, a browser page or a phone app.

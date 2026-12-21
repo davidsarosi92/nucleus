@@ -131,7 +131,7 @@ impl KvTxn for SharedTxn<'_> {
 #[derive(Clone)]
 pub struct Ambient {
     who: Option<Arc<Who>>,
-    now: Option<(i64, Arc<dyn nucleus_kv::Kv>)>,
+    now: Option<(i64, Arc<dyn nucleus_kv::Kv>, i64)>,
     budget: Option<Budget>,
     models: Option<Arc<std::sync::Mutex<crate::budget::ModelCost>>>,
 }
@@ -141,7 +141,7 @@ impl Ambient {
     pub fn capture() -> Self {
         Ambient {
             who: crate::access::current_who(),
-            now: crate::datetime::current(),
+            now: crate::datetime::current_times(),
             budget: crate::budget::current(),
             models: crate::budget::models_shared(),
         }
@@ -153,7 +153,7 @@ impl Ambient {
     /// to the statement as they happen.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> (T, u64) {
         let with_now = |f: &mut dyn FnMut() -> (T, u64)| match &self.now {
-            Some((ts, kv)) => crate::datetime::with_now(*ts, kv, f),
+            Some((ts, kv, st)) => crate::datetime::with_times(*ts, kv, *st, f),
             None => f(),
         };
         let mut f = Some(f);

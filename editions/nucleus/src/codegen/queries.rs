@@ -625,7 +625,7 @@ pub(super) fn java(queries: &[Query], package: Option<&str>, class: &str) -> Str
         out.push_str(&format!("package {p};\n"));
     }
     out.push_str(&format!(
-        "\nimport io.github.davidsarosi92.nucleus.NucleusClient;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Optional;\n\n/** The queries, a function each. */\npublic final class {class} {{\n    private {class}() {{}}\n"
+        "\nimport org.nucleusdb.NucleusClient;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Optional;\n\n/** The queries, a function each. */\npublic final class {class} {{\n    private {class}() {{}}\n"
     ));
     for q in queries {
         let f = field(&camel(&q.name), JAVA_RESERVED, &mut Vec::new());

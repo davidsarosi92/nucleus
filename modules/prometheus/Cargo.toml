@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-prometheus"
 description = "Prometheus for nucleus: the metrics served as GET /metrics (text exposition and OpenMetrics), with liveness and readiness checks"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -14,8 +14,8 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LIC
 extension-api = 1
 
 [dependencies]
-nucleus-platform = { version = "0.3.0", path = "../../crates/platform" }
-nucleus-server = { version = "0.3.0", path = "../../crates/server" }
+nucleus-platform = { version = "0.4.0", path = "../../crates/platform" }
+nucleus-server = { version = "0.4.0", path = "../../crates/server" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -5,7 +5,7 @@ A database inside the app (nucleus PLAN.md §M14.23): a Kotlin library
 Java driver's API — `NucleusClient` — over a session in the process.
 
 ```kotlin
-import io.github.davidsarosi92.nucleus.android.Database
+import org.nucleusdb.android.Database
 
 val database = Database.open(context, "notes")   // files/nucleus/notes; or Database.open(path), open(":memory:")
 database.connect().use { db ->                   // a NucleusClient (drivers/java)

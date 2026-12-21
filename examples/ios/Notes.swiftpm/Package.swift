@@ -17,7 +17,7 @@ let package = Package(
         .iOSApplication(
             name: "Notes",
             targets: ["Notes"],
-            bundleIdentifier: "io.github.davidsarosi92.nucleus.notes",
+            bundleIdentifier: "org.nucleusdb.notes",
             displayVersion: "1.0",
             bundleVersion: "1",
             appIcon: .placeholder(icon: .note),

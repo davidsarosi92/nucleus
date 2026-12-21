@@ -1481,9 +1481,19 @@ fn cmp_time(op: BinaryOp, x: &Vector, y: &Vector, len: usize) -> Option<Vector> 
     if other == *kind {
         kernels::cmp_i64(cmp_of(op), &d[..len], rhs, &mut out);
     } else if *kind != TimeKind::Time && other != TimeKind::Time {
-        let micros = |k: TimeKind, v: i64| match k {
-            TimeKind::Date => crate::datetime::date_to_ts(v as i32),
-            _ => v,
+        // Against a timestamptz, a date's or timestamp's local time in
+        // the session's zone.
+        let mixed = (*kind == TimeKind::TimestampTz) != (other == TimeKind::TimestampTz);
+        let tz = mixed.then(crate::tz::session);
+        let micros = |k: TimeKind, v: i64| {
+            let t = match k {
+                TimeKind::Date => crate::datetime::date_to_ts(v as i32),
+                _ => v,
+            };
+            match &tz {
+                Some(tz) if k != TimeKind::TimestampTz => tz.to_utc(t),
+                _ => t,
+            }
         };
         let a: Vec<i64> = d[..len].iter().map(|&v| micros(*kind, v)).collect();
         match rhs {

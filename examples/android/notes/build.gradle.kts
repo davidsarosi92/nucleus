@@ -10,11 +10,11 @@ plugins {
 }
 
 android {
-    namespace = "io.github.davidsarosi92.nucleus.notes"
+    namespace = "org.nucleusdb.notes"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "io.github.davidsarosi92.nucleus.notes"
+        applicationId = "org.nucleusdb.notes"
         minSdk = 26
         targetSdk = 36
         versionCode = 1

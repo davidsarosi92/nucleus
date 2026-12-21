@@ -7,9 +7,9 @@
 //   javac -d out $(find drivers/java/src/main examples/java -name '*.java')
 //   java -cp out Quickstart
 
-import io.github.davidsarosi92.nucleus.Config;
-import io.github.davidsarosi92.nucleus.NucleusClient;
-import io.github.davidsarosi92.nucleus.NucleusException;
+import org.nucleusdb.Config;
+import org.nucleusdb.NucleusClient;
+import org.nucleusdb.NucleusException;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;

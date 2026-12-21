@@ -283,6 +283,15 @@ checked against.
 - **SQLite's `opfs-sahpool`; wa-sqlite's access-handle pool** — the OPFS slot pool. §M14.23.
 - **Realm, Couchbase Lite, DuckDB Swift** — a core with a C API under the mobile SDKs. §M14.23.
 - **Standards** — RFC 5802 / 7677 SCRAM, RFC 5929, RFC 4616, RFC 7628, RFC 9562 UUIDs.
+- **pgjdbc's documentation (its connection properties, `?` placeholders, JDBC escapes, `Timestamp` sent as text with its offset, fetch size streaming only with auto-commit off) and the JDBC 4.2 specification** — the JDBC driver behaving as PostgreSQL's where JDBC leaves room, so that tools written for it find their way. Written fresh in `org.nucleusdb.jdbc`. 0.4.0.
+- **Hibernate ORM's `PostgreSQLDialect` (extended through its API) and its documentation of dialects and `DialectResolver`** — nucleus's dialect as PostgreSQL's with what differs. Written fresh in `drivers/hibernate`. 0.4.0.
+- **Django's database backend API (its documentation, and the source of its PostgreSQL and SQLite backends, read to learn what each hook means — PLAN.md §M28 note)** — `django-nucleus`. Written fresh in `drivers/django`. 0.4.0.
+
+## Time zones and SQL forms (0.4.0)
+
+- **The IANA time zone database (tz 2026f, public domain; its data compiled in, THIRD_PARTY.md), RFC 9636 (TZif, to read a compiled zoneinfo directory) and POSIX's `TZ` rules (IEEE Std 1003.1, *Environment Variables*); PostgreSQL's documentation of time zones (`SET TIME ZONE`, `AT TIME ZONE`, a skipped local time read with the offset before the change and a repeated one with the later, `timestamptz ± interval` by the local calendar, numeric and interval zones counting east)** — the session's zone and every conversion. Written fresh in `crates/sql/src/tz/` and `scripts/gen-tzdata.py`. 0.4.0.
+- **SQL:2008's `FETCH FIRST`, SQL's `LIKE … ESCAPE`; PostgreSQL's documentation of `SELECT … FOR UPDATE`'s forms, `date_trunc` of an interval, its mathematical functions and their errors (`2201E`, `22003`), `statement_timestamp()`** — the forms and their meaning; `FOR UPDATE` itself is nucleus's validated read (§8.10's), not PostgreSQL's row lock. Written fresh in `crates/sql`. 0.4.0.
+- **FIPS 180-4 (SHA-1, SHA-224, SHA-384, SHA-512)** — the digests. Written fresh in `nucleus-crypto`. 0.4.0.
 
 ## Statistics and numerics (§M14.27)
 

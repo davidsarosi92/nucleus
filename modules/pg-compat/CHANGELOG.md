@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-21 (preview)
+
+- A client's startup `TimeZone` is the session's zone, reported back in
+  `ParameterStatus`; rows and parameters are written and read in it
+  (nucleus 0.4.0's time zones).
+- Built against nucleus 0.4.0 (its crates' requirements raised).
+
 ## 0.1.2 — 2026-12-19 (preview)
 
 - Built against nucleus 0.3.0 (its crates' requirements raised).

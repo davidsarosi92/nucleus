@@ -10,7 +10,7 @@ plugins {
 }
 
 android {
-    namespace = "io.github.davidsarosi92.nucleus.android"
+    namespace = "org.nucleusdb.android"
     compileSdk = 36
 
     defaultConfig {
@@ -48,6 +48,12 @@ android {
 
 kotlin {
     jvmToolchain(17)
+}
+
+// The JDBC driver (org.nucleusdb.jdbc) is the JDK's java.sql, which
+// Android's has only in part: left out here.
+tasks.withType<JavaCompile>().configureEach {
+    exclude("org/nucleusdb/jdbc/**")
 }
 
 dependencies {

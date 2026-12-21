@@ -4,8 +4,8 @@
 // The sample project's Java program (PLAN.md §M14.16 M6): the functions
 // nucleus codegen made of queries.sql (Queries.java), on a server whose
 // schema migrations/ made.  Run by ../run.sh.
-import io.github.davidsarosi92.nucleus.Config;
-import io.github.davidsarosi92.nucleus.NucleusClient;
+import org.nucleusdb.Config;
+import org.nucleusdb.NucleusClient;
 import java.time.OffsetDateTime;
 import java.util.List;
 

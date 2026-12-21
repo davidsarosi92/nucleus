@@ -5,7 +5,7 @@
 # Starts `nucleus server` (default credentials) on a free port and runs the
 # drivers' test suites and the examples against it (PLAN.md §M14.8).
 #
-#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|c|cpp|swift|dart|python-embedded|js-embedded|js-wasm|codegen ...]
+#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|hibernate|c|cpp|swift|dart|python-embedded|js-embedded|js-wasm|codegen ...]
 #
 # Without a list it runs every language whose toolchain is installed.
 # python-embedded and js-embedded (PLAN.md §M14.23) run the Python and
@@ -135,8 +135,23 @@ for lang in "${langs[@]}"; do
     java)
       out="$work/java"
       javac -Xlint:all -Werror -d "$out" $(find "$root/drivers/java/src" "$root/examples/java" -name '*.java')
-      java -cp "$out" io.github.davidsarosi92.nucleus.NucleusTest
+      java -cp "$out" org.nucleusdb.NucleusTest
+      java -cp "$out:$root/drivers/java/src/main/resources" org.nucleusdb.jdbc.JdbcTest
       java -cp "$out" Quickstart ;;
+    hibernate)
+      # The Hibernate dialect over the JDBC driver, on Hibernate 7 (Spring
+      # Boot 4) and 6.6 (Spring Boot 3.5); the driver installed first.
+      (cd "$root/drivers/java" && mvn -q -B install -Dmaven.test.skip=true)
+      for v in 7.4.18.Final 6.6.59.Final; do
+        echo "hibernate $v"
+        (
+          cd "$root/drivers/hibernate"
+          mvn -q -B -Dhibernate.version="$v" clean test-compile dependency:build-classpath \
+            -Dmdep.outputFile="$work/hibernate-cp.txt" -Dmdep.includeScope=test
+          java -cp "target/test-classes:target/classes:$(cat "$work/hibernate-cp.txt")" \
+            org.nucleusdb.hibernate.HibernateTest
+        )
+      done ;;
     c)
       make -s -C "$root/drivers/c" OUT="$work/c" ${ctls[@]+"${ctls[@]}"} test
       "$work/c/test_nucleus"
@@ -191,7 +206,8 @@ for lang in "${langs[@]}"; do
           mirror-dart) dart pub get >/dev/null && dart analyze --fatal-infos && dart run test/nucleus_test.dart ;;
           mirror-java)
             javac -Xlint:all -Werror -d "$work/mirror-java" $(find src -name '*.java')
-            java -cp "$work/mirror-java" io.github.davidsarosi92.nucleus.NucleusTest ;;
+            java -cp "$work/mirror-java" org.nucleusdb.NucleusTest
+            java -cp "$work/mirror-java:src/main/resources" org.nucleusdb.jdbc.JdbcTest ;;
           mirror-c)
             make -s OUT="$work/mirror-c" ${ctls[@]+"${ctls[@]}"} test
             "$work/mirror-c/test_nucleus" ;;

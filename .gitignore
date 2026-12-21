@@ -6,6 +6,7 @@
 /drivers/js/dist
 /drivers/js/node_modules
 /drivers/java/target
+/drivers/hibernate/target
 /drivers/dart/.dart_tool/
 /drivers/dart/pubspec.lock
 /drivers/dart/build/

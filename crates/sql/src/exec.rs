@@ -1245,16 +1245,13 @@ fn key_bound(v: Value, t: DataType) -> Option<Value> {
         (Value::Int(i), DataType::Numeric) => Value::Numeric(crate::decimal::Decimal::from_i64(i)),
         // numeric against float compares as floats.
         (Value::Numeric(d), DataType::Float) => Value::Float(d.to_f64()),
-        (v @ (Value::Date(_) | Value::Timestamp(_) | Value::TimestampTz(_)), t)
-            if t.is_datetime() && t != DataType::Date =>
-        {
-            let ts = v.as_timestamp()?;
-            if t == DataType::Timestamp {
-                Value::Timestamp(ts)
-            } else {
-                Value::TimestampTz(ts)
-            }
+        // Across the zone (a timestamp's or date's local time against a
+        // timestamptz), the session's, as a cast would.
+        (v @ (Value::Date(_) | Value::Timestamp(_)), DataType::TimestampTz) => {
+            Value::TimestampTz(crate::datetime::from_local(v.as_timestamp()?))
         }
+        (Value::TimestampTz(t), DataType::Timestamp) => Value::Timestamp(crate::datetime::local(t)),
+        (v @ Value::Date(_), DataType::Timestamp) => Value::Timestamp(v.as_timestamp()?),
         _ => return None,
     })
 }

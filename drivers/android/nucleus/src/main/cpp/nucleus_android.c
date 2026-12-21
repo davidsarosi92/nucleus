@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: MIT */
 
 /* The embedded edition's C API (nucleus_embedded.h) for the JVM: what
- * io.github.davidsarosi92.nucleus.android.Native declares.  A session's
+ * org.nucleusdb.android.Native declares.  A session's
  * bytes go through send and recv; the Java driver speaks the protocol
  * over them (PLAN.md §M14.23). */
 #include <jni.h>
@@ -11,7 +11,7 @@
 
 #include "nucleus_embedded.h"
 
-#define NATIVE(name) Java_io_github_davidsarosi92_nucleus_android_Native_##name
+#define NATIVE(name) Java_org_nucleusdb_android_Native_##name
 
 /* Throws an IOException with the library's message (and frees it). */
 static void fail(JNIEnv *env, char *error, const char *otherwise) {

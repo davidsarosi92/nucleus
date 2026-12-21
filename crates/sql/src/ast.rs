@@ -950,6 +950,8 @@ pub enum Statement {
     Update {
         /// Table.
         table: String,
+        /// `UPDATE t [AS] alias`: what the statement calls it.
+        alias: Option<String>,
         /// `SET column = expr`.
         assignments: Vec<(String, Expr)>,
         /// `WHERE`.
@@ -973,6 +975,8 @@ pub enum Statement {
     Delete {
         /// Table.
         table: String,
+        /// `DELETE FROM t [AS] alias`: what the statement calls it.
+        alias: Option<String>,
         /// `WHERE`.
         filter: Option<Expr>,
         /// `RETURNING` items.
@@ -980,6 +984,11 @@ pub enum Statement {
     },
     /// A query.
     Query(Query),
+    /// `SELECT … FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF t, …]
+    /// [NOWAIT]`: the query, its tables' rows made premises of the commit
+    /// (optimistic: a concurrent write to them fails one of the two
+    /// transactions with `40001`; nothing waits).
+    Locking(Box<Query>),
     /// `BEGIN` / `START TRANSACTION`.
     Begin(TxnMode),
     /// `COMMIT` / `END`.
@@ -2551,4 +2560,47 @@ pub enum IdentityChange {
         /// `IF EXISTS`.
         if_exists: bool,
     },
+}
+
+/// The names of the tables `q` reads in its `FROM`s (with its CTEs',
+/// subqueries' and set operations' members; a name a CTE gives is in too).
+pub fn query_tables(q: &Query, out: &mut Vec<String>) {
+    if let Some(w) = &q.with {
+        for c in &w.ctes {
+            query_tables(&c.query, out);
+        }
+    }
+    set_tables(&q.body, out);
+}
+
+fn set_tables(s: &SetExpr, out: &mut Vec<String>) {
+    match s {
+        SetExpr::Select(sel) => {
+            for t in &sel.from {
+                ref_tables(t, out);
+            }
+        }
+        SetExpr::SetOp { left, right, .. } => {
+            set_tables(left, out);
+            set_tables(right, out);
+        }
+        _ => {}
+    }
+}
+
+fn ref_tables(t: &TableRef, out: &mut Vec<String>) {
+    match t {
+        TableRef::Table { name, .. } => {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        TableRef::Subquery { query, .. } => query_tables(query, out),
+        TableRef::Lateral(t) => ref_tables(t, out),
+        TableRef::Join { left, right, .. } => {
+            ref_tables(left, out);
+            ref_tables(right, out);
+        }
+        _ => {}
+    }
 }

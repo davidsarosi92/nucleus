@@ -69,12 +69,19 @@ impl Connection for Local {
         }
         let (stmt, text) = stmts.remove(0);
         self.0.note_text(&text);
+        let zone = self.0.time_zone();
         match self.0.run(&stmt, &[]) {
             Ok(Output::Rows { rows, .. }) => Ok(Some(
                 rows.into_iter()
                     .map(|r| {
                         r.into_iter()
-                            .map(|v| if v.is_null() { None } else { Some(v.render()) })
+                            .map(|v| {
+                                if v.is_null() {
+                                    None
+                                } else {
+                                    Some(render(&v, &zone))
+                                }
+                            })
                             .collect()
                     })
                     .collect(),
@@ -140,13 +147,20 @@ impl Connection for LocalBatches {
         let (stmt, text) = stmts.remove(0);
         self.0.note_text(&text);
         let mut sink = Batches::default();
+        let zone = self.0.time_zone();
         match self.0.run_into(&stmt, &[], &mut sink) {
             Ok(_) if sink.columns => Ok(Some(
                 sink.rows
                     .into_iter()
                     .map(|r| {
                         r.into_iter()
-                            .map(|v| if v.is_null() { None } else { Some(v.render()) })
+                            .map(|v| {
+                                if v.is_null() {
+                                    None
+                                } else {
+                                    Some(render(&v, &zone))
+                                }
+                            })
                             .collect()
                     })
                     .collect(),
@@ -294,4 +308,9 @@ pub fn run_script(
         }
     }
     failures
+}
+
+/// A value's text, a timestamptz's in the session's zone `zone`.
+fn render(v: &nucleus_sql::Value, zone: &nucleus_sql::tz::Tz) -> String {
+    nucleus_sql::tz::with_zone(zone.clone(), || v.render())
 }

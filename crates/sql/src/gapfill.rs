@@ -343,7 +343,7 @@ pub(crate) fn advance(b: &Value, step: &Value) -> Result<Value> {
             Value::Timestamp(crate::datetime::ts_add(*t, *w)?)
         }
         (Value::TimestampTz(t), Value::Interval(w)) => {
-            Value::TimestampTz(crate::datetime::ts_add(*t, *w)?)
+            Value::TimestampTz(crate::datetime::tstz_add(*t, *w)?)
         }
         (Value::Date(d), Value::Interval(w)) => {
             let t = crate::datetime::ts_add(crate::datetime::date_to_ts(*d), *w)?;

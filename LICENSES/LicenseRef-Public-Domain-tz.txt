@@ -1,0 +1,9 @@
+The time zone database (tz, https://www.iana.org/time-zones), as its
+LICENSE file states it:
+
+Unless specified below, all files in the tz code and data (including
+this LICENSE file) are in the public domain.
+
+(What nucleus carries, crates/sql/src/tz/tzdata.bin, is made from the
+database's data alone — the zones' transitions, offsets, abbreviations
+and rules — by scripts/gen-tzdata.py.)

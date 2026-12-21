@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-http-serve"
 description = "HTTP/1.1 requests read and WebSocket (RFC 6455) spoken, for nucleus's front-end modules"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -15,7 +15,7 @@ extension-api = 1
 
 [dependencies]
 # SHA-1 and base64 for WebSocket's handshake.
-nucleus-crypto = { version = "0.3.0", path = "../../crates/crypto" }
+nucleus-crypto = { version = "0.4.0", path = "../../crates/crypto" }
 
 [lints.rust]
 unsafe_code = "forbid"

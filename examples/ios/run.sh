@@ -27,13 +27,13 @@ log=$(mktemp)
 xcrun simctl bootstatus "$device" -b >"$log" 2>&1 || { cat "$log" >&2; rm -f "$log"; exit 1; }
 rm -f "$log"
 step "installing the app"
-xcrun simctl uninstall "$device" io.github.davidsarosi92.nucleus.notes 2>/dev/null || true
+xcrun simctl uninstall "$device" org.nucleusdb.notes 2>/dev/null || true
 xcrun simctl install "$device" "$app"
 launch() {
   step "launching the app"
   out=$(mktemp)
   xcrun simctl launch --console-pty --terminate-running-process "$device" \
-    io.github.davidsarosi92.nucleus.notes > "$out" 2>&1 &
+    org.nucleusdb.notes > "$out" 2>&1 &
   pid=$!
   # A first launch on a busy runner can take a while.
   for _ in $(seq 1 180); do
@@ -41,7 +41,7 @@ launch() {
     sleep 1
   done
   kill "$pid" 2>/dev/null || true
-  xcrun simctl terminate "$device" io.github.davidsarosi92.nucleus.notes 2>/dev/null || true
+  xcrun simctl terminate "$device" org.nucleusdb.notes 2>/dev/null || true
   line=$(grep "nucleus notes:" "$out" || true)
   [ -n "$line" ] || {
     echo "the app said nothing in 180 s; its console:" >&2

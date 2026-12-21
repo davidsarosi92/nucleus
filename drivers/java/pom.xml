@@ -3,11 +3,11 @@
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
-  <groupId>io.github.davidsarosi92</groupId>
+  <groupId>org.nucleusdb</groupId>
   <artifactId>nucleus-client</artifactId>
-  <version>0.1.1</version>
+  <version>0.2.0</version>
   <name>nucleus Java driver</name>
-  <description>Java driver for the nucleus database (the nucleus protocol, ncp)</description>
+  <description>Java driver for the nucleus database (the nucleus protocol, ncp), with a JDBC driver</description>
   <url>https://github.com/davidsarosi92/nucleus</url>
   <licenses>
     <license>
@@ -29,6 +29,10 @@
   <build>
     <!-- The licence in the jar (PLAN.md §M28): META-INF/LICENSE. -->
     <resources>
+      <!-- META-INF/services/java.sql.Driver: the JDBC driver found by its URL. -->
+      <resource>
+        <directory>src/main/resources</directory>
+      </resource>
       <resource>
         <directory>${project.basedir}</directory>
         <includes>

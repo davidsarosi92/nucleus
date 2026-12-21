@@ -647,6 +647,13 @@ fn serve(
         return Ok(());
     }
     out.write_all(&Msg::new(b'R').i32(0).finish())?;
+    // The client's zone (pgjdbc sends its JVM's), if nucleus knows it.
+    let zone = params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("timezone"))
+        .map(|(_, v)| v.clone())
+        .filter(|z| session.set_time_zone(z))
+        .unwrap_or_else(|| "UTC".into());
     for (k, v) in [
         ("server_version", "16.0 (nucleus)"),
         ("server_encoding", "UTF8"),
@@ -654,7 +661,7 @@ fn serve(
         ("DateStyle", "ISO, MDY"),
         ("integer_datetimes", "on"),
         ("standard_conforming_strings", "on"),
-        ("TimeZone", "UTC"),
+        ("TimeZone", zone.as_str()),
         ("IntervalStyle", "postgres"),
         ("is_superuser", "on"),
         (
@@ -1240,15 +1247,6 @@ impl Conn {
         row_description(&mut self.out, columns, formats)
     }
 
-    fn data_row(
-        &mut self,
-        row: &[Value],
-        columns: &[OutColumn],
-        formats: &[i16],
-    ) -> io::Result<()> {
-        data_row(&mut self.out, row, columns, formats)
-    }
-
     fn log(&self, what: &str, text: &str) {
         if let Some(id) = self.log {
             nucleus_server::log!(
@@ -1288,7 +1286,10 @@ impl Conn {
                 broken: None,
                 copying_out: false,
             };
-            let r = self.session.run_into(stmt, &[], &mut rows);
+            // Its timestamptz values' text in the session's zone.
+            let zone = self.session.time_zone();
+            let r =
+                nucleus_sql::ext::with_zone(zone, || self.session.run_into(stmt, &[], &mut rows));
             if let Some(e) = rows.broken {
                 return Err(e);
             }
@@ -1388,11 +1389,15 @@ impl Conn {
                 continue;
             }
             let bytes = b.take(len as usize).map_err(proto)?;
-            params.push(decode_param(
-                bytes,
-                format_for(&formats, i),
-                p.params.get(i).copied().flatten(),
-            )?);
+            // A timestamptz written without a zone is the session's.
+            let zone = self.session.time_zone();
+            params.push(nucleus_sql::ext::with_zone(zone, || {
+                decode_param(
+                    bytes,
+                    format_for(&formats, i),
+                    p.params.get(i).copied().flatten(),
+                )
+            })?);
         }
         let nr = b.count().map_err(proto)?;
         let mut result_formats = Vec::with_capacity(nr);
@@ -1473,7 +1478,10 @@ impl Conn {
                 broken: None,
                 copying_out: false,
             };
-            let r = self.session.run_into(&stmt, &portal.params, &mut rows);
+            let zone = self.session.time_zone();
+            let r = nucleus_sql::ext::with_zone(zone, || {
+                self.session.run_into(&stmt, &portal.params, &mut rows)
+            });
             if let Some(e) = rows.broken {
                 return Err(proto(e));
             }
@@ -1508,13 +1516,16 @@ impl Conn {
         let columns = portal.columns.clone().unwrap_or_default();
         let (rows, tag) = portal.pending.as_mut().expect("just set");
         let mut sent = 0;
+        let zone = self.session.time_zone();
         while let Some(r) = rows.front() {
             if max > 0 && sent == max {
                 break;
             }
             let r = r.clone();
-            self.data_row(&r, &columns, &portal.result_formats)
-                .map_err(proto)?;
+            nucleus_sql::ext::with_zone(zone.clone(), || {
+                data_row(&mut self.out, &r, &columns, &portal.result_formats)
+            })
+            .map_err(proto)?;
             rows.pop_front();
             sent += 1;
         }

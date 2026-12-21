@@ -329,7 +329,7 @@ are marked ✅.
 | | M25 | Multi-region (changefeeds moved to M16.5) | ✅ G1–G5 (2026-12-19: placement by SQL, leader preferences, closed timestamps, follower reads) |
 | | M26 | Assurance from outside, on the code as released: OSS-Fuzz, a confidential-computing mode, an independent security audit (OSTIF) | ⏳ A2a–A2f ✅ (2026-12-19: the confidential mode, mock-tested; A2g on the hardware); A1, A3 wait (outside parties) |
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
-| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18), a Droplet's user data (2026-12-20); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2, 0.3.0, 0.3.1 (2026-12-16 … 20); D3 registries and D4 Docker Hub coded (2026-12-19: each publishes once its account is set; Docker Hub and PyPI switched on 2026-12-20); open: signing (Certum, Apple), the registries' accounts, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
+| | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18), a Droplet's user data (2026-12-20); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2, 0.3.0, 0.3.1, 0.4.0 (2026-12-16 … 21); D3 registries and D4 Docker Hub coded (2026-12-19: each publishes once its account is set; Docker Hub and PyPI switched on 2026-12-20, crates.io, npm and Maven Central (`org.nucleusdb`) with 0.4.0); open: signing (Certum, Apple), the registries' accounts, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
 | | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ✅ (2026-12-15) study written (D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults), U7 ✅ (docs/upgrading.md, the release notes' upgrade part); from the first release on, its corpus checked by every later build |
 
 ---
@@ -22370,6 +22370,58 @@ module and driver versions work with which server.
   than their builder.
   - *Not verified before CI:* nothing of the policy was compiled locally
     (Docker hung that day); CI's first run is its first build.
+
+  *0.4.0 (2026-12-21, the owner's word: what the engine lacked, then the
+  JDBC driver and the Hibernate dialect in it too):* a minor version, as
+  the session's time zone changes what a `timestamptz` reads as.
+  - **Time zones** — tzdata compiled in (2026f from macOS's zoneinfo by
+    `scripts/gen-tzdata.py`, 151 KB; nucleus's own format: each zone's
+    transitions as varint deltas, its types and its POSIX rule, links
+    sharing data), PostgreSQL's rules from its documentation, checked
+    against PostgreSQL 18 (`105_time_zones.slt`, 35 records alike).
+    Where values are written outside a statement (the CLI, the test
+    runner, pg-compat's rows, a parameter cast before the statement's
+    context) the zone is passed in (`tz::with_zone`); two bugs only this
+    found: a `timestamptz` column against a `TIMESTAMP` literal compared
+    raw values in the vector kernel, and `$1::timestamptz` ignored the
+    zone (cast before the session's context).  *Not taken:* PostgreSQL's
+    `timezone_abbreviations` files (the zones' own abbreviations serve
+    input), `TIMETZ`.
+  - **Functions and forms** — `exp` … `radians`, `^`, `chr`, `ascii`,
+    the SHA-2 digests and `sha1` (FIPS 180-4), `statement_timestamp()`
+    per statement, parenthesised set-operation members
+    (`104_math_and_strings.slt`, 22 alike); then what Hibernate's and
+    Django's SQL needed, found by running them: `FETCH FIRST`, `LIKE …
+    ESCAPE` (rewritten to `like_escape`, the matcher unchanged), an alias
+    in `UPDATE` / `DELETE`, `SELECT … FOR UPDATE`, `date_trunc` of an
+    interval (`106_sql_forms.slt`, 26 alike).  `FOR UPDATE` is not
+    PostgreSQL's row lock: the tables read become premises of the commit
+    (`rows_are_premise`, the validated read foreign keys use), so a
+    concurrent writer fails at commit with `40001` and nothing waits, as
+    nucleus's transactions are optimistic throughout; row-level premises (only the
+    rows returned) would cut the false conflicts and are the next step if
+    an application meets them.  `SKIP LOCKED` refused (a queue's `CLAIM`).
+  - **JDBC** (`org.nucleusdb.jdbc`, in the Java driver's jar, no
+    dependency): pgjdbc's behaviour where JDBC leaves room, from its
+    documentation.  Checked: `JdbcTest` (8) against this server and
+    v0.3.1's (CI's old-server job runs it; a `Timestamp` sent with its
+    offset is right on a UTC-only server too).
+  - **Hibernate** (`drivers/hibernate`, `nucleus-hibernate` 0.1.0):
+    `PostgreSQLDialect` extended; `HibernateTest` (11) on 7.4.18 and
+    6.6.59, and a Spring Boot 4.2.1 application by hand (HikariCP,
+    Spring Data repositories, paging, rollback): all pass.  `ALTER TABLE
+    IF EXISTS` not added to the engine (its online-DDL paths branch on
+    the statement); the dialect drops tables `CASCADE` instead.
+  - **Django** (`drivers/django`, `django-nucleus` 0.1.0, a preview, not
+    on PyPI until its pending publisher is set): Django's own suite in
+    the apps tried (2,331 tests): 55 still fail — parameter types in
+    duration arithmetic, JSON's SQL-null cases, `EXPLAIN` formats; the
+    two blocking `select_for_update` tests skipped with their reason.
+    *Read:* Django's PostgreSQL and SQLite backends' source, to learn
+    what each hook means (the grey zone of CLAUDE.md); the backend is
+    written fresh.
+  - Lesson: an ORM's test suite finds a database's missing SQL faster
+    than a list does — Hibernate's first run named four forms in an hour.
 
   *0.1.0, a preview (2026-12-16, the owner's word):* every changelog's
   entries under `## 0.1.0 — 2026-12-16 (preview)` (the never-released

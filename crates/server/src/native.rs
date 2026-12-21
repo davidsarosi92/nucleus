@@ -2021,7 +2021,9 @@ fn run<R: Read, W: Write>(
                 && !matches!(t, DataType::Enum(_))
                 && v.data_type() != Some(t)
             {
-                match v.clone().cast(t) {
+                // A timestamp made a timestamptz: in the session's zone.
+                let zone = session.time_zone();
+                match nucleus_sql::tz::with_zone(zone, || v.clone().cast(t)) {
                     Ok(c) => *v = c,
                     Err(e) => return Ok(Ran::Failed(e)),
                 }

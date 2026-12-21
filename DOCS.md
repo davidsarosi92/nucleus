@@ -1913,7 +1913,7 @@ for one on a terminal — its echo off — and tries once more, as psql asks;
 the default's try counts as a failed login (§M14.25's throttle), cleared
 by the one that succeeds.
 
-> **New in 0.3.2.** `nucleus sql` and `ncsql` ask for the password on a terminal when the server refuses the default, instead of failing.
+> **New in 0.4.0.** `nucleus sql` and `ncsql` ask for the password on a terminal when the server refuses the default, instead of failing.
 
 An error prints its hint
 on a `HINT:` line.  Statements end with `;` (a script on stdin,
@@ -2393,12 +2393,15 @@ the registry lacks its version (`registries.py published <registry>
 <name> <version>`): a driver that kept its version publishes nothing, a
 job run again nothing twice.
 
+Every secret, variable and account setting a release needs — where
+each is kept and why, without values: `docs/release-secrets.md`.
+
 | Registry | Packages | Signed, trusted | The owner sets |
 |---|---|---|---|
 | crates.io (`PUBLISH_CRATES`) | `nucleus-crypto`, `nucleus-wire`, `nucleus-client` (MIT; the server's crates stay unpublished) | trusted publishing (OIDC) after the first version | `CARGO_REGISTRY_TOKEN` for the first; then the trusted publisher (`release.yml`, environment `release`) |
 | npm (`PUBLISH_NPM`) | `nucleus-db` and `nucleus-db-<platform>-<arch>` (the embedded addon for linux-x64, linux-arm64, darwin-arm64, darwin-x64; `os`/`cpu`/`libc`, the driver's optional dependencies, as the driver's `loadAddon` looks for) | provenance (Sigstore) | `NPM_TOKEN` (an automation token), or npm's trusted publisher |
 | PyPI (`PUBLISH_PYPI`) | `nucleus-db`: a wheel per platform with the engine (manylinux x86_64 and aarch64 by the glibc the library needs, macOS arm64 and x86_64, Windows amd64) and the pure-Python one | trusted publishing, attestations | a (pending) trusted publisher: this repository, `release.yml`, `release` |
-| Maven Central (`PUBLISH_MAVEN`) | `io.github.davidsarosi92:nucleus-client` (the jar, `mvn -P release`'s sources and javadoc jars) and `:nucleus-android` (the AAR, its pom, sources, a README as javadoc) | GPG (the release key), a Central Portal bundle with `.asc`, `.md5`, `.sha1` | `MAVEN_CENTRAL_USERNAME` / `MAVEN_CENTRAL_PASSWORD` (a portal user token; the namespace verified) |
+| Maven Central (`PUBLISH_MAVEN`) | `org.nucleusdb:nucleus-client` (the jar, `mvn -P release`'s sources and javadoc jars) and `:nucleus-android` (the AAR, its pom, sources, a README as javadoc) | GPG (the release key), a Central Portal bundle with `.asc`, `.md5`, `.sha1` | `MAVEN_CENTRAL_USERNAME` / `MAVEN_CENTRAL_PASSWORD` (a portal user token; the namespace verified) |
 | SwiftPM (`PUBLISH_SWIFT`) | `nucleus-swift` (the mirror) tagged with the Swift driver's version: a commit on its main whose `Package.swift` names the release's `NucleusEmbedded-<v>.xcframework.zip` by URL and checksum | the checksum (SHA-256) | `DRIVERS_MIRROR_TOKEN` in `release` too |
 | pub.dev (`PUBLISH_PUB`) | `nucleus_db`, by `publish-dart.yml` (started by the release): the release's `dart-engines.json` as `hook/engines.json`, the engine's notices in `engine/` | pub.dev's trust in the workflow | the first version by hand; then "automated publishing" from `publish-dart.yml` with workflow_dispatch enabled |
 
@@ -4343,9 +4346,12 @@ first), key tag `0C` (its bytes escaped as text's), row tag `15`.  `||`,
 `length` and `octet_length` (bytes), `substring` / `substr` (also
 `substring(x FROM a FOR b)`), `position(sub IN x)`, `get_byte`,
 `set_byte`, `encode(b, 'hex' | 'base64' | 'escape')` (base64 lines of 76
-characters, as PostgreSQL's) and `decode`, `sha256` (bytea) and `md5`
-(text or bytea, a hex text) — the digests built in, without a
-dependency.  `crates/testkit/slt/25_bytea.slt` came from PostgreSQL 18.
+characters, as PostgreSQL's) and `decode`, `sha224`, `sha256`, `sha384`,
+`sha512` and `sha1` (bytea; `sha1` is nucleus's, PostgreSQL has it in
+`pgcrypto`'s `digest`) and `md5` (text or bytea, a hex text) — the
+digests built in, without a dependency.
+
+> **New in 0.4.0.** `sha1`, `sha224`, `sha384` and `sha512`.  `crates/testkit/slt/25_bytea.slt` came from PostgreSQL 18.
 
 **`char(n)`** follows the standard: a value is stored padded with blanks
 to `n`; a longer one is `22001` unless the excess is blanks, and an
@@ -4430,12 +4436,40 @@ types (numeric against double as doubles); dates and timestamps compare
 across each other (a date as its midnight); intervals by their span (a
 month as 30 days).  `avg` of integers is numeric.
 
-Date/time: sessions are in UTC.  Input `YYYY-MM-DD`, `YYYY-MM-DD[ T]HH:MM[:SS
-[.f]][zone]` (`Z`, `UTC`, `±HH[:MM]`; ignored for `timestamp`), `epoch`,
-` BC`; intervals as `N unit …` (µs to millennia, fractions spill into
+Date/time: a `timestamptz` is an instant, written and read in the
+session's time zone.  Input `YYYY-MM-DD`, `YYYY-MM-DD[ T]HH:MM[:SS
+[.f]][zone]` (`Z`, `UTC`, `±HH[:MM]`, a zone's name or abbreviation;
+ignored for `timestamp`; without one a `timestamptz` is in the session's
+zone), `epoch`, ` BC`; intervals as `N unit …` (µs to millennia, fractions spill into
 smaller units), `[-]H:M[:S]`, `@ … ago`, ISO 8601 `P…`.  Output is
 PostgreSQL's ISO style (`2024-03-10 12:05:06+00`, `1 year 2 mons 3 days
-04:05:06`).  Arithmetic: `date ± int`, `date - date`, `± interval` (months
+04:05:06`).
+
+> **New in 0.4.0.** Time zones: `SET TIME ZONE`, `AT TIME ZONE`, `AT
+> LOCAL`, `timezone()`, `date_trunc`'s zone; a session was in UTC.
+
+Time zones (`tz`, the rules PostgreSQL's): the IANA database (tzdata, compiled in:
+`crates/sql/src/tz/tzdata.bin`, made by `scripts/gen-tzdata.py`) and
+POSIX rules (`UTC+3`, `EST5EDT`, counting hours west, as POSIX and
+PostgreSQL do).  The session's zone is `SET TIME ZONE 'Europe/Budapest' |
+LOCAL | DEFAULT | INTERVAL '+05:30' HOUR TO MINUTE | -3` (a number and an
+interval count east, shown as `<-03>+03`) or `SET timezone = …`, `SHOW
+timezone`; UTC by default, a PostgreSQL client's startup `TimeZone` taken
+(`modules/pg-compat`), the JDBC driver's set to the JVM's.  As
+PostgreSQL's: a local time a zone skips (spring forward) is read with the
+offset before the change, one it repeats (fall back) with the later
+(standard) one; `timestamptz ± interval` adds months and days by the
+session zone's calendar and the rest as elapsed time (in
+`Europe/Budapest`, `timestamptz '2024-03-30 12:00' + interval '1 day'` is
+12:00 the next day, 23 hours later, and `+ interval '24 hours'` 13:00); `extract`, `date_trunc`, `age`, casts to `date`, `time` and
+`timestamp`, `current_date` and `localtimestamp` read the local clock,
+and `extract(timezone | timezone_hour | timezone_minute …)` the offset.
+`x AT TIME ZONE z` (or `timezone(z, x)`): a `timestamptz` becomes the
+local `timestamp` of zone `z`, a `timestamp` the `timestamptz` of its
+time read in `z`; `AT LOCAL` is the session's zone; `date_trunc(field,
+x, zone)` truncates on `zone`'s clock.  A zone unknown is `22023`.  A
+`timestamptz` compares with a `date` or `timestamp` (through an index
+too) as the session's local time.  Arithmetic: `date ± int`, `date - date`, `± interval` (months
 by the calendar, the day clamped), `timestamp - timestamp` (days and
 time), `interval × / number`.  Typed literals: `DATE '…'`, `INTERVAL '…'`,
 any `type 'text'`.  Arrays: `'{a,"b c",NULL}'`, `ARRAY[…]`,
@@ -4660,8 +4694,8 @@ EXISTS]` (of columns and expressions; `CONCURRENTLY`: built online, §8.7),
 CONSTRAINT [IF EXISTS] n`, `ALTER TABLE … RENAME …`, `… DROP COLUMN …`,
 `… ALTER COLUMN … SET / DROP DEFAULT | SET / DROP NOT NULL`, `ALTER INDEX
 … RENAME TO` (§8.35), `INSERT INTO t [AS a] … VALUES | SELECT | DEFAULT VALUES
-[ON CONFLICT …] [RETURNING]` (`OVERRIDING SYSTEM | USER VALUE` after the columns; `DEFAULT` in a `VALUES` row: the column's default), `UPDATE … SET … [WHERE] [RETURNING]` (`SET c = DEFAULT`), `DELETE … [WHERE]
-[RETURNING]`, `TRUNCATE [TABLE] t, … [CONTINUE | RESTART IDENTITY]
+[ON CONFLICT …] [RETURNING]` (`OVERRIDING SYSTEM | USER VALUE` after the columns; `DEFAULT` in a `VALUES` row: the column's default), `UPDATE t [[AS] a] SET … [WHERE] [RETURNING]` (`SET c = DEFAULT`), `DELETE FROM t [[AS] a] [WHERE]
+[RETURNING]` (with an alias the table is called by it alone), `TRUNCATE [TABLE] t, … [CONTINUE | RESTART IDENTITY]
 [CASCADE | RESTRICT]` (every row deleted as `DELETE` deletes them — in
 the transaction's snapshot, under `DELETE`'s privilege and row policies;
 a table another references by a foreign key only with that one, named or
@@ -4807,12 +4841,18 @@ grouping per set, their rows together, §8.4), `HAVING`, `WINDOW
 name AS (…)`, `UNION |
 EXCEPT | INTERSECT [ALL]` (INTERSECT binding tighter), `VALUES`, `ORDER BY`
 (`ASC|DESC`, `NULLS FIRST|LAST`, positions, aliases, expressions), `LIMIT`,
-`OFFSET`.  Expressions: arithmetic, `||`, the integers' bitwise `& | #
+`OFFSET` (`OFFSET n ROWS FETCH {FIRST | NEXT} [n] {ROW | ROWS} ONLY`,
+SQL's form; `WITH TIES` is `0A000`), a parenthesised member of a set
+operation (`(SELECT … ORDER BY … LIMIT n) UNION (…)`), `SELECT … FOR
+UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF t, …] [NOWAIT]` (below).
+Expressions: arithmetic, `^` (power, left-associative, binding tighter
+than `*` and looser than a sign, as PostgreSQL's), `||`, the integers' bitwise `& | #
 ~ << >>` (shifts wrapping as PostgreSQL's), comparisons, `AND/OR/NOT`, `IS
 [NOT] NULL|TRUE|FALSE|UNKNOWN|DISTINCT FROM`, `[NOT] BETWEEN`, `[NOT] IN (list |
 subquery)` (of an empty subquery, `IN` is false and `NOT IN` true, a
 NULL operand's too), `[NOT] EXISTS`, `op ANY|SOME|ALL (array | subquery)`, scalar
-subqueries, `[NOT] LIKE / ILIKE`, `~ ~* !~ !~*` (regular expressions,
+subqueries, `[NOT] LIKE / ILIKE … [ESCAPE c]` (`ESCAPE ''`: none; also
+`like_escape(pattern, c)`), `~ ~* !~ !~*` (regular expressions,
 linear-time), `CASE`, `CAST` / `::`, typed literals (`INTERVAL '90' DAY`,
 `INTERVAL '5' DAY TO HOUR`: a bare number counts the last field, the
 value cut below it, as in PostgreSQL), `E'…'` strings,
@@ -4824,9 +4864,11 @@ and dimensions ignored; issue #24), `extract(field FROM x)`, `position(sub IN s)
 FOR m)`, `overlay(s PLACING r FROM n [FOR m])`, `trim([LEADING | TRAILING |
 BOTH] [chars] FROM s)`.  Functions: `lower upper length trim substr
 left right replace repeat strpos concat lpad rpad ltrim rtrim btrim
-split_part concat_ws translate reverse initcap overlay quote_ident quote_literal cbrt coalesce nullif greatest least abs round trunc floor
-ceil sign mod sqrt power regexp_replace version now current_timestamp
-current_date localtimestamp clock_timestamp extract date_part date_trunc
+split_part concat_ws translate reverse initcap overlay quote_ident quote_literal chr ascii cbrt coalesce nullif greatest least abs round trunc floor
+ceil sign mod sqrt power exp ln log log10 pi sin cos tan cot asin acos atan
+atan2 degrees radians regexp_replace version now current_timestamp
+current_date localtimestamp statement_timestamp transaction_timestamp
+clock_timestamp timezone extract date_part date_trunc
 make_date age justify_days justify_hours justify_interval to_timestamp
 array_length array_upper array_lower cardinality array_append
 arraycontains arraycontained arrayoverlap array_to_string pg_typeof current_user current_database current_schema
@@ -4842,8 +4884,33 @@ OVER name | ([name] [PARTITION BY …] [ORDER BY …] [ROWS | RANGE | GROUPS
 OTHERS]])`, a bound `UNBOUNDED PRECEDING | n PRECEDING | CURRENT ROW | n
 FOLLOWING | UNBOUNDED FOLLOWING` (§8.5).
 
-Not yet: `COPY … TO` or `FROM` a server-side file, `TIMETZ`, time zones other than
-UTC, multi-dimensional arrays, user functions,
+> **New in 0.4.0.** `exp`, `ln`, `log`, `log10`, the trigonometric
+> functions, `pi`, `degrees`, `radians`, `^`, `chr`, `ascii`; `FETCH
+> FIRST`, `LIKE … ESCAPE`, parenthesised set-operation members, an
+> alias in `UPDATE` and `DELETE`, `SELECT … FOR UPDATE`.
+
+> **Changed in 0.4.0.** `statement_timestamp()` is each statement's
+> start; it was the transaction's, as `now()` is.
+
+As PostgreSQL's: `ln`, `log` and `log10` of zero or a negative are
+`2201E`, `exp` past a double `22003`.
+`now()`, `current_timestamp` and `transaction_timestamp()` are the
+transaction's start, `statement_timestamp()` the statement's,
+`clock_timestamp()` the moment it is called.
+
+**Locking reads.** `SELECT … FOR UPDATE` (and its `NO KEY UPDATE`,
+`SHARE`, `KEY SHARE`, `OF t`, `NOWAIT` forms, all alike) reads as the
+query does and makes the rows of every table it reads premises of the
+commit, as a foreign key's check is (§8.10): of it and a transaction
+that wrote to them after its snapshot, one fails with `40001` — at any
+isolation level.  Nothing waits, so `NOWAIT` is what it always does; a
+lock is on the tables read, not on the rows returned (a write to another
+row of them conflicts too).  Not in a read-only transaction (`25006`);
+`SKIP LOCKED` is `0A000` (a queue's `CLAIM`, §8.45, takes rows for one
+worker).  PostgreSQL locks the rows and makes the other writer wait.
+
+Not yet: `COPY … TO` or `FROM` a server-side file, `TIMETZ`,
+multi-dimensional arrays, user functions,
 the rest of issue #16's forms.
 
 ### 8.4 Binder (`binder`)
@@ -14284,7 +14351,13 @@ vector as a `Float32Array`, `SparseVector` (`dims`, `indices` from 0,
 makes (a plain object parameter is json; `new Json(x)` sends an array or
 a string as json), `Ext` (another registered type), arrays, `null`; errors are `NucleusError` with `code`.
 
-**Java:** `drivers/java`, package `io.github.davidsarosi92.nucleus` (Java
+> **Changed in 0.4.0.** The Java driver's package and Maven group are
+> `org.nucleusdb` (`org.nucleusdb:nucleus-client`); they were
+> `io.github.davidsarosi92.nucleus` and `io.github.davidsarosi92`.  The
+> Android library's are `org.nucleusdb.android` and
+> `org.nucleusdb:nucleus-android`.
+
+**Java:** `drivers/java`, package `org.nucleusdb` (Java
 17+, `javac` or Maven).  `NucleusClient.connect(new Config())`,
 `query(sql, params...)` → `Result` (`rows()`, `records()`), `queryAll`,
 `transaction(fn)`, `NucleusException` with `code()`; values as `Boolean`,
@@ -14298,6 +14371,37 @@ JSON library), `Ext` (another registered type), `List`.
 `NucleusClient.connect(in, out, transport, config)` logs in over a pair
 of streams of the caller's (the embedded edition's session on Android).
 The driver uses no API newer than Android 8 (API 26) has.
+
+> **New in 0.4.0.** A JDBC driver in the Java driver's jar
+> (`org.nucleusdb.jdbc.NucleusDriver`, `jdbc:nucleus://…`) and a
+> Hibernate dialect (`org.nucleusdb:nucleus-hibernate`).
+
+**JDBC** (`org.nucleusdb.jdbc`, in the same jar; not in the Android
+library, whose `java.sql` lacks parts): `jdbc:nucleus://host[:port][,…]
+/database?…` (the driver's `Config` as URL keys: `user`, `password`,
+`token`, `tls`, `tlsCa`, `tlsVerify`, `tlsCert`, `tlsKey`, `target`,
+`loadBalance`, `timeout`, `applicationName`, `timeZone`), found by
+`DriverManager` itself; `NucleusDataSource`.  `?` parameters become
+`$n` (outside quotes, comments and dollar quotes; `??` a `?`), the JDBC
+escapes are rewritten; auto-commit off begins a block at the next
+statement; savepoints, isolation, read-only; generated keys through
+`RETURNING`; batches as one pipeline; a fetch size streams a result (a
+cursor, protocol version 6) with auto-commit off, the rest read in
+before another statement runs on the connection.  The session's zone is
+the JVM's (`SET TIME ZONE` at connect), and a `java.sql.Timestamp`
+parameter goes as text with its offset — pgjdbc's way, from its
+documentation, so that a `timestamp` takes the wall clock and a
+`timestamptz` the instant, on a server of any zone.  `DatabaseMetaData`
+reads `nc_catalog` (there is no `information_schema`).  SQLSTATEs map to
+`SQLException`'s subclasses.  **Hibernate** (`drivers/hibernate`,
+`org.nucleusdb.hibernate.NucleusDialect`, found by itself through
+`NucleusDialectResolver`): PostgreSQL's dialect with nucleus's
+differences — sequences from `nc_catalog.sequences`, LOBs as `bytea` and
+`text`, no `ALTER TABLE IF EXISTS` (foreign keys dropped with their
+tables by `CASCADE`), `FOR UPDATE` as above (§8.3) —, on Hibernate 7 and
+6.6; Spring Boot names the driver's class
+(`spring.datasource.driver-class-name`).  Tests: `JdbcTest`,
+`HibernateTest` (`scripts/driver-tests.sh … java hibernate`).
 
 **Swift:** `drivers/swift`, a Swift package (iOS 15+, macOS 12+; Linux)
 over the C driver, compiled as it is (`CNucleus`).  Product `Nucleus`:

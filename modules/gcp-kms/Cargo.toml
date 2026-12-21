@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-gcp-kms"
 description = "nucleus's root key kept in Google Cloud KMS: the data keys wrapped and unwrapped by Cloud KMS, the root never leaving it"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -15,15 +15,15 @@ extension-api = 1
 
 [dependencies]
 nucleus-http = { version = "0.1.0", path = "../http" }
-nucleus-server = { version = "0.3.0", path = "../../crates/server" }
-nucleus-sql = { version = "0.3.0", path = "../../crates/sql" }
+nucleus-server = { version = "0.4.0", path = "../../crates/server" }
+nucleus-sql = { version = "0.4.0", path = "../../crates/sql" }
 # A service account's token request is a JWT signed with its RSA key
 # (RS256); ring is what rustls (nucleus-http) already brings.
 ring = "0.17"
 serde_json = "1"
 
 [dev-dependencies]
-nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
+nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
 
 [features]
 # A stand-in Cloud KMS, token endpoint and metadata server on a loopback

@@ -187,7 +187,11 @@ fn format_of(name: &str) -> Result<&'static str> {
 enum F {
     Encode,
     Decode,
+    Sha1,
+    Sha224,
     Sha256,
+    Sha384,
+    Sha512,
     Md5,
     GetByte,
     SetByte,
@@ -218,7 +222,9 @@ impl ScalarFunction for ByteFn {
 
     fn arity(&self) -> RangeInclusive<usize> {
         match self.0 {
-            F::Sha256 | F::Md5 | F::OctetLength => 1..=1,
+            F::Sha1 | F::Sha224 | F::Sha256 | F::Sha384 | F::Sha512 | F::Md5 | F::OctetLength => {
+                1..=1
+            }
             F::Encode | F::Decode | F::GetByte => 2..=2,
             F::SetByte => 3..=3,
         }
@@ -229,7 +235,9 @@ impl ScalarFunction for ByteFn {
         let (a, r) = match self.0 {
             F::Encode => (vec![Arg::Untyped(Bytea), Arg::Untyped(Text)], Text),
             F::Decode => (vec![Arg::Untyped(Text), Arg::Untyped(Text)], Bytea),
-            F::Sha256 => (vec![Arg::Untyped(Bytea)], Bytea),
+            F::Sha1 | F::Sha224 | F::Sha256 | F::Sha384 | F::Sha512 => {
+                (vec![Arg::Untyped(Bytea)], Bytea)
+            }
             // md5 and octet_length take text or bytea (an untyped literal:
             // text).
             F::Md5 | F::OctetLength => {
@@ -294,7 +302,11 @@ impl ScalarFunction for ByteFn {
                     _ => parse_escape(s)?,
                 })
             }
+            F::Sha1 => blob(nucleus_crypto::sha1(bytes(&args[0])?).to_vec()),
+            F::Sha224 => blob(nucleus_crypto::sha224(bytes(&args[0])?).to_vec()),
             F::Sha256 => blob(nucleus_crypto::sha256(bytes(&args[0])?).to_vec()),
+            F::Sha384 => blob(nucleus_crypto::sha384(bytes(&args[0])?).to_vec()),
+            F::Sha512 => blob(nucleus_crypto::sha512(bytes(&args[0])?).to_vec()),
             F::Md5 => Value::Text(hex(&nucleus_crypto::md5(match &args[0] {
                 Value::Text(s) => s.as_bytes(),
                 Value::Char(s) => crate::types::unpadded(s).as_bytes(),
@@ -336,7 +348,11 @@ pub(crate) fn register(r: &mut Registry) -> Result<()> {
     for (f, name) in [
         (F::Encode, "encode"),
         (F::Decode, "decode"),
+        (F::Sha1, "sha1"),
+        (F::Sha224, "sha224"),
         (F::Sha256, "sha256"),
+        (F::Sha384, "sha384"),
+        (F::Sha512, "sha512"),
         (F::Md5, "md5"),
         (F::GetByte, "get_byte"),
         (F::SetByte, "set_byte"),

@@ -76,7 +76,7 @@ test vectors, which every driver's tests check.  A key comes from a
 | C++ | [`cpp/`](cpp) — `nucleus.hpp` (C++17, over the C driver) | `std::variant` |
 | Python | [`python/`](python) — package `nucleus` (3.8+) | `int`, `Decimal`, `datetime`, … |
 | JavaScript / TypeScript | [`js/`](js) — `nucleus-db` (Node 18+) | `number`/`bigint`, `Decimal`, `Date`, … |
-| Java | [`java/`](java) — `io.github.davidsarosi92.nucleus` (Java 17+; Android 8+) | `Long`, `BigDecimal`, `java.time`, … |
+| Java | [`java/`](java) — `org.nucleusdb` (Java 17+; Android 8+), a JDBC driver too | `Long`, `BigDecimal`, `java.time`, … |
 | Swift | [`swift/`](swift) — package `Nucleus` (iOS 15+, macOS 12+, Linux; over the C driver) | `Value` enum: `Int64`, `Numeric`, `Date`, `UUID`, … |
 | Dart / Flutter | [`dart/`](dart) — package `nucleus_db` (Dart 3.10+; Flutter on phones, desktops and the web; the database in the app, Hive-like boxes) | `int`, `Decimal`, `DateTime`, `Uuid`, … |
 
@@ -85,6 +85,12 @@ JavaScript (`connect("file:app.db")`, also in a browser), iOS
 ([`swift/`](swift), product `NucleusEmbedded`) and Android
 ([`android/`](android), a Kotlin library over the Java driver) — the
 same API as against a server.
+
+Frameworks: [`django/`](django) — Django's database backend
+(`django-nucleus`, over the Python driver); [`hibernate/`](hibernate) —
+Hibernate's dialect (`org.nucleusdb:nucleus-hibernate`, over the Java
+driver's JDBC driver): Hibernate ORM, JPA, Spring Data JPA and Spring
+Boot.
 
 Examples for each are in [`../examples`](../examples).
 

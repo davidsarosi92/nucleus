@@ -61,22 +61,37 @@ const FUNCTIONS: &[(Func, &[&str], RangeInclusive<usize>)] = &[
     (Func::Mod, &["mod"], 2..=2),
     (
         Func::Now,
-        &[
-            "now",
-            "current_timestamp",
-            "transaction_timestamp",
-            "statement_timestamp",
-        ],
+        &["now", "current_timestamp", "transaction_timestamp"],
         0..=0,
     ),
+    (Func::StatementTimestamp, &["statement_timestamp"], 0..=0),
     (Func::ClockTimestamp, &["clock_timestamp"], 0..=0),
+    (Func::Exp, &["exp"], 1..=1),
+    (Func::Ln, &["ln"], 1..=1),
+    (Func::Log, &["log"], 1..=2),
+    (Func::Log10, &["log10"], 1..=1),
+    (Func::Sin, &["sin"], 1..=1),
+    (Func::Cos, &["cos"], 1..=1),
+    (Func::Tan, &["tan"], 1..=1),
+    (Func::Cot, &["cot"], 1..=1),
+    (Func::Asin, &["asin"], 1..=1),
+    (Func::Acos, &["acos"], 1..=1),
+    (Func::Atan, &["atan"], 1..=1),
+    (Func::Atan2, &["atan2"], 2..=2),
+    (Func::Pi, &["pi"], 0..=0),
+    (Func::Degrees, &["degrees"], 1..=1),
+    (Func::Radians, &["radians"], 1..=1),
+    (Func::Chr, &["chr"], 1..=1),
+    (Func::Ascii, &["ascii"], 1..=1),
+    (Func::LikeEscape, &["like_escape"], 2..=2),
     (Func::CurrentDate, &["current_date"], 0..=0),
     (Func::LocalTimestamp, &["localtimestamp"], 0..=0),
     (Func::LocalTime, &["localtime"], 0..=0),
     (Func::MakeTime, &["make_time"], 3..=3),
     (Func::Extract, &["extract"], 2..=2),
     (Func::DatePart, &["date_part"], 2..=2),
-    (Func::DateTrunc, &["date_trunc"], 2..=2),
+    (Func::DateTrunc, &["date_trunc"], 2..=3),
+    (Func::Timezone, &["timezone"], 2..=2),
     (Func::MakeDate, &["make_date"], 3..=3),
     (Func::Age, &["age"], 1..=2),
     (Func::JustifyDays, &["justify_days"], 1..=1),
@@ -226,6 +241,7 @@ impl ScalarFunction for BuiltinFn {
         match self.func {
             Func::ClockTimestamp => Volatility::Volatile,
             Func::Now
+            | Func::StatementTimestamp
             | Func::CurrentDate
             | Func::LocalTimestamp
             | Func::LocalTime
@@ -497,6 +513,38 @@ fn signature(f: Func, args: &[ArgInfo]) -> Result<Signature> {
             Returns::Type(Some(Text)),
         )),
         Func::Sqrt | Func::Power => keep(Some(Float)),
+        // Of doubles (PostgreSQL's numeric forms of exp, ln and log are
+        // computed in doubles here too).
+        Func::Exp
+        | Func::Ln
+        | Func::Log
+        | Func::Log10
+        | Func::Sin
+        | Func::Cos
+        | Func::Tan
+        | Func::Cot
+        | Func::Asin
+        | Func::Acos
+        | Func::Atan
+        | Func::Atan2
+        | Func::Pi
+        | Func::Degrees
+        | Func::Radians => Ok(Signature::new(
+            vec![Arg::Convert(Float); n],
+            Returns::Type(Some(Float)),
+        )),
+        Func::Chr => Ok(Signature::new(
+            vec![Arg::Untyped(Integer)],
+            Returns::Type(Some(Text)),
+        )),
+        Func::Ascii => Ok(Signature::new(
+            vec![Arg::Untyped(Text)],
+            Returns::Type(Some(Integer)),
+        )),
+        Func::LikeEscape => Ok(Signature::new(
+            vec![Arg::Untyped(Text), Arg::Untyped(Text)],
+            Returns::Type(Some(Text)),
+        )),
         // round(int, n) and trunc(int) are numeric.
         Func::Round | Func::Trunc
             if t(0).is_some_and(DataType::is_integer) && (f == Func::Trunc || n == 2) =>
@@ -519,10 +567,12 @@ fn signature(f: Func, args: &[ArgInfo]) -> Result<Signature> {
         | Func::Sign
         | Func::Nullif => keep(t(0)),
         Func::Mod => keep(arith_type(BinaryOp::Mod, t(0), t(1)).flatten()),
-        Func::Now | Func::ClockTimestamp | Func::ToTimestamp => Ok(Signature::new(
-            vec![Arg::Untyped(Float); n],
-            Returns::Type(Some(TimestampTz)),
-        )),
+        Func::Now | Func::StatementTimestamp | Func::ClockTimestamp | Func::ToTimestamp => {
+            Ok(Signature::new(
+                vec![Arg::Untyped(Float); n],
+                Returns::Type(Some(TimestampTz)),
+            ))
+        }
         Func::CurrentDate | Func::MakeDate => keep(Some(Date)),
         Func::LocalTimestamp => keep(Some(Timestamp)),
         Func::LocalTime => keep(Some(Time)),
@@ -546,9 +596,7 @@ fn signature(f: Func, args: &[ArgInfo]) -> Result<Signature> {
             } else {
                 (Arg::Keep, t(1))
             };
-            if t1.is_some_and(|t| !t.is_datetime() && t != Interval && t != Time)
-                || (f == Func::DateTrunc && t1 == Some(Time))
-            {
+            if t1.is_some_and(|t| !t.is_datetime() && t != Interval && t != Time) {
                 return Err(Error::undefined_function(format!(
                     "function {}(text, {}) does not exist",
                     f.name(),
@@ -560,13 +608,46 @@ fn signature(f: Func, args: &[ArgInfo]) -> Result<Signature> {
                 Func::DatePart => Some(Float),
                 _ => match t1 {
                     Some(Date) => Some(TimestampTz),
+                    // A time is cut as the interval it casts to (PostgreSQL's).
+                    Some(Time) => Some(Interval),
                     t => t,
                 },
             };
-            Ok(Signature::new(
-                vec![Arg::Untyped(Text), a1],
-                Returns::Type(returns),
-            ))
+            let mut a = vec![Arg::Untyped(Text), a1];
+            if n == 3 {
+                // date_trunc(unit, timestamptz, zone).
+                if t1.is_some_and(|t| t != TimestampTz) {
+                    return Err(Error::undefined_function(format!(
+                        "function date_trunc(text, {}, text) does not exist",
+                        type_name(t1)
+                    )));
+                }
+                a[1] = Arg::Untyped(TimestampTz);
+                a.push(Arg::Untyped(Text));
+            }
+            Ok(Signature::new(a, Returns::Type(returns)))
+        }
+        // timezone(zone, x), `x AT TIME ZONE zone`: a timestamptz's local
+        // time there (a timestamp), or a timestamp's instant read there.
+        Func::Timezone => {
+            let zone = if t(0) == Some(Interval) {
+                Arg::Keep
+            } else {
+                Arg::Untyped(Text)
+            };
+            let (x, returns) = match t(1) {
+                Some(Timestamp) if !args[1].text_literal => (Arg::Keep, TimestampTz),
+                Some(TimestampTz | Date) | None => (Arg::Untyped(TimestampTz), Timestamp),
+                Some(Text) if args[1].text_literal => (Arg::Untyped(TimestampTz), Timestamp),
+                t1 => {
+                    return Err(Error::undefined_function(format!(
+                        "function timezone({}, {}) does not exist",
+                        type_name(t(0)),
+                        type_name(t1)
+                    )));
+                }
+            };
+            Ok(Signature::new(vec![zone, x], Returns::Type(Some(returns))))
         }
         Func::Age => Ok(Signature::new(
             args.iter()

@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-console"
 description = "The nucleus web console: a page served by the server to browse tables, run SQL, see plans drawn and the linter's findings"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -17,14 +17,14 @@ extension-api = 1
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
 nucleus-http-serve = { version = "0.1.0", path = "../http-serve" }
-nucleus-kv = { version = "0.3.0", path = "../../crates/kv" }
-nucleus-sql = { version = "0.3.0", path = "../../crates/sql" }
-nucleus-server = { version = "0.3.0", path = "../../crates/server" }
+nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
+nucleus-sql = { version = "0.4.0", path = "../../crates/sql" }
+nucleus-server = { version = "0.4.0", path = "../../crates/server" }
 # The page's requests and replies.
 serde_json = "1"
 
 [dev-dependencies]
-nucleus-platform = { version = "0.3.0", path = "../../crates/platform" }
+nucleus-platform = { version = "0.4.0", path = "../../crates/platform" }
 
 [lints.rust]
 unsafe_code = "forbid"
