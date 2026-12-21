@@ -17,7 +17,8 @@
 //! replace a node — printed, for PLAN.md; a pause past [`PAUSE_BOUND`]
 //! fails it.
 
-use std::net::TcpListener;
+mod ports;
+
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -365,12 +366,7 @@ fn a_cluster_of_servers_through_failures() {
     let root = std::env::temp_dir().join(format!("nucleus-c5-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let ports: Vec<u16> = {
-        let ls: Vec<_> = (0..5)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
-    };
+    let ports = ports::spare_ports(5);
     let at = |i: usize| format!("127.0.0.1:{}", ports[i]);
     let dir = |i: usize| root.join(format!("n{i}"));
     let (ok, out) = nucleus(&[

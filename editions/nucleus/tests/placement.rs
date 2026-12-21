@@ -9,7 +9,8 @@
 //! TIME`) is then answered by zone a's own member, which leads nothing
 //! (§M25 G3, G4).
 
-use std::net::TcpListener;
+mod ports;
+
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -145,12 +146,7 @@ fn leaders_go_where_placement_says() {
     let root = std::env::temp_dir().join(format!("nucleus-place-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let ports: Vec<u16> = {
-        let ls: Vec<_> = (0..6)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
-    };
+    let ports = ports::spare_ports(6);
     let (node_ports, sql_ports) = (ports[..3].to_vec(), ports[3..].to_vec());
     let at = |i: usize| format!("127.0.0.1:{}", node_ports[i]);
     let dir = |i: usize| root.join(format!("n{i}"));

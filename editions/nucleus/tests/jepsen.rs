@@ -32,6 +32,8 @@
 //! `ELLE_OUT` keeps the history.  Unix only (signals).
 #![cfg(unix)]
 
+mod ports;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -941,12 +943,7 @@ fn a_cluster_through_a_nemesis() {
     let root = std::env::temp_dir().join(format!("nucleus-jepsen-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let ports: Vec<u16> = {
-        let ls: Vec<_> = (0..2 * NODES)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
-    };
+    let ports = ports::spare_ports(2 * NODES);
     let (node_ports, sql_ports) = (ports[..NODES].to_vec(), ports[NODES..].to_vec());
     let listen = |i: usize| format!("127.0.0.1:{}", node_ports[i]);
     // Every node's way in: through its proxy.

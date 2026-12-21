@@ -10,7 +10,8 @@
 //! total never changes, through every server: a transfer whose answer was
 //! lost happened whole or not at all.
 
-use std::net::TcpListener;
+mod ports;
+
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -176,12 +177,7 @@ fn sql_on_a_cluster_through_a_nodes_death() {
     let root = std::env::temp_dir().join(format!("nucleus-csql-kill-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let ports: Vec<u16> = {
-        let ls: Vec<_> = (0..6)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        ls.iter().map(|l| l.local_addr().unwrap().port()).collect()
-    };
+    let ports = ports::spare_ports(6);
     let (node_ports, sql_ports) = (ports[..3].to_vec(), ports[3..].to_vec());
     let at = |i: usize| format!("127.0.0.1:{}", node_ports[i]);
     let dir = |i: usize| root.join(format!("n{i}"));
