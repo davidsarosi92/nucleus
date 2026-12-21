@@ -10,6 +10,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.4.3 — 2026-12-21 (preview)
+
+- The release publishes to crates.io by trusted publishing alone, as to
+  npm: no token (`docs/release-secrets.md`).
 - The Hibernate dialect and Django's backend have read-only repositories
   of their own too, `nucleus-hibernate` and `nucleus-django`, mirrored
   from `drivers/` (`scripts/drivers-mirror.py`).

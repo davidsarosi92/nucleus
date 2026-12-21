@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-21 (preview)
+
 - A test fixed: the CMS envelope's tampering check changed the content's
   last byte, which AES-CBC decrypts to a random pad, valid about one
   time in 256 (seen once on 32-bit Linux in CI); it changes the block

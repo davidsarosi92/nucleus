@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-confidential"
 description = "nucleus's root key released only to an attested trusted execution environment: AWS Nitro Enclaves with KMS, AMD SEV-SNP with Azure Attestation and Key Vault, SEV-SNP or TDX with a Trustee key broker"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
