@@ -32,7 +32,10 @@ const SLACK: usize = 32;
 pub fn decompress(input: &[u8], len: usize) -> Result<Vec<u8>> {
     let out = decode(input, len, vec![0; len + SLACK])?;
     if out.len() != len {
-        return Err(bad(format!("decompressed to {} bytes, not {len}", out.len())));
+        return Err(bad(format!(
+            "decompressed to {} bytes, not {len}",
+            out.len()
+        )));
     }
     Ok(out)
 }
@@ -103,9 +106,7 @@ fn decode(input: &[u8], limit: usize, buf: Vec<u8>) -> Result<Vec<u8>> {
 
 /// `n` bytes at `i`, little-endian.
 fn le(src: &[u8], i: usize, n: usize) -> Result<u64> {
-    let b = src
-        .get(i..i + n)
-        .ok_or_else(|| bad("truncated"))?;
+    let b = src.get(i..i + n).ok_or_else(|| bad("truncated"))?;
     Ok(b.iter().rev().fold(0u64, |a, &x| (a << 8) | u64::from(x)))
 }
 
@@ -339,8 +340,20 @@ impl Decoder {
         }
         let tables = tables();
         i += Fse::set(&mut self.ll, modes >> 6, &src[i..], &tables.ll, Codes::Ll)?;
-        i += Fse::set(&mut self.of, (modes >> 4) & 3, &src[i..], &tables.of, Codes::Of)?;
-        i += Fse::set(&mut self.ml, (modes >> 2) & 3, &src[i..], &tables.ml, Codes::Ml)?;
+        i += Fse::set(
+            &mut self.of,
+            (modes >> 4) & 3,
+            &src[i..],
+            &tables.of,
+            Codes::Of,
+        )?;
+        i += Fse::set(
+            &mut self.ml,
+            (modes >> 2) & 3,
+            &src[i..],
+            &tables.ml,
+            Codes::Ml,
+        )?;
         let (ll, of, ml) = (
             self.ll.as_deref().unwrap(),
             self.of.as_deref().unwrap(),
@@ -646,15 +659,15 @@ impl Huffman {
     /// One stream decoded into all of `out`.
     fn stream(&self, src: &[u8], out: &mut [u8]) -> Result<()> {
         let mut br = Back::new(src)?;
-        let mut chunks = out.chunks_exact_mut(4);
-        for c in &mut chunks {
+        let (chunks, rest) = out.as_chunks_mut::<4>();
+        for c in chunks {
             br.reload();
             for o in c {
                 *o = self.next(&mut br);
             }
         }
         br.reload();
-        for o in chunks.into_remainder() {
+        for o in rest {
             *o = self.next(&mut br);
         }
         if !br.finished() {
@@ -938,9 +951,7 @@ fn read_counts(src: &[u8], max: usize, max_log: u32) -> Result<(Vec<i16>, u32, u
             loop {
                 let r = peek(pos, 2);
                 pos += 2;
-                for _ in 0..r {
-                    norm.push(0);
-                }
+                norm.extend(std::iter::repeat_n(0, r as usize));
                 if r != 3 {
                     break;
                 }
@@ -966,6 +977,7 @@ fn read_counts(src: &[u8], max: usize, max_log: u32) -> Result<(Vec<i16>, u32, u
 // ---------------------------------------------------------------------
 
 /// Literal length codes: (baseline, extra bits).
+#[rustfmt::skip]
 const LL_CODES: [(u32, u32); 36] = [
     (0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0),
     (8, 0), (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (14, 0), (15, 0),
@@ -975,6 +987,7 @@ const LL_CODES: [(u32, u32); 36] = [
 ];
 
 /// Match length codes: (baseline, extra bits).
+#[rustfmt::skip]
 const ML_CODES: [(u32, u32); 53] = [
     (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 0),
     (11, 0), (12, 0), (13, 0), (14, 0), (15, 0), (16, 0), (17, 0), (18, 0),
@@ -1022,9 +1035,49 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(name)
     }
 
+    /// The next of xorshift64's numbers.
+    fn next(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    /// `n` bytes of text: words picked by xorshift64, twelve to a line.
+    fn words(n: usize) -> Vec<u8> {
+        const WORDS: [&str; 16] = [
+            "the",
+            "database",
+            "of",
+            "a",
+            "commit",
+            "replica",
+            "and",
+            "page",
+            "is",
+            "to",
+            "Zstandard",
+            "with",
+            "sequence",
+            "literal",
+            "in",
+            "offset",
+        ];
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut out = Vec::new();
+        let mut k = 0;
+        while out.len() < n {
+            out.extend_from_slice(WORDS[(next(&mut x) % 16) as usize].as_bytes());
+            k += 1;
+            out.push(if k % 12 == 0 { b'\n' } else { b' ' });
+        }
+        out.truncate(n);
+        out
+    }
+
     /// tests/gen_zstd.py's inputs, made again.
     fn inputs() -> Vec<(&'static str, Vec<u8>)> {
-        let text = std::fs::read(data("../../LICENSES/AGPL-3.0-only.txt")).unwrap();
+        let text = words(30_000);
         let numbers: Vec<u8> = (0..3000i64)
             .flat_map(|i| {
                 let mut b = i.to_le_bytes().to_vec();
@@ -1036,13 +1089,19 @@ mod tests {
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut noise = Vec::new();
         while noise.len() < 2000 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            noise.extend_from_slice(&x.to_le_bytes());
+            noise.extend_from_slice(&next(&mut x).to_le_bytes());
         }
         noise.truncate(2000);
-        let mixed = [&text[..], &text, &noise, &zeros[..5000], &numbers, &text, &text].concat();
+        let mixed = [
+            &text[..],
+            &text,
+            &noise,
+            &zeros[..5000],
+            &numbers,
+            &text,
+            &text,
+        ]
+        .concat();
         vec![
             ("text", text),
             ("numbers", numbers),
@@ -1059,8 +1118,10 @@ mod tests {
     fn the_reference_implementations_frames() {
         for (name, want) in inputs() {
             for level in ["1", "3", "19"] {
-                let z = std::fs::read(data(&format!("tests/data/zstd/{name}-{level}.zst"))).unwrap();
-                let got = decompress(&z, want.len()).unwrap_or_else(|e| panic!("{name}-{level}: {e}"));
+                let z =
+                    std::fs::read(data(&format!("tests/data/zstd/{name}-{level}.zst"))).unwrap();
+                let got =
+                    decompress(&z, want.len()).unwrap_or_else(|e| panic!("{name}-{level}: {e}"));
                 assert!(got == want, "{name}-{level}");
                 assert!(decompress_up_to(&z, want.len()).unwrap() == want);
                 assert!(decompress(&z, want.len() - 1).is_err());
