@@ -13,6 +13,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - The Hibernate dialect and Django's backend have read-only repositories
   of their own too, `nucleus-hibernate` and `nucleus-django`, mirrored
   from `drivers/` (`scripts/drivers-mirror.py`).
+- The SQL parser finds each parenthesis's match once, when it reads a
+  statement: deeply nested parentheses were quadratic in their depth
+  (found by the `sql_parse` fuzzer: 3000 levels took 123 ms, and over
+  10 s in its instrumented build; now 0.5 ms).
 - Tests: the write watch's waiter test times its wait from before the
   writer starts, so a writer already asleep when `spawn` returns no
   longer makes it fail.

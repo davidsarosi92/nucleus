@@ -175,6 +175,11 @@ pub const SET_OP_WEIGHT: usize = 3;
 struct Parser<'a> {
     sql: &'a str,
     toks: Vec<(Token, usize)>,
+    /// For each `(` among `toks`, where its `)` is (`usize::MAX` when it
+    /// has none): found once, so [`query_at`](Self::query_at) looks it
+    /// up — scanning for it at each parenthesis made a fuzzed `SELECT
+    /// ((((…1))))` of 3000 levels quadratic.
+    closes: Vec<usize>,
     pos: usize,
     /// The frames (expressions, queries, FROM items) being parsed.
     depth: usize,
@@ -254,9 +259,24 @@ fn qualified_interval(s: &str, last: IntervalField) -> Result<crate::datetime::I
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Self> {
+        let toks = tokenize(sql)?;
+        let mut closes = vec![usize::MAX; toks.len()];
+        let mut open = Vec::new();
+        for (i, (t, _)) in toks.iter().enumerate() {
+            match t {
+                Token::Op("(") => open.push(i),
+                Token::Op(")") => {
+                    if let Some(o) = open.pop() {
+                        closes[o] = i;
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(Self {
             sql,
-            toks: tokenize(sql)?,
+            toks,
+            closes,
             pos: 0,
             depth: 0,
             links: 0,
@@ -4606,22 +4626,11 @@ impl<'a> Parser<'a> {
             return false;
         }
         // The group's closing parenthesis, and what follows it.
-        let mut level = 0usize;
-        let mut close = None;
-        for (i, (t, _)) in self.toks[self.pos + n..].iter().enumerate() {
-            match t {
-                Token::Op("(") => level += 1,
-                Token::Op(")") => {
-                    level -= 1;
-                    if level == 0 {
-                        close = Some(n + i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
+        let close = self.closes[self.pos + n];
+        if close == usize::MAX {
+            return false;
         }
-        let Some(close) = close else { return false };
+        let close = close - self.pos;
         let goes_on = [
             ")",
             "union",
@@ -7665,6 +7674,36 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
+    }
+
+    /// Parentheses nested past the bound fail at once, however deep: each
+    /// `(` looked for its `)` again, quadratic in the depth (found by the
+    /// `sql_parse` fuzzer: `SELECT ((((…1))))` of 3000 levels took over
+    /// its 10 s; 20000 here would take minutes).  Nested within it, a
+    /// parenthesised query still parses.
+    #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+    fn deep_parentheses_fail_in_linear_time() {
+        // A thousand levels of expression take more than a test thread's
+        // stack (a session's thread has more: `MAX_NESTING`).
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let t = std::time::Instant::now();
+                let d = 20_000;
+                let sql = format!("SELECT {}1{}", "(".repeat(d), ")".repeat(d));
+                let e = parse_one(&sql).unwrap_err();
+                assert_eq!(e.code, "54001", "{e}");
+                assert!(
+                    t.elapsed() < std::time::Duration::from_secs(5),
+                    "{:?}",
+                    t.elapsed()
+                );
+                ok("SELECT ((((SELECT 1) UNION (SELECT 2))))");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// Calls with a special form nested in themselves parse in time linear
