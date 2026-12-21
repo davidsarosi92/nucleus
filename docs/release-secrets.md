@@ -44,7 +44,6 @@ environment's.  Off, the job is skipped and nothing else changes.
 | `WEB_DISPATCH_TOKEN` | a fine-grained GitHub token of `davidsarosi92/nucleus-web` alone, "Actions: write" | `release` | starts the website's `releases.yml`, so the download page links the new files at once | a warning; the website's daily run finds the release later |
 | `DOCKERHUB_USERNAME` | the Docker Hub account that pushes (`nucleusdb`) | `image` | logs in to Docker Hub | the image goes to GHCR only |
 | `DOCKERHUB_TOKEN` | a Docker Hub personal access token of that account (read, write) | `image` | pushes `nucleusdb/nucleus` and writes its page from `packaging/DOCKERHUB.md` | as above |
-| `CARGO_REGISTRY_TOKEN` | a crates.io API token (scopes publish-new, publish-update; crates `nucleus-*`) | `crates` | publishes `nucleus-crypto`, `nucleus-wire`, `nucleus-client` the first time | the job fails while `PUBLISH_CRATES` is on |
 | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD` | a Central Portal user token (its two halves) | `maven` | uploads the signed bundles of `org.nucleusdb:nucleus-client` and `:nucleus-android` | as above |
 | `DRIVERS_MIRROR_TOKEN` | the mirror's token (below), set here too | `swift` | tags `nucleus-swift` for SwiftPM | as above (`PUBLISH_SWIFT` is off until it is set) |
 
@@ -68,8 +67,8 @@ environment's.  Off, the job is skipped and nothing else changes.
 | Where | Setting | Why |
 |---|---|---|
 | PyPI | trusted (pending, until the first upload) publishers of `nucleus-db` (and `django-nucleus-db`): this repository, `release.yml`, environment `release` | PyPI trusts the workflow's OIDC identity: no token |
-| npm | each package's trusted publisher (`nucleus-db` and the four `nucleus-db-<platform>-<arch>`): this repository, `release.yml`, environment `release`; publishing access "require two-factor authentication and disallow tokens" | npm trusts the workflow's OIDC identity: no token.  The first versions (0.4.1) went up with a granular token (`NPM_TOKEN`, 2FA bypass), deleted since: a package must exist before it trusts a publisher |
-| crates.io | after the first version: each crate's trusted publisher (this repository, `release.yml`, `release`); then `CARGO_REGISTRY_TOKEN` is deleted | short-lived credentials instead of a long-lived token |
+| npm | each package's trusted publisher (`nucleus-db` and the four `nucleus-db-<platform>-<arch>`): this repository, `release.yml`, environment `release`; publishing access "require two-factor authentication and disallow tokens" | npm trusts the workflow's OIDC identity: no token.  The first versions (0.4.1) went up with a granular token (`NPM_TOKEN`, 2FA bypass), deleted since: a package must exist before it trusts a publisher, and npm validates the trust by a publish within 48 hours (0.4.2) |
+| crates.io | each crate's trusted publisher (`nucleus-crypto`, `nucleus-wire`, `nucleus-client`): this repository, `release.yml`, environment `release` | crates.io trusts the workflow's OIDC identity (`crates-io-auth-action`): no token.  The first versions (0.4.0, 0.4.1) went up with `CARGO_REGISTRY_TOKEN`, deleted since; 0.4.2 was the first by trust |
 | Maven Central | the namespace `org.nucleusdb`, verified by a DNS TXT record on `nucleusdb.org` (DigitalOcean's DNS) | Central publishes a group only to its verified owner |
 | keyserver.ubuntu.com | the release key's public half | Central checks the bundles' signatures against a public keyserver |
 | Docker Hub | the organization `nucleusdb`, its repository `nucleus` | the image's public name |
@@ -79,7 +78,7 @@ environment's.  Off, the job is skipped and nothing else changes.
 ## Renewing and revoking
 
 - A token that expires (the fine-grained GitHub tokens, Docker Hub's,
-  npm's, crates.io's, the Central Portal's) is replaced under the same
+  the Central Portal's; npm and crates.io need none) is replaced under the same
   name; nothing in the repository changes.  A run that finds one
   expired fails, or for `WEB_DISPATCH_TOKEN` warns.
 - A leaked secret: revoke it where it was made first, then set a new
