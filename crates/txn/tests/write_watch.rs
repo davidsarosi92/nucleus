@@ -249,6 +249,10 @@ fn a_waiter_wakes_at_a_commit_into_its_range_and_not_before() {
     let t0 = std::time::Instant::now();
     assert_eq!(w.wait(at, Duration::from_millis(30)), at);
     assert!(t0.elapsed() >= Duration::from_millis(30));
+    // Timed from before the writer starts: it may be sleeping already
+    // when `spawn` returns, so a clock read after it can see less than
+    // the 60 ms the writer waits.
+    let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
         s.spawn(|| {
             std::thread::sleep(Duration::from_millis(30));
@@ -256,7 +260,6 @@ fn a_waiter_wakes_at_a_commit_into_its_range_and_not_before() {
             std::thread::sleep(Duration::from_millis(30));
             put(&e, b"c");
         });
-        let t0 = std::time::Instant::now();
         let got = w.wait(at, Duration::from_secs(30));
         assert!(got > at);
         assert!(t0.elapsed() >= Duration::from_millis(60));

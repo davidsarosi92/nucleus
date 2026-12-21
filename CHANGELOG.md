@@ -13,6 +13,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - The Hibernate dialect and Django's backend have read-only repositories
   of their own too, `nucleus-hibernate` and `nucleus-django`, mirrored
   from `drivers/` (`scripts/drivers-mirror.py`).
+- Tests: the write watch's waiter test times its wait from before the
+  writer starts, so a writer already asleep when `spawn` returns no
+  longer makes it fail.
 
 ## 0.4.2 — 2026-12-21 (preview)
 
