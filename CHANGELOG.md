@@ -10,6 +10,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.4.1 — 2026-12-21 (preview)
+
+- The release publishes the npm packages (`nucleus-db` and its
+  addons): 0.4.0's npm job stopped before uploading any, npm 11 having
+  taken the tarball's path for a GitHub repository.  Nothing else
+  differs from 0.4.0.
+
 ## 0.4.0 — 2026-12-21 (preview)
 
 - Time zones: the IANA database compiled in (and POSIX rules); `SET TIME
