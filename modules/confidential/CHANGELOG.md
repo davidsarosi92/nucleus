@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A test fixed: the CMS envelope's tampering check changed the content's
+  last byte, which AES-CBC decrypts to a random pad, valid about one
+  time in 256 (seen once on 32-bit Linux in CI); it changes the block
+  before now, which spoils the pad every time.
+
 ## 0.1.1 — 2026-12-21 (preview)
 
 - Built against nucleus 0.4.0 (its crates' requirements raised).

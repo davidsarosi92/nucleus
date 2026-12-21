@@ -286,9 +286,14 @@ mod tests {
         assert_eq!(open(&k, &ct).unwrap(), [0x5a; 32]);
         let other = Ephemeral::with_bits(2048).unwrap();
         assert!(open(&other, &ct).is_err());
+        // The content is AES-CBC, unauthenticated (as CMS has it): a byte
+        // changed in the last block decrypts to a random pad, valid one
+        // time in about 256.  One changed in the block before changes the
+        // pad's last byte alone — 32 bytes pad with a whole block of 0x10,
+        // made 0x11 here — so it is refused every time.
         let mut bad = ct.clone();
         let last = bad.len() - 1;
-        bad[last] ^= 1;
+        bad[last - 16] ^= 1;
         assert!(open(&k, &bad).is_err());
         assert!(open(&k, b"\x30\x03\x06\x01\x00").is_err());
         assert!(open(&k, b"").is_err());
