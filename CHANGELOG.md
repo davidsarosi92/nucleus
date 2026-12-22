@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.4.6 — 2026-12-22 (preview)
+
 - Django and Celery where Redis would be: `django-nucleus-db` 0.2.0 has a
   cache (`django_nucleus.cache.NucleusCache`, a table the server
   expires) and Django 6.1's Tasks on nucleus task queues
