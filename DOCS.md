@@ -41,7 +41,8 @@
 | `modules/pg-compat` | `nucleus-pg-compat` | PostgreSQL compatibility: the protocol, `pg_catalog`, `information_schema`, the `pg_*` functions (its own README) | §M12, §M14.5, §M14.19 |
 | `modules/mongo-compat` | `nucleus-mongo-compat` | MongoDB compatibility: the wire protocol's CRUD and queries over collections, BSON as Extended JSON (§8.42; its own README) | §M16 Q5 |
 | `modules/ndjson` | `nucleus-ndjson` | the sample protocol adapter: newline-delimited JSON over TCP onto streams' appends and entries from a `seq` (§8.46; its own README) | §M16.5 S6 |
-| `modules/tls` | `nucleus-tls` | TLS over rustls, for the front ends and the Rust client | §M14.25 ✅ |
+| `modules/tls` | `nucleus-tls` | TLS over rustls, for the front ends (and `ClientTls`, re-exported) | §M14.25 ✅ |
+| `modules/tls-client` | `nucleus-tls-client` | the Rust client's TLS over rustls — MIT, as the client is | §M14.25 ✅ |
 | `modules/oidc` | `nucleus-oidc` | OpenID Connect: logins by identity tokens | §M14.25 ✅ |
 | `modules/ldap` | `nucleus-ldap` | LDAP: passwords checked by a directory | §M14.25 ✅ |
 | `modules/http` | `nucleus-http` | just enough HTTP/1.1 over TLS for the modules that call out (oidc, embeddings); `HEAD`, byte ranges, streamed bodies, approved redirects and an address guard for file sources | §M14.22, §M24 |
@@ -14285,17 +14286,25 @@ Python's `.hint`, JavaScript's `hint`, Java's `hint()`, C's
 `nc_error.hint`, C++'s `hint()`) — and logs in by SCRAM-SHA-256 (the C driver with
 its own SHA-256, HMAC, PBKDF2 and base64; the others with their
 platform's).  **TLS** in each: the server's certificate checked against
-the platform's CA certificates (Rust: Mozilla's, through the `tls`
-module) or a CA file of one's own, and the host name; or unverified
-(encrypted, not authenticated).  Rust: `Config::tls` with
-`nucleus_tls::ClientTls::{new, with_ca_file, without_verification}`
-(the client crate names only the `nucleus_client::Tls` interface); C:
+the platform's CA certificates (Rust: Mozilla's, through the
+`tls-client` module) or a CA file of one's own, and the host name; or
+unverified (encrypted, not authenticated).  Rust: `Config::tls` with
+`nucleus_tls_client::ClientTls::{new, with_ca_file,
+without_verification}` (the client crate names only the
+`nucleus_client::Tls` interface; `nucleus-tls-client` is MIT as the
+client is, and `nucleus_tls::ClientTls` re-exports it); C:
 `cfg.tls`, `cfg.tls_ca`, `cfg.tls_no_verify` in a build with
 `NC_WITH_OPENSSL` (`make TLS=openssl`; `nc_tls_supported()`), C++ the
 same fields on `nucleus::Config`; Python `connect(tls=True, tls_ca=…,
 tls_verify=False)` (`ssl`); JavaScript `{ tls, tlsCa, tlsVerify }`
 (`node:tls`); Java `Config.tls(true)`, `tlsCa(path)`, `tlsVerify(false)`
-(JSSE).  A client certificate (mutual TLS): Rust
+(JSSE).
+
+> **Changed in 0.4.4.** The Rust client's TLS is the `nucleus-tls-client`
+> crate (MIT); it was `nucleus-tls`'s, which carries the server's side
+> under AGPL-3.0-only and still re-exports `ClientTls`.
+
+A client certificate (mutual TLS): Rust
 `ClientTls::with_client_certificate_files`, C / C++ `tls_cert`,
 `tls_key`, Python `tls_cert=`, `tls_key=`, JavaScript `tlsCert`,
 `tlsKey`, Java `tlsCertificate(cert, key)` (a PKCS #8 key); `ncsql

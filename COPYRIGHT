@@ -29,7 +29,7 @@ What is under which licence
 
 AGPL-3.0-only (LICENSE) — the database: everything in this repository not
 listed below, among it crates/ (but the three below), editions/,
-modules/, playground/, bench/, fuzz/, integrations/, scripts/.
+modules/ (but tls-client), playground/, bench/, fuzz/, integrations/, scripts/.
 
 MIT (the LICENSE file in each directory) — what programs use to reach
 the database, so that any program, open or closed, can:
@@ -39,6 +39,7 @@ the database, so that any program, open or closed, can:
   crates/client/    the Rust driver, and what it is built from:
   crates/wire/      the protocol's wire format
   crates/crypto/    the hashes and SCRAM it authenticates with
+  modules/tls-client/  its TLS (over rustls)
   examples/         the examples, to copy from
   monitoring/       the alert rules and the dashboard, to copy from
 

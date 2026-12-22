@@ -23,6 +23,7 @@ path = [
     "crates/client/**",
     "crates/wire/**",
     "crates/crypto/**",
+    "modules/tls-client/**",
     "drivers/**",
     "examples/**",
     "monitoring/**",

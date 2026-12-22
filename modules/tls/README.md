@@ -15,12 +15,13 @@ carries no TLS library (nucleus PLAN.md §M14.25).
   user in without a password.  `TlsInfo::channel_binding` is the
   certificate's `tls-server-end-point` value (RFC 5929), which binds SCRAM
   to the session (SCRAM-SHA-256-PLUS).
-- **`ClientTls`** — for the Rust client (`nucleus_client::Config::tls`):
-  the server's certificate checked against Mozilla's root certificates
-  (`ClientTls::new`) or one's own CA (`with_ca_pem`, `with_ca_file`), and
-  that it names the host; or `without_verification` — encrypted, but
-  anyone can pose as the server.  `with_client_certificate` shows the
-  server a certificate.
+- **`ClientTls`** — for the Rust client (`nucleus_client::Config::tls`),
+  re-exported from [`nucleus-tls-client`](../tls-client): a program that
+  only reaches a server needs that crate alone, under MIT (this one is
+  AGPL-3.0-only, as the server is).
+
+  > **Changed in 0.4.4.** `ClientTls` lives in `nucleus-tls-client`;
+  > `nucleus_tls::ClientTls` still names it.
 
 TLS 1.2 and 1.3, rustls's safe defaults, ring's cryptography (no OpenSSL).
 

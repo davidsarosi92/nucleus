@@ -12,14 +12,12 @@ publish = false
 
 [features]
 default = ["tls"]
-# TLS by the nucleus-tls module (rustls).  Note: the module is
-# AGPL-3.0-only (it holds the server's side too); without this feature the
-# application has only MIT and the web stack's licences.
-tls = ["dep:nucleus-tls"]
+# TLS by nucleus-tls-client (rustls; MIT, as the client is).
+tls = ["dep:nucleus-tls-client"]
 
 [dependencies]
 nucleus-client = { version = "0.4", path = "../../crates/client" }
-nucleus-tls = { version = "0.1", path = "../../modules/tls", optional = true }
+nucleus-tls-client = { version = "0.1", path = "../../modules/tls-client", optional = true }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 serde = { version = "1", features = ["derive"] }

@@ -3,15 +3,6 @@
 version = 4
 
 [[package]]
-name = "aho-corasick"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -149,17 +140,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "wasi",
-]
-
-[[package]]
-name = "getrandom"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
-dependencies = [
- "cfg-if",
- "libc",
- "r-efi",
 ]
 
 [[package]]
@@ -307,7 +287,7 @@ dependencies = [
  "axum",
  "http-body-util",
  "nucleus-client",
- "nucleus-tls",
+ "nucleus-tls-client",
  "serde",
  "serde_json",
  "tokio",
@@ -315,96 +295,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "nucleus-kernels"
-version = "0.4.3"
-
-[[package]]
-name = "nucleus-kv"
-version = "0.4.3"
-dependencies = [
- "nucleus-platform",
- "nucleus-storage",
- "nucleus-txn",
-]
-
-[[package]]
-name = "nucleus-platform"
-version = "0.4.3"
-dependencies = [
- "getrandom 0.4.4",
-]
-
-[[package]]
-name = "nucleus-raft"
-version = "0.4.3"
-dependencies = [
- "nucleus-kernels",
- "nucleus-kv",
- "nucleus-platform",
- "nucleus-range",
- "nucleus-storage",
-]
-
-[[package]]
-name = "nucleus-range"
-version = "0.4.3"
-dependencies = [
- "nucleus-kv",
- "nucleus-platform",
-]
-
-[[package]]
-name = "nucleus-server"
-version = "0.4.3"
+name = "nucleus-tls-client"
+version = "0.1.0"
 dependencies = [
  "nucleus-client",
- "nucleus-crypto",
- "nucleus-kv",
- "nucleus-platform",
- "nucleus-raft",
- "nucleus-sql",
- "nucleus-storage",
- "nucleus-txn",
- "nucleus-wire",
-]
-
-[[package]]
-name = "nucleus-sql"
-version = "0.4.3"
-dependencies = [
- "nucleus-crypto",
- "nucleus-kernels",
- "nucleus-kv",
- "nucleus-platform",
- "regex",
-]
-
-[[package]]
-name = "nucleus-storage"
-version = "0.4.3"
-dependencies = [
- "nucleus-crypto",
- "nucleus-kernels",
- "nucleus-platform",
-]
-
-[[package]]
-name = "nucleus-tls"
-version = "0.1.3"
-dependencies = [
- "nucleus-client",
- "nucleus-server",
  "ring",
  "rustls",
  "webpki-roots",
-]
-
-[[package]]
-name = "nucleus-txn"
-version = "0.4.3"
-dependencies = [
- "nucleus-platform",
- "nucleus-storage",
 ]
 
 [[package]]
@@ -448,41 +345,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "r-efi"
-version = "7.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
-
-[[package]]
-name = "regex"
-version = "1.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
-name = "regex-automata"
-version = "0.4.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-syntax",
-]
-
-[[package]]
-name = "regex-syntax"
-version = "0.8.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
-
-[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -490,7 +352,7 @@ checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
 dependencies = [
  "cc",
  "cfg-if",
- "getrandom 0.2.17",
+ "getrandom",
  "libc",
  "untrusted",
  "windows-sys 0.52.0",

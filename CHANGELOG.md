@@ -10,6 +10,15 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- The Rust client's TLS is a crate of its own, `nucleus-tls-client`
+  (MIT, as the client is): a program reaching a server over TLS no
+  longer builds the server's crates, which `nucleus-tls` (AGPL-3.0-only,
+  the server's side) brought; `nucleus_tls::ClientTls` re-exports it.
+  `examples/axum` uses it.
+- The Java driver's README gives the JDBC `timeout` property's unit as
+  it is, milliseconds (it said seconds): Java driver 0.2.1, Hibernate
+  dialect 0.1.1, Android 0.2.1, nothing else changed in them.
+
 ## 0.4.3 — 2026-12-21 (preview)
 
 - The release publishes to crates.io by trusted publishing alone, as to

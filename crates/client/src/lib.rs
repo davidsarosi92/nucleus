@@ -76,7 +76,7 @@ pub struct Config {
     pub client_name: String,
     /// How long to wait for the connection.
     pub connect_timeout: Duration,
-    /// TLS (`None`: none) — a module's ([`Tls`]; `nucleus-tls`).
+    /// TLS (`None`: none) — a module's ([`Tls`]; `nucleus-tls-client`).
     pub tls: Option<std::sync::Arc<dyn Tls>>,
     /// A bearer token (an OpenID Connect identity token) to log in with
     /// instead of the password: it names the user (OAUTHBEARER).
@@ -140,7 +140,7 @@ pub trait Stream: Read + Write + Send {}
 
 impl<T: Read + Write + Send> Stream for T {}
 
-/// The client side of TLS: a module provides it (`nucleus-tls`), so this
+/// The client side of TLS: a module provides it (`nucleus-tls-client`), so this
 /// crate carries no TLS library.  The client starts the handshake as soon
 /// as it is connected; the server sees it and answers in kind (DOCS §10).
 pub trait Tls: Send + Sync + fmt::Debug {

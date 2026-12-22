@@ -33,9 +33,8 @@ cargo test                                 # against the server, through the rou
 
 The driver is blocking: each query runs on Tokio's blocking threads, on
 a connection the pool lends it.  TLS is the `tls` feature (on by
-default), the `nucleus-tls` module — AGPL-3.0-only, as it holds the
-server's side too; built with `--no-default-features` the application
-has none of it.
+default): `nucleus-tls-client`, MIT as the client is — the application
+builds none of the database's code.
 
 CI runs `cargo test` on this checkout's crates, plain and with TLS, a
 client certificate and a cluster whose first member does not answer

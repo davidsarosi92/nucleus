@@ -99,7 +99,7 @@ impl Settings {
 
 #[cfg(feature = "tls")]
 fn tls() -> Result<Option<Arc<dyn nucleus_client::Tls>>, String> {
-    use nucleus_tls::ClientTls;
+    use nucleus_tls_client::ClientTls;
     let base = match env("NUCLEUS_TLS_CA") {
         Some(ca) => ClientTls::with_ca_file(std::path::Path::new(&ca))
             .map_err(|e| format!("NUCLEUS_TLS_CA: {e}"))?,

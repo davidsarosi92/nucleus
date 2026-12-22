@@ -31,7 +31,7 @@ HOLDER = "2026 Dávid Sárosi"
 
 # The parts under MIT (COPYRIGHT, "What is under which licence"): what
 # programs use to reach the database.  The rest is AGPL-3.0-only.
-MIT = ("crates/client/", "crates/wire/", "crates/crypto/", "drivers/", "examples/", "monitoring/")
+MIT = ("crates/client/", "crates/wire/", "crates/crypto/", "modules/tls-client/", "drivers/", "examples/", "monitoring/")
 AGPL_UNDER_MIT = ("drivers/js/wasm/",)
 
 LINE = {  # comment syntax for a header line, by extension
