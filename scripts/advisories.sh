@@ -58,9 +58,14 @@ else
   for lock in $(git ls-files '*Cargo.lock'); do
     printf '== cargo audit: %s\n' "$lock"
     # (Its crates' index entries fetched first: cargo-audit's yanked check
-    # reads them, and reports a crate it finds none of as missing.)
-    timeout 600 cargo fetch -q --locked --manifest-path "$(dirname "$lock")/Cargo.toml" ||
+    # reads them, and reports a crate it finds none of as missing.  Not
+    # --locked: a lock outside the workspace names this checkout's crates
+    # by the version they had when it was last updated — the lock put
+    # back as it was.)
+    cp "$lock" "$tmp/Cargo.lock"
+    timeout 600 cargo fetch -q --manifest-path "$(dirname "$lock")/Cargo.toml" ||
       failed+=("cargo fetch $lock")
+    cp "$tmp/Cargo.lock" "$lock"
     # shellcheck disable=SC2086 # ($fetch: no word or one)
     if ! timeout 600 "${audit[@]}" $fetch --file "$lock" --deny yanked; then
       failed+=("cargo audit $lock")
