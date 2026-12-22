@@ -18,6 +18,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - The Java driver's README gives the JDBC `timeout` property's unit as
   it is, milliseconds (it said seconds): Java driver 0.2.1, Hibernate
   dialect 0.1.1, Android 0.2.1, nothing else changed in them.
+- Tests: the paused-primary cluster test waits for the elected replica
+  to be the only one writing rather than checking who writes at one
+  moment (gh #58; not seen again in 690 runs under load, the safety
+  check — never two writers — unchanged).
 
 ## 0.4.3 — 2026-12-21 (preview)
 

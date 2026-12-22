@@ -826,7 +826,14 @@ fn a_paused_primary_takes_no_writes_past_its_lease() {
     assert_eq!(e.code.to_string(), "25006");
     wait("the replica elected", || writes(c.db(1)));
     assert!(!ids(c.db(1)).contains(&500));
-    assert_eq!(c.writing(), [1]);
+    // The one writing from now on: no snapshot of who writes at one
+    // moment — a primary just elected, on a loaded machine, may be
+    // between two of its lease's rounds (gh #58) — while `alone` watches
+    // throughout that no two ever took writes at once.
+    wait("the replica elected the only one writing", || {
+        c.writing() == [1]
+    });
+    assert!(!writes(c.db(0)), "the paused primary writing again");
     assert!(alone(), "two members took writes at once");
     c.isolate(0, false);
     c.end();
