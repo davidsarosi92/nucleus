@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-http"
 description = "Just enough HTTP/1.1 for nucleus's modules that call out: requests over TLS (rustls), plain HTTP only to a loopback address"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-22 (preview)
+
+- On rustls 0.23.49 (it was 0.23.46; 0.23.47 fixed a TLS 1.3 server's
+  early data check, GHSA-2mjx-qc3c-rqvc — no nucleus server takes early
+  data).  Still ring's cryptography: rustls deprecates ring's provider
+  for lacking post-quantum key exchange, a choice left open (PLAN.md
+  §M14.25).
+
 ## 0.1.1 — 2026-12-17 (preview)
 
 - For file sources (nucleus PLAN.md §M24): `head` (`Meta`:

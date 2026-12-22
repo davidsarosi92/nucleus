@@ -38,6 +38,15 @@ pub mod support {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+    /// ring's provider: TLS 1.2 and 1.3, X25519 and the NIST curves.
+    /// rustls 0.23.48 deprecates it for lacking post-quantum key exchange
+    /// (X25519MLKEM768 is aws-lc-rs's alone), and ring's parts cannot be
+    /// put together from outside (its random source and key loader are
+    /// private): the deprecation is allowed here, deliberately — ring
+    /// stays the module's cryptography (no C library beyond ring's own
+    /// assembly) until post-quantum key exchange is decided (PLAN.md
+    /// §M14.25).
+    #[allow(deprecated)]
     pub fn provider() -> Arc<CryptoProvider> {
         Arc::new(rustls::crypto::ring::default_provider())
     }

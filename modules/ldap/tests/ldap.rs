@@ -260,6 +260,7 @@ impl nucleus_client::Tls for TestClientTls {
 }
 
 fn tls_pair() -> (TestTls, TestClientTls) {
+    #[allow(deprecated)] // (ring: see nucleus-tls-client's provider())
     let provider = || Arc::new(rustls::crypto::ring::default_provider());
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["localhost".into()])

@@ -206,6 +206,9 @@ impl Ldap {
         Ok(conn)
     }
 
+    // ring's provider, deprecated by rustls 0.23.48 for lacking post-quantum
+    // key exchange: kept deliberately, as nucleus-tls-client's provider() says.
+    #[allow(deprecated)]
     fn tls(&self, tcp: TcpStream) -> Result<Box<dyn ReadWrite>, String> {
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),

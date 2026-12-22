@@ -148,6 +148,9 @@ pub fn trust_pem(pem: &[u8]) -> Result<usize, String> {
     Ok(n)
 }
 
+// ring's provider, deprecated by rustls 0.23.48 for lacking post-quantum key
+// exchange: kept deliberately, as nucleus-tls-client's provider() says.
+#[allow(deprecated)]
 fn tls_config() -> Arc<rustls::ClientConfig> {
     let mut t = TRUSTED.lock().unwrap_or_else(|e| e.into_inner());
     let extra = t.0.clone();

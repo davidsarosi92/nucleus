@@ -5,7 +5,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.nucleusdb</groupId>
   <artifactId>nucleus-hibernate</artifactId>
-  <version>0.1.1</version>
+  <version>0.1.2</version>
   <name>nucleus Hibernate dialect</name>
   <description>Hibernate ORM (and JPA, Spring Data JPA) on the nucleus database: its dialect, found by itself</description>
   <url>https://github.com/davidsarosi92/nucleus</url>
@@ -43,7 +43,7 @@
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
-      <version>2.19.2</version>
+      <version>2.23.1</version>
       <scope>test</scope>
     </dependency>
     <!-- The JDBC driver comes with the dialect. -->

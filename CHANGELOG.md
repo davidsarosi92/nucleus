@@ -10,6 +10,24 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Dependencies: serde_json 1.0.157 (RUSTSEC-2026-0649, -0650, -0659: none
+  reaches nucleus — the first two need serde_json's `raw_value` feature,
+  which nothing here enables, the third a map keyed by `bool`, which
+  nothing here reads into), serde 1.0.230 (1.0.229 was yanked: its
+  `rust-version` disagreed with serde_derive's), rustls 0.23.49
+  (0.23.47 fixed a TLS 1.3 server's early data check, GHSA-2mjx-qc3c-rqvc;
+  no nucleus server takes early data), pin-project-lite 0.2.19 (0.2.17
+  and 0.2.18 were yanked) — in the workspace, fuzz/, bench/json and
+  examples/axum.  The Hibernate dialect's tests on jackson-databind
+  2.23.1 (2.19.2 had twelve advisories; a test dependency only):
+  dialect 0.1.2.
+- `scripts/advisories.sh`: known vulnerabilities in every Cargo.lock
+  (cargo-audit, RustSec; yanked crates too) and in what the drivers and
+  examples pull in from Maven, npm, PyPI and pub (OSV-Scanner) fail it.
+  CI runs it on every push and every Monday
+  (`.github/workflows/advisories.yml`), precheck the parts whose tools
+  are installed.
+
 ## 0.4.4 — 2026-12-22 (preview)
 
 - The Rust client's TLS is a crate of its own, `nucleus-tls-client`
