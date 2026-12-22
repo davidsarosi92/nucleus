@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# OSV-Scanner's exceptions (scripts/advisories.sh): each with its reason
+# and a date it ends on — past it, the advisory fails the check again.
+
+[[IgnoredVulns]]
+id = "GHSA-3pjw-73gf-8qr5"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-5gvw-p9qm-jgwh"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-5jmj-h7xm-6q6v"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-cxp5-3px4-pw24"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-gx83-3vf8-gh7j"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-hgj6-7826-r7m5"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-j3rv-43j4-c7qm"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-q4xh-88c3-wmh7"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-rmj7-2vxq-3g9f"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-vvgp-rfg2-7rr6"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-wjgm-6hv5-3cvf"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."
+
+[[IgnoredVulns]]
+id = "GHSA-wv8q-qhhj-9h54"
+ignoreUntil = 2027-01-15T00:00:00Z
+reason = "jackson-databind 2.19.2 in drivers/hibernate's test scope only (the tests' JSON mapping; the dialect ships without it). Raised to 2.23.1 with the dialect's next version, in January: Maven Central's monthly releases are used up."

@@ -18,7 +18,8 @@
 #   (drivers/django, examples/django) resolved here into a lock of their
 #   own first — npm --package-lock-only, pip's install report — as the
 #   repository keeps none; drivers/dart and examples/flutter by
-#   `dart pub get` and `flutter pub get`.
+#   `dart pub get` and `flutter pub get`.  Its exceptions, each with a
+#   reason and an end: scripts/osv-scanner.toml.
 #
 # Tools: cargo-audit (`cargo install --locked cargo-audit`, or
 # $CARGO_AUDIT), osv-scanner ($OSV_SCANNER, or on PATH); npm, python3,
@@ -149,7 +150,7 @@ for p in json.load(open(sys.argv[1]))["install"]:
   printf '== osv-scanner: %s\n' "${locks[*]}"
   # (Maven's dependencies resolved from Maven Central itself: deps.dev, the
   # default, lags behind a release of ours by hours.)
-  timeout 900 "$osv" scan source --data-source=native "${locks[@]}"
+  timeout 900 "$osv" scan source --data-source=native --config=scripts/osv-scanner.toml "${locks[@]}"
   case $? in
     0) ;;
     1) failed+=("osv-scanner: vulnerabilities") ;;
