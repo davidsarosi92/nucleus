@@ -35,12 +35,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nucleus-crypto"
+version = "0.4.4"
+
+[[package]]
 name = "nucleus-kernels"
-version = "0.1.0"
+version = "0.4.4"
 
 [[package]]
 name = "nucleus-kv"
-version = "0.1.0"
+version = "0.4.4"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",
@@ -49,22 +53,23 @@ dependencies = [
 
 [[package]]
 name = "nucleus-platform"
-version = "0.1.0"
+version = "0.4.4"
 dependencies = [
  "getrandom",
 ]
 
 [[package]]
 name = "nucleus-storage"
-version = "0.1.0"
+version = "0.4.4"
 dependencies = [
+ "nucleus-crypto",
  "nucleus-kernels",
  "nucleus-platform",
 ]
 
 [[package]]
 name = "nucleus-txn"
-version = "0.1.0"
+version = "0.4.4"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",
