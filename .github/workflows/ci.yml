@@ -56,7 +56,7 @@ jobs:
       # from their packages alone (PLAN.md §M28 D3): a dependency only the
       # repository has is found here, not at a release.
       - name: The crates for crates.io
-        run: cargo publish --dry-run --locked -p nucleus-crypto -p nucleus-wire -p nucleus-client
+        run: cargo publish --dry-run --locked -p nucleus-crypto -p nucleus-wire -p nucleus-client -p nucleus-tls-client
       - name: reuse lint
         run: |
           python3 -m venv /tmp/reuse

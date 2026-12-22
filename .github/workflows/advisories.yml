@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Known vulnerabilities in nucleus's dependencies and in what its drivers
+# and examples pull in (scripts/advisories.sh): on every push, and once a
+# week — an advisory comes out without a change here.
+name: advisories
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_AUDIT_VERSION: 0.23.0
+      OSV_SCANNER_VERSION: 2.8.1
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@${{ env.CARGO_AUDIT_VERSION }}
+      - name: OSV-Scanner (checked against its release's SHA-256 sums)
+        run: |
+          b=osv-scanner_linux_amd64
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/google/osv-scanner/releases/download/v$OSV_SCANNER_VERSION/$b"
+          curl -fsSL "https://github.com/google/osv-scanner/releases/download/v$OSV_SCANNER_VERSION/osv-scanner_SHA256SUMS" | grep "  $b\$" | sha256sum -c -
+          install -m 755 "$b" "$RUNNER_TEMP/osv-scanner"
+      - uses: dart-lang/setup-dart@v1
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Advisories
+        env:
+          ADVISORIES_STRICT: "1"
+        run: OSV_SCANNER="$RUNNER_TEMP/osv-scanner" scripts/advisories.sh

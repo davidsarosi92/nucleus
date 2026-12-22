@@ -92,6 +92,8 @@ step "provenance" python3 scripts/provenance.py check
 step "versions" python3 scripts/compat.py check
 step "compatibility matrix" python3 scripts/compat.py docs --check docs/compatibility.md
 step "cla" python3 scripts/cla.py selftest
+# Known vulnerabilities (the parts whose tools are here; CI: all of them).
+step "advisories" scripts/advisories.sh
 export RUSTFLAGS="-D warnings"
 step "x86_64-pc-windows-msvc" cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
 step "i686-unknown-linux-musl" cargo check --locked --workspace --all-targets --target i686-unknown-linux-musl
