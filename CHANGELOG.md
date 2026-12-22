@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.4.4 — 2026-12-22 (preview)
+
 - The Rust client's TLS is a crate of its own, `nucleus-tls-client`
   (MIT, as the client is): a program reaching a server over TLS no
   longer builds the server's crates, which `nucleus-tls` (AGPL-3.0-only,
