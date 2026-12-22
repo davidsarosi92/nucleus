@@ -5,7 +5,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.nucleusdb</groupId>
   <artifactId>nucleus-client</artifactId>
-  <version>0.2.0</version>
+  <version>0.2.1</version>
   <name>nucleus Java driver</name>
   <description>Java driver for the nucleus database (the nucleus protocol, ncp), with a JDBC driver</description>
   <url>https://github.com/davidsarosi92/nucleus</url>

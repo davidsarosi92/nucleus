@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-22 (preview)
+
+- On the Java driver 0.2.1 (its README corrected); nothing else changed.
+  An application using it: `examples/spring-boot`.
+
 ## 0.1.0 — 2026-12-21 (preview)
 
 - The first version: `org.nucleusdb.hibernate.NucleusDialect`, found by

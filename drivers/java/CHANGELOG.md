@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-22 (preview)
+
+- The README says what the JDBC driver does: its `timeout` property is
+  in milliseconds (it said seconds).
+
 ## 0.2.0 — 2026-12-21 (preview)
 
 - A JDBC 4.2 driver in the same jar, without dependencies:

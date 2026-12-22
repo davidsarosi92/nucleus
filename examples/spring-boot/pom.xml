@@ -22,7 +22,7 @@
 
   <properties>
     <java.version>17</java.version>
-    <nucleus-hibernate.version>0.1.0</nucleus-hibernate.version>
+    <nucleus-hibernate.version>0.1.1</nucleus-hibernate.version>
   </properties>
 
   <dependencies>

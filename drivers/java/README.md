@@ -191,7 +191,7 @@ The URL: `jdbc:nucleus://host[:port][,host2[:port]…]/database[?key=value&…]`
 the keys (or `Properties` of the same names): `user`, `password`, `token`,
 `tls` (or `ssl`), `tlsCa` (or `sslrootcert`), `tlsVerify`, `tlsCert` and
 `tlsKey`, `target` and `loadBalance` (a cluster, as above), `timeout`
-(seconds to connect), `applicationName`, `timeZone` — the session's zone,
+(milliseconds to connect), `applicationName`, `timeZone` — the session's zone,
 the JVM's by default (`server` keeps the server's).
 
 What it does as pgjdbc does, so that tools written for PostgreSQL's

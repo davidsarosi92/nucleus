@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-22 (preview)
+
+- The Java driver's 0.2.1 inside (its README corrected); nothing else
+  changed.
+
 ## 0.2.0 — 2026-12-21 (preview)
 
 - The Java driver's 0.2.0 inside, its JDBC classes left out (Android's

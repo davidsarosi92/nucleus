@@ -102,7 +102,8 @@ extension API it is written for.
 | `s3` | 0.1.3 | 1 | yes |
 | `service` | 0.1.0 | 1 | yes |
 | `signals` | 0.1.0 | 1 | yes |
-| `tls` | 0.1.3 | 1 | yes |
+| `tls` | 0.1.4 | 1 | yes |
+| `tls-client` | 0.1.0 | 1 | yes |
 | `vault-transit` | 0.1.3 | 1 | yes |
 | `web` | 0.1.3 | 1 | yes |
 
@@ -117,9 +118,9 @@ a server they agree on the lower of theirs.
 | Python | 0.2.0 | 12 | protocol 12 | this release's (store 1–4) |
 | Django backend | 0.1.1 | 12 | protocol 12 | — |
 | JavaScript / TypeScript | 0.1.1 | 12 | protocol 12 | this release's (store 1–4) |
-| Java | 0.2.0 | 12 | protocol 12 | — |
-| Hibernate dialect | 0.1.0 | 12 | protocol 12 | — |
-| Android | 0.2.0 | 12 | protocol 12 | this release's (store 1–4) |
+| Java | 0.2.1 | 12 | protocol 12 | — |
+| Hibernate dialect | 0.1.1 | 12 | protocol 12 | — |
+| Android | 0.2.1 | 12 | protocol 12 | this release's (store 1–4) |
 | C | 0.1.0 | 12 | protocol 12 | — |
 | C++ | 0.1.0 | 12 | protocol 12 | — |
 | Swift | 0.1.0 | 12 | protocol 12 | this release's (store 1–4) |
