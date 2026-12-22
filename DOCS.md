@@ -4561,7 +4561,7 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 00` | the format record: keyspace layout (1) and key encoding (2) versions, `u16` each |
 | `00 01 <table name>` | table definition (columns, primary key, indexes, checks) |
 | `00 02 <sequence>` | counter (`table_id`) |
-| `00 03 <table id>` | next hidden row id (tables without a primary key) |
+| `00 03 <table id>` | next hidden row id (tables without a primary key), past the runs reserved |
 | `00 04 <table id>` | statistics (§8.8) |
 | `00 04 <table id> 01` | the rows `ANALYZE` keeps for estimates (§8.8) |
 | `00 05 <type> 00 <ordering>` | an ordering taught to a type: its mapping (SQL over `value`) |
@@ -4600,6 +4600,26 @@ A unique index entry is keyed by the index values alone (unless one is
 NULL), so two transactions inserting the same value write the same key and
 the second conflicts; other entries append the primary key.  The catalog is
 read through the statement's own transaction, so DDL is transactional.
+
+> **Changed in 0.4.6.** Concurrent inserts into a table without a primary key no longer conflict (`40001`) on its hidden row id; its ids are reserved ahead, as a sequence's values are.
+
+**A table without a primary key** keys its rows by a hidden row id
+(`u64`), from its counter (`00 03 <table id>`).  The ids are handed out
+as `nextval`'s values are (gh #60, `catalog::next_rowids`): a run is
+reserved by a transaction of its own, which reads the counter and
+advances it past the run (32 ids, doubled while runs go fast, up to
+4,096; a batch of more rows reserves its own), committed before an id
+of it is used, and handed out from memory to the database's sessions —
+so two transactions inserting into one such table never conflict on it
+nor wait.  An id is never handed out twice: a run starts past the
+counter and past the process's last run, on any node of a cluster (the
+reservation reads the counter), across a restart (the counter is past
+what was reserved) and through an engine move (the counter is mirrored
+and copied with the table).  Ids of a transaction rolled back, or of a
+run left at a restart, go unused.  Before, the inserting transaction
+read and wrote the counter itself: two inserting at once wrote the same
+key, and one failed.  Outside a statement, or on a KV store that does
+not tell databases apart (`Kv::instance` 0), it still does.
 
 **A session's catalog cache** (`catalog_cache`, §M14.20 W8) keeps what
 its statements derived from the catalog — tables' definitions, database
@@ -5803,7 +5823,12 @@ the next column — or, on the column after the prefix, `IN (…)` of up to
 value twice, or `NULL`, read once or not at all; one value is an
 equality), the range on the column after it kept in each
 (`Access::Key::any`, `exec::key_ranges`; PostgreSQL's `= ANY` with an
-index descent a value) —; the filter always stays, so an access path only narrows.
+index descent a value) —, and so `= ANY (array)` of an array free of the
+row, a parameter (`id = ANY ($1)`, gh #59): its elements the values,
+read as the range is (`Access::Key::spread`), costed as a list of 16
+(`ANY_GUESS`) —; the filter always stays, so an access path only narrows.
+
+> **Changed in 0.4.6.** `col = ANY ($1)` of an array reads through the key or an index on `col`, as `col IN (…)` does; before, it scanned the table.
 A condition whose correlated subquery reads this row's columns goes only
 where they all are, and moving it (a join side, a reordered join, through
 a projection) rewrites the subquery's references with it.  A scan

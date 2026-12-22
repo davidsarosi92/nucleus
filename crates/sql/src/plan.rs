@@ -369,6 +369,10 @@ pub enum Access {
         /// key's order, a value twice read once; the bounds are then on
         /// the part after it.
         any: Vec<Expr>,
+        /// `any` is one expression, an array, whose elements are the
+        /// values — `part = ANY ($1)` (gh #59) — evaluated as the range
+        /// is read; its `NULL`s match nothing.
+        spread: bool,
         /// Lower bound on the next column.
         lower: Bound<Expr>,
         /// Upper bound on the next column.
@@ -490,6 +494,7 @@ impl Access {
             index,
             prefix,
             any,
+            spread,
             lower,
             upper,
             ..
@@ -511,8 +516,20 @@ impl Access {
         if let Expr::InList(x, list, false) = pred
             && !any.is_empty()
         {
-            return matches!(&**x, Expr::Column(c) if cols.get(prefix.len()) == Some(c))
+            return !spread
+                && matches!(&**x, Expr::Column(c) if cols.get(prefix.len()) == Some(c))
                 && list == any;
+        }
+        if let Expr::AnyAll {
+            left,
+            op: BinaryOp::Eq,
+            right,
+            all: false,
+        } = pred
+            && *spread
+        {
+            return matches!(&**left, Expr::Column(c) if cols.get(prefix.len()) == Some(c))
+                && any.as_slice() == std::slice::from_ref(&**right);
         }
         let Expr::Binary(op, a, b) = pred else {
             return false;
@@ -690,6 +707,7 @@ fn key_conds(table: &Table, access: &Access) -> (String, String) {
         index,
         prefix,
         any,
+        spread,
         lower,
         upper,
         ..
@@ -725,7 +743,11 @@ fn key_conds(table: &Table, access: &Access) -> (String, String) {
     if !any.is_empty() {
         if let Some(col) = parts.get(next) {
             let values: Vec<String> = any.iter().map(show).collect();
-            conds.push(format!("{col} IN ({})", values.join(", ")));
+            if *spread {
+                conds.push(format!("{col} = ANY ({})", values.join(", ")));
+            } else {
+                conds.push(format!("{col} IN ({})", values.join(", ")));
+            }
         }
         next += 1;
     }

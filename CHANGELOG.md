@@ -42,10 +42,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
   dialect 0.1.2 (its tests on jackson-databind 2.23.1, the sixteen
   advisories' exception gone) wait for January (`scripts/registries.py`
   `HELD`; the first release from 2027-01-01 publishes them).
-- Found by the pool's tests: concurrent `INSERT`s into a table without a
-  primary key conflict on its hidden row id counter (`40001`; gh #60).
-- Found by `cache.get_many`: `key = ANY($1)` of a list is planned as a
-  scan, where `IN` reads through the key (gh #59).
+- Fixed: concurrent `INSERT`s into a table without a primary key
+  conflicted (`40001`) on its hidden row id's counter, read and written by
+  each inserting transaction — 4 of 8 threads of the pool's test failed.
+  The ids are now reserved ahead in runs by a transaction of their own,
+  as a sequence's values are, never handed out twice (across nodes,
+  restarts and engine moves), gaps allowed (gh #60).
+- `col = ANY ($1)` of an array reads through the primary key or an index
+  on `col`, a range an element, as `col IN (…)` does — it scanned the
+  table (gh #59; found by the cache's `get_many`, which uses `IN` and
+  keeps doing so for older servers).
 - The release waits for the npm addons it lists: v0.4.5's darwin-arm64
   addon, built after the release was made (no macOS runner for an
   hour), is missing from its files and its SHA256SUMS — on npm it is

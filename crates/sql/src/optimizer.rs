@@ -1176,6 +1176,7 @@ fn backward(plan: Plan) -> Plan {
                     index: None,
                     prefix: Vec::new(),
                     any: Vec::new(),
+                    spread: false,
                     lower: Bound::Unbounded,
                     upper: Bound::Unbounded,
                     exact: Vec::new(),
@@ -1186,6 +1187,7 @@ fn backward(plan: Plan) -> Plan {
                     index,
                     prefix,
                     any,
+                    spread,
                     lower,
                     upper,
                     exact,
@@ -1195,6 +1197,7 @@ fn backward(plan: Plan) -> Plan {
                     index,
                     prefix,
                     any,
+                    spread,
                     lower,
                     upper,
                     exact,
@@ -2207,7 +2210,22 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
         // `part IN (…)` of constants on the part after the prefix: a
         // range a value (gh #42), the condition left in the filter.
         let mut any = Vec::new();
+        let mut spread = false;
+        // `part = ANY (array)` of an array free of the row (`$1`): a
+        // range an element, as `IN` (gh #59).
         if let Some(Expr::Column(c)) = keys.get(prefix.len())
+            && let Some(p) = preds.iter().find(|p| {
+                matches!(p, Expr::AnyAll { left, op: BinaryOp::Eq, right, all: false }
+                    if matches!(&**left, Expr::Column(k) if k == c)
+                        && right.columns().is_empty()
+                        && !right.has_subquery())
+            })
+            && let Expr::AnyAll { right, .. } = p
+        {
+            any.push((**right).clone());
+            spread = true;
+            used.push(p.clone());
+        } else if let Some(Expr::Column(c)) = keys.get(prefix.len())
             && let Some((p, list)) = preds.iter().find_map(|p| match p {
                 Expr::InList(x, list, false)
                     if matches!(&**x, Expr::Column(k) if k == c)
@@ -2286,7 +2304,10 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
                     (None, true) => (COLUMN_SCAN + check) / scan_speedup(read),
                     (Some(_), true) => COLUMN_FETCH + check,
                 };
-                -(10.0 * any.len().max(1) as f64 + read * per_row)
+                // An array's elements are not known here: as a list of
+                // ANY_GUESS.
+                let seeks = if spread { ANY_GUESS } else { any.len().max(1) };
+                -(10.0 * seeks as f64 + read * per_row)
             }
             None => {
                 let parts = prefix.len() + usize::from(!any.is_empty());
@@ -2304,6 +2325,7 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
                     index,
                     prefix,
                     any,
+                    spread,
                     lower,
                     upper,
                     exact,
@@ -2412,6 +2434,11 @@ fn scan_speedup(rows: f64) -> f64 {
 
 /// The most values of `part IN (…)` read as a range each.
 const ANY_MOST: usize = 1024;
+
+/// The values `part = ANY (array)` is costed as taking, its array's
+/// length not known when it is planned (gh #59): a short list, as a
+/// cache's `get_many` or an `ORM`'s `pk__in` sends.
+pub(crate) const ANY_GUESS: usize = 16;
 
 /// Whether a key range applies `key op e` exactly — every row it reads
 /// passes it, none it leaves out would: a key part whose encoding orders

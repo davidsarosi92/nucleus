@@ -1045,6 +1045,24 @@ fn selectivity(
             }
             _ => sampled(pred).unwrap_or(0.5),
         },
+        // `col = ANY (array)`: as `col IN` of its elements — an array
+        // given as a parameter of ANY_GUESS (gh #59).
+        Expr::AnyAll {
+            left,
+            op: BinaryOp::Eq,
+            right,
+            all: false,
+        } if right.columns().is_empty() => match &**left {
+            Expr::Column(c) => {
+                let n = match &**right {
+                    Expr::Literal(Value::Array(a)) => a.len(),
+                    Expr::Array(a) => a.len(),
+                    _ => crate::optimizer::ANY_GUESS,
+                };
+                (n as f64 / distinct(*c)).min(1.0) * non_null(*c)
+            }
+            _ => sampled(pred).unwrap_or(0.5),
+        },
         // Without a sample, a tenth of the rows match a pattern.
         Expr::Like { negated, .. } => sampled(pred).unwrap_or(if *negated { 0.9 } else { 0.1 }),
         Expr::Binary(op, a, b) => {

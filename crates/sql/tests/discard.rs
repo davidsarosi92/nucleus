@@ -12,11 +12,23 @@ use nucleus_platform::sim::SimPlatform;
 use nucleus_sql::{Output, Session, Value};
 
 fn db() -> Arc<dyn Kv> {
-    Arc::new(Database::open_on(Arc::new(SimPlatform::new(3)), Path::new("/db"), Options::default()).unwrap())
+    Arc::new(
+        Database::open_on(
+            Arc::new(SimPlatform::new(3)),
+            Path::new("/db"),
+            Options::default(),
+        )
+        .unwrap(),
+    )
 }
 
 fn one(s: &mut Session, sql: &str) -> String {
-    match s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")).pop().unwrap() {
+    match s
+        .execute(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        .pop()
+        .unwrap()
+    {
         Output::Rows { rows, .. } => rows[0][0].render(),
         o => panic!("{o:?}"),
     }
@@ -53,7 +65,10 @@ fn discard_all_leaves_the_session_as_its_login_left_it() {
     assert_eq!(tag, "DISCARD ALL");
     assert_ne!(one(&mut s, "SELECT current_user"), "reader");
     assert_eq!(code(&mut s, "SHOW statement_timeout"), "42704");
-    assert_eq!(one(&mut s, "SHOW default_transaction_isolation"), "repeatable read");
+    assert_eq!(
+        one(&mut s, "SHOW default_transaction_isolation"),
+        "repeatable read"
+    );
     // currval: not yet taken in this session.
     assert_eq!(code(&mut s, "SELECT currval('q')"), "55000");
     // The live query ended.
@@ -61,7 +76,10 @@ fn discard_all_leaves_the_session_as_its_login_left_it() {
     // So it is what a front end may take again.
     assert!(s.reuse());
     // The data stays, the session runs on.
-    assert_eq!(one(&mut s, "SELECT count(*) FROM t"), Value::Int(0).render());
+    assert_eq!(
+        one(&mut s, "SELECT count(*) FROM t"),
+        Value::Int(0).render()
+    );
 }
 
 #[test]

@@ -24711,3 +24711,31 @@ fails part-way left recoverable.
   seven releases a month: the Java driver's fix takes December's last;
   Android 0.2.2 and Hibernate 0.1.2 (its tests' Jackson raised, the OSV
   exception gone) are held until January (`registries.py` `HELD`).
+- **2026-12-22** — **0.4.6: gh #59 and #60 fixed** (the owner: "menjen
+  a 60 és 59 is a 0.4.6-ba").  *#59*: `col = ANY ($1)` of an array was
+  planned as a scan where `col IN (…)` reads a key range a value (gh
+  #42).  Now an array free of the row on the key part after the prefix
+  is `Access::Key`'s `any` with `spread`: its elements are the values,
+  evaluated as the ranges are made (`exec::key_ranges`; `NULL`s and a
+  `NULL` array match nothing, a value twice read once), costed and
+  estimated as a list of 16 (`ANY_GUESS`, the length not known when it
+  is planned; `stats::selectivity` likewise, a literal array by its
+  length).  10 ids of 100,000 rows, embedded, release: 7,120 µs (the
+  scan) → 60 µs (`IN` of 10 constants: 55 µs).  PostgreSQL's
+  `ScalarArrayOpExpr` index quals do the same (an index descent an
+  element; from its documentation).  *#60*: a table without a primary
+  key took its hidden row ids from a counter the inserting transaction
+  read and wrote, so concurrent inserts wrote one key and all but one
+  failed (`40001`).  The ids are now handed out as `nextval`'s values
+  (issue #23): a run reserved by a transaction of its own that
+  reads the counter and advances it past the run (32, doubled while runs
+  go fast, up to 4,096; a larger batch its own), committed first, then
+  handed out from memory by database and table — read-modify-write, so
+  a cluster's nodes reserve disjoint runs; the counter is mirrored and
+  copied by an engine move; a restart goes on past it; outside a
+  statement or on a store that does not tell databases apart, the old
+  way.  The test (`tests/rowids.rs`: 8 threads, autocommit and
+  multi-row transactions, a rollback, 5,000 rows past a run, a reopen,
+  `TRUNCATE`) fails on the old code with the issue's `40001` and passes;
+  embedded, 8 threads × 200 inserts: no errors, 18,800 inserts/s
+  without a key against 19,500 with one.

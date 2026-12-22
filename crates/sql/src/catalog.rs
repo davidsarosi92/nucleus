@@ -12,7 +12,7 @@
 //! | `00 00` | the format record: [`KEYSPACE_VERSION`] and [`KEY_ENCODING_VERSION`], `u16` each |
 //! | `00 01 <table name>` | the table definition |
 //! | `00 02 <sequence name>` | a `u64` counter (`table_id`) |
-//! | `00 03 <table id u32 BE>` | next hidden row id of a table without a primary key |
+//! | `00 03 <table id u32 BE>` | next hidden row id of a table without a primary key (past those reserved, [`next_rowids`]) |
 //! | `00 04 <table id u32 BE>` | table statistics (§M13) |
 //! | `00 05 <type name> 00 <ordering name>` | an ordering taught to a type (`ALTER TYPE … ADD ORDERING`): its mapping |
 //! | `00 06 <symbol> 00 <left type> 00 <right type>` | an operator taught (`ALTER TYPE … ADD OPERATOR`): its function |
@@ -2156,15 +2156,98 @@ pub fn next_sequence(txn: &mut dyn KvTxn, name: &str) -> Result<u64> {
     Ok(next)
 }
 
-/// The next `n` hidden row ids of `table` (one read and one write for a
-/// batch of rows): the first of them.
+/// The next `n` hidden row ids of `table`: the first of them.
+///
+/// Handed out ahead of the transactions using them, as `nextval`'s
+/// values are (gh #60): a run of ids is reserved by a transaction of its
+/// own — the counter read and advanced past it, committed before an id
+/// of it is used — and handed out from memory, shared by the database's
+/// sessions.  So two transactions inserting into one table without a
+/// primary key neither wait on each other nor conflict; an id is never
+/// handed out twice (a run's start is past the counter and past this
+/// process's last run), and the ids of a transaction rolled back, or of
+/// a run left when the process ends, go unused — a hidden row id is not
+/// seen.  The run starts at 32 ids and doubles while runs go fast, up to
+/// [`crate::sequences::MOST_RESERVED`] (a batch of more rows reserves its
+/// own).  Outside a statement of a database told apart
+/// ([`nucleus_kv::Kv::instance`]), the counter is the transaction's own,
+/// as before: one read and one write for a batch.
 pub fn next_rowids(txn: &mut dyn KvTxn, table: &Table, n: u64) -> Result<i64> {
+    if let Some(kv) = crate::datetime::current_kv()
+        && kv.instance() != 0
+        && kv.instance() == txn.instance()
+    {
+        return reserved_rowids(&kv, table.id, n);
+    }
     let key = id_key(ROWID, table.id);
     let next = txn
         .get(&key)?
         .map_or(1, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
     txn.put(&key, &(next + n).to_le_bytes())?;
     Ok(next as i64)
+}
+
+/// A run of hidden row ids in memory ([`next_rowids`]).
+#[derive(Default)]
+struct RowIds {
+    /// The next id to hand out.
+    next: u64,
+    /// Past the run's last.
+    end: u64,
+    /// The next run's length.
+    run: u64,
+    /// When the last run was reserved.
+    at: Option<std::time::Instant>,
+}
+
+/// Runs by database ([`nucleus_kv::Kv::instance`]) and table id.
+type RowIdRuns = std::sync::Mutex<
+    std::collections::HashMap<(u64, u32), std::sync::Arc<std::sync::Mutex<RowIds>>>,
+>;
+
+fn rowid_runs() -> &'static RowIdRuns {
+    static R: std::sync::OnceLock<RowIdRuns> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+fn reserved_rowids(kv: &std::sync::Arc<dyn nucleus_kv::Kv>, id: u32, n: u64) -> Result<i64> {
+    let run = {
+        let mut all = rowid_runs().lock().unwrap_or_else(|e| e.into_inner());
+        all.entry((kv.instance(), id)).or_default().clone()
+    };
+    let mut r = run.lock().unwrap_or_else(|e| e.into_inner());
+    if r.end - r.next < n {
+        r.run = if r
+            .at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
+        {
+            (r.run * 2).clamp(32, crate::sequences::MOST_RESERVED)
+        } else {
+            32
+        };
+        let want = r.run.max(n);
+        let key = id_key(ROWID, id);
+        let mut attempt = 0;
+        let start = loop {
+            let mut t = kv.begin(nucleus_kv::TxnOptions::default())?;
+            let stored = t
+                .get(&key)?
+                .map_or(1, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+            let start = stored.max(r.end);
+            t.put(&key, &(start + want).to_le_bytes())?;
+            match t.commit() {
+                Ok(_) => break start,
+                Err(e) if e.is_retryable() && attempt < 50 => attempt += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        r.next = start;
+        r.end = start + want;
+        r.at = Some(std::time::Instant::now());
+    }
+    let first = r.next;
+    r.next += n;
+    Ok(first as i64)
 }
 
 /// Stores a new table, giving it an id; fails if the name is taken.

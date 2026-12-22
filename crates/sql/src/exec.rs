@@ -1306,6 +1306,7 @@ pub(crate) fn key_ranges(
         index,
         prefix,
         any,
+        spread,
         lower,
         upper,
         ..
@@ -1345,8 +1346,21 @@ pub(crate) fn key_ranges(
         bases.push(key);
     } else {
         let pos = prefix.len();
-        for x in any {
-            let v = x.eval(e)?;
+        // `part = ANY (array)`: the array's elements (a `NULL` array
+        // matches nothing).
+        let values: Vec<Value> = if *spread {
+            match any[0].eval(e)? {
+                Value::Array(a) => a,
+                Value::Null => Vec::new(),
+                _ => {
+                    let end = prefix_end(&key);
+                    return Ok(Some((vec![(key, end, *index)], false)));
+                }
+            }
+        } else {
+            any.iter().map(|x| x.eval(e)).collect::<Result<_>>()?
+        };
+        for v in values {
             if v.is_null() {
                 continue; // matches nothing
             }
@@ -3748,6 +3762,7 @@ impl<'a> KeyLookup<'a> {
             index,
             prefix,
             any,
+            spread: _,
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             exact,
