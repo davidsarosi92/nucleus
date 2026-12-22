@@ -5,7 +5,7 @@
 # Starts `nucleus server` (default credentials) on a free port and runs the
 # drivers' test suites and the examples against it (PLAN.md §M14.8).
 #
-#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|hibernate|c|cpp|swift|dart|python-embedded|js-embedded|js-wasm|codegen|apps ...]
+#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|hibernate|c|cpp|swift|dart|python-embedded|js-embedded|js-wasm|codegen|apps|django ...]
 #
 # Without a list it runs every language whose toolchain is installed.
 # python-embedded and js-embedded (PLAN.md §M14.23) run the Python and
@@ -116,6 +116,18 @@ for lang in "${langs[@]}"; do
   case $lang in
     rust)
       cargo run -q --manifest-path "$root/Cargo.toml" -p nucleus-example ;;
+    django)
+      # Django's cache and task backends (drivers/django/tests/nucleus_tests)
+      # and the Kombu transport, a Celery worker through it
+      # (drivers/python/tests/test_kombu.py) — against this server.
+      python3 -m venv "$work/backends"
+      "$work/backends/bin/pip" install -q "Django>=6.1,<6.2" "celery>=5.5"
+      (
+        cd "$root/drivers/django/tests"
+        PYTHONPATH="$root/drivers/python:$root/drivers/django:$root/drivers/django/tests" \
+          unittest "$work/backends/bin/python" -m django test nucleus_tests --settings=settings_backends
+      )
+      unittest "$work/backends/bin/python" "$root/drivers/python/tests/test_kombu.py" -v ;;
     python)
       unittest python3 "$root/drivers/python/tests/test_nucleus.py" -v
       python3 "$root/examples/python/quickstart.py"

@@ -112,6 +112,8 @@ def main():
         "Summary: Python driver for the nucleus database, with the embedded edition "
         "(a database in this process)\n"
         "License: MIT AND AGPL-3.0-only\nRequires-Python: >=3.8\n"
+        # As pyproject.toml's optional dependencies: Kombu for nucleus.kombu.
+        "Provides-Extra: celery\nRequires-Dist: kombu>=5.4; extra == \"celery\"\n"
         "Keywords: database,sql,nucleus,vector,embedded\n"
         # As pyproject.toml's, the engine's licence and kind added.
         + "".join(f"Classifier: {c}\n" for c in (

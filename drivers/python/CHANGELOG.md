@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-22 (preview)
+
+- `nucleus.kombu`, a Kombu transport: nucleus as Celery's broker
+  (`broker="nucleus://…"`; `pip install nucleus-db[celery]`).  Each
+  queue a nucleus task queue, a message leased until acknowledged
+  (`visibility_timeout`), rejected messages requeued or dropped,
+  priorities, dead letters after `max_attempts`.
+
 ## 0.2.0 — 2026-12-21 (preview)
 
 - DB-API 2.0's whole surface: the `Warning` and `InternalError` classes

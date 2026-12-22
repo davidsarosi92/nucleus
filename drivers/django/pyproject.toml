@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "django-nucleus-db"
-version = "0.1.1"
-description = "Django database backend for nucleus (over the nucleus-db driver)"
+version = "0.2.0"
+description = "Django database backend, cache and tasks backend for nucleus (over the nucleus-db driver)"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -30,4 +30,9 @@ Issues = "https://github.com/davidsarosi92/nucleus/issues"
 Changelog = "https://github.com/davidsarosi92/nucleus/blob/main/drivers/django/CHANGELOG.md"
 
 [tool.setuptools]
-packages = ["django_nucleus"]
+packages = [
+    "django_nucleus",
+    "django_nucleus.management",
+    "django_nucleus.management.commands",
+    "django_nucleus.migrations",
+]

@@ -172,6 +172,30 @@ jobs.process(work, limit=10)            # tasks finished
 jobs.fail(task, "timeout")              # finish(task) / fail(...): "retry" | "dead"
 ```
 
+## Celery and Kombu
+
+> **New in 0.4.6.** `nucleus.kombu`, a Kombu transport: nucleus as Celery's broker (`pip install nucleus-db[celery]`).
+
+```python
+import nucleus.kombu                 # makes nucleus:// known to Kombu
+app = Celery("app", broker="nucleus://user:password@127.0.0.1:20035/nucleus")
+app.conf.broker_transport_options = {"visibility_timeout": 1800}
+```
+
+Each Kombu queue is a nucleus task queue (`kombu_<queue>`), made when
+declared.  A message is taken under a lease (`visibility_timeout`,
+seconds, 30 minutes) and gone once acknowledged; a worker that dies
+leaves it to be taken again when the lease runs out, up to
+`max_attempts` times (100), then it goes to the queue's dead letters
+(`kombu_<queue>_dead`).  `reject(requeue=True)` makes it available at
+once.  `priority` is the message's, lower first (as Kombu's Redis
+transport).  Delivery is at least once, as with Redis or SQS.  Direct
+exchanges only: no fanout (Celery's remote control and broadcasts),
+which Celery turns off by itself.  Options (`broker_transport_options`):
+`visibility_timeout`, `max_attempts`, `queue_name_prefix`,
+`polling_interval` (0.1 s), and the connection's (`tls`, `tls_ca`,
+`tls_cert`, `tls_key`, `token`, `hosts`).
+
 ## Live queries
 
 A query's result kept as the commits change it (nucleus DOCS.md §8.47):

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nucleus-db"
-version = "0.2.0"
+version = "0.3.0"
 description = "Python driver for the nucleus database (the nucleus protocol, ncp)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -21,6 +21,10 @@ classifiers = [
     "Topic :: Database",
     "Topic :: Database :: Front-Ends",
 ]
+
+[project.optional-dependencies]
+# nucleus.kombu: Kombu's transport, Celery's broker.
+celery = ["kombu>=5.4"]
 
 [project.urls]
 Homepage = "https://nucleusdb.org/"

@@ -24630,3 +24630,37 @@ fails part-way left recoverable.
   made — whether to offer aws-lc-rs (a C library of its own, against
   "ring's cryptography, no C toolchain beyond its assembly") is the
   owner's decision, open.
+- **2026-12-22** — **0.4.6: Django and Celery where Redis would be.**
+  Asked: can nucleus be a Django application's cache and its broker, and
+  can one instance be the database, the cache and the broker?  Both, in
+  the packages there are (no new one on PyPI): `django-nucleus-db`
+  0.2.0 has `NucleusCache` (a table `key text PRIMARY KEY, value bytea,
+  expires timestamptz` under `SET EXPIRY`: the server deletes what is
+  past, so no culling) and `NucleusTaskBackend`, Django 6.1's Tasks on
+  `CREATE QUEUE` (a results table beside each queue; `manage.py
+  nucleus_worker`), `nucleus-db` 0.3.0 `nucleus.kombu`, Kombu's
+  transport for Celery.  What one instance gives that Redis beside a
+  database does not: the cache's and the tasks' writes are the data's
+  transaction — a task enqueued in a rolled-back transaction never
+  exists (the outbox pattern with no outbox and no relay), a worker
+  commits a task's writes with its `SUCCESSFUL` (`ATOMIC`), so a task
+  runs at most once to its end and at least once while workers die (the
+  lease, `MAX_ATTEMPTS`, then `FAILED` by `LeaseExpired` from the dead
+  letters).  What it costs: a cache's writes are durable (and replicated
+  in a cluster), more than a cache needs, and one failure domain — so
+  each backend takes `DATABASE`, another alias, another instance.
+  Celery's transport is at-least-once as Redis's and SQS's are (a lease
+  for Kombu's visibility timeout, as Kombu's pgmq transport maps it —
+  its source and the virtual transport's read for the API); fanout is
+  not offered, so Celery's remote control is off.  Measured
+  (`bench/django_backends.py`, this Mac, one client thread, a local
+  server; Redis not here, `--redis` for where it is): `get` 47 µs
+  (Django's `DatabaseCache` on nucleus 55), `set` 186 (318), `incr`
+  268 (380), `get_many` of 10 135 (126) — 452 before the cache sent `IN
+  (…)` for `= ANY($1)`, which the planner reads as a scan (gh #59, the
+  planner's to fix); tasks: `enqueue` 353 µs, one worker 547 tasks/s;
+  Celery through nucleus, one `solo` worker, 765 tasks/s.  `incr`
+  under four writers of one key retries its conflicts (40001) with a
+  random backoff: twenty tries without one failed once in three runs
+  against a server.  Tests: `driver-tests.sh … django` (Django's
+  backends, 21; Kombu and a Celery worker, 7), in CI's drivers job.

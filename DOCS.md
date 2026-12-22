@@ -14360,6 +14360,26 @@ sends a list or a string as json; Arrow: `string`), `nucleus.Ext`
 (another registered type); errors are `nucleus.Error` subclasses by SQLSTATE class
 (`IntegrityError` for 23, `ProgrammingError` for 42, …).
 
+> **New in 0.4.6.** Django's cache and Tasks on nucleus
+> (`django-nucleus-db` 0.2.0), and a Kombu transport, Celery's broker
+> (`nucleus.kombu`, `nucleus-db[celery]` 0.3.0).
+
+**Django** (`drivers/django`, `django-nucleus-db`, `ENGINE:
+"django_nucleus"`; its README): the database backend, and where Redis
+would be beside it — `django_nucleus.cache.NucleusCache`, a cache in a
+table whose rows the server expires (§8 `SET EXPIRY`), and
+`django_nucleus.tasks.NucleusTaskBackend`, Django 6.1's Tasks on task
+queues (§8 `CREATE QUEUE`; `manage.py nucleus_worker`): a task enqueued
+in a transaction exists only if it commits, and the worker commits a
+task's writes with its result, once; a dead worker's task is taken again
+when its lease runs out.  On the database's own instance (one thing to
+run, the cache and the tasks the data's transactions) or on one of its
+own (`DATABASE`, another alias).  **Celery** (`nucleus.kombu`): each Kombu
+queue a task queue, a message leased until acknowledged (Kombu's
+visibility timeout), priorities, dead letters; direct exchanges only.
+Tests: `driver-tests.sh … django`; measured beside Django's
+`DatabaseCache` and Redis: `bench/django_backends.py`.
+
 **JavaScript / TypeScript:** `drivers/js`, package `nucleus-db` (Node;
 TypeScript source that Node 22.6+ runs directly, `npm run build` for
 `dist/`).  `await connect()`, `query(sql, params)` → `Result`, `queryAll`,

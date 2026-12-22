@@ -10,6 +10,18 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Django and Celery where Redis would be: `django-nucleus-db` 0.2.0 has a
+  cache (`django_nucleus.cache.NucleusCache`, a table the server
+  expires) and Django 6.1's Tasks on nucleus task queues
+  (`django_nucleus.tasks.NucleusTaskBackend`, `manage.py
+  nucleus_worker`: a task enqueued in a transaction only if it commits,
+  run once with its writes); `nucleus-db` 0.3.0 a Kombu transport,
+  Celery's broker (`nucleus.kombu`, `nucleus-db[celery]`).  On the
+  database's own instance or another.  Tested by `driver-tests.sh
+  django` (in CI), measured by `bench/django_backends.py`.
+- Found by `cache.get_many`: `key = ANY($1)` of a list is planned as a
+  scan, where `IN` reads through the key (gh #59).
+
 ## 0.4.5 — 2026-12-22 (preview)
 
 - Dependencies: serde_json 1.0.157 (RUSTSEC-2026-0649, -0650, -0659: none

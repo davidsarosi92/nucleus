@@ -287,6 +287,8 @@ checked against.
 - **pgjdbc's documentation (its connection properties, `?` placeholders, JDBC escapes, `Timestamp` sent as text with its offset, fetch size streaming only with auto-commit off) and the JDBC 4.2 specification** — the JDBC driver behaving as PostgreSQL's where JDBC leaves room, so that tools written for it find their way. Written fresh in `org.nucleusdb.jdbc`. 0.4.0.
 - **Hibernate ORM's `PostgreSQLDialect` (extended through its API) and its documentation of dialects and `DialectResolver`** — nucleus's dialect as PostgreSQL's with what differs. Written fresh in `drivers/hibernate`. 0.4.0.
 - **Django's database backend API (its documentation, and the source of its PostgreSQL and SQLite backends, read to learn what each hook means — PLAN.md §M28 note)** — `django-nucleus-db`. Written fresh in `drivers/django`. 0.4.0.
+- **Django's cache and Tasks APIs (the documentation, DEP 0014, and `django/tasks`' source, read for what each method means)** — `NucleusCache` and `NucleusTaskBackend`. Written fresh in `drivers/django`. 0.4.6.
+- **Kombu's virtual transport and its pgmq transport (the documentation and their source, read for the API and how a lease maps onto acknowledgement)** — `nucleus.kombu`. Written fresh in `drivers/python`. 0.4.6.
 
 ## Time zones and SQL forms (0.4.0)
 

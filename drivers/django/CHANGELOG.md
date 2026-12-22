@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-22 (preview)
+
+- A cache: `django_nucleus.cache.NucleusCache` (`CACHES`), a table whose
+  rows the server expires; `add` and `incr` atomic, every write the
+  transaction's.  `ENGINE: "lsm"` for an LSM table.
+- Django's Tasks: `django_nucleus.tasks.NucleusTaskBackend` (`TASKS`) on
+  nucleus task queues, and its worker, `manage.py nucleus_worker`
+  (`django_nucleus.worker.Worker`): a task enqueued in a transaction
+  only if it commits; a task's writes and its result committed together;
+  priority, `run_after`, async tasks, context, results kept
+  `RESULT_TTL`; a dead worker's task taken again after `LEASE`, up to
+  `MAX_ATTEMPTS`.
+- `django_nucleus` as an app (`INSTALLED_APPS`): its migration makes the
+  cache's and the tasks' tables; `manage.py nucleus_setup` makes those
+  added later.  Each takes `DATABASE`, the alias it lives in — the
+  database's own instance, or another.
+- `django_nucleus.__version__` says 0.2.0 (0.1.1 still said 0.1.0).
+
 ## 0.1.1 — 2026-12-21 (preview)
 
 - On PyPI, as `django-nucleus-db` (`django-nucleus` was taken there):

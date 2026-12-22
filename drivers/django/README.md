@@ -50,6 +50,80 @@ arithmetic between durations and dates whose parameter types nucleus
 does not infer yet, `JSONField`'s SQL-null against JSON-null cases and
 `EXPLAIN`'s formats.
 
+## A cache
+
+> **New in 0.4.6.** `django_nucleus.cache.NucleusCache`, Django's cache on a nucleus table.
+
+```python
+INSTALLED_APPS = [..., "django_nucleus"]      # its migration makes the tables
+CACHES = {
+    "default": {
+        "BACKEND": "django_nucleus.cache.NucleusCache",
+        "LOCATION": "django_cache",           # the table
+        # "OPTIONS": {"DATABASE": "default", "ENGINE": "lsm"},
+    },
+}
+```
+
+Where Redis would be: entries in a table of their own (`key text PRIMARY
+KEY, value bytea, expires timestamptz`) whose rows the server deletes
+when their time is past (`SET EXPIRY`) — no culling, no
+`createcachetable`.  `DATABASE` is the `DATABASES` alias it lives in
+(`default`); `ENGINE: "lsm"` keeps it in an LSM table, for caches written
+more than read.  `add` and `incr` are atomic (one statement; `incr`'s
+conflicts retried); every write is the transaction's, so an entry written
+in `transaction.atomic()` is gone with its rollback, and a cache cleared
+in the transaction that changed the data is cleared only if the change
+commits.  The application's migration makes the tables (`migrate`); a
+cache added later is made by `manage.py nucleus_setup`.
+
+## Tasks
+
+> **New in 0.4.6.** `django_nucleus.tasks.NucleusTaskBackend`, Django's Tasks on a nucleus queue, and `manage.py nucleus_worker`, its worker.
+
+```python
+TASKS = {
+    "default": {
+        "BACKEND": "django_nucleus.tasks.NucleusTaskBackend",
+        "QUEUES": ["default", "emails"],
+        # "OPTIONS": {"DATABASE": "default", "LEASE": 300, "MAX_ATTEMPTS": 3},
+    },
+}
+```
+
+```sh
+python manage.py nucleus_worker [--queue-name emails] [--batch-size 10]
+```
+
+Django 6.1's `@task` / `.enqueue()` / `get_result()` on nucleus's task
+queues (`CREATE QUEUE`): each backend queue a nucleus queue
+(`django_tasks_<name>`), each result a row of `django_tasks` — priority,
+`run_after`, async tasks, `takes_context`, results kept a week
+(`RESULT_TTL`, seconds; `None`: kept).  A task enqueued in a
+transaction is there only if it commits: the outbox pattern without an
+outbox.  The worker runs a task in a transaction with its result
+(`ATOMIC`, on by default), so what the task wrote to the database and
+its `SUCCESSFUL` commit together, once; a task that raises is `FAILED`
+with its traceback and what it wrote rolled back.  A worker that dies
+holds its task for `LEASE` seconds; then another takes it, up to
+`MAX_ATTEMPTS` times, and then it is `FAILED`
+(`django_nucleus.tasks.LeaseExpired`).  `SIGTERM` stops the worker after
+its task.  Options: `DATABASE`, `PREFIX` (`django_tasks`), `ATOMIC`,
+`LEASE`, `MAX_ATTEMPTS`, `RESULT_TTL`.  `django_nucleus.worker.Worker`
+runs one in a program of your own (`run()`, `run_once()`).
+
+## One instance for all
+
+The database, the cache and the task queues can be one nucleus — the
+same `DATABASES` alias — or each its own server (`DATABASE` in a cache's
+or a backend's `OPTIONS` names another alias).  One instance is one
+thing to run and back up, and the cache and the tasks are the data's
+transactions: an order saved, its confirmation enqueued and the
+customer's cached page cleared commit together or not at all.  Separate
+ones keep a cache's writes from loading the database (a cache's writes
+are durable and, in a cluster, replicated — more than a cache needs) and
+fail on their own.  Measured: bench/django_backends.py.
+
 ## Licence
 
 MIT — see [LICENSE](LICENSE).  The database itself is AGPL-3.0-only; a
