@@ -236,8 +236,10 @@ for lang in "${langs[@]}"; do
       (
         cd "$root/examples/axum"
         export CARGO_TARGET_DIR="$root/target/examples"
-        "${plain[@]}" cargo test -q --locked
-        NUCLEUS_PORT=1 NUCLEUS_HOSTS="localhost:$port" "${full[@]}" cargo test -q --locked
+        # (Not --locked: the lock file names this checkout's crates by the
+        # version of the release before; the others stay as it has them.)
+        "${plain[@]}" cargo test -q
+        NUCLEUS_PORT=1 NUCLEUS_HOSTS="localhost:$port" "${full[@]}" cargo test -q
       )
       echo "app: python-service"
       (

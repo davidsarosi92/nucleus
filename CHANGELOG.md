@@ -23,7 +23,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - Tests: the paused-primary cluster test waits for the elected replica
   to be the only one writing rather than checking who writes at one
   moment (gh #58; not seen again in 690 runs under load, the safety
-  check — never two writers — unchanged).
+  check — never two writers — unchanged).  The driver tests build
+  `examples/axum` without `--locked`: its lock file names this
+  checkout's crates by the release before's version.
 
 ## 0.4.3 — 2026-12-21 (preview)
 
