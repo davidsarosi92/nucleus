@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-client"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "nucleus-crypto",
  "nucleus-wire",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-crypto"
-version = "0.4.4"
+version = "0.4.5"
 
 [[package]]
 name = "nucleus-files"
@@ -159,11 +159,11 @@ dependencies = [
 
 [[package]]
 name = "nucleus-kernels"
-version = "0.4.4"
+version = "0.4.5"
 
 [[package]]
 name = "nucleus-kv"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",
@@ -202,14 +202,14 @@ dependencies = [
 
 [[package]]
 name = "nucleus-platform"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "getrandom 0.4.3",
 ]
 
 [[package]]
 name = "nucleus-raft"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "nucleus-kernels",
  "nucleus-kv",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-range"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "nucleus-kv",
  "nucleus-platform",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-server"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "nucleus-client",
  "nucleus-crypto",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-sql"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "nucleus-crypto",
  "nucleus-kernels",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-storage"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "nucleus-crypto",
  "nucleus-kernels",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-txn"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-wire"
-version = "0.4.4"
+version = "0.4.5"
 
 [[package]]
 name = "once_cell"

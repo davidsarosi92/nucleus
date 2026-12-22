@@ -24598,3 +24598,35 @@ fails part-way left recoverable.
   follows on (`a_promoted_replica_is_the_primary_of_a_new_epoch` now
   expects it).  Retried from the same member, not the next: an old
   primary in the member list would seed it with the old history.
+- **2026-12-22** — **0.4.4, 0.4.5: the drivers' remainder, gh #58,
+  advisories.**  The Rust client's TLS moved out of `nucleus-tls` (AGPL,
+  built on the server) into `modules/tls-client`, `nucleus-tls-client`,
+  MIT as the client is; `nucleus-tls` re-exports `ClientTls`.  Its first
+  crates.io version went up with the release environment's token, from
+  a one-off run (the environment opened to that branch for it alone);
+  later ones by trusted publishing.  #58 closed: 690 runs under load on
+  CI's runners never failed again; the test waits for a stable writer.
+  `cargo publish` warned of a yanked serde, and looking found what
+  nothing here looked for: serde_json 1.0.154 under three advisories for
+  two weeks (RUSTSEC-2026-0649, -0650, -0659 — none reachable: the first
+  two need its `raw_value` feature, the third a map keyed by bool).
+  Now `scripts/advisories.sh` — cargo-audit (RustSec; yanked crates fail
+  too) on every Cargo.lock, OSV-Scanner (osv.dev) on the Maven, npm,
+  PyPI and pub dependencies of the drivers and examples, resolved first
+  where the repository keeps no lock (Maven transitively from Maven
+  Central: the Spring Boot example's 4 direct, 99 in all) — on every
+  push and every Monday (`advisories.yml`), and in precheck where the
+  tools are.  Its first run found pin-project-lite yanked (fixed) and
+  the Hibernate tests' jackson-databind 2.19.2 (and its jackson-core)
+  with sixteen advisories (test scope only): raised to 2.23.1 with the dialect's next version
+  in January — its 0.1.2 would have been December's last Maven Central
+  release for a jar unchanged — and excepted until 2027-01-15
+  (`scripts/osv-scanner.toml`, each exception with a reason and an end).  Reported, not failing: two unmaintained crates,
+  rustls-pemfile (tonic 0.12, nucleus-grpc's tests) and serde_cbor (the
+  Nitro Enclaves NSM API, nucleus-confidential) — to replace when their
+  users move.  rustls 0.23.48 deprecates ring's provider for lacking
+  post-quantum key exchange (X25519MLKEM768 is aws-lc-rs's); the TLS
+  modules keep ring, the deprecation allowed where the provider is
+  made — whether to offer aws-lc-rs (a C library of its own, against
+  "ring's cryptography, no C toolchain beyond its assembly") is the
+  owner's decision, open.

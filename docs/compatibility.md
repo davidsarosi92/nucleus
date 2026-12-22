@@ -9,11 +9,11 @@ Which versions of nucleus's parts work together, in this tree (PLAN.md
 drivers of each release tested against the oldest and the newest server
 they claim (CI).
 
-## The server — 0.4.4
+## The server — 0.4.5
 
 |  | version |
 |---|---|
-| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.4.4 |
+| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.4.5 |
 | The client protocol (ncp; `crates/wire`) | speaks 1–16 |
 | The store (pager and WAL; `crates/storage`) | reads formats 1–4, writes 4 |
 | The extension API (modules; `nucleus_sql::ext`) | 1 |
@@ -114,12 +114,12 @@ a server they agree on the lower of theirs.
 
 | driver | version | speaks protocol | with this server | embedded engine |
 |---|---|---|---|---|
-| Rust (`nucleus-client`) | 0.4.4 | 16 | protocol 16 | — |
+| Rust (`nucleus-client`) | 0.4.5 | 16 | protocol 16 | — |
 | Python | 0.2.0 | 12 | protocol 12 | this release's (store 1–4) |
 | Django backend | 0.1.1 | 12 | protocol 12 | — |
 | JavaScript / TypeScript | 0.1.1 | 12 | protocol 12 | this release's (store 1–4) |
 | Java | 0.2.1 | 12 | protocol 12 | — |
-| Hibernate dialect | 0.1.2 | 12 | protocol 12 | — |
+| Hibernate dialect | 0.1.1 | 12 | protocol 12 | — |
 | Android | 0.2.1 | 12 | protocol 12 | this release's (store 1–4) |
 | C | 0.1.0 | 12 | protocol 12 | — |
 | C++ | 0.1.0 | 12 | protocol 12 | — |
