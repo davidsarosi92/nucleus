@@ -622,8 +622,10 @@ test("streams", async () => {
   // A stream left unread is closed by the next statement.  (Over HTTP the
   // whole result comes in the reply, so the ten billion rows would be
   // sent up to the reply's bound, 256 MB: not there either.)
-  await db.stream(wasm || overHttp ? "SELECT i FROM generate_series(1, 100000) i" : big);
+  const unread = await db.stream(wasm || overHttp ? "SELECT i FROM generate_series(1, 100000) i" : big);
   assert.deepEqual((await db.query("SELECT 2")).rows, [[2]]);
+  // Read after that, it throws: not an end that looks like its last row.
+  await assert.rejects(unread.next(), /another statement ran on its connection/);
   await assert.rejects(db.stream("SELECT 1; SELECT 2"), (e: NucleusError) => e.code === "42601");
   assert.equal(db.status, "idle");
   await db.close();

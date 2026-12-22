@@ -37,7 +37,8 @@ midnight), `timestamp` and `timestamptz` (`Date`),
 `json` (its text, for `JSONDecoder`), `ext(type:data:)` (another registered type).  `query` returns a
 `QueryResult` (`columns`, `rows`, `command`, `count`; a `Row` by
 position or column name); also `execute`, `executeMany`, `pipeline`,
-`cursor(sql, params, fetch:)` (`next()`, `all()`), `copy(sql, text:)` /
+`cursor(sql, params, fetch:)` (`next()`, `all()`; stopped by the next
+query, it throws when read again — 0.4.6, it ended before), `copy(sql, text:)` /
 `copy(sql, data:)`, `status`, `serverVersion`, `close()`.  Errors are
 `NucleusError` with `code` (SQLSTATE), `message` and `hint`.  No TLS in
 this build.

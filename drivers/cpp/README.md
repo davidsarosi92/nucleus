@@ -16,7 +16,8 @@ a C driver built with OpenSSL: `Config::tls`, `tls_ca`, `tls_no_verify`,
 results stream (protocol version 6, through the C driver):
 `for (const auto& row : db.cursor(sql, {params…}, fetch))` reads them as
 they arrive, a batch at a time; a `Cursor` destroyed or `close()`d early
-stops the statement.  Columnar results: `auto b = db.batches(sql);
+stops the statement, and one the next query stopped throws when read
+again (0.4.6; it ended before).  Columnar results: `auto b = db.batches(sql);
 while (b.next()) b.values<int32_t>(0)…` (pointers into the batch;
 `text(col, row)`, `is_null(col, row)`).  Bulk load: `db.copy("COPY t FROM
 STDIN", data)` with a string or an `std::istream`.  Many statements in

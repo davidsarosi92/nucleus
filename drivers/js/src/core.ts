@@ -1450,7 +1450,7 @@ export class Client {
    * rejects with its error. */
   queryAll(sql: string, params: Value[] = []): Promise<Result[]> {
     // A stream left unfinished is closed first: one result at a time.
-    void this.active?.close();
+    void this.active?.interrupt();
     const run = async (): Promise<Result[]> => {
       if (this.again === null) {
         this.sendQuery(sql, params, 0, 0);
@@ -1502,7 +1502,7 @@ export class Client {
    * if none): for tools that show what a script did, such as the
    * console's playground.  Never rejects for a statement's error. */
   queryText(sql: string): Promise<{ results: Result[]; error: NucleusError | null }> {
-    void this.active?.close();
+    void this.active?.interrupt();
     const run = async () => {
       this.sendQuery(sql, [], 1, 0);
       const [results, error] = await this.replies();
@@ -1524,7 +1524,7 @@ export class Client {
    * the replies read before more is sent.
    */
   pipeline(statements: (string | [string, Value[]])[]): Promise<(Result | NucleusError)[]> {
-    void this.active?.close();
+    void this.active?.interrupt();
     const run = async (): Promise<(Result | NucleusError)[]> => {
       const out: (Result | NucleusError)[] = [];
       let at = 0;
@@ -1649,7 +1649,7 @@ export class Client {
         new NucleusError(`the server speaks version ${this.version} of the protocol; subject keys need 8`, "0A000"),
       );
     }
-    void this.active?.close();
+    void this.active?.interrupt();
     const run = async (): Promise<void> => {
       const body = new Writer().u8(action).str(subject).u32(32).bytes();
       this.socket.write(frame("k", Buffer.concat([body, Buffer.from(secret)])));
@@ -1739,7 +1739,7 @@ export class Client {
 
   /** The one value of a one-row statement, as its text. */
   private textValue(sql: string, params: Value[]): Promise<string> {
-    void this.active?.close();
+    void this.active?.interrupt();
     const run = async (): Promise<string> => {
       this.sendQuery(sql, params, 1, 0);
       const [results, error] = await this.replies();
@@ -1762,7 +1762,7 @@ export class Client {
         new NucleusError(`the server speaks version ${this.version} of the protocol; waiting on a stream needs 10`, "0A000"),
       );
     }
-    void this.active?.close();
+    void this.active?.interrupt();
     const run = async (): Promise<number> => {
       const w = new Writer().str(stream).i64(BigInt(after)).u32(timeoutMs);
       this.socket.write(frame("w", w.bytes()));
@@ -1782,7 +1782,7 @@ export class Client {
         new NucleusError(`the server speaks version ${this.version} of the protocol; document requests need 9`, "0A000"),
       );
     }
-    void this.active?.close();
+    void this.active?.interrupt();
     const run = async (): Promise<Result> => {
       const w = new Writer()
         .u8(op)
@@ -1822,8 +1822,10 @@ export class Client {
    * arrive (`for await`): the server sends `fetch` rows, then waits until
    * they are read, so a result of any size takes a batch of memory.
    * Closing it early — leaving the loop, `close()`, or running another
-   * statement — stops the statement.  An error before the first row
-   * rejects here; after rows, from the iteration.
+   * statement — stops the statement; stopped by another statement, its
+   * next read throws (it does not end as if its rows were all read).  An
+   * error before the first row rejects here; after rows, from the
+   * iteration.
    */
   stream(sql: string, params: Value[] = [], options: { fetch?: number } = {}): Promise<Stream> {
     return this.open(new Stream(this, options.fetch || DEFAULT_FETCH), sql, params);
@@ -1841,7 +1843,7 @@ export class Client {
   }
 
   private open<S extends Stream<unknown>>(s: S, sql: string, params: Value[]): Promise<S> {
-    void this.active?.close();
+    void this.active?.interrupt();
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => (release = resolve));
     s.release = release;
@@ -1914,7 +1916,7 @@ export class Client {
    *  mid-statement): the data gathered first — its columns from
    *  `columnsFor` — and sent with the COPY in one write. */
   private copyWith(sql: string, columnsFor: () => Promise<Column[]>, send: (columns: Column[]) => Promise<void>): Promise<number> {
-    void this.active?.close();
+    void this.active?.interrupt();
     const run = async (): Promise<number> => {
       if (this.version < 7) throw new NucleusError("COPY FROM STDIN needs protocol version 7");
       if (this.eager) {
@@ -2515,6 +2517,9 @@ export class Stream<T = Value[]> implements AsyncIterable<T> {
   private fetch: number;
   private error: NucleusError | null = null;
   private ready = false;
+  /** Stopped by another statement on the connection: reading it again
+   *  is an error, not an end that looks like the last row. */
+  private interrupted = false;
 
   constructor(client: Client, fetch: number) {
     this.client = client;
@@ -2588,6 +2593,12 @@ export class Stream<T = Value[]> implements AsyncIterable<T> {
   }
 
   private async read(): Promise<T | null> {
+    if (this.interrupted) {
+      throw new NucleusError(
+        "this stream was stopped: another statement ran on its connection " +
+          "(read a stream to its end before running another)",
+      );
+    }
     const c = this.client;
     try {
       while (!this.ready) {
@@ -2624,6 +2635,13 @@ export class Stream<T = Value[]> implements AsyncIterable<T> {
       if (!this.ready) this.stop();
       throw e;
     }
+  }
+
+  /** Another statement is to run on the connection: stopped, as by
+   *  `close()`, and its next read an error. */
+  interrupt(): Promise<void> {
+    if (!this.ready) this.interrupted = true;
+    return this.close();
   }
 
   /** Stops reading: the server is told to send no more, and what it

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-22 (preview)
+
+- Fixed: a cursor (`nc_cursor_open`) stopped by another statement on its
+  connection ended as if its rows were all read (`nc_cursor_next` 0) —
+  now `nc_cursor_next` is -1 with the error "this cursor was stopped:
+  another statement ran on its connection" (`08006` if its connection
+  was closed or made anew), so a result cut short is never taken for a
+  whole one.
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - Clients of a cluster (nucleus PLAN.md §M17.5 R5b, protocol version

@@ -18,6 +18,13 @@
   cache's and the tasks' tables; `manage.py nucleus_setup` makes those
   added later.  Each takes `DATABASE`, the alias it lives in — the
   database's own instance, or another.
+- A pool: `OPTIONS: {"pool": True}` (or the pool's options, `max_size`,
+  `timeout`, …) lends the process's threads their connections from one
+  `nucleus.Pool` per alias, given back at each request's end
+  (`CONN_MAX_AGE` must be 0), each left clean (`DISCARD ALL`) before it
+  is lent again.
+- Fixed, by the driver's 0.3.0: `QuerySet.iterator()` lost its rows past
+  the first chunk when a query ran inside its loop.
 - `django_nucleus.__version__` says 0.2.0 (0.1.1 still said 0.1.0).
 
 ## 0.1.1 — 2026-12-21 (preview)

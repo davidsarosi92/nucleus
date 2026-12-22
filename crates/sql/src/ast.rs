@@ -1012,6 +1012,9 @@ pub enum Statement {
     },
     /// `RESET name`, `RESET ALL` (`None`).
     Reset(Option<String>),
+    /// `DISCARD ALL`: the session as its login left it — what a pool runs
+    /// before it lends a connection again ([`crate::session::Session::discard_all`]).
+    DiscardAll,
     /// `SHOW name`.
     Show(String),
     /// `EXPLAIN [ANALYZE]`.

@@ -33,7 +33,7 @@ extern "C" {
 #endif
 
 /* This driver's version. */
-#define NC_VERSION "0.1.0"
+#define NC_VERSION "0.1.1"
 /* 2: registered types (uuid, modules' types) arrive in their binary form;
  * 3: smallint, integer, real, bytea, time, inet and cidr in theirs;
  * 4: the password is proved by SCRAM-SHA-256, never sent; 5: errors carry
@@ -229,7 +229,8 @@ int64_t nc_execute_many(nc_conn *c, const char *sql, const nc_value *rows, size_
  * (0: NC_DEFAULT_FETCH): the server sends a batch and waits until it is
  * read, so a result of any size takes a batch of memory.  NULL (and err
  * filled) when the statement fails before its first row.  Running another
- * statement on the connection ends the cursor (what is left is skipped). */
+ * statement on the connection ends the cursor (what is left is skipped):
+ * its next nc_cursor_next is then -1, an error, not 0. */
 nc_cursor *nc_cursor_open(nc_conn *c, const char *sql, const nc_value *params, size_t nparams, unsigned fetch,
                           nc_error *err);
 /* The next row: 1 a row (row 0 of nc_cursor_result, until the next call),

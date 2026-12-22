@@ -17,7 +17,12 @@ if os.environ.get("NUCLEUS_HOST"):
 else:
     _db = {"ENGINE": "django_nucleus", "NAME": ":memory:backends"}
 
-DATABASES = {"default": _db}
+DATABASES = {
+    "default": _db,
+    # The same database through a pool (OPTIONS["pool"]).
+    "pooled": {**_db, "OPTIONS": {"pool": {"max_size": 2, "timeout": 10}}, "CONN_MAX_AGE": 0,
+               "TEST": {"MIRROR": "default"}},
+}
 INSTALLED_APPS = ["django_nucleus", "nucleus_tests"]
 CACHES = {
     "default": {"BACKEND": "django_nucleus.cache.NucleusCache", "LOCATION": "test_cache"},

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.2.2 — 2026-12-22 (preview)
+
+- Fixed: a cursor (`NucleusClient.cursor`, `batches`) stopped by another
+  statement on its connection ended as if its rows were all read — its
+  next `hasNext` now throws, so a result cut short is never taken for a
+  whole one.  JDBC was not affected (a streamed `ResultSet` is read in
+  before another statement runs).
+
 ## 0.2.1 — 2026-12-22 (preview)
 
 - The README says what the JDBC driver does: its `timeout` property is

@@ -319,7 +319,7 @@ public final class NucleusClient implements AutoCloseable {
                 wait = Math.min(wait * 2, 1000);
             }
         }
-        if (active != null) active.close();
+        if (active != null) active.interrupt();
         closeTransport();
         transport = n.transport;
         tls = n.tls;
@@ -595,7 +595,7 @@ public final class NucleusClient implements AutoCloseable {
      */
     public List<Reply> pipeline(List<Statement> statements) {
         try {
-            if (active != null) active.close();
+            if (active != null) active.interrupt();
             List<Reply> answers = new ArrayList<>(statements.size());
             int at = 0;
             while (at < statements.size()) {
@@ -690,7 +690,7 @@ public final class NucleusClient implements AutoCloseable {
     /** Sends Q: rows {@code fetch} at a time (0: all at once; from version 6). */
     private void sendQuery(String sql, Object[] params, int format, int fetch) throws IOException {
         // A cursor left unfinished is closed first: one result at a time.
-        if (active != null) active.close();
+        if (active != null) active.interrupt();
         send('Q', queryBody(sql, params, format, fetch));
     }
 
@@ -780,6 +780,8 @@ public final class NucleusClient implements AutoCloseable {
         private NucleusException error;
         /** The server has said Ready: nothing more comes. */
         private boolean ready;
+        /** Stopped by another statement on the connection before its last row. */
+        private boolean interrupted;
         private List<Object> ahead;
 
         private Cursor(int fetch, int format) {
@@ -824,6 +826,10 @@ public final class NucleusClient implements AutoCloseable {
 
         /** The body of the next {@code data} message (D a row, B a batch); null after the last. */
         private byte[] readBody(char data) {
+            if (interrupted) {
+                throw new NucleusException("this cursor was stopped: another statement ran on its connection "
+                        + "(read a cursor to its end before running another)", (String) null);
+            }
             try {
                 while (!ready) {
                     Message m = read();
@@ -867,6 +873,15 @@ public final class NucleusClient implements AutoCloseable {
             setStatus(body);
             ready = true;
             if (active == this) active = null;
+        }
+
+        /**
+         * Another statement is to run on the connection: stopped, as by {@link #close}, and read
+         * after that an error — not an end that looks like its last row.
+         */
+        private void interrupt() {
+            if (!ready) interrupted = true;
+            close();
         }
 
         /** Stops reading: the server is told to send no more, and what it already sent is skipped. */
@@ -1434,7 +1449,7 @@ public final class NucleusClient implements AutoCloseable {
                     + " of the protocol; subject keys need 8", "0A000");
         }
         try {
-            if (active != null) active.close();
+            if (active != null) active.interrupt();
             Writer w = new Writer().u8(action).str(subject).i32(32);
             byte[] head = w.bytes();
             byte[] body = Arrays.copyOf(head, head.length + 32);
@@ -1548,7 +1563,7 @@ public final class NucleusClient implements AutoCloseable {
                     + " of the protocol; waiting on a stream needs 10", "0A000");
         }
         try {
-            if (active != null) active.close();
+            if (active != null) active.interrupt();
             Writer w = new Writer().str(stream).i64(after).u32(timeoutMs);
             send('w', w.bytes());
             List<Result> results = new ArrayList<>();
@@ -1568,7 +1583,7 @@ public final class NucleusClient implements AutoCloseable {
                     + " of the protocol; document requests need 9", "0A000");
         }
         try {
-            if (active != null) active.close();
+            if (active != null) active.interrupt();
             Writer w = new Writer().u8(op).u8((many ? 1 : 0) | (upsert ? 2 : 0)).str(name)
                     .str(filter == null ? "" : filter).str(body == null ? "" : body)
                     .str(sort == null ? "" : sort).i64(skip).i64(limit);

@@ -24668,3 +24668,46 @@ fails part-way left recoverable.
   macOS jobs rerun seven times over three hours); its release was made
   before the darwin-arm64 npm addon had been built, so that file is not
   among its assets: the release job now needs `npm-native`.
+- **2026-12-22** — **0.4.6, continued: a pool, `DISCARD ALL`, and
+  results cut short.**  Asked whether Django's psycopg settings have a
+  cursor option (`DISABLE_SERVER_SIDE_CURSORS`, for `iterator()`'s named
+  cursors under a transaction pooler; `server_side_binding`), a look at
+  what `iterator()` does here found a bug every streaming driver had:
+  a result stopped by another statement on its connection ended as if
+  all its rows were read.  `Group.objects.iterator(chunk_size=100)` with
+  a `count()` in its loop read 100 of 5,000 groups, no error.  The fix
+  is two rules.  A DB-API cursor (Python's) is read in when another
+  statement runs — cursors stay independent, as psycopg's client-side
+  ones and sqlite3's are, its memory spent only when they interleave; a
+  stream, for results too large for that, is stopped and raises when
+  read again (Python, JavaScript, Java's `cursor` — JDBC already read a
+  streamed `ResultSet` in —, C and so C++ and Swift, Dart).  Rust's
+  cursor borrows the client mutably: another statement cannot run.
+  Then the pool the owner asked for, built in rather than a package of
+  its own (no dependencies; it needs the connection's state — its
+  transaction status, its stream; one version with the driver), in
+  Python first, the others after it has been used: `nucleus.Pool` —
+  `execute` and `transaction()` lend a connection for a statement or a
+  transaction (transaction mode), `connection()` for a block (session
+  mode).  A connection given back is rolled back and sent `DISCARD
+  ALL`, new in the server: the session's settings, default isolation,
+  `SET ROLE`, live queries, presented keys (zeroed) and `currval`s
+  gone — what `Session::reuse` asks of a session the HTTP front ends
+  take again, now one statement a pool runs, the server the one that
+  knows what a session holds (not inside a block: `25001`, as
+  PostgreSQL's).  `max_lifetime`, `max_idle`, `timeout` (`53300`),
+  broken connections closed.  Django's `OPTIONS: {"pool": …}` as its
+  PostgreSQL backend's (`CONN_MAX_AGE` 0, a pool per alias, made anew
+  when the settings change, as for the test database).  The pool's first
+  run counted a connection being cleaned as neither lent nor idle, and
+  eight threads made eight connections of a pool of three: it is lent
+  until clean.  Prior art, from documentation: psycopg_pool (its
+  `getconn`/`putconn`, `connection()`, reset on return), SQLAlchemy's
+  `QueuePool` (`reset_on_return`, `pool_pre_ping`), HikariCP
+  (`maxLifetime`, `idleTimeout`, `connectionTimeout`), node-postgres's
+  `Pool`, PgBouncer's `server_reset_query` (`DISCARD ALL`).  Found by
+  its tests, filed: concurrent inserts into a table without a primary
+  key conflict on the hidden row id's counter (gh #60).  Maven Central's
+  seven releases a month: the Java driver's fix takes December's last;
+  Android 0.2.2 and Hibernate 0.1.2 (its tests' Jackson raised, the OSV
+  exception gone) are held until January (`registries.py` `HELD`).

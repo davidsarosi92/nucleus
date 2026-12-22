@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-22 (preview)
+
+- Fixed: a cursor stopped by another statement on its connection (or by
+  its close) ended as if its rows were all read — its next `next()` now
+  throws, so a result cut short is never taken for a whole one.
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - The Dart driver (nucleus PLAN.md §M14.36 DF1): nucleus's protocol

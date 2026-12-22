@@ -130,6 +130,7 @@ for lang in "${langs[@]}"; do
       unittest "$work/backends/bin/python" "$root/drivers/python/tests/test_kombu.py" -v ;;
     python)
       unittest python3 "$root/drivers/python/tests/test_nucleus.py" -v
+      unittest python3 "$root/drivers/python/tests/test_pool.py" -v
       python3 "$root/examples/python/quickstart.py"
       python3 "$root/examples/python/memory.py"
       python3 "$root/examples/python/structured.py"
@@ -269,7 +270,7 @@ for lang in "${langs[@]}"; do
         cd "$work/mirrors/nucleus-${lang#mirror-}"
         unset NUCLEUS_VECTORS
         case $lang in
-          mirror-python) unittest python3 tests/test_nucleus.py -v ;;
+          mirror-python) unittest python3 tests/test_nucleus.py -v && unittest python3 tests/test_pool.py -v ;;
           mirror-js) node --test test/nucleus.test.ts ;;
           mirror-dart) dart pub get >/dev/null && dart analyze --fatal-infos && dart run test/nucleus_test.dart ;;
           mirror-java)
@@ -296,6 +297,7 @@ for lang in "${langs[@]}"; do
         [ -f "$lib" ] && export NUCLEUS_EMBEDDED_LIB=$lib && break
       done
       NUCLEUS_URL="file:$work/py-embedded" unittest python3 "$root/drivers/python/tests/test_nucleus.py" -v
+      (unset NUCLEUS_HOST; unittest python3 "$root/drivers/python/tests/test_pool.py" -v)
       python3 "$root/examples/python/anywhere.py" "file:$work/py-anywhere"
       python3 "$root/examples/python/anywhere.py" ":memory:"
       python3 "$root/examples/python/memory.py" ":memory:"

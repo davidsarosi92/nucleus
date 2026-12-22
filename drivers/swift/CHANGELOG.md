@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-22 (preview)
+
+- On the C driver 0.1.1: a cursor stopped by another statement on its
+  connection throws when read again, instead of ending.
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - The XCFramework carries the database's licence notices (`LICENSE`,

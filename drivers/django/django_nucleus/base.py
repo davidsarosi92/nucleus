@@ -7,6 +7,13 @@ A server — ``HOST``, ``PORT``, ``USER``, ``PASSWORD``, ``NAME`` (the
 database, or a branch of it), ``OPTIONS`` passed to ``nucleus.connect``
 (``tls``, ``tls_ca``, ``token``, …) — or a database in this process, the
 embedded edition: ``NAME = "file:/path/app.db"`` or ``":memory:"``.
+
+``OPTIONS["pool"]``: ``True``, or the pool's options (``min_size``,
+``max_size``, ``timeout``, ``max_lifetime``, ``max_idle``) — the
+connections of the process's threads lent from one ``nucleus.Pool`` per
+alias and given back when Django closes them (at each request's end:
+``CONN_MAX_AGE`` must be 0), each left as its login left it before it
+is lent again (``DISCARD ALL``).
 """
 
 import datetime
@@ -273,6 +280,41 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         m = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
         return tuple(int(x) for x in m.groups()) if m else (0,)
 
+    # The pools of the process, by alias: (their connection's params, the pool).
+    _pools = {}
+
+    @property
+    def pool(self):
+        """The alias's ``nucleus.Pool`` (``OPTIONS["pool"]``), or None."""
+        options = self.settings_dict["OPTIONS"].get("pool")
+        if not options:
+            return None
+        if self.settings_dict["CONN_MAX_AGE"] != 0:
+            raise ImproperlyConfigured(
+                "a pool lends a connection for each request: CONN_MAX_AGE must be 0 with OPTIONS['pool']"
+            )
+        params = self.get_connection_params()
+        key = repr(sorted(params.items()))
+        held = self._pools.get(self.alias)
+        if held is not None and held[0] == key:
+            return held[1]
+        if held is not None:
+            # Its settings changed (the test database's name): a pool anew.
+            held[1].close()
+        made = Database.Pool(
+            connect=lambda: self._connect(params),
+            **({} if options is True else dict(options)),
+        )
+        self._pools[self.alias] = (key, made)
+        return made
+
+    def close_pool(self):
+        """Closes the alias's pool, if it has one (its lent connections as
+        they are given back)."""
+        held = self._pools.pop(self.alias, None)
+        if held is not None:
+            held[1].close()
+
     def get_connection_params(self):
         s = self.settings_dict
         name = s["NAME"] or "nucleus"
@@ -287,10 +329,16 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             params["port"] = int(s["PORT"])
         if s["PASSWORD"]:
             params["password"] = s["PASSWORD"]
-        params.update(s["OPTIONS"])
+        params.update({k: v for k, v in s["OPTIONS"].items() if k != "pool"})
         return params
 
     def get_new_connection(self, conn_params):
+        pool = self.pool
+        if pool is not None:
+            return pool.getconn()
+        return self._connect(conn_params)
+
+    def _connect(self, conn_params):
         params = dict(conn_params)
         name = params.pop("embedded", None)
         if name is not None:
@@ -343,4 +391,11 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     def _close(self):
         if self.connection is not None:
             with self.wrap_database_errors:
-                self.connection.close()
+                pool = self.pool
+                try:
+                    if pool is None:
+                        raise ValueError
+                    pool.putconn(self.connection)
+                except ValueError:
+                    # No pool, or not this one's (made anew meanwhile).
+                    self.connection.close()

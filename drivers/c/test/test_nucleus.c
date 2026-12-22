@@ -555,14 +555,25 @@ static void cursors(void) {
         CHECK(rc == -1 && i == 299 && strcmp(err.code, "22012") == 0);
         nc_cursor_close(cur);
     }
-    /* A cursor left unread is ended by the next statement. */
+    /* A cursor left unread is ended by the next statement: read after
+     * that, an error, not an end that looks like its last row. */
     cur = nc_cursor_open(db, big, NULL, 0, 0, &err);
     CHECK(cur != NULL);
     r = nc_query(db, "SELECT 2", NULL, 0, &err);
     CHECK(r != NULL && nc_rows(r) == 1);
     nc_result_free(r);
-    if (cur) CHECK(nc_cursor_next(cur, &err) == 0);
+    if (cur) CHECK(nc_cursor_next(cur, &err) == -1 && strstr(err.message, "another statement") != NULL);
     nc_cursor_close(cur);
+    /* A cursor read to its end is not stopped by the next statement. */
+    cur = nc_cursor_open(db, "SELECT 1", NULL, 0, 0, &err);
+    CHECK(cur != NULL);
+    if (cur) {
+        CHECK(nc_cursor_next(cur, &err) == 1);
+        CHECK(nc_cursor_next(cur, &err) == 0);
+        nc_result_free(nc_query(db, "SELECT 2", NULL, 0, &err));
+        CHECK(nc_cursor_next(cur, &err) == 0);
+        nc_cursor_close(cur);
+    }
     CHECK(nc_cursor_open(db, "SELECT 1; SELECT 2", NULL, 0, 10, &err) == NULL);
     CHECK(strcmp(err.code, "42601") == 0);
     CHECK(nc_status(db) == 0);

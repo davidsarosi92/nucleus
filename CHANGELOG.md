@@ -21,6 +21,29 @@ release's notes list what changed in them (`scripts/compat.py release`).
   Celery's broker (`nucleus.kombu`, `nucleus-db[celery]`).  On the
   database's own instance or another.  Tested by `driver-tests.sh
   django` (in CI), measured by `bench/django_backends.py`.
+- `DISCARD ALL`: a session left as its login left it — settings, default
+  isolation, `SET ROLE`, live queries, presented subject keys, `currval`
+  — what a pool runs before it lends a connection again (`25001` in a
+  transaction block).
+- A pool in the Python driver, `nucleus.Pool` (`execute`, `transaction()`,
+  `connection()`, `getconn`/`putconn`; each connection given back rolled
+  back and `DISCARD ALL`ed), and Django's `OPTIONS: {"pool": …}` on it.
+- Fixed in every driver that streams: a result cut short by another
+  statement on its connection ended as if all its rows were read.  Python
+  (0.3.0): a DB-API cursor's rows are read in first, so cursors stay
+  independent (Django's `QuerySet.iterator()` with a query in its loop read
+  100 rows of 5,000); a `stream` stopped so raises when read again — as do
+  JavaScript's streams (0.1.2), Java's cursors (0.2.2; JDBC was not
+  affected), C's (0.1.1: `nc_cursor_next` -1, not 0), C++'s and Swift's
+  (0.1.1), Dart's (0.1.1).  Rust's could not be: its cursor borrows the
+  client.
+- Maven Central takes seven releases a month: the Java driver's 0.2.2
+  takes December's last; the Android library 0.2.2 and the Hibernate
+  dialect 0.1.2 (its tests on jackson-databind 2.23.1, the sixteen
+  advisories' exception gone) wait for January (`scripts/registries.py`
+  `HELD`; the first release from 2027-01-01 publishes them).
+- Found by the pool's tests: concurrent `INSERT`s into a table without a
+  primary key conflict on its hidden row id counter (`40001`; gh #60).
 - Found by `cache.get_many`: `key = ANY($1)` of a list is planned as a
   scan, where `IN` reads through the key (gh #59).
 - The release waits for the npm addons it lists: v0.4.5's darwin-arm64

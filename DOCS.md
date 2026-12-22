@@ -12326,7 +12326,20 @@ new rows (`INSERT`, `UPDATE`'s result) must pass the `WITH CHECK` ones (or
 security policy".  Conditions see the row and the session:
 `current_user`, `current_setting('nucleus.tenant')` (`SET name = value`,
 dotted names allowed, `RESET name | ALL`; `current_setting(name,
-missing_ok)` is the core's).  The binder applies the policies wherever a
+missing_ok)` is the core's).
+
+> **New in 0.4.6.** `DISCARD ALL` leaves a session as its login left it.
+
+`DISCARD ALL` (`Session::discard_all`) resets the settings and the
+default isolation, undoes `SET ROLE`, ends the live queries, forgets
+the subjects' keys presented (their secrets zeroed) and the `currval`s
+and `lastval` — what `Session::reuse` asks of a session the HTTP front
+ends take again (§9), and what the drivers' pools
+run before lending a connection again (Python's `nucleus.Pool`).  The
+login and what the session read of the catalog stay.  Not inside a
+transaction block (`25001`); `DISCARD PLANS`, `TEMP` and `SEQUENCES`
+alone are not offered (`0A000`).  PgBouncer's `server_reset_query`
+sends it too.  The binder applies the policies wherever a
 user's statement reads a table, as a barrier, `Plan::Secure` ("Row
 Security" in `EXPLAIN`): the optimizer may narrow the scan by key ranges
 from the policy and from the statement's bounds on a column by a value
@@ -14379,6 +14392,18 @@ queue a task queue, a message leased until acknowledged (Kombu's
 visibility timeout), priorities, dead letters; direct exchanges only.
 Tests: `driver-tests.sh … django`; measured beside Django's
 `DatabaseCache` and Redis: `bench/django_backends.py`.
+
+> **New in 0.4.6.** `nucleus.Pool` in the Python driver, and Django's `OPTIONS: {"pool": …}` on it.
+
+**A pool** (Python, `nucleus.Pool`; its README): connections lent for a
+statement (`execute`), a transaction (`transaction()`) or a block
+(`connection()`), shared by threads; each given back rolled back and
+reset by `DISCARD ALL` (§9) before it is lent again, a broken one or
+one past `max_lifetime` closed; `timeout` bounds a wait (`53300`).  The
+other drivers' pools follow it.  **A result cut short** by another
+statement on its connection is never taken for a whole one: a DB-API
+cursor's rows are read in first, a stream stopped so throws when read
+again (every driver; 0.4.6 — before, it ended as if all were read).
 
 **JavaScript / TypeScript:** `drivers/js`, package `nucleus-db` (Node;
 TypeScript source that Node 22.6+ runs directly, `npm run build` for

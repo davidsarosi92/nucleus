@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.2 — 2026-12-22 (preview)
+
+- The Java driver 0.2.2 inside: a cursor stopped by another statement on
+  its connection throws when read again, instead of ending as if its
+  rows were all read.
+
 ## 0.2.1 — 2026-12-22 (preview)
 
 - The Java driver's 0.2.1 inside (its README corrected); nothing else

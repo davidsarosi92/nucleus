@@ -160,7 +160,10 @@ to do about it (or is null).
 - **Large results:** `await db.cursor(sql, params, 1000)` reads the rows
   as they arrive. The server sends a batch at a time and waits until it
   is read. Read them with `next()`, `all()` or `stream()`. Closing the
-  cursor early, or making the next call, stops the statement.
+  cursor early, or making the next call, stops the statement; stopped by
+  the next call, its next read throws.
+
+  > **Changed in 0.4.6.** A cursor stopped by another statement on its connection throws when read again; before, it ended as if every row had been read.
 - **Many statements in one round trip:** `db.pipeline([Statement(sql,
   params), …])` returns each statement's `Result` or `NucleusError` in its
   place. `db.executeMany(sql, rows)` runs one statement for many rows,

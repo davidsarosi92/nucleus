@@ -291,3 +291,52 @@ class TaskTests(TransactionTestCase):
         call_command("nucleus_worker", until_empty=True, verbosity=0)
         r.refresh()
         self.assertEqual(r.return_value, 8)
+
+
+class PoolTests(TransactionTestCase):
+    databases = {"default", "pooled"}
+
+    def test_requests_share_the_pool_and_leave_nothing_behind(self):
+        pooled = connections["pooled"]
+        with pooled.cursor() as c:
+            c.execute("SET statement_timeout = '9s'")
+        pooled.close()  # a request's end: given back
+        pool = pooled.pool
+        self.assertEqual(pool.stats()["idle"], 1)
+        with pooled.cursor() as c:
+            # The same connection, as its login left it.
+            with self.assertRaises(Exception):
+                c.execute("SHOW statement_timeout")
+        pooled.close()
+        sizes, errors = [], []
+
+        def request():
+            try:
+                for _ in range(10):
+                    with connections["pooled"].cursor() as c:
+                        c.execute("SELECT 1")
+                        sizes.append(pool.stats()["size"])
+                    connections["pooled"].close()
+            except Exception as e:  # pragma: no cover - reported below
+                errors.append(e)
+            finally:
+                connections.close_all()
+
+        threads = [threading.Thread(target=request) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(errors, [])
+        self.assertLessEqual(max(sizes), 2)
+
+    def test_a_pool_wants_conn_max_age_0(self):
+        from django.core.exceptions import ImproperlyConfigured
+
+        pooled = connections["pooled"]
+        pooled.settings_dict["CONN_MAX_AGE"] = 60
+        try:
+            with self.assertRaises(ImproperlyConfigured):
+                pooled.pool
+        finally:
+            pooled.settings_dict["CONN_MAX_AGE"] = 0

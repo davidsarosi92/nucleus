@@ -8,6 +8,9 @@ whether each is published already.  Standard library only.
     scripts/registries.py versions                      each package's name and version
     scripts/registries.py published <registry> <name> <version>
                                                         exit 0 if there, 1 if not
+    scripts/registries.py held <registry> <name> <version>
+                                                        exit 0 (and why) if HELD keeps
+                                                        it back until a day not yet come
     scripts/registries.py wheels <engines dir> <out>    the Python wheels, one per
                                                         platform's engine, and the
                                                         pure one
@@ -58,6 +61,27 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import compat  # noqa: E402
 
 GROUP = "org.nucleusdb"
+
+# Versions kept back from their registry until a day (UTC), though the
+# tree has them: Maven Central takes seven releases of a namespace a
+# month, and December 2026's were used up but one — the Java driver's
+# 0.2.2 (a fix) took it; the Android library and the Hibernate dialect,
+# which follow it, wait for January's (the first release from then on
+# publishes them).
+HELD = {
+    ("maven", f"{GROUP}:nucleus-android", "0.2.2"): "2027-01-01",
+    ("maven", f"{GROUP}:nucleus-hibernate", "0.1.2"): "2027-01-01",
+}
+
+
+def held(registry, name, version, today=None):
+    """The day ``name`` ``version`` is kept back until, if that day has
+    not come; else None."""
+    import datetime
+
+    until = HELD.get((registry, name, version))
+    today = today or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    return until if until is not None and today < until else None
 # The crates published (MIT: the client and what it needs), in order:
 # at the server's version, and the modules at their own.
 CRATES = ["nucleus-crypto", "nucleus-wire", "nucleus-client"]
@@ -352,6 +376,12 @@ def main(a):
             print(r, n, v)
     elif a[:1] == ["published"] and len(a) == 4:
         sys.exit(0 if published(*a[1:]) else 1)
+    elif a[:1] == ["held"] and len(a) == 4:
+        until = held(*a[1:])
+        if until is None:
+            sys.exit(1)
+        print(f"{a[2]} {a[3]}: held back until {until} (scripts/registries.py HELD)")
+        sys.exit(0)
     elif a[:1] == ["wheels"] and len(a) == 3:
         wheels(a[1], a[2])
     elif a[:1] == ["maven-bundle"] and len(a) >= 5:

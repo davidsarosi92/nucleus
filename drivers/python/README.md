@@ -38,7 +38,15 @@ connection ready for the next query.  Large results stream (protocol version
 reads them as they arrive, the server sending a batch at a time and
 waiting until it is read; closing early stops the statement, and a DB-API
 `cursor().execute()` reads lazily the same way (`itersize` rows a batch;
-one statement; `rowcount` -1 until the last row is read).  Columnar
+one statement; `rowcount` -1 until the last row is read).
+
+> **Changed in 0.4.6.** Another statement on the connection no longer cuts a DB-API cursor's rows short: what it has not fetched is read in first.  A `stream` it stops raises `InterfaceError` when read again; before, both ended as if every row had been read.
+
+Cursors stay independent, as psycopg's and sqlite3's: another statement
+on the connection (another cursor's, the connection's own) reads in what
+a cursor has not fetched yet, its rows all there after.  A `stream` is
+not read in — it is for results too large for that: another statement
+stops it, and reading it after raises `InterfaceError`.  Columnar
 results (protocol version 7), without a Python object per value:
 `conn.numpy(sql)` (a dict of numpy arrays, masked where there are NULLs;
 fixed widths read in place from the batch), `conn.arrow(sql)` (a
@@ -171,6 +179,36 @@ jobs.process(work, limit=10)            # tasks finished
 [task] = jobs.take(lease_ms=60000)      # or by hand: take, then
 jobs.fail(task, "timeout")              # finish(task) / fail(...): "retry" | "dead"
 ```
+
+## A pool
+
+> **New in 0.4.6.** `nucleus.Pool`, a pool of connections shared by threads.
+
+```python
+pool = nucleus.Pool("nucleus://app:secret@db.internal/app", max_size=10)
+pool.execute("INSERT INTO t VALUES ($1)", [1])   # a connection for a statement
+with pool.transaction() as c:                    # … for a transaction
+    c.execute("UPDATE t SET n = n + 1")
+with pool.connection() as c:                     # … for the block
+    c.execute("SET statement_timeout = '2s'")
+    ...
+# in this process: nucleus.Pool(connect=nucleus.Database("app.db").connect)
+```
+
+Up to `max_size` connections (10), `min_size` kept open (0), made by
+`nucleus.connect(...)` with the arguments given — a cluster's `hosts`
+and `target` too (a pool per target: one for writes, one for reads) —
+or by `connect=`, a function.  A connection given back is left as its
+login left it before it is lent again: its transaction rolled back, a
+stream left unread stopped, then `DISCARD ALL` (its settings, `SET
+ROLE`, live queries and presented keys gone; a server before 0.4.6:
+`RESET ALL`, `RESET ROLE`, `UNSUBSCRIBE ALL`; `reset=False`: only the
+rollback).  One that broke, or has lived `max_lifetime` seconds (3600),
+is closed instead; one idle past `max_idle` (600) beyond `min_size` is
+closed when next seen.  A wait past `timeout` (30 s) raises
+`nucleus.PoolTimeout` (`53300`).  `getconn()` / `putconn(c)` lend by
+hand; `stats()`; `close()`.  Django: `OPTIONS: {"pool": True}`
+(`django-nucleus-db`).
 
 ## Celery and Kombu
 

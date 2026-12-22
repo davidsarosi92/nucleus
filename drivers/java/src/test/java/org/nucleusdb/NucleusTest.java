@@ -356,9 +356,17 @@ public final class NucleusTest {
                 for (List<Object> row : db.cursor(64, "SELECT 1 / (300 - i) FROM generate_series(1, 400) i")) got[0]++;
             }), "22012", "after rows");
             equal(got[0], 299, "rows before the error");
-            // A cursor left unread is closed by the next statement.
-            db.cursor(big);
+            // A cursor left unread is closed by the next statement, and read
+            // after that it throws (not an end that looks like its last row).
+            NucleusClient.Cursor unread = db.cursor(big);
             equal(db.query("SELECT 2").rows().get(0).get(0), 2, "after an unread cursor");
+            boolean threw = false;
+            try {
+                unread.hasNext();
+            } catch (NucleusException e) {
+                threw = e.getMessage().contains("another statement");
+            }
+            equal(threw, true, "a stopped cursor read again");
             equal(errorCode(() -> db.cursor("SELECT 1; SELECT 2")), "42601", "one statement");
             equal(db.status(), NucleusClient.Status.IDLE, "idle");
         }

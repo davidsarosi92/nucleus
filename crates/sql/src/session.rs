@@ -597,6 +597,32 @@ impl Session {
         clean
     }
 
+    /// `DISCARD ALL`: the session as a login leaves it — its settings and
+    /// default isolation reset, `SET ROLE` undone, its live queries ended,
+    /// the subjects' keys it presented forgotten (their secrets zeroed),
+    /// its `currval`s and `lastval` gone.  What [`reuse`](Self::reuse)
+    /// asks of a session, so a pool's connection lent again holds nothing
+    /// of the last borrower's.  Kept: the login, what it read of the
+    /// catalog.  Not inside a transaction block (`25001`), as
+    /// PostgreSQL's.
+    pub fn discard_all(&mut self) -> Result<()> {
+        if self.block.is_some() {
+            return Err(Error::active_txn(
+                "DISCARD ALL cannot run inside a transaction block",
+            ));
+        }
+        self.settings.clear();
+        self.default_isolation = IsolationLevel::Snapshot;
+        self.who = self.login.clone();
+        self.live = Default::default();
+        self.presented = Default::default();
+        *self
+            .sequences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+        Ok(())
+    }
+
     /// The branch the session is over ([`Kv::branch_name`]).
     pub fn branch_name(&self) -> String {
         self.kv.branch_name()
@@ -1672,6 +1698,10 @@ impl Session {
                 self.settings.insert(name.clone(), value.clone());
                 Ok(Output::Command("SET".into()))
             }
+            Statement::DiscardAll => {
+                self.discard_all()?;
+                Ok(Output::Command("DISCARD ALL".into()))
+            }
             Statement::Reset(name) => {
                 match name {
                     Some(n) => {
@@ -2091,6 +2121,7 @@ impl Session {
                 | Statement::SetTransaction(_)
                 | Statement::Set { .. }
                 | Statement::Reset(_)
+                | Statement::DiscardAll
                 | Statement::SetRole(_)
                 // A stream's and a queue's reads and writes: data's.
                 | Statement::Consume { .. }
@@ -4219,7 +4250,9 @@ pub(crate) fn execute_statement(
             crate::sequences::drop(txn, names, *if_exists, *cascade)?;
             Output::Command("DROP SEQUENCE".into())
         }
-        Statement::SetRole(_) | Statement::Reset(_) => unreachable!("handled by the session"),
+        Statement::SetRole(_) | Statement::Reset(_) | Statement::DiscardAll => {
+            unreachable!("handled by the session")
+        }
         Statement::SetRowSecurity {
             table,
             enable,

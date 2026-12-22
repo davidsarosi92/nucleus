@@ -4,6 +4,21 @@
 
 ## 0.3.0 — 2026-12-22 (preview)
 
+- `nucleus.Pool`, a pool of connections shared by threads: `execute`,
+  `transaction()` (a connection for a statement, for a transaction),
+  `connection()` (for a block), `getconn` / `putconn`; `min_size`,
+  `max_size`, `timeout` (`PoolTimeout`, `53300`), `max_lifetime`,
+  `max_idle`.  A connection given back is left as its login left it
+  before it is lent again: its transaction rolled back, then `DISCARD
+  ALL` (a server before 0.4.6: `RESET ALL`, `RESET ROLE`, `UNSUBSCRIBE
+  ALL`); a broken one is closed.
+- Fixed: a DB-API cursor whose rows were not all fetched lost the rest,
+  silently, when another statement ran on its connection (another
+  cursor's, the connection's own) — its rows are read in first now, as
+  psycopg's and sqlite3's cursors stay independent.  Django's
+  `QuerySet.iterator()` with a query inside its loop read 100 rows of
+  5,000.  A `Connection.stream` stopped so raises `InterfaceError` when
+  read again, instead of ending.
 - `nucleus.kombu`, a Kombu transport: nucleus as Celery's broker
   (`broker="nucleus://…"`; `pip install nucleus-db[celery]`).  Each
   queue a nucleus task queue, a message leased until acknowledged

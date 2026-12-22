@@ -117,14 +117,14 @@ a server they agree on the lower of theirs.
 | Rust (`nucleus-client`) | 0.4.6 | 16 | protocol 16 | — |
 | Python | 0.3.0 | 12 | protocol 12 | this release's (store 1–4) |
 | Django backend | 0.2.0 | 12 | protocol 12 | — |
-| JavaScript / TypeScript | 0.1.1 | 12 | protocol 12 | this release's (store 1–4) |
-| Java | 0.2.1 | 12 | protocol 12 | — |
-| Hibernate dialect | 0.1.1 | 12 | protocol 12 | — |
-| Android | 0.2.1 | 12 | protocol 12 | this release's (store 1–4) |
-| C | 0.1.0 | 12 | protocol 12 | — |
-| C++ | 0.1.0 | 12 | protocol 12 | — |
-| Swift | 0.1.0 | 12 | protocol 12 | this release's (store 1–4) |
-| Dart / Flutter | 0.1.0 | 12 | protocol 12 | — |
+| JavaScript / TypeScript | 0.1.2 | 12 | protocol 12 | this release's (store 1–4) |
+| Java | 0.2.2 | 12 | protocol 12 | — |
+| Hibernate dialect | 0.1.2 | 12 | protocol 12 | — |
+| Android | 0.2.2 | 12 | protocol 12 | this release's (store 1–4) |
+| C | 0.1.1 | 12 | protocol 12 | — |
+| C++ | 0.1.1 | 12 | protocol 12 | — |
+| Swift | 0.1.1 | 12 | protocol 12 | this release's (store 1–4) |
+| Dart / Flutter | 0.1.1 | 12 | protocol 12 | — |
 
 ## How the versions move
 

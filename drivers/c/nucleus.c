@@ -1417,6 +1417,8 @@ static int read_row(nc_result *res, reader *r) {
 
 static void cursor_drain(nc_cursor *cur);
 
+static void cursor_stop(nc_cursor *cur);
+
 /* Answers a COPY that wants data with f. */
 static void refuse_copy(nc_conn *c) {
     buf f = {0};
@@ -1448,7 +1450,7 @@ static int send_query(nc_conn *c, const char *sql, const nc_value *params, size_
                       unsigned fetch, nc_error *err) {
     buf q = {0};
     /* A cursor left unfinished is ended first: one result at a time. */
-    if (c->active) cursor_drain(c->active);
+    if (c->active) cursor_stop(c->active);
     if (query_body(c, &q, sql, params, nparams, format, fetch, err) != 0) {
         free(q.b);
         return -1;
@@ -1613,7 +1615,7 @@ int nc_pipeline(nc_conn *c, const nc_statement *stmts, size_t n, nc_result **res
     size_t done = 0, i;
     nc_error scratch;
     for (i = 0; i < n; i++) results[i] = NULL;
-    if (c->active) cursor_drain(c->active);
+    if (c->active) cursor_stop(c->active);
     while (done < n) {
         buf w = {0};
         size_t end = done;
@@ -1719,6 +1721,8 @@ struct nc_cursor {
     unsigned fetch;
     int format;     /* 0 rows, 2 columnar batches */
     int ready;      /* the server has said Ready: nothing more comes */
+    int stopped;    /* ended before its last row: 1 another statement ran,
+                       2 its connection closed or made anew */
     int failed;
     nc_error error; /* the statement's error, given at the end */
     unsigned char *batch; /* the current batch's body */
@@ -1892,6 +1896,12 @@ static nc_cursor *cursor_open(nc_conn *c, const char *sql, const nc_value *param
 int nc_cursor_next(nc_cursor *cur, nc_error *err) {
     nc_conn *c = cur->c;
     if (cur->res) clear_row(cur->res);
+    if (cur->stopped) {
+        set_error(err, cur->stopped == 1 ? "" : "08006",
+                  cur->stopped == 1 ? "this cursor was stopped: another statement ran on its connection"
+                                    : "this cursor's connection was closed before its last row");
+        return -1;
+    }
     while (!cur->ready) {
         char kind;
         unsigned char *body;
@@ -2017,6 +2027,14 @@ static void cursor_drain(nc_cursor *cur) {
         free(body);
     }
     if (c && c->active == cur) c->active = NULL;
+}
+
+/* Another statement is to run on the connection: the cursor ended (what
+ * is left skipped), its next read an error — not an end that looks like
+ * its last row. */
+static void cursor_stop(nc_cursor *cur) {
+    if (!cur->ready) cur->stopped = 1;
+    cursor_drain(cur);
 }
 
 void nc_cursor_stop(nc_cursor *cur) {
@@ -2328,6 +2346,7 @@ int nc_reconnect(nc_conn *c, nc_error *err) {
     /* The old connection's transport closed; the new one in its place,
      * the configuration and the token kept. */
     if (c->active) {
+        if (!c->active->ready) c->active->stopped = 2;
         c->active->ready = 1;
         c->active->c = NULL;
     }
@@ -2370,6 +2389,7 @@ void nc_close(nc_conn *c) {
     if (!c) return;
     /* A cursor still open outlives it, ended. */
     if (c->active) {
+        if (!c->active->ready) c->active->stopped = 2;
         c->active->ready = 1;
         c->active->c = NULL;
     }
@@ -2883,7 +2903,7 @@ static int subject_key(nc_conn *c, int action, const char *subject, const uint8_
         set_error(err, "0A000", "the server speaks version %d of the protocol; subject keys need 8", c->version);
         return -1;
     }
-    if (c->active) cursor_drain(c->active);
+    if (c->active) cursor_stop(c->active);
     put_le(&m, (uint64_t)action, 1);
     put_str(&m, subject);
     put_le(&m, 32, 4);
@@ -2929,7 +2949,7 @@ nc_result *nc_document(nc_conn *c, const nc_document_request *req, nc_error *err
         set_error(err, "0A000", "the server speaks version %d of the protocol; document requests need 9", c->version);
         return NULL;
     }
-    if (c->active) cursor_drain(c->active);
+    if (c->active) cursor_stop(c->active);
     put_u8(&m, (unsigned)req->op);
     put_u8(&m, req->flags & 3u);
     put_str(&m, req->collection);
@@ -2960,7 +2980,7 @@ int64_t nc_wait_stream(nc_conn *c, const char *stream, int64_t after, uint32_t t
                   c->version);
         return -1;
     }
-    if (c->active) cursor_drain(c->active);
+    if (c->active) cursor_stop(c->active);
     put_str(&m, stream);
     put_le(&m, (uint64_t)after, 8);
     put_le(&m, timeout_ms, 4);

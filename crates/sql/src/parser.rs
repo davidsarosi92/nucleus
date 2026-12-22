@@ -1392,6 +1392,15 @@ impl<'a> Parser<'a> {
             "set" => self.set(),
             "grant" => self.grant(),
             "revoke" => self.revoke(),
+            "discard" => {
+                self.pos += 1;
+                if self.eat_kw("all") {
+                    return Ok(Statement::DiscardAll);
+                }
+                Err(Error::feature(
+                    "only DISCARD ALL: the session's settings, role, live queries, presented keys and sequence values together",
+                ))
+            }
             "reset" if matches!(self.peek_at(1), Some(Token::Word(w)) if w == "role") => {
                 self.pos += 2;
                 Ok(Statement::SetRole(None))

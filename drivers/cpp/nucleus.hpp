@@ -33,7 +33,7 @@
 #include "nucleus.h"
 
 /// This driver's version.
-#define NUCLEUS_HPP_VERSION "0.1.0"
+#define NUCLEUS_HPP_VERSION "0.1.1"
 
 namespace nucleus {
 

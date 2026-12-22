@@ -43,6 +43,7 @@ transaction block is open (``BEGIN`` or ``with conn.transaction()``).
 """
 
 import array as _array
+from collections import deque as _deque
 import datetime as _dt
 import sys as _sys
 import base64 as _b64
@@ -68,6 +69,7 @@ __all__ = [
     "OperationalError", "IntegrityError", "InternalError", "ProgrammingError",
     "NotSupportedError", "DEFAULT_PORT", "DEFAULT_FETCH",
     "Binary", "Date", "Time", "Timestamp", "DateFromTicks", "TimeFromTicks", "TimestampFromTicks",
+    "Pool", "PoolTimeout", "PoolClosed",
 ]
 
 apilevel = "2.0"
@@ -972,7 +974,7 @@ class Connection:
         replies read before more is sent, so neither side waits on the
         other's writes."""
         if self._active is not None:
-            self._active.close()
+            self._active._yield()
         out = []
         pending = iter(statements)
         nxt = next(pending, None)
@@ -1056,7 +1058,7 @@ class Connection:
     def _send_query(self, sql, params, format, fetch):
         # A stream left unfinished is closed first: one result at a time.
         if self._active is not None:
-            self._active.close()
+            self._active._yield()
         self._send(b"Q", self._query_body(sql, params, format, fetch))
 
     def _query_body(self, sql, params, format, fetch):
@@ -1330,7 +1332,7 @@ class Connection:
             raise NotSupportedError(
                 f"the server speaks version {self._version} of the protocol; subject keys need 8", "0A000", None)
         if self._active is not None:
-            self._active.close()
+            self._active._yield()
         body = bytearray([action])
         _put_str(body, str(subject))
         body += _struct.pack("<I", 32) + secret
@@ -1361,7 +1363,7 @@ class Connection:
                 f"the server speaks version {self._version} of the protocol; document requests need 9",
                 "0A000", None)
         if self._active is not None:
-            self._active.close()
+            self._active._yield()
         out = bytearray([op, (1 if many else 0) | (2 if upsert else 0)])
         _put_str(out, str(name))
         for part in (filter, body, sort):
@@ -1401,7 +1403,7 @@ class Connection:
                 f"the server speaks version {self._version} of the protocol; waiting on a stream needs 10",
                 "0A000", None)
         if self._active is not None:
-            self._active.close()
+            self._active._yield()
         out = bytearray()
         _put_str(out, str(stream))
         out += _struct.pack("<qI", int(after), int(timeout_ms))
@@ -1836,15 +1838,23 @@ def _row(r, columns):
 class Stream:
     """One statement's rows as they arrive (``Connection.stream``): iterate
     it; ``columns``, and once every row is read ``command`` and ``count``.
-    ``close()`` (or leaving a ``with`` block) stops the statement early."""
+    ``close()`` (or leaving a ``with`` block) stops the statement early.
+    Another statement on the connection stops it too: reading it after
+    that raises ``InterfaceError`` (a DB-API cursor's rows are read in
+    first instead, to be fetched after)."""
 
     _format, _data = 0, b"D"
 
-    def __init__(self, conn, sql, params=(), fetch=DEFAULT_FETCH):
+    def __init__(self, conn, sql, params=(), fetch=DEFAULT_FETCH, keep=False):
         self._conn = conn
         self._fetch = fetch if conn._version >= 6 else 0
         self._error = None
         self._ready = False
+        # keep: a DB-API cursor's — read in when another statement runs.
+        self._keep = keep
+        self._held = _deque()
+        self._late = None     # its error, met while read in
+        self._stopped = False
         self.columns = []
         self.command = None
         self.count = None
@@ -1880,7 +1890,39 @@ class Stream:
         return _row(r, self.columns)
 
     def _next_body(self):
-        """The body of the next row (or batch)."""
+        """The body of the next row (or batch): one read in first."""
+        if self._held:
+            return self._held.popleft()
+        if self._late is not None:
+            error, self._late = self._late, None
+            raise error
+        if self._stopped:
+            raise InterfaceError(
+                "this stream was stopped: another statement ran on its connection "
+                "(read a stream to its end, or use a cursor, before running another)")
+        return self._read_body()
+
+    def _yield(self):
+        """Another statement is to run on the connection.  A cursor's rows
+        are read in, to be fetched after (DB-API cursors stay independent,
+        as psycopg's and sqlite3's are); a stream is stopped, its next read
+        an error — never an end that looks like the last row."""
+        if not self._keep:
+            if not self._ready:
+                self.close()
+                self._stopped = True
+            return
+        while not self._ready:
+            try:
+                self._held.append(self._read_body())
+            except StopIteration:
+                break
+            except Error as e:
+                self._late = e
+                break
+
+    def _read_body(self):
+        """The body of the next row (or batch) from the server."""
         conn = self._conn
         while not self._ready:
             kind, payload = conn._read()
@@ -1917,6 +1959,8 @@ class Stream:
     def close(self):
         """Stops reading: the server is told to send no more, and what it
         already sent is skipped."""
+        self._held.clear()
+        self._late = None
         conn = self._conn
         while not self._ready:
             kind, payload = conn._read()
@@ -2560,7 +2604,10 @@ def _encode_batch(columns, cols, start, end):
 class Cursor:
     """A DB-API cursor.  ``execute`` runs one statement; its rows are read
     as they are fetched, ``itersize`` at a time from the server, so
-    ``rowcount`` of a query is -1 until its last row is read."""
+    ``rowcount`` of a query is -1 until its last row is read.  Another
+    statement on the connection (another cursor's, the connection's own)
+    first reads in what this one has not fetched yet: its rows are all
+    still there."""
 
     arraysize = 1
     itersize = DEFAULT_FETCH
@@ -2573,7 +2620,7 @@ class Cursor:
 
     def execute(self, sql, params=()):
         self.close()
-        s = Stream(self.connection, sql, list(params), self.itersize)
+        s = Stream(self.connection, sql, list(params), self.itersize, keep=True)
         self._stream = s
         self.rowcount = s.count if s.count is not None else -1
         self.description = (
@@ -2807,3 +2854,7 @@ def connect(host="127.0.0.1", port=None, user=None, password=_UNSET,
                       tls_key=s["tls_key"], token=s["token"], hosts=s["hosts"],
                       target=s["target"], load_balance=s["load_balance"],
                       failover_timeout=s["failover_timeout"])
+
+
+# The pool (nucleus/pool.py): after everything it uses is defined.
+from .pool import Pool, PoolClosed, PoolTimeout  # noqa: E402

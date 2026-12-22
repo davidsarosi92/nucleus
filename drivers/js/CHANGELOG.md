@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-22 (preview)
+
+- Fixed: a stream (`Client.stream`, `batches`) stopped by another
+  statement on its connection ended as if its rows were all read — its
+  next read now throws ("this stream was stopped: another statement ran
+  on its connection"), so a result cut short is never taken for a whole
+  one.
+
 ## 0.1.1 — 2026-12-21 (preview)
 
 - Published by npm's trusted publishing (the release workflow's OIDC

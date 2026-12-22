@@ -675,9 +675,31 @@ class Conformance(unittest.TestCase):
                     got.append(row)
             self.assertEqual(e.exception.code, "22012")
             self.assertEqual(len(got), 299)
-            # A stream left unread is closed by the next statement; a
-            # DB-API cursor reads lazily.
-            c.stream(big)
+            # A stream left unread is closed by the next statement, and
+            # read after that it raises (not an end that looks like its
+            # last row); a DB-API cursor reads lazily.
+            unread = c.stream(big)
+            self.assertEqual(c.execute("SELECT 2").rows, [(2,)])
+            with self.assertRaisesRegex(nucleus.InterfaceError, "another statement"):
+                next(unread)
+            # Cursors stay independent: what one has not fetched is read
+            # in when another statement runs, its rows all there after.
+            one, two = c.cursor(), c.cursor()
+            one.itersize = 10
+            one.execute("SELECT i FROM generate_series(1, 250) i")
+            self.assertEqual(len(one.fetchmany(5)), 5)
+            two.execute("SELECT 7")
+            self.assertEqual(two.fetchall(), [(7,)])
+            self.assertEqual(c.execute("SELECT 8").rows, [(8,)])
+            self.assertEqual([r[0] for r in one.fetchall()], list(range(6, 251)))
+            self.assertEqual(one.rowcount, 250)
+            # An error met while read in is raised where the cursor
+            # reaches it, after its rows.
+            one.execute("SELECT 1 / (200 - i) FROM generate_series(1, 300) i")
+            one.fetchmany(3)
+            c.execute("SELECT 9")
+            with self.assertRaises(nucleus.DataError):
+                one.fetchall()
             cur = c.cursor()
             cur.itersize = 10
             cur.execute("SELECT i FROM generate_series(1, 25) i")

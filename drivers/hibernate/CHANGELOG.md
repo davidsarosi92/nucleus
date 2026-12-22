@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-22 (preview)
+
+- On the Java driver 0.2.2 (a cursor stopped by another statement throws
+  when read again, instead of ending).
+- The tests' JSON mapping on jackson-databind 2.23.1 (2.19.2 had sixteen
+  advisories, with its jackson-core; test scope only — the dialect ships
+  without it).
+
 ## 0.1.1 — 2026-12-22 (preview)
 
 - On the Java driver 0.2.1 (its README corrected); nothing else changed.

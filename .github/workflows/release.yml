@@ -648,6 +648,11 @@ jobs:
               echo "$name $version: on Maven Central already"
               continue
             fi
+            # Kept back until a later month's releases (Maven Central's
+            # seven a month): scripts/registries.py HELD.
+            if python3 scripts/registries.py held maven "$name" "$version"; then
+              continue
+            fi
             case $artifact in
               nucleus-client)
                 # Installed too: the Hibernate dialect after it builds on it.

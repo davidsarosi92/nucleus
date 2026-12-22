@@ -16,7 +16,7 @@ import CNucleus
 import Foundation
 
 /// This driver's version.
-public let version = "0.1.0"
+public let version = "0.1.1"
 
 /// An error from the server (`code` is the SQLSTATE, `hint` what to do
 /// about it — empty: none) or the driver (`code` empty).

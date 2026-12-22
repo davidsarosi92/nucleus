@@ -503,9 +503,12 @@ void conformance() {
     final all = await (await db.cursor('SELECT * FROM generate_series(1, 2500)', const [], 1000)).all();
     eq(all.length, 2500);
     eq(all.last[0], 2500);
-    // A cursor left open: the next call skips its rows.
-    await db.cursor('SELECT * FROM generate_series(1, 5000)', const [], 100);
+    // A cursor left open: the next call skips its rows, and reading it
+    // after that throws (not an end that looks like its last row).
+    final unread = await db.cursor('SELECT * FROM generate_series(1, 5000)', const [], 100);
     eq((await db.query('SELECT 3')).rows[0][0], 3);
+    final stopped = await fails(null, () => unread.next());
+    eq(stopped!.message.contains('another statement'), true);
     // An error after rows: the statement's.
     final failing = await db.cursor('SELECT 10 / (3 - x) FROM generate_series(1, 5) x', const [], 1);
     await fails('22012', () => failing.all());

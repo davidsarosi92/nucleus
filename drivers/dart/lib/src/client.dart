@@ -366,7 +366,7 @@ class Client {
   Future<T> _serial<T>(Future<T> Function() run) {
     final active = _active;
     final next = _queue.then((_) async {
-      if (active != null && !active._ended) await active._drain();
+      if (active != null && !active._ended) await active._stop();
       return run();
     });
     _queue = next.then((_) {}, onError: (_) {});
@@ -761,7 +761,7 @@ class Client {
     try {
       await _queue;
       final a = _active;
-      if (a != null && !a._ended) await a._drain();
+      if (a != null && !a._ended) await a._stop();
       if (_closed == null) {
         _send('X', const []);
         await _t.close();
@@ -804,6 +804,10 @@ class Cursor {
   String? command;
   int? count;
   bool _ended = false;
+
+  /// Stopped by another statement on the connection (or its close) before
+  /// its last row: read after that, an error.
+  bool _stopped = false;
   NucleusError? _error;
 
   Cursor._(this._c, this._fetch);
@@ -842,8 +846,13 @@ class Cursor {
     if (identical(_c._active, this)) _c._active = null;
   }
 
-  /// The next row; null after the last.
+  /// The next row; null after the last.  Stopped by another statement on
+  /// its connection, it throws: not an end that looks like its last row.
   Future<ResultRow?> next() async {
+    if (_stopped) {
+      throw NucleusError('this cursor was stopped: another statement ran on its connection '
+          '(read a cursor to its end before running another)');
+    }
     while (!_ended) {
       final m = await _c._read();
       final r = Reader(m.body);
@@ -891,6 +900,11 @@ class Cursor {
   /// Stops reading: the server is told to send no more, and what it
   /// already sent is skipped.
   Future<void> close() => _drain();
+
+  Future<void> _stop() {
+    if (!_ended) _stopped = true;
+    return _drain();
+  }
 
   Future<void> _drain() async {
     while (!_ended) {
