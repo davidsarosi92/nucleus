@@ -58,8 +58,10 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import compat  # noqa: E402
 
 GROUP = "org.nucleusdb"
-# The crates published (MIT: the client and what it needs), in order.
+# The crates published (MIT: the client and what it needs), in order:
+# at the server's version, and the modules at their own.
 CRATES = ["nucleus-crypto", "nucleus-wire", "nucleus-client"]
+MODULE_CRATES = {"nucleus-tls-client": "modules/tls-client/Cargo.toml"}
 # The engines a wheel is made of (scripts/dart-engines.sh's names).
 WHEEL_ENGINES = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64", "windows-x64"]
 AGENT = "nucleus-release (https://github.com/davidsarosi92/nucleus)"
@@ -81,6 +83,10 @@ def versions():
     """(registry, name, version) of everything a release may publish."""
     v = server_version()
     out = [("crates", c, v) for c in CRATES]
+    out += [
+        ("crates", c, compat.find(compat.read(None, path), r'(?m)^version = "([^"]+)"'))
+        for c, path in MODULE_CRATES.items()
+    ]
     out += [
         ("npm", "nucleus-db", driver_version("js")),
         ("pypi", "nucleus-db", driver_version("python")),
