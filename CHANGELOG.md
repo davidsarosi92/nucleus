@@ -37,6 +37,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   affected), C's (0.1.1: `nc_cursor_next` -1, not 0), C++'s and Swift's
   (0.1.1), Dart's (0.1.1).  Rust's could not be: its cursor borrows the
   client.
+- `scripts/advisories.sh`: a pom depending on a version of ours not on
+  Maven Central yet (the Hibernate dialect 0.1.2 on the Java driver 0.2.2
+  it is released with) is scanned without that dependency — OSV-Scanner
+  resolved it there and failed (404); its own dependencies are its own
+  pom's scan.  Only an answered 404 drops it: an error keeps it.
 - Maven Central takes seven releases a month: the Java driver's 0.2.2
   takes December's last; the Android library 0.2.2 and the Hibernate
   dialect 0.1.2 (its tests on jackson-databind 2.23.1, the sixteen

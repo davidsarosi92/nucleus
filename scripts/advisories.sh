@@ -84,8 +84,50 @@ if [ -z "$osv" ]; then
   missing "Maven, npm, PyPI, pub" osv-scanner
 else
   locks=()
+  # A pom depending on a version of ours not on Maven Central yet (the
+  # Hibernate dialect on the Java driver it is released with) is scanned
+  # without that dependency: OSV-Scanner resolves it there, and fails
+  # (404).  Its own dependencies are scanned by its own pom.
   for pom in drivers/java/pom.xml drivers/hibernate/pom.xml examples/spring-boot/pom.xml; do
-    locks+=(-L "pom.xml:$pom")
+    mkdir -p "$tmp/maven/$(dirname "$pom")"
+    if python3 - "$pom" "$tmp/maven/$pom" <<'PY'
+import re, sys
+sys.path.insert(0, "scripts")
+import registries
+src, out = sys.argv[1:]
+text = open(src, encoding="utf-8").read()
+props = dict(re.findall(r"<([\w.-]+)>([^<]*)</\1>", text.split("<properties>", 1)[1].split("</properties>", 1)[0])) if "<properties>" in text else {}
+dropped = []
+def keep(m):
+    block = m.group(0)
+    g = re.search(r"<groupId>([^<]+)</groupId>", block)
+    a = re.search(r"<artifactId>([^<]+)</artifactId>", block)
+    v = re.search(r"<version>([^<]+)</version>", block)
+    if not (g and a and v) or g.group(1) != "org.nucleusdb":
+        return block
+    version = re.sub(r"\$\{([^}]+)\}", lambda x: props.get(x.group(1), x.group(0)), v.group(1))
+    name = f"{g.group(1)}:{a.group(1)}"
+    # Only a version Maven Central answers is not there (404); an error
+    # keeps the dependency, and the scan fails as before.
+    try:
+        if registries.published("maven", name, version):
+            return block
+    except SystemExit as e:
+        print(e, file=sys.stderr)
+        return block
+    dropped.append(f"{name} {version}")
+    return ""
+text = re.sub(r"<dependency>.*?</dependency>", keep, text, flags=re.S)
+if not dropped:
+    sys.exit(1)
+open(out, "w", encoding="utf-8").write(text)
+print(f"advisories: {src} scanned without {', '.join(dropped)} (not on Maven Central yet)")
+PY
+    then
+      locks+=(-L "pom.xml:$tmp/maven/$pom")
+    else
+      locks+=(-L "pom.xml:$pom")
+    fi
   done
   if command -v npm > /dev/null; then
     for d in drivers/js examples/express; do
