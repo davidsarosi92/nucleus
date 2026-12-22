@@ -14424,8 +14424,14 @@ Tests: `driver-tests.sh … django`; measured beside Django's
 statement (`execute`), a transaction (`transaction()`) or a block
 (`connection()`), shared by threads; each given back rolled back and
 reset by `DISCARD ALL` (§9) before it is lent again, a broken one or
-one past `max_lifetime` closed; `timeout` bounds a wait (`53300`).  The
-other drivers' pools follow it.  **A result cut short** by another
+one past `max_lifetime` closed; `timeout` bounds a wait (`53300`).
+JavaScript (Node, `Pool`), Dart (`Pool`) and Rust (`nucleus_client::Pool`,
+threads sharing it, a `Pooled` given back when dropped) have the same,
+by the same rules; Java has none of its own — HikariCP over the JDBC
+driver is Java's pool.
+
+> **New in 0.4.7.** Pools in the JavaScript, Dart and Rust drivers.
+  **A result cut short** by another
 statement on its connection is never taken for a whole one: a DB-API
 cursor's rows are read in first, a stream stopped so throws when read
 again (every driver; 0.4.6 — before, it ended as if all were read).

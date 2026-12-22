@@ -65,6 +65,37 @@ Tests: `npm test`; example: `examples/js/quickstart.ts`.
 Types from your schema: `nucleus codegen ts <db> --out schema.ts` writes an
 interface per table with its `select` and `fromRow(row)` (DOCS §8.37).
 
+## A pool
+
+> **New in 0.4.7.** `Pool`, a pool of connections (Node), as the Python driver's.
+
+```ts
+import { Pool } from "nucleus-db";
+const pool = new Pool("nucleus://app:secret@db.internal/app", { maxSize: 10 });
+await pool.query("INSERT INTO t VALUES ($1)", [1]);   // a connection for a statement
+await pool.transaction(async (c) => {                // … for a transaction
+  await c.query("UPDATE t SET n = n + 1");
+});
+await pool.connection(async (c) => { /* … */ });     // … for the function
+await pool.close();
+```
+
+The target is what `connect` takes — a server's string or options (a
+cluster's `hosts` and `target` too), or `"file:app.db"` / `":memory:"`,
+a database the pool opens once and closes with it, each connection a
+session of it — or `connect: () => …`, a function.  Up to `maxSize`
+connections (10), `minSize` kept open (0).  A connection given back is
+left as its login left it before it is lent again: a stream left unread
+stopped (read again, it throws), its transaction rolled back, then
+`DISCARD ALL` (a server before 0.4.6: `RESET ALL`, `RESET ROLE`,
+`UNSUBSCRIBE ALL`; `reset: false`: only the rollback).  One that broke,
+or has lived `maxLifetimeMs` (an hour), is closed instead; one idle past
+`maxIdleMs` (10 minutes) beyond `minSize` is closed when next seen.  A
+wait past `timeoutMs` (30 s) throws `PoolTimeout` (`53300`), a closed
+pool `PoolClosed`.  `acquire()` / `release(c)` lend by hand; `stats()`.
+`transaction` commits when the function returns, rolls back when it
+throws.
+
 ## In this process (the embedded edition)
 
 The same API on a database in a directory, or in memory, inside this

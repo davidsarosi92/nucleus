@@ -52,7 +52,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -234,9 +236,49 @@ def maven_upload(bundle):
                  "User-Agent": AGENT})
     try:
         with urllib.request.urlopen(req, timeout=300) as r:
-            print("Central Portal deployment", r.read().decode().strip())
+            deployment = r.read().decode().strip()
     except urllib.error.HTTPError as e:
         sys.exit(f"registries.py: the Central Portal refused the bundle: HTTP {e.code} {e.read().decode()[:500]}")
+    print("Central Portal deployment", deployment)
+    maven_wait(deployment, token)
+
+
+# A deployment's states (the Central Portal's publisher API): validated
+# and on its way (PUBLISHING: copied to repo1 within minutes to hours), or
+# there; FAILED with its errors.
+MAVEN_DONE = ("PUBLISHING", "PUBLISHED")
+
+
+def maven_wait(deployment, token, most=1800, every=15):
+    """Waits until the Central Portal has validated `deployment` — its
+    state PUBLISHING or PUBLISHED — at most `most` seconds; fails on
+    FAILED (with the portal's errors) or on the time running out, so a
+    bundle the portal turns down does not pass for published."""
+    deadline = time.monotonic() + most
+    last = None
+    while True:
+        req = urllib.request.Request(
+            f"https://central.sonatype.com/api/v1/publisher/status?id={urllib.parse.quote(deployment)}",
+            data=b"", method="POST",
+            headers={"Authorization": f"Bearer {token}", "User-Agent": AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                info = json.loads(r.read().decode())
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            info = {"deploymentState": f"unknown ({e})"}
+        state = info.get("deploymentState")
+        if state != last:
+            print(f"Central Portal deployment {deployment}: {state}")
+            last = state
+        if state in MAVEN_DONE:
+            return
+        if state == "FAILED":
+            errors = json.dumps(info.get("errors", {}), indent=1)[:4000]
+            sys.exit(f"registries.py: the Central Portal failed deployment {deployment}:\n{errors}")
+        if time.monotonic() >= deadline:
+            sys.exit(f"registries.py: deployment {deployment} still {state} after {most} s "
+                     "(see central.sonatype.com, Deployments)")
+        time.sleep(every)
 
 
 # The database's notices: in each package that carries the engine (the

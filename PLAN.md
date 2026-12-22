@@ -24739,3 +24739,22 @@ fails part-way left recoverable.
   `TRUNCATE`) fails on the old code with the issue's `40001` and passes;
   embedded, 8 threads × 200 inserts: no errors, 18,800 inserts/s
   without a key against 19,500 with one.
+- **2026-12-23** — **0.4.7: the other drivers' pools; Maven waits for
+  validation.**  The owner: "poolok legyen meg", then a broad bug hunt.
+  JavaScript (`src/pool.ts`: `PoolOf` given a `connect` function, `Pool`
+  in the Node entry made from a target — `file:` / `:memory:` opens the
+  database once for the pool, as a connection of its own would open it
+  again), Dart (`lib/src/pool.dart`, `Pool.open(target)` likewise) and
+  Rust (`crates/client/src/pool.rs`: `Mutex` + `Condvar`, a `Pooled`
+  given back in its `Drop` — a panic in `transaction` rolls it back so)
+  follow the Python pool's rules: the same options, `DISCARD ALL` and its
+  fallback, a connection counted while it is cleaned, `53300`.  An event
+  loop needs no lock: the waiters are promises (completers) woken one at
+  a time.  The browser has none (one database in the page); Java keeps
+  HikariCP.  Tests: four in JavaScript and Dart (a server and a database
+  in the process), three in Rust (threads).  The 0.4.6 release showed an
+  upload to the Central Portal is not a publish: `maven-upload` now
+  waits for the deployment's state (`/api/v1/publisher/status`) — on to
+  PUBLISHING, else the portal's errors fail the release.  The Django
+  cache's table stays the migration's (the owner: our way — the deploy
+  makes the schema, not a request).

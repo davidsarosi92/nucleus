@@ -38,8 +38,12 @@ import tls from "node:tls";
 import { Buffer } from "./bytes.ts";
 import { Client, NucleusError, DEFAULT_PORT, parseTarget, setTransport } from "./core.ts";
 import type { ConnectOptions } from "./core.ts";
+import { PoolOf } from "./pool.ts";
+import type { PoolOptions } from "./pool.ts";
 
 export * from "./core.ts";
+export { PoolOf, PoolTimeout, PoolClosed } from "./pool.ts";
+export type { PoolOptions } from "./pool.ts";
 
 // ------------------------------------------------------------------ a server
 
@@ -227,4 +231,25 @@ export async function connect(target: string | ConnectOptions = {}, options: Con
     }
   }
   return Client.connect({ ...t, ...options });
+}
+
+/**
+ * A pool of connections to `target` — what `connect` takes: a server's
+ * string or options, or `"file:app.db"` / `":memory:"`, a database this
+ * process opens once for the pool (closed with it), each connection a
+ * session of it.  The pool's options beside the connection's (the
+ * driver's README, "A pool").
+ */
+export class Pool extends PoolOf {
+  constructor(target: string | ConnectOptions = {}, options: PoolOptions & ConnectOptions = {}) {
+    const { minSize, maxSize, timeoutMs, maxLifetimeMs, maxIdleMs, reset, connect: make, ...conn } = options;
+    const pool = { minSize, maxSize, timeoutMs, maxLifetimeMs, maxIdleMs, reset, connect: make };
+    let db: Database | null = null;
+    if (make === undefined && typeof target === "string") {
+      const t = parseTarget(target);
+      if ("file" in t) db = Database.open(t.file, conn.options ?? t.options);
+    }
+    super(db !== null ? () => db.connect(conn) : () => connect(target, conn), pool);
+    this.owned = db;
+  }
 }

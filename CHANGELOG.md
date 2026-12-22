@@ -10,6 +10,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- A pool in the Rust driver: `nucleus_client::Pool` (`execute`, `rows`,
+  `transaction`, `get` — a `Pooled`, given back when dropped; threads
+  share it), each connection rolled back and `DISCARD ALL`ed when given
+  back, as the Python driver's; and in the JavaScript (0.1.3) and Dart
+  (0.1.2) drivers.
+- Releases wait for the Central Portal to validate each Maven bundle
+  (`registries.py maven-upload`: its state PUBLISHING or PUBLISHED, else
+  the release fails with the portal's errors); before, an upload the
+  portal turned down passed for published.
+
 ## 0.4.6 — 2026-12-22 (preview)
 
 - Django and Celery where Redis would be: `django-nucleus-db` 0.2.0 has a

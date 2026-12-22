@@ -25,9 +25,17 @@
 //! }
 //! # Ok::<(), nucleus_client::Error>(())
 //! ```
+//!
+//! A pool of connections shared by threads (0.4.7): [`Pool`] —
+//! `pool.execute(…)`, `pool.transaction(|c| …)`, `pool.get()?` (a
+//! [`Pooled`], given back when dropped), each connection left as its
+//! login left it (`DISCARD ALL`) before it is lent again.
 
 pub mod columns;
+mod pool;
 pub mod sync;
+
+pub use pool::{Pool, PoolOptions, PoolStats, Pooled};
 
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};

@@ -37,4 +37,5 @@ export 'src/columns.dart' show ColumnKey;
 export 'src/boxes.dart';
 export 'src/platform.dart' show Database, connect, connectTo;
 export 'src/target.dart' show FileTarget, parseTarget;
+export 'src/pool.dart';
 export 'src/values.dart';

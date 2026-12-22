@@ -58,6 +58,79 @@ void vm() {
   final loginSkip = embedded ? 'a database in the process has no login' : url != null ? 'over the URL given' : null;
   final tlsCa = env['NUCLEUS_TLS_CA'];
 
+  // The pool: of the server's connections, or of a database it opens.
+  Future<Pool> pool({int maxSize = 10, Duration timeout = const Duration(seconds: 5)}) => embedded
+      ? Pool.open(':memory:', maxSize: maxSize, timeout: timeout)
+      : url != null
+          ? Pool.open(url!, options: options, maxSize: maxSize, timeout: timeout)
+          : Future.value(Pool(() => connect(options), maxSize: maxSize, timeout: timeout));
+
+  test('a pooled connection is lent again, left as its login left it', () async {
+    final p = await pool(maxSize: 2);
+    final first = await p.acquire();
+    await first.query("SET statement_timeout = '5s'");
+    await first.query('BEGIN');
+    await p.release(first);
+    final again = await p.acquire();
+    check(identical(again, first), 'the idle connection lent again');
+    eq(again.status, TransactionStatus.idle, 'its transaction rolled back');
+    await fails('42704', () => again.query('SHOW statement_timeout'));
+    await p.release(again);
+    eq(p.stats(), {'size': 1, 'idle': 1, 'lent': 0, 'waiting': 0});
+    await p.close();
+  });
+
+  test('a pooled transaction commits, or rolls back when it throws', () async {
+    final p = await pool();
+    final t = 'dpool_${DateTime.now().microsecondsSinceEpoch}';
+    await p.query('CREATE TABLE $t (id int PRIMARY KEY)');
+    await p.transaction((c) => c.query('INSERT INTO $t VALUES (1)'));
+    await fails(null, () => p.transaction((c) async {
+          await c.query('INSERT INTO $t VALUES (2)');
+          throw StateError('no');
+        }));
+    eq((await p.query('SELECT count(*) FROM $t')).rows[0][0], 1);
+    await p.query('DROP TABLE $t');
+    await p.close();
+  });
+
+  test('a pool lends no more than maxSize; a wait past its time throws', () async {
+    final p = await pool(maxSize: 2);
+    final t = 'dpool_${DateTime.now().microsecondsSinceEpoch}';
+    await p.query('CREATE TABLE $t (n int PRIMARY KEY)');
+    var most = 0;
+    await Future.wait([
+      for (var i = 0; i < 40; i++)
+        p.connection((c) async {
+          final size = p.stats()['size']!;
+          if (size > most) most = size;
+          await c.query('INSERT INTO $t VALUES (\$1)', [i]);
+        }),
+    ]);
+    check(most <= 2, 'at most 2 connections, $most seen');
+    eq((await p.query('SELECT count(*) FROM $t')).rows[0][0], 40);
+    final a = await p.acquire(), b = await p.acquire();
+    final e = await fails('53300', () => p.acquire(const Duration(milliseconds: 100)));
+    check(e is PoolTimeout, 'a PoolTimeout');
+    final waiting = p.acquire();
+    await p.release(a);
+    check(identical(await waiting, a), 'the one given back');
+    await p.release(b);
+    await p.release(a);
+    await p.query('DROP TABLE $t');
+    await p.close();
+    check(await fails(null, () => p.acquire()) is PoolClosed, 'closed');
+  });
+
+  test('a pooled cursor left unread is stopped before its connection is lent again', () async {
+    final p = await pool(maxSize: 1);
+    final unread = await p.connection((c) => c.cursor('SELECT g FROM generate_series(1, 100000) g', const [], 10));
+    eq((await p.query('SELECT 7')).rows[0][0], 7);
+    final e = await fails(null, () => unread.next());
+    check(e != null && e.message.contains('another statement'), 'stopped: $e');
+    await p.close();
+  });
+
   test("the encrypted columns' vectors", () async {
     final script = File.fromUri(Platform.script).parent;
     final path = env['NUCLEUS_VECTORS'] ??

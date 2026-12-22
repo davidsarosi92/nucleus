@@ -139,6 +139,7 @@ for lang in "${langs[@]}"; do
       python3 "$root/examples/live/live.py" ;;
     js)
       node --test "$root/drivers/js/test/nucleus.test.ts"
+      node --test "$root/drivers/js/test/pool.test.ts"
       NUCLEUS_URL="$NUCLEUS_WS" node --test "$root/drivers/js/test/nucleus.test.ts"
       NUCLEUS_URL="$NUCLEUS_HTTP" node --test "$root/drivers/js/test/nucleus.test.ts"
       node "$root/examples/js/quickstart.ts"
@@ -311,6 +312,7 @@ for lang in "${langs[@]}"; do
     js-embedded)
       "$root/drivers/js/native/build.sh"
       NUCLEUS_URL="file:$work/js-embedded" node --test "$root/drivers/js/test/nucleus.test.ts"
+      NUCLEUS_URL=":memory:" node --test "$root/drivers/js/test/pool.test.ts"
       node "$root/examples/js/anywhere.ts" "file:$work/js-anywhere"
       node "$root/examples/js/anywhere.ts" ":memory:"
       node "$root/examples/js/memory.ts" ":memory:"

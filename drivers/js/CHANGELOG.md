@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-23 (preview)
+
+- `Pool` (Node; `PoolOf` for any `connect` function): `query`,
+  `queryAll`, `transaction(fn)`, `connection(fn)`, `acquire` /
+  `release`; `minSize`, `maxSize`, `timeoutMs` (`PoolTimeout`, `53300`),
+  `maxLifetimeMs`, `maxIdleMs`.  A connection given back has its stream
+  stopped, its transaction rolled back and `DISCARD ALL` run before it is
+  lent again; `file:` / `:memory:` a database the pool opens once.
+
 ## 0.1.2 — 2026-12-22 (preview)
 
 - Fixed: a stream (`Client.stream`, `batches`) stopped by another

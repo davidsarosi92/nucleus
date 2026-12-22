@@ -289,7 +289,7 @@ checked against.
 - **Django's database backend API (its documentation, and the source of its PostgreSQL and SQLite backends, read to learn what each hook means — PLAN.md §M28 note)** — `django-nucleus-db`. Written fresh in `drivers/django`. 0.4.0.
 - **Django's cache and Tasks APIs (the documentation, DEP 0014, and `django/tasks`' source, read for what each method means)** — `NucleusCache` and `NucleusTaskBackend`. Written fresh in `drivers/django`. 0.4.6.
 - **Kombu's virtual transport and its pgmq transport (the documentation and their source, read for the API and how a lease maps onto acknowledgement)** — `nucleus.kombu`. Written fresh in `drivers/python`. 0.4.6.
-- **psycopg_pool, SQLAlchemy's `QueuePool`, HikariCP and node-postgres's `Pool` (their documentation); PgBouncer's `server_reset_query`** — `nucleus.Pool` (lending by statement, transaction or block; reset on return; lifetime and idle limits) and `DISCARD ALL`. Written fresh in `drivers/python/nucleus/pool.py` and `crates/sql`. 0.4.6.
+- **psycopg_pool, SQLAlchemy's `QueuePool`, HikariCP and node-postgres's `Pool` (their documentation); PgBouncer's `server_reset_query`** — `nucleus.Pool` (lending by statement, transaction or block; reset on return; lifetime and idle limits) and `DISCARD ALL`. Written fresh in `drivers/python/nucleus/pool.py` and `crates/sql`. 0.4.6; the JavaScript, Dart and Rust drivers' pools (`drivers/js/src/pool.ts`, `drivers/dart/lib/src/pool.dart`, `crates/client/src/pool.rs`) by the same rules, 0.4.7.
 
 ## Time zones and SQL forms (0.4.0)
 

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-23 (preview)
+
+- `Pool` (`Pool.open(target)`, or `Pool(connect)`): `query`, `queryAll`,
+  `transaction`, `connection`, `acquire` / `release`; `minSize`,
+  `maxSize`, `timeout` (`PoolTimeout`, `53300`), `maxLifetime`,
+  `maxIdle`.  A connection given back has its cursor stopped, its
+  transaction rolled back and `DISCARD ALL` run before it is lent again.
+- `Client.isClosed`.
+
 ## 0.1.1 — 2026-12-22 (preview)
 
 - Fixed: a cursor stopped by another statement on its connection (or by

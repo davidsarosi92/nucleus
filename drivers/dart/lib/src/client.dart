@@ -189,6 +189,10 @@ class Client {
   /// The transaction status after the last request.
   TransactionStatus status = TransactionStatus.idle;
 
+  /// Whether the connection is gone (closed, or broken: its next request
+  /// fails).
+  bool get isClosed => _closed != null;
+
   /// The server's version and this session's id.
   String serverVersion = '';
   int sessionId = 0;

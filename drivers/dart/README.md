@@ -172,6 +172,34 @@ to do about it (or is null).
   The data is a `String`, bytes, or a `Stream` of byte chunks (a file's
   `openRead()`).
 
+## A pool
+
+> **New in 0.4.7.** `Pool`, a pool of connections, as the Python driver's.
+
+```dart
+final pool = await Pool.open('nucleus://app:secret@db.internal/app', maxSize: 10);
+await pool.query(r'INSERT INTO t VALUES ($1)', [1]);  // a connection for a statement
+await pool.transaction((c) async {                    // … for a transaction
+  await c.query('UPDATE t SET n = n + 1');
+});
+await pool.connection((c) async { /* … */ });         // … for the function
+await pool.close();
+```
+
+`Pool.open` takes what `connectTo` does — a server's `nucleus://…` or
+`ws://…`, or `file:…` / `:memory:`, a database the pool opens once and
+closes with it, each connection a session of it; `Pool(() => …)` takes a
+function.  Up to `maxSize` connections (10), `minSize` kept open (0).  A
+connection given back is left as its login left it before it is lent
+again: a cursor left unread stopped (read again, it throws), its
+transaction rolled back, then `DISCARD ALL` (a server before 0.4.6:
+`RESET ALL`, `RESET ROLE`, `UNSUBSCRIBE ALL`; `reset: false`: only the
+rollback).  One that broke, or has lived `maxLifetime` (an hour), is
+closed instead; one idle past `maxIdle` (10 minutes) beyond `minSize` is
+closed when next seen.  A wait past `timeout` (30 s) throws `PoolTimeout`
+(`53300`), a closed pool `PoolClosed`.  `acquire()` / `release(c)` lend
+by hand; `stats()`.
+
 ## Documents, streams, queues, live queries
 
 ```dart
