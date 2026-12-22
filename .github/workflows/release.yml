@@ -167,7 +167,17 @@ jobs:
           path: dist/*
 
   release:
-    needs: [package, dart-engines, dart-web]
+    # npm-native too: its packages are among the release's files (and in
+    # SHA256SUMS), so it waits for them — v0.4.5's darwin-arm64 addon,
+    # built after the release was made, was left out.  Without
+    # PUBLISH_NPM they are skipped and the release is made without them
+    # (a job after it then skips too, by GitHub's rule for a skipped
+    # ancestor, unless it says `if:` as this one does).
+    needs: [package, dart-engines, dart-web, npm-native]
+    if: >-
+      ${{ !cancelled() && needs.package.result == 'success'
+      && needs.dart-engines.result == 'success' && needs.dart-web.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.npm-native.result) }}
     runs-on: ubuntu-latest
     # The signing key's secrets (GPG_*) and the packages repository's
     # deploy key: the release environment's, v* tags only.

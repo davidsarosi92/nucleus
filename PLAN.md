@@ -24664,3 +24664,7 @@ fails part-way left recoverable.
   random backoff: twenty tries without one failed once in three runs
   against a server.  Tests: `driver-tests.sh … django` (Django's
   backends, 21; Kombu and a Celery worker, 7), in CI's drivers job.
+  v0.4.5 was released while GitHub's macOS runners were scarce (its
+  macOS jobs rerun seven times over three hours); its release was made
+  before the darwin-arm64 npm addon had been built, so that file is not
+  among its assets: the release job now needs `npm-native`.

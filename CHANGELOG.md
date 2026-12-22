@@ -23,6 +23,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
   django` (in CI), measured by `bench/django_backends.py`.
 - Found by `cache.get_many`: `key = ANY($1)` of a list is planned as a
   scan, where `IN` reads through the key (gh #59).
+- The release waits for the npm addons it lists: v0.4.5's darwin-arm64
+  addon, built after the release was made (no macOS runner for an
+  hour), is missing from its files and its SHA256SUMS — on npm it is
+  there (0.1.1, unchanged since 0.4.1).
 
 ## 0.4.5 — 2026-12-22 (preview)
 
