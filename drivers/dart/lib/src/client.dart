@@ -336,7 +336,9 @@ class Client {
           serverVersion = r.str();
           sessionId = r.u32();
           if (version >= 12) role = r.u8();
-          if (version >= 17) _secret = Uint8List.fromList(m.body.sublist(m.body.length - 16));
+          // (Not `sublist`: compiled to WebAssembly by Dart 3.10 it cuts
+          // the end off a view of bytes that came from JavaScript.)
+          if (version >= 17) _secret = Uint8List.fromList(Uint8List.sublistView(m.body, m.body.length - 16));
         case 'R':
           _setStatus(m.body);
           return;
