@@ -48,6 +48,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   sequences' reservations and the embedding worker's state are now let
   go when a database closes (`nucleus_kv::on_close`), not kept for the
   process's life.
+- Fixed: the HTTP front ends (`web`, the console) kept a connection whose
+  request head came a byte at a time, or as blank lines, for ever — each
+  read was within the timeout; TLS's handshake and each head now have
+  30 s (the console's 60 s) as a whole, as nginx's
+  `client_header_timeout`.
 - Releases wait for the Central Portal to validate each Maven bundle
   (`registries.py maven-upload`: its state PUBLISHING or PUBLISHED, else
   the release fails with the portal's errors); before, an upload the

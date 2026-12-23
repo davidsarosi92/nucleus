@@ -24870,6 +24870,19 @@ fails part-way left recoverable.
   (not before the last handle, branches included, a hook registered
   once), `catalog_cache.rs` (50 databases in turn, each sees its own
   statement only; fails on the old code).
+- **2026-12-23** — **Bug hunt 6: an HTTP head a byte at a time.**  The
+  `web` front end (and the console) bounded each read, 30 s (60 s), not
+  a request: a head sent a byte every 5 s, or `\r\n` every 5 s (blank
+  lines before a request are skipped, without limit), held the
+  connection past 90 s — for ever.  nginx bounds the header as a whole
+  (`client_header_timeout`) and the body by each read
+  (`client_body_timeout`, a slow upload is no attack); taken:
+  `nucleus_http_serve::read_request_then` tells the head's end, and the
+  front ends hold a `LoginDeadline` (bug hunt 4) from TLS's handshake and
+  each request's start to its head's end.  Measured on the release
+  server: both trickles closed at 30.0 s, a request answered as before.
+  Test: the head told apart from the body (`http-serve`); the 30 s run
+  not in the suite (its time).
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

@@ -12905,7 +12905,11 @@ a late socket down, which ends its session's read on every platform,
 TLS or not; a per-read timeout would let a byte at a time through.
 MongoDB's drivers keep a monitoring connection that never logs in and
 sends `hello` every 10 s, so there each message restarts it until the
-login.  (The HTTP front ends bound each request's read, 30 s.)
+login.  The HTTP front ends (`web`, the console) bound TLS's handshake
+and each request's head as a whole in the same way (30 s; the console's
+60 s), its body by each read — nginx's `client_header_timeout` and
+`client_body_timeout`; before, a head a byte every few seconds, or blank
+lines before it, held the connection for ever.
 
 > **New in 0.4.7.** `--login-timeout <seconds>` (`Config::login_timeout`, 60 by default): a connection not logged in by then is shut down; before, one that said nothing held its thread for ever.  *Statement budgets* (`budget.rs`): `SET
 statement_timeout = …` (or the database's) ends a statement that runs

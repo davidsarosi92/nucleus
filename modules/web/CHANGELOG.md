@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed: a request's head sent a byte at a time, or blank lines before
+  it, held its connection for ever (each read within the 30 s timeout);
+  TLS's handshake and each head now have 30 s as a whole, or the
+  connection is shut down (needs nucleus 0.4.7, nucleus-http-serve 0.1.4).
+
 ## 0.1.3 — 2026-12-21 (preview)
 
 - Built against nucleus 0.4.0 (its crates' requirements raised).

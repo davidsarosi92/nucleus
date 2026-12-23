@@ -139,6 +139,20 @@ pub fn bad(what: &str) -> io::Error {
 
 /// The next request on a connection; `None` at its end.
 pub fn read_request(r: &mut impl BufRead, limits: Limits) -> io::Result<Option<Request>> {
+    read_request_then(r, limits, || {})
+}
+
+/// [`read_request`], calling `after_head` once the request's head is read,
+/// before its body: a server bounds the head's time as a whole (nginx's
+/// `client_header_timeout`; a head sent a byte at a time, or blank lines
+/// before it, outlasts a timeout of each read) and the body's by each
+/// read (`client_body_timeout`), a large upload on a slow link taking as
+/// long as it takes.
+pub fn read_request_then(
+    r: &mut impl BufRead,
+    limits: Limits,
+    after_head: impl FnOnce(),
+) -> io::Result<Option<Request>> {
     let mut head = Vec::new();
     loop {
         let before = head.len();
@@ -204,6 +218,7 @@ pub fn read_request(r: &mut impl BufRead, limits: Limits) -> io::Result<Option<R
     if length > limits.body {
         return Err(bad("the request's body is too large"));
     }
+    after_head();
     req.body = vec![0; length];
     r.read_exact(&mut req.body)?;
     Ok(Some(req))
@@ -239,6 +254,21 @@ mod tests {
 
     fn parse(text: &str) -> io::Result<Option<Request>> {
         read_request(&mut BufReader::new(text.as_bytes()), Limits::default())
+    }
+
+    /// `after_head` is called once the head is read, before the body: a
+    /// reader that fails inside the body has called it; one that fails in
+    /// the head has not.
+    #[test]
+    fn the_head_is_told_apart_from_the_body() {
+        let mut called = false;
+        let mut r = BufReader::new(&b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab"[..]);
+        assert!(read_request_then(&mut r, Limits::default(), || called = true).is_err());
+        assert!(called, "the head was whole");
+        let mut called = false;
+        let mut r = BufReader::new(&b"\r\n\r\nGET / HTTP/1.1\r\nHost: x"[..]);
+        assert!(read_request_then(&mut r, Limits::default(), || called = true).is_err());
+        assert!(!called, "the head was not");
     }
 
     #[test]

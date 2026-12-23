@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nucleus_http_serve::websocket::{self, Message, WebSocket};
-use nucleus_http_serve::{Limits, Request, read_request, reason};
+use nucleus_http_serve::{Limits, Request, read_request_then, reason};
 use nucleus_kv::Kv;
 use nucleus_server::transport::{Stream, TLS_HANDSHAKE};
 use nucleus_server::{Caller, Config, Credential, Exchange, FrontEnd, TlsInfo};
@@ -529,6 +529,13 @@ impl FrontEnd for Web {
         // Kept to lift the request's time limit once a WebSocket is open.
         let control = stream.try_clone()?;
         stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+        // TLS's handshake and each request's head within REQUEST_TIMEOUT
+        // as a whole, or the connection is shut down: a byte at a time
+        // outlasts the read timeout (PLAN.md bug hunt 6).
+        let mut head_deadline = Some(nucleus_server::LoginDeadline::start(
+            &control,
+            Some(REQUEST_TIMEOUT),
+        ));
         let mut first = [0u8; 1];
         if stream.peek(&mut first)? == 0 {
             return Ok(());
@@ -551,7 +558,15 @@ impl FrontEnd for Web {
         // The session its last request gave back, with its login.
         let mut kept = None;
         loop {
-            let req = match read_request(&mut r, LIMITS) {
+            if head_deadline.is_none() {
+                head_deadline = Some(nucleus_server::LoginDeadline::start(
+                    &control,
+                    Some(REQUEST_TIMEOUT),
+                ));
+            }
+            let read = read_request_then(&mut r, LIMITS, || head_deadline = None);
+            head_deadline = None;
+            let req = match read {
                 Ok(Some(req)) => req,
                 Ok(None) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {

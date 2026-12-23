@@ -24,7 +24,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use nucleus_http_serve::{Limits, Request, read_request, reason};
+use nucleus_http_serve::{Limits, Request, read_request_then, reason};
 use nucleus_kv::Kv;
 use nucleus_server::transport::Stream;
 use nucleus_server::{Config, FrontEnd};
@@ -89,6 +89,15 @@ impl FrontEnd for Console {
     ) -> io::Result<()> {
         let peer = stream.peer_addr().ok().map(|a| a.ip());
         stream.set_read_timeout(Some(KEEP_ALIVE))?;
+        // TLS's handshake and each request's head within KEEP_ALIVE as a
+        // whole, or the connection is shut down: a byte at a time outlasts
+        // the read timeout (PLAN.md bug hunt 6).
+        let control = stream.try_clone().ok();
+        let head_deadline = |c: &Option<TcpStream>| {
+            c.as_ref()
+                .map(|c| nucleus_server::LoginDeadline::start(c, Some(KEEP_ALIVE)))
+        };
+        let mut deadline = head_deadline(&control);
         let (stream, tls): (Box<dyn Stream>, bool) = match &config.tls {
             Some(t) => (t.accept(stream)?.stream, true),
             None => (Box::new(stream), false),
@@ -103,7 +112,12 @@ impl FrontEnd for Console {
             tls,
         };
         loop {
-            let req = match read_request(&mut r, Limits::default()) {
+            if deadline.is_none() {
+                deadline = head_deadline(&control);
+            }
+            let read = read_request_then(&mut r, Limits::default(), || deadline = None);
+            deadline = None;
+            let req = match read {
                 Ok(Some(req)) => req,
                 Ok(None) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
