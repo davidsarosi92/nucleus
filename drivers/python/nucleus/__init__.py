@@ -957,8 +957,7 @@ class Connection:
         stops nothing, used early the statement ends as it starts.  The
         connection goes on after (a transaction block has failed, as after
         any error).  ``NotSupportedError`` where there is no way to: a
-        server older than protocol version 17, a database in this
-        process."""
+        server older than protocol version 17."""
         if self._dial is None or self._secret is None:
             raise NotSupportedError("this connection's statements cannot be cancelled", "0A000")
         return CancelToken(self._dial, self.session_id, self._secret, self._requests + 1)
@@ -2788,6 +2787,7 @@ class Database:
         c = Connection(user=user, database=database, client_name=client_name, _stream=pipe)
         # Kept while a connection lives: closing the Database is explicit.
         c._database = self
+        c._dial = lambda: _embedded.Pipe(self._db)
         return c
 
     def close(self):

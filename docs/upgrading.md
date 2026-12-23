@@ -112,6 +112,9 @@ Node by node, while the cluster serves (a rolling upgrade):
    back on the new release, or decommission it.
    0.4.8 raises the cluster's level to 2; the nodes' databases stay at
    level 1, and no backup is made of them.
+   A 0.4.7 node started after that does not come up; once old versions
+   were collected its message is "a range's descriptor unreadable", not
+   the level: run 0.4.8 on it, its files are whole.
 5. To keep the window to roll back, start one node with
    `--upgrade hold`: the cluster's level is not raised while it runs so.
    Going back before finalization: each node in turn on the old binary

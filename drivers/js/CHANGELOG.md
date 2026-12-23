@@ -3,7 +3,8 @@
 ## Unreleased
 
 - `{ signal }` on `query` and `queryAll`: an `AbortSignal` cancels that
-  statement, and no other, while it runs (protocol version 17).
+  statement, and no other, while it runs (protocol version 17);
+  on a server and on a database in the process.
 
 ## 0.1.3 — 2026-12-23 (preview)
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A running statement can be cancelled: `Connection::cancel(request)`, C
+  `nce_cancel(c, request)`, from any thread and for that request alone
+  (`57014`; the session goes on).
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - Sync's device (nucleus PLAN.md §M16.7): `SYNC SHAPE`, `SYNC REQUEST`,

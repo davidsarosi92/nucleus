@@ -1265,6 +1265,20 @@ impl Client {
         Self::hello(stream, None, config)
     }
 
+    /// [`over`](Client::over) a stream `dial` makes, which is asked for
+    /// another when a statement is cancelled
+    /// ([`cancel_token`](Client::cancel_token)): with `nucleus-embedded`,
+    /// `move || Ok(Box::new(db.connect()?))`, its error made an
+    /// [`io::Error`].
+    pub fn over_dialed(
+        dial: impl Fn() -> io::Result<Box<dyn Stream>> + Send + Sync + 'static,
+        config: Config,
+    ) -> Result<Self, Error> {
+        let mut c = Self::hello(dial()?, None, config)?;
+        c.at = Some(cancel::At::Dial(std::sync::Arc::new(dial)));
+        Ok(c)
+    }
+
     fn hello(
         stream: Box<dyn Stream>,
         binding: Option<Vec<u8>>,

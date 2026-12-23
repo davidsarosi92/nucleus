@@ -190,9 +190,14 @@ export class Database {
   }
 
   /** A new session, as `user` (who it runs as: there is no login). */
-  connect(options: { user?: string; database?: string; clientName?: string } = {}): Promise<Client> {
-    if (this.db === null) return Promise.reject(new NucleusError("the database is closed"));
-    return Client.hello(new Session(this.native, this.db), options);
+  async connect(options: { user?: string; database?: string; clientName?: string } = {}): Promise<Client> {
+    const dial = async () => {
+      if (this.db === null) throw new NucleusError("the database is closed");
+      return new Session(this.native, this.db);
+    };
+    const c = await Client.hello(await dial(), options);
+    c.dial = dial;
+    return c;
   }
 
   /** Closes it: its sessions end (each after its statement), and a

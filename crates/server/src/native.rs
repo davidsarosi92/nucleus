@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use nucleus_kv::Kv;
 use nucleus_sql::ext::TypeRef;
@@ -365,7 +365,17 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
         socket = Some(Arc::clone(&shared));
         Box::new(SharedSocket(shared))
     };
-    serve(stream, kv, config, id, peer, tls_info, socket, Some(login))
+    serve(
+        stream,
+        kv,
+        config,
+        id,
+        peer,
+        tls_info,
+        socket,
+        Some(login),
+        None,
+    )
 }
 
 /// Serves one client over any byte stream until it says Bye or goes
@@ -377,7 +387,30 @@ pub fn handle_stream(
     config: &Config,
     id: u32,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, None, None, None, None)
+    serve(stream, kv, config, id, None, None, None, None, None)
+}
+
+/// [`handle_stream`] for a session of this process: `requests` is given
+/// the session's once it has logged in, for its owner to cancel one
+/// directly, without the second connection a client elsewhere needs.
+pub fn handle_in_process(
+    stream: Box<dyn crate::Stream>,
+    kv: Arc<dyn Kv>,
+    config: &Config,
+    id: u32,
+    requests: &OnceLock<Arc<nucleus_sql::cancel::Requests>>,
+) -> io::Result<()> {
+    serve(
+        stream,
+        kv,
+        config,
+        id,
+        None,
+        None,
+        None,
+        None,
+        Some(requests),
+    )
 }
 
 /// Serves one client over a byte stream a front end opened — `ncp`
@@ -392,7 +425,7 @@ pub fn handle_carried(
     peer: Option<std::net::IpAddr>,
     tls_info: Option<crate::TlsInfo>,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, peer, tls_info, None, None)
+    serve(stream, kv, config, id, peer, tls_info, None, None, None)
 }
 
 /// No node of the cluster's ranges here.
@@ -431,6 +464,7 @@ fn serve(
     tls_info: Option<crate::TlsInfo>,
     socket: Option<Arc<TcpStream>>,
     deadline: Option<crate::LoginDeadline>,
+    requests: Option<&OnceLock<Arc<nucleus_sql::cancel::Requests>>>,
 ) -> io::Result<()> {
     let log = logger(config, id);
     let (r, w) = crate::transport::split(stream);
@@ -461,6 +495,9 @@ fn serve(
             return out.flush();
         }
     };
+    if let Some(r) = requests {
+        let _ = r.set(Arc::clone(session.requests()));
+    }
     let reachable = reachable(kv.as_ref(), id, &session);
     welcome(
         &mut out,

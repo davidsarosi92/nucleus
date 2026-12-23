@@ -25053,3 +25053,10 @@ fails part-way left recoverable.
   2 s): 5,465 versions on each node → 60, no statement failing.
   Left: transaction records are still never removed (an issue of its
   own); the cost of collecting under a full load is not measured.
+- **2026-12-23** — **gh #63, the embedded edition's half**: the
+  session's requests given to its `Connection`, which cancels one by its
+  number directly (`nce_cancel` in C).  Nothing was missing in the
+  protocol: a second connection in the process carries a `q` as a
+  socket does, so the drivers' tokens needed only a way to make one.
+  Left: Swift and Android (their sessions go through `nc_connect_io`,
+  which knows no second connection).

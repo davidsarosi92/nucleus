@@ -5,8 +5,9 @@
 //! 17): from another thread, over a connection of its own — the
 //! statement's is busy with it.
 
-use std::io::{BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nucleus_wire::cancel::{Cancel, SECRET};
@@ -17,9 +18,14 @@ use crate::{Client, Config, Error, Input, PROTOCOL_VERSION, Stream, frame, read_
 /// configuration sets no time itself.
 const ANSWER: Duration = Duration::from_secs(10);
 
+/// What makes another connection to a client's database.
+pub(crate) type Dial = dyn Fn() -> io::Result<Box<dyn Stream>> + Send + Sync;
+
 /// Where a client's server is, for a second connection to it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum At {
+    /// Asked of the caller ([`Client::over_dialed`]).
+    Dial(Arc<Dial>),
     /// The address the client reached (not its name, which may lead to
     /// another server next time).
     Tcp(SocketAddr),
@@ -67,6 +73,7 @@ impl CancelToken {
             .unwrap_or(ANSWER)
             .max(Duration::from_millis(1));
         let stream: Box<dyn Stream> = match &self.at {
+            At::Dial(dial) => dial()?,
             At::Tcp(addr) => {
                 let s = TcpStream::connect_timeout(addr, self.config.connect_timeout)?;
                 s.set_nodelay(true)?;
@@ -116,7 +123,7 @@ impl Client {
     ///
     /// `None` where there is no way to: a server older than protocol
     /// version 17, or a connection made over a stream of the caller's
-    /// ([`Client::over`]).
+    /// ([`Client::over`]; [`Client::over_dialed`] has one).
     pub fn cancel_token(&self) -> Option<CancelToken> {
         let mut config = self.config.clone();
         if let Some((host, _)) = &self.server_at {

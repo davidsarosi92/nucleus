@@ -76,8 +76,9 @@ await db.query("SELECT ...", [], { signal: stop.signal });   // rejects: code 57
 The signal cancels its own statement and no other of the connection's:
 not sent yet, it is not sent; running, the server stops it, asked over a
 connection of its own (protocol version 17); ended, nothing.  The
-connection goes on.  A database in this process, one over HTTP and an
-older server cannot stop a statement that runs: it goes to its end.
+connection goes on.  A database in this process (Node) does so too; one
+in a page, one over HTTP and an older server cannot stop a statement
+that runs: it goes to its end.
 
 > **New in 0.4.8.** `{ signal }` on `query` and `queryAll`.
 

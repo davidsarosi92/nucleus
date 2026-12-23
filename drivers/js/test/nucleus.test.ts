@@ -48,7 +48,7 @@ const table = () => `js_${randomBytes(4).toString("hex")}`;
 const longQuery = `SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b
   WHERE a.a + b.b = -1`;
 
-test("a statement is cancelled, and that one alone", { skip: (embedded && "no second connection to a database in the process") || overHttp }, async () => {
+test("a statement is cancelled, and that one alone", { skip: overHttp }, async () => {
   const db = await connect(options);
   const is57014 = (e: NucleusError) => e.code === "57014";
   const running = new AbortController();

@@ -9,7 +9,8 @@
 //! Every function takes pointers from C; each says what they must be.  A
 //! connection's functions are not to be called on it from two threads at
 //! once (a driver's connection is one thread's at a time) — except
-//! [`nce_end`], which stops another thread's [`nce_recv`]; different
+//! [`nce_end`], which stops another thread's [`nce_recv`], and
+//! [`nce_cancel`], which stops a request that runs; different
 //! connections, and the database, from any threads.
 
 #![allow(unsafe_code)]
@@ -174,6 +175,19 @@ pub unsafe extern "C" fn nce_recv(
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => -1,
         Err(_) => 0,
     }
+}
+
+/// Cancels request `request` of the session, from any thread: its `Q`,
+/// `O`, `w` and `k` messages counted from 1.  1 if it was still to be
+/// answered (it ends with `57014`, unless it finishes first), 0 if there
+/// was nothing to stop — never another request stopped in its place.
+///
+/// # Safety
+/// `c` came from [`nce_connect`] and is not disconnected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nce_cancel(c: *mut NcConnection, request: u64) -> i32 {
+    // SAFETY: as the caller promises.
+    i32::from(!c.is_null() && unsafe { &*c }.0.cancel(request))
 }
 
 /// Ends the session without freeing `c`: a thread waiting in [`nce_recv`]

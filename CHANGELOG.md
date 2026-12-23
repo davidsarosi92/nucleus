@@ -15,7 +15,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   naming one request — a cancellation that comes late stops nothing, not
   the statement after it.  It ends with `57014` and the session goes on.
   In every driver (`Client::cancel_token()` in the Rust one) and, in
-  `ncsql`, Ctrl-C.
+  `ncsql`, Ctrl-C; on the embedded edition `Connection::cancel` and C
+  `nce_cancel`, and the Rust, Python, JavaScript and Dart drivers'
+  tokens (gh #63).
 - `stream_wait` and `nc_wait_commit` look at the statement's deadline
   while they wait (`statement_timeout` did not end them before).
 - Fixed: DDL sent through several of a cluster's servers at once

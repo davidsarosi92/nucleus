@@ -10,9 +10,10 @@
  * carry its bytes — so a driver written for the network runs over it
  * unchanged.  There is no login: the session is the user its Hello names.
  *
- * Threads: a connection is one thread's at a time (but for nce_end);
- * different connections, and the database, may be used from any threads.  nce_recv blocks the
- * calling thread only (no lock is held while it waits).
+ * Threads: a connection is one thread's at a time (but for nce_end and
+ * nce_cancel); different connections, and the database, may be used from
+ * any threads.  nce_recv blocks the calling thread only (no lock is held
+ * while it waits).
  *
  * Errors: functions that fail return NULL or -1 and, when given a
  * non-NULL `char **error`, set it to a message to free with
@@ -60,10 +61,19 @@ int64_t nce_recv(nce_connection *c, uint8_t *buf, size_t cap, int64_t timeout_ms
 
 /*
  * Ends the session without freeing `c`: a thread waiting in nce_recv on it
- * returns (what is left, then 0).  The one call another thread may make
- * on a connection while one reads it; nce_disconnect after.
+ * returns (what is left, then 0).  Another thread may call it while one
+ * reads the connection, as nce_cancel; nce_disconnect after.
  */
 void nce_end(nce_connection *c);
+
+/*
+ * Cancels request `request` of the session, from any thread: the Q, O, w
+ * and k messages sent on `c`, counted from 1.  Returns 1 if it was still
+ * to be answered (it ends with 57014, unless it finishes first), 0 if
+ * there was nothing to stop: answered already, or no Welcome yet.  No
+ * other request is ever stopped in its place, and the session goes on.
+ */
+int nce_cancel(nce_connection *c, uint64_t request);
 
 /* Ends the session and frees `c`. */
 void nce_disconnect(nce_connection *c);

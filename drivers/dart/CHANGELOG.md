@@ -3,7 +3,8 @@
 ## Unreleased
 
 - `CancelToken`, given to `query` or `queryAll`: cancels that statement,
-  and no other, while it runs (protocol version 17).
+  and no other, while it runs (protocol version 17);
+  on a server and on a database in the process.
 
 ## 0.1.2 — 2026-12-23 (preview)
 

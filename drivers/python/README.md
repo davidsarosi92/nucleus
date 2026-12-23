@@ -90,10 +90,10 @@ db.execute("SELECT ...")                   # OperationalError, code 57014
 
 It names that one alone: late, it stops nothing — never the
 statement after it — and early, the statement ends as it starts.  The
-server answers over a connection of its own (protocol version 17;
-`NotSupportedError` from
-an older server and for a database in this process), the statement ends with `57014`, and the connection goes on.  `cancel()` is
-`True` if the statement was still to be answered.
+server is asked over a connection of its own (protocol version 17;
+`NotSupportedError` from an older server; a database in this process has
+it too), the statement ends with `57014`, and the connection goes on.
+`cancel()` is `True` if the statement was still to be answered.
 
 > **New in 0.4.8.** `Connection.cancel_token()`.
 

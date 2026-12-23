@@ -228,16 +228,20 @@ class Database {
 
   /// A new session, as [user] (who it runs as: there is no login).
   Future<Client> connect({String user = 'nucleus', String database = 'nucleus', String clientName = 'nucleus-dart'}) async {
-    if (_db == 0) throw NucleusError('the database is closed', '08003');
-    final (c, error) = _e.withError((err) => _e.connect(Pointer.fromAddress(_db), err));
-    if (c == nullptr) throw NucleusError('cannot start a session: ${error ?? 'unknown error'}', '08001');
-    final s = await _Session.start(_e, c, this);
+    final s = await _session();
     try {
-      return await Client.hello(s, ConnectOptions(user: user, database: database, clientName: clientName));
+      return await Client.hello(s, ConnectOptions(user: user, database: database, clientName: clientName), dial: _session);
     } catch (_) {
       s.destroy();
       rethrow;
     }
+  }
+
+  Future<_Session> _session() async {
+    if (_db == 0) throw NucleusError('the database is closed', '08003');
+    final (c, error) = _e.withError((err) => _e.connect(Pointer.fromAddress(_db), err));
+    if (c == nullptr) throw NucleusError('cannot start a session: ${error ?? 'unknown error'}', '08001');
+    return _Session.start(_e, c, this);
   }
 
   /// Closes it: its sessions end (each after its statement), and a

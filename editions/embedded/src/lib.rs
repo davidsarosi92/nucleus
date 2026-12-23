@@ -346,9 +346,17 @@ impl Database {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let config = self.inner.config.clone();
         let server = ServerEnd(Arc::clone(&pipes));
+        let requests = Arc::new(OnceLock::new());
+        let of = Arc::clone(&requests);
         let thread = nucleus_platform::session_thread(format!("nucleus session {id}"))
             .spawn(move || {
-                let _ = nucleus_server::handle_native_stream(Box::new(server), kv, &config, id);
+                let _ = nucleus_server::handle_native_in_process(
+                    Box::new(server),
+                    kv,
+                    &config,
+                    id,
+                    &of,
+                );
             })
             .map_err(|e| format!("a session's thread: {e}"))?;
         sessions.retain(|s| !s.thread.is_finished());
@@ -356,7 +364,7 @@ impl Database {
             pipes: Arc::clone(&pipes),
             thread,
         });
-        Ok(Connection { pipes })
+        Ok(Connection { pipes, requests })
     }
 
     /// Closes this handle; the last one open closes the database: its
@@ -535,6 +543,8 @@ impl Drop for ServerEnd {
 /// a socket would carry them.  Dropping it ends the session.
 pub struct Connection {
     pipes: Arc<Pipes>,
+    /// The session's requests, once it has logged in.
+    requests: Arc<OnceLock<Arc<nucleus_sql::cancel::Requests>>>,
 }
 
 impl Connection {
@@ -552,6 +562,20 @@ impl Connection {
     /// `timeout`, else `TimedOut`); 0 once the session has ended.
     pub fn recv(&self, buf: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
         self.pipes.to_client.read(buf, timeout)
+    }
+
+    /// Cancels request `request` of this session, from any thread: the
+    /// session's `Q`, `O`, `w` and `k` messages counted from 1 (DOCS.md
+    /// §10, *Cancellation*).  `true` if it was still to be answered — it
+    /// ends with `57014`, unless it finishes first —, `false` if it was
+    /// answered already, or the session has not said its Welcome: nothing
+    /// is stopped then, never the request after it.  The session goes on.
+    ///
+    /// A client over the connection
+    /// (`nucleus_client::Client::over_dialed`) counts them itself: its
+    /// `cancel_token()` is the simpler way there.
+    pub fn cancel(&self, request: u64) -> bool {
+        self.requests.get().is_some_and(|r| r.cancel(request))
     }
 
     /// Ends the session (it finishes the statement it runs first).

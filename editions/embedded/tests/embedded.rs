@@ -378,3 +378,115 @@ fn the_tutorial_runs() {
     drop(c);
     db.close().unwrap();
 }
+
+/// A statement no one waits for the end of.
+const LONG: &str = "SELECT count(*) FROM generate_series(1, 1000000) a, \
+                    generate_series(1, 1000000) b WHERE a <> b";
+
+/// A statement cancelled in the process, by a client's token and by the
+/// connection's own call: that one alone, and the session goes on.
+#[test]
+fn a_statement_is_cancelled_in_the_process() {
+    let db = std::sync::Arc::new(Database::open(MEMORY, "").unwrap());
+    let of = std::sync::Arc::clone(&db);
+    let mut c = Client::over_dialed(
+        move || {
+            let c = of.connect().map_err(std::io::Error::other)?;
+            Ok(Box::new(c))
+        },
+        Config::default(),
+    )
+    .unwrap();
+    let late = c.cancel_token().unwrap();
+    assert_eq!(one(&mut c, "SELECT 1"), Value::Integer(1));
+    let token = c.cancel_token().unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // The first statement's stops nothing, though one runs.
+        (late.cancel().unwrap(), token.cancel().unwrap())
+    });
+    let e = c.execute(LONG, &[]).unwrap_err();
+    assert!(e.to_string().contains("user request"), "{e}");
+    assert_eq!(t.join().unwrap(), (false, true));
+    assert_eq!(one(&mut c, "SELECT 2"), Value::Integer(2));
+}
+
+/// The same by the C API, from another thread than the one that reads.
+#[test]
+fn the_c_api_cancels_a_request() {
+    /// A connection as another thread holds it.
+    #[derive(Clone, Copy)]
+    struct Conn(*mut ffi::NcConnection);
+    // SAFETY: `nce_cancel` may be called from any thread.
+    unsafe impl Send for Conn {}
+    impl Conn {
+        fn cancel(self, n: u64) -> i32 {
+            // SAFETY: disconnected at the test's end only.
+            unsafe { ffi::nce_cancel(self.0, n) }
+        }
+        fn send(self, kind: u8, body: &[u8]) {
+            let f = frame(kind, body);
+            // SAFETY: as above.
+            assert_eq!(unsafe { ffi::nce_send(self.0, f.as_ptr(), f.len()) }, 0);
+        }
+        fn query(self, sql: &str) {
+            let mut q = Vec::new();
+            put_str(&mut q, sql);
+            q.push(0); // text
+            q.extend_from_slice(&0u32.to_le_bytes()); // every row
+            q.extend_from_slice(&0u16.to_le_bytes()); // no parameters
+            self.send(b'Q', &q);
+        }
+        /// Everything up to the next Ready.
+        fn ready(self) -> Vec<u8> {
+            let (mut got, mut b, mut at) = (Vec::new(), [0u8; 4096], 0);
+            loop {
+                while got.len() >= at + 5 {
+                    let n = u32::from_le_bytes(got[at + 1..at + 5].try_into().unwrap());
+                    let end = at + 5 + n as usize;
+                    if got.len() < end {
+                        break;
+                    }
+                    if got[at] == b'R' {
+                        return got;
+                    }
+                    at = end;
+                }
+                // SAFETY: as above.
+                let n = unsafe { ffi::nce_recv(self.0, b.as_mut_ptr(), b.len(), 10_000) };
+                assert!(n > 0, "no answer: {n}, after {got:?}");
+                got.extend_from_slice(&b[..n as usize]);
+            }
+        }
+    }
+    let path = CString::new(MEMORY).unwrap();
+    // SAFETY: as the C API asks.
+    let (db, c) = unsafe {
+        let db = ffi::nce_open(path.as_ptr(), ptr::null(), ptr::null_mut());
+        (db, Conn(ffi::nce_connect(db, ptr::null_mut())))
+    };
+    assert_eq!(c.cancel(1), 0, "no Welcome yet");
+    let mut hello = nucleus_client::PROTOCOL_VERSION.to_le_bytes().to_vec();
+    for s in ["nucleus", "nucleus", "", "test"] {
+        put_str(&mut hello, s);
+    }
+    c.send(b'H', &hello);
+    c.ready();
+    let stopped = |got: &[u8]| got.windows(5).any(|w| w == b"57014");
+    c.query(LONG);
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        c.cancel(1)
+    });
+    assert!(stopped(&c.ready()));
+    assert_eq!(t.join().unwrap(), 1);
+    assert_eq!(c.cancel(1), 0, "answered already");
+    c.query("SELECT 1");
+    assert!(!stopped(&c.ready()), "the next was stopped");
+    // SAFETY: a null connection is refused; the others are used no more.
+    unsafe {
+        assert_eq!(ffi::nce_cancel(ptr::null_mut(), 1), 0);
+        ffi::nce_disconnect(c.0);
+        assert_eq!(ffi::nce_close(db, ptr::null_mut()), 0);
+    }
+}

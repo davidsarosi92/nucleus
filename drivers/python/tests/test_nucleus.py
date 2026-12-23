@@ -52,13 +52,11 @@ LONG_QUERY = ("SELECT count(*) FROM generate_series(1, 100000) a, generate_serie
               "WHERE a.a + b.b = -1")
 
 
-@server_only
 class Cancellation(unittest.TestCase):
     """A running statement cancelled: that one, and no other."""
 
-    def check(self, **kw):
-        host = kw.pop("host", HOST)
-        with nucleus.connect(host, PORT, **kw) as c:
+    def check(self, connect=nucleus.connect, **kw):
+        with connect(**kw) as c:
             for run in (lambda: c.execute(LONG_QUERY),
                         lambda: c.cursor().execute(LONG_QUERY).fetchall()):
                 token, said = c.cancel_token(), []
@@ -82,16 +80,19 @@ class Cancellation(unittest.TestCase):
             self.assertEqual(c.execute("SELECT 1").rows, [(1,)])
             self.assertFalse(token.cancel())
 
-    def test_over_tcp(self):
-        self.check()
+    def test_a_statement(self):
+        # (Over TCP, or in this process.)
+        self.check(connect)
 
+    @server_only
     @unittest.skipUnless(os.environ.get("NUCLEUS_TLS_CA"), "no TLS server")
     def test_over_tls(self):
-        self.check(tls_ca=os.environ["NUCLEUS_TLS_CA"])
+        self.check(host=HOST, port=PORT, tls_ca=os.environ["NUCLEUS_TLS_CA"])
 
+    @server_only
     @unittest.skipUnless(os.environ.get("NUCLEUS_SOCKET"), "no Unix socket")
     def test_over_a_unix_socket(self):
-        self.check(host=os.environ["NUCLEUS_SOCKET"])
+        self.check(host=os.environ["NUCLEUS_SOCKET"], port=PORT)
 
 
 class Conformance(unittest.TestCase):

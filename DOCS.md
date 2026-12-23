@@ -14550,7 +14550,10 @@ and used from another thread: `cancel_token()` (Rust, Python, C++),
 JDBC's `Statement.cancel()` is the token of that statement's execution.
 Where requests queue on a connection the statement itself is given its
 token: an `AbortSignal` (JavaScript, `{ signal }`), a `CancelToken`
-(Dart) — cancelled while it waits its turn, it is not sent.
+(Dart) — cancelled while it waits its turn, it is not sent.  On a
+database in the process too in Rust, Python, JavaScript (Node) and Dart;
+not yet in Swift and on Android (its token is null there), nor in a page,
+where a statement runs on the caller's own thread.
 
 > **New in 0.4.8.** Cancelling a running statement, in every driver.
 
@@ -14868,11 +14871,19 @@ the directory.  The registry is the engine's plus the `embeddings` and
 The C API (`include/nucleus_embedded.h`): `nce_open(path, options,
 &error)`, `nce_connect(db, &error)`, `nce_send(c, buf, len)`,
 `nce_recv(c, buf, cap, timeout_ms)` (bytes; 0 at the end; -1 when the
-time ran out), `nce_end(c)` (ends the session without freeing it — the
-one call another thread may make on a connection while one reads),
+time ran out), `nce_end(c)` (ends the session without freeing it) and
+`nce_cancel(c, request)` (stops that request of the session's, counted
+from 1, and no other: §10, *Cancellation*; 1 if it was still to be
+answered) — the two calls another thread may make on a connection while
+one reads —,
 `nce_disconnect(c)`, `nce_close(db, &error)`, `nce_free_error`,
 `nce_version`.  Rust programs use `Database` directly, or
-`nucleus_client::Client::over(Box::new(db.connect()?), config)`.
+`nucleus_client::Client::over(Box::new(db.connect()?), config)` — or
+`Client::over_dialed(dial, config)`, `dial` making such a connection each
+time it is called: its `cancel_token()` then works as a server's.
+`Connection::cancel(request)` is `nce_cancel`.
+
+> **New in 0.4.8.** `Connection::cancel`, `nce_cancel` and `Client::over_dialed`: a statement in the process cancelled while it runs.
 
 Python: `nucleus.connect("file:app.db")` (options as parameters,
 `file:app.db?cache=64MB`, or `options=`), `nucleus.connect(":memory:")`
