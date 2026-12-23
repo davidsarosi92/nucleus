@@ -55,10 +55,17 @@ export interface PoolOptions {
   connect?: () => Promise<Client>;
 }
 
+/** Milliseconds on a clock that only goes forward (the wall clock's
+ *  steps would end connections early, or a wait). */
+const now = (): number => performance.now();
+
+/** The longest a timer waits at once (setTimeout's: longer fires at once). */
+const LONGEST_TIMER = 2_147_483_647;
+
 class Slot {
   readonly client: Client;
-  readonly born = Date.now();
-  idleSince = Date.now();
+  readonly born = now();
+  idleSince = now();
   constructor(client: Client) {
     this.client = client;
   }
@@ -113,13 +120,13 @@ export class PoolOf {
    *  the pool is under `maxSize`, or the first given back within
    *  `timeoutMs` (the pool's by default). */
   async acquire(timeoutMs = this.timeoutMs): Promise<Client> {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = now() + timeoutMs;
     for (;;) {
       if (this.closed) throw new PoolClosed();
-      const now = Date.now();
+      const at = now();
       let slot: Slot | undefined;
       while ((slot = this.idle.pop()) !== undefined) {
-        if (slot.client.closedError !== null || this.expired(slot, now)) {
+        if (slot.client.closedError !== null || this.expired(slot, at)) {
           void quietClose(slot.client);
           continue;
         }
@@ -144,7 +151,7 @@ export class PoolOf {
         this.lent.set(c, new Slot(c));
         return c;
       }
-      const left = deadline - now;
+      const left = deadline - at;
       if (left <= 0) {
         throw new PoolTimeout(
           `no connection came free within ${timeoutMs} ms ` +
@@ -163,10 +170,10 @@ export class PoolOf {
     const slot = this.lent.get(c);
     if (slot === undefined) throw new NucleusError("this connection is not one the pool lent");
     let keep = !this.closed && (await this.clean(c));
-    if (keep && this.maxLifetimeMs !== null && Date.now() - slot.born >= this.maxLifetimeMs) keep = false;
+    if (keep && this.maxLifetimeMs !== null && now() - slot.born >= this.maxLifetimeMs) keep = false;
     this.lent.delete(c);
     if (keep && !this.closed) {
-      slot.idleSince = Date.now();
+      slot.idleSince = now();
       this.idle.push(slot);
       this.wake();
       return;
@@ -243,9 +250,9 @@ export class PoolOf {
     return this.idle.length + this.lent.size + this.making;
   }
 
-  private expired(slot: Slot, now: number): boolean {
-    if (this.maxLifetimeMs !== null && now - slot.born >= this.maxLifetimeMs) return true;
-    return this.maxIdleMs !== null && now - slot.idleSince >= this.maxIdleMs && this.size() > this.minSize;
+  private expired(slot: Slot, at: number): boolean {
+    if (this.maxLifetimeMs !== null && at - slot.born >= this.maxLifetimeMs) return true;
+    return this.maxIdleMs !== null && at - slot.idleSince >= this.maxIdleMs && this.size() > this.minSize;
   }
 
   /** Waits until a connection is given back, or `ms` passes. */
@@ -257,7 +264,8 @@ export class PoolOf {
         if (at >= 0) this.waiters.splice(at, 1);
         resolve();
       };
-      const timer = setTimeout(done, ms);
+      // A longer wait wakes early and waits again (acquire's loop).
+      const timer = setTimeout(done, Math.min(ms, LONGEST_TIMER));
       this.waiters.push(done);
     });
   }

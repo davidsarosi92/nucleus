@@ -95,9 +95,10 @@ class PoolTests(unittest.TestCase):
                 p.getconn(timeout=0.2)
             self.assertEqual(e.exception.code, "53300")
             self.assertLess(time.monotonic() - start, 2)
-            # One given back meanwhile ends a wait.
+            # One given back meanwhile ends a wait — one without a limit
+            # too (a condition's timeout that long overflowed).
             threading.Timer(0.1, p.putconn, [held.pop()]).start()
-            c = p.getconn(timeout=5)
+            c = p.getconn(timeout=float("inf"))
             for h in [c, *held]:
                 p.putconn(h)
             self.assertEqual(p.stats(), {"size": 3, "idle": 3, "lent": 0, "waiting": 0})

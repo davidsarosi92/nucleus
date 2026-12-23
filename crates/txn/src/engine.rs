@@ -230,6 +230,10 @@ pub(crate) struct Inner {
     /// A paused vacuum sweep ([`Engine::vacuum_paced`]): where it goes on,
     /// the committed transactions it makes versions of, what it removed.
     sweep: Mutex<Option<(Vec<u8>, Vec<(u64, u64)>, u64)>>,
+    /// The tombstones commits wrote into each key group (its first
+    /// [`GARBAGE_PREFIX`] bytes) since it was last swept, and what that
+    /// sweep left there: what [`Engine::vacuum_garbage`] sweeps.
+    garbage: Mutex<HashMap<Vec<u8>, Garbage>>,
     /// The fresh ranges running transactions write without the WAL
     /// (D16), `[start, end)`; none overlaps another.  No other transaction
     /// may put an entry into one: a spill or a commit with a key in one
@@ -1208,6 +1212,7 @@ impl Engine {
                 side_users: AtomicUsize::new(0),
                 begun: AtomicU64::new(0),
                 sweep: Mutex::new(None),
+                garbage: Mutex::new(HashMap::new()),
                 unlogged: Mutex::new(Vec::new()),
                 watched: RwLock::new(Vec::new()),
                 watched_at: AtomicU64::new(recovery.meta),
@@ -2087,6 +2092,7 @@ impl Engine {
             savepoints: Vec::new(),
             restoring: false,
             appends: Vec::new(),
+            emptied: Vec::new(),
             replicated: None,
             local: false,
             applier: false,
@@ -2109,6 +2115,7 @@ impl Engine {
     /// before it began have no intent left: their status records go.
     pub fn vacuum(&self) -> Result<u64> {
         *lock(&self.inner.sweep) = None;
+        let first_wm = self.inner.current_watermark();
         let committed = self.inner.unresolved_ids();
         let tails = Self::intent_tails(&committed);
         let workers = self.inner.platform.parallelism().clamp(1, SWEEPERS);
@@ -2193,6 +2200,15 @@ impl Engine {
                 }
             }
         }
+        // Every group swept: what every snapshot saw deleted as it began is
+        // gone (what it left is not known per group: their shares stay).
+        let mut garbage = lock(&self.inner.garbage);
+        for g in garbage.values_mut() {
+            g.swept(first_wm);
+        }
+        garbage.retain(|_, g| {
+            !g.deleted.is_empty() || g.emptied.is_some() || g.kept / GARBAGE_SHARE >= GARBAGE_FLOOR
+        });
         Ok(removed)
     }
 
@@ -2281,6 +2297,7 @@ impl Engine {
                 mut ops,
                 covered,
                 next,
+                ..
             } = self.sweep_chunk(&from, None, Some(&committed), chunk, wm, &mut removed)?;
             if next.is_none() {
                 // The whole keyspace swept: these transactions' intents are
@@ -2325,7 +2342,66 @@ impl Engine {
     /// again — whose scans would otherwise step over the deleted keys'
     /// tombstones until the whole vacuum runs.  What it removed.
     pub fn vacuum_range(&self, start: &[u8], end: &[u8]) -> Result<u64> {
-        self.sweep_range(start, end, false)
+        Ok(self.sweep_range(start, end, false, &mut || true)?.0)
+    }
+
+    /// How many key groups the deleted rows' sweep keeps a record of
+    /// (tests: dropped tables' records go with their sweep).
+    pub fn garbage_groups(&self) -> usize {
+        lock(&self.inner.garbage).len()
+    }
+
+    /// Whether a key group has taken enough tombstones since it was last
+    /// swept for [`vacuum_garbage`](Self::vacuum_garbage) to sweep it: a
+    /// thousand, and a fifth of what its last sweep left besides
+    /// (PostgreSQL's autovacuum thresholds, per table there too).
+    pub fn garbage_due(&self) -> bool {
+        let wm = self.inner.current_watermark();
+        lock(&self.inner.garbage).values().any(|g| g.due(wm))
+    }
+
+    /// Sweeps each key group [`garbage_due`](Self::garbage_due) names —
+    /// the versions there no snapshot can see removed, as
+    /// [`vacuum_range`](Self::vacuum_range) does —, `go_on` asked between
+    /// chunks (`false` stops; the group stays due and is swept from its
+    /// start the next time).  Deleted rows' tombstones and the versions
+    /// under them otherwise stay until a whole vacuum: nothing writes the
+    /// leaves of a dropped table again, or a queue's keys taken.  What it
+    /// removed.
+    pub fn vacuum_garbage(&self, go_on: &mut dyn FnMut() -> bool) -> Result<u64> {
+        let wm = self.inner.current_watermark();
+        let due: Vec<Vec<u8>> = lock(&self.inner.garbage)
+            .iter()
+            .filter(|(_, g)| g.due(wm))
+            .map(|(p, _)| p.clone())
+            .collect();
+        let mut removed = 0;
+        for prefix in due {
+            // The watermark only rises: every chunk removes what this one
+            // sees deleted.
+            let wm = self.inner.current_watermark();
+            let end = group_end(&prefix);
+            let (r, kept, done) = self.sweep_range(&prefix, &end, false, go_on)?;
+            removed += r;
+            if !done {
+                break;
+            }
+            let mut garbage = lock(&self.inner.garbage);
+            if let Some(g) = garbage.get_mut(&prefix) {
+                g.swept(wm);
+                g.kept = kept;
+                // A group whose share is under the floor needs no record
+                // (a dropped table's: none left) — so the map holds the
+                // large tables and those with tombstones waiting.
+                if g.deleted.is_empty()
+                    && g.emptied.is_none()
+                    && g.kept / GARBAGE_SHARE < GARBAGE_FLOOR
+                {
+                    garbage.remove(&prefix);
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Deletes the commit time records older than the oldest snapshot
@@ -2378,7 +2454,7 @@ impl Engine {
     /// what it erased.  Keys with an intent are left; a whole
     /// [`vacuum`](Self::vacuum) first resolves them.  What it removed.
     pub fn purge_range(&self, start: &[u8], end: &[u8]) -> Result<u64> {
-        self.sweep_range(start, end, true)
+        Ok(self.sweep_range(start, end, true, &mut || true)?.0)
     }
 
     /// Erasure (issue #25): the tree's separators within the user key
@@ -2394,10 +2470,18 @@ impl Engine {
         Ok(self.inner.store.renew_separators(&ranges)?)
     }
 
-    fn sweep_range(&self, start: &[u8], end: &[u8], past_history: bool) -> Result<u64> {
+    /// What it removed, the entries it left, and whether it went through
+    /// (`go_on` asked after each chunk but the last).
+    fn sweep_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        past_history: bool,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<(u64, u64, bool)> {
         let mut from = first_version(start);
         let to = first_version(end);
-        let mut removed = 0;
+        let (mut removed, mut left) = (0, 0);
         loop {
             let commit = lock(&self.inner.commit);
             let wm = if past_history {
@@ -2405,8 +2489,13 @@ impl Engine {
             } else {
                 self.inner.current_watermark()
             };
-            let Swept { ops, covered, next } =
-                self.sweep_chunk(&from, Some(&to), None, VACUUM_CHUNK, wm, &mut removed)?;
+            let Swept {
+                ops,
+                covered,
+                next,
+                kept,
+            } = self.sweep_chunk(&from, Some(&to), None, VACUUM_CHUNK, wm, &mut removed)?;
+            left += kept;
             if !ops.is_empty() {
                 self.inner
                     .store
@@ -2414,8 +2503,9 @@ impl Engine {
             }
             drop(commit);
             match next {
+                Some(_) if !go_on() => return Ok((removed, left, false)),
                 Some(n) => from = n,
-                None => return Ok(removed),
+                None => return Ok((removed, left, true)),
             }
         }
     }
@@ -2450,6 +2540,7 @@ impl Engine {
         // issue #4): a chunk's writes as well.
         let mut rekeys = 0;
         let mut kept_one = false;
+        let mut kept = 0;
         let mut next = None;
         let tree = self.inner.store.read()?;
         let mut pinned = false;
@@ -2508,6 +2599,7 @@ impl Engine {
                     continue;
                 }
                 if ts > wm || pinned {
+                    kept += 1;
                     continue; // still needed by someone
                 }
                 let tombstone = !kept_one
@@ -2524,11 +2616,18 @@ impl Engine {
                     }
                     ops.push((k.clone(), None));
                     *removed += 1;
+                } else {
+                    kept += 1;
                 }
                 kept_one = true;
             }
         }
-        Ok(Swept { ops, covered, next })
+        Ok(Swept {
+            ops,
+            covered,
+            next,
+            kept,
+        })
     }
 
     /// Store entries (all versions) — for tests and statistics.
@@ -3461,6 +3560,89 @@ impl Inner {
 type Ops = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
 /// One chunk of a sweep ([`Engine::sweep_chunk`]).
+/// The bytes of a key naming its group for [`Engine::vacuum_garbage`]:
+/// the SQL layer's table prefix (its kind byte and the table's id) — a
+/// table's rows and its indexes' entries one group, the tables apart.
+const GARBAGE_PREFIX: usize = 5;
+/// The tombstones a group takes before it is swept however few entries
+/// it holds (PostgreSQL's `autovacuum_vacuum_threshold`, 50 rows there:
+/// a sweep here reads the group's every entry, so it waits for more).
+const GARBAGE_FLOOR: u64 = 1_000;
+/// … and the share of the entries its last sweep left that it takes
+/// besides (`autovacuum_vacuum_scale_factor`, 0.2 there too): a sweep's
+/// cost stays a fraction of the garbage it removes.
+const GARBAGE_SHARE: u64 = 5;
+
+/// The first key past group `prefix` (its keys' [`GARBAGE_PREFIX`]
+/// bytes, or a shorter key whole: the keys it starts, then 00 bytes to
+/// the prefix's length; one of 0xff bytes: the keyspace's end).
+fn group_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < 0xff {
+            end.push(last + 1);
+            return end;
+        }
+    }
+    vec![0xff; GARBAGE_PREFIX + 1]
+}
+
+/// The group a key's tombstone counts in ([`Inner::garbage`]).
+fn group_of(key: &[u8]) -> &[u8] {
+    &key[..key.len().min(GARBAGE_PREFIX)]
+}
+
+/// The commits' tombstones a group keeps apart by commit timestamp (more
+/// are merged in pairs, each pair at the later one's).
+const GARBAGE_RUNS: usize = 32;
+
+/// A key group's garbage ([`Inner::garbage`]).
+#[derive(Clone, Debug, Default)]
+struct Garbage {
+    /// Tombstones committed since its last sweep: how many, by the commit
+    /// timestamp (at most) — a sweep removes only those every snapshot
+    /// sees, so it takes only those off.
+    deleted: Vec<(u64, u64)>,
+    /// The entries its last sweep left (0: never swept).
+    kept: u64,
+    /// Deleted whole at this commit ([`Transaction::emptied`]): swept
+    /// however few its tombstones.
+    emptied: Option<u64>,
+}
+
+impl Garbage {
+    fn add(&mut self, ts: u64, n: u64) {
+        if self.deleted.len() >= GARBAGE_RUNS {
+            self.deleted = self
+                .deleted
+                .chunks(2)
+                .map(|p| (p[p.len() - 1].0, p.iter().map(|r| r.1).sum()))
+                .collect();
+        }
+        self.deleted.push((ts, n));
+    }
+
+    /// Its tombstones a sweep at watermark `wm` would remove.
+    fn removable(&self, wm: u64) -> u64 {
+        self.deleted.iter().filter(|r| r.0 <= wm).map(|r| r.1).sum()
+    }
+
+    /// Whether a sweep at `wm` is due: a long snapshot holding them, its
+    /// tombstones wait — a sweep would leave them.
+    fn due(&self, wm: u64) -> bool {
+        self.emptied.is_some_and(|ts| ts <= wm)
+            || self.removable(wm) >= GARBAGE_FLOOR + self.kept / GARBAGE_SHARE
+    }
+
+    /// A sweep at `wm` went through.
+    fn swept(&mut self, wm: u64) {
+        self.deleted.retain(|r| r.0 > wm);
+        if self.emptied.is_some_and(|ts| ts <= wm) {
+            self.emptied = None;
+        }
+    }
+}
+
 struct Swept {
     /// The writes.
     ops: Ops,
@@ -3468,6 +3650,8 @@ struct Swept {
     covered: Vec<(Vec<u8>, Vec<u8>)>,
     /// The store key the next chunk starts at (`None`: through).
     next: Option<Vec<u8>>,
+    /// The entries it read and left.
+    kept: u64,
 }
 
 /// What a recovery's replay drops (gh #40): what the commits replayed
@@ -3669,6 +3853,8 @@ pub struct Transaction {
     restoring: bool,
     /// Its appends ([`Transaction::append`]), in order.
     appends: Vec<Append>,
+    /// The key ranges it deleted whole ([`Transaction::emptied`]).
+    emptied: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// A primary's commit applied: its timestamp and time
     /// ([`Transaction::commit_replicated`]).
     replicated: Option<(u64, Option<u64>)>,
@@ -4389,6 +4575,16 @@ impl Transaction {
             .is_some())
     }
 
+    /// Says it deleted every key in `[start, end)` (`None`: to the end):
+    /// a key group within it (its keys' first five bytes) is swept once this
+    /// commits however few its tombstones ([`Engine::vacuum_garbage`]:
+    /// its sweep reads only what they left) — a dropped table's, a small
+    /// one's too.  A hint: a savepoint rolled back keeps it, and costs one
+    /// sweep of the group.
+    pub fn emptied(&mut self, start: &[u8], end: Option<&[u8]>) {
+        self.emptied.push((start.to_vec(), end.map(<[u8]>::to_vec)));
+    }
+
     /// Declares the keys in `[start, end)` fresh: none has a version, no
     /// other transaction writes one before this one ends, and none reads
     /// them before it commits (a new index's keys).  Their writes skip what guards against other transactions —
@@ -5036,7 +5232,16 @@ impl Transaction {
             } else {
                 self.watches_written(&engine, &appended)
             };
+            // The tombstones by key group (the keys come in order).
+            let mut dead: Vec<(Vec<u8>, u64)> = Vec::new();
             for (key, value) in self.writes.iter() {
+                if value.is_none() {
+                    let g = group_of(key);
+                    match dead.last_mut() {
+                        Some((p, n)) if p.as_slice() == g => *n += 1,
+                        _ => dead.push((g.to_vec(), 1)),
+                    }
+                }
                 if let Some(id) = spilled
                     && self
                         .span
@@ -5072,6 +5277,22 @@ impl Transaction {
                 }
             }
             *last = ts;
+            if !dead.is_empty() {
+                let mut garbage = lock(&engine.garbage);
+                for (prefix, n) in dead {
+                    let whole = self.emptied.iter().any(|(start, end)| {
+                        start.as_slice() <= prefix.as_slice()
+                            && end
+                                .as_deref()
+                                .is_none_or(|end| group_end(&prefix).as_slice() <= end)
+                    });
+                    let g = garbage.entry(prefix).or_default();
+                    g.add(ts, n);
+                    if whole {
+                        g.emptied = Some(ts);
+                    }
+                }
+            }
             if !appended.is_empty() {
                 let mut lasts = lock(&engine.stream_last);
                 for a in &appended {

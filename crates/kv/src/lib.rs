@@ -546,6 +546,24 @@ pub trait Kv: Send + Sync {
         false
     }
 
+    /// Whether [`vacuum_garbage`](Kv::vacuum_garbage) has key groups to
+    /// sweep: enough deletes committed there since their last sweep.  The
+    /// default: no.
+    fn garbage_due(&self) -> bool {
+        false
+    }
+
+    /// Sweeps the key groups (a table's rows and its indexes' entries)
+    /// where enough deletes were committed since their last sweep — a
+    /// thousand, and a fifth of what that sweep left —, `go_on` asked
+    /// between batches: the versions no snapshot sees removed there, as
+    /// [`vacuum_range`](Kv::vacuum_range) does.  What it removed.  The
+    /// default: nothing.
+    fn vacuum_garbage(&self, go_on: &mut dyn FnMut() -> bool) -> Result<u64> {
+        let _ = go_on;
+        Ok(0)
+    }
+
     /// Makes `key` the key the database's files are sealed under (PLAN.md
     /// §M14.30 K3f), the database open and in use: everything written
     /// from now on is sealed under it, and what the old key sealed is
@@ -1217,6 +1235,15 @@ pub trait KvTxn: Send {
     /// and the WAL (PLAN.md D16) —; the default ignores the declaration.
     /// The caller answers for it.
     fn fresh(&mut self, start: &[u8], end: &[u8]) {
+        let _ = (start, end);
+    }
+
+    /// Says it deleted every key in `[start, end)` (`None`: to the end) —
+    /// a table dropped or emptied whole: once it commits, the deleted
+    /// rows' sweep ([`Kv::vacuum_garbage`]) need not wait for a thousand
+    /// of them there (it reads only what they left).  A hint; the
+    /// default ignores it.
+    fn emptied(&mut self, start: &[u8], end: Option<&[u8]>) {
         let _ = (start, end);
     }
 
@@ -1947,6 +1974,14 @@ impl Kv for Database {
         self.engine.intents_pending()
     }
 
+    fn garbage_due(&self) -> bool {
+        self.engine.garbage_due()
+    }
+
+    fn vacuum_garbage(&self, go_on: &mut dyn FnMut() -> bool) -> Result<u64> {
+        Ok(self.engine.vacuum_garbage(go_on)?)
+    }
+
     fn rekey(&self, key: PageCipher) -> Result<()> {
         Ok(self
             .engine
@@ -2347,6 +2382,10 @@ impl KvTxn for LocalTxn {
 
     fn fresh(&mut self, start: &[u8], end: &[u8]) {
         self.0.fresh(start, end);
+    }
+
+    fn emptied(&mut self, start: &[u8], end: Option<&[u8]>) {
+        self.0.emptied(start, end);
     }
 
     fn engine_of(&self, start: &[u8], end: &[u8]) -> Result<Option<String>> {

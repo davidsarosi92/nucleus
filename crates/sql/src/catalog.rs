@@ -2405,6 +2405,7 @@ pub fn delete_range(txn: &mut dyn KvTxn, start: &[u8], end: Option<&[u8]>) -> Re
     for k in &keys {
         txn.delete(k)?;
     }
+    txn.emptied(start, end);
     Ok(keys.len() as u64)
 }
 

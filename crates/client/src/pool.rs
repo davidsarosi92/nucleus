@@ -180,7 +180,8 @@ impl Pool {
 
     /// [`Pool::get`], waiting at most `timeout`.
     pub fn get_timeout(&self, timeout: Duration) -> Result<Pooled, Error> {
-        let deadline = Instant::now() + timeout;
+        // None: a wait too long to count (`Duration::MAX`) — no limit.
+        let deadline = Instant::now().checked_add(timeout);
         let mut stale = Vec::new();
         let taken = {
             let mut st = self.state();
@@ -206,10 +207,11 @@ impl Pool {
                     st.making += 1;
                     break Ok(None);
                 }
-                let Some(left) = deadline
-                    .checked_duration_since(now)
-                    .filter(|d| !d.is_zero())
-                else {
+                let left = match deadline {
+                    None => Some(Duration::from_secs(3600)),
+                    Some(d) => d.checked_duration_since(now).filter(|d| !d.is_zero()),
+                };
+                let Some(left) = left else {
                     break Err(pool_error(
                         "53300",
                         format!(

@@ -36,10 +36,19 @@ class PoolClosed extends NucleusError {
   PoolClosed() : super('the pool is closed');
 }
 
+/// Time on a clock that only goes forward (the wall clock's steps would end
+/// connections early, or a wait).
+final Stopwatch _clock = Stopwatch()..start();
+Duration _now() => _clock.elapsed;
+
+/// The longest wait counted (a longer one, or none, is this long: a
+/// [DateTime] or a [Duration] past it overflows).
+const Duration _longest = Duration(days: 3650);
+
 class _Slot {
   final Client client;
-  final DateTime born = DateTime.now();
-  DateTime idleSince = DateTime.now();
+  final Duration born = _now();
+  Duration idleSince = _now();
   _Slot(this.client);
 }
 
@@ -131,10 +140,10 @@ class Pool {
   /// (the pool's [timeout] by default).
   Future<Client> acquire([Duration? wait]) async {
     final limit = wait ?? timeout;
-    final deadline = DateTime.now().add(limit);
+    final deadline = _now() + (limit > _longest ? _longest : limit);
     for (;;) {
       if (_closed) throw PoolClosed();
-      final now = DateTime.now();
+      final now = _now();
       while (_idle.isNotEmpty) {
         final slot = _idle.removeLast();
         if (slot.client.isClosed || _expired(slot, now)) {
@@ -162,7 +171,7 @@ class Pool {
         _lent[c] = _Slot(c);
         return c;
       }
-      final left = deadline.difference(now);
+      final left = deadline - now;
       if (left <= Duration.zero) {
         throw PoolTimeout('no connection came free within ${limit.inMilliseconds} ms '
             '($maxSize lent; raise maxSize, or give them back sooner)');
@@ -180,10 +189,10 @@ class Pool {
     if (slot == null) throw NucleusError('this connection is not one the pool lent');
     var keep = !_closed && await _clean(c);
     final life = maxLifetime;
-    if (keep && life != null && DateTime.now().difference(slot.born) >= life) keep = false;
+    if (keep && life != null && _now() - slot.born >= life) keep = false;
     _lent.remove(c);
     if (keep && !_closed) {
-      slot.idleSince = DateTime.now();
+      slot.idleSince = _now();
       _idle.add(slot);
       _wake();
       return;
@@ -259,10 +268,10 @@ class Pool {
 
   int get _size => _idle.length + _lent.length + _making;
 
-  bool _expired(_Slot slot, DateTime now) {
+  bool _expired(_Slot slot, Duration now) {
     final life = maxLifetime, idle = maxIdle;
-    if (life != null && now.difference(slot.born) >= life) return true;
-    return idle != null && now.difference(slot.idleSince) >= idle && _size > minSize;
+    if (life != null && now - slot.born >= life) return true;
+    return idle != null && now - slot.idleSince >= idle && _size > minSize;
   }
 
   /// Waits until a connection is given back, or [left] passes.

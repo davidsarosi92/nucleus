@@ -136,10 +136,8 @@ fn threads_share_no_more_than_max_size_and_a_wait_times_out() {
         "53300"
     );
     let p2 = p.clone();
-    let waiter = std::thread::spawn(move || {
-        p2.get_timeout(Duration::from_secs(10))
-            .map(|c| c.session_id())
-    });
+    // A wait without a limit (`Duration::MAX` overflowed the deadline).
+    let waiter = std::thread::spawn(move || p2.get_timeout(Duration::MAX).map(|c| c.session_id()));
     std::thread::sleep(Duration::from_millis(50));
     drop(held);
     assert!(

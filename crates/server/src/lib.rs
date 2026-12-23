@@ -620,7 +620,10 @@ pub const VACUUM_FORCE_AFTER: std::time::Duration = std::time::Duration::from_se
 /// Starts the server's maintenance thread: every [`MAINTENANCE_EVERY`] it
 /// applies the tables' storage policies (`ALTER TABLE … SET STORAGE
 /// POLICY`), converting partitions that have aged past them online; every
-/// [`VACUUM_CHECK_EVERY`], when large transactions have committed intents
+/// [`VACUUM_CHECK_EVERY`] too it sweeps the tables where enough rows were
+/// deleted since their last sweep (`Kv::vacuum_garbage`: a thousand, and a
+/// fifth of what that sweep left), paced while the database is in use;
+/// every [`VACUUM_CHECK_EVERY`], when large transactions have committed intents
 /// still read through their status, it vacuums (`Kv::vacuum_background`),
 /// making them versions — when no transaction began since the last check
 /// and none is running, stopping as soon as one begins (the next idle check goes on from there);
@@ -711,6 +714,29 @@ pub fn maintain_with(
                 }
             } else {
                 waiting = None;
+            }
+            // Where enough rows were deleted since (a table dropped or
+            // emptied, a queue's taken jobs): their key groups swept now,
+            // not after an idle while — no write touches those leaves
+            // again, and their tombstones stay under every scan of them
+            // till a whole vacuum.  Paced while the database is in use.
+            if kv.garbage_due() {
+                let started = kv.activity();
+                let mut batch = std::time::Instant::now();
+                let mut go_on = || {
+                    if stop.stopped() {
+                        return false;
+                    }
+                    if kv.activity() != started || kv.running() != 0 {
+                        let worked = batch.elapsed().min(std::time::Duration::from_millis(50));
+                        std::thread::sleep(worked * VACUUM_PAUSE_FACTOR);
+                    }
+                    batch = std::time::Instant::now();
+                    true
+                };
+                if let Err(e) = kv.vacuum_garbage(&mut go_on) {
+                    nucleus_platform::log!("nucleus-server: vacuum of deleted rows: {e}");
+                }
             }
             // A new key for the database's files (`ROTATE KEY data`): what
             // the old one sealed sealed again, at full speed while the

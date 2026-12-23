@@ -365,6 +365,113 @@ fn old_versions_are_collected() {
     assert_eq!(e.version_count().unwrap(), 0);
 }
 
+/// Keys of group `g` (its first five bytes, a table's prefix).
+fn grouped(g: u8, i: u32) -> Vec<u8> {
+    let mut k = vec![1, 0, 0, 0, g];
+    k.extend_from_slice(&i.to_be_bytes());
+    k
+}
+
+fn delete_all(e: &Engine, g: u8, ids: std::ops::Range<u32>) {
+    let mut t = e.begin();
+    for i in ids {
+        t.delete(&grouped(g, i)).unwrap();
+    }
+    t.commit().unwrap();
+}
+
+#[test]
+fn deleted_rows_are_swept_by_their_group_once_enough_were() {
+    // A table emptied (or dropped), another left: the first's tombstones
+    // and the values under them go once a thousand were committed there,
+    // the second's group untouched.
+    let (_p, e) = engine();
+    let mut t = e.begin();
+    for i in 0..3000 {
+        t.put(&grouped(1, i), b"row").unwrap();
+        t.put(&grouped(2, i), b"row").unwrap();
+    }
+    t.commit().unwrap();
+    delete_all(&e, 1, 0..999);
+    delete_all(&e, 2, 0..10);
+    assert!(!e.garbage_due(), "999 deletes: not yet");
+    assert_eq!(e.vacuum_garbage(&mut || true).unwrap(), 0);
+    delete_all(&e, 1, 999..3000);
+    assert!(e.garbage_due());
+    // (A commit's leaves lose what no snapshot sees: the second batch's
+    // took a few of the first's.)
+    let removed = e.vacuum_garbage(&mut || true).unwrap();
+    assert!((5900..=6000).contains(&removed), "{removed}");
+    assert!(!e.garbage_due());
+    // Group 1 empty; group 2's 2 990 rows and its ten tombstones (with the
+    // values under them) waiting for its thousand, or a vacuum.
+    let left = e.version_count().unwrap();
+    assert!((2990..=3010).contains(&left), "{left}");
+    e.vacuum().unwrap();
+    assert_eq!(e.version_count().unwrap(), 2990);
+}
+
+#[test]
+fn a_group_swept_waits_for_a_fifth_of_what_it_kept() {
+    // PostgreSQL's autovacuum thresholds: 1 000 deletes, and a fifth of
+    // the entries the last sweep left besides.
+    let (_p, e) = engine();
+    let mut t = e.begin();
+    for i in 0..21_000 {
+        t.put(&grouped(1, i), b"row").unwrap();
+    }
+    t.commit().unwrap();
+    delete_all(&e, 1, 0..1000);
+    assert!(e.garbage_due());
+    assert_eq!(e.vacuum_garbage(&mut || true).unwrap(), 2000);
+    // 20 000 left: due again at 1 000 + 4 000.
+    delete_all(&e, 1, 1000..5999);
+    assert!(!e.garbage_due());
+    delete_all(&e, 1, 5999..6000);
+    assert!(e.garbage_due());
+}
+
+#[test]
+fn a_snapshot_keeps_the_deleted_rows_a_garbage_sweep_would_take() {
+    let (_p, e) = engine();
+    let mut t = e.begin();
+    for i in 0..1500 {
+        t.put(&grouped(1, i), b"row").unwrap();
+    }
+    t.commit().unwrap();
+    let old = e.begin();
+    delete_all(&e, 1, 0..1500);
+    // Held by the snapshot: not due (a sweep would leave them all).
+    assert!(!e.garbage_due());
+    assert_eq!(e.vacuum_garbage(&mut || true).unwrap(), 0);
+    assert_eq!(
+        old.get(&grouped(1, 7)).unwrap().as_deref(),
+        Some(&b"row"[..])
+    );
+    // Once it ends, the next sweep takes them.
+    drop(old);
+    assert!(e.garbage_due());
+    assert_eq!(e.vacuum_garbage(&mut || true).unwrap(), 3000);
+    assert_eq!(e.version_count().unwrap(), 0);
+}
+
+#[test]
+fn a_garbage_sweep_stopped_goes_on_the_next_time() {
+    let (_p, e) = engine();
+    let mut t = e.begin();
+    for i in 0..40_000 {
+        t.put(&grouped(1, i), b"row").unwrap();
+    }
+    t.commit().unwrap();
+    delete_all(&e, 1, 0..40_000);
+    let removed = e.vacuum_garbage(&mut || false).unwrap();
+    assert!(removed > 0 && removed < 80_000, "{removed}");
+    assert!(e.garbage_due(), "stopped: still due");
+    e.vacuum_garbage(&mut || true).unwrap();
+    assert_eq!(e.version_count().unwrap(), 0);
+    assert!(!e.garbage_due());
+}
+
 #[test]
 fn a_range_vacuum_takes_only_its_range() {
     // A queue: keys put, then deleted; their tombstones stay until a

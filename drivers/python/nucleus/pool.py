@@ -29,6 +29,9 @@ from collections import deque
 from . import Error, OperationalError, connect
 
 
+# The longest a condition is waited on at once (seconds).
+_LONGEST_WAIT = 3600.0
+
 class PoolTimeout(OperationalError):
     """No connection came free within the pool's ``timeout``."""
 
@@ -118,7 +121,10 @@ class Pool:
                     "53300")
             self._waiting += 1
             try:
-                self._freed.wait(left)
+                # A longer wait (``float("inf")``: none) wakes and waits
+                # again: a condition's timeout past the platform's
+                # ``time_t`` is an OverflowError.
+                self._freed.wait(min(left, _LONGEST_WAIT))
             finally:
                 self._waiting -= 1
 

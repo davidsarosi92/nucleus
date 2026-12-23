@@ -1812,6 +1812,37 @@ distributed implementation will provide (§F3).
   four times as long).  Reads resolve intents by their status meanwhile,
   at about the cost of versions; vacuuming during a load's next
   statements (an index build, `ANALYZE`) or queries slowed them more.
+  `Kv::garbage_due()` / `Kv::vacuum_garbage(go_on)`: **deleted rows swept
+  by their table.**  A commit's leaves lose what no snapshot sees, but a
+  deleted key's tombstone and the value under it stay until something
+  writes their leaf again — nothing does for a dropped, truncated or
+  emptied table, or for a queue's jobs taken from its front — so before,
+  they stayed (on disk, in memory for `:memory:`, under every scan of
+  them) until a whole vacuum.  The engine counts each commit's
+  tombstones by key group — a key's first five bytes, the SQL layer's
+  table prefix: a table's rows and its indexes' entries one group — and
+  by commit timestamp; a group is due once a thousand of them are past
+  the oldest snapshot, and a fifth of the entries its last sweep left
+  besides (PostgreSQL's `autovacuum_vacuum_threshold` and
+  `autovacuum_vacuum_scale_factor`, per table there too: a sweep reads
+  the group's every entry, so its cost stays a fraction of what it
+  removes).  A table dropped or emptied whole (`catalog::delete_range`
+  says so: `KvTxn::emptied(start, end)`) is due once that commit is past
+  the oldest snapshot however few its tombstones — its sweep reads only
+  what they left, and 4 000 dropped tables of 50 rows and an index left
+  121 versions each otherwise; a group's record goes with its sweep
+  unless a fifth of what it kept is past the floor.  A long snapshot
+  holding them, they wait — no sweep that would leave them runs.  The sweep is `vacuum_range`'s over the group,
+  `go_on` asked between chunks (a group stopped is swept from its start
+  the next time); a whole vacuum takes the counts it passed off.  The
+  maintenance thread sweeps the groups due every 10 s, paced while the
+  database is in use as a forced vacuum is; an `Exchange` (a platform
+  without threads, the browser's) after the messages it was fed.  A
+  queue of 1 000 jobs that saw 100 000 pass held 191 795 versions and
+  took 0.63–1.09 s; swept, at most ~3 000, in 0.34 s.  The counts are
+  the process's: tombstones a restart forgot wait for a vacuum.
+
+  > **Changed in 0.4.7.** The server and the embedded database remove the rows deleted from a table (and its dropped or truncated tables' rows) in the background, once a thousand and a fifth of the table's entries are; before, they stayed until a `VACUUM`.
 - `trait KvTxn`: `read_ts`, `get(&self)`, `scan(&self, start, end) ->
   KvIter` (ascending), `get_validated` / `scan_validated` (reads checked
   at commit at any isolation level, §5.2), `validate_range` (a range
@@ -6441,7 +6472,8 @@ t, u` — it then analyzes the tables named, or every table when none is
 named (`VACUUM (ANALYZE false)` does not); after a bulk load it is what
 PostgreSQL's documentation advises there too: until a vacuum (the
 server's runs when the database is idle) a load's spilled writes are
-read through their transaction's status.
+read through their transaction's status.  Deleted rows need none: the
+server sweeps a table's once enough were deleted (§6.1, `Kv::vacuum_garbage`).
 
 `ROTATE KEY data` (a superuser's; not in a transaction block, `25001`)
 gives the database a new data key with it running (§9, *A new data

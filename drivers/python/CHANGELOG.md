@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.1 — 2026-12-23 (preview)
+
+- Fixed: a pool's wait without a limit (`getconn(timeout=float("inf"))`,
+  or a `timeout` past the platform's `time_t`) raised `OverflowError`; it
+  now waits until a connection is given back.
+
 ## 0.3.0 — 2026-12-22 (preview)
 
 - `nucleus.Pool`, a pool of connections shared by threads: `execute`,

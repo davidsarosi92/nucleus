@@ -15,6 +15,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
   share it), each connection rolled back and `DISCARD ALL`ed when given
   back, as the Python driver's; and in the JavaScript (0.1.3) and Dart
   (0.1.2) drivers.
+- Fixed: deleted rows stayed — their tombstones and the values under
+  them, on disk (in memory for `:memory:`) and under every scan of their
+  range — until a `VACUUM`: a dropped, truncated or emptied table's, a
+  queue's taken jobs' (the task queues, the Django cache's culled rows,
+  the Celery broker's messages).  The engine counts each commit's deletes
+  by table; the maintenance thread (and, without threads, the session
+  after its messages) sweeps a table once a thousand and a fifth of its
+  entries were deleted, as PostgreSQL's autovacuum does.  A 1 000-job
+  queue after 100 000 jobs: 191 795 versions → ~3 000, 0.63–1.09 s →
+  0.34 s.
 - Releases wait for the Central Portal to validate each Maven bundle
   (`registries.py maven-upload`: its state PUBLISHING or PUBLISHED, else
   the release fails with the portal's errors); before, an upload the

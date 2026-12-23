@@ -425,6 +425,12 @@ impl Kv for Ranged {
     fn vacuum_wanted(&self) -> bool {
         self.inner.vacuum_wanted()
     }
+    fn garbage_due(&self) -> bool {
+        self.inner.garbage_due()
+    }
+    fn vacuum_garbage(&self, go_on: &mut dyn FnMut() -> bool) -> Result<u64> {
+        self.inner.vacuum_garbage(go_on)
+    }
     fn rekey(&self, key: nucleus_kv::PageCipher) -> Result<()> {
         self.inner.rekey(key)
     }
@@ -1016,6 +1022,10 @@ impl KvTxn for RangedTxn {
 
     fn fresh(&mut self, start: &[u8], end: &[u8]) {
         self.inner.fresh(start, end);
+    }
+
+    fn emptied(&mut self, start: &[u8], end: Option<&[u8]>) {
+        self.inner.emptied(start, end);
     }
 
     fn engine_of(&self, start: &[u8], end: &[u8]) -> Result<Option<String>> {

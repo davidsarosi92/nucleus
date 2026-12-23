@@ -924,6 +924,16 @@ impl Exchange {
             let rest = reader.buffer().len() + reader.get_ref().len();
             self.input = input[input.len() - rest..].to_vec();
         }
+        // No maintenance thread here: the tables where enough rows were
+        // deleted are swept after the messages (`Kv::vacuum_garbage`, as
+        // the thread does) — about one entry read for each deleted, once
+        // past a thousand of them and a fifth of what is left.
+        if self.kv.running() == 0
+            && self.kv.garbage_due()
+            && let Err(e) = self.kv.vacuum_garbage(&mut || true)
+        {
+            nucleus_platform::log!("nucleus: vacuum of deleted rows: {e}");
+        }
         out
     }
 

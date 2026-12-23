@@ -24758,3 +24758,44 @@ fails part-way left recoverable.
   PUBLISHING, else the portal's errors fail the release.  The Django
   cache's table stays the migration's (the owner: our way — the deploy
   makes the schema, not a request).
+- **2026-12-23** — **Bug hunt 1: deleted rows were never swept but by
+  `VACUUM`.**  A soak (a table made, filled, used and dropped, round
+  after round; `:memory:` and a vector index, a text index, none) grew
+  without end: with an HNSW index ~30 MB a round, ~7 MB without.  Split
+  apart: the vector index's share was the object cache (a quarter of the
+  machine's memory, a bound — with 1 MiB it levels off at ~120 MB); the
+  rest, the dropped tables' versions: 40 000 a round of 20 000 rows (each
+  row's value and tombstone), 239 677 after six rounds, kept for good —
+  a commit's leaves lose what no snapshot sees (§4.4's compaction
+  filter), but nothing writes a dropped table's leaves again, nor a
+  queue's front (100 000 jobs through a queue of 1 000: 191 795
+  versions), and the maintenance thread vacuumed only for committed
+  intents (`vacuum_wanted`).  Every deleting feature was hit: task
+  queues, the Django cache's culling, the Celery broker, streams,
+  `TRUNCATE`, `DROP`.  Fixed by PostgreSQL's autovacuum rule, from its
+  documentation: the engine counts each commit's tombstones by key
+  group (the first five bytes: the SQL layer's table prefix) and commit
+  timestamp; a group is due at 1 000 past the oldest snapshot plus a
+  fifth of what its last sweep left, swept by `vacuum_range`'s sweep in
+  chunks (`Engine::vacuum_garbage`); the maintenance thread every 10 s,
+  paced while in use; an `Exchange` (no threads) after its messages.
+  The first version zeroed a group's count after a sweep a long
+  snapshot had held — its test caught it (the garbage would have waited
+  for a thousand more); counting by commit timestamp keeps what a sweep
+  could not take, and a group held so is not due (no sweep that would
+  leave it).  A soak of the release server (DDL churn: 16 000 tables of
+  50 rows and an index made and dropped) then showed small tables never
+  reach a thousand: 121 versions each left — so a transaction says what
+  it deleted whole (`KvTxn::emptied`, from `catalog::delete_range`), and
+  such a group is swept at once (a test made to fail without it: the
+  tables all made before any is dropped, so no later write prunes their
+  leaves).  Its 3 versions a table left after that are the audit log's
+  records (`00 12`), documented as never pruned — a retention for them
+  is the owner's call.  The sweep's own records went the same way (one
+  per table ever deleted from): a small group's goes with its sweep.
+  Other soaks of that server, flat: 20 000 distinct statement texts,
+  20 000 parameterized ones, 1 500 connections opened and closed,
+  12 000 savepoint transactions, abandoned streams.  Queue: ~3 000
+  versions at most, 0.63–1.09 s → 0.34 s; dropped tables: flat at 74 MB.  Left open: a cluster node's store is
+  never vacuumed at all (gh #61) — its reads come at remote
+  timestamps a local watermark does not know, so not switched on blind.
