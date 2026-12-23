@@ -991,7 +991,14 @@ type LiveKey = (u64, u64);
 
 fn lives() -> &'static Mutex<HashMap<LiveKey, Arc<Mutex<Live>>>> {
     static L: OnceLock<Mutex<HashMap<LiveKey, Arc<Mutex<Live>>>>> = OnceLock::new();
-    L.get_or_init(Default::default)
+    L.get_or_init(|| {
+        // A closed database's sequences let go (their reservations'
+        // unused values are skipped, as after a restart).
+        nucleus_kv::on_close(|instance| {
+            lock(lives()).retain(|(i, _), _| *i != instance);
+        });
+        Mutex::default()
+    })
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

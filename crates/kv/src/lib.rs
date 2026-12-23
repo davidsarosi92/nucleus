@@ -1502,14 +1502,55 @@ pub struct Database {
     /// [`Kv::instance`]: one per open and branch (its clones share it).
     instance: u64,
     /// The instances of the branches' handles, by branch id: the same
-    /// branch is the same instance, whoever opens it.
-    instances: Arc<std::sync::Mutex<std::collections::BTreeMap<u32, u64>>>,
+    /// branch is the same instance, whoever opens it.  Dropped with the
+    /// last handle, it lets go what layers above keep for each
+    /// ([`on_close`]).
+    instances: Arc<Instances>,
     /// Its metrics' collector, read while a handle is open (PLAN.md
     /// §M14.18).
     _metrics: Arc<nucleus_platform::metrics::Collector>,
 }
 
 static OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// A database's instances, its main one's and its branches'.
+struct Instances(std::sync::Mutex<std::collections::BTreeMap<u32, u64>>);
+
+impl Drop for Instances {
+    fn drop(&mut self) {
+        let closed: Vec<u64> = self
+            .0
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .copied()
+            .collect();
+        let hooks = CLOSE_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for instance in closed {
+            for forget in &hooks {
+                forget(instance);
+            }
+        }
+    }
+}
+
+static CLOSE_HOOKS: std::sync::Mutex<Vec<fn(u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// `forget` is called with each [`Kv::instance`] of a database when it
+/// closes — its last handle (its clones', its branches') dropped: what a
+/// layer above keeps in memory for one open database, by its instance (an
+/// HNSW index's graph, a sequence's reservation), let go then, not kept
+/// for the process's life.  Registered once however often this is called
+/// with it; `forget` must not drop a database's handle itself.
+pub fn on_close(forget: fn(u64)) {
+    let mut hooks = CLOSE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    if !hooks.iter().any(|f| std::ptr::fn_addr_eq(*f, forget)) {
+        hooks.push(forget);
+    }
+}
 
 /// Adds the storage and transaction layers' instruments to the process's
 /// metrics registry (PLAN.md §M14.18); opening a database does too.
@@ -1729,9 +1770,9 @@ impl Database {
             scratch_made: Arc::new(AtomicU64::new(0)),
             page_key,
             instance,
-            instances: Arc::new(std::sync::Mutex::new(
+            instances: Arc::new(Instances(std::sync::Mutex::new(
                 [(nucleus_storage::MAIN, instance)].into(),
-            )),
+            ))),
             _metrics: metrics,
         })
     }
@@ -1763,6 +1804,7 @@ impl Database {
         let id = engine.branch_info().id;
         let instance = *self
             .instances
+            .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(id)

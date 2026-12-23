@@ -1052,12 +1052,32 @@ struct Id {
     part: Vec<u8>,
 }
 
-fn state(id: &Id) -> Arc<State> {
+fn states() -> &'static Mutex<HashMap<Id, Arc<State>>> {
     static STATES: OnceLock<Mutex<HashMap<Id, Arc<State>>>> = OnceLock::new();
-    let mut states = STATES
-        .get_or_init(Default::default)
+    STATES.get_or_init(|| {
+        nucleus_kv::on_close(forget_instance);
+        Mutex::default()
+    })
+}
+
+/// A closed database's graphs and waiting counts, let go
+/// ([`nucleus_kv::on_close`]): kept, every database opened and closed in
+/// a process held its indexes' rows (1.7 MB for 3 000 rows of 64
+/// dimensions).
+fn forget_instance(instance: u64) {
+    states()
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|id, _| id.instance != instance);
+    pending()
+        .by
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|id, _| id.instance != instance);
+}
+
+fn state(id: &Id) -> Arc<State> {
+    let mut states = states().lock().unwrap_or_else(|e| e.into_inner());
     match states.get(id) {
         Some(s) => s.clone(),
         None => states.entry(id.clone()).or_default().clone(),
@@ -1081,9 +1101,12 @@ struct Pending {
 
 fn pending() -> &'static Pending {
     static P: OnceLock<Pending> = OnceLock::new();
-    P.get_or_init(|| Pending {
-        any: AtomicBool::new(false),
-        by: Mutex::new(HashMap::new()),
+    P.get_or_init(|| {
+        nucleus_kv::on_close(forget_instance);
+        Pending {
+            any: AtomicBool::new(false),
+            by: Mutex::new(HashMap::new()),
+        }
     })
 }
 

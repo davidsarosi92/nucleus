@@ -41,6 +41,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
   down (`--login-timeout <seconds>`, `Config::login_timeout`; 0: none),
   on the nucleus, PostgreSQL and MongoDB front ends, as PostgreSQL's
   `authentication_timeout`.
+- Fixed: a database opened in a process after another closed could see
+  the closed one's statement statistics (`nc_catalog.statements`, with
+  their text) — they were kept by the database's address, which the next
+  one often reuses (198 of 200 in a loop).  They, HNSW indexes' state,
+  sequences' reservations and the embedding worker's state are now let
+  go when a database closes (`nucleus_kv::on_close`), not kept for the
+  process's life.
 - Releases wait for the Central Portal to validate each Maven bundle
   (`registries.py maven-upload`: its state PUBLISHING or PUBLISHED, else
   the release fails with the portal's errors); before, an upload the

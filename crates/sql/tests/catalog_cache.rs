@@ -261,6 +261,23 @@ fn texts_parsed_again_are_parsed_alike() {
 }
 
 /// A statement's runs are counted under its normalized text, kept or not.
+/// A database's statement statistics are its own: one opened after
+/// another closed — often at the same address, which they were kept by
+/// before (198 of 200 saw the others') — sees none of the other's text
+/// (PLAN.md bug hunt 5).
+#[test]
+fn a_closed_databases_statements_are_not_anothers() {
+    for i in 0..50 {
+        let mut s = Session::new(db());
+        s.execute(&format!("SELECT {i} AS marker_{i}")).unwrap();
+        let seen = rows(
+            &mut s,
+            "SELECT query FROM nc_catalog.statements WHERE query LIKE '%marker%'",
+        );
+        assert_eq!(seen.len(), 1, "database {i}: {seen:?}");
+    }
+}
+
 #[test]
 fn statistics_count_a_kept_text() {
     let kv = db();

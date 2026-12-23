@@ -643,7 +643,18 @@ impl Default for Driver {
 
 fn drivers() -> &'static (Mutex<HashMap<u64, Driver>>, Condvar) {
     static D: OnceLock<(Mutex<HashMap<u64, Driver>>, Condvar)> = OnceLock::new();
-    D.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+    D.get_or_init(|| {
+        // A closed database's driver let go (every database that ran a
+        // statement has one).
+        nucleus_kv::on_close(|instance| {
+            drivers()
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&instance);
+        });
+        (Mutex::new(HashMap::new()), Condvar::new())
+    })
 }
 
 fn with_driver<R>(instance: u64, f: impl FnOnce(&mut Driver) -> R) -> R {

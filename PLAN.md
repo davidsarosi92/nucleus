@@ -24850,6 +24850,26 @@ fails part-way left recoverable.
   logged-in session idle past it kept.  Tests: silent, a byte every
   100 ms and logged-in idle on ncp (`crates/client/tests/login_deadline.rs`),
   pg and mongo (their `tests/wire.rs`; a `hello` every 400 ms kept).
+- **2026-12-23** — **Bug hunt 5: what a closed database leaves in the
+  process.**  The statics keyed by a database (`Kv::instance`, or its
+  address): HNSW indexes' states and waiting counts, sequences' live
+  reservations, the embedding worker's drivers (one for every database
+  that ran a statement), statement statistics — none let go when a
+  database closed.  A probe opening and closing 120 in-memory databases
+  with a 3 000-row HNSW index: RSS 108 → 319 MB, flat without the index —
+  but with the index cache at 16 MB, old and new alike (~170–180 MB): the
+  growth was the cache (by content, bounded at a quarter of memory), the
+  states small.  The statistics were worse than a leak: kept by the
+  database's `Arc` address, a database opened after another closed —
+  often at the same address — saw its statements' text (198 of 200).
+  Fixed: `nucleus_kv::on_close(fn(u64))` — the database's instances
+  table, shared by its clones and branches, calls the hooks with each
+  instance when the last handle drops — and the four stores forget by
+  it; the statistics keyed by instance (0, a store that does not tell
+  databases apart: its address still).  Tests: `crates/kv/tests/close.rs`
+  (not before the last handle, branches included, a hook registered
+  once), `catalog_cache.rs` (50 databases in turn, each sees its own
+  statement only; fails on the old code).
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

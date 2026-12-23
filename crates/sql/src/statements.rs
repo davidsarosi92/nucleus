@@ -81,10 +81,26 @@ pub struct Run<'a> {
 
 type Table = HashMap<(String, String), Stat>;
 
-static STATS: Mutex<BTreeMap<usize, Table>> = Mutex::new(BTreeMap::new());
+static STATS: Mutex<BTreeMap<u64, Table>> = Mutex::new(BTreeMap::new());
 
-fn database(kv: &Arc<dyn Kv>) -> usize {
-    Arc::as_ptr(kv) as *const () as usize
+/// A database's table: by its [`Kv::instance`], let go when it closes
+/// ([`nucleus_kv::on_close`]) — by its address before, kept for the
+/// process's life and found again by a database opened later at the same
+/// address; one not told apart (instance 0) by its address still.
+fn database(kv: &Arc<dyn Kv>) -> u64 {
+    static FORGET: std::sync::Once = std::sync::Once::new();
+    FORGET.call_once(|| {
+        nucleus_kv::on_close(|instance| {
+            STATS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&instance);
+        });
+    });
+    match kv.instance() {
+        0 => Arc::as_ptr(kv) as *const () as usize as u64,
+        i => i,
+    }
 }
 
 /// `text` as a log may keep it: a statement that names a secret or a

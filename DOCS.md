@@ -7096,8 +7096,11 @@ its calls to embedding models (calls, texts sent, cache hits, tokens,
 errors, time: §8.27), the last call.  An administrator sees every role's, anyone else their
 own; `nc_statements_reset()` forgets every role's (an administrator) or
 the caller's own.  They live in the process, by database (a restart
-starts over), at most 5000 statements (the least called makes room);
-statements of the database's own probe sessions are not counted.
+starts over; closed, its statistics go), at most 5000 statements (the
+least called makes room); statements of the database's own probe
+sessions are not counted.
+
+> **Changed in 0.4.7.** A database's statement statistics go when it closes; before, a database opened later in the process could see a closed one's statements (they were kept by the database's address).
 
 **The linter: `ANALYZE QUERY <statement>`** (a query, `UPDATE` or
 `DELETE`; `ANALYZE query` alone still analyzes a table named `query`)
@@ -9726,7 +9729,14 @@ is the main database's (passwords, throttling, the audit of refusals);
 the role then must exist in the branch, whose privileges apply — a
 branch made before a role is the main one's has no such role.  Each
 branch has its own `Kv::instance`, so the state kept in memory per
-database (HNSW upkeep) is never mixed.  `nucleus branch <dir> create |
+database (HNSW upkeep) is never mixed.  When a database closes — its
+last handle dropped, its clones' and branches' too — the hooks
+`nucleus_kv::on_close` registered are called with each of its instances,
+and what the layers above keep by it goes: HNSW indexes' graphs and
+upkeep counts, sequences' and identities' reservations in memory,
+statement statistics, the embedding worker's state; before, each stayed
+for the process's life (an embedded app opening and closing databases
+kept them all).  `nucleus branch <dir> create |
 list | drop | reset` does the same on a local directory (not one a server
 has open; `--at <time>` needs `--history <duration>`, the server's,
 since the retention is not stored with the database — a longer one
