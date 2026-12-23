@@ -141,6 +141,76 @@ fn competing_workers_do_every_task_exactly_once() {
     check(&kv, &s);
 }
 
+/// Many takers on a queue's last few tasks: a `TAKE` that loses every try
+/// to the others finds none free (an empty result, as `SKIP LOCKED`), not
+/// a `40001` each consumer would have to retry; every task still done
+/// exactly once.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn a_take_outrun_by_other_takers_finds_none_not_an_error() {
+    const TASKS: i64 = 2000;
+    const WORKERS: usize = 32;
+    let kv = open(5);
+    let mut s = Session::new(Arc::clone(&kv));
+    s.execute("CREATE QUEUE jobs (n INT NOT NULL); CREATE TABLE done (n INT PRIMARY KEY)")
+        .unwrap();
+    s.execute(&format!(
+        "INSERT INTO jobs (n) SELECT g FROM generate_series(1, {TASKS}) g"
+    ))
+    .unwrap();
+    let workers: Vec<_> = (0..WORKERS)
+        .map(|_| {
+            let kv = Arc::clone(&kv);
+            std::thread::spawn(move || {
+                let mut s = Session::new(kv);
+                let (mut idle, mut errors) = (0, Vec::new());
+                while idle < 20 {
+                    let got = match s.execute("TAKE id, n FROM jobs LIMIT 10") {
+                        Ok(mut out) => match out.pop() {
+                            Some(Output::Rows { rows, .. }) => rows,
+                            o => panic!("{o:?}"),
+                        },
+                        Err(e) => {
+                            errors.push(e.code.to_string());
+                            continue;
+                        }
+                    };
+                    if got.is_empty() {
+                        idle += 1;
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    idle = 0;
+                    for t in got {
+                        let (Value::Int(id), Value::Int(attempt), Value::Int(n)) =
+                            (&t[0], &t[1], &t[2])
+                        else {
+                            panic!("{t:?}")
+                        };
+                        s.execute("BEGIN").unwrap();
+                        s.execute(&format!("INSERT INTO done VALUES ({n})"))
+                            .unwrap();
+                        s.execute(&format!("FINISH TASK {id} OF jobs ATTEMPT {attempt}"))
+                            .unwrap();
+                        s.execute("COMMIT").unwrap();
+                    }
+                }
+                errors
+            })
+        })
+        .collect();
+    let errors: Vec<String> = workers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    assert!(errors.is_empty(), "TAKE failed: {errors:?}");
+    assert_eq!(
+        ints(&mut s, "SELECT count(*), sum(n) FROM done"),
+        vec![vec![TASKS, TASKS * (TASKS + 1) / 2]]
+    );
+    assert_eq!(ints(&mut s, "SELECT count(*) FROM jobs"), vec![vec![0]]);
+}
+
 /// A worker whose lease ran out while it worked, the task taken again by
 /// another: its finish in a transaction begun before that fails with a
 /// conflict (the task changed after its snapshot), one begun after fails

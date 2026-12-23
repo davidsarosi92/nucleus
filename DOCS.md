@@ -10791,7 +10791,13 @@ SELECT task_id, attempts, error, kind FROM jobs_dead;
   again after a conflict (another taker took the same task) it chooses
   at random among four times as many as it takes, twice as many after
   each further conflict, so competing takers part — under contention
-  the order within a priority is roughly first in, first out.
+  the order within a priority is roughly first in, first out.  A `TAKE`
+  on its own that loses all its tries (ten) to other takers returns no
+  task, as a `SKIP LOCKED` read finds none: every task it reached was
+  taken meanwhile, and its consumer polls again as after any empty take
+  (32 takers on 2 000 tasks met a `40001` three runs in four before).
+
+  > **Changed in 0.4.7.** A `TAKE` outside a transaction block that loses every try to other takers returns no task; before, it failed with `40001`.
 - **Finishing:** `FINISH TASK id OF q ATTEMPT n` deletes the task, in the
   transaction of the work, if attempt `n` holds it; otherwise `55000`
   (finished, cancelled or a dead letter; failed; or taken again by a

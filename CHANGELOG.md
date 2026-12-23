@@ -30,6 +30,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   statement; one the server ended is now seen before it is lent, with
   no round trip (`Client::hung_up` in Rust: a peek), and the pool topped
   back up to `min_size` (JavaScript's and Dart's too).
+- Fixed: a `TAKE` outside a transaction block that lost all its ten
+  tries to other takers failed with `40001` — the Celery transport (and
+  any consumer that does not retry) saw an error; it now returns no task,
+  as a `SKIP LOCKED` read finds none.  Found by a stress of 16 consumers
+  on one queue (every task still done exactly once, none lost).
 - Releases wait for the Central Portal to validate each Maven bundle
   (`registries.py maven-upload`: its state PUBLISHING or PUBLISHED, else
   the release fails with the portal's errors); before, an upload the

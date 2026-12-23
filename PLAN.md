@@ -24815,9 +24815,21 @@ fails part-way left recoverable.
   past 2³¹−1 ms fired at once (a spin), and JavaScript and Dart counted
   on the wall clock.  The deleted rows' sweep under `kill -9`
   (`scratchpad/fz/crashq.py`): a queue on the release server, jobs put
-  and taken at full speed, killed at random every 2–25 s — no job taken
-  back, by its key or through an index, none put missing; its data file
-  1 MB after millions of jobs.
+  and taken at full speed, killed at random every 2–25 s — 60 kills,
+  51.5 million jobs: no job taken back, by its key or through an index,
+  none put missing; its data file 1 MB.
+- **2026-12-23** — **Bug hunt 3: a queue under many consumers.**  A
+  stress of the task queue on the release server
+  (`scratchpad/fz/qstress.py`: producers inserting, consumers taking 1,
+  5 or 20 at a time, working, finishing in one transaction, 5% failing
+  into a retry): 20 000 and 6 000 tasks each done exactly once, none
+  lost, the retries as many as the failures — but with 16 consumers on
+  the queue's last few tasks an autocommit `TAKE` failed `40001` twice
+  (its ten tries, ~2 ms of backoff, all lost to other takers), which the
+  Celery transport passes up as an error.  A take that loses so finds no
+  task free: it returns none now, as a `SKIP LOCKED` read would (the
+  consumer polls again); in a block the conflict still surfaces.  Test:
+  32 takers on 2 000 tasks (fails three runs in four on the old code).
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

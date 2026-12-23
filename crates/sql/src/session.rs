@@ -2348,6 +2348,26 @@ impl Session {
                     attempt += 1;
                     self.kv.back_off(attempt);
                 }
+                // A `TAKE` that lost every try to other takers: no task is
+                // free for it now — every one it reached was taken
+                // meanwhile — so none, as a `SKIP LOCKED` read finds none,
+                // rather than an error each consumer must retry (16 takers
+                // on a queue's last few tasks met it every few thousand).
+                Err(e)
+                    if e.code == "40001"
+                        && !sink.started
+                        && matches!(stmt, Statement::Take { .. }) =>
+                {
+                    let Statement::Take { queue, columns, .. } = stmt else {
+                        unreachable!("matched above")
+                    };
+                    let txn = self.kv.begin(nucleus_kv::TxnOptions::read_only())?;
+                    let columns = crate::queue::take_columns(&*txn, queue, columns)?;
+                    return Ok(Output::Rows {
+                        columns,
+                        rows: Vec::new(),
+                    });
+                }
                 r => {
                     if let Some(record) = apart
                         && !matches!(&r, Err(e) if e.code == "40001")
