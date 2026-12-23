@@ -649,7 +649,7 @@ jobs:
               continue
             fi
             # Kept back until a later month's releases (Maven Central's
-            # seven a month): scripts/registries.py HELD.
+            # seven a month): scripts/registries.py HELD, HELD_REGISTRIES.
             if python3 scripts/registries.py held maven "$name" "$version"; then
               continue
             fi

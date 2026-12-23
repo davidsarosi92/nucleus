@@ -65,15 +65,15 @@ import compat  # noqa: E402
 GROUP = "org.nucleusdb"
 
 # Versions kept back from their registry until a day (UTC), though the
-# tree has them: Maven Central takes seven releases of a namespace a
-# month, and December 2026's were used up but one — the Java driver's
-# 0.2.2 (a fix) took it; the Android library and the Hibernate dialect,
-# which follow it, wait for January's (the first release from then on
-# publishes them).
-HELD = {
-    ("maven", f"{GROUP}:nucleus-android", "0.2.2"): "2027-01-01",
-    ("maven", f"{GROUP}:nucleus-hibernate", "0.1.2"): "2027-01-01",
-}
+# tree has them (the first release from then on publishes the tree's).
+HELD = {}
+# Whole registries kept back so.  Maven Central takes about seven
+# releases of an organization a month: December 2026 went over it (the
+# Java driver's 0.2.x, the Android library, the Hibernate dialect, the
+# Spring Boot starter), and its grace period ends on 2027-01-21 — every
+# Maven artifact waits for that day, and the newest of each then goes
+# out, one release apiece (the owner's call, 2026-12-23).
+HELD_REGISTRIES = {"maven": "2027-01-21"}
 
 
 def held(registry, name, version, today=None):
@@ -81,7 +81,7 @@ def held(registry, name, version, today=None):
     not come; else None."""
     import datetime
 
-    until = HELD.get((registry, name, version))
+    until = HELD.get((registry, name, version)) or HELD_REGISTRIES.get(registry)
     today = today or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     return until if until is not None and today < until else None
 # The crates published (MIT: the client and what it needs), in order:
@@ -422,7 +422,7 @@ def main(a):
         until = held(*a[1:])
         if until is None:
             sys.exit(1)
-        print(f"{a[2]} {a[3]}: held back until {until} (scripts/registries.py HELD)")
+        print(f"{a[2]} {a[3]}: held back until {until} (scripts/registries.py HELD, HELD_REGISTRIES)")
         sys.exit(0)
     elif a[:1] == ["wheels"] and len(a) == 3:
         wheels(a[1], a[2])

@@ -24714,6 +24714,10 @@ fails part-way left recoverable.
   seven releases a month: the Java driver's fix takes December's last;
   Android 0.2.2 and Hibernate 0.1.2 (its tests' Jackson raised, the OSV
   exception gone) are held until January (`registries.py` `HELD`).
+  *2026-12-23*: Maven Central said the organization was over its
+  monthly release count, grace period to 2027-01-21: the owner holds
+  every Maven artifact until that day (`HELD_REGISTRIES`), then the
+  newest of each, one release apiece.
 - **2026-12-22** — **0.4.6: gh #59 and #60 fixed** (the owner: "menjen
   a 60 és 59 is a 0.4.6-ba").  *#59*: `col = ANY ($1)` of an array was
   planned as a scan where `col IN (…)` reads a key range a value (gh

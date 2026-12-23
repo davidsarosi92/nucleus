@@ -10,6 +10,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Releases: every Maven Central artifact (the Java driver, the Android
+  library, the Hibernate dialect, the Spring Boot starter) is held until
+  2027-01-21, when Maven Central's grace period for December's releases
+  ends; the first release from then on publishes the newest of each
+  (`scripts/registries.py` `HELD_REGISTRIES`).
+
 ## 0.4.7 — 2026-12-23 (preview)
 
 - A pool in the Rust driver: `nucleus_client::Pool` (`execute`, `rows`,
