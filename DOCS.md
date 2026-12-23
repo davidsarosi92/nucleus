@@ -12955,12 +12955,23 @@ process's own records apart take turns (no retry among them), a
 process's DDL statements on their own go one at a time (two at once
 never both commit: each writes the head; the turn is waited for 30 s at
 most, and let go before an index is built online), and a DDL statement
-is tried 40 times against conflicts (a data statement 10; DDL from
-other processes still conflicts) — twenty sessions declaring one queue
+is tried 40 times against conflicts (a data statement 10) — twenty sessions declaring one queue
 at once, each a Celery worker's connection, failed `40001` one in three
 before, none now; forty making tables of their own, none of 800.
 
 > **Changed in 0.4.7.** `CREATE … IF NOT EXISTS` of what is there no longer conflicts with DDL at once (it failed `40001` under 16 sessions or so); a server's DDL statements run one at a time and retry conflicts 40 times, so many sessions creating tables at once no longer fail.
+
+A cluster's servers take turns too (`Kv::schema_turn`): every commit
+that writes the catalog writes its epoch (§6.7's catalog cache on the
+cluster), so two at once never both commit, whichever servers they came
+through.  The line of those who wait is one value (`02 00 ddl`), changed
+by compare-and-set outside any transaction, first come first served, as
+the process's own line is.  It is a courtesy, not a lock: a turn held
+for 5 s (its server died, or it builds a large index) is passed over,
+one waited for 30 s is done without, and what then meets conflicts and
+is tried again.
+
+> **Changed in 0.4.8.** DDL statements sent through several of a cluster's servers at once take turns, in the order they came, instead of conflicting until one of them gives up.
 
 Each record's hash is SHA-256 over its fields and the previous record's hash;
 a record of version 2 (eight `ff` bytes, then its fields' length) hashes

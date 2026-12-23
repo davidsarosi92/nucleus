@@ -24986,3 +24986,22 @@ fails part-way left recoverable.
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.
+- **2026-12-23** — **gh #62: DDL turns across a cluster's servers.**  The
+  issue proposed table ids reserved apart and the audit chain linked
+  after the commit.  Neither would do: on a cluster every commit that
+  writes the catalog reads and writes its epoch (`02 00 cat`), so two
+  DDL statements at once never both commit, whatever else they share.
+  So turns, as within a process, but fair: a line of tickets in one
+  value (`02 00 ddl`) changed by compare-and-set outside transactions (a
+  ticket lock's idea), and the same line for a process's own turns, whose
+  `try_lock` each millisecond let the session that had just finished win
+  again.  Three server processes on one machine, tables made by 6 × 10 /
+  24 × 10 / 48 × 8 sessions: the slowest statement 1102 / 4632 / 4521 ms
+  → 105 / 426 / 950 ms, all told 1.40 / 5.07 / 5.05 s → 0.97 / 3.57 /
+  6.06 s, the median 44 / 11 / 12 → 85 / 331 / 705 ms (each waits its
+  turn now, where a few sessions ran ahead of the rest); one session
+  alone 7 ms a table (5 before the line was a fair one).  None failed
+  before or after here: what is mended is the starvation that made
+  forty tries run out on a slower machine.
+  `cluster_sql.rs`: a turn goes from server to server in order, one never
+  given back is passed over.

@@ -400,6 +400,16 @@ pub trait Kv: Send + Sync {
         0
     }
 
+    /// A turn for a schema change among the processes that write this
+    /// store (a cluster's servers), held until dropped: two schema changes
+    /// at once never both commit, so they had better not run at once.  A
+    /// courtesy, not a lock — waited for a bounded time, and what runs
+    /// without it is still right (it conflicts, and is tried again).  By
+    /// default none: a store one process writes needs none.
+    fn schema_turn(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
     /// Scratch space for work too large for memory — a sort's runs, a hash
     /// join's partitions: a file of this process's alone, gone when
     /// dropped (and when the database next opens, after a crash).  The

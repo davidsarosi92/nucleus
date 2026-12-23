@@ -2275,9 +2275,11 @@ impl Session {
         loop {
             // DDL one at a time in this process (`audit::ddl_turn`), till
             // this try ends: two at once never both commit.
+            // Among a cluster's servers too (`Kv::schema_turn`, gh #62).
             let turn = ddl
                 .then(|| crate::audit::ddl_turn(self.kv.instance()))
-                .flatten();
+                .flatten()
+                .map(|t| (self.kv.schema_turn(), t));
             let mut txn = self.kv.begin(opts)?;
             let now = crate::datetime::from_system(self.kv.wall_clock());
             let who = crate::access::current();
@@ -2373,6 +2375,8 @@ impl Session {
                         && !sink.started =>
                 {
                     attempt += 1;
+                    // (Not held through the wait: others' DDL goes on.)
+                    drop(turn);
                     self.kv.back_off(attempt);
                 }
                 // A `TAKE` that lost every try to other takers: no task is

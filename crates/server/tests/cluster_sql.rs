@@ -1068,3 +1068,91 @@ fn an_inserts_keys_are_looked_at_together() {
     drop(nodes);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// DDL through every server at once, each session making tables of its
+/// own (gh #62): every one commits, none lost to the others' retries.
+#[test]
+fn ddl_through_every_server_at_once() {
+    let root = temp("ddl");
+    let (_nodes, ports) = servers(&root, "hlc");
+    let sessions: usize = std::env::var("NUCLEUS_CSQL_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    const EACH: usize = 5;
+    let started = Instant::now();
+    let barrier = Arc::new(std::sync::Barrier::new(sessions));
+    let made: Vec<_> = (0..sessions)
+        .map(|s| {
+            let (port, barrier) = (ports[s % 3], Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut c = client(port);
+                barrier.wait();
+                let mut failed = Vec::new();
+                let mut slowest = Duration::ZERO;
+                for i in 0..EACH {
+                    let t = Instant::now();
+                    if let Err(e) = c.execute(
+                        &format!("CREATE TABLE own_{s}_{i} (id INT PRIMARY KEY)"),
+                        &[],
+                    ) {
+                        failed.push(e.to_string());
+                    }
+                    slowest = slowest.max(t.elapsed());
+                }
+                (failed, slowest)
+            })
+        })
+        .collect();
+    let made: Vec<(Vec<String>, Duration)> = made.into_iter().map(|t| t.join().unwrap()).collect();
+    let failed: Vec<&String> = made.iter().flat_map(|m| &m.0).collect();
+    eprintln!(
+        "{} of {} failed in {:?}, the slowest {:?}",
+        failed.len(),
+        sessions * EACH,
+        started.elapsed(),
+        made.iter().map(|m| m.1).max().unwrap()
+    );
+    assert!(failed.is_empty(), "{failed:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The cluster's turn at a schema change (gh #62) goes from server to
+/// server in the order asked, and one never given back is passed over.
+#[test]
+fn a_schema_turn_goes_from_server_to_server() {
+    let root = temp("turn");
+    let (nodes, _ports) = servers(&root, "hlc");
+    let kv = |i: usize| ClusterKv::new(Arc::clone(&nodes[i])).unwrap();
+    let held = kv(0).schema_turn().expect("a turn");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut waiting = Vec::new();
+    for i in [1, 2] {
+        let (kv, tx) = (kv(i), tx.clone());
+        waiting.push(std::thread::spawn(move || {
+            let turn = kv.schema_turn().expect("a turn");
+            tx.send(i).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            drop(turn);
+        }));
+        // (In line before the next asks.)
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "a turn given while another holds it"
+    );
+    drop(held);
+    assert_eq!((rx.recv().unwrap(), rx.recv().unwrap()), (1, 2));
+    waiting.into_iter().for_each(|t| t.join().unwrap());
+    // A holder that died: its turn never given back.
+    std::mem::forget(kv(0).schema_turn().expect("a turn"));
+    let started = Instant::now();
+    assert!(kv(1).schema_turn().is_some());
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(4)..Duration::from_secs(20)).contains(&waited),
+        "{waited:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

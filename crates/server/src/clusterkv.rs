@@ -45,6 +45,23 @@ const PREFIX: u8 = 0x01;
 /// (outside the SQL layer's keys, under `02`).
 pub const EPOCH: &[u8] = &[0x02, 0x00, b'c', b'a', b't'];
 
+/// The turn at a schema change among the cluster's servers
+/// ([`ClusterKv::schema_turn`]): those who wait for it, a [`TICKET`] each,
+/// first come first served, the first holding it; or nothing.  A plain
+/// key, outside the transactions' keys.
+const SCHEMA_TURN: &[u8] = &[0x02, 0x00, b'd', b'd', b'l'];
+
+/// A ticket's bytes in [`SCHEMA_TURN`]: its node's id, then random.
+const TICKET: usize = 24;
+
+/// A schema change's turn held this long by one holder is taken from it:
+/// it died, or runs long (an index over a large table) — then the two
+/// run at once, as without turns.
+const SCHEMA_TURN_HELD: Duration = Duration::from_secs(5);
+
+/// The longest a schema change waits for its turn; it then runs without.
+const SCHEMA_TURN_WAIT: Duration = Duration::from_secs(30);
+
 /// Snapshots whose epoch is remembered, for caches filled there.
 const FILLS: usize = 64;
 
@@ -398,6 +415,60 @@ impl ClusterKv {
     }
 }
 
+/// The cluster's turn at a schema change, given back when dropped (held,
+/// or still waited for).
+struct SchemaTurn {
+    node: Arc<KvNode>,
+    ticket: Vec<u8>,
+}
+
+impl SchemaTurn {
+    /// The line as it is (`None`: not known — the range not reached).
+    fn line(&self) -> Option<Vec<u8>> {
+        let key = SCHEMA_TURN.to_vec();
+        match self.node.call(&WireOp::Get { key }, 0) {
+            Reply::Done(line) => Some(line.unwrap_or_default()),
+            _ => None,
+        }
+    }
+
+    /// The line `from` made `to`, unless it changed meanwhile (or no
+    /// answer came: looked at again either way).
+    fn set(&self, from: &[u8], to: &[u8]) {
+        let held = |l: &[u8]| (!l.is_empty()).then(|| l.to_vec());
+        let op = WireOp::Cas {
+            key: SCHEMA_TURN.to_vec(),
+            from: held(from),
+            to: held(to),
+        };
+        let _ = self.node.call(&op, 0);
+    }
+}
+
+/// `line` without `ticket`.
+fn without(line: &[u8], ticket: &[u8]) -> Vec<u8> {
+    line.chunks(TICKET)
+        .filter(|t| *t != ticket)
+        .flatten()
+        .copied()
+        .collect()
+}
+
+impl Drop for SchemaTurn {
+    fn drop(&mut self) {
+        // (Not reached in a few tries: left — a ticket no one takes out is
+        // passed over after [`SCHEMA_TURN_HELD`].)
+        for _ in 0..8 {
+            let Some(line) = self.line() else { return };
+            let left = without(&line, &self.ticket);
+            if left == line {
+                return;
+            }
+            self.set(&line, &left);
+        }
+    }
+}
+
 impl Kv for ClusterKv {
     fn begin(&self, opts: TxnOptions) -> Result<Box<dyn KvTxn>> {
         // A snapshot in the past (`AS OF`, §M25 G4): read-only at its
@@ -423,6 +494,47 @@ impl Kv for ClusterKv {
             watch: Arc::clone(&self.watch),
             wrote_watched: false,
         }))
+    }
+
+    /// Every commit that writes the catalog writes its epoch ([`EPOCH`])
+    /// and read it: two at once never both commit, whatever else they
+    /// write — a server held to its own turns still lost to the others',
+    /// one statement 40 tries running (gh #62).  So the servers take
+    /// turns, first come first served, by a value compared and set outside
+    /// any transaction.
+    fn schema_turn(&self) -> Option<Box<dyn std::any::Any>> {
+        let mut ticket = vec![0u8; TICKET];
+        self.random_bytes(&mut ticket);
+        ticket[..8].copy_from_slice(&self.t.node.id().to_be_bytes());
+        let turn = SchemaTurn {
+            node: Arc::clone(&self.t.node),
+            ticket,
+        };
+        let started = Instant::now();
+        // The holder waited on, and since when it is seen.
+        let mut holder: (Vec<u8>, Instant) = (Vec::new(), started);
+        while started.elapsed() < SCHEMA_TURN_WAIT {
+            let line = turn.line()?;
+            let first = line.chunks(TICKET).next().unwrap_or_default();
+            if first == turn.ticket {
+                return Some(Box::new(turn));
+            }
+            if !line.chunks(TICKET).any(|t| t == turn.ticket) {
+                let mut joined = line.clone();
+                joined.extend_from_slice(&turn.ticket);
+                turn.set(&line, &joined);
+                continue;
+            }
+            if first != holder.0 {
+                holder = (first.to_vec(), Instant::now());
+            } else if holder.1.elapsed() >= SCHEMA_TURN_HELD {
+                turn.set(&line, &without(&line, first));
+                continue;
+            }
+            let jitter = self.t.platform.rng().below(2);
+            std::thread::sleep(Duration::from_millis(1 + jitter));
+        }
+        None
     }
 
     fn watch(&self, start: &[u8], end: &[u8]) {

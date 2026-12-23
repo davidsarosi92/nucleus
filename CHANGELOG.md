@@ -10,6 +10,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Fixed: DDL sent through several of a cluster's servers at once
+  conflicted, and one statement could lose for seconds, as long as the
+  others had any to run (gh #62).  The servers take turns now, in the
+  order the statements came (`Kv::schema_turn`), and a process's own
+  sessions do as well.
 - Releases: every Maven Central artifact (the Java driver, the Android
   library, the Hibernate dialect, the Spring Boot starter) is held until
   2027-01-21, when Maven Central's grace period for December's releases

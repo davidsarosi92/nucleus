@@ -267,17 +267,33 @@ pub(crate) fn turn(instance: u64) -> std::sync::MutexGuard<'static, ()> {
 /// writes the chain's head (and most the table ids' sequence): two at
 /// once never both commit — one always ran again — and eight sessions
 /// making tables of their own at once lost forty tries on a slow machine
-/// (CI's musl runners).  Between processes they still conflict and are
-/// tried again.
-pub(crate) struct DdlTurn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+/// (CI's musl runners).  Between a cluster's servers: `Kv::schema_turn`.
+pub(crate) struct DdlTurn {
+    line: &'static Line,
+    ticket: u64,
+}
+
+/// Those who wait for a turn, first come first served, the first holding
+/// it: a lock tried again every millisecond went to whoever asked as it
+/// came free — the session that had just let it go — and one statement of
+/// a busy server's waited as long as the others had any to run (gh #62).
+type Line = std::sync::Mutex<std::collections::VecDeque<u64>>;
 
 thread_local! {
     static IN_DDL_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// `ticket` out of `line`: its turn over, or not waited for longer.
+fn leave(line: &Line, ticket: u64) {
+    line.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&t| t != ticket);
+}
+
 impl Drop for DdlTurn {
     fn drop(&mut self) {
         IN_DDL_TURN.with(|t| t.set(false));
+        leave(self.line, self.ticket);
     }
 }
 
@@ -285,24 +301,32 @@ impl Drop for DdlTurn {
 /// one already (a statement inside another's), nor after waiting about
 /// 30 s for it (it then runs beside the holder, as a first try does).
 pub(crate) fn ddl_turn(instance: u64) -> Option<DdlTurn> {
-    static TURNS: [std::sync::Mutex<()>; 16] = [const { std::sync::Mutex::new(()) }; 16];
+    static LINES: [Line; 16] =
+        [const { std::sync::Mutex::new(std::collections::VecDeque::new()) }; 16];
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if IN_DDL_TURN.with(std::cell::Cell::get) {
         return None;
     }
-    let m = &TURNS[(instance % 16) as usize];
+    let line = &LINES[(instance % 16) as usize];
+    let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let first = |join: bool| {
+        let mut l = line.lock().unwrap_or_else(|e| e.into_inner());
+        if join {
+            l.push_back(ticket);
+        }
+        l.front() == Some(&ticket)
+    };
+    let mut mine = first(true);
     // Counted, not timed (no clock on every target): 30 000 waits of 1 ms.
     for _ in 0..30_000 {
-        let guard = match m.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-        };
-        IN_DDL_TURN.with(|t| t.set(true));
-        return Some(DdlTurn(guard));
+        if mine {
+            IN_DDL_TURN.with(|t| t.set(true));
+            return Some(DdlTurn { line, ticket });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        mine = first(false);
     }
+    leave(line, ticket);
     None
 }
 
