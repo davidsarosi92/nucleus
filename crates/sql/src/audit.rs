@@ -40,6 +40,12 @@ use crate::error::{Error, Result};
 
 const RECORDS: [u8; 2] = [0x00, 0x12];
 const HEAD: [u8; 2] = [0x00, 0x13];
+/// Where the chain now starts: the last record its retention removed (its
+/// number, its hash); none, the chain's start.  Beside the head, out of
+/// the catalog's watched ranges as the head is.
+const ANCHOR: [u8; 3] = [0x00, 0x13, 0x01];
+/// What a retention record's detail says (`records 1 to 840 removed: …`).
+const RETENTION: &str = "retention";
 /// What a version 2 record starts with.
 const V2: [u8; 8] = [0xff; 8];
 
@@ -372,11 +378,130 @@ pub fn records_range() -> (Vec<u8>, Vec<u8>) {
     )
 }
 
+/// The chain's start: the records removed before it, the last one's hash
+/// (zeros when none was).
+fn anchor(txn: &dyn KvTxn) -> Result<(u64, Vec<u8>)> {
+    Ok(match txn.get(&ANCHOR)? {
+        Some(a) if a.len() == 40 => (
+            u64::from_be_bytes(a[..8].try_into().expect("8")),
+            a[8..].to_vec(),
+        ),
+        _ => (0, vec![0; 32]),
+    })
+}
+
+/// What a retention record says it removed through.
+fn removed_through(detail: &str) -> Option<u64> {
+    detail
+        .strip_prefix("records ")?
+        .split(' ')
+        .nth(2)?
+        .parse()
+        .ok()
+}
+
+/// The most records one transaction of [`prune`] removes.
+const PRUNE_BATCH: usize = 10_000;
+
+/// Removes the records written before `cutoff` (µs since 2000-01-01 UTC),
+/// oldest first, at most [`PRUNE_BATCH`] — never the newest — and records
+/// that it did at `now`, saying `why` (the setting), as a `retention`
+/// record: the chain then starts after the last removed (its anchor,
+/// `00 13 01`), and [`check`] holds.  The records removed.
+pub fn prune(txn: &mut dyn KvTxn, cutoff: i64, now: i64, why: &str) -> Result<u64> {
+    let (removed, _) = anchor(&*txn)?;
+    let end = nucleus_kv::prefix_end(&RECORDS).expect("audit prefix");
+    let mut gone: Vec<Record> = Vec::new();
+    let mut newest = false;
+    {
+        let from = record_key(removed + 1);
+        let mut scan = txn.scan(
+            std::ops::Bound::Included(&from[..]),
+            std::ops::Bound::Excluded(&end[..]),
+        )?;
+        for e in scan.by_ref() {
+            let r = Record::decode(&e?.1)?;
+            if r.at >= cutoff || gone.len() == PRUNE_BATCH {
+                newest = true;
+                break;
+            }
+            gone.push(r);
+        }
+        // The newest record stays (the head's): what follows it needs
+        // the hash it chains from.
+        if !newest {
+            gone.pop();
+        }
+    }
+    let (Some(first), Some(last)) = (gone.first(), gone.last()) else {
+        return Ok(0);
+    };
+    let (first, last_seq, last_hash) = (first.seq, last.seq, last.hash.clone());
+    for r in &gone {
+        txn.delete(&record_key(r.seq))?;
+    }
+    let mut a = last_seq.to_be_bytes().to_vec();
+    a.extend_from_slice(&last_hash);
+    txn.put(&ANCHOR, &a)?;
+    let mut r = record_of(
+        &crate::access::Who::system(),
+        RETENTION,
+        true,
+        "",
+        &format!("records {first} to {last_seq} removed: {why}"),
+    );
+    r.at = now;
+    append(txn, r)?;
+    Ok(gone.len() as u64)
+}
+
+/// Applies the database's `audit_retention` at `now` (µs since
+/// 2000-01-01 UTC): the records older removed, [`PRUNE_BATCH`] a
+/// transaction, each tried again on a conflict (`infinity`: none).  On a
+/// primary (a replica's go with its primary's commits).  The records
+/// removed.
+pub fn apply_retention(kv: &std::sync::Arc<dyn nucleus_kv::Kv>, now: i64) -> Result<u64> {
+    let keep = {
+        let txn = kv.begin(nucleus_kv::TxnOptions::read_only())?;
+        crate::dbsettings::get(&*txn, "audit_retention")?
+    };
+    if keep.eq_ignore_ascii_case("infinity") {
+        return Ok(0);
+    }
+    let cutoff = now.saturating_sub(crate::dbsettings::duration(&keep)?);
+    let why = format!("older than {keep} (audit_retention)");
+    let mut total = 0;
+    loop {
+        let mut attempt = 0;
+        let n = loop {
+            let held = turn(kv.instance());
+            let mut txn = kv.begin(nucleus_kv::TxnOptions::default())?;
+            match prune(txn.as_mut(), cutoff, now, &why).and_then(|n| {
+                txn.commit()?;
+                Ok(n)
+            }) {
+                Err(e) if e.code == "40001" && attempt < 40 => {
+                    drop(held);
+                    attempt += 1;
+                    kv.back_off(attempt);
+                }
+                done => break done?,
+            }
+        };
+        total += n;
+        if n < PRUNE_BATCH as u64 {
+            return Ok(total);
+        }
+    }
+}
+
 /// What [`check`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chain {
     /// The records.
     pub records: u64,
+    /// The records before them a retention removed (`audit_retention`).
+    pub removed: u64,
     /// Whether the chain holds.
     pub intact: bool,
     /// The first record where it does not (or the head, `records + 1`).
@@ -390,13 +515,18 @@ pub fn check(txn: &dyn KvTxn) -> Result<Chain> {
     let records = all(txn)?;
     let broken = |at: u64, why: &str| Chain {
         records: records.len() as u64,
+        removed: 0,
         intact: false,
         broken_at: Some(at),
         problem: Some(why.into()),
     };
-    let mut prev = vec![0u8; 32];
+    let (removed, mut prev) = anchor(txn)?;
+    let broken = |at: u64, why: &str| Chain {
+        removed,
+        ..broken(at, why)
+    };
     for (i, r) in records.iter().enumerate() {
-        let want = i as u64 + 1;
+        let want = removed + i as u64 + 1;
         if r.seq != want {
             return Ok(broken(want, "a record is missing"));
         }
@@ -417,23 +547,48 @@ pub fn check(txn: &dyn KvTxn) -> Result<Chain> {
         }
         prev = r.hash.clone();
     }
+    let last = removed + records.len() as u64;
     let head = txn.get(&HEAD)?;
     let ends = match &head {
         Some(h) if h.len() == 40 => {
-            u64::from_be_bytes(h[..8].try_into().expect("8")) == records.len() as u64
-                && h[8..] == prev[..]
+            u64::from_be_bytes(h[..8].try_into().expect("8")) == last && h[8..] == prev[..]
         }
-        None => records.is_empty(),
+        None => records.is_empty() && removed == 0,
         _ => false,
     };
     if !ends {
         return Ok(broken(
-            records.len() as u64 + 1,
+            last + 1,
             "the last records are missing (the head names more)",
         ));
     }
+    // Records removed only by a retention that says so: its record (the
+    // newest — each removal writes one after what it removed) names the
+    // chain's start.
+    if removed > 0 {
+        let said = records
+            .iter()
+            .rev()
+            .find(|r| r.kind == RETENTION)
+            .map(|r| (r.seq, removed_through(&r.detail)));
+        match said {
+            Some((_, Some(n))) if n == removed => {}
+            // Erased (its detail blanked): what it said is not known.
+            Some((_, None)) => {}
+            Some((seq, Some(_))) => {
+                return Ok(broken(seq, "it does not name the chain's start"));
+            }
+            None => {
+                return Ok(broken(
+                    removed + 1,
+                    "records were removed without a retention record",
+                ));
+            }
+        }
+    }
     Ok(Chain {
         records: records.len() as u64,
+        removed,
         intact: true,
         broken_at: None,
         problem: None,

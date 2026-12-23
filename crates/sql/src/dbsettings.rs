@@ -234,6 +234,12 @@ pub const KNOWN: &[Known] = &[
         check: none_or_all,
     },
     Known {
+        name: "audit_retention",
+        default: "30 days",
+        description: "how long the audit log keeps a record (an interval; infinity: for ever); the server removes older ones, recording that it did",
+        check: lifetime,
+    },
+    Known {
         name: "audit_roles",
         default: "",
         description: "the statements of these roles (and their members) are recorded, a comma-separated list",

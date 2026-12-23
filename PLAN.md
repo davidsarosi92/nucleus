@@ -24944,6 +24944,21 @@ fails part-way left recoverable.
   `round(unknown, int)` to its one form, `numeric`; nucleus does now
   (checked side by side: types, values, `abs('x')`'s 22P02).
   `104_math_and_strings.slt`.
+- **2026-12-23** — **Audit retention** (the owner's call: settable, for
+  ever possible, default 30 days).  `audit_retention` (an interval or
+  `infinity`); the server's maintenance (each minute, primaries) runs
+  `audit::apply_retention`: records older than it removed, oldest first,
+  10 000 a transaction, never the newest, and a `retention` record
+  written after them saying which.  The chain's start (the last removed
+  record's number and hash) is kept at `00 13 01`, beside the head and
+  out of the catalog cache's watched ranges as the head is (`00 14`, the
+  first free-looking prefix, is the secrets').  `check` walks from it
+  and asks the newest `retention` record to name it, so a removal by hand
+  still shows — a gap, or a moved start without its record.  (PostgreSQL
+  leaves this to pgaudit's log rotation, outside the database; here the
+  log is in it, so its retention is too.)
+  `tests/audit_retention.rs`; checked against a live server with `1
+  second` (records gone within the minute, chain intact).
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

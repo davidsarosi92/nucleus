@@ -68,6 +68,15 @@ release's notes list what changed in them (`scripts/compat.py release`).
   again on a conflict when it is a transaction of its own, as `incr` was.
   `incr`, `add` and `get_or_set` held under 16 threads (1 600 of 1 600;
   one winner per key).
+- Added: the audit log's retention — `audit_retention` (an interval,
+  default `30 days`; `infinity` keeps every record).  The server's
+  maintenance removes older records, oldest first, and records that it
+  did (kind `retention`); the hash chain starts after the last removed
+  (kept beside its head) and `nc_catalog.audit_chain` still holds, with
+  a new `removed` column; records removed otherwise still show.
+  **Upgrading:** a database keeps only its last 30 days of audit records
+  unless `ALTER DATABASE nucleus SET audit_retention = 'infinity'` is run
+  first.
 - Fixed: `abs`, `round`, `trunc`, `floor`, `ceil` and `sign` of an
   untyped argument — `NULL`, a string literal, a parameter not yet
   typed — returned an unknown type, which clients read as text, and

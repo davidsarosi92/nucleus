@@ -785,6 +785,10 @@ pub fn maintain_with(
                 }) {
                     nucleus_platform::log!("nucleus-server: continuous views: {}", e.message);
                 }
+                // Audit records past the database's audit_retention.
+                if let Err(e) = nucleus_sql::audit::apply_retention(&kv, now) {
+                    nucleus_platform::log!("nucleus-server: audit retention: {}", e.message);
+                }
                 // Streams' entries past their retention (§M16.5 S2).
                 if let Err(e) = nucleus_sql::stream::trim_all(&kv, now) {
                     nucleus_platform::log!("nucleus-server: stream retention: {}", e.message);

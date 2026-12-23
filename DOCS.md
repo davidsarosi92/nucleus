@@ -6661,8 +6661,8 @@ catalog when scanned (D13), registered by the built-in module (§8.12).
 | `nc_catalog.roles` | `name`, `superuser`, `login`, `inherit`, `createrole`, `connection_limit`, `has_password`, `valid_until` |
 | `nc_catalog.role_members` | `role`, `member`, `admin_option`, `condition` (a `WHEN` condition, or NULL) |
 | `nc_catalog.access_rules` | `position`, `name`, `roles`, `addresses`, `front_ends`, `auth_methods`, `tls`, `action`, `read_only`, `as_role` (in order) |
-| `nc_catalog.audit` | `seq`, `at`, `kind` (`login`, `ddl`, `statement`), `ok`, `code`, `session_user_name`, `user_name`, `client_addr`, `front_end`, `auth_method`, `tls`, `access_rule`, `detail` (NULL once an erasure blanked it), `hash`, `erasure` (the one that blanked it) (an administrator's; empty for others) |
-| `nc_catalog.audit_chain` | `records`, `intact`, `broken_at`, `problem` (the chain walked) |
+| `nc_catalog.audit` | `seq`, `at`, `kind` (`login`, `ddl`, `statement`, `read`, `retention`, …), `ok`, `code`, `session_user_name`, `user_name`, `client_addr`, `front_end`, `auth_method`, `tls`, `access_rule`, `detail` (NULL once an erasure blanked it), `hash`, `erasure` (the one that blanked it) (an administrator's; empty for others) |
+| `nc_catalog.audit_chain` | `records`, `intact`, `broken_at`, `problem` (the chain walked), `removed` (the records before them `audit_retention` removed) |
 | `nc_catalog.erasures` | `erasure`, `at`, `session_user_name`, `user_name`, `tables` (text[], `'name: rows'`), `rows`, `scrubbed`, `found`, `audit_erased` — each `FORGET SUBJECT` (an administrator's all, a role's own; §8.29) |
 | `nc_catalog.database_settings` | `name`, `value`, `is_set`, `default`, `description` (`ALTER DATABASE nucleus SET …`) |
 | `nc_catalog.statements` | `user_name`, `query` (constants as `$n`), `calls`, `errors`, `total_ms`, `mean_ms`, `min_ms`, `max_ms`, `rows_read`, `rows_returned`, `model_calls`, `model_texts`, `model_cached`, `model_tokens`, `model_errors`, `model_ms`, `last_call` (statement statistics, §8.13; an administrator sees all, others their own; the model columns §8.27) |
@@ -12958,8 +12958,9 @@ Celery worker's connection, failed `40001` one in three before, none
 now; twenty making tables of their own, 1 of 400 (each also takes the
 next table id: gh #62).
 
-> **Changed in 0.4.7.** `CREATE … IF NOT EXISTS` of what is there no longer conflicts with DDL at once (it failed `40001` under 16 sessions or so); DDL on its own retries conflicts 40 times.  Each
-record's hash is SHA-256 over its fields and the previous record's hash;
+> **Changed in 0.4.7.** `CREATE … IF NOT EXISTS` of what is there no longer conflicts with DDL at once (it failed `40001` under 16 sessions or so); DDL on its own retries conflicts 40 times.
+
+Each record's hash is SHA-256 over its fields and the previous record's hash;
 a record of version 2 (eight `ff` bytes, then its fields' length) hashes
 its detail's SHA-256 in the detail's place and keeps the detail apart,
 so an erasure can blank it (§8.29: the detail NULL, `erasure` its
@@ -12969,8 +12970,25 @@ the hash) read as written.
 `nc_catalog.audit_chain` walks the chain: a changed record, a gap, or
 records cut off the end (the head names more) show, with where — and a
 version 2 detail that is neither its digest's nor blanked.  A local
-session's DDL is recorded too.  Records are not pruned yet; a stream of
-them comes with §M16.5.
+session's DDL is recorded too.
+
+**Retention.**  A record is kept for the database's `audit_retention`
+(an interval, default `30 days`; `infinity` keeps every one): the
+server's maintenance (each minute, on a primary) removes the older ones,
+oldest first, ten thousand a transaction, never the newest — and records
+that it did, as a record of kind `retention` (`records 1 to 840 removed:
+older than 30 days (audit_retention)`).  The chain then starts after the
+last record removed: its number and hash are kept beside the head (`00
+13 01`), and `nc_catalog.audit_chain` walks from there (`removed`: how
+many came before).  Records removed otherwise still show — a gap where
+the chain should start, or a start moved that no retention record names
+(the newest one names it: each removal writes one after what it
+removed).  An embedded database has no maintenance thread: nothing is
+removed there.  Keeping records longer than their retention is a
+matter of a stream or an export (`COPY (SELECT * FROM nc_catalog.audit)
+TO …`) before they go.
+
+> **New in 0.4.7.** The audit log keeps a record for `audit_retention` (default `30 days`; `infinity`: for ever); the server removes older ones and records that it did, and `nc_catalog.audit_chain` has a `removed` column.  Before, every record was kept: a database upgraded keeps only its last 30 days unless `ALTER DATABASE nucleus SET audit_retention = 'infinity'` is run first.
 
 **Bootstrap.**  A database whose catalog has no administrator that can
 log in with a password is *unclaimed*: the server's `--user` /

@@ -7,6 +7,7 @@
 query TTB
 SELECT name, value, is_set FROM nc_catalog.database_settings ORDER BY name
 ----
+audit_retention 30 days false
 audit_roles (empty) false
 audit_sources (empty) false
 audit_statements none false

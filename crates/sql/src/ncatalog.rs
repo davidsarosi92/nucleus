@@ -156,6 +156,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("intact", B),
             ("broken_at", I),
             ("problem", T),
+            ("removed", I),
         ],
     ),
     (
@@ -933,6 +934,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 Value::Bool(c.intact),
                 c.broken_at.map_or(Value::Null, |n| Value::Int(n as i64)),
                 c.problem.map_or(Value::Null, text),
+                Value::Int(c.removed as i64),
             ]);
         }
         "audit" | "audit_chain" => {}
