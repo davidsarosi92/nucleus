@@ -51,9 +51,13 @@ const longQuery = `SELECT count(*) FROM generate_series(1, 100000) a, generate_s
 test("a statement is cancelled, and that one alone", { skip: overHttp }, async () => {
   const db = await connect(options);
   const is57014 = (e: NucleusError) => e.code === "57014";
-  const running = new AbortController();
-  setTimeout(() => running.abort(), 200);
-  await assert.rejects(db.query(longQuery, [], { signal: running.signal }), is57014);
+  // (In WebAssembly a statement runs on the caller's own thread: nothing
+  // can cancel it while it runs.)
+  if (!(wasm && embedded)) {
+    const running = new AbortController();
+    setTimeout(() => running.abort(), 200);
+    await assert.rejects(db.query(longQuery, [], { signal: running.signal }), is57014);
+  }
   assert.equal((await db.query("SELECT 1")).rows.length, 1);
   // One that waits its turn is not sent; those around it run.
   const waiting = new AbortController();
