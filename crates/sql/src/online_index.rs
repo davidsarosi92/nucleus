@@ -135,6 +135,7 @@ pub fn instead(
                 options: Vec::new(),
                 partition_by: Vec::new(),
                 unique: true,
+                constraint: true,
                 if_not_exists: false,
                 concurrently: false,
             };

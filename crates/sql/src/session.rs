@@ -4658,6 +4658,7 @@ pub(crate) fn define_index(
         options,
         partition_by,
         unique,
+        constraint,
         if_not_exists,
         ..
     } = stmt
@@ -4847,6 +4848,7 @@ pub(crate) fn define_index(
         }
     }
     let mut ix = Index::plain(t.next_index_id, name.clone(), cols, *unique);
+    ix.constraint = *constraint;
     ix.orderings = orderings.clone();
     ix.exprs = exprs
         .iter()
@@ -5747,7 +5749,7 @@ pub(crate) fn create_table(
         }
         table
             .indexes
-            .push(Index::plain(table.next_index_id, n, cols, true));
+            .push(Index::constraint(table.next_index_id, n, cols));
         table.next_index_id += 1;
     }
     // Defaults and checks must bind now, not at the first insert.
@@ -6451,7 +6453,7 @@ fn add_constraint(
                 .collect::<Result<Vec<_>>>()?;
             require_keys(&t.columns, &columns, true, "UNIQUE")?;
             t.indexes
-                .push(Index::plain(t.next_index_id, name, columns, true));
+                .push(Index::constraint(t.next_index_id, name, columns));
             t.next_index_id += 1;
             dml::backfill_index(txn, reg, &t, t.indexes.len() - 1)?;
         }

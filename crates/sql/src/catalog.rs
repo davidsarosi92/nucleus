@@ -270,6 +270,8 @@ pub struct Index {
     pub columns: Vec<usize>,
     /// Whether two rows may not share non-NULL index values.
     pub unique: bool,
+    /// Whether it is a `UNIQUE` constraint's, not `CREATE UNIQUE INDEX`'s.
+    pub constraint: bool,
     /// Per column, the taught ordering of its type the column is indexed
     /// in (`CREATE INDEX … (col USING ordering)`): its entries hold the
     /// column's mapping.  `None`: the value itself.
@@ -302,6 +304,21 @@ pub struct IndexExpr {
 }
 
 impl Index {
+    /// A `UNIQUE` constraint's index.
+    pub fn constraint(id: u32, name: String, columns: Vec<usize>) -> Self {
+        Self {
+            constraint: true,
+            ..Self::plain(id, name, columns, true)
+        }
+    }
+
+    /// Whether its name says it is a constraint's (the usual one ends in
+    /// `_key`): all there was to tell by before 0.4.8 (gh #67), and what a
+    /// table's record without a word on it still means.
+    fn named_as_constraint(&self) -> bool {
+        self.unique && !self.has_exprs() && self.name.ends_with("_key")
+    }
+
     /// A plain index (every column by its own value).
     pub fn plain(id: u32, name: String, columns: Vec<usize>, unique: bool) -> Self {
         let orderings = vec![None; columns.len()];
@@ -312,6 +329,7 @@ impl Index {
             name,
             columns,
             unique,
+            constraint: false,
             orderings,
             method: None,
             opclasses,
@@ -1434,8 +1452,19 @@ impl Table {
         // does not know it reads up to here and passes over the rest (it
         // is lost if that release writes the definition again).  A version
         // after 36 has it always.
-        if let Some(name) = &self.primary_key_name {
-            w.u8(1).str(name);
+        let otherwise: Vec<u32> = all
+            .iter()
+            .filter(|i| i.constraint != i.named_as_constraint())
+            .map(|i| i.id)
+            .collect();
+        if self.primary_key_name.is_some() || !otherwise.is_empty() {
+            w.opt_str(self.primary_key_name.as_deref());
+            // The unique indexes whose names do not tell whether they are
+            // constraints'.
+            w.u32(otherwise.len() as u32);
+            for id in otherwise {
+                w.u32(id);
+            }
         }
         w.0
     }
@@ -1530,6 +1559,7 @@ impl Table {
                 name,
                 columns,
                 unique,
+                constraint: false, // told at the end
                 orderings,
                 method,
                 opclasses,
@@ -1861,11 +1891,16 @@ impl Table {
                 });
             }
         }
-        let primary_key_name = if !r.is_empty() && r.u8()? == 1 {
-            Some(r.str()?)
+        let (primary_key_name, otherwise) = if version < 36 || r.is_empty() {
+            (None, Vec::new())
         } else {
-            None
+            let name = r.opt_str()?;
+            let ids = (0..r.u32()?).map(|_| r.u32()).collect::<Result<_>>()?;
+            (name, ids)
         };
+        for i in &mut indexes {
+            i.constraint = i.named_as_constraint() != otherwise.contains(&i.id);
+        }
         let building = if version >= 24 {
             let n = building_n;
             if n > indexes.len() {
@@ -2563,12 +2598,10 @@ pub struct Constraint<'a> {
 }
 
 impl Table {
-    /// Whether `indexes[i]` is a `UNIQUE` constraint (the indexes those
-    /// create are named `…_key`) rather than an index.
+    /// Whether `indexes[i]` is a `UNIQUE` constraint rather than an index
+    /// (a partition's are its parent's).
     pub fn is_unique_constraint(&self, i: usize) -> bool {
-        self.indexes[i].unique
-            && !self.indexes[i].has_exprs()
-            && self.indexes[i].name.ends_with("_key")
+        self.indexes[i].constraint && self.partition_of.is_none()
     }
 }
 
@@ -2990,13 +3023,14 @@ mod tests {
                 },
             ],
             primary_key: vec![0],
-            primary_key_name: None,
+            primary_key_name: Some("people_id".into()),
             indexes: vec![
                 Index {
                     id: 1,
                     name: "people_name".into(),
                     columns: vec![1],
                     unique: true,
+                    constraint: true,
                     orderings: vec![Some("ci".into())],
                     method: None,
                     opclasses: vec![None],
@@ -3008,6 +3042,7 @@ mod tests {
                     name: "people_price".into(),
                     columns: vec![2],
                     unique: false,
+                    constraint: false,
                     orderings: vec![None],
                     method: Some("someday".into()),
                     opclasses: vec![Some("numeric_ops".into())],
@@ -3164,8 +3199,19 @@ mod tests {
             [1, 2, 6]
         );
         assert_eq!(back.next_column, 7);
+        // One stored before 0.4.8: nothing after version 36's fields, the
+        // key's name the usual, a unique index a constraint by its name.
+        let mut before = t.clone();
+        before.primary_key_name = None;
+        for (name, constraint) in [("people_name", false), ("people_name_key", true)] {
+            before.indexes[0].name = name.into();
+            before.indexes[0].constraint = constraint;
+            let b = before.encode();
+            assert_eq!(b.last_chunk::<4>(), Some(&[0; 4]), "no aggregates, the end");
+            assert_eq!(Table::decode(&b).unwrap(), before);
+        }
         // One stored before columns were numbered: 1, 2, … in order.
-        let mut old = t.encode();
+        let mut old = before.encode();
         old.truncate(old.len() - 4 * (t.columns.len() + 1));
         old[0] = 32;
         let back = Table::decode(&old).unwrap();

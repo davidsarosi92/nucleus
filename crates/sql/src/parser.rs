@@ -1975,6 +1975,7 @@ impl<'a> Parser<'a> {
                 options,
                 partition_by,
                 unique,
+                constraint: false,
                 if_not_exists,
                 concurrently,
             });

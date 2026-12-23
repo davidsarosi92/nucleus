@@ -94,6 +94,16 @@ fn a_primary_key_renamed() {
     );
 }
 
+/// A unique constraint and a unique index of one name are two schemas
+/// (gh #67).
+#[test]
+fn a_unique_index_made_a_constraint() {
+    assert_both_ways(
+        "CREATE TABLE t (id int PRIMARY KEY, a int);\nCREATE UNIQUE INDEX one_a ON t (a)",
+        "CREATE TABLE t (id int PRIMARY KEY, a int, CONSTRAINT one_a UNIQUE (a))",
+    );
+}
+
 #[test]
 fn a_table_changed_in_place() {
     let (up, down) = assert_both_ways(

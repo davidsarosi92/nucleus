@@ -53,6 +53,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `ON CONFLICT ON CONSTRAINT` and renamed (`ALTER TABLE … RENAME
   CONSTRAINT`, `ALTER INDEX … RENAME`).  A table made before keeps the
   names, and the checks, it has.
+- Fixed: a `UNIQUE` constraint whose name does not end in `_key` was shown
+  as an index in the catalogs and written as one in the schema's dump, and
+  a `CREATE UNIQUE INDEX` named so as a constraint (gh #67).  What made it
+  is stored now; one made before goes by its name as it did.
 - Releases: every Maven Central artifact (the Java driver, the Android
   library, the Hibernate dialect, the Spring Boot starter) is held until
   2027-01-21, when Maven Central's grace period for December's releases

@@ -127,6 +127,9 @@ pub enum Statement {
         partition_by: Vec<String>,
         /// `UNIQUE`.
         unique: bool,
+        /// A `UNIQUE` constraint's (`ALTER TABLE … ADD UNIQUE` built
+        /// online), not a statement of its own.
+        constraint: bool,
         /// `IF NOT EXISTS`.
         if_not_exists: bool,
         /// `CONCURRENTLY`: built online, while others write the table

@@ -240,16 +240,7 @@ fn a_constraint_keeps_the_name_given() {
     }
     assert_eq!(
         rows(&mut s, names),
-        ["high", "low", "my_pk", "p_b_check", "p_b_check1"]
-    );
-    // (A unique constraint is shown as one by its name's `_key`, as an
-    // index otherwise.)
-    assert_eq!(
-        rows(
-            &mut s,
-            "SELECT name FROM nc_catalog.indexes WHERE table_name = 'p' ORDER BY 1"
-        ),
-        ["my_pk", "one_a"]
+        ["high", "low", "my_pk", "one_a", "p_b_check", "p_b_check1"]
     );
     for b in [0, 5, 6, 10] {
         assert_eq!(
@@ -334,6 +325,54 @@ fn a_constraint_keeps_the_name_given() {
         ["ev1_pkey", "ev_key"]
     );
     assert_replays(&mut s);
+}
+
+/// A `UNIQUE` constraint is one whatever its name, an index never is
+/// (gh #67): it went by the name's `_key`.
+#[test]
+fn a_unique_constraint_is_no_index() {
+    let kv = db();
+    let mut s = Session::new(Arc::clone(&kv));
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, a int, b int CONSTRAINT one_b UNIQUE, c int UNIQUE, d int, CONSTRAINT one_a UNIQUE (a))",
+        "ALTER TABLE t ADD CONSTRAINT one_d UNIQUE (d)",
+        "CREATE UNIQUE INDEX i_key ON t (a, b)",
+        "CREATE UNIQUE INDEX i_ab ON t (b, a)",
+        "INSERT INTO t VALUES (1, 1, 1, 1, 1)",
+    ] {
+        run(&mut s, sql);
+    }
+    let unique = "SELECT name FROM nc_catalog.constraints WHERE kind = 'unique' ORDER BY 1";
+    assert_eq!(rows(&mut s, unique), ["one_a", "one_b", "one_d", "t_c_key"]);
+    let defs = schema(&mut s).join(";\n");
+    for d in [
+        "CONSTRAINT one_a UNIQUE (a)",
+        "CREATE UNIQUE INDEX i_key ON t (a, b)",
+        "CREATE UNIQUE INDEX i_ab ON t (b, a)",
+    ] {
+        assert!(defs.contains(d), "{d}\n{defs}");
+    }
+    assert_replays(&mut s);
+    // It stays one, and an index one, under another name and type.
+    for sql in [
+        "ALTER TABLE t RENAME CONSTRAINT t_c_key TO one_c",
+        "ALTER INDEX i_ab RENAME TO i2_key",
+        "ALTER TABLE t ALTER COLUMN a TYPE text",
+        "ALTER TABLE t ALTER COLUMN b TYPE text CONCURRENTLY",
+        "ALTER TABLE t RENAME TO u",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, unique), ["one_a", "one_b", "one_c", "one_d"]);
+    assert_eq!(
+        code(&mut s, "INSERT INTO u VALUES (2, 1, 2, 2, 2)"),
+        "23505"
+    );
+    run(&mut s, "ALTER TABLE u DROP CONSTRAINT one_a");
+    run(&mut s, "ALTER TABLE u DROP COLUMN d");
+    let mut again = Session::new(kv);
+    assert_eq!(rows(&mut again, unique), ["one_b", "one_c"]);
+    assert_replays(&mut again);
 }
 
 /// The key's index is renamed by the table's owner only.

@@ -9913,10 +9913,16 @@ is renamed; the usual one, `<table>_pkey`, follows the table's.
 > column's own `UNIQUE` and `CHECK`, and every check of a column (only the
 > last was).
 
-The key's name is stored at the end of the table's record, and only when
-one was given (`catalog::Table::encode`): the record's version stays, and
-an earlier release opens the database, shows `<table>_pkey`, and drops the
-name if it changes that table.
+> **Changed in 0.4.8.** `nc_catalog.constraints` and the schema's dump
+> show a `UNIQUE` constraint as one whatever its name, and a `CREATE
+> UNIQUE INDEX` never: before, whichever name ended in `_key` was a
+> constraint.  One made by an earlier release still goes by its name.
+
+The key's name, and the unique indexes whose names tell wrongly whether
+they are constraints', are stored at the end of the table's record, only
+when there are any (`catalog::Table::encode`): the record's version stays,
+and an earlier release opens the database, shows `<table>_pkey` and goes
+by the names, and drops both if it changes that table.
 
 **What names a table or a column keeps up.**  The catalog holds columns
 by position (indexes, keys, foreign keys, statistics, the column copy,

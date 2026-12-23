@@ -691,6 +691,7 @@ fn cutover(kv: &Arc<dyn Kv>, reg: &Registry, table: &str) -> Result<()> {
                 .ok_or_else(|| Error::internal(format!("index {} has no shadow", ix.name)))?;
             stale.push(ix.id);
             let mut n = shadow.clone();
+            n.constraint = ix.constraint;
             for k in &mut n.columns {
                 if *k == at {
                     *k = c;
