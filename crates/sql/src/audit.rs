@@ -262,6 +262,50 @@ pub(crate) fn turn(instance: u64) -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// A turn for a DDL statement (`ddl_turn`): held while a try of it runs,
+/// so this process's DDL goes one at a time.  Each that changes anything
+/// writes the chain's head (and most the table ids' sequence): two at
+/// once never both commit — one always ran again — and eight sessions
+/// making tables of their own at once lost forty tries on a slow machine
+/// (CI's musl runners).  Between processes they still conflict and are
+/// tried again.
+pub(crate) struct DdlTurn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+thread_local! {
+    static IN_DDL_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Drop for DdlTurn {
+    fn drop(&mut self) {
+        IN_DDL_TURN.with(|t| t.set(false));
+    }
+}
+
+/// This process's DDL turn for `instance` — none when this thread holds
+/// one already (a statement inside another's), nor after waiting about
+/// 30 s for it (it then runs beside the holder, as a first try does).
+pub(crate) fn ddl_turn(instance: u64) -> Option<DdlTurn> {
+    static TURNS: [std::sync::Mutex<()>; 16] = [const { std::sync::Mutex::new(()) }; 16];
+    if IN_DDL_TURN.with(std::cell::Cell::get) {
+        return None;
+    }
+    let m = &TURNS[(instance % 16) as usize];
+    // Counted, not timed (no clock on every target): 30 000 waits of 1 ms.
+    for _ in 0..30_000 {
+        let guard = match m.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+        };
+        IN_DDL_TURN.with(|t| t.set(true));
+        return Some(DdlTurn(guard));
+    }
+    None
+}
+
 /// Appends `r` (its number, previous hash and hash filled in) in `txn`.
 pub fn append(txn: &mut dyn KvTxn, mut r: Record) -> Result<()> {
     let (seq, prev) = match txn.get(&HEAD)? {

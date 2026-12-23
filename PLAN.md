@@ -7946,7 +7946,10 @@ would use against a server.
   stepping) — CI's iOS job failed on it.  *Grown to 13 MiB on Android*
   (2026-12-11): 12,602,352 bytes, 19 KB past 12 MiB (+1.03 MB since
   2026-12-02: §M17 and the cluster issues' fixes) — CI's Android job
-  failed on it; iOS keeps its 12 MiB while it fits.
+  failed on it; iOS keeps its 12 MiB while it fits.  *Grown to 13 MiB on
+  iOS too* (2026-12-23, as Android's): 12,595,896 bytes, 13 KB past 12
+  MiB (+673 KB since 2026-12-11: §M24, the 0.2–0.4 releases' fixes,
+  0.4.7's bug hunts and audit retention) — CI's iOS job failed on it.
 - **Tested** on the iOS simulator (iOS 18) and an Android emulator
   (API 35, arm64 with 16 KB pages; x86_64 in CI): the Swift suite (19
   tests: the conformance cases on a database in memory and in a
@@ -24959,6 +24962,23 @@ fails part-way left recoverable.
   log is in it, so its retention is too.)
   `tests/audit_retention.rs`; checked against a live server with `1
   second` (records gone within the minute, chain intact).
+- **2026-12-23** — **Bug hunt 11: DDL one at a time.**  Bug hunt 8's
+  test (eight sessions each making tables of their own) failed on CI's
+  musl runners, 6 of 160 past forty tries; not seen here (30 runs, six at
+  once, nor 48 with 24 at once, nor 22 in Docker on one and two cores).
+  Reasoned instead: every DDL that changes anything writes the chain's
+  head, so two at once never both commit — the parallelism bought
+  nothing but losses, and a slow one may lose forty times running.  So
+  a process's autocommit DDL takes a turn (`audit::ddl_turn`, sixteen
+  static mutexes by instance; none when the thread holds one already,
+  for a statement inside another; waited for 30 000 × 1 ms at most,
+  counted, no clock on every target; let go before an online index
+  build, issue #18).  The test makes tables from all sixteen sessions
+  now; the live server: 40 × 20 tables, none of 800 failed (1 of 400 at
+  20 before).  gh #62's single-server half done; between processes they
+  still conflict and retry.
+- **2026-12-23** — the iOS size budget grown to 13 MiB, as Android's
+  (above, §M14.23).
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

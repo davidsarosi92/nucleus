@@ -170,12 +170,14 @@ fn ddl_fails_over_a_write_committed_under_it() {
 /// audit record was the only write of its transaction, and sixteen at
 /// once conflicted on the audit chain's head past their retries (a
 /// Celery worker's connections each declaring its queue); tables of
-/// their own from eight sessions at once, all made.
+/// their own from every session at once, all made — DDL goes one at a
+/// time in a process (`audit::ddl_turn`): with eight, CI's musl runners
+/// still lost forty tries a few times in 160.
 #[test]
 #[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn ddl_from_many_sessions_at_once() {
     const SESSIONS: usize = 16;
-    const OWN: usize = 8;
+    const OWN: usize = SESSIONS;
     const EACH: usize = 20;
     let kv: Arc<dyn Kv> =
         Arc::new(Database::open_in_memory(nucleus_kv::Options::in_memory()).unwrap());
@@ -195,9 +197,8 @@ fn ddl_from_many_sessions_at_once() {
                         "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)".to_string(),
                         "CREATE QUEUE IF NOT EXISTS q (m JSON)".to_string(),
                     ];
-                    // Tables of their own from half the sessions (each
-                    // writes the table ids' sequence and the audit chain's
-                    // head: conflicts tried again, DDL_RETRIES times).
+                    // Tables of their own (each writes the table ids'
+                    // sequence and the audit chain's head: in turn).
                     if w < OWN {
                         sqls.push(format!("CREATE TABLE own_{w}_{i} (id INT PRIMARY KEY)"));
                     }

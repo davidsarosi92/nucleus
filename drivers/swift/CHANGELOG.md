@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The size budget is 13 MiB on arm64 (was 12 MiB), as Android's: an app's
+  engine, 12,595,896 bytes, passed 12 MiB by 13 KB with nucleus 0.4.7's
+  fixes and the audit log's retention.
+
 ## 0.1.1 — 2026-12-22 (preview)
 
 - On the C driver 0.1.1: a cursor stopped by another statement on its

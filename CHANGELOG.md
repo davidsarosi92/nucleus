@@ -68,6 +68,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
   again on a conflict when it is a transaction of its own, as `incr` was.
   `incr`, `add` and `get_or_set` held under 16 threads (1 600 of 1 600;
   one winner per key).
+- Fixed: DDL from many sessions of one server at once (each creating
+  tables of its own) could still fail `40001` on a slow machine (CI's
+  musl runners: 6 of 160); a process's DDL statements now run one at a
+  time (two at once never both commit — each writes the audit chain's
+  head), waited for 30 s at most and let go before an online index build.
+  40 sessions × 20 tables on a server: none of 800 failed.
 - Added: the audit log's retention — `audit_retention` (an interval,
   default `30 days`; `infinity` keeps every record).  The server's
   maintenance removes older records, oldest first, and records that it

@@ -12951,14 +12951,16 @@ it records — a statement rolled back leaves none, a committed one always
 has one — and a refusal, a read, a login or a statement that changed
 nothing (`CREATE … IF NOT EXISTS` of what is there) in one of its own.
 Every record writes the chain's head, so records at once conflict: a
-process's own records apart take turns (no retry among them), and a DDL
-statement on its own is tried 40 times against conflicts (a data
-statement 10) — twenty sessions declaring one queue at once, each a
-Celery worker's connection, failed `40001` one in three before, none
-now; twenty making tables of their own, 1 of 400 (each also takes the
-next table id: gh #62).
+process's own records apart take turns (no retry among them), a
+process's DDL statements on their own go one at a time (two at once
+never both commit: each writes the head; the turn is waited for 30 s at
+most, and let go before an index is built online), and a DDL statement
+is tried 40 times against conflicts (a data statement 10; DDL from
+other processes still conflicts) — twenty sessions declaring one queue
+at once, each a Celery worker's connection, failed `40001` one in three
+before, none now; forty making tables of their own, none of 800.
 
-> **Changed in 0.4.7.** `CREATE … IF NOT EXISTS` of what is there no longer conflicts with DDL at once (it failed `40001` under 16 sessions or so); DDL on its own retries conflicts 40 times.
+> **Changed in 0.4.7.** `CREATE … IF NOT EXISTS` of what is there no longer conflicts with DDL at once (it failed `40001` under 16 sessions or so); a server's DDL statements run one at a time and retry conflicts 40 times, so many sessions creating tables at once no longer fail.
 
 Each record's hash is SHA-256 over its fields and the previous record's hash;
 a record of version 2 (eight `ff` bytes, then its fields' length) hashes
@@ -14893,7 +14895,7 @@ the Java driver's sources and Kotlin's `Database`) from them.
 (directory `files/nucleus/<name>` of the app's), `connect(user,
 database)` → the Java driver's `NucleusClient` over the session's
 streams, `close()` (`AutoCloseable`), `Database.engineVersion`.  Each
-build checks the size budget (arm64: 13 MiB on Android, 12 MiB on iOS; what the engine adds to
+build checks the size budget (arm64: 13 MiB on Android and on iOS; what the engine adds to
 an app: on iOS a program using the C API linked as an app is and
 stripped; on Android the `.so`).
 

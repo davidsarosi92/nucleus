@@ -2273,6 +2273,11 @@ impl Session {
         }
         let mut attempt = 0;
         loop {
+            // DDL one at a time in this process (`audit::ddl_turn`), till
+            // this try ends: two at once never both commit.
+            let turn = ddl
+                .then(|| crate::audit::ddl_turn(self.kv.instance()))
+                .flatten();
             let mut txn = self.kv.begin(opts)?;
             let now = crate::datetime::from_system(self.kv.wall_clock());
             let who = crate::access::current();
@@ -2334,6 +2339,8 @@ impl Session {
                 // met a write committed under it: run online instead
                 // (issue #18) — unless it cannot be, and runs again.
                 Err(e) if e.code == "40001" && crate::online_index::may_fall_back(stmt) => {
+                    // (Its build may take long: others' DDL goes on.)
+                    drop(turn);
                     let online = crate::datetime::with_now(now, &self.kv, || {
                         crate::online_index::instead(&self.kv, &self.registry, stmt)
                     });
