@@ -25020,3 +25020,36 @@ fails part-way left recoverable.
   PostgreSQL protocol (its message cannot name a statement).
   `crates/client/tests/client.rs`: a first statement's token used fifty
   times while the second runs stops nothing.
+- **2026-12-23** — **the drivers cancel too**: Python, Java (JDBC's
+  `Statement.cancel()`), C, C++ and Swift by a token of the next
+  statement, JavaScript and Dart by one given to the statement, as their
+  requests queue: a token of "the next" would name whichever was queued
+  first.
+- **2026-12-23** — **gh #61: a cluster's old versions collected.**  The
+  issue asked what a node's local vacuum may sweep to.  Two things were
+  mixed there.  The node's own store is read at its newest snapshot only
+  — the cluster's timestamps are part of its keys — so its vacuum needs
+  no watermark from anywhere: it runs as a server's (`Sweeper`).  The
+  cluster's versions are ordinary keys to it, and need a collection of
+  their own.  Taken: CockroachDB's GC threshold (replicated per range,
+  reads below it refused) and TTL, TiKV's safe point, PostgreSQL's
+  autovacuum thresholds for when.  Not taken: a safe point agreed for
+  the whole cluster from its running transactions (TiKV's) — nothing
+  here lists them, and one forgotten would hold every range; a
+  transaction older than the history is run again instead.
+  *Found on the way.*  Any threshold looked safe, as nothing below it is
+  read; the simulator said no (7 of its first 300 seeds): one ahead of
+  what the oracle had given pushed writes past transactions beginning
+  later — not strict — so it is taken from a timestamp given out.  Six
+  faults put in on purpose were each caught, four by the simulator, two
+  (a deletion dropped over older versions, a refresh from below) by the
+  unit tests alone: its workload deletes nothing.
+  *The cluster's level is its own* (`CLUSTER_LEVEL` 2, the first gate,
+  `cluster-collect`): raising the databases' would have had every single
+  server backed up and closed to the release before for what it never
+  writes, and a cluster's nodes past going back before the cluster was
+  finalized.
+  Measured (three nodes in a process, 50 rows updated 100 times, history
+  2 s): 5,465 versions on each node → 60, no statement failing.
+  Left: transaction records are still never removed (an issue of its
+  own); the cost of collecting under a full load is not measured.

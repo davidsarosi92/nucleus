@@ -285,6 +285,9 @@ pub enum Error {
     Unavailable,
     /// May or may not have committed: an answer to its commit was lost.
     Ambiguous,
+    /// A read in the past ([`Txn::at`]) below what its range was collected
+    /// up to (gh #61): what it asks for is gone.
+    TooOld,
 }
 
 impl std::fmt::Display for Error {
@@ -293,6 +296,7 @@ impl std::fmt::Display for Error {
             Error::Retry(why) => write!(f, "transaction aborted, to retry: {why}"),
             Error::Unavailable => f.write_str("transaction not committed: cluster unavailable"),
             Error::Ambiguous => f.write_str("transaction's commit unknown: its answer was lost"),
+            Error::TooOld => f.write_str("snapshot too old: its versions were collected"),
         }
     }
 }
@@ -340,6 +344,8 @@ pub struct Txn<T: Transport> {
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// Its commands' count (for the tests' and benchmarks' counts).
     pub calls: u64,
+    /// Its timestamp was named by who asked ([`Txn::at`]): never moved.
+    fixed: bool,
 }
 
 impl<T: Transport> Txn<T> {
@@ -366,6 +372,7 @@ impl<T: Transport> Txn<T> {
             seen: BTreeMap::new(),
             writes: BTreeMap::new(),
             calls: 0,
+            fixed: false,
         })
     }
 
@@ -387,6 +394,7 @@ impl<T: Transport> Txn<T> {
             seen: BTreeMap::new(),
             writes: BTreeMap::new(),
             calls: 0,
+            fixed: true,
         }
     }
 
@@ -1068,6 +1076,10 @@ impl<T: Transport> Txn<T> {
     async fn move_to(&mut self, to: Hybrid) -> Result<(), Error> {
         if to <= self.ts {
             return Ok(());
+        }
+        if self.fixed {
+            // (Nothing is uncertain to it: its range collected past it.)
+            return Err(Error::TooOld);
         }
         // The keys read, all at once (one round, not one a key).
         let (from, txn) = (self.ts, self.id);

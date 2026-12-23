@@ -17,6 +17,7 @@
 pub mod backups;
 pub mod cluster;
 pub mod clusterkv;
+mod collect;
 mod columnar;
 pub mod deadline;
 pub use deadline::LoginDeadline;
@@ -617,7 +618,7 @@ pub const VACUUM_CHECK_EVERY: std::time::Duration = std::time::Duration::from_se
 
 /// A forced background vacuum's pause after each batch, in multiples of
 /// the time the batch took.
-const VACUUM_PAUSE_FACTOR: u32 = 4;
+pub(crate) const VACUUM_PAUSE_FACTOR: u32 = 4;
 
 /// How long committed intents wait for an idle database before the
 /// vacuum runs anyway, paced.
@@ -675,6 +676,82 @@ pub fn maintain_until(kv: Arc<dyn Kv>, stop: Stop) -> std::thread::JoinHandle<()
     maintain_with(kv, stop, nucleus_sql::ext::Registry::shared_builtin())
 }
 
+/// The vacuum's part of a database's maintenance thread ([`maintain`]),
+/// a turn every [`VACUUM_CHECK_EVERY`]: committed intents made versions,
+/// deleted rows swept.  A cluster node's store has it too
+/// ([`collect`](crate::collect)).
+pub(crate) struct Sweeper {
+    /// The transactions begun by the last turn's end.
+    seen: u64,
+    /// Since when committed intents wait for an idle database.
+    waiting: Option<std::time::Instant>,
+}
+
+impl Sweeper {
+    pub(crate) fn new(kv: &dyn Kv) -> Self {
+        Self {
+            seen: kv.activity(),
+            waiting: None,
+        }
+    }
+
+    pub(crate) fn turn(&mut self, kv: &dyn Kv, stop: &Stop) {
+        if kv.vacuum_wanted() {
+            let since = *self.waiting.get_or_insert_with(std::time::Instant::now);
+            let idle = kv.activity() == self.seen && kv.running() == 0;
+            let forced = since.elapsed() >= VACUUM_FORCE_AFTER;
+            if idle || forced {
+                let started = kv.activity();
+                let mut batch = std::time::Instant::now();
+                let mut go_on = || {
+                    if stop.stopped() {
+                        return false;
+                    }
+                    if !forced {
+                        return kv.activity() == started && kv.running() == 0;
+                    }
+                    let worked = batch.elapsed().min(std::time::Duration::from_millis(50));
+                    std::thread::sleep(worked * VACUUM_PAUSE_FACTOR);
+                    batch = std::time::Instant::now();
+                    true
+                };
+                if let Err(e) = kv.vacuum_background(&mut go_on) {
+                    nucleus_platform::log!("nucleus-server: vacuum: {e}");
+                }
+            }
+            if !kv.vacuum_wanted() {
+                self.waiting = None;
+            }
+        } else {
+            self.waiting = None;
+        }
+        // Where enough rows were deleted since (a table dropped or
+        // emptied, a queue's taken jobs): their key groups swept now,
+        // not after an idle while — no write touches those leaves
+        // again, and their tombstones stay under every scan of them
+        // till a whole vacuum.  Paced while the database is in use.
+        if kv.garbage_due() {
+            let started = kv.activity();
+            let mut batch = std::time::Instant::now();
+            let mut go_on = || {
+                if stop.stopped() {
+                    return false;
+                }
+                if kv.activity() != started || kv.running() != 0 {
+                    let worked = batch.elapsed().min(std::time::Duration::from_millis(50));
+                    std::thread::sleep(worked * VACUUM_PAUSE_FACTOR);
+                }
+                batch = std::time::Instant::now();
+                true
+            };
+            if let Err(e) = kv.vacuum_garbage(&mut go_on) {
+                nucleus_platform::log!("nucleus-server: vacuum of deleted rows: {e}");
+            }
+        }
+        self.seen = kv.activity();
+    }
+}
+
 /// [`maintain_until`] with the registry the database's sessions use (its
 /// modules' types, models and index methods), for the rows it deletes.
 pub fn maintain_with(
@@ -685,65 +762,13 @@ pub fn maintain_with(
     std::thread::spawn(move || {
         let policies_every = (MAINTENANCE_EVERY.as_secs() / VACUUM_CHECK_EVERY.as_secs()).max(1);
         let mut tick = 0u64;
-        let mut seen = kv.activity();
-        let mut waiting: Option<std::time::Instant> = None;
+        let mut sweeper = Sweeper::new(kv.as_ref());
         loop {
             if stop.wait(VACUUM_CHECK_EVERY) {
                 return;
             }
             tick += 1;
-            if kv.vacuum_wanted() {
-                let since = *waiting.get_or_insert_with(std::time::Instant::now);
-                let idle = kv.activity() == seen && kv.running() == 0;
-                let forced = since.elapsed() >= VACUUM_FORCE_AFTER;
-                if idle || forced {
-                    let started = kv.activity();
-                    let mut batch = std::time::Instant::now();
-                    let mut go_on = || {
-                        if stop.stopped() {
-                            return false;
-                        }
-                        if !forced {
-                            return kv.activity() == started && kv.running() == 0;
-                        }
-                        let worked = batch.elapsed().min(std::time::Duration::from_millis(50));
-                        std::thread::sleep(worked * VACUUM_PAUSE_FACTOR);
-                        batch = std::time::Instant::now();
-                        true
-                    };
-                    if let Err(e) = kv.vacuum_background(&mut go_on) {
-                        nucleus_platform::log!("nucleus-server: vacuum: {e}");
-                    }
-                }
-                if !kv.vacuum_wanted() {
-                    waiting = None;
-                }
-            } else {
-                waiting = None;
-            }
-            // Where enough rows were deleted since (a table dropped or
-            // emptied, a queue's taken jobs): their key groups swept now,
-            // not after an idle while — no write touches those leaves
-            // again, and their tombstones stay under every scan of them
-            // till a whole vacuum.  Paced while the database is in use.
-            if kv.garbage_due() {
-                let started = kv.activity();
-                let mut batch = std::time::Instant::now();
-                let mut go_on = || {
-                    if stop.stopped() {
-                        return false;
-                    }
-                    if kv.activity() != started || kv.running() != 0 {
-                        let worked = batch.elapsed().min(std::time::Duration::from_millis(50));
-                        std::thread::sleep(worked * VACUUM_PAUSE_FACTOR);
-                    }
-                    batch = std::time::Instant::now();
-                    true
-                };
-                if let Err(e) = kv.vacuum_garbage(&mut go_on) {
-                    nucleus_platform::log!("nucleus-server: vacuum of deleted rows: {e}");
-                }
-            }
+            sweeper.turn(kv.as_ref(), &stop);
             // A new key for the database's files (`ROTATE KEY data`): what
             // the old one sealed sealed again, at full speed while the
             // database is idle, else paced as a forced vacuum is.
@@ -834,7 +859,7 @@ pub fn maintain_with(
                     nucleus_platform::log!("nucleus-server: type checks: {}", e.message);
                 }
             }
-            seen = kv.activity();
+            sweeper.seen = kv.activity();
         }
     })
 }

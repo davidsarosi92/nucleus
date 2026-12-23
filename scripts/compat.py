@@ -146,6 +146,7 @@ FORMATS = [
     ("text index", "disk", "crates/sql/src/text/index/store.rs", r"ROOT_VERSION"),
     ("text index segments", "disk", "crates/sql/src/text/index/segment.rs", r"VERSION"),
     ("range descriptors", "disk", "crates/range/src/desc.rs", r"VERSION"),
+    ("range state", "disk", "crates/raft/src/range.rs", r"STATE_VERSION"),
     ("cluster record", "disk", "crates/raft/src/driver.rs", r"CLUSTER_RECORD_VERSION"),
     ("cluster node records", "disk", "crates/raft/src/driver.rs", r"NODE_RECORD_VERSION"),
     ("PKCS #11 key blobs", "disk", "modules/pkcs11/src/lib.rs", r"BLOB_VERSION"),
@@ -211,10 +212,19 @@ def levels(ref):
     if text is None:
         return None
     c = constants(text)
-    body = text.split("pub const GATES: &[Gate] = &[", 1)[1].split("];", 1)[0]
+    # A gate is a constant of its own or stands in its list; a cluster's
+    # are those CLUSTER_GATES names (none at a tag from before them).
     gates = [{"name": m[1], "level": int(m[2]), "kind": m[3].lower(),
-              "formats": re.findall(r'"([^"]+)"', m[4])} for m in GATE.finditer(body)]
-    return {"oldest": c.get("OLDEST_LEVEL"), "writes": c.get("LEVEL"), "gates": gates}
+              "formats": re.findall(r'"([^"]+)"', m[4])}
+             for m in GATE.finditer(text.split("#[cfg(test)]", 1)[0])]
+    names = {m[2]: m[1] for m in re.finditer(
+        r'pub const (\w+): Gate = Gate\s*\{\s*name:\s*"([^"]+)"', text)}
+    listed = text.split("pub const CLUSTER_GATES: &[Gate] = &[", 1)
+    listed = listed[1].split("];", 1)[0] if len(listed) == 2 else ""
+    cluster = [g for g in gates if re.search(rf"\b{names.get(g['name'], '-')}\b", listed)]
+    return {"oldest": c.get("OLDEST_LEVEL"), "writes": c.get("LEVEL"),
+            "gates": [g for g in gates if g not in cluster],
+            "cluster": c.get("CLUSTER_LEVEL", 1), "cluster_gates": cluster}
 
 
 def snapshot(ref=None):
@@ -321,12 +331,13 @@ def cmd_check():
         bad.append("the levels not found (crates/storage/src/compat.rs: LEVEL, OLDEST_LEVEL)")
     else:
         known = set(srv["formats"]) | {"protocol", "store"}
-        for g in lv["gates"]:
+        for g, top in ([(g, lv["writes"]) for g in lv["gates"]]
+                       + [(g, lv["cluster"]) for g in lv["cluster_gates"]]):
             for f in g["formats"]:
                 if f not in known:
                     bad.append(f"gate {g['name']}: no format {f!r} (scripts/compat.py FORMATS)")
-            if not 2 <= g["level"] <= lv["writes"]:
-                bad.append(f"gate {g['name']}: level {g['level']} outside 2–{lv['writes']}")
+            if not 2 <= g["level"] <= top:
+                bad.append(f"gate {g['name']}: level {g['level']} outside 2–{top}")
     for c in unlisted_constants():
         bad.append(f"{c}: a version constant neither in FORMATS nor in NOT_FORMATS (scripts/compat.py)")
     if parse(srv["version"]) is None:
@@ -434,6 +445,8 @@ def docs_text():
             ["The extension API (modules; `nucleus_sql::ext`)", srv["extension_api"]],
             ["A database's level (`crates/storage/src/compat.rs`; PLAN.md §M29)",
              f"opens {srv['level']['oldest']}–{srv['level']['writes']}, a new one at {srv['level']['writes']}"],
+            ["A cluster's level (the same file; what its nodes alone write)",
+             f"reads up to {srv['level']['cluster']}, a new one at {srv['level']['cluster']}"],
         ]),
         "",
         "A database keeps its level: the newest formats it may be written in.  Each",
@@ -445,6 +458,13 @@ def docs_text():
                [[f"`{g['name']}`", g["level"], g["kind"], ", ".join(g["formats"])]
                 for g in srv["level"]["gates"]])
          if srv["level"]["gates"] else "No gate yet: level 1 is the first release's formats."),
+        "",
+        "A cluster has a level of its own, raised once every node runs a release",
+        "that reads it; its nodes' databases stay at theirs:",
+        "",
+        table(["gate", "level", "kind", "formats"],
+              [[f"`{g['name']}`", g["level"], g["kind"], ", ".join(g["formats"])]
+               for g in srv["level"]["cluster_gates"]]),
         "",
         "Each format a database or its WAL keeps (`disk`) or a cluster's nodes",
         "send one another (`wire`) carries its own version; a newer one is",
@@ -626,13 +646,19 @@ def cmd_release(tag):
             if nl["writes"] != ol["writes"]:
                 raise_("minor", f"level {ol['writes']} → {nl['writes']}: "
                        + ", ".join(g["name"] for g in nl["gates"] if g["level"] > ol["writes"]))
+            if nl.get("cluster", 1) != ol.get("cluster", 1):
+                raise_("minor", f"cluster level {ol.get('cluster', 1)} → {nl['cluster']}: "
+                       + ", ".join(g["name"] for g in nl["cluster_gates"]
+                                   if g["level"] > ol.get("cluster", 1)))
         if ns["extension_api"] != os_["extension_api"]:
             raise_("major", f"extension API {os_['extension_api']} → {ns['extension_api']}")
         for r in sorted(set(ns["formats"]) | set(os_.get("formats", {}))):
             a = os_.get("formats", {}).get(r, {}).get("version")
             b = ns["formats"].get(r, {}).get("version")
             if a != b and a is not None and ol and nl:
-                gated = any(r in g["formats"] and g["level"] > ol["writes"] for g in nl["gates"])
+                gated = (any(r in g["formats"] and g["level"] > ol["writes"] for g in nl["gates"])
+                         or any(r in g["formats"] and g["level"] > ol.get("cluster", 1)
+                                for g in nl.get("cluster_gates", [])))
                 if not gated:
                     errors.append(f"the {r} format {a} → {b} has no gate above level {ol['writes']} "
                                   "(crates/storage/src/compat.rs GATES): an older build of this "

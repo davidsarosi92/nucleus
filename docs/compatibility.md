@@ -18,6 +18,7 @@ they claim (CI).
 | The store (pager and WAL; `crates/storage`) | reads formats 1–4, writes 4 |
 | The extension API (modules; `nucleus_sql::ext`) | 1 |
 | A database's level (`crates/storage/src/compat.rs`; PLAN.md §M29) | opens 1–1, a new one at 1 |
+| A cluster's level (the same file; what its nodes alone write) | reads up to 2, a new one at 2 |
 
 A database keeps its level: the newest formats it may be written in.  Each
 new version of a format, a Raft command or a message between nodes is
@@ -25,6 +26,13 @@ behind a gate, written only once the level reaches it — raised by
 finalization, until when the release before still opens the database:
 
 No gate yet: level 1 is the first release's formats.
+
+A cluster has a level of its own, raised once every node runs a release
+that reads it; its nodes' databases stay at theirs:
+
+| gate | level | kind | formats |
+|---|---|---|---|
+| `cluster-collect` | 2 | persisted | range state |
 
 Each format a database or its WAL keeps (`disk`) or a cluster's nodes
 send one another (`wire`) carries its own version; a newer one is
@@ -62,6 +70,7 @@ refused, naming both, and older ones still read:
 | text index | disk | 1 | `crates/sql/src/text/index/store.rs` |
 | text index segments | disk | 2 | `crates/sql/src/text/index/segment.rs` |
 | range descriptors | disk | 1 | `crates/range/src/desc.rs` |
+| range state | disk | 2 | `crates/raft/src/range.rs` |
 | cluster record | disk | 3 | `crates/raft/src/driver.rs` |
 | cluster node records | disk | 2 | `crates/raft/src/driver.rs` |
 | PKCS #11 key blobs | disk | 1 | `modules/pkcs11/src/lib.rs` |

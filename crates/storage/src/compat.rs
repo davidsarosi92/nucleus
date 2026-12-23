@@ -24,6 +24,15 @@ pub const LEVEL: u32 = 1;
 /// The oldest level this build opens.
 pub const OLDEST_LEVEL: u32 = 1;
 
+/// The newest level of a *cluster* this build's nodes read: what they tell
+/// the driver, and what a new cluster starts at.  A ladder of its own
+/// (gh #61): what only a cluster's nodes write — a Raft command, a range's
+/// stored state — is no reason for every database to be backed up and
+/// raised at its next open, and the nodes' stores stay at the databases'
+/// level, so a node of a cluster not yet finalized goes back to the
+/// release before.
+pub const CLUSTER_LEVEL: u32 = 2;
+
 /// Where a gate's formats go, which decides when it may open (YugabyteDB's
 /// AutoFlags' classes; PLAN.md §M29).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +66,19 @@ pub struct Gate {
 /// (none gated: there was nothing before it).
 pub const GATES: &[Gate] = &[];
 
-/// Whether a database at `level` may write what `gate` guards.
+/// MVCC collection on a cluster (gh #61): the command that collects a
+/// range, and the threshold kept in its state.
+pub const COLLECT: Gate = Gate {
+    name: "cluster-collect",
+    level: 2,
+    kind: GateKind::Persisted,
+    formats: &["range state"],
+};
+
+/// Every gate on a cluster's level ([`CLUSTER_LEVEL`]), oldest first.
+pub const CLUSTER_GATES: &[Gate] = &[COLLECT];
+
+/// Whether a database — a cluster, for its gates — at `level` may write what `gate` guards.
 pub fn open(level: u32, gate: &Gate) -> bool {
     level >= gate.level
 }
@@ -198,16 +219,18 @@ mod tests {
     #[test]
     fn gates_are_unique_ordered_and_within_the_level() {
         let mut names = std::collections::HashSet::new();
-        let mut last = 0;
-        for g in GATES {
-            assert!(names.insert(g.name), "{} twice", g.name);
-            assert!(
-                g.level >= last && g.level >= 2 && g.level <= LEVEL,
-                "{}",
-                g.name
-            );
-            assert!(!g.formats.is_empty(), "{} changes no format", g.name);
-            last = g.level;
+        for (gates, top) in [(GATES, LEVEL), (CLUSTER_GATES, CLUSTER_LEVEL)] {
+            let mut last = 0;
+            for g in gates {
+                assert!(names.insert(g.name), "{} twice", g.name);
+                assert!(
+                    g.level >= last && g.level >= 2 && g.level <= top,
+                    "{}",
+                    g.name
+                );
+                assert!(!g.formats.is_empty(), "{} changes no format", g.name);
+                last = g.level;
+            }
         }
         let g = Gate {
             name: "example",

@@ -650,8 +650,8 @@ pub fn initial_records(
             next_range,
             source,
             // The first node's build's: a new cluster at its level.
-            level: nucleus_storage::compat::LEVEL,
-            fence: nucleus_storage::compat::LEVEL,
+            level: nucleus_storage::compat::CLUSTER_LEVEL,
+            fence: nucleus_storage::compat::CLUSTER_LEVEL,
         }
         .encode(),
     )];
@@ -2788,6 +2788,10 @@ mod tests {
         db
     }
 
+    /// A new cluster's level, and the one after it.
+    const L: u32 = nucleus_storage::compat::CLUSTER_LEVEL;
+    const M: u32 = L + 1;
+
     fn load(db: &Database) -> Driver {
         let t = db.begin(TxnOptions::read_only()).unwrap();
         Driver::load(
@@ -2841,6 +2845,7 @@ mod tests {
             slow: false,
             build: NodeBuild {
                 release: 1,
+                reads: L,
                 ..NodeBuild::default()
             },
         }
@@ -2902,39 +2907,39 @@ mod tests {
             }
         };
         for n in 1..=3 {
-            d.heartbeat(hb(n, 7, 1, 1, false));
+            d.heartbeat(hb(n, 7, L, L, false));
         }
         run(&mut d);
-        assert_eq!(d.level(), (1, 1), "every node reads level 1 only");
+        assert_eq!(d.level(), (L, L), "every node reads the first level only");
         // Two upgraded, one not: mixed, nothing raised.
-        d.heartbeat(hb(1, 8, 2, 1, false));
-        d.heartbeat(hb(2, 8, 2, 1, false));
+        d.heartbeat(hb(1, 8, M, L, false));
+        d.heartbeat(hb(2, 8, M, L, false));
         run(&mut d);
-        assert_eq!(d.level(), (1, 1));
+        assert_eq!(d.level(), (L, L));
         assert!(d.mixed());
         // All three, one holding: nothing raised.
-        d.heartbeat(hb(3, 8, 2, 1, true));
+        d.heartbeat(hb(3, 8, M, L, true));
         run(&mut d);
-        assert_eq!(d.level(), (1, 1));
+        assert_eq!(d.level(), (L, L));
         // None holding: the fence, told in the acks; the level waits for
         // each node to persist it.
-        d.heartbeat(hb(3, 8, 2, 1, false));
+        d.heartbeat(hb(3, 8, M, L, false));
         run(&mut d);
-        assert_eq!(d.level(), (1, 2));
-        let ack = d.heartbeat(hb(1, 8, 2, 2, false));
-        assert_eq!((ack.level, ack.fence), (1, 2));
-        d.heartbeat(hb(2, 8, 2, 2, false));
+        assert_eq!(d.level(), (L, M));
+        let ack = d.heartbeat(hb(1, 8, M, M, false));
+        assert_eq!((ack.level, ack.fence), (L, M));
+        d.heartbeat(hb(2, 8, M, M, false));
         run(&mut d);
-        assert_eq!(d.level(), (1, 2), "node 3 has not persisted it");
-        d.heartbeat(hb(3, 8, 2, 2, false));
+        assert_eq!(d.level(), (L, M), "node 3 has not persisted it");
+        d.heartbeat(hb(3, 8, M, M, false));
         run(&mut d);
-        assert_eq!(d.level(), (2, 2));
+        assert_eq!(d.level(), (M, M));
         assert!(!d.mixed());
         // A node that reads less is refused, told the level; a driver
         // after this one loads it.
-        let ack = d.heartbeat(hb(4, 7, 1, 0, false));
-        assert!(ack.refused && !ack.gone && ack.level == 2, "{ack:?}");
-        assert_eq!(load(&db).level(), (2, 2));
+        let ack = d.heartbeat(hb(4, 7, L, 0, false));
+        assert!(ack.refused && !ack.gone && ack.level == M, "{ack:?}");
+        assert_eq!(load(&db).level(), (M, M));
     }
 
     /// Timestamps from the oracle: a ceiling persisted before the first,

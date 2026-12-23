@@ -739,6 +739,7 @@ fn transactions_under_faults() {
         None => (0..cases).collect(),
     };
     let (mut committed, mut failed, mut oracle_seeds) = (0, 0, 0);
+    let mut collections = 0;
     let mut summaries = Vec::new();
     for seed in seeds {
         let r = SplitMix64::new(seed ^ 0x7478_6e73);
@@ -760,6 +761,8 @@ fn transactions_under_faults() {
         // Coordinators dying in their parallel commits (§M21 T6).
         c.txn_coordinators_die([0, 16][r.below(2) as usize]);
         c.start_txns(clients, keys, [2_000, 20_000][r.below(2) as usize]);
+        // Old versions collected under them (gh #61): half the seeds.
+        c.collecting = r.below(2) == 0;
         let source = c.source;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.chaos(3_000, faults_per_second, 0);
@@ -798,6 +801,7 @@ fn transactions_under_faults() {
                     }
                 }
                 oracle_seeds += u64::from(source == Source::Oracle);
+                collections += c.stats.collections;
                 summaries.push(summary);
             }
             Err(e) => {
@@ -809,7 +813,7 @@ fn transactions_under_faults() {
         }
     }
     eprintln!(
-        "{committed} transactions committed, {failed} given up ({oracle_seeds} seeds from the oracle); serializable; e.g. {:?}",
+        "{committed} transactions committed, {failed} given up ({oracle_seeds} seeds from the oracle), {collections} collections; serializable; e.g. {:?}",
         summaries.last()
     );
 }
@@ -922,7 +926,7 @@ fn rolling_upgrades_under_faults() {
         Some(s) => vec![s],
         None => (0..cases).collect(),
     };
-    let level = nucleus_storage::compat::LEVEL;
+    let level = nucleus_storage::compat::CLUSTER_LEVEL;
     let (mut rollbacks, mut twice, mut refused) = (0, 0, 0);
     let (mut downs, mut replaced) = (0, 0);
     for seed in seeds {

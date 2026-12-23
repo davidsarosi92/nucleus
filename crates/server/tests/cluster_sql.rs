@@ -93,11 +93,29 @@ fn servers(root: &std::path::Path, source: &str) -> (Nodes, Vec<u16>) {
     servers_played(root, source, None)
 }
 
+/// [`servers`], keeping versions written over for `history`.
+fn servers_keeping(root: &std::path::Path, source: &str, history: Duration) -> (Nodes, Vec<u16>) {
+    servers_with(root, source, &|_, c| c.history = history)
+}
+
 /// [`servers`], the third node playing another release, if one is given.
 fn servers_played(
     root: &std::path::Path,
     source: &str,
     played: Option<(u64, u32)>,
+) -> (Nodes, Vec<u16>) {
+    servers_with(root, source, &|i, c| {
+        if i == 2 {
+            c.played = played;
+        }
+    })
+}
+
+/// [`servers`], each node's configuration as `with` leaves it.
+fn servers_with(
+    root: &std::path::Path,
+    source: &str,
+    with: &dyn Fn(usize, &mut KvConfig),
 ) -> (Nodes, Vec<u16>) {
     let one = one_at_a_time();
     let listeners: Vec<TcpListener> = (0..3)
@@ -128,9 +146,7 @@ fn servers_played(
         if i > 0 {
             c.join = vec![address(0)];
         }
-        if i == 2 {
-            c.played = played;
-        }
+        with(i, &mut c);
         let node = KvNode::start(c).unwrap();
         nodes.push(Arc::clone(&node));
         // The node's port: its logins on the server's own store.
@@ -320,7 +336,7 @@ fn a_schema_change_waits_while_releases_are_mixed() {
     let (nodes, ports) = servers_played(
         &root,
         "oracle",
-        Some((release + 1, nucleus_storage::compat::LEVEL)),
+        Some((release + 1, nucleus_storage::compat::CLUSTER_LEVEL)),
     );
     let mut a = client(ports[0]);
     wait("the releases heard", || nodes[0].status().mixed);
@@ -1155,4 +1171,122 @@ fn a_schema_turn_goes_from_server_to_server() {
         "{waited:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What a node's store (its node stopped) holds: the stored entries of
+/// versions, in all, and of the local engine's keys.
+fn stored_versions(dir: &std::path::Path) -> usize {
+    use nucleus_kv::{Database, Kv as _, Options, TxnOptions};
+    let until = Instant::now() + Duration::from_secs(20);
+    let db = loop {
+        match Database::open(dir.join("store"), Options::default()) {
+            Ok(db) => break db,
+            // (Its host's thread lets go of it in a moment.)
+            Err(e) => assert!(Instant::now() < until, "{}: {e}", dir.display()),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let t = db.begin(TxnOptions::read_only()).unwrap();
+    let entries = nucleus_raft::mvcc::entries(t.as_ref(), &[], None).unwrap();
+    entries
+        .iter()
+        // `… 00 01 · 01 · !ts`: a version's.
+        .filter(|(k, _)| k.len() > 11 && k[k.len() - 11..k.len() - 8] == [0, 1, 1])
+        .count()
+}
+
+/// A query's first row, as text; tried again as [`run`] does.
+fn row(c: &mut nucleus_client::Client, sql: &str) -> String {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        match c.execute(sql, &[]) {
+            Ok(r) => return format!("{:?}", r.rows[0]),
+            Err(e) => assert!(Instant::now() < until, "{sql}: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Versions written over are collected on every replica once older than
+/// the history kept (gh #61) — with statements running all the while, none
+/// failing, their sums right — and `AS OF` before it is refused; with the
+/// default history, all are kept.
+#[test]
+fn versions_written_over_are_collected() {
+    const ROWS: i64 = 50;
+    const ROUNDS: i64 = 100;
+    let mut left = Vec::new();
+    for (name, source, history) in [
+        ("gc-oracle", "oracle", Some(Duration::from_secs(2))),
+        ("gc-hlc", "hlc", Some(Duration::from_secs(2))),
+        ("gc-none", "hlc", None),
+    ] {
+        let root = temp(name);
+        let (nodes, ports) = match history {
+            Some(h) => servers_keeping(&root, source, h),
+            None => servers(&root, source),
+        };
+        let mut c = client(ports[0]);
+        run(&mut c, "CREATE TABLE t (id int PRIMARY KEY, n int)");
+        run(
+            &mut c,
+            &format!("INSERT INTO t SELECT g, 0 FROM generate_series(1, {ROWS}) g"),
+        );
+        run(&mut c, "CREATE TABLE gone (id int PRIMARY KEY)");
+        run(
+            &mut c,
+            "INSERT INTO gone SELECT g FROM generate_series(1, 200) g",
+        );
+        run(&mut c, "DELETE FROM gone");
+        std::thread::sleep(Duration::from_millis(50));
+        let then = row(&mut c, "SELECT CAST(now() AS text)");
+        let mut other = client(ports[1]);
+        for i in 1..=ROUNDS {
+            run(&mut c, "UPDATE t SET n = n + 1");
+            if i % 10 == 0 {
+                let r = row(&mut other, "SELECT CAST(sum(n) AS text) FROM t");
+                assert!(r.contains(&format!("\"{}\"", ROWS * i)), "{r}");
+            }
+        }
+        let then = then.split('"').nth(1).expect("a text");
+        let as_of = format!("SELECT CAST(sum(n) AS text) FROM t AS OF SYSTEM TIME '{then}'");
+        if history.is_some() && source == "hlc" {
+            wait("the past collected", || match c.execute(&as_of, &[]) {
+                Ok(_) => false,
+                Err(e) => {
+                    assert!(e.to_string().contains("too old"), "{e}");
+                    true
+                }
+            });
+        } else if source == "hlc" {
+            let r = row(&mut c, &as_of);
+            assert!(r.contains("\"0\""), "the past is kept: {r}");
+        }
+        if history.is_some() {
+            // The history over, a turn and its applies on every replica.
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        let r = row(
+            &mut c,
+            "SELECT CAST(sum(n) AS text), CAST(count(*) AS text) FROM t",
+        );
+        assert!(r.contains(&format!("\"{}\"", ROWS * ROUNDS)), "{r}");
+        assert!(r.contains(&format!("\"{ROWS}\"")), "{r}");
+        let r = row(&mut c, "SELECT CAST(count(*) AS text) FROM gone");
+        assert!(r.contains("\"0\""), "{r}");
+        drop((c, other));
+        drop(nodes);
+        let n: Vec<usize> = (0..3)
+            .map(|i| stored_versions(&root.join(format!("n{i}"))))
+            .collect();
+        eprintln!("{name}: {n:?} versions stored");
+        left.push(n);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    let written = usize::try_from(ROWS * ROUNDS).unwrap();
+    assert!(left[2].iter().all(|&n| n > written), "{left:?}");
+    assert!(
+        left[..2].iter().flatten().all(|&n| n < written / 2),
+        "{left:?}"
+    );
 }

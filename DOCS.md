@@ -2124,7 +2124,9 @@ build's), or below `OLDEST_LEVEL`.  Each new version of a format, a Raft
 command or a message between nodes is behind a `Gate` (name, level, kind
 — `Wire`, `Persisted`, `External` —, the formats it changes); its writer
 checks `compat::open(level, gate)`.  None yet: level 1 is the first
-release's formats.  `scripts/compat.py` reads `LEVEL`, `OLDEST_LEVEL` and
+release's formats.  A cluster's level is a ladder of its own
+(`CLUSTER_LEVEL`, `CLUSTER_GATES`; below): what only a cluster's nodes
+write is no reason to back up and raise every database.  `scripts/compat.py` reads `LEVEL`, `OLDEST_LEVEL` and
 `GATES`: `check` fails on a gate naming no known format or outside
 2…`LEVEL`; `release` fails on a format whose version rose since the
 release before without a gate above that release's level, and asks a
@@ -2223,7 +2225,10 @@ least as new as the range's others where one fits (Elasticsearch's: a
 newer node's copy not sent to an older one).  A server asked to stop
 hands its ranges' leaderships to the other voters first (2 s at most;
 `KvNode::leave`), so none waits out an election while it is upgraded —
-node by node, as CockroachDB drains one.
+node by node, as CockroachDB drains one.  Level 2 (0.4.8) opens
+`cluster-collect` (*Old versions collected*, above in §6's cluster
+part); the nodes' own databases stay at their level, so until the
+cluster is finalized each node goes back to the release before.
 
 **The upgrade guide (§M29 U7)** is `docs/upgrading.md`: what an open
 by a newer release does, the settings, and the steps for an embedded
@@ -3592,7 +3597,9 @@ address it was given, which answers with where the driver is.
 `--advertise` is the address others reach it at (default `--listen`);
 `--node-dead-after <s>` how long a node is unheard before its replicas
 are replaced (default 300; give every node the same — any may run the
-driver).
+driver); `--node-history <s>` how long versions written over are kept
+(default 14400, 4 hours; every node the same — below, *Old versions
+collected*).
 
 **The replicated key-value store.**  `M` (version 16): get, put,
 delete, compare-and-set on a key from `01` (below are the cluster's
@@ -3878,6 +3885,38 @@ each seed's history is written in Elle's list-append EDN, which
 `scripts/sim-elle.sh` checks with elle-cli: strict serializability with
 the oracle, serializability with hybrid clocks (§M21 T8).
 
+**Old versions collected** (gh #61; `nucleus_server::collect`,
+`nucleus_raft::mvcc`).  A cluster keeps a version of a key for each
+commit that wrote it, on every replica of its range; those written over
+longer ago than `--node-history` (4 hours) are removed.  Each range has a
+*threshold* in its replicated state: below it nothing is read or written
+any more, on any member.  Its leader looks for keys with something to
+remove in a snapshot of its own store, off Raft's thread, and proposes
+them in commands of at most 512 keys (`TxnOp::Collect`), which raise the
+threshold and delete, on every member alike, the versions older than the
+newest at or below it, that one too if it is a deletion, and read marks
+as old.  The threshold is the history behind a timestamp the cluster's
+source has given out, never ahead of it.  A range is looked through when
+a thousand of its versions, and a fifth of the keys the last look left,
+were written over and are old enough, and twice after a node's start (the
+counts are in memory); each piece is followed by a pause four times as
+long as it took.  What was deleted in a node's own store is then swept as
+a single server sweeps its tables (§5).
+- A transaction that began before the threshold is told so by the answers
+  it knows: its read moves above it, its earlier reads fail their
+  refresh, and it is run again (`40001`).  So the history is also the
+  longest a transaction — a dump's, too — may read at one snapshot.
+- The command and the threshold are behind the gate `cluster-collect`,
+  the cluster's level 2 (§6.3): nothing is collected until every node
+  runs a release that knows them.
+- The simulator's leaders collect up to 0–150 ms behind the clock, far
+  closer than a server, under its faults, splits and merges; its
+  histories stay serializable (2,000 seeds).
+
+> **New in 0.4.8.** A cluster removes versions written over once they are older than `--node-history <seconds>` (4 hours unless given); before, it kept every one.
+
+> **Changed in 0.4.8.** On a cluster, `AS OF SYSTEM TIME` further back than `--node-history` may fail with `72000`, and a transaction open for longer with `40001`; before, both went on, every version being kept.
+
 **SQL on the cluster** (`nucleus_server::clusterkv`, §M21 T7).  `nucleus
 server <dir> --join … --cluster-sql <host:port>` serves SQL there on the
 cluster's ranges: every transaction a coordinator's (above), the
@@ -3892,9 +3931,9 @@ time).  `FROM t AS OF SYSTEM TIME expr` (and `BEGIN … AS OF`, the
 session's `read_as_of`) is served on a cluster of hybrid clocks
 (`--timestamps hlc`; an oracle's timestamps say nothing of the wall:
 refused there): a read-only transaction at that time (`Txn::at`: nothing
-uncertain — the reader named its time), every version being kept (no
-MVCC collection on a cluster yet).  `follower_read_timestamp()` is now
-less 3 s.
+uncertain — the reader named its time), as far back as versions are
+kept (`--node-history`, above; past it `72000`, snapshot too old).
+`follower_read_timestamp()` is now less 3 s.
 - *A range's floor closes it.*  A range's scan floor (the whole range's
   read mark, raised by scans) pushes every write the log applies after
   it above it — on every member alike, the push being the apply's — and

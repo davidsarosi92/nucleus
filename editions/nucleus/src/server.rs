@@ -111,6 +111,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut locality = String::new();
     let mut advertise = None::<String>;
     let mut node_dead_after = None::<u64>;
+    let mut node_history = None::<u64>;
     let mut cluster_sql = None::<String>;
     let mut replica_user = DEFAULT_USER.to_string();
     let mut replica_password = std::env::var("NUCLEUS_REPLICA_PASSWORD")
@@ -314,6 +315,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         .ok()
                         .filter(|&n: &u64| n >= 1)
                         .ok_or_else(|| format!("--node-dead-after {s}: seconds, at least 1"))?,
+                );
+            }
+            "--node-history" => {
+                let s = rest.next().ok_or("--node-history needs seconds")?;
+                node_history = Some(
+                    s.parse()
+                        .ok()
+                        .filter(|&n: &u64| n >= 10)
+                        .ok_or_else(|| format!("--node-history {s}: seconds, at least 10"))?,
                 );
             }
             "--cluster-sql" => {
@@ -922,6 +932,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if let Some(s) = node_dead_after {
             c.set_dead_after(std::time::Duration::from_secs(s));
         }
+        if let Some(s) = node_history {
+            c.history = std::time::Duration::from_secs(s);
+        }
         let n = nucleus_server::kvnode::KvNode::start(c).map_err(|e| format!("cluster: {e}"))?;
         nucleus_platform::log!(
             "nucleus: node {} of the cluster's ranges, at {address}{}",
@@ -937,11 +950,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else if !locality.is_empty()
         || advertise.is_some()
         || node_dead_after.is_some()
+        || node_history.is_some()
         || cluster_sql.is_some()
     {
         return Err(
-            "--locality, --advertise, --node-dead-after and --cluster-sql go with --join (or \
-             after `nucleus cluster init`)"
+            "--locality, --advertise, --node-dead-after, --node-history and --cluster-sql go \
+             with --join (or after `nucleus cluster init`)"
                 .into(),
         );
     } else {

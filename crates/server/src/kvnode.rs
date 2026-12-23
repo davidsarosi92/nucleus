@@ -84,7 +84,15 @@ pub struct KvConfig {
     /// different releases (PLAN.md §M29 U5, U6), a release before the
     /// first played so.
     pub played: Option<(u64, u32)>,
+    /// How long the versions of a key written over are kept (gh #61):
+    /// how long a transaction may run, and how far back `AS OF` reads.
+    /// Every node's the same: a range's leader collects it by its own.
+    pub history: Duration,
 }
+
+/// How long a node keeps versions written over, unless told
+/// ([`KvConfig::history`]; CockroachDB's 4 hours).
+pub const HISTORY: Duration = Duration::from_secs(4 * 3600);
 
 impl KvConfig {
     /// A node unheard for `d` taken for dead (its replicas replaced);
@@ -113,6 +121,7 @@ impl KvConfig {
             },
             hold: false,
             played: None,
+            history: HISTORY,
         }
     }
 }
@@ -161,7 +170,11 @@ fn new_id() -> io::Result<NodeId> {
     }
 }
 
-fn open(dir: &Path, setup: &nucleus_raft::node::Setup) -> io::Result<nucleus_raft::node::Node> {
+/// The node in `dir`, and its store (for [`crate::collect`]).
+fn open(
+    dir: &Path,
+    setup: &nucleus_raft::node::Setup,
+) -> io::Result<(nucleus_raft::node::Node, Database)> {
     // Checkpointed every 64 MiB of log, not 1 GiB as a database is: a
     // node's restart replays its store's log, and a replica back soon is
     // what the cluster needs (§M23 B5: a node killed after 340 MiB of
@@ -177,8 +190,9 @@ fn open(dir: &Path, setup: &nucleus_raft::node::Setup) -> io::Result<nucleus_raf
         .map_err(|e| io::Error::other(format!("the ranges' store: {e}")))?;
     let fs = Arc::new(RealFs::new(SyncPolicy::default()));
     std::fs::create_dir_all(dir.join("raft"))?;
-    host::open_node(fs, &dir.join("raft"), db, setup)
-        .map_err(|e| io::Error::other(format!("the ranges' log: {e:?}")))
+    let node = host::open_node(fs, &dir.join("raft"), db.clone(), setup)
+        .map_err(|e| io::Error::other(format!("the ranges' log: {e:?}")))?;
+    Ok((node, db))
 }
 
 /// Where a cluster's transactions' timestamps come from, as `cluster init
@@ -229,7 +243,7 @@ pub fn init(
         replicas,
         source,
     );
-    let mut node = open(dir, &setup)?;
+    let (mut node, _) = open(dir, &setup)?;
     // Its first ranges written through.
     while let Some(round) = node
         .persist()
@@ -342,6 +356,15 @@ pub struct KvNode {
     call_timeout: Duration,
     /// A tick of its clock.
     tick: Duration,
+    /// Its collector's end ([`crate::collect`]), and its thread.
+    stop: crate::Stop,
+    collector: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for KvNode {
+    fn drop(&mut self) {
+        self.stop_collector();
+    }
 }
 
 impl std::fmt::Debug for KvNode {
@@ -375,7 +398,7 @@ impl KvNode {
         if let Some((release, reads)) = config.played {
             (setup.build.release, setup.build.reads) = (release, reads);
         }
-        let node = open(&config.dir, &setup)?;
+        let (node, db) = open(&config.dir, &setup)?;
         let call_timeout = Duration::from_secs(5);
         let mut join = config.join.clone();
         for a in read_peers(&config.dir) {
@@ -403,6 +426,8 @@ impl KvNode {
             answered: Mutex::new(BTreeMap::new()),
             call_timeout,
             tick: config.tick,
+            stop: crate::Stop::new(),
+            collector: Mutex::new(None),
         });
         let weak = Arc::downgrade(&node);
         let dir = config.dir.clone();
@@ -413,6 +438,12 @@ impl KvNode {
         std::thread::Builder::new()
             .name("nucleus-probe".into())
             .spawn(move || probe_silent(&weak))?;
+        let weak = Arc::downgrade(&node);
+        let stop = node.stop.clone();
+        let collector = std::thread::Builder::new()
+            .name("nucleus-collect".into())
+            .spawn(move || crate::collect::run(&weak, db, config.history, &stop))?;
+        *lock(&node.collector) = Some(collector);
         Ok(node)
     }
 
@@ -441,7 +472,25 @@ impl KvNode {
     /// hold it (its front ends' threads) may still ask it.  For a process
     /// that runs nodes and goes on without them (tests).
     pub fn stop(&self) {
+        self.stop.stop();
         self.host.stop_shared();
+        self.stop_collector();
+    }
+
+    /// Its collector's end waited for: it holds the node's store open.
+    fn stop_collector(&self) {
+        self.stop.stop();
+        // (Dropped by the collector itself, the last to hold it.)
+        if let Some(c) = lock(&self.collector).take()
+            && c.thread().id() != std::thread::current().id()
+        {
+            let _ = c.join();
+        }
+    }
+
+    /// Command `op` run by this node, if it leads its key's range.
+    pub(crate) fn call_here(&self, op: Op) -> Answer {
+        self.host.call(op)
     }
 
     /// A request to the driver, if it runs here: whether it was taken and
@@ -512,8 +561,9 @@ impl KvNode {
             WireOp::Delete { key } => Op::Delete { key },
             WireOp::Cas { key, from, to } => Op::Cas { key, from, to },
             WireOp::Txn { op } => match TxnOp::from_bytes(&op) {
+                // (A leader's own, never another's to ask.)
+                Some(TxnOp::Collect { .. }) | None => return Reply::Unavailable,
                 Some(op) => Op::Txn(op),
-                None => return Reply::Unavailable,
             },
             WireOp::TxnWhere { op, fragment: f } => match TxnOp::from_bytes(&op) {
                 Some(op @ TxnOp::Scan { .. }) => {

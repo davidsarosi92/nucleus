@@ -169,6 +169,11 @@ pub(super) const CLOSE_LAG: Micros = 20_000;
 /// How often a simulated leader closes its ranges.
 pub(super) const CLOSE_EVERY: Micros = 5_000;
 
+/// How often a simulated leader collects its ranges' old versions, and
+/// how far behind its wall at most (gh #61).
+pub(super) const COLLECT_EVERY: Micros = 20_000;
+pub(super) const COLLECT_LAG: Micros = 150_000;
+
 /// What a client asks of the simulation.
 #[derive(Debug)]
 enum Want {
@@ -734,7 +739,17 @@ impl Cluster {
         self.txns.die = n;
     }
 
-    /// Its transactional clients.
+    /// The latest timestamp a client was given.
+    pub(super) fn highest_given(&self) -> Hybrid {
+        self.txns
+            .clients
+            .iter()
+            .map(|c| c.port.borrow().highest)
+            .max()
+            .unwrap_or(Hybrid::ZERO)
+    }
+
+    /// How many clients run transactions.
     pub fn txn_clients(&self) -> usize {
         self.txns.clients.len()
     }

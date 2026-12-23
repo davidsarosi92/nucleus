@@ -135,7 +135,8 @@ usage:
                       [--replica-user <name>] [--replica-password <pw> (or
                       NUCLEUS_REPLICA_PASSWORD)]]
                      [--join <host:port>,…] [--locality k=v,…] [--advertise <host:port>]
-                     [--node-dead-after <s>] [--cluster-sql <host:port>]
+                     [--node-dead-after <s>] [--node-history <s>]
+                     [--cluster-sql <host:port>]
                      [--upgrade auto|hold] [--upgrade-backup on|off|<dir>]
                      [--upgrade-backup-keep <duration>]
                                     the server: --config reads its settings
@@ -301,7 +302,11 @@ usage:
                                     replaced once it is unheard for
                                     --node-dead-after (default 300; give
                                     every node the same: any may run the
-                                    driver); --cluster-sql serves SQL on
+                                    driver); versions written over are
+                                    kept for --node-history (default 14400,
+                                    4 hours; every node the same): how long
+                                    a transaction may run and how far back
+                                    AS OF reads; --cluster-sql serves SQL on
                                     the cluster's ranges there, every
                                     transaction across them (§M21)
   nucleus branch <dir> create <name> [--from <branch>] [--at <time> --history <duration>]

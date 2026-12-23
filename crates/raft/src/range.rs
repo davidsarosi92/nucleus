@@ -69,6 +69,7 @@ use crate::codec::{Reader, Writer};
 use crate::kv::{Command, Op, Out, Value};
 use crate::multi::GroupId;
 use crate::mvcc::Mark;
+use crate::time::Hybrid;
 use crate::{Index, NodeId, Term};
 
 /// A range's first index: its state starts as a snapshot here.
@@ -222,6 +223,12 @@ pub fn get(t: &dyn KvTxn, k: &[u8]) -> Result<Option<Value>> {
     t.get(k)
 }
 
+/// The form of a range's stored state: 2 may hold a threshold (gh #61),
+/// written only from the cluster's level of
+/// [`nucleus_storage::compat::COLLECT`] and only once there is one; form 1
+/// is read.
+pub const STATE_VERSION: u8 = 2;
+
 /// A range's state machine on a node: its descriptor and whether frozen,
 /// as its local keys hold them (its keys and sessions in the store).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,7 +240,25 @@ pub struct Range {
     /// Its scan floor (§M21 T2): the highest timestamp its keys were
     /// scanned at — a write at or below it is pushed above it.
     pub floor: Mark,
+    /// The threshold it is collected up to (gh #61, [`crate::mvcc`]'s
+    /// *Collection*): below it nothing is read or written any more.
+    pub gone: Hybrid,
+    /// The versions written over since it was loaded here.
+    pub over: Tally,
 }
+
+/// A count kept in memory beside a range's state, no part of it: each
+/// member's its own, and any two equal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Tally(pub u64);
+
+impl PartialEq for Tally {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Tally {}
 
 /// A range's command of its own (not a client's).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,6 +433,8 @@ impl Range {
             desc,
             frozen: false,
             floor: Mark::default(),
+            gone: Hybrid::ZERO,
+            over: Tally::default(),
         }
     }
 
@@ -429,19 +456,24 @@ impl Range {
         t.put(&local(self.id(), DESC), &w.0)
     }
 
-    /// Whether frozen (bit 0) and its floor, if it has one (bit 1; a
-    /// range stored before §M21 has none).
+    /// Whether frozen (bit 0), its floor, if it has one (bit 1; a range
+    /// stored before §M21 has none), and its threshold, if it was ever
+    /// collected (bit 2; [`STATE_VERSION`]).
     fn write_head(&self, w: &mut Writer) {
         let floored = self.floor != Mark::default();
-        w.u8(u8::from(self.frozen) | (u8::from(floored) << 1));
+        let collected = self.gone != Hybrid::ZERO;
+        w.u8(u8::from(self.frozen) | (u8::from(floored) << 1) | (u8::from(collected) << 2));
         if floored {
             self.floor.write(w);
         }
+        if collected {
+            w.u64(self.gone.raw());
+        }
     }
 
-    fn read_head(r: &mut Reader<'_>) -> Option<(bool, Mark)> {
+    fn read_head(r: &mut Reader<'_>) -> Option<(bool, Mark, Hybrid)> {
         let flags = r.u8()?;
-        if flags > 3 {
+        if flags > 7 {
             return None;
         }
         let floor = if flags & 2 != 0 {
@@ -449,16 +481,23 @@ impl Range {
         } else {
             Mark::default()
         };
-        Some((flags & 1 != 0, floor))
+        let gone = if flags & 4 != 0 {
+            Hybrid::from_raw(r.u64()?)
+        } else {
+            Hybrid::ZERO
+        };
+        Some((flags & 1 != 0, floor, gone))
     }
 
     fn decode_saved(v: &[u8]) -> Option<Self> {
         let mut r = Reader::new(v);
-        let (frozen, floor) = Self::read_head(&mut r)?;
+        let (frozen, floor, gone) = Self::read_head(&mut r)?;
         Some(Self {
             desc: Descriptor::decode(r.rest()).ok()?,
             frozen,
             floor,
+            gone,
+            over: Tally::default(),
         })
     }
 
@@ -490,9 +529,9 @@ impl Range {
                     seq: c.seq,
                 });
             }
-            let floor = self.floor;
-            let out = execute(t, &mut self.floor, &c.op)?;
-            if self.floor != floor {
+            let (floor, gone) = (self.floor, self.gone);
+            let out = execute(t, self, &c.op)?;
+            if self.floor != floor || self.gone != gone {
                 self.save(t)?;
             }
             set_session(t, id, c.client, c.seq, &out)?;
@@ -534,6 +573,7 @@ impl Range {
                 });
                 // Its keys were scanned as this range's were.
                 state.floor = self.floor;
+                state.gone = self.gone;
                 self.desc.end = Some(at);
                 self.desc.generation = generation;
                 self.save(t)?;
@@ -595,9 +635,10 @@ impl Range {
                 self.desc.end = span.end.clone();
                 self.desc.generation = d.generation.max(span.generation) + 1;
                 // Its keys' scans kept: the higher floor (its marks came
-                // with its keys).
+                // with its keys); the higher threshold, too.
                 if let Some(h) = &here {
                     self.floor.raise(h.range.floor.ts, h.range.floor.txn);
+                    self.gone = self.gone.max(h.range.gone);
                 }
                 // Its sessions joined: each client's later command kept
                 // (a client has one command out, so the later is the last
@@ -635,7 +676,7 @@ fn unreadable(id: u64, bytes: &[u8]) -> nucleus_kv::Error {
 }
 
 /// A client's operation run on the store: its result.
-fn execute(t: &mut dyn KvTxn, floor: &mut Mark, op: &Op) -> Result<Out> {
+fn execute(t: &mut dyn KvTxn, range: &mut Range, op: &Op) -> Result<Out> {
     Ok(match op {
         Op::Put { key, value } => {
             t.put(key, value)?;
@@ -659,7 +700,10 @@ fn execute(t: &mut dyn KvTxn, floor: &mut Mark, op: &Op) -> Result<Out> {
             was
         }
         Op::Get { key } => t.get(key)?,
-        Op::Txn(op) => Some(crate::mvcc::apply(t, floor, op)?.encode()),
+        Op::Txn(op) => Some(
+            crate::mvcc::apply(t, &mut range.floor, &mut range.gone, &mut range.over.0, op)?
+                .encode(),
+        ),
         Op::Batch { writes } => {
             for (k, v) in writes {
                 match v {
@@ -837,7 +881,7 @@ impl Image {
     }
 
     pub(crate) fn decode(r: &mut Reader<'_>) -> Option<Self> {
-        let (frozen, floor) = Range::read_head(r)?;
+        let (frozen, floor, gone) = Range::read_head(r)?;
         let desc = Descriptor::decode(r.bytes()?).ok()?;
         let voters = (0..r.u32()?).map(|_| r.u64()).collect::<Option<_>>()?;
         let pairs = (0..r.u32()?)
@@ -855,6 +899,8 @@ impl Image {
                 desc,
                 frozen,
                 floor,
+                gone,
+                over: Tally::default(),
             },
             voters,
             pairs,
@@ -1210,9 +1256,8 @@ mod tests {
             Effect::Moved { client: 2, seq: 1 }
         );
         let frozen = Range {
-            desc: r.desc.clone(),
             frozen: true,
-            floor: Mark::default(),
+            ..Range::new(r.desc.clone())
         };
         assert_eq!(r, frozen);
         let merge = Admin::Merge {
@@ -1453,5 +1498,59 @@ mod tests {
             overlap(4, &d(3, Some(4), 7), &[(7, d(4, None, 7))], &history),
             Some(vec![])
         );
+    }
+
+    #[test]
+    fn a_threshold_is_stored_split_merged_and_sent() {
+        let db = engine();
+        let mut l = Range::new(desc(1, 0, None, 0));
+        let mut t = db.begin(TxnOptions::default()).unwrap();
+        create(t.as_mut(), &l, &[1], INIT_INDEX).unwrap();
+        t.commit().unwrap();
+        let collect = |k: u64, at| {
+            Op::Txn(crate::mvcc::TxnOp::Collect {
+                start: key(k),
+                threshold: Hybrid::at(at),
+                keys: Vec::new(),
+                most: 1,
+            })
+        };
+        run(&db, &mut l, &cmd(9, 1, collect(0, 10)));
+        assert_eq!(l.gone, Hybrid::at(10));
+        let held = |id| {
+            let t = db.begin(TxnOptions::read_only()).unwrap();
+            load(t.as_ref(), id).unwrap().unwrap().range
+        };
+        assert_eq!(held(1), l);
+        let split = Admin::Split {
+            at: key(5),
+            right: 2,
+            voters: vec![1],
+            generation: 0,
+        };
+        let Effect::Split { state, .. } = run(&db, &mut l, &split.encode()) else {
+            panic!("split");
+        };
+        let mut r = *state;
+        assert_eq!(r.gone, Hybrid::at(10));
+        run(&db, &mut r, &cmd(9, 2, collect(5, 20)));
+        // A snapshot's image carries it.
+        let t = db.begin(TxnOptions::read_only()).unwrap();
+        let image = Image::read(t.as_ref(), 2).unwrap().unwrap();
+        drop(t);
+        let mut w = Writer::default();
+        image.encode(&mut w);
+        let back = Image::decode(&mut Reader::new(&w.0)).unwrap();
+        assert_eq!(back.range.gone, Hybrid::at(20));
+        // Merged: the higher.
+        let g = r.desc.generation;
+        run(&db, &mut r, &Admin::Freeze { generation: g }.encode());
+        let merge = Admin::Merge {
+            right: 2,
+            span: r.desc.clone(),
+            generation: l.desc.generation,
+        };
+        run(&db, &mut l, &merge.encode());
+        assert_eq!((l.gone, held(1).gone), (Hybrid::at(20), Hybrid::at(20)));
     }
 }

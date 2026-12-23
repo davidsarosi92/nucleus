@@ -34,6 +34,21 @@
 //! the read mark.  Keys `[a, b)` are then `[00 25 · body(a),
 //! 00 25 · body(b))` ([`span`]).
 //!
+//! **Collection** (gh #61).  Versions no read may ask for any more are
+//! removed by a command of the log, [`TxnOp::Collect`]: it raises the
+//! range's *threshold* ([`crate::range::Range::gone`]) and, of the keys it
+//! names, deletes every version older than the newest at or below it (that
+//! one too if it is a deletion).  Below the threshold nothing is read or
+//! written any more, on any member: a read there is told to move above it,
+//! a refresh from below fails, a write is too old ([`below`]) — so which
+//! versions went is never seen.  The threshold must be no later than a
+//! timestamp the cluster's source gave out already: it pushes writes above
+//! it, and one pushed past what an oracle has given would come after
+//! transactions that begin later.  How far behind that it is (the sender
+//! of [`Collect`](TxnOp::Collect) decides) is only how long a transaction
+//! may run and how far back `AS OF` reads.  The
+//! idea is CockroachDB's GC threshold (and TiKV's safe point).
+//!
 //! Nothing here is replicated by itself: the range's state machine
 //! applies these as its log's commands, so every member holds the same.
 
@@ -711,14 +726,21 @@ fn refreshes(
 /// A read-only command — a read, reads, a scan or scans, a refresh —
 /// answered as [`apply`] answers it, but from a node's lease rather than
 /// its log (gh #37): nothing written, the marks it leaves given to
-/// `mark` (a key's) and `floor` (the range's, for a span) instead.
+/// `mark` (a key's) and `floor` (the range's, for a span) instead;
+/// `gone` the range's threshold.
 /// `None`: not a read-only command.
 pub fn evaluate_read(
     t: &mut dyn KvTxn,
     floor: &mut Mark,
+    gone: Hybrid,
     op: &TxnOp,
     mark: &mut dyn FnMut(&[u8], Hybrid, TxnId),
 ) -> Result<Option<TxnOut>> {
+    if !matches!(op, TxnOp::Write { .. } | TxnOp::OnePhase { .. })
+        && let Some(out) = below(t, op, gone)?
+    {
+        return Ok(Some(out));
+    }
     let mut one = |t: &dyn KvTxn, k: &[u8], ts: Hybrid, limit: Hybrid, txn: Option<TxnId>| {
         let r = look(t, k, ts, limit.max(ts), txn)?;
         if let Read::Value(..) = &r {
@@ -814,28 +836,26 @@ fn pushed(t: &dyn KvTxn, floor: &Mark, k: &[u8], ts: Hybrid, txn: TxnId) -> Resu
     Ok(mark(t, k)?.push(ts, txn).max(floor.push(ts, txn)))
 }
 
-/// Intent `i` written on its key `k` (pushed above reads after it).
-pub fn write(t: &mut dyn KvTxn, floor: &Mark, k: &[u8], i: &Intent) -> Result<Written> {
+/// Intent `i` written on its key `k` (pushed above reads after it);
+/// `over` counted up if a version is there to be written over.
+pub fn write(
+    t: &mut dyn KvTxn,
+    floor: &Mark,
+    over: &mut u64,
+    k: &[u8],
+    i: &Intent,
+) -> Result<Written> {
     let old = intent(t, k)?;
     if let Some(o) = &old
         && o.txn != i.txn
     {
         return Ok(Written::Locked(o.clone()));
     }
-    // Its own intent there, the same value at or above this write's
-    // timestamp: this write again — a call given up and asked elsewhere
-    // while the first still ran (gh #41's forwards), or an earlier
-    // round's, late — answered as the intent stands.  Moved above a read
-    // since, an intent a staging record counts as written would leave
-    // the staged timestamp after the commit was answered, and a recovery,
-    // finding it missing, abort a transaction told committed (gh #47).
-    if let Some(o) = &old
-        && i.ts <= o.ts
-        && i.value == o.value
-    {
-        return Ok(Written::Done(o.ts));
+    if let Some(at) = stands(old.as_ref(), i) {
+        return Ok(Written::Done(at));
     }
-    if let Some(n) = newest(t, k)?
+    let newest = newest(t, k)?;
+    if let Some(n) = newest
         && n >= i.ts
     {
         return Ok(Written::TooOld(n));
@@ -849,7 +869,22 @@ pub fn write(t: &mut dyn KvTxn, floor: &Mark, k: &[u8], i: &Intent) -> Result<Wr
         ..i.clone()
     };
     t.put(&kind_key(k, INTENT), &w.encode())?;
+    *over += u64::from(newest.is_some());
     Ok(Written::Done(at))
+}
+
+/// The timestamp `old` stands at, if it is `i` written already.
+///
+/// Its own intent there, the same value at or above this write's
+/// timestamp: this write again — a call given up and asked elsewhere
+/// while the first still ran (gh #41's forwards), or an earlier round's,
+/// late — answered as the intent stands.  Moved above a read since, an
+/// intent a staging record counts as written would leave the staged
+/// timestamp after the commit was answered, and a recovery, finding it
+/// missing, abort a transaction told committed (gh #47).
+fn stands(old: Option<&Intent>, i: &Intent) -> Option<Hybrid> {
+    old.filter(|o| o.txn == i.txn && i.ts <= o.ts && i.value == o.value)
+        .map(|o| o.ts)
 }
 
 /// What a transaction came to, for its intents.
@@ -890,26 +925,30 @@ pub enum OnePhase {
 
 /// Transaction `txn`'s writes, all on this range, committed at `ts` in
 /// one step if nothing is in the way (§M21 T3: no intent, no record) —
-/// pushed, not committed, if `above` is past `ts`.
+/// pushed, not committed, if `above` is past `ts`; `over` counted up by
+/// the versions written over.
 pub fn one_phase(
     t: &mut dyn KvTxn,
     floor: &Mark,
+    over: &mut u64,
     txn: TxnId,
     ts: Hybrid,
     writes: &[Put],
     above: Hybrid,
 ) -> Result<OnePhase> {
     let mut push = ts.max(above);
+    let mut had = 0;
     for (k, _) in writes {
         if let Some(i) = intent(t, k)?
             && i.txn != txn
         {
             return Ok(OnePhase::Locked(k.clone(), i));
         }
-        if let Some(n) = newest(t, k)?
-            && n >= ts
-        {
-            return Ok(OnePhase::TooOld(n));
+        if let Some(n) = newest(t, k)? {
+            if n >= ts {
+                return Ok(OnePhase::TooOld(n));
+            }
+            had += 1;
         }
         push = push.max(pushed(t, floor, k, ts, txn)?);
     }
@@ -923,7 +962,210 @@ pub fn one_phase(
             t.delete(&kind_key(k, INTENT))?;
         }
     }
+    *over += had;
     Ok(OnePhase::Done)
+}
+
+/// The answer of `op` where it asks for what a range collected up to
+/// `gone` no longer tells: a read below it is told to move there, as from
+/// an uncertain version, a refresh from below that it changed, a write at
+/// or below it that it is too old — the answers these commands have
+/// already, so whoever asks does what is right, of whatever release.
+/// `None`: nothing of it is below.
+fn below(t: &dyn KvTxn, op: &TxnOp, gone: Hybrid) -> Result<Option<TxnOut>> {
+    if gone == Hybrid::ZERO {
+        return Ok(None);
+    }
+    Ok(match op {
+        TxnOp::Read { ts, .. } if *ts < gone => Some(TxnOut::Read(Read::Uncertain(gone))),
+        TxnOp::Reads { ts, keys, .. } if *ts < gone => {
+            Some(TxnOut::Reads(vec![Read::Uncertain(gone); keys.len()]))
+        }
+        TxnOp::Scan { ts, .. } if *ts < gone => Some(TxnOut::Scanned(Scan::Uncertain(gone))),
+        TxnOp::Scans { ts, spans, .. } if *ts < gone => {
+            Some(TxnOut::Scans(vec![Scan::Uncertain(gone); spans.len()]))
+        }
+        TxnOp::Refresh { from, .. } if *from < gone => Some(TxnOut::Refreshed(false)),
+        // (Its intent there already stands, whatever was collected since.)
+        TxnOp::Write { key, intent: i }
+            if i.ts <= gone && stands(intent(t, key)?.as_ref(), i).is_none() =>
+        {
+            Some(TxnOut::Written(Written::TooOld(gone)))
+        }
+        TxnOp::OnePhase { ts, .. } if *ts <= gone => Some(TxnOut::OnePhase(OnePhase::TooOld(gone))),
+        _ => None,
+    })
+}
+
+/// Of `keys`, the versions no read at or above `gone` sees removed, at
+/// most `most` of them, and the read marks at or below it (no write goes
+/// there any more).  How many entries went, and whether some were left.
+fn collect(t: &mut dyn KvTxn, keys: &[Vec<u8>], gone: Hybrid, most: u32) -> Result<(u32, bool)> {
+    let (mut removed, mut left) = (0u32, false);
+    for k in keys {
+        let from = version_key(k, gone);
+        let to = kind_key(k, VERSION + 1);
+        // The newest at or below `gone`, what it holds, and those older,
+        // as many as may still go.
+        let (newest, older) = {
+            let mut it = t.scan(Bound::Included(&from), Bound::Excluded(&to))?;
+            let newest = it.next().transpose()?;
+            let room = most.saturating_sub(removed) as usize;
+            let older: Vec<Vec<u8>> = it
+                .take(room.saturating_add(1))
+                .map(|e| e.map(|e| e.0))
+                .collect::<Result<_>>()?;
+            (newest, older)
+        };
+        let room = most.saturating_sub(removed) as usize;
+        let more = older.len() > room;
+        for old in older.iter().take(room) {
+            t.delete(old)?;
+            removed += 1;
+        }
+        if more {
+            left = true;
+            continue;
+        }
+        // A deletion with nothing under it any more says nothing: gone
+        // too — only then: an older version left would be read again.
+        if let Some((at, v)) = newest {
+            let mut r = Reader::new(&v);
+            if read_value(&mut r)
+                .ok_or_else(|| corrupt("version"))?
+                .is_none()
+            {
+                t.delete(&at)?;
+                removed += 1;
+            }
+        }
+        let m = mark(t, k)?;
+        if m != Mark::default() && m.ts <= gone {
+            t.delete(&kind_key(k, MARK))?;
+            removed += 1;
+        }
+    }
+    Ok((removed, left))
+}
+
+/// What a look for keys to collect found ([`garbage`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Garbage {
+    /// Keys with something [`TxnOp::Collect`] would remove.
+    pub keys: Vec<Vec<u8>>,
+    /// The keys met that stay.
+    pub kept: u64,
+    /// Where to look on (`None`: the span is done).
+    pub next: Option<Vec<u8>>,
+}
+
+/// Keys of `[start, end)` holding what collecting up to `gone` removes,
+/// `most` at most, some `entries` stored entries looked at: a pass over a
+/// store's snapshot, by a range's leader before it proposes
+/// [`TxnOp::Collect`] — what the command removes, its apply decides anew.
+pub fn garbage(
+    t: &dyn KvTxn,
+    start: &[u8],
+    end: Option<&[u8]>,
+    gone: Hybrid,
+    most: usize,
+    entries: usize,
+) -> Result<Garbage> {
+    let (mut from, to) = span(start, end);
+    let mut out = Garbage::default();
+    let mut looked = 0;
+    'seek: loop {
+        let mut it = t.scan(Bound::Included(&from), Bound::Excluded(&to))?;
+        // The key being read, its entries' common start, what they say.
+        let mut key: Option<(Vec<u8>, Vec<u8>, Look)> = None;
+        loop {
+            let entry = it.next().transpose()?;
+            if let (Some((_, prefix, l)), Some((stored, v))) = (&mut key, &entry)
+                && stored.starts_with(prefix)
+            {
+                looked += 1;
+                l.take(&stored[prefix.len()..], v, gone)?;
+            } else {
+                if let Some((k, _, l)) = key.take() {
+                    if l.mark && !l.stays {
+                        out.keys.push(k);
+                    } else {
+                        out.kept += 1;
+                    }
+                }
+                let Some((stored, v)) = entry else {
+                    return Ok(out);
+                };
+                let (client, n) = split_prefix(&stored).ok_or_else(|| corrupt("entry"))?;
+                if out.keys.len() >= most || looked >= entries {
+                    out.next = Some(client);
+                    return Ok(out);
+                }
+                looked += 1;
+                let mut l = Look::default();
+                l.take(&stored[n..], &v, gone)?;
+                key = Some((client, stored[..n].to_vec(), l));
+            }
+            if key.as_ref().is_some_and(|(.., l)| l.goes) {
+                // Its other entries skipped, however many.
+                let (k, ..) = key.take().expect("one");
+                from = after(&k);
+                out.kept += 1;
+                let next = successor(&k);
+                out.keys.push(k);
+                if out.keys.len() >= most || looked >= entries {
+                    out.next = Some(next);
+                    return Ok(out);
+                }
+                continue 'seek;
+            }
+        }
+    }
+}
+
+/// What a key's entries say so far ([`garbage`]).
+#[derive(Default)]
+struct Look {
+    /// Versions at or below the threshold met.
+    old: u32,
+    /// One of them goes: a second, or a newest that is a deletion.
+    goes: bool,
+    /// Something of the key stays.
+    stays: bool,
+    /// Its read mark may go (with the key: a mark alone, left by a read
+    /// of a key not there, or deleted and collected).
+    mark: bool,
+}
+
+impl Look {
+    /// One entry (`rest`: its stored key from its kind on).
+    fn take(&mut self, rest: &[u8], v: &[u8], gone: Hybrid) -> Result<()> {
+        match rest.first() {
+            Some(&VERSION) => {
+                self.stays = true;
+                let raw = rest
+                    .get(1..9)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u64::from_be_bytes)
+                    .ok_or_else(|| corrupt("version"))?;
+                if Hybrid::from_raw(!raw) <= gone {
+                    self.old += 1;
+                    let deletion = read_value(&mut Reader::new(v))
+                        .ok_or_else(|| corrupt("version"))?
+                        .is_none();
+                    self.goes = self.old > 1 || deletion;
+                }
+            }
+            Some(&MARK) => {
+                let m = Mark::read(&mut Reader::new(v)).ok_or_else(|| corrupt("read mark"))?;
+                self.mark = m.ts <= gone;
+                self.stays |= !self.mark;
+            }
+            // An intent, a record.
+            _ => self.stays = true,
+        }
+        Ok(())
+    }
 }
 
 /// Transaction `txn`'s record beside `anchor`.
@@ -1174,6 +1416,21 @@ pub enum TxnOp {
         #[allow(missing_docs)]
         op: RecordOp,
     },
+    /// The range holding `start` collected up to `threshold`: of `keys`,
+    /// what no read at or above it sees removed, `most` entries at most
+    /// (so an apply stays short).  Proposed only from the cluster's level
+    /// of [`nucleus_storage::compat::COLLECT`]: a release before cannot
+    /// read it.
+    Collect {
+        /// The range's start.
+        start: Vec<u8>,
+        #[allow(missing_docs)]
+        threshold: Hybrid,
+        /// The keys, as [`garbage`] found them; the apply looks anew.
+        keys: Vec<Vec<u8>>,
+        #[allow(missing_docs)]
+        most: u32,
+    },
 }
 
 /// A [`TxnOp`]'s result.
@@ -1199,6 +1456,9 @@ pub enum TxnOut {
     Record(Option<Record>),
     /// Whether the intent queried was there.
     Found(bool),
+    /// The entries a collection removed, and whether it left some of its
+    /// keys' for another.
+    Collected(u32, bool),
 }
 
 fn outcome(w: &mut Writer, o: Outcome) {
@@ -1258,7 +1518,9 @@ impl TxnOp {
             | TxnOp::Read { key, .. }
             | TxnOp::Resolve { key, .. }
             | TxnOp::Query { key, .. } => key,
-            TxnOp::Scan { start, .. } | TxnOp::Refresh { start, .. } => start,
+            TxnOp::Scan { start, .. }
+            | TxnOp::Refresh { start, .. }
+            | TxnOp::Collect { start, .. } => start,
             TxnOp::OnePhase { writes, .. } => writes.first().map_or(&[][..], |w| &w.0),
             TxnOp::Reads { keys, .. } => keys.first().map_or(&[][..], Vec::as_slice),
             TxnOp::Scans { spans, .. } => spans.first().map_or(&[][..], |s| &s.0),
@@ -1271,6 +1533,10 @@ impl TxnOp {
         match self {
             TxnOp::OnePhase { writes, .. } => writes.iter().map(|w| w.0.as_slice()).collect(),
             TxnOp::Reads { keys, .. } => keys.iter().map(Vec::as_slice).collect(),
+            TxnOp::Collect { start, keys, .. } => std::iter::once(start)
+                .chain(keys)
+                .map(Vec::as_slice)
+                .collect(),
             TxnOp::Scans { spans, .. } => spans.iter().map(|s| s.0.as_slice()).collect(),
             _ => vec![self.key()],
         }
@@ -1302,6 +1568,18 @@ impl TxnOp {
 
     pub(crate) fn encode(&self, w: &mut Writer) {
         match self {
+            TxnOp::Collect {
+                start,
+                threshold,
+                keys: ks,
+                most,
+            } => {
+                w.u8(13);
+                w.bytes(start);
+                w.u64(threshold.raw());
+                keys(w, ks);
+                w.u32(*most);
+            }
             TxnOp::Write { key, intent } => {
                 w.u8(1);
                 w.bytes(key);
@@ -1603,6 +1881,12 @@ impl TxnOp {
                 by: read_id(r)?,
                 prevent: tag == 8,
             },
+            13 => TxnOp::Collect {
+                start: r.bytes()?.to_vec(),
+                threshold: ts(r)?,
+                keys: read_keys(r)?,
+                most: r.u32()?,
+            },
             _ => return None,
         })
     }
@@ -1739,6 +2023,11 @@ impl TxnOut {
                 w.u8(6);
                 w.u8(u8::from(*b));
             }
+            TxnOut::Collected(n, left) => {
+                w.u8(11);
+                w.u32(*n);
+                w.u8(u8::from(*left));
+            }
             TxnOut::Found(b) => {
                 w.u8(8);
                 w.u8(u8::from(*b));
@@ -1795,6 +2084,7 @@ impl TxnOut {
             }
             6 => TxnOut::Refreshed(read_bool(r)?),
             8 => TxnOut::Found(read_bool(r)?),
+            11 => TxnOut::Collected(r.u32()?, read_bool(r)?),
             7 => TxnOut::OnePhase(match r.u8()? {
                 0 => OnePhase::Done,
                 1 => OnePhase::Locked(r.bytes()?.to_vec(), Intent::read(r)?),
@@ -1815,10 +2105,31 @@ pub fn older(a_ts: Hybrid, a: TxnId, b_ts: Hybrid, b: TxnId) -> bool {
 }
 
 /// `op` applied to a range's keys (its state machine's turn), `floor`
-/// the range's scan floor (raised by scans and refreshes of spans).
-pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> {
+/// the range's scan floor (raised by scans and refreshes of spans), `gone`
+/// the threshold it is collected up to, `over` counted up by the versions
+/// written over.
+pub fn apply(
+    t: &mut dyn KvTxn,
+    floor: &mut Mark,
+    gone: &mut Hybrid,
+    over: &mut u64,
+    op: &TxnOp,
+) -> Result<TxnOut> {
+    if let Some(out) = below(t, op, *gone)? {
+        return Ok(out);
+    }
     Ok(match op {
-        TxnOp::Write { key, intent } => TxnOut::Written(write(t, floor, key, intent)?),
+        TxnOp::Collect {
+            threshold,
+            keys,
+            most,
+            ..
+        } => {
+            *gone = (*gone).max(*threshold);
+            let (removed, left) = collect(t, keys, *gone, *most)?;
+            TxnOut::Collected(removed, left)
+        }
+        TxnOp::Write { key, intent } => TxnOut::Written(write(t, floor, over, key, intent)?),
         TxnOp::Read {
             key,
             ts,
@@ -1885,7 +2196,7 @@ pub fn apply(t: &mut dyn KvTxn, floor: &mut Mark, op: &TxnOp) -> Result<TxnOut> 
             ts,
             writes,
             above,
-        } => TxnOut::OnePhase(one_phase(t, floor, *txn, *ts, writes, *above)?),
+        } => TxnOut::OnePhase(one_phase(t, floor, over, *txn, *ts, writes, *above)?),
         TxnOp::Query {
             key,
             txn,
@@ -2211,19 +2522,19 @@ mod tests {
         // Transaction 1 writes at 10; others reading at or above it are
         // held, below it see nothing; it sees its own.
         assert_eq!(
-            write(t, &f, k, &intent_of(1, 10, Some(b"one"))).unwrap(),
+            write(t, &f, &mut 0, k, &intent_of(1, 10, Some(b"one"))).unwrap(),
             Written::Done(at(10))
         );
         assert!(matches!(rd(t, 10, Some(2)), Read::Locked(i) if i.txn == 1));
         assert_eq!(rd(t, 9, None), Read::Value(None, None));
         assert_eq!(rd(t, 1, Some(1)), Read::Value(Some(b"one".to_vec()), None));
         assert!(matches!(
-            write(t, &f, k, &intent_of(2, 20, Some(b"two"))).unwrap(),
+            write(t, &f, &mut 0, k, &intent_of(2, 20, Some(b"two"))).unwrap(),
             Written::Locked(i) if i.txn == 1
         ));
         // Rewritten by its own: not below its earlier.
         assert_eq!(
-            write(t, &f, k, &intent_of(1, 10, Some(b"uno"))).unwrap(),
+            write(t, &f, &mut 0, k, &intent_of(1, 10, Some(b"uno"))).unwrap(),
             Written::Done(at(10))
         );
         assert!(resolve(t, k, 1, Outcome::Commit(at(15))).unwrap());
@@ -2234,7 +2545,7 @@ mod tests {
             Read::Value(Some(b"uno".to_vec()), Some(at(15)))
         );
         assert_eq!(
-            write(t, &f, k, &intent_of(2, 15, Some(b"two"))).unwrap(),
+            write(t, &f, &mut 0, k, &intent_of(2, 15, Some(b"two"))).unwrap(),
             Written::TooOld(at(15))
         );
         // Uncertain: a version above the read but within its limit.
@@ -2244,12 +2555,12 @@ mod tests {
         );
         // A delete committed at 30, a write aborted.
         assert_eq!(
-            write(t, &f, k, &intent_of(3, 30, None)).unwrap(),
+            write(t, &f, &mut 0, k, &intent_of(3, 30, None)).unwrap(),
             Written::Done(at(30))
         );
         assert!(resolve(t, k, 3, Outcome::Commit(at(30))).unwrap());
         assert_eq!(
-            write(t, &f, k, &intent_of(4, 40, Some(b"four"))).unwrap(),
+            write(t, &f, &mut 0, k, &intent_of(4, 40, Some(b"four"))).unwrap(),
             Written::Done(at(40))
         );
         assert!(resolve(t, k, 4, Outcome::Abort).unwrap());
@@ -2261,7 +2572,7 @@ mod tests {
         assert_eq!(newest(t, k).unwrap(), Some(at(30)));
         // A neighbour key's versions never seen through `k`.
         assert_eq!(
-            write(t, &f, b"k\x00", &intent_of(5, 60, Some(b"x"))).unwrap(),
+            write(t, &f, &mut 0, b"k\x00", &intent_of(5, 60, Some(b"x"))).unwrap(),
             Written::Done(at(60))
         );
         assert!(resolve(t, b"k\x00", 5, Outcome::Commit(at(60))).unwrap());
@@ -2279,11 +2590,11 @@ mod tests {
         read(t, b"k", at(20), at(20), Some(5)).unwrap();
         assert_eq!(mark(t, b"k").unwrap(), Mark { ts: at(20), txn: 5 });
         assert_eq!(
-            write(t, &floor, b"j", &intent_of(5, 20, Some(b"y"))).unwrap(),
+            write(t, &floor, &mut 0, b"j", &intent_of(5, 20, Some(b"y"))).unwrap(),
             Written::Done(at(20))
         );
         assert_eq!(
-            write(t, &floor, b"k", &intent_of(1, 10, Some(b"x"))).unwrap(),
+            write(t, &floor, &mut 0, b"k", &intent_of(1, 10, Some(b"x"))).unwrap(),
             Written::Done(at(20).next())
         );
         // A scan at 30 meets the intent; once resolved, reads; raises the
@@ -2300,7 +2611,7 @@ mod tests {
         );
         assert_eq!(floor.ts, at(30));
         assert_eq!(
-            write(t, &floor, b"z", &intent_of(2, 10, Some(b"y"))).unwrap(),
+            write(t, &floor, &mut 0, b"z", &intent_of(2, 10, Some(b"y"))).unwrap(),
             Written::Done(at(30).next())
         );
         // A partial scan: where to go on from.
@@ -2312,15 +2623,15 @@ mod tests {
         // One phase: refused while a push is needed, done when not.
         let ws = vec![(b"q".to_vec(), Some(b"1".to_vec()))];
         assert_eq!(
-            one_phase(t, &floor, 3, at(39), &ws, Hybrid::ZERO).unwrap(),
+            one_phase(t, &floor, &mut 0, 3, at(39), &ws, Hybrid::ZERO).unwrap(),
             OnePhase::Pushed(at(40).next())
         );
         assert_eq!(
-            one_phase(t, &floor, 3, at(41), &ws, Hybrid::ZERO).unwrap(),
+            one_phase(t, &floor, &mut 0, 3, at(41), &ws, Hybrid::ZERO).unwrap(),
             OnePhase::Done
         );
         assert_eq!(
-            one_phase(t, &floor, 4, at(41), &ws, Hybrid::ZERO).unwrap(),
+            one_phase(t, &floor, &mut 0, 4, at(41), &ws, Hybrid::ZERO).unwrap(),
             OnePhase::TooOld(at(41))
         );
         assert_eq!(
@@ -2335,7 +2646,7 @@ mod tests {
         let mut t = db.begin(TxnOptions::default()).unwrap();
         let t = t.as_mut();
         let mut floor = Mark::default();
-        write(t, &floor, b"b", &intent_of(1, 10, Some(b"x"))).unwrap();
+        write(t, &floor, &mut 0, b"b", &intent_of(1, 10, Some(b"x"))).unwrap();
         resolve(t, b"b", 1, Outcome::Commit(at(10))).unwrap();
         // Read at 5 by txn 9: refreshing to 8 is clean, to 12 not.
         assert!(refresh(t, &mut floor, b"b", None, at(5), at(8), 9).unwrap());
@@ -2347,7 +2658,7 @@ mod tests {
         assert!(refresh(t, &mut floor, b"c", Some(None), at(1), at(40), 9).unwrap());
         assert_eq!(floor, Mark { ts: at(40), txn: 9 });
         // Another's intent in the window: not clean; one's own: clean.
-        write(t, &floor, b"d", &intent_of(2, 50, Some(b"y"))).unwrap();
+        write(t, &floor, &mut 0, b"d", &intent_of(2, 50, Some(b"y"))).unwrap();
         assert!(!refresh(t, &mut floor, b"d", None, at(1), at(60), 9).unwrap());
         assert!(refresh(t, &mut floor, b"d", None, at(1), at(60), 2).unwrap());
     }
@@ -2475,19 +2786,24 @@ mod tests {
             op,
         };
         assert_eq!(
-            apply(t, &mut f, &op(RecordOp::Get)).unwrap(),
+            apply(t, &mut f, &mut { Hybrid::ZERO }, &mut 0, &op(RecordOp::Get)).unwrap(),
             TxnOut::Record(None)
         );
         let begun = apply(
             t,
             &mut f,
+            &mut { Hybrid::ZERO },
+            &mut 0,
             &op(RecordOp::Begin {
                 ts: at(5),
                 now: at(6),
             }),
         )
         .unwrap();
-        assert_eq!(apply(t, &mut f, &op(RecordOp::Get)).unwrap(), begun);
+        assert_eq!(
+            apply(t, &mut f, &mut { Hybrid::ZERO }, &mut 0, &op(RecordOp::Get)).unwrap(),
+            begun
+        );
         assert_eq!(entries(t, b"a", Some(b"a\x00")).unwrap().len(), 1);
         assert_eq!(record(t, b"a", 8).unwrap(), None);
     }
@@ -2498,7 +2814,7 @@ mod tests {
         let mut tx = db.begin(TxnOptions::default()).unwrap();
         let t = tx.as_mut();
         let floor = Mark::default();
-        write(t, &floor, b"a", &intent_of(5, 10, Some(b"x"))).unwrap();
+        write(t, &floor, &mut 0, b"a", &intent_of(5, 10, Some(b"x"))).unwrap();
         assert!(query(t, b"a", 5, at(10), Some(9)).unwrap());
         assert!(query(t, b"a", 5, at(12), Some(9)).unwrap());
         // Above the staged timestamp: not there.
@@ -2507,20 +2823,20 @@ mod tests {
         // it lands where it was meant to.
         assert!(!query(t, b"d", 5, at(20), None).unwrap());
         assert_eq!(
-            write(t, &floor, b"d", &intent_of(5, 15, Some(b"z"))).unwrap(),
+            write(t, &floor, &mut 0, b"d", &intent_of(5, 15, Some(b"z"))).unwrap(),
             Written::Done(at(15))
         );
         // Not written yet: prevented — written later, it lands above.
         assert!(!query(t, b"b", 5, at(20), Some(9)).unwrap());
         assert_eq!(
-            write(t, &floor, b"b", &intent_of(5, 15, Some(b"y"))).unwrap(),
+            write(t, &floor, &mut 0, b"b", &intent_of(5, 15, Some(b"y"))).unwrap(),
             Written::Done(at(20).next())
         );
         assert!(!query(t, b"b", 5, at(20), Some(9)).unwrap());
         // Its own recovery prevents its own late write too.
         assert!(!query(t, b"c", 5, at(20), Some(5)).unwrap());
         assert_eq!(
-            write(t, &floor, b"c", &intent_of(5, 15, None)).unwrap(),
+            write(t, &floor, &mut 0, b"c", &intent_of(5, 15, None)).unwrap(),
             Written::Done(at(20).next())
         );
     }
@@ -2538,20 +2854,29 @@ mod tests {
         let t = tx.as_mut();
         let floor = Mark::default();
         let i = intent_of(5, 10, Some(b"x"));
-        assert_eq!(write(t, &floor, b"a", &i).unwrap(), Written::Done(at(10)));
+        assert_eq!(
+            write(t, &floor, &mut 0, b"a", &i).unwrap(),
+            Written::Done(at(10))
+        );
         // Read since by another, above it.
         raise_mark(t, b"a", at(30), 9).unwrap();
-        assert_eq!(write(t, &floor, b"a", &i).unwrap(), Written::Done(at(10)));
+        assert_eq!(
+            write(t, &floor, &mut 0, b"a", &i).unwrap(),
+            Written::Done(at(10))
+        );
         assert_eq!(intent(t, b"a").unwrap().map(|i| i.ts), Some(at(10)));
         assert!(
             query(t, b"a", 5, at(10), Some(9)).unwrap(),
             "where its staged record counts it"
         );
         assert_eq!(
-            write(t, &floor, b"a", &intent_of(5, 40, Some(b"x"))).unwrap(),
+            write(t, &floor, &mut 0, b"a", &intent_of(5, 40, Some(b"x"))).unwrap(),
             Written::Done(at(40))
         );
-        assert_eq!(write(t, &floor, b"a", &i).unwrap(), Written::Done(at(40)));
+        assert_eq!(
+            write(t, &floor, &mut 0, b"a", &i).unwrap(),
+            Written::Done(at(40))
+        );
     }
 
     #[test]
@@ -2569,6 +2894,12 @@ mod tests {
             op,
         };
         for op in [
+            TxnOp::Collect {
+                start: b"a".to_vec(),
+                threshold: at(7),
+                keys: vec![b"a".to_vec(), Vec::new(), b"k\x00".to_vec()],
+                most: 9,
+            },
             TxnOp::Write {
                 key: b"k".to_vec(),
                 intent: i.clone(),
@@ -2739,6 +3070,7 @@ mod tests {
             TxnOut::Scanned(Scan::Locked(b"k".to_vec(), i.clone())),
             TxnOut::Scanned(Scan::Uncertain(at(1))),
             TxnOut::Refreshed(false),
+            TxnOut::Collected(5, true),
             TxnOut::Found(true),
             TxnOut::Resolved(true),
             TxnOut::OnePhase(OnePhase::Done),
@@ -2751,5 +3083,206 @@ mod tests {
             assert_eq!(TxnOut::decode(&out.encode()), Some(out));
         }
         assert_eq!(Intent::decode(&i.encode()), Some(i));
+    }
+
+    /// A key's versions as `(ts, value)`, newest first.
+    fn versions(t: &dyn KvTxn, k: &[u8]) -> Vec<(u64, Option<Vec<u8>>)> {
+        let (from, to) = (kind_key(k, VERSION), kind_key(k, VERSION + 1));
+        t.scan(Bound::Included(&from), Bound::Excluded(&to))
+            .unwrap()
+            .map(|e| {
+                let (key, v) = e.unwrap();
+                let raw = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+                let ts = Hybrid::from_raw(!raw);
+                (ts.micros(), read_value(&mut Reader::new(&v)).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_collection_leaves_what_reads_from_its_threshold_see() {
+        let db = db();
+        let mut tx = db.begin(TxnOptions::default()).unwrap();
+        let t = tx.as_mut();
+        let put = |t: &mut dyn KvTxn, k: &[u8], ts, v: Option<&[u8]>| {
+            put_version(t, k, at(ts), v).unwrap();
+        };
+        // Written over; deleted, then written; deleted; one version; one
+        // newer than the threshold alone; a key whose name holds zeros.
+        for ts in [10, 20, 30, 40] {
+            put(t, b"a", ts, Some(&[ts as u8]));
+        }
+        put(t, b"b", 10, Some(b"x"));
+        put(t, b"b", 20, None);
+        put(t, b"b", 40, Some(b"y"));
+        put(t, b"c", 10, Some(b"x"));
+        put(t, b"c", 30, None);
+        put(t, b"d", 10, Some(b"x"));
+        put(t, b"e", 40, Some(b"x"));
+        put(t, b"f\x00", 10, None);
+        // Marks: of a key not there, below and above; beside a value.
+        raise_mark(t, b"g", at(25), 7).unwrap();
+        raise_mark(t, b"h", at(35), 7).unwrap();
+        raise_mark(t, b"a", at(25), 7).unwrap();
+        // Another's intent over versions to collect: it stays.
+        let f = Mark::default();
+        put(t, b"i", 10, Some(b"1"));
+        put(t, b"i", 20, Some(b"2"));
+        let theirs = intent_of(9, 25, Some(b"3"));
+        assert_eq!(
+            write(t, &f, &mut 0, b"i", &theirs).unwrap(),
+            Written::Done(at(25))
+        );
+
+        let gone = at(30);
+        let found = garbage(t, b"a", None, gone, 100, 1000).unwrap();
+        let want: Vec<Vec<u8>> = [&b"a"[..], b"b", b"c", b"f\x00", b"g", b"i"]
+            .iter()
+            .map(|k| k.to_vec())
+            .collect();
+        assert_eq!((&found.keys, found.next), (&want, None));
+        // The same, found a piece at a time.
+        for (most, entries) in [(1, 1000), (100, 1), (2, 3)] {
+            let (mut keys, mut from) = (Vec::new(), b"a".to_vec());
+            loop {
+                let g = garbage(t, &from, None, gone, most, entries).unwrap();
+                keys.extend(g.keys);
+                match g.next {
+                    Some(n) => from = n,
+                    None => break,
+                }
+            }
+            assert_eq!(keys, want, "{most} {entries}");
+        }
+
+        let seen = |t: &mut dyn KvTxn| -> Vec<_> {
+            [30, 35, 40, 50]
+                .iter()
+                .flat_map(|&ts| {
+                    [
+                        &b"a"[..],
+                        b"b",
+                        b"c",
+                        b"d",
+                        b"e",
+                        b"f\x00",
+                        b"g",
+                        b"h",
+                        b"i",
+                    ]
+                    .map(|k| match look(t, k, at(ts), at(ts), None).unwrap() {
+                        Read::Value(v, _) => Read::Value(v, None),
+                        r => r,
+                    })
+                })
+                .collect()
+        };
+        let before = seen(t);
+        // A few entries a command: every one between leaves the reads.
+        let (mut floor, mut limit, mut over) = (Mark::default(), Hybrid::ZERO, 0);
+        let mut rounds = 0;
+        loop {
+            let op = TxnOp::Collect {
+                start: b"a".to_vec(),
+                threshold: gone,
+                keys: want.clone(),
+                most: 1,
+            };
+            let out = apply(t, &mut floor, &mut limit, &mut over, &op).unwrap();
+            assert_eq!(seen(t), before, "round {rounds}");
+            rounds += 1;
+            match out {
+                TxnOut::Collected(_, false) => break,
+                TxnOut::Collected(n, true) => assert!(n > 0, "no way on"),
+                o => panic!("{o:?}"),
+            }
+            assert!(rounds < 100);
+        }
+        assert_eq!(limit, gone);
+        assert_eq!(
+            versions(t, b"a"),
+            [(40, Some(vec![40])), (30, Some(vec![30]))]
+        );
+        assert_eq!(versions(t, b"b"), [(40, Some(b"y".to_vec()))]);
+        assert_eq!(versions(t, b"i"), [(20, Some(b"2".to_vec()))]);
+        assert_eq!(intent(t, b"i").unwrap(), Some(theirs));
+        for k in [&b"c"[..], b"f\x00", b"g"] {
+            let (from, to) = (kind_key(k, INTENT), after(k));
+            assert_eq!(next_key(t, &from, &to).unwrap(), None, "{k:?}");
+        }
+        assert_eq!(mark(t, b"h").unwrap().ts, at(35));
+        assert_eq!(
+            garbage(t, b"a", None, gone, 100, 1000).unwrap().keys.len(),
+            0
+        );
+    }
+
+    #[test]
+    fn nothing_is_read_or_written_below_the_threshold() {
+        let db = db();
+        let mut tx = db.begin(TxnOptions::default()).unwrap();
+        let t = tx.as_mut();
+        let (mut floor, mut gone, mut over) = (Mark::default(), Hybrid::ZERO, 0);
+        let mine = intent_of(4, 20, Some(b"v"));
+        write(t, &floor, &mut 0, b"m", &mine).unwrap();
+        let mut run =
+            |t: &mut dyn KvTxn, op: TxnOp| apply(t, &mut floor, &mut gone, &mut over, &op).unwrap();
+        run(
+            t,
+            TxnOp::Collect {
+                start: b"a".to_vec(),
+                threshold: at(30),
+                keys: Vec::new(),
+                most: 1,
+            },
+        );
+        let read = |ts| TxnOp::Read {
+            key: b"k".to_vec(),
+            ts: at(ts),
+            limit: at(ts),
+            txn: Some(1),
+        };
+        assert_eq!(run(t, read(29)), TxnOut::Read(Read::Uncertain(at(30))));
+        assert_eq!(run(t, read(30)), TxnOut::Read(Read::Value(None, None)));
+        let refresh = |from| TxnOp::Refresh {
+            start: b"k".to_vec(),
+            end: None,
+            from: at(from),
+            to: at(40),
+            txn: 1,
+        };
+        assert_eq!(run(t, refresh(29)), TxnOut::Refreshed(false));
+        assert_eq!(run(t, refresh(30)), TxnOut::Refreshed(true));
+        let put = |ts| TxnOp::Write {
+            key: b"w".to_vec(),
+            intent: intent_of(1, ts, Some(b"v")),
+        };
+        assert_eq!(run(t, put(30)), TxnOut::Written(Written::TooOld(at(30))));
+        assert_eq!(run(t, put(31)), TxnOut::Written(Written::Done(at(31))));
+        // One written before, sent again: as it stands.
+        let again = TxnOp::Write {
+            key: b"m".to_vec(),
+            intent: mine,
+        };
+        assert_eq!(run(t, again), TxnOut::Written(Written::Done(at(20))));
+        let one = |ts| TxnOp::OnePhase {
+            txn: 2,
+            ts: at(ts),
+            writes: vec![(b"o".to_vec(), Some(b"v".to_vec()))],
+            above: Hybrid::ZERO,
+        };
+        assert_eq!(run(t, one(30)), TxnOut::OnePhase(OnePhase::TooOld(at(30))));
+        assert_eq!(run(t, one(31)), TxnOut::OnePhase(OnePhase::Done));
+        // The threshold never falls.
+        run(
+            t,
+            TxnOp::Collect {
+                start: b"a".to_vec(),
+                threshold: at(5),
+                keys: Vec::new(),
+                most: 1,
+            },
+        );
+        assert_eq!(run(t, read(29)), TxnOut::Read(Read::Uncertain(at(30))));
     }
 }

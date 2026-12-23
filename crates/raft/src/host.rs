@@ -174,6 +174,9 @@ pub struct Status {
     pub level: u32,
     /// An upgrade under way, as it knows ([`Node::mixed`]).
     pub mixed: bool,
+    /// The versions written over in each range it holds a member of, since
+    /// it was loaded here (gh #61).
+    pub over: std::collections::BTreeMap<GroupId, u64>,
 }
 
 /// Where frames for a host go in: cloneable, for a transport's threads.
@@ -244,7 +247,7 @@ pub fn joining_node(id: NodeId, address: &[u8], locality: &[u8]) -> Setup {
         slow_sync: 100_000,
         build: crate::driver::NodeBuild {
             release: nucleus_storage::compat::this_release(),
-            reads: nucleus_storage::compat::LEVEL,
+            reads: nucleus_storage::compat::CLUSTER_LEVEL,
             knows: 0,
             hold: false,
         },
@@ -1412,6 +1415,13 @@ impl Run {
                 let app = self.node.apps.get(&g).filter(|a| a.ready)?;
                 Some((app.range().desc.clone(), r.leader()))
             })
+            .collect();
+        s.over = self
+            .node
+            .apps
+            .iter()
+            .filter(|(_, a)| a.ready)
+            .map(|(&g, a)| (g, a.range().over.0))
             .collect();
         s.left = self.node.left();
         s.level = self.node.cluster_level();

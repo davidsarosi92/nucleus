@@ -23,6 +23,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
   others had any to run (gh #62).  The servers take turns now, in the
   order the statements came (`Kv::schema_turn`), and a process's own
   sessions do as well.
+- Fixed: a cluster kept every version of every key for good, on each
+  replica, and what was deleted in a node's own store as well (gh #61).
+  Versions written over are removed once older than `--node-history`
+  (4 hours): how far back `AS OF` reads there, and how long a transaction
+  may run.  Behind the cluster's level 2: from when every node runs this
+  release.  A cluster's level is counted apart from a database's, which
+  stays 1.  5,000 updates of 50 rows: 5,465 versions stored on each of
+  three nodes → 60.
 - Releases: every Maven Central artifact (the Java driver, the Android
   library, the Hibernate dialect, the Spring Boot starter) is held until
   2027-01-21, when Maven Central's grace period for December's releases

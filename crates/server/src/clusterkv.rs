@@ -101,6 +101,7 @@ fn error(e: txn::Error, key: &[u8]) -> Error {
     match e {
         txn::Error::Retry(_) => Error::Conflict { key: key.to_vec() },
         txn::Error::Ambiguous => Error::OutcomeUnknown,
+        txn::Error::TooOld => Error::SnapshotTooOld,
         txn::Error::Unavailable => Error::Storage(
             "the cluster's ranges could not be reached in time (§M21): not committed".into(),
         ),
@@ -472,8 +473,8 @@ impl Drop for SchemaTurn {
 impl Kv for ClusterKv {
     fn begin(&self, opts: TxnOptions) -> Result<Box<dyn KvTxn>> {
         // A snapshot in the past (`AS OF`, §M25 G4): read-only at its
-        // timestamp, read near — every version is kept on a cluster (no
-        // MVCC collection yet), so any past one is whole.
+        // timestamp, read near — whole while its versions are kept
+        // (gh #61: `KvConfig::history`), refused once they are not.
         if let Some(at) = opts.at {
             let ts = Hybrid::from_raw(u64::from(at));
             return Ok(Box::new(ClusterTxn {

@@ -576,6 +576,8 @@ pub struct Stats {
     pub timestamps: u64,
     /// Transactional commands answered (§M21).
     pub txn_commands: u64,
+    /// Collections of a range's old versions proposed (gh #61).
+    pub collections: u64,
     /// Nodes stopped for a clock off (§M21 T5).
     pub clock_stops: u64,
     /// Nodes stopped as too old for the cluster's level (§M29 U5).
@@ -691,6 +693,9 @@ pub struct Cluster {
     /// Leaders close their ranges: in [`chaos`](Self::chaos) (settling,
     /// the logs must come to rest).
     closing: bool,
+    /// Its leaders collect their ranges' old versions (gh #61).
+    pub collecting: bool,
+    collected_at: BTreeMap<NodeId, Micros>,
     next_command: u64,
     /// The terms some node led, by group, and when first seen leading.
     led: BTreeMap<(GroupId, Term), Micros>,
@@ -865,6 +870,8 @@ impl Cluster {
             client_target: BTreeMap::new(),
             closers: BTreeMap::new(),
             closing: false,
+            collecting: false,
+            collected_at: BTreeMap::new(),
             next_command: 0,
             led: BTreeMap::new(),
             trace: std::env::var_os("NUCLEUS_SIM_TRACE").is_some(),
@@ -875,7 +882,7 @@ impl Cluster {
             replicas,
             replacing: None,
             replacements_per_second: 0,
-            new_build: (1, nucleus_storage::compat::LEVEL),
+            new_build: (1, nucleus_storage::compat::CLUSTER_LEVEL),
             kv_ops_per_second: 0,
             workload,
             groups,
@@ -1394,6 +1401,77 @@ impl Cluster {
         self.drain(id);
     }
 
+    /// Node `id`'s ranges it leads collected (gh #61) every
+    /// [`txn::COLLECT_EVERY`], up to a threshold drawn from nothing to
+    /// [`txn::COLLECT_LAG`] behind its wall — far closer than a server's,
+    /// so transactions running and reads in the past meet it all the
+    /// time —, a few keys and entries a command, as a node's collector
+    /// proposes them.  With the oracle, behind the latest timestamp it
+    /// gave a client: the walls say nothing of its.
+    fn collect_ranges(&mut self, id: NodeId) {
+        let now = self.now;
+        let last = self.collected_at.entry(id).or_insert(0);
+        if now < *last + txn::COLLECT_EVERY {
+            return;
+        }
+        *last = now;
+        let lag = self.rng.below(txn::COLLECT_LAG + 1);
+        let given = self.highest_given();
+        let n = self.nodes.get_mut(&id).expect("a node");
+        let latest = match self.source {
+            Source::Oracle => given.micros(),
+            Source::Hlc { .. } => n.node.wall(),
+        };
+        if latest <= lag {
+            return;
+        }
+        let at = Hybrid::at(latest - lag);
+        let led: Vec<(GroupId, crate::range::Descriptor)> = n
+            .node
+            .apps
+            .iter()
+            .filter(|&(&g, a)| {
+                g != crate::driver::SYSTEM
+                    && a.ready
+                    && !a.range().frozen
+                    && n.node.raft(g).is_some_and(|r| r.role() == Role::Leader)
+            })
+            .map(|(&g, a)| (g, a.range().desc.clone()))
+            .collect();
+        for (g, d) in led {
+            let found = n
+                .node
+                .db
+                .read(|t| crate::mvcc::garbage(t, &d.start, d.end.as_deref(), at, 4, 64));
+            // (A store's fault: met by the node's own next write.)
+            let Ok(found) = found else { continue };
+            if found.keys.is_empty() {
+                continue;
+            }
+            let (seq, _) = self.closers.entry(id).or_insert((0, 0));
+            *seq += 1;
+            let cmd = Command {
+                client: (1 << 62) | (0xFFFF_0000 + id),
+                seq: *seq,
+                op: Op::Txn(crate::mvcc::TxnOp::Collect {
+                    start: d.start,
+                    threshold: at,
+                    keys: found.keys,
+                    most: 3,
+                }),
+            };
+            if n.node
+                .raft_mut(g)
+                .expect("a group")
+                .propose(cmd.encode())
+                .is_ok()
+            {
+                self.stats.collections += 1;
+            }
+        }
+        self.drain(id);
+    }
+
     /// Runs one event (the earliest due: a packet, then a tick); whether
     /// there was one by `until`.
     pub fn step(&mut self, until: Micros) -> bool {
@@ -1473,6 +1551,9 @@ impl Cluster {
             self.drain(id);
             if self.closing && self.txn_clients() > 0 && matches!(self.source, Source::Hlc { .. }) {
                 self.close_ranges(id);
+            }
+            if self.closing && self.collecting && self.txn_clients() > 0 {
+                self.collect_ranges(id);
             }
             if self.nodes[&id].apply_lag {
                 let lagging: Vec<GroupId> = self.nodes[&id]

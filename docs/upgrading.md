@@ -110,6 +110,8 @@ Node by node, while the cluster serves (a rolling upgrade):
    `cluster_level`).
 4. A node down and not decommissioned holds finalization back: bring it
    back on the new release, or decommission it.
+   0.4.8 raises the cluster's level to 2; the nodes' databases stay at
+   level 1, and no backup is made of them.
 5. To keep the window to roll back, start one node with
    `--upgrade hold`: the cluster's level is not raised while it runs so.
    Going back before finalization: each node in turn on the old binary

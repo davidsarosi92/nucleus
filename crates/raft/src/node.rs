@@ -1377,9 +1377,11 @@ impl Node {
                 return Ok(Leased::Propose(op));
             }
             let mut floor = self.read_cache.scans.get(&g).copied().unwrap_or_default();
+            // (Served here: the range is.)
+            let gone = self.apps.get(&g).map_or(Hybrid::ZERO, |a| a.range().gone);
             let mut marks = Vec::new();
             let out = self.db.read_mut(|t| {
-                crate::mvcc::evaluate_read(t, &mut floor, &op, &mut |k, ts, txn| {
+                crate::mvcc::evaluate_read(t, &mut floor, gone, &op, &mut |k, ts, txn| {
                     marks.push((k.to_vec(), ts, txn));
                 })
             })?;
@@ -1456,7 +1458,7 @@ impl Node {
             return Ok(None);
         };
         let range = app.range();
-        let floor = range.floor;
+        let (floor, gone) = (range.floor, range.gone);
         // (A write by the floor's own transaction may land at its
         // timestamp: below it only, then.)
         let closed = at < floor.ts || (at == floor.ts && floor.txn == 0);
@@ -1473,9 +1475,9 @@ impl Node {
             return Ok(None);
         }
         let mut scratch = floor;
-        let out = self
-            .db
-            .read_mut(|t| crate::mvcc::evaluate_read(t, &mut scratch, op, &mut |_, _, _| {}))?;
+        let out = self.db.read_mut(|t| {
+            crate::mvcc::evaluate_read(t, &mut scratch, gone, op, &mut |_, _, _| {})
+        })?;
         if out.is_some() {
             self.counts.follower_reads += 1;
         }

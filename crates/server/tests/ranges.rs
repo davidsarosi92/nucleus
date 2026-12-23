@@ -252,11 +252,11 @@ fn a_node_stopping_hands_its_leaderships_over() {
     wait("the builds said and the level told", || {
         nodes.iter().all(|n| {
             let s = n.status();
-            s.level == nucleus_storage::compat::LEVEL
+            s.level == nucleus_storage::compat::CLUSTER_LEVEL
                 && s.directory.is_some_and(|d| {
                     d.nodes.iter().all(|(_, r)| {
                         r.build.release == nucleus_storage::compat::this_release()
-                            && r.build.reads == nucleus_storage::compat::LEVEL
+                            && r.build.reads == nucleus_storage::compat::CLUSTER_LEVEL
                     })
                 })
         })
