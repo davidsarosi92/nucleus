@@ -113,3 +113,31 @@ query I
 SELECT ((SELECT 1) + 1)
 ----
 2
+
+# abs, round, trunc, floor, ceil and sign of an untyped argument (NULL, a
+# string literal): a double's, as PostgreSQL resolves them; round(x, n)
+# and trunc(x, n) a numeric's, their only form (PLAN.md bug hunt 10).
+statement ok
+CREATE TABLE untyped_math AS SELECT abs(NULL) AS a, round(NULL) AS b, round(NULL, 2) AS c, trunc(NULL, 1) AS d, ceil(NULL) AS e, sign(NULL) AS f, abs('-2.5') AS g
+
+query TT
+SELECT name, type FROM nc_catalog.columns WHERE table_name = 'untyped_math' ORDER BY position
+----
+a double precision
+b double precision
+c numeric
+d numeric
+e double precision
+f double precision
+g double precision
+
+query RRR
+SELECT abs('-2.5'), ceil('1.2'), round('2.567', 2)
+----
+2.500 2.000 2.570
+
+statement error 22P02
+SELECT abs('x')
+
+statement ok
+DROP TABLE untyped_math

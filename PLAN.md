@@ -24934,6 +24934,16 @@ fails part-way left recoverable.
   the conflict is theirs), as `incr`'s were.  Test: 8 threads writing
   the same keys (`nucleus_tests`; fails three runs of three on the old
   code).
+- **2026-12-23** — **Bug hunt 10: a function of an untyped argument.**
+  The differential run against PostgreSQL 18 (bug hunt 1) left one
+  difference: `abs(NULL)`.  Of an untyped argument (`NULL`, a string
+  literal, a parameter not typed), `abs`, `round`, `trunc`, `floor`,
+  `ceil`, `sign` kept the argument's type — unknown, a client's text;
+  `abs('-2.5')` was `42883`.  PostgreSQL resolves `abs(unknown)` to its
+  numeric category's preferred type, `double precision`, and
+  `round(unknown, int)` to its one form, `numeric`; nucleus does now
+  (checked side by side: types, values, `abs('x')`'s 22P02).
+  `104_math_and_strings.slt`.
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

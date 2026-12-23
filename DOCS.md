@@ -4365,7 +4365,11 @@ is `real`; `real` with any other number is `double precision`
 `greatest` unify `real` with integers and `numeric` as `real`.  `sum` of
 reals is `real`, `avg` a double; `round`, `trunc`, `floor`, `ceil` and
 `sign` of a real are a double's, and `round` of a float is half to even
-(`rint`).  A real becomes `numeric` through 6 significant digits, a double
+(`rint`).  These and `abs` of an untyped argument (`NULL`, a string
+literal, a parameter not typed) are a double's too, as PostgreSQL
+resolves them — `round(x, n)` and `trunc(x, n)` a numeric's.
+
+> **Changed in 0.4.7.** `abs`, `round`, `trunc`, `floor`, `ceil` and `sign` of `NULL`, a string literal or an untyped parameter return `double precision` (`round`/`trunc` with digits: `numeric`); before, an unknown type (text to a client), and `abs('-2.5')` was an error.  A real becomes `numeric` through 6 significant digits, a double
 through 15.  A real is stored in 4 bytes (row tag 14); keys widen it to a
 double's encoding, so an index on a real serves double bounds.
 `crates/testkit/slt/24_real.slt` came from PostgreSQL 18.

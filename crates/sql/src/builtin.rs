@@ -559,6 +559,19 @@ fn signature(f: Func, args: &[ArgInfo]) -> Result<Signature> {
             a[0] = Arg::Convert(Float);
             Ok(Signature::new(a, Returns::Type(Some(Float))))
         }
+        // Of an untyped argument (`NULL`, a string literal, a parameter
+        // not yet typed): a double's, as PostgreSQL resolves
+        // `abs(unknown)` to the numeric category's preferred type — not an
+        // unknown result, which a client read as text, nor `abs(text)`.
+        // `round(x, n)` and `trunc(x, n)` have only a numeric form.
+        Func::Abs | Func::Round | Func::Trunc | Func::Floor | Func::Ceil | Func::Sign
+            if t(0).is_none() || args[0].text_literal =>
+        {
+            let ty = if n == 2 { Numeric } else { Float };
+            let mut a = vec![Arg::Keep; n];
+            a[0] = Arg::Untyped(ty);
+            Ok(Signature::new(a, Returns::Type(Some(ty))))
+        }
         Func::Abs
         | Func::Round
         | Func::Trunc

@@ -68,6 +68,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   again on a conflict when it is a transaction of its own, as `incr` was.
   `incr`, `add` and `get_or_set` held under 16 threads (1 600 of 1 600;
   one winner per key).
+- Fixed: `abs`, `round`, `trunc`, `floor`, `ceil` and `sign` of an
+  untyped argument — `NULL`, a string literal, a parameter not yet
+  typed — returned an unknown type, which clients read as text, and
+  `abs('-2.5')` was `42883`; they are now a double's, as PostgreSQL
+  resolves them (`round(x, n)` and `trunc(x, n)` a numeric's).
 - Fuzzing: the targets that take SQL (`sql_parse`, `ncp`, `pg_wire`) run
   each input on a session's stack (four times over, for the sanitizer),
   as nucleus runs a statement: on the fuzzer's own 8 MB thread the
