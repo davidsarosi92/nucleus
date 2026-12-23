@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-23 (preview)
+
 - `read_request_then`: `read_request`, calling a function once the head
   is read, before the body — for a server to bound the head's time as a
   whole and the body's by each read.

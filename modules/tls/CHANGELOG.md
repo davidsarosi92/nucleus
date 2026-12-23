@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.5 — 2026-12-23 (preview)
+
+- Tests: an idle TLS connection is not taken for one its server ended
+  (what a pool asks before it lends one).  No change to the module.
+
 ## 0.1.4 — 2026-12-22 (preview)
 
 - `ClientTls` moved to `nucleus-tls-client` (MIT), re-exported here:

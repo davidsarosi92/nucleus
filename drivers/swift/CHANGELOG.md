@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-23 (preview)
+
 - The size budget is 13 MiB on arm64 (was 12 MiB), as Android's: an app's
   engine, 12,595,896 bytes, passed 12 MiB by 13 KB with nucleus 0.4.7's
   fixes and the audit log's retention.

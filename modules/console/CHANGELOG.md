@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-23 (preview)
+
 - Fixed: a request's head sent a byte at a time, or blank lines before
   it, held its connection for ever (each read within the 60 s timeout);
   TLS's handshake and each head now have 60 s as a whole, or the

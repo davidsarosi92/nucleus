@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-23 (preview)
+
 - Fixed: a connection that never logged in — saying nothing, or a byte
   at a time — held its thread for ever; one not logged in within the
   server's `login_timeout` (60 s, `--login-timeout`) is now shut down,

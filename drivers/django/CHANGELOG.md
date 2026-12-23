@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-23 (preview)
+
 - Fixed: the cache's writes (`set`, `set_many`, `add`, `touch`,
   `delete`, `delete_many`, `clear`) failed `40001` now and then when
   others wrote the same keys at once; each is tried again on a conflict,

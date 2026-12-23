@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.4.7 — 2026-12-23 (preview)
+
 - A pool in the Rust driver: `nucleus_client::Pool` (`execute`, `rows`,
   `transaction`, `get` — a `Pooled`, given back when dropped; threads
   share it), each connection rolled back and `DISCARD ALL`ed when given
@@ -82,7 +84,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   a new `removed` column; records removed otherwise still show.
   **Upgrading:** a database keeps only its last 30 days of audit records
   unless `ALTER DATABASE nucleus SET audit_retention = 'infinity'` is run
-  first.
+  first.  Back on 0.4.6 after records were removed, its
+  `nc_catalog.audit_chain` shows the chain broken at its first record
+  (it does not know the chain's new start); nothing else differs.
 - Fixed: `abs`, `round`, `trunc`, `floor`, `ceil` and `sign` of an
   untyped argument — `NULL`, a string literal, a parameter not yet
   typed — returned an unknown type, which clients read as text, and

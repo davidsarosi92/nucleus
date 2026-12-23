@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-web"
 description = "nucleus where TCP cannot go: the nucleus protocol over WebSocket and HTTP, for browsers and edge runtimes"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -17,9 +17,9 @@ extension-api = 1
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
 nucleus-crypto = { version = "0.4.0", path = "../../crates/crypto" }
-nucleus-http-serve = { version = "0.1.0", path = "../http-serve" }
+nucleus-http-serve = { version = "0.1.4", path = "../http-serve" }
 nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
-nucleus-server = { version = "0.4.0", path = "../../crates/server" }
+nucleus-server = { version = "0.4.7", path = "../../crates/server" }
 nucleus-sql = { version = "0.4.0", path = "../../crates/sql" }
 
 [dev-dependencies]
