@@ -330,6 +330,12 @@ fn table_changes(
             names(a, &a.primary_key),
             names(b, &b.primary_key)
         ));
+    } else if a.key_constraint() != b.key_constraint() && !a.primary_key.is_empty() {
+        out.push(format!(
+            "ALTER TABLE {t} RENAME CONSTRAINT {} TO {}",
+            ident(&a.key_constraint()),
+            ident(&b.key_constraint())
+        ));
     }
     let partitioning = |t: &Table| {
         t.partition_by

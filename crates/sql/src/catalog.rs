@@ -477,6 +477,9 @@ pub struct Table {
     pub columns: Vec<Column>,
     /// The primary key columns by position; empty: a hidden row id.
     pub primary_key: Vec<usize>,
+    /// The name given to it (`None`: `<table>_pkey`,
+    /// [`Table::key_constraint`]).
+    pub primary_key_name: Option<String>,
     /// Secondary indexes.
     pub indexes: Vec<Index>,
     /// `CHECK` constraints: (name, SQL text of the expression).
@@ -1427,7 +1430,26 @@ impl Table {
                 Some(v) => w.u8(1).value(v),
             };
         }
+        // What follows version 36, only where there is any: a release that
+        // does not know it reads up to here and passes over the rest (it
+        // is lost if that release writes the definition again).  A version
+        // after 36 has it always.
+        if let Some(name) = &self.primary_key_name {
+            w.u8(1).str(name);
+        }
         w.0
+    }
+
+    /// Its primary key's name, as a constraint and as an index.
+    pub fn key_constraint(&self) -> String {
+        self.primary_key_name
+            .clone()
+            .unwrap_or_else(|| format!("{}_pkey", self.name))
+    }
+
+    /// Whether it has a primary key, named `name`.
+    pub fn is_key_constraint(&self, name: &str) -> bool {
+        !self.primary_key.is_empty() && self.key_constraint() == name
     }
 
     fn decode(b: &[u8]) -> Result<Self> {
@@ -1839,6 +1861,11 @@ impl Table {
                 });
             }
         }
+        let primary_key_name = if !r.is_empty() && r.u8()? == 1 {
+            Some(r.str()?)
+        } else {
+            None
+        };
         let building = if version >= 24 {
             let n = building_n;
             if n > indexes.len() {
@@ -1853,6 +1880,7 @@ impl Table {
             name,
             columns,
             primary_key,
+            primary_key_name,
             indexes,
             checks,
             next_index_id,
@@ -2448,11 +2476,32 @@ pub fn find_building(txn: &dyn KvTxn, name: &str) -> Result<Option<(Table, usize
     Ok(None)
 }
 
-/// Whether an index — built or being built online — is named `name`.
+/// Whether an index — built or being built online — or a primary key given
+/// a name is named `name`.
 pub fn index_name_taken(txn: &dyn KvTxn, name: &str) -> Result<bool> {
+    Ok(tables(txn)?.iter().any(|t| {
+        t.indexes.iter().chain(&t.building).any(|i| i.name == name)
+            || t.primary_key_name.as_deref() == Some(name)
+    }))
+}
+
+/// The table whose primary key is named `name`, if any.
+pub fn find_key(txn: &dyn KvTxn, name: &str) -> Result<Option<Table>> {
     Ok(tables(txn)?
         .iter()
-        .any(|t| t.indexes.iter().chain(&t.building).any(|i| i.name == name)))
+        .find(|t| t.is_key_constraint(name))
+        .cloned())
+}
+
+/// Refuses `name` for a primary key where an index, or another primary
+/// key by its name, usual or given, has it.
+pub fn key_name_free(txn: &dyn KvTxn, name: &str) -> Result<()> {
+    if index_name_taken(txn, name)? || find_key(txn, name)?.is_some() {
+        return Err(Error::duplicate_table(format!(
+            "relation \"{name}\" already exists"
+        )));
+    }
+    Ok(())
 }
 
 /// The table holding statistics `name` (`CREATE STATISTICS`), if any.
@@ -2543,7 +2592,7 @@ pub fn constraints(tables: &[Table]) -> Vec<Constraint<'_>> {
         };
         if !t.primary_key.is_empty() {
             out.push(con(
-                format!("{}_pkey", t.name),
+                t.key_constraint(),
                 ConstraintKind::PrimaryKey,
                 format!("PRIMARY KEY ({})", column_list(t, &t.primary_key)),
             ));
@@ -2941,6 +2990,7 @@ mod tests {
                 },
             ],
             primary_key: vec![0],
+            primary_key_name: None,
             indexes: vec![
                 Index {
                     id: 1,

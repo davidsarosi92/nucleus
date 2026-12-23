@@ -1294,12 +1294,17 @@ pub struct ColumnSpec {
     pub not_null: bool,
     /// `PRIMARY KEY` on the column.
     pub primary_key: bool,
+    /// The name given to it: `CONSTRAINT name PRIMARY KEY`.
+    pub primary_key_name: Option<String>,
     /// `UNIQUE` on the column.
     pub unique: bool,
+    /// The name given to it.
+    pub unique_name: Option<String>,
     /// `DEFAULT expr`, as SQL text.
     pub default: Option<String>,
-    /// `CHECK (expr)` on the column, as SQL text.
-    pub check: Option<String>,
+    /// Each `[CONSTRAINT name] CHECK (expr)` on the column: its name, and
+    /// the expression as SQL text.
+    pub checks: Vec<(Option<String>, String)>,
     /// `[CONSTRAINT name] REFERENCES …` on the column.
     pub references: Option<(Option<String>, References)>,
     /// `GENERATED …`: how the column's value is made.
@@ -1437,7 +1442,7 @@ impl FkAction {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableConstraint {
     /// `PRIMARY KEY (cols)`.
-    PrimaryKey(Vec<String>),
+    PrimaryKey(Option<String>, Vec<String>),
     /// `UNIQUE (cols)`.
     Unique(Option<String>, Vec<String>),
     /// `CHECK (expr)`.

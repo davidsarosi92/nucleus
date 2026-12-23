@@ -81,6 +81,19 @@ fn the_same_schema_has_no_diff() {
     assert!(between(&*with(x), &*with(x)).unwrap().is_empty());
 }
 
+/// A primary key's name is part of the schema (gh #66).
+#[test]
+fn a_primary_key_renamed() {
+    let (up, _) = assert_both_ways(
+        "CREATE TABLE t (id int PRIMARY KEY)",
+        "CREATE TABLE t (id int CONSTRAINT t_key PRIMARY KEY)",
+    );
+    assert_eq!(
+        up.statements,
+        ["ALTER TABLE t RENAME CONSTRAINT t_pkey TO t_key"]
+    );
+}
+
 #[test]
 fn a_table_changed_in_place() {
     let (up, down) = assert_both_ways(

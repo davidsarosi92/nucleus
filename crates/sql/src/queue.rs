@@ -185,7 +185,7 @@ pub(crate) fn create(
     }
     if constraints
         .iter()
-        .any(|c| matches!(c, TableConstraint::PrimaryKey(_)))
+        .any(|c| matches!(c, TableConstraint::PrimaryKey(..)))
     {
         return Err(Error::feature(
             "a queue's key is id: it has no other PRIMARY KEY",
@@ -206,7 +206,9 @@ pub(crate) fn create(
         primary_key: false,
         unique: false,
         default: default.map(str::to_string),
-        check: None,
+        checks: Vec::new(),
+        primary_key_name: None,
+        unique_name: None,
         references: None,
         generated: None,
         auto: None,
@@ -256,7 +258,9 @@ pub(crate) fn create(
             primary_key: false,
             unique: false,
             default: None,
-            check: None,
+            checks: Vec::new(),
+            primary_key_name: None,
+            unique_name: None,
             references: None,
             generated: None,
             auto: None,

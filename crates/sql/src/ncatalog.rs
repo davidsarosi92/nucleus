@@ -1660,7 +1660,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         id(t),
                         text(t.name.clone()),
                         Value::Int(0),
-                        text(format!("{}_pkey", t.name)),
+                        text(t.key_constraint()),
                         names(t, &t.primary_key),
                         Value::Bool(true),
                         Value::Bool(true),

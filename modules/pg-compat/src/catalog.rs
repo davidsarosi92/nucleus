@@ -638,6 +638,7 @@ fn def_table(k: usize) -> Table {
         materialized: None,
         aggregates: Vec::new(),
         primary_key: Vec::new(),
+        primary_key_name: None,
         indexes: Vec::new(),
         checks: Vec::new(),
         next_index_id: 1,
@@ -1096,7 +1097,7 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
         });
         let mut indexes: Vec<(Option<usize>, String, Vec<usize>)> = Vec::new();
         if !t.primary_key.is_empty() {
-            indexes.push((None, format!("{}_pkey", t.name), t.primary_key.clone()));
+            indexes.push((None, t.key_constraint(), t.primary_key.clone()));
         }
         for (i, ix) in t.indexes.iter().enumerate() {
             indexes.push((Some(i), ix.name.clone(), ix.columns.clone()));
@@ -1247,8 +1248,8 @@ fn constraints(tables: &[Table]) -> Vec<Con> {
 fn index_def(t: &Table, i: Option<usize>) -> String {
     let Some(ix) = i.map(|i| &t.indexes[i]) else {
         return format!(
-            "CREATE UNIQUE INDEX {}_pkey ON public.{} USING btree ({})",
-            t.name,
+            "CREATE UNIQUE INDEX {} ON public.{} USING btree ({})",
+            t.key_constraint(),
             t.name,
             quoted_list(t, &t.primary_key)
         );
@@ -1804,8 +1805,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 }
                 list.extend((0..t.indexes.len()).map(Some));
                 for i in list {
-                    let name =
-                        i.map_or_else(|| format!("{}_pkey", t.name), |i| t.indexes[i].name.clone());
+                    let name = i.map_or_else(|| t.key_constraint(), |i| t.indexes[i].name.clone());
                     out.push(r(&[
                         ("schemaname", text("public")),
                         ("tablename", text(t.name.clone())),

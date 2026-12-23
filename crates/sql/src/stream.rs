@@ -401,7 +401,7 @@ pub(crate) fn create(
     if constraints.iter().any(|c| {
         matches!(
             c,
-            TableConstraint::PrimaryKey(_) | TableConstraint::Unique(..)
+            TableConstraint::PrimaryKey(..) | TableConstraint::Unique(..)
         )
     }) {
         return Err(Error::feature(
@@ -418,7 +418,9 @@ pub(crate) fn create(
         primary_key,
         unique: false,
         default: Some(if primary_key { "0" } else { "now()" }.into()),
-        check: None,
+        checks: Vec::new(),
+        primary_key_name: None,
+        unique_name: None,
         references: None,
         generated: None,
         auto: None,

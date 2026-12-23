@@ -221,6 +221,136 @@ fn constraints_and_indexes_renamed() {
     assert_replays(&mut s);
 }
 
+/// Every name given in `CREATE TABLE` is kept, the primary key's too
+/// (gh #66): it was dropped without a word, as a column's unique
+/// constraint's and checks' were — and all of a column's checks but its
+/// last with them.
+#[test]
+fn a_constraint_keeps_the_name_given() {
+    let mut s = Session::new(db());
+    let names = "SELECT name FROM nc_catalog.constraints WHERE table_name = 'p' ORDER BY name";
+    for sql in [
+        "CREATE TABLE p (id int, a int CONSTRAINT one_a UNIQUE, \
+         b int CONSTRAINT low CHECK (b > 0) CONSTRAINT high CHECK (b < 10) CHECK (b <> 5) CHECK (b <> 6), \
+         CONSTRAINT my_pk PRIMARY KEY (id))",
+        "CREATE TABLE q (id int CONSTRAINT q_key PRIMARY KEY)",
+        "INSERT INTO p VALUES (1, 1, 1)",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(
+        rows(&mut s, names),
+        ["high", "low", "my_pk", "p_b_check", "p_b_check1"]
+    );
+    // (A unique constraint is shown as one by its name's `_key`, as an
+    // index otherwise.)
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT name FROM nc_catalog.indexes WHERE table_name = 'p' ORDER BY 1"
+        ),
+        ["my_pk", "one_a"]
+    );
+    for b in [0, 5, 6, 10] {
+        assert_eq!(
+            code(&mut s, &format!("INSERT INTO p VALUES (2, 2, {b})")),
+            "23514"
+        );
+    }
+    let e = s.execute("INSERT INTO p VALUES (1, 2, 2)").unwrap_err();
+    assert!(e.message.contains("\"my_pk\""), "{}", e.message);
+    run(
+        &mut s,
+        "INSERT INTO p VALUES (1, 1, 2) ON CONFLICT ON CONSTRAINT my_pk DO UPDATE SET b = 2",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO p VALUES (1, 1, 2) ON CONFLICT ON CONSTRAINT p_pkey DO NOTHING"
+        ),
+        "42704"
+    );
+    // Taken: by another key's name, usual or given, by an index's, by
+    // another constraint of the table.
+    run(&mut s, "CREATE TABLE r (id int PRIMARY KEY)");
+    for (sql, want) in [
+        (
+            "CREATE TABLE x (id int CONSTRAINT my_pk PRIMARY KEY)",
+            "42P07",
+        ),
+        (
+            "CREATE TABLE x (id int CONSTRAINT r_pkey PRIMARY KEY)",
+            "42P07",
+        ),
+        (
+            "CREATE TABLE x (id int CONSTRAINT one_a PRIMARY KEY)",
+            "42P07",
+        ),
+        ("CREATE INDEX my_pk ON q (id)", "42P07"),
+        (
+            "CREATE TABLE x (id int CONSTRAINT k PRIMARY KEY, a int CONSTRAINT k UNIQUE)",
+            "42710",
+        ),
+        ("ALTER TABLE p RENAME CONSTRAINT my_pk TO q_key", "42P07"),
+        ("ALTER TABLE p RENAME CONSTRAINT my_pk TO low", "42710"),
+        ("ALTER TABLE p RENAME CONSTRAINT low TO my_pk", "42710"),
+        ("ALTER TABLE p RENAME CONSTRAINT p_pkey TO x", "42704"),
+        ("ALTER TABLE p DROP CONSTRAINT my_pk", "0A000"),
+    ] {
+        assert_eq!(code(&mut s, sql), want, "{sql}");
+    }
+    assert_replays(&mut s);
+    // Renamed, as a constraint and as an index, a usual name too; a name
+    // given stays as the table is renamed, the usual one follows it.
+    for sql in [
+        "ALTER TABLE p RENAME CONSTRAINT my_pk TO p_key",
+        "ALTER INDEX r_pkey RENAME TO r_key",
+        "ALTER INDEX q_key RENAME TO q_pkey",
+        "ALTER TABLE p RENAME TO p2",
+        "ALTER TABLE q RENAME TO q2",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT table_name, name FROM nc_catalog.indexes WHERE is_primary ORDER BY 1"
+        ),
+        ["p2 p_key", "q2 q2_pkey", "r r_key"]
+    );
+    assert_replays(&mut s);
+    // A partition's key is its own.
+    for sql in [
+        "CREATE TABLE ev (at int, CONSTRAINT ev_key PRIMARY KEY (at)) PARTITION BY RANGE (at)",
+        "CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM (0) TO (10)",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT name FROM nc_catalog.indexes WHERE is_primary AND table_name LIKE 'ev%' ORDER BY 1"
+        ),
+        ["ev1_pkey", "ev_key"]
+    );
+    assert_replays(&mut s);
+}
+
+/// The key's index is renamed by the table's owner only.
+#[test]
+fn a_keys_index_is_its_owners() {
+    let kv = db();
+    let mut s = Session::new(Arc::clone(&kv));
+    for sql in [
+        "CREATE TABLE t (id int CONSTRAINT t_key PRIMARY KEY)",
+        "CREATE ROLE mallory",
+        "SET ROLE mallory",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(code(&mut s, "ALTER INDEX t_key RENAME TO mine"), "42501");
+}
+
 #[test]
 fn a_column_dropped() {
     let mut s = Session::new(db());

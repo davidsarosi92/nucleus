@@ -2596,7 +2596,7 @@ impl<'a> Parser<'a> {
             None
         };
         if self.eat_kws(&["primary", "key"]) {
-            Ok(TableConstraint::PrimaryKey(self.ident_list()?))
+            Ok(TableConstraint::PrimaryKey(name, self.ident_list()?))
         } else if self.eat_kw("unique") {
             Ok(TableConstraint::Unique(name, self.ident_list()?))
         } else if self.eat_kw("check") {
@@ -2830,7 +2830,9 @@ impl<'a> Parser<'a> {
             primary_key: false,
             unique: false,
             default: None,
-            check: None,
+            checks: Vec::new(),
+            primary_key_name: None,
+            unique_name: None,
             references: None,
             generated: None,
             auto: serial.map(|_| crate::ast::Auto::Serial),
@@ -2838,13 +2840,18 @@ impl<'a> Parser<'a> {
         let mut constraint_name = None;
         loop {
             if self.eat_kws(&["not", "null"]) {
+                // (Not a constraint of its own here: nothing to name.)
+                constraint_name = None;
                 c.not_null = true;
             } else if self.eat_kw("null") {
+                constraint_name = None;
             } else if self.eat_kws(&["primary", "key"]) {
                 c.primary_key = true;
+                c.primary_key_name = constraint_name.take();
                 c.not_null = true;
             } else if self.eat_kw("unique") {
                 c.unique = true;
+                c.unique_name = constraint_name.take();
             } else if self.eat_kw("default") {
                 let (_, text) = self.text_of(|p| p.expr_prec(PREC_ADD))?;
                 if c.default.is_some() || c.auto.is_some() {
@@ -2858,7 +2865,7 @@ impl<'a> Parser<'a> {
                 self.expect_op("(")?;
                 let (_, text) = self.text_of(|p| p.expr())?;
                 self.expect_op(")")?;
-                c.check = Some(text);
+                c.checks.push((constraint_name.take(), text));
             } else if self.eat_kw("constraint") {
                 constraint_name = Some(self.ident()?);
             } else if self.eat_kw("references") {
@@ -7893,7 +7900,7 @@ mod tests {
         };
         assert_eq!(columns[0].default.as_deref(), Some("1 + 2"));
         assert!(columns[0].not_null);
-        assert_eq!(columns[1].check.as_deref(), Some("length(b) > 0"));
+        assert_eq!(columns[1].checks, [(None, "length(b) > 0".to_string())]);
         assert_eq!(
             constraints,
             vec![TableConstraint::Check(None, "a < 100".into())]

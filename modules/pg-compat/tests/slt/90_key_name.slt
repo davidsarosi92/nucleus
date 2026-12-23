@@ -1,0 +1,14 @@
+# A primary key keeps the name given to it (gh #66).
+
+statement ok
+CREATE TABLE named (id int, CONSTRAINT named_key PRIMARY KEY (id))
+
+query TT
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'p'
+----
+named_key PRIMARY KEY (id)
+
+query T
+SELECT indexdef FROM pg_indexes WHERE tablename = 'named'
+----
+CREATE UNIQUE INDEX named_key ON public.named USING btree (id)

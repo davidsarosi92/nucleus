@@ -551,7 +551,8 @@ fn rename_constraint(txn: &mut dyn KvTxn, table: &str, from: &str, to: &str) -> 
     let mut t = catalog::table(&*txn, table)?;
     let taken = t.checks.iter().any(|(n, _)| n == to)
         || t.foreign_keys.iter().any(|f| f.name == to)
-        || t.indexes.iter().any(|i| i.name == to);
+        || t.indexes.iter().any(|i| i.name == to)
+        || t.is_key_constraint(to);
     if taken {
         return Err(Error::duplicate_object(format!(
             "constraint \"{to}\" for relation \"{table}\" already exists"
@@ -583,12 +584,22 @@ fn rename_constraint(txn: &mut dyn KvTxn, table: &str, from: &str, to: &str) -> 
         }
         return catalog::update_table(txn, &t);
     }
+    if t.is_key_constraint(from) {
+        return rename_key(txn, t, to);
+    }
     if t.indexes.iter().any(|i| i.name == from && i.unique) {
         return rename_index(txn, from, to, false);
     }
     Err(Error::undefined_object(format!(
         "constraint \"{from}\" of relation \"{table}\" does not exist"
     )))
+}
+
+/// Names `t`'s primary key `to`.
+fn rename_key(txn: &mut dyn KvTxn, mut t: Table, to: &str) -> Result<()> {
+    catalog::key_name_free(&*txn, to)?;
+    t.primary_key_name = Some(to.to_string()).filter(|n| *n != format!("{}_pkey", t.name));
+    catalog::update_table(txn, &t)
 }
 
 /// `ALTER INDEX name RENAME TO to`.
@@ -599,6 +610,10 @@ pub(crate) fn rename_index(
     if_exists: bool,
 ) -> Result<()> {
     let Some((mut t, i)) = catalog::find_index(&*txn, name)? else {
+        // A primary key's.
+        if let Some(t) = catalog::find_key(&*txn, name)? {
+            return rename_key(txn, t, to);
+        }
         if if_exists {
             return Ok(());
         }

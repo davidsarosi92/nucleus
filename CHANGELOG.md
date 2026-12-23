@@ -45,6 +45,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
   three — an interval as `14 mons 2 days 11045500 us`, and floats, vectors
   and years BC otherwise than the server (gh #65).  It is the server's text
   now, in the C, C++ and Swift drivers too.
+- Fixed: `CREATE TABLE` dropped the name given to a primary key without a
+  word (`CONSTRAINT my_pk PRIMARY KEY (id)` was `<table>_pkey`), and the
+  names of a column's own `UNIQUE` and `CHECK`; of several checks on one
+  column only the last was kept — the others were never checked (gh #66).
+  The key's name is kept, shown, reported by a duplicate's error, taken by
+  `ON CONFLICT ON CONSTRAINT` and renamed (`ALTER TABLE … RENAME
+  CONSTRAINT`, `ALTER INDEX … RENAME`).  A table made before keeps the
+  names, and the checks, it has.
 - Releases: every Maven Central artifact (the Java driver, the Android
   library, the Hibernate dialect, the Spring Boot starter) is held until
   2027-01-21, when Maven Central's grace period for December's releases

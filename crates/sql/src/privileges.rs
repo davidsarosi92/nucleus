@@ -1100,6 +1100,8 @@ pub fn authorize_ddl(
         Statement::DropIndex { name, .. } | Statement::RenameIndex { name, .. } => {
             if let Some((t, _)) = crate::catalog::find_index(txn, name)? {
                 c.require_owner(txn, Kind::Table, &t.name)?;
+            } else if let Some(t) = crate::catalog::find_key(txn, name)? {
+                c.require_owner(txn, Kind::Table, &t.name)?;
             }
         }
         Statement::DropStatistics { name, .. } => {

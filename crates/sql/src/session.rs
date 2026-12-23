@@ -4989,9 +4989,9 @@ fn add_column(
     if let (Some(a), Some(kind)) = (&auto, &column.auto) {
         crate::sequences::make_auto(txn, table, &column.name, kind, ty, a)?;
     }
-    if let Some(check) = &column.check {
-        t.checks
-            .push((format!("{table}_{}_check", column.name), check.clone()));
+    for (given, check) in &column.checks {
+        let n = check_name(&t.checks, given, format!("{table}_{}_check", column.name));
+        t.checks.push((n, check.clone()));
     }
     catalog::note_stored_types(txn, &t.columns)?;
     crate::embedding::settle(&*txn, &mut t)?;
@@ -5031,7 +5031,7 @@ fn add_column(
     // old definition is one of them.
     if !volatile
         && column.references.is_none()
-        && column.check.is_none()
+        && column.checks.is_empty()
         && missing_fits(&*txn, reg, &t, &fill)?
     {
         // By its place in a stored row ([`Table::stored_at`]).
@@ -5060,7 +5060,7 @@ fn add_column(
                 column.name
             )));
         }
-        if !fill.is_null() || column.default.is_some() || column.check.is_some() {
+        if !fill.is_null() || column.default.is_some() || !column.checks.is_empty() {
             dml::rewrite_rows(txn, reg, &t)?;
         }
     }
@@ -5455,6 +5455,8 @@ fn create_partition(
     let mut child = parent.clone();
     child.id = 0;
     child.name = name.to_string();
+    // (Its own key: `<name>_pkey`, as its indexes have names of their own.)
+    child.primary_key_name = None;
     for ix in &mut child.indexes {
         ix.name = format!("{}_{name}", ix.name);
     }
@@ -5511,7 +5513,9 @@ pub(crate) fn query_columns(
             primary_key: false,
             unique: false,
             default: None,
-            check: None,
+            checks: Vec::new(),
+            primary_key_name: None,
+            unique_name: None,
             references: None,
             generated: None,
             auto: None,
@@ -5585,6 +5589,7 @@ pub(crate) fn create_table(
     let mut columns = Vec::new();
     let mut checks = Vec::new();
     let mut pk: Vec<usize> = Vec::new();
+    let mut pk_name: Option<String> = None;
     let mut uniques: Vec<(String, Vec<usize>)> = Vec::new();
     // `serial` and identity columns: their sequences, made once the
     // table is there.
@@ -5621,12 +5626,18 @@ pub(crate) fn create_table(
                 )));
             }
             pk = vec![i];
+            pk_name.clone_from(&s.primary_key_name);
         }
         if s.unique {
-            uniques.push((format!("{name}_{}_key", s.name), vec![i]));
+            let n = s.unique_name.clone();
+            uniques.push((
+                n.unwrap_or_else(|| format!("{name}_{}_key", s.name)),
+                vec![i],
+            ));
         }
-        if let Some(c) = &s.check {
-            checks.push((format!("{name}_{}_check", s.name), c.clone()));
+        for (given, c) in &s.checks {
+            let n = check_name(&checks, given, format!("{name}_{}_check", s.name));
+            checks.push((n, c.clone()));
         }
     }
     let find = |c: &String| -> Result<usize> {
@@ -5636,13 +5647,14 @@ pub(crate) fn create_table(
     };
     for c in constraints {
         match c {
-            TableConstraint::PrimaryKey(cols) => {
+            TableConstraint::PrimaryKey(n, cols) => {
                 if !pk.is_empty() {
                     return Err(Error::syntax(format!(
                         "multiple primary keys for table \"{name}\" are not allowed"
                     )));
                 }
                 pk = cols.iter().map(find).collect::<Result<_>>()?;
+                pk_name.clone_from(n);
             }
             TableConstraint::Unique(n, cols) => {
                 let idx: Vec<usize> = cols.iter().map(find).collect::<Result<_>>()?;
@@ -5660,6 +5672,16 @@ pub(crate) fn create_table(
                 ));
             }
         }
+    }
+    // (Its usual name given: as if none was.)
+    let pk_name = pk_name.filter(|n| *n != format!("{name}_pkey"));
+    if let Some(n) = &pk_name {
+        if uniques.iter().any(|u| u.0 == *n) || checks.iter().any(|c| c.0 == *n) {
+            return Err(Error::duplicate_object(format!(
+                "constraint \"{n}\" for relation \"{name}\" already exists"
+            )));
+        }
+        catalog::key_name_free(&*txn, n)?;
     }
     require_keys(&columns, &pk, true, "a primary key")?;
     for (_, cols) in &uniques {
@@ -5680,6 +5702,7 @@ pub(crate) fn create_table(
         aggregates: Vec::new(),
         columns,
         primary_key: pk,
+        primary_key_name: pk_name,
         indexes: Vec::new(),
         checks,
         next_index_id: 1,
@@ -6432,13 +6455,26 @@ fn add_constraint(
             t.next_index_id += 1;
             dml::backfill_index(txn, reg, &t, t.indexes.len() - 1)?;
         }
-        TableConstraint::PrimaryKey(_) => {
+        TableConstraint::PrimaryKey(..) => {
             return Err(Error::feature(
                 "ALTER TABLE … ADD PRIMARY KEY is not supported",
             ));
         }
     }
     catalog::update_table(txn, &t)
+}
+
+/// A check's name: the one `given`, or `usual`, numbered if one of `checks`
+/// has it already.
+fn check_name(checks: &[(String, String)], given: &Option<String>, usual: String) -> String {
+    if let Some(n) = given {
+        return n.clone();
+    }
+    let free = |n: &String| checks.iter().all(|c| c.0 != *n);
+    std::iter::once(usual.clone())
+        .chain((1..).map(|i| format!("{usual}{i}")))
+        .find(free)
+        .expect("numbers without end")
 }
 
 /// `ALTER TABLE … DROP CONSTRAINT`.
@@ -6456,7 +6492,7 @@ fn drop_constraint(txn: &mut dyn KvTxn, table: &str, name: &str, if_exists: bool
         }
         let id = t.indexes.remove(i).id;
         return crate::online_index::drop_entries_later(txn, &mut t, id);
-    } else if name == format!("{table}_pkey") {
+    } else if t.is_key_constraint(name) {
         return Err(Error::feature("dropping a primary key is not supported"));
     } else if if_exists {
         return Ok(());

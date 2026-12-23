@@ -2252,7 +2252,7 @@ fn arbiters(binder: &mut Binder, t: &Table, target: &ast::ConflictTarget) -> Res
             Ok(out)
         }
         ast::ConflictTarget::Constraint(name) => {
-            if has_key && *name == format!("{}_pkey", t.name) {
+            if has_key && t.is_key_constraint(name) {
                 return Ok(vec![Arbiter::Key]);
             }
             for i in 0..t.indexes.len() {
@@ -2690,7 +2690,7 @@ fn store_batch(
         }
     }
     if let Some(i) = dup {
-        return Err(at_row(places[i])(duplicate(&format!("{}_pkey", t.name))));
+        return Err(at_row(places[i])(duplicate(&t.key_constraint())));
     }
     if let Some(f) = fail {
         return Err(f);
@@ -2752,7 +2752,7 @@ pub fn update_rows(
         };
         if new_key != *key {
             if w.storage.exists(&*txn, t, &new_key, false)? {
-                return Err(duplicate(&format!("{}_pkey", t.name)));
+                return Err(duplicate(&t.key_constraint()));
             }
             w.storage.remove(txn, t, key)?;
             w.storage.write(txn, t, &new_key, new, None)?;
@@ -3360,7 +3360,7 @@ pub fn replace_rows(
             row_key_of(table, &row, None)
         };
         if storage.exists(&*txn, table, &key, false)? {
-            return Err(duplicate(&format!("{}_pkey", table.name)));
+            return Err(duplicate(&table.key_constraint()));
         }
         storage.write(txn, table, &key, &row, None)?;
         build.add(&keys, &*txn, table, &row, pk_suffix(table, &key))?;

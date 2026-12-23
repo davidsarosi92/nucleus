@@ -6354,7 +6354,7 @@ The *arbiters* are the unique keys the target names: the primary key or
 unique B-tree indexes whose parts are exactly those listed — columns or
 expressions, in any order (`42P10` when none is; an expression matches
 an expression index's bound the same way) —, the one key `ON CONSTRAINT`
-names (`t_pkey` or a unique index's name; `42704` otherwise), or with no
+names (its name, `t_pkey` unless one was given, or a unique index's; `42704` otherwise), or with no
 target every unique key (`DO NOTHING` only: `DO UPDATE` needs a target,
 `42601`).  nucleus has no partial indexes, so a target's `WHERE` is
 accepted and any matching index serves (as PostgreSQL lets a non-partial
@@ -9896,13 +9896,27 @@ then reads the records again and goes on if the same file was applied.
 ### 8.35 Changing tables (`alter`, §M14.16 M3)
 
 `ALTER TABLE t RENAME TO u`, `RENAME [COLUMN] a TO b`, `RENAME
-CONSTRAINT a TO b` (a check, a foreign key, a unique index), `DROP
+CONSTRAINT a TO b` (a check, a foreign key, a unique index, the primary
+key), `DROP
 [COLUMN] [IF EXISTS] c [RESTRICT | CASCADE]`, `ALTER [COLUMN] c SET
 DEFAULT expr | DROP DEFAULT | SET NOT NULL | DROP NOT NULL`, and `ALTER
 INDEX [IF EXISTS] i RENAME TO j` — DDL as the rest, in the transaction
 (a migration's), PostgreSQL's results (`72_alter_table.slt`, checked
 against PostgreSQL 18).  On a partitioned table each applies to its
 partitions too; a partition's columns are its parent's (`42809`).
+A primary key named by `CONSTRAINT name` keeps that name when its table
+is renamed; the usual one, `<table>_pkey`, follows the table's.
+
+> **New in 0.4.8.** `RENAME CONSTRAINT` and `ALTER INDEX … RENAME TO`
+> rename a primary key.  The name given to it in `CREATE TABLE` is kept
+> (it was `<table>_pkey` whatever was given), as are the names of a
+> column's own `UNIQUE` and `CHECK`, and every check of a column (only the
+> last was).
+
+The key's name is stored at the end of the table's record, and only when
+one was given (`catalog::Table::encode`): the record's version stays, and
+an earlier release opens the database, shows `<table>_pkey`, and drops the
+name if it changes that table.
 
 **What names a table or a column keeps up.**  The catalog holds columns
 by position (indexes, keys, foreign keys, statistics, the column copy,
