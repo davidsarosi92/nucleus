@@ -57,6 +57,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   as an index in the catalogs and written as one in the schema's dump, and
   a `CREATE UNIQUE INDEX` named so as a constraint (gh #67).  What made it
   is stored now; one made before goes by its name as it did.
+- Fixed: a server built without optimization (`cargo run`) ended on a
+  statement nested a few hundred levels deep, its stack overflown; a
+  session's is 128 MB there.  Release builds were not affected.
 - Releases: every Maven Central artifact (the Java driver, the Android
   library, the Hibernate dialect, the Spring Boot starter) is held until
   2027-01-21, when Maven Central's grace period for December's releases

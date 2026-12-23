@@ -46,9 +46,11 @@ fn shape(name: &str, n: usize) -> String {
     }
 }
 
-/// Runs each statement on a session's thread (its stack as the server's).
+/// Runs each statement on a session's thread, its stack a release
+/// server's.
 fn outcomes(statements: Vec<(String, String)>) -> Vec<(String, Result<(), String>)> {
     nucleus_platform::session_thread("nesting")
+        .stack_size(nucleus_platform::SESSION_STACK.min(nucleus_platform::RELEASE_STACK))
         .spawn(move || {
             let db = Database::open_on(
                 Arc::new(SimPlatform::new(1)),

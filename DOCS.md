@@ -4795,7 +4795,7 @@ parentheses, operators chained (`a OR b OR …`), casts, subscripts,
 joins —, a subquery 8 and a set operation 3, as they take that much more
 stack; past it the statement fails with `54001`.  Threads that run
 statements (sessions, parallel workers) have
-`nucleus_platform::SESSION_STACK`, 16 MB (8 MB on 32-bit), which the
+`nucleus_platform::SESSION_STACK`, 16 MB (8 MB on 32-bit, 128 MB in a debug build), which the
 deepest statement allowed fits in (about 6 MB measured).
 
 Statements: `CREATE TABLE [IF NOT EXISTS]` (column constraints `PRIMARY

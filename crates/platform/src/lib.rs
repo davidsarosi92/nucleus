@@ -153,14 +153,22 @@ pub fn utc(d: Duration) -> String {
 /// The stack of a thread that runs statements — a session's, a parallel
 /// query's workers': enough for the deepest statement the SQL parser lets
 /// through (`nucleus_sql::parser::MAX_NESTING`; measured at about 6 MB in a
-/// release build, under 16 MB in a debug one).  Only what is used is
-/// committed.  (WebAssembly runs statements on its one thread, its stack
+/// release build, under 16 MB in the tests' (`opt-level = 1`)).  Without
+/// any optimization a level takes several times that, and one statement
+/// would overflow the stack, which ends the process: there it is 128 MB.
+/// Only what is used is committed.  (WebAssembly runs statements on its one thread, its stack
 /// set where it is linked: `drivers/js/wasm/build.sh`.)
-pub const SESSION_STACK: usize = if cfg!(target_pointer_width = "64") {
-    16 << 20
-} else {
+pub const SESSION_STACK: usize = if cfg!(target_pointer_width = "32") {
     8 << 20
+} else if cfg!(debug_assertions) {
+    128 << 20
+} else {
+    RELEASE_STACK
 };
+
+/// [`SESSION_STACK`] in a release build on a 64-bit platform: what the
+/// tests hold the deepest statement to.
+pub const RELEASE_STACK: usize = 16 << 20;
 
 /// A thread with [`SESSION_STACK`], named `name`.
 pub fn session_thread(name: impl Into<String>) -> std::thread::Builder {
