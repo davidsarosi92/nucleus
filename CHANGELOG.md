@@ -53,6 +53,15 @@ release's notes list what changed in them (`scripts/compat.py release`).
   read was within the timeout; TLS's handshake and each head now have
   30 s (the console's 60 s) as a whole, as nginx's
   `client_header_timeout`.
+- Fixed: DDL from many sessions at once failed `40001` past its retries —
+  even `CREATE TABLE/QUEUE IF NOT EXISTS` of what was there (its audit
+  record, written in its transaction, was all it wrote, and every record
+  writes the audit chain's head); Kombu's transport, each connection
+  declaring its queue, failed with 16 consumers.  Such a statement's
+  record is now written apart, the process's records apart take turns,
+  and DDL on its own is tried 40 times (a data statement 10): 20
+  sessions × 20 declarations, 0 failed (134 before); 20 sessions making
+  tables of their own, 1 of 400 (135) — gh #62 has the rest.
 - Fuzzing: the targets that take SQL (`sql_parse`, `ncp`, `pg_wire`) run
   each input on a session's stack (four times over, for the sanitizer),
   as nucleus runs a statement: on the fuzzer's own 8 MB thread the

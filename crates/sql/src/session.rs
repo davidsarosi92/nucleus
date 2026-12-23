@@ -349,6 +349,10 @@ fn commented_traceparent(text: &str) -> Option<&str> {
 /// Ids a read record keeps at most.
 const READ_IDS: usize = 1000;
 
+/// The tries a DDL statement on its own has against conflicts (a data
+/// statement's: 10), each after a backoff (at most about 2 ms).
+const DDL_RETRIES: u32 = 40;
+
 /// A session over a database.
 pub struct Session {
     kv: Arc<dyn Kv>,
@@ -972,6 +976,8 @@ impl Session {
         }
         let mut attempt = 0;
         loop {
+            // In turn with this process's other appends to the chain.
+            let _turn = crate::audit::turn(self.kv.instance());
             // Not waiting for synchronous replicas: a replica's own login
             // writes one (PLAN.md §M17.5 R3).
             let mut txn = self.kv.begin_local()?;
@@ -2298,7 +2304,13 @@ impl Session {
                 crate::audit::begin_statement();
                 if ddl || crate::audit::wanted(txn.as_ref(), &who, &touched)? {
                     let record = Self::statement_record(&who, stmt, text, &r);
-                    if r.is_ok() && !opts.read_only && !self.kv.is_replica() {
+                    // One that changed nothing (`CREATE … IF NOT EXISTS` of
+                    // what is there) records apart, in turn with this
+                    // process's other records: in its transaction, the
+                    // chain's head was all it wrote, and twenty at once
+                    // conflicted past their retries.
+                    if r.is_ok() && !opts.read_only && !self.kv.is_replica() && !txn.wrote_nothing()
+                    {
                         crate::audit::append(txn.as_mut(), record)?;
                     } else {
                         apart = Some(record);
@@ -2343,8 +2355,16 @@ impl Session {
                     }
                     return out;
                 }
-                // (Not once part of a query's result has gone out.)
-                Err(e) if e.code == "40001" && attempt < 10 && !sink.started => {
+                // (Not once part of a query's result has gone out.)  A
+                // DDL statement, rare and each writing the catalog's shared
+                // keys (the table ids' sequence, the audit chain's head),
+                // has more tries: 20 creating tables at once lost 10 tries
+                // one in three.
+                Err(e)
+                    if e.code == "40001"
+                        && attempt < if ddl { DDL_RETRIES } else { 10 }
+                        && !sink.started =>
+                {
                     attempt += 1;
                     self.kv.back_off(attempt);
                 }

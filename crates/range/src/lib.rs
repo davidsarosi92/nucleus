@@ -1049,6 +1049,10 @@ impl KvTxn for RangedTxn {
         self.inner.reads_snapshot()
     }
 
+    fn wrote_nothing(&self) -> bool {
+        self.inner.wrote_nothing()
+    }
+
     fn watched_as_at(&self, at: Timestamp) -> bool {
         self.inner.watched_as_at(at)
     }

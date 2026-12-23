@@ -241,6 +241,21 @@ pub fn to_log(r: &Record) {
     );
 }
 
+/// A turn at appending to database `instance`'s chain, for this process:
+/// every append reads the chain's head and writes it, so appends at once
+/// conflict, all but one tried again — twenty DDL statements at once, a
+/// record each, failed `40001` one in three after twenty tries apiece.
+/// Taken in turn they do not (as PostgreSQL's WAL insertion is a lock,
+/// not a retry); another process's appends (a cluster's node) still
+/// conflict and are tried again.  Sixteen turns shared by instance, so no
+/// state is kept per database.
+pub(crate) fn turn(instance: u64) -> std::sync::MutexGuard<'static, ()> {
+    static TURNS: [std::sync::Mutex<()>; 16] = [const { std::sync::Mutex::new(()) }; 16];
+    TURNS[(instance % 16) as usize]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Appends `r` (its number, previous hash and hash filled in) in `txn`.
 pub fn append(txn: &mut dyn KvTxn, mut r: Record) -> Result<()> {
     let (seq, prev) = match txn.get(&HEAD)? {

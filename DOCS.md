@@ -12944,7 +12944,17 @@ method, TLS, rule), what (the statement's text) and whether it went
 through (the SQLSTATE if not); a statement naming a secret or a
 password with its strings as `'***'`.  It is written in the transaction of what
 it records — a statement rolled back leaves none, a committed one always
-has one — and a refusal, a read or a login in one of its own.  Each
+has one — and a refusal, a read, a login or a statement that changed
+nothing (`CREATE … IF NOT EXISTS` of what is there) in one of its own.
+Every record writes the chain's head, so records at once conflict: a
+process's own records apart take turns (no retry among them), and a DDL
+statement on its own is tried 40 times against conflicts (a data
+statement 10) — twenty sessions declaring one queue at once, each a
+Celery worker's connection, failed `40001` one in three before, none
+now; twenty making tables of their own, 1 of 400 (each also takes the
+next table id: gh #62).
+
+> **Changed in 0.4.7.** `CREATE … IF NOT EXISTS` of what is there no longer conflicts with DDL at once (it failed `40001` under 16 sessions or so); DDL on its own retries conflicts 40 times.  Each
 record's hash is SHA-256 over its fields and the previous record's hash;
 a record of version 2 (eight `ff` bytes, then its fields' length) hashes
 its detail's SHA-256 in the detail's place and keeps the detail apart,

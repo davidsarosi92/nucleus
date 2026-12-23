@@ -1277,6 +1277,12 @@ pub trait KvTxn: Send {
         false
     }
 
+    /// Whether this transaction has written nothing yet, its commit
+    /// changing nothing.  The default: no (not known).
+    fn wrote_nothing(&self) -> bool {
+        false
+    }
+
     /// Whether [`scan_chunks_where`](Self::scan_chunks_where) may narrow
     /// here (worth a fragment's making).  The default: no.
     fn takes_fragments(&self) -> bool {
@@ -2235,6 +2241,10 @@ impl KvRead for LocalTxn {
 impl KvTxn for LocalTxn {
     fn read_ts(&self) -> Timestamp {
         self.0.read_ts()
+    }
+
+    fn wrote_nothing(&self) -> bool {
+        self.0.wrote_nothing()
     }
 
     fn validate_range(&self, start: &[u8], end: &[u8]) -> Result<()> {

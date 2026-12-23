@@ -24900,6 +24900,28 @@ fails part-way left recoverable.
   sessions are `session_thread`s; `nce_exchange` (the caller's thread)
   is the browser's, whose stack `drivers/js/wasm/build.sh` sets, and
   there `MAX_NESTING` is 500.
+- **2026-12-23** — **Bug hunt 8: Kombu's transport under 16 consumers;
+  DDL at once.**  `scratchpad/fz/kombustress.py` (producers, consumers
+  acking, 3% requeued, 2% dying holding a message): 2 × 6 clean (3 000
+  messages, none acked twice, the dead ones' back); 4 × 16 failed —
+  producers and consumers alike `40001` from `CREATE QUEUE IF NOT
+  EXISTS` (every Kombu connection declares its queue).  Narrowed
+  (`scratchpad/fz/ddlrace.py`, 20 sessions × 20): `CREATE TABLE`,
+  `CREATE QUEUE`, `CREATE INDEX … IF NOT EXISTS` of what is there failed
+  113–134 of 400.  The cause: DDL is always audited, its record in its
+  own transaction, and every record writes the chain's head — a no-op's
+  only write, enough to conflict.  Fixed: a statement whose transaction
+  wrote nothing (`KvTxn::wrote_nothing`) records apart; the process's
+  records apart take turns at the chain (`audit::turn`, sixteen locks by
+  instance — no retry storm among them); DDL on its own is tried 40
+  times (a data statement 10).  After: the races 0 of 400, Kombu 4 × 16
+  × 10 000 messages clean in 10.8 s.  Left (gh #62): DDL making
+  different objects at once still meets on the table ids' sequence and
+  the chain's head in its transaction — 20 sessions making tables, 1 of
+  400 after the retries (135 before); the way out is a chain linked
+  after commit, or ids reserved apart as identities are.  Test:
+  `ddl_race.rs` (16 sessions declaring, 8 making their own; ~86 failed
+  on the old code, 0 now in eight runs).
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

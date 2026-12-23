@@ -164,3 +164,68 @@ fn ddl_fails_over_a_write_committed_under_it() {
         assert_eq!(one(&mut b, "SELECT sum(w) FROM t"), Int(77), "[{kind}]");
     }
 }
+
+/// DDL from many sessions at once (PLAN.md bug hunt 8): `CREATE … IF NOT
+/// EXISTS` of what is there changes nothing, so none of them fails — its
+/// audit record was the only write of its transaction, and sixteen at
+/// once conflicted on the audit chain's head past their retries (a
+/// Celery worker's connections each declaring its queue); tables of
+/// their own from eight sessions at once, all made.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn ddl_from_many_sessions_at_once() {
+    const SESSIONS: usize = 16;
+    const OWN: usize = 8;
+    const EACH: usize = 20;
+    let kv: Arc<dyn Kv> =
+        Arc::new(Database::open_in_memory(nucleus_kv::Options::in_memory()).unwrap());
+    let mut s = Session::new(Arc::clone(&kv));
+    s.execute("CREATE TABLE t (id INT PRIMARY KEY); CREATE QUEUE q (m JSON)")
+        .unwrap();
+    let go = Arc::new(std::sync::Barrier::new(SESSIONS));
+    let workers: Vec<_> = (0..SESSIONS)
+        .map(|w| {
+            let (kv, go) = (Arc::clone(&kv), Arc::clone(&go));
+            std::thread::spawn(move || {
+                let mut s = Session::new(kv);
+                go.wait();
+                let mut failed = Vec::new();
+                for i in 0..EACH {
+                    let mut sqls = vec![
+                        "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)".to_string(),
+                        "CREATE QUEUE IF NOT EXISTS q (m JSON)".to_string(),
+                    ];
+                    // Tables of their own from half the sessions (each
+                    // writes the table ids' sequence and the audit chain's
+                    // head: conflicts tried again, DDL_RETRIES times).
+                    if w < OWN {
+                        sqls.push(format!("CREATE TABLE own_{w}_{i} (id INT PRIMARY KEY)"));
+                    }
+                    for sql in sqls {
+                        if let Err(e) = s.execute(&sql) {
+                            failed.push(format!("{sql}: {}", e.code));
+                        }
+                    }
+                }
+                failed
+            })
+        })
+        .collect();
+    let failed: Vec<String> = workers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} failed: {:?}",
+        failed.len(),
+        &failed[..failed.len().min(5)]
+    );
+    assert_eq!(
+        one(
+            &mut s,
+            "SELECT count(*) FROM nc_catalog.tables WHERE name LIKE 'own_%'"
+        ),
+        Value::Int((OWN * EACH) as i64)
+    );
+}

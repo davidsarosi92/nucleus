@@ -4087,6 +4087,17 @@ impl Transaction {
             && self.fresh.is_empty()
     }
 
+    /// Whether this transaction has written nothing yet: no write, no
+    /// intent spilled, no range deleted, none declared fresh, no append —
+    /// its commit would change nothing.
+    pub fn wrote_nothing(&self) -> bool {
+        self.writes.is_empty()
+            && self.spilled.is_none()
+            && self.spans.ranges.is_empty()
+            && self.fresh.is_empty()
+            && self.appends.is_empty()
+    }
+
     /// Whether this transaction wrote into a watched range.
     fn wrote_watched(&self) -> bool {
         // Nothing written: nothing to look for (and no lock taken — a
