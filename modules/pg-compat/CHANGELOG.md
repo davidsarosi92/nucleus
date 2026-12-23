@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A running statement can be cancelled (`CancelRequest`: `psql`'s Ctrl-C,
+  `PQcancel`, JDBC's `Statement.cancel()`): `57014`, the session goes on.
+  The message names a session alone, so only a statement that already ran
+  when the request's connection came is stopped (gh #63).
+
 ## 0.1.4 — 2026-12-23 (preview)
 
 - Fixed: a connection that never logged in — saying nothing, or a byte

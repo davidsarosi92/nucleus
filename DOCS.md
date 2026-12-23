@@ -14052,8 +14052,22 @@ against PostgreSQL's `*_send`).  `COPY … FROM STDIN` takes `CopyData`
 after `CopyInResponse`; `COPY … TO STDOUT` sends `CopyOutResponse`,
 `CopyData` per line, `CopyDone` (§8.7).
 
-Not supported: cancellation (this protocol's names a session, not a
-statement, so it may stop the one after; ncp's names one, §10).
+**Cancellation** is this protocol's `CancelRequest` (`psql`'s Ctrl-C,
+libpq's `PQcancel`, JDBC's `Statement.cancel()`): a connection of its own
+with the session's number and the key its `BackendKeyData` gave (random,
+new for each session).  The statement ends with `57014` and the session
+goes on.  The message names a session, not a statement as ncp's does
+(§10), so only a statement that already ran when the request's
+connection came is stopped, and none is kept for later: a request that
+waited on its way never stops one that began meanwhile.  The connection
+is closed once it is done, unanswered, as PostgreSQL's: a client that
+waits for that, as libpq does, knows that nothing it sends next is
+stopped.  What the message cannot tell: a request that comes only after
+the next statement began stops that one; a client that must rule that
+out uses ncp, or sends nothing until its cancellation is through.
+
+> **New in 0.4.8.** `CancelRequest` is taken; before, it was ignored.
+
 `psql`'s `\d` family works through
 the compatibility catalog (§8.11).
 
@@ -14551,9 +14565,12 @@ JDBC's `Statement.cancel()` is the token of that statement's execution.
 Where requests queue on a connection the statement itself is given its
 token: an `AbortSignal` (JavaScript, `{ signal }`), a `CancelToken`
 (Dart) — cancelled while it waits its turn, it is not sent.  On a
-database in the process too in Rust, Python, JavaScript (Node) and Dart;
-not yet in Swift and on Android (its token is null there), nor in a page,
-where a statement runs on the caller's own thread.
+database in the process too in Rust, Python, JavaScript (Node), Dart,
+Swift and on Android; not in a page, where a statement runs on the
+caller's own thread.  Over a transport of the caller's (C
+`nc_connect_io`, Java `connect(in, out, …)`) the driver cannot open the
+second connection: C's `nc_cancel_io(token, &io, &err)` is given one, and
+Java's `connect(dialer, config)` a way to make them.
 
 > **New in 0.4.8.** Cancelling a running statement, in every driver.
 
@@ -14567,7 +14584,8 @@ accessors (`nc_rows`, `nc_value_at`, `nc_column_type`, `nc_command`,
 `nc_inet`, `nc_cidr`, …), `nc_uuid_parse`, `nc_inet_parse`,
 `nc_result_free`, `nc_close`; `nc_connect_io(&cfg, &io, &err)` logs in
 over a transport of the caller's (`nc_io`: `send`, `recv`, `close` and
-their context) — the embedded edition's session on iOS.  `uuid` is `NC_UUID` (an `nc_uuid` of 16
+their context) — the embedded edition's session on iOS; `nc_cancel` is
+`0A000` there, `nc_cancel_io` cancels.  `uuid` is `NC_UUID` (an `nc_uuid` of 16
 bytes), `vector` `NC_VECTOR` (`as.vector`: a `float` pointer and the
 dimensions; in a batch the column's bytes are the floats), `sparsevec`
 `NC_SPARSEVEC` (`as.sparse`: the dimensions, the positions from 0 and

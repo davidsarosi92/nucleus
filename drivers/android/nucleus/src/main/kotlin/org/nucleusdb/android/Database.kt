@@ -59,23 +59,22 @@ class Database private constructor(private var handle: Long, val path: String) :
     /** A new session, as [user] (who it runs as: there is no login). */
     @JvmOverloads
     fun connect(user: String = "nucleus", database: String = "nucleus"): NucleusClient {
-        val h = handle
-        if (h == 0L) throw NucleusException("the database is closed", null as String?)
-        val conn =
-            try {
-                Native.connect(h)
-            } catch (e: IOException) {
-                throw NucleusException(e.message ?: "cannot start a session", null as String?)
-            }
-        val pipe = Session(conn)
         val config = Config().user(user).database(database).clientName("nucleus-android")
-        return NucleusClient.connect(pipe.input, pipe.output, pipe, config)
+        return NucleusClient.connect(::session, config)
+    }
+
+    /** A session's bytes: a client's, or a cancellation's from another thread (not while it closes). */
+    @Synchronized
+    private fun session(): NucleusClient.Transport {
+        val h = handle
+        if (h == 0L) throw IOException("the database is closed")
+        val pipe = Session(Native.connect(h))
+        return NucleusClient.Transport(pipe.input, pipe.output, pipe)
     }
 
     /** Closes it: its sessions end, a directory is checkpointed.  Close its clients first. */
     override fun close() {
-        val h = handle
-        handle = 0
+        val h = synchronized(this) { handle.also { handle = 0 } }
         if (h != 0L) {
             try {
                 Native.close(h)

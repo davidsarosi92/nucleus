@@ -122,9 +122,17 @@ public final class Connection {
     /// The transaction status after the last statement.
     public enum Status: Sendable { case idle, inTransaction, failed }
 
-    /// Takes a C driver connection (`nc_conn *`) as its own.
-    public init(adopting handle: OpaquePointer) {
+    /// How a statement here is cancelled, given its `nc_cancel_token *`:
+    /// 1, 0 or -1 as `nc_cancel` (nil: `nc_cancel`).
+    public typealias Canceller = @Sendable (OpaquePointer, UnsafeMutablePointer<nc_error>) -> Int32
+    private let canceller: Canceller?
+
+    /// Takes a C driver connection (`nc_conn *`) as its own.  One made
+    /// over a transport (`nc_connect_io`) has its cancellations sent by
+    /// `cancelling`, over another (`nc_cancel_io`).
+    public init(adopting handle: OpaquePointer, cancelling: Canceller? = nil) {
         c = handle
+        canceller = cancelling
     }
 
     deinit { close() }
@@ -353,10 +361,9 @@ public final class Connection {
     /// What cancels the *next* statement sent here, from another thread
     /// while it runs (`57014`; the connection goes on).  Taken before the
     /// statement, it names that one alone: late, it stops nothing.  nil
-    /// where there is no way to: a server older than protocol version 17,
-    /// a database in the app.
+    /// where there is no way to: a server older than protocol version 17.
     public func cancelToken() -> CancelToken? {
-        c.flatMap { nc_cancel_token_new($0) }.map { CancelToken($0) }
+        c.flatMap { nc_cancel_token_new($0) }.map { CancelToken($0, canceller) }
     }
 
     /// Says Bye and frees the connection (also when it is released).
@@ -370,8 +377,12 @@ public final class Connection {
 public final class CancelToken: @unchecked Sendable {
     // (Never changed once made: threads may share it.)
     private let token: OpaquePointer
+    private let canceller: Connection.Canceller?
 
-    init(_ token: OpaquePointer) { self.token = token }
+    init(_ token: OpaquePointer, _ canceller: Connection.Canceller?) {
+        self.token = token
+        self.canceller = canceller
+    }
 
     deinit { nc_cancel_token_free(token) }
 
@@ -380,7 +391,7 @@ public final class CancelToken: @unchecked Sendable {
     @discardableResult
     public func cancel() throws -> Bool {
         var err = nc_error()
-        let r = nc_cancel(token, &err)
+        let r = canceller.map { $0(token, &err) } ?? nc_cancel(token, &err)
         if r < 0 { throw NucleusError(err) }
         return r == 1
     }

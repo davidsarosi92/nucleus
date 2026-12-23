@@ -137,6 +137,8 @@ public final class NucleusClient implements AutoCloseable {
     private Config made;
     /** The address reached (not its name); null for a Unix socket. */
     private java.net.InetAddress reached;
+    /** What makes another transport of the caller's; null: a server's connection, or none. */
+    private Dialer dialer;
     /** The protocol version agreed with the server. */
     private int version = PROTOCOL_VERSION;
     /** A cursor the server is still sending. */
@@ -357,11 +359,11 @@ public final class NucleusClient implements AutoCloseable {
      * used late it stops nothing, used early the statement ends as it starts. The connection
      * goes on after (a transaction block has failed, as after any error). Null where there
      * is no way to: a server older than protocol version 17, a connection over a transport
-     * of the caller's.
+     * of the caller's not made by a {@link Dialer}.
      */
     public CancelToken cancelToken() {
-        if (made == null || secret == null) return null;
-        return new CancelToken(made, reached, new Writer().u16(PROTOCOL_VERSION).i32((int) sessionId)
+        if ((made == null && dialer == null) || secret == null) return null;
+        return new CancelToken(made, reached, dialer, new Writer().u16(PROTOCOL_VERSION).i32((int) sessionId)
                 .raw(ByteBuffer.wrap(secret)).i64(requests + 1).bytes());
     }
 
@@ -369,11 +371,13 @@ public final class NucleusClient implements AutoCloseable {
     public static final class CancelToken {
         private final Config config;
         private final java.net.InetAddress at;
+        private final Dialer dialer;
         private final byte[] body;
 
-        private CancelToken(Config config, java.net.InetAddress at, byte[] body) {
+        private CancelToken(Config config, java.net.InetAddress at, Dialer dialer, byte[] body) {
             this.config = config;
             this.at = at;
+            this.dialer = dialer;
             this.body = body;
         }
 
@@ -384,6 +388,12 @@ public final class NucleusClient implements AutoCloseable {
          */
         public boolean cancel() {
             try {
+                if (dialer != null) {
+                    Transport t = dialer.dial();
+                    try (Closeable c = t.closer) {
+                        return ask(new NucleusClient(c, t.in, t.out, null));
+                    }
+                }
                 if (at == null) {
                     try (java.nio.channels.SocketChannel ch = unixSocket(config.host)) {
                         return ask(new NucleusClient(ch, java.nio.channels.Channels.newInputStream(ch),
@@ -476,7 +486,34 @@ public final class NucleusClient implements AutoCloseable {
      * password and client name are used; host, port and TLS are not.
      */
     public static NucleusClient connect(InputStream in, OutputStream out, Closeable transport, Config config) {
-        NucleusClient c = new NucleusClient(transport, in, out, null);
+        return over(new Transport(in, out, transport), null, config);
+    }
+
+    /** A transport of the caller's: its bytes, and what closes it. */
+    public record Transport(InputStream in, OutputStream out, Closeable closer) {}
+
+    /** Makes a transport to one database, each time a new one. */
+    @FunctionalInterface
+    public interface Dialer {
+        Transport dial() throws IOException;
+    }
+
+    /**
+     * Logs in over a transport {@code dialer} makes, as {@link #connect(InputStream,
+     * OutputStream, Closeable, Config)}; it is asked for another, from any thread, when a
+     * statement is cancelled ({@link #cancelToken}).
+     */
+    public static NucleusClient connect(Dialer dialer, Config config) {
+        try {
+            return over(dialer.dial(), dialer, config);
+        } catch (IOException e) {
+            throw new NucleusException("cannot connect: " + e.getMessage(), e);
+        }
+    }
+
+    private static NucleusClient over(Transport t, Dialer dialer, Config config) {
+        NucleusClient c = new NucleusClient(t.closer, t.in, t.out, null);
+        c.dialer = dialer;
         try {
             return c.login(config);
         } catch (IOException e) {

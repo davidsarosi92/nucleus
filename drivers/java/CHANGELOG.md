@@ -5,6 +5,8 @@
 - `NucleusClient.cancelToken()`: cancels the next statement, and that one
   alone, from another thread while it runs (protocol version 17); JDBC's
   `Statement.cancel()` does it, where it threw.
+- `NucleusClient.connect(Dialer, Config)`: over transports the caller
+  makes, a second one for a cancellation.
 
 ## 0.2.2 — 2026-12-22 (preview)
 

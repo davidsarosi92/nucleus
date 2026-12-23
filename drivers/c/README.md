@@ -65,11 +65,12 @@ nc_cancel_token_free(t);
 
 It names that one alone: late, it stops nothing — never the
 statement after it — and early, the statement ends as it starts.  The
-server answers over a connection of its own (protocol version 17;
-no token,
-NULL, from an older server and on `nc_connect_io`), the statement ends with `57014`, and the connection goes on.
+server answers over a connection of its own (protocol version 17; no
+token, NULL, from an older server), the statement ends with `57014`, and
+the connection goes on.  On a connection of `nc_connect_io`'s, whose
+transport is yours, give the second one to `nc_cancel_io(t, &io, &err)`.
 
-> **New in 0.4.8.** `nc_cancel_token_new`, `nc_cancel`, `nc_cancel_token_free`.
+> **New in 0.4.8.** `nc_cancel_token_new`, `nc_cancel`, `nc_cancel_io`, `nc_cancel_token_free`.
 
 ## Encrypted columns
 

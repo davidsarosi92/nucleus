@@ -765,6 +765,15 @@ public final class NucleusTest {
                 equal(db.query("SELECT 40 + $1", 2).rows().get(0).get(0), 42, "over the streams");
             }
             check(s.isClosed(), "the transport closed with the client");
+            // Made by a dialer: asked for another to cancel over.
+            try (NucleusClient db = NucleusClient.connect(() -> {
+                java.net.Socket t = new java.net.Socket(c.host, c.port);
+                return new NucleusClient.Transport(t.getInputStream(), t.getOutputStream(), t);
+            }, c)) {
+                check(db.cancelToken().cancel(), "the next statement is still to come");
+                check("57014".equals(code(() -> db.query("SELECT 1"))), "cancelled over a second transport");
+                equal(db.query("SELECT 1").rows().get(0).get(0), 1, "the one after it runs");
+            }
         } catch (java.io.IOException e) {
             throw new AssertionError(e);
         }

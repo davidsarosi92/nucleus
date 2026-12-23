@@ -25060,3 +25060,12 @@ fails part-way left recoverable.
   socket does, so the drivers' tokens needed only a way to make one.
   Left: Swift and Android (their sessions go through `nc_connect_io`,
   which knows no second connection).
+- **2026-12-23** — **gh #63's rest: Swift, Android, PostgreSQL's
+  protocol.**  A session over the caller's own transport knows no second
+  connection, so it is given one (`nc_cancel_io`; Java's `Dialer`), and
+  Swift's and Android's databases in the app do.  `CancelRequest`, not
+  taken above, is after all: every PostgreSQL client has it, and most of
+  what spoke against it can be ruled out here.  It names a session; the
+  server adds the statement: the one that runs, if it began before the
+  request's connection came.  What stays is a request that reaches the
+  server after the next statement began; `DOCS.md` says so.

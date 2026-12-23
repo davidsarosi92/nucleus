@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- The Java driver's `cancelToken()`, for a server (a database in the app
-  has none).
+- `cancelToken()`: cancels the next statement, and that one alone, from
+  another thread while it runs — on a database in the app and on a
+  server (protocol version 17).
 
 ## 0.2.2 — 2026-12-22 (preview)
 

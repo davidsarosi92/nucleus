@@ -8,13 +8,15 @@ use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use nucleus_kv::Kv;
 use nucleus_server::{Config, FrontEnd};
 use nucleus_sql::ext::{
-    DataType, Decimal, Error, Interval, OutColumn, Output, Registry, Row, Session, Sink, Statement,
-    TxnStatus, TypeRef, Value,
+    DataType, Decimal, Error, Interval, OutColumn, Output, Registry, Requests, Row, Running,
+    Session, Sink, Statement, TxnStatus, TypeRef, Value,
 };
 
 use crate::PgCompat;
@@ -433,6 +435,97 @@ impl Transport {
     }
 }
 
+/// The sessions a `CancelRequest` can reach, by their number.
+type Open = HashMap<u32, Vec<Target>>;
+
+/// One of them.
+#[derive(Clone)]
+struct Target {
+    /// What its client was told.
+    key: u32,
+    requests: Arc<Requests>,
+    /// When the request that runs began ([`now`]).
+    began: Arc<AtomicU64>,
+}
+
+/// Nanoseconds on this process's clock.
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+static OPEN: Mutex<Option<Open>> = Mutex::new(None);
+
+/// A session [`cancel`] reaches, until dropped.
+struct Reachable {
+    id: u32,
+    target: Target,
+}
+
+impl Reachable {
+    fn new(id: u32, key: u32, requests: &Arc<Requests>) -> Self {
+        let target = Target {
+            key,
+            requests: Arc::clone(requests),
+            began: Arc::default(),
+        };
+        OPEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default()
+            .entry(id)
+            .or_default()
+            .push(target.clone());
+        Self { id, target }
+    }
+
+    /// Its client's next request begins, until the guard drops.
+    fn begin(&self) -> Running {
+        // (Before it can be found running: its time is never another's.)
+        self.target.began.store(now(), Ordering::SeqCst);
+        self.target.requests.begin()
+    }
+}
+
+impl Drop for Reachable {
+    fn drop(&mut self) {
+        let mut all = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(all) = all.as_mut()
+            && let Some(l) = all.get_mut(&self.id)
+        {
+            if let Some(at) = l
+                .iter()
+                .position(|t| Arc::ptr_eq(&t.requests, &self.target.requests))
+            {
+                l.swap_remove(at);
+            }
+            if l.is_empty() {
+                all.remove(&self.id);
+            }
+        }
+    }
+}
+
+/// Stops the statement session `id` runs, its key `key`: whether one ran.
+/// PostgreSQL's request names no statement.  So that a late one does not
+/// stop the next, only a statement that ran already as the request's
+/// connection came (`came`) is stopped, by its number, and none is kept.
+fn cancel(id: u32, key: u32, came: u64) -> bool {
+    let target = OPEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|all| all.get(&id))
+        .and_then(|l| l.iter().find(|t| t.key == key))
+        .cloned();
+    target.is_some_and(|t| {
+        let Some(n) = t.requests.running() else {
+            return false;
+        };
+        // (Read after `n`: that request's own, or a later one's, `n` ended.)
+        t.began.load(Ordering::SeqCst) <= came && t.requests.cancel(n)
+    })
+}
+
 /// Serves one client connection until it terminates.
 pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) -> io::Result<()> {
     // Logged in by then, or shut down (PostgreSQL's authentication_timeout).
@@ -461,6 +554,7 @@ fn serve(
     peer: Option<std::net::IpAddr>,
     login: Option<nucleus_server::LoginDeadline>,
 ) -> io::Result<()> {
+    let came = now();
     // Startup, possibly after SSL (accepted when the server has TLS) and
     // GSSAPI (declined) requests.  Read unbuffered: nothing a client sends
     // before the TLS handshake may be taken as sent inside it.
@@ -496,7 +590,29 @@ fn serve(
                 s.write_all(b"N")?;
                 s.flush()?;
             }
-            CANCEL_REQUEST => return Ok(()),
+            CANCEL_REQUEST => {
+                // Done before this connection is closed, unanswered as
+                // PostgreSQL's: a client that waits for the end (libpq)
+                // knows then that nothing it sends later is stopped.
+                let word = |at: usize| {
+                    body.get(at..at + 4)
+                        .map(|b| u32::from_be_bytes(b.try_into().expect("four")))
+                };
+                if let (Some(session), Some(key)) = (word(4), word(8)) {
+                    let done = cancel(session, key, came);
+                    if config.log_queries {
+                        nucleus_server::log!(
+                            "pg {id}: cancel session {session}: {}",
+                            if done {
+                                "a statement stopped"
+                            } else {
+                                "nothing runs"
+                            }
+                        );
+                    }
+                }
+                return Ok(());
+            }
             PROTOCOL_V3 => {
                 let mut b = Body { b: &body[4..] };
                 let mut params = HashMap::new();
@@ -675,7 +791,15 @@ fn serve(
     ] {
         out.write_all(&Msg::new(b'S').str(k).str(v).finish())?;
     }
-    out.write_all(&Msg::new(b'K').i32(id as i32).i32(0x6e75_636c).finish())?;
+    let mut key = [0; 4];
+    kv.random_bytes(&mut key);
+    let reachable = Reachable::new(id, u32::from_be_bytes(key), session.requests());
+    out.write_all(
+        &Msg::new(b'K')
+            .i32(id as i32)
+            .i32(reachable.target.key as i32)
+            .finish(),
+    )?;
     let mut conn = Conn {
         out,
         log: config.log_queries.then_some(id),
@@ -692,6 +816,9 @@ fn serve(
         if skipping && tag != b'S' && tag != b'X' {
             continue;
         }
+        // What may run a statement: a cancellation stops it from here to
+        // its answer, never while the session waits for its client.
+        let _running = matches!(tag, b'Q' | b'P' | b'B' | b'D' | b'E').then(|| reachable.begin());
         let r = match tag {
             b'Q' => {
                 let sql = Body { b: &body }.cstr()?;

@@ -2201,7 +2201,7 @@ static void keep_made(nc_conn *c, const nc_config *cfg) {
 }
 
 struct nc_cancel_token {
-    nc_config *cfg;
+    nc_config *cfg; /* NULL: of nc_connect_io's, for nc_cancel_io */
     struct sockaddr_storage at; /* the address reached, not its name */
     socklen_t at_len;
     uint32_t session;
@@ -2211,9 +2211,13 @@ struct nc_cancel_token {
 
 nc_cancel_token *nc_cancel_token_new(const nc_conn *c) {
     nc_cancel_token *t;
-    if (!c || c->version < 17 || !c->made || c->sock == NC_BAD_SOCKET) return NULL;
+    if (!c || c->version < 17 || (!c->io.send && (!c->made || c->sock == NC_BAD_SOCKET))) return NULL;
     t = calloc(1, sizeof *t);
     if (!t) return NULL;
+    t->session = c->session;
+    memcpy(t->secret, c->secret, sizeof t->secret);
+    t->request = c->requests + 1;
+    if (c->io.send) return t;
     t->cfg = config_keep(c->made);
 #ifndef _WIN32
     if (t->cfg && t->cfg->host[0] == '/') {
@@ -2233,9 +2237,6 @@ nc_cancel_token *nc_cancel_token_new(const nc_conn *c) {
         nc_cancel_token_free(t);
         return NULL;
     }
-    t->session = c->session;
-    memcpy(t->secret, c->secret, sizeof t->secret);
-    t->request = c->requests + 1;
     return t;
 }
 
@@ -2245,18 +2246,63 @@ void nc_cancel_token_free(nc_cancel_token *t) {
     free(t);
 }
 
-int nc_cancel(const nc_cancel_token *t, nc_error *err) {
-    nc_conn *c = calloc(1, sizeof *c);
+/* The token's cancellation sent on c, a connection made for it (freed). */
+static int ask_cancel(nc_conn *c, const nc_cancel_token *t, nc_error *err) {
     buf m = {0};
     char kind;
     unsigned char *body = NULL;
     size_t len;
-    int one = 1, stopped = -1;
+    int stopped = -1;
+    put_le(&m, NC_PROTOCOL_VERSION, 2);
+    put_le(&m, t->session, 4);
+    put(&m, t->secret, sizeof t->secret);
+    put_le(&m, t->request, 8);
+    if (!m.failed && send_frame(c, 'q', &m) == 0 && read_frame(c, &kind, &body, &len) == 0) {
+        if (kind == 'K') {
+            reader r = {body, len, 0, 0};
+            free(get_str(&r));
+            stopped = get_le(&r, 8) != 0;
+            if (r.bad) stopped = -1;
+        } else if (kind == 'E') {
+            server_error(err, body, len);
+            free(body);
+            free(m.b);
+            drop_conn(c);
+            return -1;
+        }
+        free(body);
+    }
+    if (stopped < 0) set_error(err, "08006", "the cancellation was not answered");
+    free(m.b);
+    drop_conn(c);
+    return stopped;
+}
+
+int nc_cancel_io(const nc_cancel_token *t, const nc_io *io, nc_error *err) {
+    nc_conn *c = io && io->send && io->recv ? calloc(1, sizeof *c) : NULL;
+    if (!c) {
+        set_error(err, "", io && io->send && io->recv ? "out of memory" : "nc_cancel_io needs send and recv");
+        if (io && io->close) io->close(io->context);
+        return -1;
+    }
+    c->sock = NC_BAD_SOCKET;
+    c->io = *io;
+    return ask_cancel(c, t, err);
+}
+
+int nc_cancel(const nc_cancel_token *t, nc_error *err) {
+    nc_conn *c;
+    int one = 1;
 #ifdef _WIN32
     DWORD wait = 10000;
 #else
     struct timeval wait = {10, 0};
 #endif
+    if (!t->cfg) {
+        set_error(err, "0A000", "a connection of nc_connect_io's: nc_cancel_io, over another of its kind");
+        return -1;
+    }
+    c = calloc(1, sizeof *c);
     if (!c) {
         set_error(err, "", "out of memory");
         return -1;
@@ -2281,29 +2327,7 @@ int nc_cancel(const nc_cancel_token *t, nc_error *err) {
         drop_conn(c);
         return -1;
     }
-    put_le(&m, NC_PROTOCOL_VERSION, 2);
-    put_le(&m, t->session, 4);
-    put(&m, t->secret, sizeof t->secret);
-    put_le(&m, t->request, 8);
-    if (!m.failed && send_frame(c, 'q', &m) == 0 && read_frame(c, &kind, &body, &len) == 0) {
-        if (kind == 'K') {
-            reader r = {body, len, 0, 0};
-            free(get_str(&r));
-            stopped = get_le(&r, 8) != 0;
-            if (r.bad) stopped = -1;
-        } else if (kind == 'E') {
-            server_error(err, body, len);
-            free(body);
-            free(m.b);
-            drop_conn(c);
-            return -1;
-        }
-        free(body);
-    }
-    if (stopped < 0) set_error(err, "08006", "the cancellation was not answered");
-    free(m.b);
-    drop_conn(c);
-    return stopped;
+    return ask_cancel(c, t, err);
 }
 
 #define NC_MAX_SERVERS 32

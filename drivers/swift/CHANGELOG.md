@@ -3,7 +3,10 @@
 ## Unreleased
 
 - `Connection.cancelToken()`: cancels the next statement, and that one
-  alone, from another thread while it runs (protocol version 17).
+  alone, from another thread while it runs (protocol version 17); on a
+  server and on a database in the app.
+- `Connection(adopting:cancelling:)`: how a connection over a transport
+  of one's own sends its cancellations.
 
 ## 0.1.2 — 2026-12-23 (preview)
 

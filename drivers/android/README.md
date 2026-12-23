@@ -28,6 +28,19 @@ driver's way (`Config.hosts`, `target`; its README's "A cluster"): the
 primary found by the role each server says it has, and found again after
 a failover.
 
+## Cancelling a statement
+
+```kotlin
+val token = db.cancelToken()               // of the next statement
+timer.schedule(5_000) { token.cancel() }   // from another thread
+db.query("SELECT ...")                     // NucleusException, code 57014
+```
+
+On a database in the app and on a server alike; it names that statement
+alone, never the one after it, and the connection goes on.
+
+> **New in 0.4.8.** `cancelToken()`.
+
 ## Building
 
 ```sh

@@ -908,3 +908,109 @@ fn the_login_deadline_ends_the_silent_not_the_logged_in() {
     let ended = !matches!(silent.read(&mut [0u8; 1]), Ok(n) if n > 0);
     assert!(ended && t0.elapsed() < limit * 6, "{:?}", t0.elapsed());
 }
+
+/// A `CancelRequest` stops the statement that runs, by the session's key
+/// alone; one that finds none running stops nothing, the next neither.
+#[test]
+fn a_running_statement_is_cancelled() {
+    let addr = start(Config::trust());
+    let url = format!(
+        "host=127.0.0.1 port={} user=nucleus dbname=nucleus",
+        addr.port()
+    );
+    let mut c = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let token = c.cancel_token();
+    const LONG: &str = "SELECT count(*) FROM generate_series(1, 1000000) a, \
+                        generate_series(1, 1000000) b WHERE a <> b";
+    // Simple, then extended.
+    for simple in [true, false] {
+        let t = token.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            t.cancel_query(postgres::NoTls).unwrap();
+        });
+        let e = if simple {
+            c.batch_execute(LONG).unwrap_err()
+        } else {
+            c.query(LONG, &[]).unwrap_err()
+        };
+        assert_eq!(e.code().unwrap().code(), "57014", "{e}");
+        t.join().unwrap();
+        assert_eq!(c.query_one("SELECT 1", &[]).unwrap().get::<_, i32>(0), 1);
+    }
+    // Between two statements: the next is not stopped for it.
+    let ask = |session: i32, key: i32| {
+        let mut raw = TcpStream::connect(addr).unwrap();
+        let mut m = 16i32.to_be_bytes().to_vec();
+        for word in [80_877_102, session, key] {
+            m.extend_from_slice(&word.to_be_bytes());
+        }
+        (raw.write_all(&m), raw).1
+    };
+    let mut s = TcpStream::connect(addr).unwrap();
+    let mut hello = 196_608i32.to_be_bytes().to_vec();
+    hello.extend_from_slice(b"user\0nucleus\0\0");
+    let mut m = ((hello.len() + 4) as i32).to_be_bytes().to_vec();
+    m.extend_from_slice(&hello);
+    s.write_all(&m).unwrap();
+    // The answer's messages up to ReadyForQuery.
+    let ready = |s: &mut TcpStream| {
+        let mut all = Vec::new();
+        loop {
+            let mut head = [0; 5];
+            s.read_exact(&mut head).unwrap();
+            let n = i32::from_be_bytes(head[1..].try_into().unwrap());
+            let mut body = vec![0; n as usize - 4];
+            s.read_exact(&mut body).unwrap();
+            if head[0] == b'Z' {
+                return all;
+            }
+            all.push((head[0], body));
+        }
+    };
+    let k = ready(&mut s).into_iter().find(|m| m.0 == b'K').unwrap().1;
+    let word = |at: usize| i32::from_be_bytes(k[at..at + 4].try_into().unwrap());
+    let (id, key) = (word(0), word(4));
+    for i in 0..200 {
+        // As libpq, its end waited for.
+        assert_eq!(ask(id, key).read(&mut [0; 1]).unwrap(), 0);
+        s.write_all(&message(b'Q', b"SELECT 1\0")).unwrap();
+        assert!(ready(&mut s).iter().all(|m| m.0 != b'E'), "{i}");
+    }
+    // A connection made before a statement began, its request sent while
+    // that runs: not meant for it.
+    let mut early = TcpStream::connect(addr).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    s.write_all(&message(
+        b'Q',
+        b"SELECT count(*) FROM generate_series(1, 3000) a, generate_series(1, 3000) b\0",
+    ))
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let mut m = 16i32.to_be_bytes().to_vec();
+    for word in [80_877_102, id, key] {
+        m.extend_from_slice(&word.to_be_bytes());
+    }
+    early.write_all(&m).unwrap();
+    assert_eq!(early.read(&mut [0; 1]).unwrap(), 0);
+    assert!(ready(&mut s).iter().all(|m| m.0 != b'E'));
+    // Another session's key does not stop this one's.
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        other.cancel_token().cancel_query(postgres::NoTls).unwrap();
+        other.query_one("SELECT 1", &[]).unwrap();
+    });
+    let n: i64 = c
+        .query_one(
+            "SELECT count(*) FROM generate_series(1, 3000) a, generate_series(1, 3000) b",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 9_000_000);
+    t.join().unwrap();
+    // A wrong key: closed, nothing stopped.
+    assert_eq!(ask(1, 0x6e75_636c).read(&mut [0; 1]).unwrap(), 0);
+    c.batch_execute("SELECT 1").unwrap();
+}

@@ -19,12 +19,12 @@ import NucleusEmbeddedC
 
 /// A database in the process: in a directory (kept), or in memory.
 public final class Database {
-    private var db: OpaquePointer?
+    private let open: Handle
     /// Its directory, or ":memory:".
     public let path: String
 
     private init(_ db: OpaquePointer, path: String) {
-        self.db = db
+        open = Handle(db)
         self.path = path
     }
 
@@ -56,7 +56,7 @@ public final class Database {
     public func connect(user: String = "nucleus", database: String = "nucleus",
                         clientName: String = "nucleus-swift (embedded)") throws -> Connection
     {
-        guard let db else { throw NucleusError(message: "the database is closed") }
+        guard let db = open.with({ $0 }) else { throw NucleusError(message: "the database is closed") }
         var cfg = nc_default_config()
         var err = nc_error()
         let c = user.withCString { u in
@@ -70,14 +70,23 @@ public final class Database {
             }
         }
         guard let c else { throw NucleusError(err) }
-        return Connection(adopting: c)
+        return Connection(adopting: c, cancelling: { [open] token, err in
+            // (Not closed meanwhile; a cancellation is answered at once.)
+            open.with { db in
+                if let db { return nc_cancel_embedded(db, token, err) }
+                err.pointee = nc_error()
+                withUnsafeMutableBytes(of: &err.pointee.message) {
+                    $0.copyBytes(from: "the database is closed".utf8)
+                }
+                return -1
+            }
+        })
     }
 
     /// Closes it: its sessions end, a directory is checkpointed and free
     /// again.  Close its connections first.
     public func close() throws {
-        guard let db else { return }
-        self.db = nil
+        guard let db = open.take() else { return }
         var error: UnsafeMutablePointer<CChar>?
         if nce_close(db, &error) != 0 {
             let message = error.map { String(cString: $0) } ?? "cannot close \(path)"
@@ -88,4 +97,26 @@ public final class Database {
 
     /// The engine's version.
     public static var engineVersion: String { String(cString: nce_version()) }
+}
+
+/// The open database, `nil` once closed: a cancellation from another
+/// thread never meets one that closes.
+private final class Handle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var db: OpaquePointer?
+
+    init(_ db: OpaquePointer) { self.db = db }
+
+    func with<T>(_ f: (OpaquePointer?) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return f(db)
+    }
+
+    func take() -> OpaquePointer? {
+        lock.lock()
+        defer { lock.unlock() }
+        defer { db = nil }
+        return db
+    }
 }

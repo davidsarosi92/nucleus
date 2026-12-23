@@ -4,7 +4,8 @@
 
 - `nc_cancel_token_new`, `nc_cancel`, `nc_cancel_token_free`: the next
   statement, and that one alone, cancelled from another thread while it
-  runs (protocol version 17).
+  runs (protocol version 17); `nc_cancel_io` over a transport of the
+  caller's, for a connection of `nc_connect_io`'s.
 
 ## 0.1.1 — 2026-12-22 (preview)
 

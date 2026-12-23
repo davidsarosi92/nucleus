@@ -793,6 +793,8 @@ static void custom_transport(void) {
     struct addrinfo hints, *res = NULL;
     char port[16];
     int fd = -1;
+    struct sockaddr_storage at;
+    socklen_t at_len;
     nc_io io;
     nc_conn *db;
     nc_result *r;
@@ -804,6 +806,8 @@ static void custom_transport(void) {
     if (!res) return;
     fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     CHECK(fd >= 0 && connect(fd, res->ai_addr, res->ai_addrlen) == 0);
+    memcpy(&at, res->ai_addr, res->ai_addrlen);
+    at_len = res->ai_addrlen;
     freeaddrinfo(res);
     io.context = &fd;
     io.send = io_send;
@@ -815,6 +819,21 @@ static void custom_transport(void) {
     r = must(db, "SELECT 40 + $1", (nc_value[]){nc_int(2)}, 1);
     CHECK(r && strcmp(text_of(r, 0, 0), "42") == 0);
     nc_result_free(r);
+    /* Cancelled over a second transport of ours: early, the next statement
+     * alone; by the driver itself, refused. */
+    {
+        nc_cancel_token *t = nc_cancel_token_new(db);
+        int second = socket(at.ss_family, SOCK_STREAM, 0);
+        nc_io other = io;
+        CHECK(t != NULL && nc_cancel(t, &err) == -1 && strcmp(err.code, "0A000") == 0);
+        CHECK(second >= 0 && connect(second, (struct sockaddr *)&at, at_len) == 0);
+        other.context = &second;
+        CHECK(nc_cancel_io(t, &other, &err) == 1 && io_closed == 1);
+        CHECK(nc_query(db, "SELECT 1", NULL, 0, &err) == NULL && strcmp(err.code, "57014") == 0);
+        nc_result_free(must(db, "SELECT 1", NULL, 0));
+        nc_cancel_token_free(t);
+        io_closed = 0;
+    }
     nc_close(db);
     CHECK(io_closed == 1);
     /* No recv: refused, and what was given is closed. */

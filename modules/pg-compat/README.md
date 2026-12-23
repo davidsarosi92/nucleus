@@ -13,7 +13,8 @@ nucleus database.  nucleus's own interface — the `ncp` protocol,
   password is proved, never sent — and the simple and extended query
   protocols, text and binary formats; results streamed as they are
   produced; `COPY … FROM STDIN`, so `psql`'s `\copy` and drivers'
-  `copy_in` load data).
+  `copy_in` load data); `CancelRequest`, which stops only the statement
+  that ran as it came.
 - **`PgCompat`** — the SQL side, registered in a session's registry:
   `pg_catalog` (`pg_class`, `pg_attribute`, `pg_constraint`, `pg_index`,
   `pg_type`, `pg_namespace`, …) and `information_schema` as views of the

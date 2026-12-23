@@ -70,7 +70,10 @@ null from an
 older server), the statement ends with `57014`, and the connection goes on.  JDBC's `Statement.cancel()` does it for that
 `Statement`'s execution (a batch is not cancelled).
 
-> **New in 0.4.8.** `cancelToken()`, and JDBC's `Statement.cancel()`, which threw before.
+A connection over streams of yours has no token unless it can make
+another: `NucleusClient.connect(dialer, config)`.
+
+> **New in 0.4.8.** `cancelToken()`, `connect(dialer, config)`, and JDBC's `Statement.cancel()`, which threw before.
 
 ## Encrypted columns
 

@@ -27,6 +27,32 @@ final class NucleusEmbeddedTests: XCTestCase {
     func testVectors() throws { try Conformance.vectors(connect()) }
     func testJson() throws { try Conformance.json(connect()) }
     func testErrors() throws { try Conformance.errors(connect()) }
+
+    /// A running statement cancelled, and that one alone.
+    func testCancel() throws {
+        let db = try connect()
+        let token = try XCTUnwrap(db.cancelToken())
+        let done = expectation(description: "cancelled")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+            XCTAssertEqual(try? token.cancel(), true)
+            done.fulfill()
+        }
+        XCTAssertThrowsError(try db.query("SELECT count(*) FROM generate_series(1, 100000) a, "
+                + "generate_series(1, 100000) b WHERE a.a + b.b = -1")) {
+            XCTAssertEqual(($0 as? NucleusError)?.code, "57014")
+        }
+        wait(for: [done], timeout: 10)
+        try db.query("SELECT 1")
+        XCTAssertFalse(try token.cancel())
+        // On a database closed since: refused, nothing touched.
+        let other = try Database.open(":memory:")
+        let session = try other.connect()
+        let late = try XCTUnwrap(session.cancelToken())
+        session.close()
+        try other.close()
+        XCTAssertThrowsError(try late.cancel())
+    }
+
     func testTransactions() throws { try Conformance.transactions(connect()) }
     func testDocuments() throws { try Conformance.documents(connect()) }
     func testStreams() throws { try Conformance.streams(connect()) }

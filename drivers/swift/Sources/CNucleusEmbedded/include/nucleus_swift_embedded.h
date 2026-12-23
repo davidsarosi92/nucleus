@@ -15,4 +15,7 @@ struct NcDatabase;
  * login in the process).  NULL with err filled on failure. */
 nc_conn *nc_connect_embedded(struct NcDatabase *db, const nc_config *cfg, nc_error *err);
 
+/* nc_cancel for a connection of nc_connect_embedded's on db. */
+int nc_cancel_embedded(struct NcDatabase *db, const nc_cancel_token *t, nc_error *err);
+
 #endif

@@ -58,6 +58,7 @@ use nucleus_kv::KvTxn;
 
 pub use crate::ast::Statement;
 pub use crate::budget::{paused, time_left};
+pub use crate::cancel::{Requests, Running};
 pub use crate::copy::Chunk as CopyChunk;
 pub use crate::datetime::{
     Interval, parse_date, parse_interval, parse_time_of_day, parse_timestamp,

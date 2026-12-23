@@ -57,6 +57,7 @@ import re as _re
 import socket as _socket
 import ssl as _ssl
 import struct as _struct
+import threading as _threading
 import uuid as _uuid
 from dataclasses import dataclass as _dataclass
 from dataclasses import field as _field
@@ -2769,6 +2770,9 @@ class Database:
     def __init__(self, path=":memory:", options=""):
         from . import _embedded
         self.path = path
+        # Held as a session begins and as it closes: a cancellation comes
+        # from any thread.
+        self._lock = _threading.Lock()
         try:
             self._db = _embedded.open_database(_os.fspath(path), options or "")
         except OSError as e:
@@ -2780,22 +2784,28 @@ class Database:
         from . import _embedded
         if self._db is None:
             raise InterfaceError("the database is closed")
+
+        def dial():
+            with self._lock:
+                return _embedded.Pipe(self._db)
+
         try:
-            pipe = _embedded.Pipe(self._db)
+            pipe = dial()
         except OSError as e:
             raise OperationalError(str(e)) from e
         c = Connection(user=user, database=database, client_name=client_name, _stream=pipe)
         # Kept while a connection lives: closing the Database is explicit.
         c._database = self
-        c._dial = lambda: _embedded.Pipe(self._db)
+        c._dial = dial
         return c
 
     def close(self):
         """Closes it: its sessions end (each after its statement), and a
         directory is checkpointed and free for others again."""
         from . import _embedded
-        if self._db is not None:
+        with self._lock:
             db, self._db = self._db, None
+        if db is not None:
             try:
                 _embedded.close_database(db)
             except OSError as e:

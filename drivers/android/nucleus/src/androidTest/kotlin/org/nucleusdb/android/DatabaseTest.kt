@@ -11,6 +11,7 @@ import java.io.File
 import java.util.UUID
 import java.util.function.Supplier
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -75,6 +76,29 @@ class DatabaseTest {
             assertTrue(e.message!!.contains("closed"))
         }
         assertTrue(Database.engineVersion.isNotEmpty())
+    }
+
+    /** A running statement is cancelled from another thread, and that one alone. */
+    @Test
+    fun aStatementIsCancelled() {
+        Database.open().use { db ->
+            db.connect().use { c ->
+                val token = c.cancelToken()
+                var stopped = false
+                val t = Thread { Thread.sleep(200); stopped = token.cancel() }
+                t.start()
+                try {
+                    c.query("SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b WHERE a.a + b.b = -1")
+                    fail("not cancelled")
+                } catch (e: NucleusException) {
+                    assertEquals("57014", e.code())
+                }
+                t.join()
+                assertTrue(stopped)
+                assertEquals(1, c.query("SELECT 1").rows()[0][0])
+                assertFalse(token.cancel())
+            }
+        }
     }
 
     /** A device in the app syncs with a server (here another database in the app). */

@@ -296,10 +296,13 @@ int64_t nc_copy(nc_conn *c, const char *sql, const void *data, size_t len, nc_er
  * unless it finishes first, and the connection goes on; 0 it had ended:
  * nothing is stopped, never the statement after it; -1 with err: the server
  * was not reached.  nc_cancel_token_new is NULL from a server older than
- * version 17 and on nc_connect_io's connections. */
+ * version 17.  On a connection of nc_connect_io's the driver cannot make
+ * the second one: nc_cancel_io is given it, a new transport to the same
+ * server (closed when done); it answers as nc_cancel. */
 typedef struct nc_cancel_token nc_cancel_token;
 nc_cancel_token *nc_cancel_token_new(const nc_conn *c);
 int nc_cancel(const nc_cancel_token *t, nc_error *err);
+int nc_cancel_io(const nc_cancel_token *t, const nc_io *io, nc_error *err);
 void nc_cancel_token_free(nc_cancel_token *t);
 
 /* 0 idle, 1 in a transaction block, 2 in a failed block. */
