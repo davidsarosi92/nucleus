@@ -4,6 +4,11 @@
 
 ## 0.3.1 — 2026-12-23 (preview)
 
+- Fixed: after a server restart the pool lent each idle connection once
+  more, and each failed its borrower's first statement (`08006`); one its
+  server ended — its socket at its end, or bytes waiting nobody asked
+  for — is now seen before it is lent (no round trip) and another lent,
+  the pool topped back up to `min_size` beside the caller.
 - Fixed: a pool's wait without a limit (`getconn(timeout=float("inf"))`,
   or a `timeout` past the platform's `time_t`) raised `OverflowError`; it
   now waits until a connection is given back.

@@ -25,6 +25,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   entries were deleted, as PostgreSQL's autovacuum does.  A 1 000-job
   queue after 100 000 jobs: 191 795 versions → ~3 000, 0.63–1.09 s →
   0.34 s.
+- Fixed: after a server restart, a pool (Python's, Rust's) lent each
+  idle connection once more, and each failed its borrower's first
+  statement; one the server ended is now seen before it is lent, with
+  no round trip (`Client::hung_up` in Rust: a peek), and the pool topped
+  back up to `min_size` (JavaScript's and Dart's too).
 - Releases wait for the Central Portal to validate each Maven bundle
   (`registries.py maven-upload`: its state PUBLISHING or PUBLISHED, else
   the release fails with the portal's errors); before, an upload the

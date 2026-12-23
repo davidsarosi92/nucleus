@@ -2083,6 +2083,29 @@ impl Client {
         Ok(self.execute(sql, params)?.rows)
     }
 
+    /// Whether the server has ended this idle connection — its close (a
+    /// server restarted), or bytes it sent unasked waiting on the socket —
+    /// seen without a round trip: what a pool checks before it lends one
+    /// that sat idle.  False where it cannot tell (a Unix socket, a
+    /// connection over another stream).
+    pub fn hung_up(&self) -> bool {
+        if self.lost || self.broken || !self.conn.buffer().is_empty() {
+            return true;
+        }
+        let Some(s) = &self.socket else {
+            return false;
+        };
+        if s.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let r = s.peek(&mut [0u8; 1]);
+        let _ = s.set_nonblocking(false);
+        match r {
+            Ok(_) => true, // its close (0), or bytes unasked
+            Err(e) => e.kind() != io::ErrorKind::WouldBlock,
+        }
+    }
+
     /// The transaction status after the last query.
     pub fn status(&self) -> TxnStatus {
         self.status

@@ -125,14 +125,18 @@ export class PoolOf {
       if (this.closed) throw new PoolClosed();
       const at = now();
       let slot: Slot | undefined;
+      let stale = false;
       while ((slot = this.idle.pop()) !== undefined) {
         if (slot.client.closedError !== null || this.expired(slot, at)) {
           void quietClose(slot.client);
+          stale = true;
           continue;
         }
         this.lent.set(slot.client, slot);
+        if (stale) void this.topUp();
         return slot.client;
       }
+      if (stale) void this.topUp();
       if (this.size() < this.maxSize) {
         this.making++;
         let c: Client;

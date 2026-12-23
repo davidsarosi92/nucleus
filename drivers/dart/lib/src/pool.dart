@@ -144,15 +144,19 @@ class Pool {
     for (;;) {
       if (_closed) throw PoolClosed();
       final now = _now();
+      var stale = false;
       while (_idle.isNotEmpty) {
         final slot = _idle.removeLast();
         if (slot.client.isClosed || _expired(slot, now)) {
           unawaited(_quietClose(slot.client));
+          stale = true;
           continue;
         }
         _lent[slot.client] = slot;
+        if (stale) unawaited(_topUp());
         return slot.client;
       }
+      if (stale) unawaited(_topUp());
       if (_size < maxSize) {
         _making++;
         Client c;

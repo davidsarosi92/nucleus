@@ -22,6 +22,8 @@ closed when next seen.  Waiting for a connection past ``timeout`` raises
 ``PoolTimeout``.
 """
 
+import select
+import ssl
 import threading
 import time
 from collections import deque
@@ -31,6 +33,23 @@ from . import Error, OperationalError, connect
 
 # The longest a condition is waited on at once (seconds).
 _LONGEST_WAIT = 3600.0
+
+
+def _hung_up(conn):
+    """Whether the server ended an idle connection: something on its socket
+    nobody asked for — its close (a server restarted), or an error saying
+    it shuts down —, seen without a round trip.  False where it cannot
+    tell (a database in this process)."""
+    sock = getattr(conn, "_sock", None)
+    if sock is None or not hasattr(sock, "fileno"):
+        return sock is None
+    try:
+        if isinstance(sock, ssl.SSLSocket) and sock.pending():
+            return True
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable)
+    except (OSError, ValueError):
+        return True
 
 class PoolTimeout(OperationalError):
     """No connection came free within the pool's ``timeout``."""
@@ -92,6 +111,9 @@ class Pool:
         finally:
             for slot in stale:
                 _close(slot.conn)
+            if stale and self.min_size:
+                # Back to min_size beside the caller, not before it.
+                threading.Thread(target=self._top_up, daemon=True).start()
         if conn is not None:
             return conn
         return self._new()
@@ -105,7 +127,7 @@ class Pool:
             now = time.monotonic()
             while self._idle:
                 slot = self._idle.pop()
-                if self._expired(slot, now):
+                if self._expired(slot, now) or _hung_up(slot.conn):
                     stale.append(slot)
                     continue
                 self._lent[id(slot.conn)] = slot

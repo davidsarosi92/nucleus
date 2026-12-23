@@ -205,8 +205,12 @@ ROLE`, live queries and presented keys gone; a server before 0.4.6:
 `RESET ALL`, `RESET ROLE`, `UNSUBSCRIBE ALL`; `reset=False`: only the
 rollback).  One that broke, or has lived `max_lifetime` seconds (3600),
 is closed instead; one idle past `max_idle` (600) beyond `min_size` is
-closed when next seen.  A wait past `timeout` (30 s) raises
-`nucleus.PoolTimeout` (`53300`).  `getconn()` / `putconn(c)` lend by
+closed when next seen; one its server ended (a server restarted) is
+seen before it is lent, with no round trip, and another lent.  A wait
+past `timeout` (30 s; `float("inf")`: none) raises
+`nucleus.PoolTimeout` (`53300`).
+
+> **Changed in 0.3.1.** An idle connection its server ended is not lent (before, it failed its borrower's first statement once, `08006`); a wait without a limit works (it raised `OverflowError`).  `getconn()` / `putconn(c)` lend by
 hand; `stats()`; `close()`.  Django: `OPTIONS: {"pool": True}`
 (`django-nucleus-db`).
 

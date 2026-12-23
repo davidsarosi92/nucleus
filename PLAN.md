@@ -24796,6 +24796,28 @@ fails part-way left recoverable.
   Other soaks of that server, flat: 20 000 distinct statement texts,
   20 000 parameterized ones, 1 500 connections opened and closed,
   12 000 savepoint transactions, abandoned streams.  Queue: ~3 000
-  versions at most, 0.63–1.09 s → 0.34 s; dropped tables: flat at 74 MB.  Left open: a cluster node's store is
+  versions at most, 0.63–1.09 s → 0.34 s; dropped tables: flat at 74 MB.
+- **2026-12-23** — **Bug hunt 2: the pools after a server restart; the
+  sweep under kill -9.**  A Python pool with two idle connections, the
+  server restarted: its next two statements failed (`08006`), each idle
+  connection lent once more — psycopg_pool does so too unless given a
+  `check`; HikariCP checks one idle past 500 ms with a round trip,
+  SQLAlchemy's `pool_pre_ping` likewise.  Taken without the round trip:
+  a restarted server closes each connection, so before it lends one the
+  pool looks at its socket — at its end, or holding bytes nobody asked
+  for, it is closed and another lent (Python `select`, Rust
+  `Client::hung_up`: a non-blocking peek on the TCP socket; JavaScript
+  and Dart saw it already, by the event that closed the socket — their
+  pools just did not top back up to `min_size`; now all four do, beside
+  the caller).  Tested through a proxy that ends its connections (the
+  test fails on the old pool).  The waits: Python's `timeout=inf` was an
+  `OverflowError`, Rust's `Duration::MAX` a panic, JavaScript's timer
+  past 2³¹−1 ms fired at once (a spin), and JavaScript and Dart counted
+  on the wall clock.  The deleted rows' sweep under `kill -9`
+  (`scratchpad/fz/crashq.py`): a queue on the release server, jobs put
+  and taken at full speed, killed at random every 2–25 s — no job taken
+  back, by its key or through an index, none put missing; its data file
+  1 MB after millions of jobs.
+  Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

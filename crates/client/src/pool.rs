@@ -192,7 +192,7 @@ impl Pool {
                 let now = Instant::now();
                 let mut found = None;
                 while let Some(slot) = st.idle.pop() {
-                    if self.expired(&slot, now, st.size()) {
+                    if self.expired(&slot, now, st.size()) || slot.client.hung_up() {
                         stale.push(slot);
                         continue;
                     }
@@ -231,8 +231,20 @@ impl Pool {
                 st.waiting -= 1;
             }
         };
+        let topped = !stale.is_empty() && self.inner.options.min_size > 0;
         for slot in stale {
             let _ = slot.client.close();
+        }
+        if topped {
+            // Back to min_size beside the caller (here where there are no
+            // threads).
+            let p = self.clone();
+            if std::thread::Builder::new()
+                .spawn(move || p.top_up())
+                .is_err()
+            {
+                self.top_up();
+            }
         }
         let slot = match taken? {
             Some(slot) => slot,

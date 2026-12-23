@@ -14457,12 +14457,23 @@ statement (`execute`), a transaction (`transaction()`) or a block
 (`connection()`), shared by threads; each given back rolled back and
 reset by `DISCARD ALL` (§9) before it is lent again, a broken one or
 one past `max_lifetime` closed; `timeout` bounds a wait (`53300`).
+An idle connection the server ended — a server restarted closes each —
+is seen before it is lent, with no round trip: its socket at its end or
+holding bytes nobody asked for (Python: `select`; Rust:
+`Client::hung_up`, a peek; JavaScript and Dart: the event that closed
+it), so it is closed and another lent — before, each idle one failed
+its borrower's first statement once (`08006`) after a restart.
+HikariCP checks a connection idle past 500 ms with a round trip;
+SQLAlchemy's `pool_pre_ping` too.  A partition sends no close: there
+the first statement still fails.
 JavaScript (Node, `Pool`), Dart (`Pool`) and Rust (`nucleus_client::Pool`,
 threads sharing it, a `Pooled` given back when dropped) have the same,
 by the same rules; Java has none of its own — HikariCP over the JDBC
 driver is Java's pool.
 
 > **New in 0.4.7.** Pools in the JavaScript, Dart and Rust drivers.
+
+> **Changed in 0.4.7.** A pool lends no idle connection its server ended (a server restarted): it is closed and another lent; before, each failed its borrower's first statement once.
   **A result cut short** by another
 statement on its connection is never taken for a whole one: a DB-API
 cursor's rows are read in first, a stream stopped so throws when read

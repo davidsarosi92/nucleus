@@ -148,3 +148,76 @@ fn threads_share_no_more_than_max_size_and_a_wait_times_out() {
     p.close();
     assert_eq!(code(p.get().unwrap_err()), "08003");
 }
+
+/// A proxy to `to` whose connections [`Proxy::cut`] ends — as a server
+/// restarted would (its end closes each).
+struct Proxy {
+    addr: SocketAddr,
+    open: Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl Proxy {
+    fn to(to: SocketAddr) -> Proxy {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let open = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = open.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { return };
+                let server = std::net::TcpStream::connect(to).unwrap();
+                kept.lock().unwrap().push(client.try_clone().unwrap());
+                for (mut from, mut into) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut into);
+                        let _ = into.shutdown(std::net::Shutdown::Write);
+                    });
+                }
+            }
+        });
+        Proxy { addr, open }
+    }
+
+    fn cut(&self) {
+        for s in self.open.lock().unwrap().drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+#[test]
+fn an_idle_connection_the_server_ended_is_not_lent() {
+    let proxy = Proxy::to(start());
+    let config = Config {
+        host: proxy.addr.ip().to_string(),
+        port: proxy.addr.port(),
+        ..Config::default()
+    };
+    let p = Pool::new(
+        config,
+        PoolOptions {
+            min_size: 2,
+            max_size: 4,
+            ..PoolOptions::default()
+        },
+    );
+    p.execute("SELECT 1", &[]).unwrap();
+    let before = p.get().unwrap().session_id();
+    proxy.cut();
+    // (Its close on its way to them, as a restart's is long before.)
+    std::thread::sleep(Duration::from_millis(100));
+    // Seen by the next lend: no statement fails for it.
+    for _ in 0..4 {
+        assert_eq!(p.rows("SELECT 1", &[]).unwrap()[0][0], Value::Integer(1));
+    }
+    assert_ne!(p.get().unwrap().session_id(), before);
+    // Topped back up to min_size beside the callers.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while p.stats().size < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(p.stats().size >= 2, "{:?}", p.stats());
+}

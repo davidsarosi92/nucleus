@@ -6,6 +6,7 @@
 (NUCLEUS_EMBEDDED_LIB)."""
 
 import os
+import socket
 import sys
 import threading
 import time
@@ -102,6 +103,20 @@ class PoolTests(unittest.TestCase):
             for h in [c, *held]:
                 p.putconn(h)
             self.assertEqual(p.stats(), {"size": 3, "idle": 3, "lent": 0, "waiting": 0})
+
+    @unittest.skipUnless(HOST, "a server's connection")
+    def test_an_idle_connection_the_server_ended_is_not_lent(self):
+        # As a server restarted: the idle connection's socket at its end
+        # (here its read side shut) — seen before it is lent, no round trip.
+        with pool(max_size=2) as p:
+            c = p.getconn()
+            p.putconn(c)
+            c._sock.shutdown(socket.SHUT_RD)
+            d = p.getconn()
+            self.assertIsNot(d, c)
+            self.assertEqual(d.execute("SELECT 1").rows, [(1,)])
+            p.putconn(d)
+            self.assertEqual(p.stats()["size"], 1)
 
     def test_a_broken_or_old_connection_is_closed_not_lent(self):
         with pool(max_size=2, max_lifetime=0.2) as p:
