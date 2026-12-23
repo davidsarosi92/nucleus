@@ -10,6 +10,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- A running statement can be cancelled (protocol version 17, `q`): over
+  a connection of its own, with the session's number and a secret, and
+  naming one request — a cancellation that comes late stops nothing, not
+  the statement after it.  It ends with `57014` and the session goes on.
+  In the Rust driver `Client::cancel_token()`; in `ncsql` Ctrl-C.
+- `stream_wait` and `nc_wait_commit` look at the statement's deadline
+  while they wait (`statement_timeout` did not end them before).
 - Fixed: DDL sent through several of a cluster's servers at once
   conflicted, and one statement could lose for seconds, as long as the
   others had any to run (gh #62).  The servers take turns now, in the

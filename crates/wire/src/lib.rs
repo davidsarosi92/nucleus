@@ -26,8 +26,9 @@ use std::io::{self, Read};
 /// the branches (`b`); 15 each branch's own branches on its stream, where
 /// they were made (`n`); 16 a cluster's ranges: Raft's frames between
 /// nodes (`T`) and the replicated key-value store's calls (`M`, `m`;
-/// [`kv`]).
-pub const VERSION: u16 = 16;
+/// [`kv`]); 17 a request given up by its number, from another connection
+/// (`q`, [`cancel`]), and in `W` the secret that takes.
+pub const VERSION: u16 = 17;
 
 /// A server's role, in `W` from version 12 (PLAN.md §M17.5 R5).
 pub mod role {
@@ -140,6 +141,66 @@ pub mod kind {
     pub const KV: u8 = b'M';
     /// Its answer.
     pub const KV_REPLY: u8 = b'm';
+    /// A session's request given up (version 17, [`super::cancel`]): a
+    /// connection's first and only message, no Hello before it.
+    pub const CANCEL: u8 = b'q';
+}
+
+/// A request given up while it runs (version 17): sent on a connection of
+/// its own, in Hello's place, by whoever knows the session's number and
+/// secret (both in its `W`).  It names one request: the session's `Q`,
+/// `O`, `w` and `k` messages, numbered from 1 in the order sent.  Answered
+/// `K` with the tag `CANCEL` and 1 — the request was still to be answered
+/// and now ends with `57014`, unless it finishes first — or 0: answered
+/// already, or no such session; then the connection closes.
+pub mod cancel {
+    use super::{Malformed, Reader, put};
+
+    /// The length of a session's secret.
+    pub const SECRET: usize = 16;
+
+    /// A cancellation.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Cancel {
+        /// The protocol version of who sends it.
+        pub version: u16,
+        /// The session's number, from its `W`.
+        pub session: u32,
+        /// Its secret, from there.
+        pub secret: [u8; SECRET],
+        /// The request's number.
+        pub request: u64,
+    }
+
+    /// Its message's body.
+    pub fn body(c: &Cancel) -> Vec<u8> {
+        let mut b = Vec::with_capacity(30);
+        put::u16(&mut b, c.version);
+        put::u32(&mut b, c.session);
+        b.extend_from_slice(&c.secret);
+        put::u64(&mut b, c.request);
+        b
+    }
+
+    /// A message's body read.
+    pub fn decode(body: &[u8]) -> Result<Cancel, Malformed> {
+        let mut r = Reader::new(body);
+        Ok(Cancel {
+            version: r.u16()?,
+            session: r.u32()?,
+            secret: secret(&mut r)?,
+            request: r.u64()?,
+        })
+    }
+
+    /// A secret read (in `W`, after the role).
+    pub fn secret(r: &mut Reader<'_>) -> Result<[u8; SECRET], Malformed> {
+        let mut s = [0; SECRET];
+        for b in &mut s {
+            *b = r.u8()?;
+        }
+        Ok(s)
+    }
 }
 
 /// Value and type tags.

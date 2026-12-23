@@ -161,6 +161,53 @@ thread_local! {
         const { std::cell::RefCell::new(nucleus_sql::tz::Tz::UTC) };
 }
 
+/// What gives up the statement that runs, on Ctrl-C.
+enum Stopper {
+    /// A server's session: asked over a connection of its own.
+    Remote(Box<nucleus_client::CancelToken>),
+    /// A local session's request, by its number.
+    Local(Arc<nucleus_sql::cancel::Requests>, u64),
+}
+
+/// The statement that runs, if one does.
+static RUNNING: std::sync::Mutex<Option<Stopper>> = std::sync::Mutex::new(None);
+
+/// Ctrl-C: the statement that runs given up (each once: a second Ctrl-C
+/// while it still ends is a shell to leave); `false` when none does.
+fn give_up() -> bool {
+    let stopper = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match stopper {
+        Some(Stopper::Remote(token)) => match token.cancel() {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("the statement could not be cancelled: {e}");
+                false
+            }
+        },
+        Some(Stopper::Local(requests, n)) => {
+            requests.cancel(n);
+            true
+        }
+        None => false,
+    }
+}
+
+/// [`RUNNING`] cleared when the statement ends.
+struct Stoppable;
+
+impl Stoppable {
+    fn new(stopper: Option<Stopper>) -> Self {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = stopper;
+        Self
+    }
+}
+
+impl Drop for Stoppable {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
 impl Backend {
     /// Runs `sql`; stops at the first failing statement.  `Err` only for a
     /// lost connection.
@@ -178,6 +225,13 @@ impl Backend {
                     }
                 };
                 let mut out = Vec::new();
+                let running = session.requests().begin();
+                let requests = Arc::clone(session.requests());
+                let _stoppable = Stoppable::new(
+                    requests
+                        .running()
+                        .map(|n| Stopper::Local(Arc::clone(&requests), n)),
+                );
                 for (stmt, text) in stmts.iter() {
                     session.note_text(text);
                     // Its timestamptz values written in the session's zone.
@@ -208,12 +262,16 @@ impl Backend {
                         }
                     }
                 }
+                drop(running);
                 Ok(out)
             }
             Backend::Remote(c) => {
+                let stoppable =
+                    Stoppable::new(c.cancel_token().map(|t| Stopper::Remote(Box::new(t))));
                 let results = c
                     .query(sql, &[], Format::Text)
                     .map_err(|e| format!("connection lost: {e}"))?;
+                drop(stoppable);
                 // The server's session zone, asked again after a SET or a
                 // RESET (it sends instants; the shell writes them there).
                 if results.iter().any(|r| {
@@ -1202,6 +1260,8 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
     let backend = target.open()?;
+    // Ctrl-C gives up the statement that runs; without one, it leaves.
+    nucleus_signals::on_interrupt(give_up)?;
     let mut shell = Shell {
         backend,
         timing: false,

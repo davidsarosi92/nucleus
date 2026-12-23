@@ -437,8 +437,15 @@ fn serve(
     let mut input = BufReader::with_capacity(WIRE_BUFFER, r);
     let mut out = BufWriter::with_capacity(WIRE_BUFFER, w);
 
+    let first = read_message(&mut input)?;
+    if first.0 == nucleus_wire::kind::CANCEL {
+        // Another session's request given up: all this connection is for.
+        out.write_all(&cancel(&first.1, &log))?;
+        return out.flush();
+    }
     // Hello, and the login it starts.
     let hello = login(
+        first,
         &mut input,
         &mut out,
         &kv,
@@ -454,7 +461,15 @@ fn serve(
             return out.flush();
         }
     };
-    welcome(&mut out, version, id, &session, role(config, kv.as_ref()))?;
+    let reachable = reachable(kv.as_ref(), id, &session);
+    welcome(
+        &mut out,
+        version,
+        &session,
+        role(config, kv.as_ref()),
+        &reachable,
+        id,
+    )?;
     out.flush()?;
     drop(deadline);
 
@@ -629,20 +644,55 @@ fn serve(
     }
 }
 
-/// Welcome (the version agreed, the server, the session's id) and the
-/// first Ready.
+/// The session's requests made reachable by a secret of its own
+/// ([`nucleus_wire::cancel`]), until dropped.
+fn reachable(kv: &dyn Kv, id: u32, session: &Session) -> nucleus_sql::cancel::Reachable {
+    let mut secret = [0; nucleus_wire::cancel::SECRET];
+    kv.random_bytes(&mut secret);
+    nucleus_sql::cancel::Reachable::new(id, secret, session.requests())
+}
+
+/// The answer to a cancellation (`q`).
+fn cancel(body: &[u8], log: &dyn Fn(&str, &str)) -> Vec<u8> {
+    match nucleus_wire::cancel::decode(body) {
+        Ok(c) => {
+            let done = nucleus_sql::cancel::cancel(c.session, &c.secret, c.request);
+            log(
+                "cancel",
+                &format!(
+                    "request {} of session {}: {}",
+                    c.request,
+                    c.session,
+                    if done { "cancelled" } else { "nothing to stop" }
+                ),
+            );
+            Msg::new(b'K').str("CANCEL").u64(done.into()).finish()
+        }
+        Err(e) => error_msg(&malformed(e), 0),
+    }
+}
+
+/// Welcome (the version agreed, the server, the session's id, its secret)
+/// and the first Ready.
 fn welcome(
     out: &mut impl Write,
     version: u16,
-    id: u32,
     session: &Session,
     role: u8,
+    reachable: &nucleus_sql::cancel::Reachable,
+    id: u32,
 ) -> io::Result<()> {
-    let m = Msg::new(b'W')
+    let mut m = Msg::new(b'W')
         .u16(version)
         .str(&format!("nucleus {}", env!("CARGO_PKG_VERSION")))
         .u32(id);
-    out.write_all(&if version >= 12 { m.u8(role) } else { m }.finish())?;
+    if version >= 12 {
+        m = m.u8(role);
+    }
+    if version >= 17 {
+        m.buf.extend_from_slice(reachable.secret());
+    }
+    out.write_all(&m.finish())?;
     out.write_all(&ready_msg(session, version))
 }
 
@@ -670,6 +720,9 @@ fn message<R: Read, W: Write>(
     log: &dyn Fn(&str, &str),
     stepped: bool,
 ) -> io::Result<Next> {
+    // The session's next request, till its Ready is written: cancelled by
+    // its number (every message answered with one counts, malformed too).
+    let _running = matches!(kind, b'Q' | b'O' | b'w' | b'k').then(|| session.requests().begin());
     match kind {
         b'Q' => {
             let parsed = (|| -> Result<(String, u8, u32, Vec<Value>), Error> {
@@ -848,6 +901,8 @@ pub struct Exchange {
     id: u32,
     /// The protocol version and session, once logged in.
     session: Option<(u16, Session)>,
+    /// Its place among the sessions a cancellation reaches.
+    reachable: Option<nucleus_sql::cancel::Reachable>,
     /// What came in and is not yet a whole message.
     input: Vec<u8>,
     ended: bool,
@@ -861,6 +916,7 @@ impl Exchange {
             config,
             id,
             session: None,
+            reachable: None,
             input: Vec::new(),
             ended: false,
         }
@@ -884,6 +940,7 @@ impl Exchange {
             config,
             id,
             session: Some(session),
+            reachable: None,
             input: Vec::new(),
             ended: false,
         })
@@ -946,10 +1003,17 @@ impl Exchange {
     fn step(&mut self, input: &mut BufReader<&[u8]>, out: &mut Vec<u8>) -> io::Result<Next> {
         let log = logger(&self.config, self.id);
         let Some((version, session)) = self.session.as_mut() else {
-            match login(input, out, &self.kv, &self.config, None, None, &log)? {
+            let first = read_message(input)?;
+            if first.0 == nucleus_wire::kind::CANCEL {
+                out.write_all(&cancel(&first.1, &log))?;
+                return Ok(Next::End);
+            }
+            match login(first, input, out, &self.kv, &self.config, None, None, &log)? {
                 Ok((version, session)) => {
                     let role = role(&self.config, self.kv.as_ref());
-                    welcome(out, version, self.id, &session, role)?;
+                    let reachable = reachable(self.kv.as_ref(), self.id, &session);
+                    welcome(out, version, &session, role, &reachable, self.id)?;
+                    self.reachable = Some(reachable);
                     self.session = Some((version, session));
                     return Ok(Next::Go);
                 }
@@ -964,10 +1028,12 @@ impl Exchange {
     }
 }
 
-/// Reads Hello and logs the client in: by SCRAM-SHA-256 from protocol
+/// Logs the client in as `hello`, its first message, asks: by SCRAM-SHA-256 from protocol
 /// version 4, else by the password Hello carries.  The session, or the
 /// error to send.
+#[allow(clippy::too_many_arguments)]
 fn login(
+    (kind, body): (u8, Vec<u8>),
     input: &mut impl Read,
     out: &mut impl Write,
     kv: &Arc<dyn Kv>,
@@ -976,7 +1042,6 @@ fn login(
     peer: Option<std::net::IpAddr>,
     log: &dyn Fn(&str, &str),
 ) -> io::Result<Result<(u16, Session), Error>> {
-    let (kind, body) = read_message(input)?;
     let parsed = (|| -> Result<(u16, String, String, String), Error> {
         if kind != b'H' {
             return Err(protocol("expected Hello"));
@@ -1855,6 +1920,7 @@ impl<R: Read, W: Write> Sink for Wire<'_, R, W> {
 
     fn copy_data(&mut self) -> Result<Option<nucleus_sql::copy::Chunk>, Error> {
         use nucleus_sql::copy::Chunk;
+        nucleus_sql::budget::check_deadline()?;
         let input = &mut *self.input;
         match nucleus_sql::budget::paused(|| read_message(input)) {
             Ok((b'd', body)) => Ok(Some(Chunk::Bytes(body))),

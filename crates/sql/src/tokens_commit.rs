@@ -111,6 +111,11 @@ impl ScalarFunction for WaitCommit {
             )));
         }
         let wait = Duration::from_millis((*ms).max(0) as u64).min(MAX_WAIT);
-        Ok(Value::Bool(cx.txn().wait_commit(*token as u64, wait)?))
+        let mut there = false;
+        crate::cancel::wait(wait, crate::budget::check_deadline, |slice| {
+            there = cx.txn().wait_commit(*token as u64, slice)?;
+            Ok(there)
+        })?;
+        Ok(Value::Bool(there))
     }
 }

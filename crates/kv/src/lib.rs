@@ -405,8 +405,11 @@ pub trait Kv: Send + Sync {
     /// at once never both commit, so they had better not run at once.  A
     /// courtesy, not a lock — waited for a bounded time, and what runs
     /// without it is still right (it conflicts, and is tried again).  By
-    /// default none: a store one process writes needs none.
-    fn schema_turn(&self) -> Option<Box<dyn std::any::Any>> {
+    /// default none: a store one process writes needs none.  `go_on` is
+    /// asked while it waits: `false` ends the wait (the statement is
+    /// cancelled).
+    fn schema_turn(&self, go_on: &mut dyn FnMut() -> bool) -> Option<Box<dyn std::any::Any>> {
+        let _ = go_on;
         None
     }
 

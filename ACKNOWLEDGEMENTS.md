@@ -17,6 +17,10 @@ PostgreSQL deserves a line of its own: beyond the ideas below, its
 answers and errors are the reference most of nucleus's SQL tests are
 checked against.
 
+## Client protocol
+
+- **PostgreSQL's `CancelRequest`** — a running statement given up over a connection of its own, by a session number and a secret (here it names the request too). DOCS.md §10.
+
 ## SQL planner and optimizer
 
 - **PostgreSQL `CREATE STATISTICS`** — column-group distinct counts and functional dependencies in estimates. §M14.20 V12.

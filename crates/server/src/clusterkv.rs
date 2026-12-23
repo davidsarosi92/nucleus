@@ -502,7 +502,7 @@ impl Kv for ClusterKv {
     /// one statement 40 tries running (gh #62).  So the servers take
     /// turns, first come first served, by a value compared and set outside
     /// any transaction.
-    fn schema_turn(&self) -> Option<Box<dyn std::any::Any>> {
+    fn schema_turn(&self, go_on: &mut dyn FnMut() -> bool) -> Option<Box<dyn std::any::Any>> {
         let mut ticket = vec![0u8; TICKET];
         self.random_bytes(&mut ticket);
         ticket[..8].copy_from_slice(&self.t.node.id().to_be_bytes());
@@ -513,7 +513,7 @@ impl Kv for ClusterKv {
         let started = Instant::now();
         // The holder waited on, and since when it is seen.
         let mut holder: (Vec<u8>, Instant) = (Vec::new(), started);
-        while started.elapsed() < SCHEMA_TURN_WAIT {
+        while started.elapsed() < SCHEMA_TURN_WAIT && go_on() {
             let line = turn.line()?;
             let first = line.chunks(TICKET).next().unwrap_or_default();
             if first == turn.ticket {

@@ -45,3 +45,17 @@ pub fn on_stop(stop: impl FnOnce() + Send + 'static) -> Result<(), String> {
     })
     .map_err(|e| format!("stop requests: {e}"))
 }
+
+/// Calls `stop` each time the process is asked to stop, on the handler's
+/// thread; where it answers `false` — nothing it could stop instead — the
+/// process ends at once ([`FORCED_EXIT`]).  For a shell: Ctrl-C gives up
+/// the statement that runs, and ends the shell when none does.  Once per
+/// process, and not beside [`on_stop`].
+pub fn on_interrupt(mut stop: impl FnMut() -> bool + Send + 'static) -> Result<(), String> {
+    ctrlc::set_handler(move || {
+        if !stop() {
+            std::process::exit(FORCED_EXIT);
+        }
+    })
+    .map_err(|e| format!("interrupts: {e}"))
+}

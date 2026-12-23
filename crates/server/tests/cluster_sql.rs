@@ -1124,13 +1124,13 @@ fn a_schema_turn_goes_from_server_to_server() {
     let root = temp("turn");
     let (nodes, _ports) = servers(&root, "hlc");
     let kv = |i: usize| ClusterKv::new(Arc::clone(&nodes[i])).unwrap();
-    let held = kv(0).schema_turn().expect("a turn");
+    let held = kv(0).schema_turn(&mut || true).expect("a turn");
     let (tx, rx) = std::sync::mpsc::channel();
     let mut waiting = Vec::new();
     for i in [1, 2] {
         let (kv, tx) = (kv(i), tx.clone());
         waiting.push(std::thread::spawn(move || {
-            let turn = kv.schema_turn().expect("a turn");
+            let turn = kv.schema_turn(&mut || true).expect("a turn");
             tx.send(i).unwrap();
             std::thread::sleep(Duration::from_millis(50));
             drop(turn);
@@ -1146,9 +1146,9 @@ fn a_schema_turn_goes_from_server_to_server() {
     assert_eq!((rx.recv().unwrap(), rx.recv().unwrap()), (1, 2));
     waiting.into_iter().for_each(|t| t.join().unwrap());
     // A holder that died: its turn never given back.
-    std::mem::forget(kv(0).schema_turn().expect("a turn"));
+    std::mem::forget(kv(0).schema_turn(&mut || true).expect("a turn"));
     let started = Instant::now();
-    assert!(kv(1).schema_turn().is_some());
+    assert!(kv(1).schema_turn(&mut || true).is_some());
     let waited = started.elapsed();
     assert!(
         (Duration::from_secs(4)..Duration::from_secs(20)).contains(&waited),

@@ -34,6 +34,9 @@ pub struct Budget {
     /// Threads a statement may use (`parallel_workers`, resolved: at least
     /// 1; `None`: 1).
     pub workers: Option<usize>,
+    /// Its session's requests: whether the one it belongs to was
+    /// cancelled ([`crate::cancel`]), looked at with the deadline.
+    pub requests: crate::cancel::Of,
 }
 
 /// The threads the current statement may use for one scan (1: no
@@ -437,8 +440,20 @@ pub fn check_deadline() -> Result<()> {
     })
 }
 
+/// The statement cancelled ([`crate::cancel`]), or the process stopping:
+/// [`check_deadline`] without the clock, for where a statement's
+/// transaction has not begun (no time is set there).
+pub fn check_cancelled() -> Result<()> {
+    refuse_if_stopping()?;
+    SPENT.with(|s| match s.borrow().as_ref() {
+        Some(s) => s.budget().requests.check(),
+        None => Ok(()),
+    })
+}
+
 fn check_time(b: &Budget) -> Result<()> {
     refuse_if_stopping()?;
+    b.requests.check()?;
     if let Some(d) = b.deadline
         && crate::datetime::clock()? > d
     {

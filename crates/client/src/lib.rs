@@ -31,10 +31,12 @@
 //! [`Pooled`], given back when dropped), each connection left as its
 //! login left it (`DISCARD ALL`) before it is lent again.
 
+mod cancel;
 pub mod columns;
 mod pool;
 pub mod sync;
 
+pub use cancel::CancelToken;
 pub use pool::{Pool, PoolOptions, PoolStats, Pooled};
 
 use std::fmt;
@@ -58,8 +60,9 @@ use nucleus_wire::{
 /// Welcome, [`Client::role`], and the session's commit token in each
 /// Ready, [`Client::last_commit`]; 13: the routes of a replication
 /// stream; 14: the branches in it; 15: each branch's own, where made;
-/// 16: a cluster's ranges, [`Client::kv`] and [`Client::raft_frames`]).
-pub const PROTOCOL_VERSION: u16 = 16;
+/// 16: a cluster's ranges, [`Client::kv`] and [`Client::raft_frames`];
+/// 17: a statement given up while it runs, [`Client::cancel_token`]).
+pub const PROTOCOL_VERSION: u16 = 17;
 /// A [`Cursor`]'s batch when none is given: rows the server sends before
 /// it waits for the client.
 pub const DEFAULT_FETCH: u32 = 1000;
@@ -983,6 +986,12 @@ pub struct Client {
     status: TxnStatus,
     server: String,
     session: u32,
+    /// The session's secret, for a cancellation (version 17).
+    secret: Option<[u8; nucleus_wire::cancel::SECRET]>,
+    /// The requests sent (`Q`, `O`, `w`, `k`), as the server numbers them.
+    requests: u64,
+    /// Where its server is reached again (`None`: over a stream given).
+    at: Option<cancel::At>,
     /// The protocol version agreed with the server.
     version: u16,
     /// A message read while starting a `COPY` that did not begin.
@@ -1175,7 +1184,10 @@ impl Client {
             #[cfg(unix)]
             {
                 let stream = std::os::unix::net::UnixStream::connect(&config.host)?;
-                return Self::hello(Box::new(stream), None, config);
+                let at = cancel::At::Unix(config.host.clone());
+                let mut c = Self::hello(Box::new(stream), None, config)?;
+                c.at = Some(at);
+                return Ok(c);
             }
             #[cfg(not(unix))]
             return Err(Error::Protocol(format!(
@@ -1204,6 +1216,7 @@ impl Client {
             }
         };
         stream.set_nodelay(true)?;
+        let at = stream.peer_addr().ok().map(cancel::At::Tcp);
         // The handshake waited for no longer than `hello_timeout`, if set
         // (the read timeout put back after).
         let long = config.read_timeout;
@@ -1222,6 +1235,7 @@ impl Client {
                 let mut c = Self::hello(Box::new(SharedTcp(shared.clone())), None, config)?;
                 shared.set_read_timeout(long)?;
                 c.socket = Some(shared);
+                c.at = at;
                 Ok(c)
             }
             Some(tls) => {
@@ -1238,6 +1252,7 @@ impl Client {
                     socket.set_read_timeout(long)?;
                 }
                 c.socket = socket;
+                c.at = at;
                 Ok(c)
             }
         }
@@ -1260,6 +1275,9 @@ impl Client {
             status: TxnStatus::Idle,
             server: String::new(),
             session: 0,
+            secret: None,
+            requests: 0,
+            at: None,
             version: PROTOCOL_VERSION,
             copy_pending: None,
             config,
@@ -1366,6 +1384,9 @@ impl Client {
                     if c.version >= 12 {
                         c.role = Some(b.u8()?);
                     }
+                    if c.version >= 17 {
+                        c.secret = Some(nucleus_wire::cancel::secret(&mut b.r)?);
+                    }
                 }
                 b'R' => {
                     c.set_status(&body);
@@ -1403,6 +1424,9 @@ impl Client {
     }
 
     fn send(&mut self, kind: u8, body: &[u8]) -> Result<(), Error> {
+        if matches!(kind, b'Q' | b'O' | b'w' | b'k') {
+            self.requests += 1;
+        }
         self.conn.get_mut().write_all(&frame(kind, body))?;
         self.conn.get_mut().flush()?;
         Ok(())
@@ -1593,6 +1617,7 @@ impl Client {
                 window.extend_from_slice(&m);
                 n += 1;
             }
+            self.requests += n as u64;
             self.conn.get_mut().write_all(&window)?;
             self.conn.get_mut().flush()?;
             for _ in 0..n {

@@ -25005,3 +25005,18 @@ fails part-way left recoverable.
   forty tries run out on a slower machine.
   `cluster_sql.rs`: a turn goes from server to server in order, one never
   given back is passed over.
+- **2026-12-23** — **ncp cancels a running statement** (the owner: a
+  cancellation must always be for one given statement, over a connection
+  of its own, with a secret; `57014`, the session usable after).
+  Protocol 17: `W` brings a random 16-byte secret; `q`, a connection's
+  first message, names the session, the secret and the *number* of one
+  request.  PostgreSQL's `CancelRequest` (from its documentation) is the
+  model, except the number: PostgreSQL's names the session, and one that
+  arrives as the statement ends stops the next.  Both sides count, so
+  nothing is sent for it.  Early ones are kept (a pipeline's), at most
+  64.  The executor looks at one atomic where it looked at the deadline;
+  the waits (streams, commits, embeddings, a DDL turn, `COPY`) are cut
+  in slices of 100 ms.  Not taken: a cancellation by session for the
+  PostgreSQL protocol (its message cannot name a statement).
+  `crates/client/tests/client.rs`: a first statement's token used fifty
+  times while the second runs stops nothing.

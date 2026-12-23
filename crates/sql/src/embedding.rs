@@ -1287,11 +1287,12 @@ pub fn stop(kv: &dyn Kv) {
 /// `embedding.pending = wait`: rounds until no job is left but those
 /// failed for good, waiting for jobs being retried — an error
 /// (`57014`) if one will not be tried before `deadline` (µs since 2000;
-/// a minute from now without one).
-pub fn drain(kv: &Arc<dyn Kv>, reg: &Registry, deadline: Option<i64>) -> Result<()> {
+/// a minute from now without one), or the request is cancelled.
+pub fn drain(kv: &Arc<dyn Kv>, reg: &Registry, budget: &crate::budget::Budget) -> Result<()> {
     let start = crate::datetime::from_system(kv.wall_clock());
-    let deadline = deadline.unwrap_or(start + 60_000_000);
+    let deadline = budget.deadline.unwrap_or(start + 60_000_000);
     loop {
+        budget.requests.check()?;
         let r = work(kv, reg)?;
         let now = crate::datetime::from_system(kv.wall_clock());
         if r.busy {
@@ -1312,7 +1313,14 @@ pub fn drain(kv: &Arc<dyn Kv>, reg: &Registry, deadline: Option<i64>) -> Result<
         if next > deadline {
             return Err(still_pending(Some(r.waiting)));
         }
-        kv.sleep(Duration::from_micros((next - now).max(1_000) as u64));
+        crate::cancel::wait(
+            Duration::from_micros((next - now).max(1_000) as u64),
+            || budget.requests.check(),
+            |slice| {
+                kv.sleep(slice);
+                Ok(false)
+            },
+        )?;
     }
 }
 

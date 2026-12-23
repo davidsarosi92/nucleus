@@ -8,6 +8,7 @@
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nucleus_client::{Client, Config, Error, Format, TxnStatus, Type, Value};
 use nucleus_kv::{Database, Kv, Options};
@@ -2556,4 +2557,144 @@ fn an_answer_slower_than_the_handshakes_timeout_comes() {
         "{:?}",
         t.elapsed()
     );
+}
+
+/// A query that runs for minutes unless something stops it.
+const LONG: &str = "SELECT count(*) FROM generate_series(1, 100000) a, \
+                    generate_series(1, 100000) b WHERE a.a + b.b = -1";
+
+fn code(r: Result<nucleus_client::Reply, Error>) -> String {
+    match r {
+        Err(Error::Server(e)) => e.code,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A statement given up from another thread ends with `57014`, whatever
+/// it does — reading, joining, waiting on a stream, taking a `COPY`'s
+/// data — and the session goes on.
+#[test]
+fn a_running_statement_is_cancelled() {
+    let mut c = Client::connect(config(start_real(nucleus_server::Config::default()))).unwrap();
+    c.execute("CREATE STREAM s (v INT)", &[]).unwrap();
+    for sql in [LONG, "SELECT stream_wait('s', 0, 60000)"] {
+        let token = c.cancel_token().unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            token.cancel().unwrap()
+        });
+        let started = Instant::now();
+        assert_eq!(code(c.execute(sql, &[])), "57014", "{sql}");
+        assert!(t.join().unwrap(), "{sql}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{sql}");
+        assert_eq!(c.status(), TxnStatus::Idle);
+        assert_eq!(c.rows("SELECT 1", &[]).unwrap().len(), 1);
+    }
+    // A wait on a stream asked for by its own message.
+    let token = c.cancel_token().unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        token.cancel().unwrap()
+    });
+    match c.wait_stream("s", 0, 60_000) {
+        Err(Error::Server(e)) => assert_eq!(e.code, "57014"),
+        other => panic!("{other:?}"),
+    }
+    assert!(t.join().unwrap());
+    // A COPY whose data keeps coming.
+    c.execute("CREATE TABLE copied (id INT PRIMARY KEY)", &[])
+        .unwrap();
+    struct Slow(Option<nucleus_client::CancelToken>, u32);
+    impl std::io::Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 += 1;
+            if self.1 == 20 {
+                assert!(self.0.take().unwrap().cancel().unwrap());
+            }
+            if self.1 > 40 {
+                return Ok(0);
+            }
+            let line = format!("{}\n", self.1);
+            buf[..line.len()].copy_from_slice(line.as_bytes());
+            Ok(line.len())
+        }
+    }
+    let token = c.cancel_token();
+    match c.copy_in("COPY copied FROM STDIN", &mut Slow(token, 0)) {
+        Err(Error::Server(e)) => assert_eq!(e.code, "57014"),
+        other => panic!("{other:?}"),
+    }
+    let n = c.rows("SELECT count(*) FROM copied", &[]).unwrap();
+    assert_eq!(n[0][0], Value::Int(0));
+    // In a transaction block: the block has failed, the session has not.
+    c.execute("BEGIN", &[]).unwrap();
+    let token = c.cancel_token().unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        token.cancel().unwrap()
+    });
+    assert_eq!(code(c.execute(LONG, &[])), "57014");
+    assert!(t.join().unwrap());
+    assert_eq!(c.status(), TxnStatus::Failed);
+    c.execute("ROLLBACK", &[]).unwrap();
+    assert_eq!(c.rows("SELECT 1", &[]).unwrap().len(), 1);
+}
+
+/// A cancellation names one statement: late it stops nothing, and what
+/// runs in that statement's place then least of all; early it waits for
+/// its own.
+#[test]
+fn a_cancellation_stops_its_own_statement_alone() {
+    let mut c = Client::connect(config(start_real(nucleus_server::Config::default()))).unwrap();
+    let first = c.cancel_token().unwrap();
+    c.execute("SELECT 1", &[]).unwrap();
+    assert!(!first.cancel().unwrap(), "answered already");
+    // The first's token used over and over while the second runs.
+    let t = std::thread::spawn(move || (0..50).any(|_| first.cancel().unwrap()));
+    let n = c
+        .rows(
+            "SELECT count(*) FROM generate_series(1, 3000) a, generate_series(1, 1000) b",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(n[0][0], Value::Int(3_000_000));
+    assert!(!t.join().unwrap(), "the second taken for the first");
+    // Early: the next statement, and not the one after it.
+    let next = c.cancel_token().unwrap();
+    assert!(next.cancel().unwrap());
+    assert_eq!(code(c.execute("SELECT 1", &[])), "57014");
+    assert_eq!(c.rows("SELECT 1", &[]).unwrap().len(), 1);
+    // Another session's statements are out of its reach.
+    let mut other = Client::connect(c.config().clone()).unwrap();
+    let mine = c.cancel_token().unwrap();
+    let t = std::thread::spawn(move || mine.cancel().unwrap());
+    assert_eq!(other.rows("SELECT 1", &[]).unwrap().len(), 1);
+    assert!(t.join().unwrap());
+    assert_eq!(code(c.execute("SELECT 1", &[])), "57014");
+}
+
+/// Of statements sent one after another in one request, the ones after a
+/// cancelled one do not run; what committed before stays.
+#[test]
+fn a_cancelled_request_runs_no_further() {
+    let mut c = Client::connect(config(start_real(nucleus_server::Config::default()))).unwrap();
+    c.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[])
+        .unwrap();
+    let token = c.cancel_token().unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        token.cancel().unwrap()
+    });
+    let r = c
+        .query(
+            &format!("INSERT INTO t VALUES (1); {LONG}; INSERT INTO t VALUES (2)"),
+            &[],
+            Format::Typed,
+        )
+        .unwrap();
+    assert!(t.join().unwrap());
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[1].as_ref().unwrap_err().code, "57014");
+    let rows = c.rows("SELECT id FROM t", &[]).unwrap();
+    assert_eq!(rows, vec![vec![Value::Integer(1)]]);
 }

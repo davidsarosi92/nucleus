@@ -1947,6 +1947,12 @@ by the one that succeeds.
 
 > **New in 0.4.0.** `nucleus sql` and `ncsql` ask for the password on a terminal when the server refuses the default, instead of failing.
 
+Ctrl-C gives up the statement that runs, here or on the server, and the
+shell goes on (a script's next statement too); with none running, or
+pressed again before it has ended, it leaves (exit code 130).
+
+> **New in 0.4.8.** Ctrl-C in `ncsql` and `nucleus sql` cancels the running statement; before, it ended the shell and the server ran on.
+
 An error prints its hint
 on a `HINT:` line.  Statements end with `;` (a script on stdin,
 or one `-c` command); the prompt shows `*` in a transaction block and `!`
@@ -14007,7 +14013,9 @@ against PostgreSQL's `*_send`).  `COPY … FROM STDIN` takes `CopyData`
 after `CopyInResponse`; `COPY … TO STDOUT` sends `CopyOutResponse`,
 `CopyData` per line, `CopyDone` (§8.7).
 
-Not supported: cancellation.  `psql`'s `\d` family works through
+Not supported: cancellation (this protocol's names a session, not a
+statement, so it may stop the one after; ncp's names one, §10).
+`psql`'s `\d` family works through
 the compatibility catalog (§8.11).
 
 Tests: `crates/client/tests/client.rs` runs every slt script over the
@@ -14055,7 +14063,7 @@ header bytes not included; at most 1 GiB), then the body.
 | `H` Hello | client → server, first | `u16` version (10; 1–9 still accepted), string user, string database (a branch's name, §8.32; `nucleus` the main one), string password (version 4: empty — it is proved, not sent; before 4: the password, empty for none), string client name |
 | `A` Authentication | server → client | string: the mechanisms, space-separated (`SCRAM-SHA-256`; over TLS with a channel binding `SCRAM-SHA-256-PLUS SCRAM-SHA-256`), then SCRAM's server-first and server-final messages |
 | `a` Authentication response | client → server | string: SCRAM's client-first, then client-final message — or OAUTHBEARER's initial response, or PLAIN's |
-| `W` Welcome | server → client | `u16` version (the lower of the client's and the server's), string server (`nucleus 0.1.0`), `u32` session id; from version 12 `u8` role: 0 a primary taking writes, 1 a replica, 2 a primary taking none (no lease, stepped down; a witness) |
+| `W` Welcome | server → client | `u16` version (the lower of the client's and the server's), string server (`nucleus 0.1.0`), `u32` session id; from version 12 `u8` role: 0 a primary taking writes, 1 a replica, 2 a primary taking none (no lease, stepped down; a witness); from version 17 the session's secret, 16 bytes, for a cancellation |
 | `Q` Query | client → server | string SQL, `u8` result format (0 typed, 1 text, 2 columnar — version 7), version 6: `u32` fetch size (rows per batch; 0: the whole result at once), `u16` parameter count, the parameters as values |
 | `C` Columns | server → client | `u16` count, then per column: string name, type |
 | `D` Row | server → client | one value per column |
@@ -14074,6 +14082,7 @@ header bytes not included; at most 1 GiB), then the body.
 | `k` Subject key | client → server | version 8: `u8` action (0 present, 1 give into the user's keeping), string subject, bytes (`u32` 32, then the user's 32-byte secret) — a message of its own so no log or audit record holds the secret (§8.40); answered `E` on failure, then `R` |
 | `O` Document request | client → server | version 9: `u8` operation (1 find, 2 count, 3 insert, 4 update, 5 replace, 6 delete), `u8` flags (1 every match, 2 upsert), strings collection, filter, body (insert: a document or an array of them; update: the update document; replace: the replacement; find: the projection), sort (a sort document, read in its text's order) — JSON texts, empty where not given —, `u64` skip, `u64` limit (0: none).  Compiled to one statement (`nucleus_sql::documents`, below) and answered as a typed `Q` with it, fetched whole: find `C D* K` of one `json` column `doc`; count one row (`n`, `bigint`); insert a row per document (`_id`); update and replace one row (`matched`, `modified` — the documents the update changed —, `upserted`: the inserted document's `_id` or NULL); delete `K` (`DELETE n`) |
 | `w` Stream wait | client → server | version 10: string stream, `i64` the `seq` waited past, `u32` the longest wait in milliseconds.  The server reads the stream's newest `seq` as a statement would (`SELECT` on it), then waits on the engine outside any transaction, woken by the commit that makes an entry visible (§8.43); answered as a typed `Q`: `C D K` of one `bigint` column `seq` — the newest, past the one given unless the time ran out — then `R` |
+| `q` Cancel | client → server, first | version 17: `u16` version, `u32` the session's id and its secret's 16 bytes (from its `W`), `u64` the request's number — on a connection of its own, in Hello's place; answered `K` (`CANCEL`, 1: it was still to be answered; 0: nothing to stop), then the server closes (*Cancellation*, below) |
 
 **Session.** The client sends Hello.  If the server wants a password and
 the client speaks version 4, they run SCRAM-SHA-256: the server sends `A`
@@ -14139,6 +14148,37 @@ privileges, the stream's newest `seq` now — and, when nothing is past
 wait_stream`); a connection's thread waits, the others go on.  Appending
 and consuming are statements (`INSERT`, `CONSUME`), so they need no
 message of their own.
+
+**Cancellation** (version 17).  A statement is given up while it runs
+over another connection, its own being busy with it.  The message names
+one *request* of one session: the client and the server both number the
+session's `Q`, `O`, `w` and `k` messages from 1, in the order sent (a
+malformed one counts; `F`, `c` and `COPY`'s data belong to their `Q`).
+So a cancellation that comes late, its request answered already, stops
+nothing — in particular not the statement after it, which PostgreSQL's
+`CancelRequest`, naming the session alone, may — and one that comes
+early (a pipelined request, or the two connections racing) is kept, for
+up to 64 requests, until its request begins.  The secret (16 random
+bytes, new for each session, in its `W` alone) is all it proves: no
+login, no password, and the answer for a wrong one is the 0 a finished
+request gives.  A client that connected over TLS sends it over TLS.
+
+The request ends with `57014` (`canceling statement due to user
+request`), its remaining statements do not run, and the session goes
+on: idle, or in a failed block if it was in one.  The statement stops
+where it would look at its deadline (§9, *Statement budgets*: every 64
+rows read, every 4,096 steps of work, on its worker threads too) and
+where it waits — a stream (`w`, `stream_wait`), a commit
+(`nc_wait_commit`), pending embeddings, its turn at a schema change, the
+next of a `COPY`'s data — looked at every 100 ms.  A statement that has begun to commit
+finishes: the answer 1 says that the request was still to be answered,
+not that nothing of it took effect.  What waits on another system (a
+foreign server's answer, an S3 read) is not interrupted: it stops when
+that answers.  `nucleus_sql::cancel`; a budget carries its session's
+requests.  Any statement tried — joins, sorts, an `INSERT … SELECT`, an
+`UPDATE` over a million rows — ended within 0.35 s of the request.
+
+> **New in 0.4.8.** A client can cancel a statement while it runs (protocol version 17): it ends with `57014` and the session goes on.
 
 **Replication** (version 11, PLAN.md §M17.5 R2, D25;
 `nucleus_wire::replication`).  After a login as a superuser, `L` turns
@@ -14280,7 +14320,7 @@ SCRAM-SHA-256 instead of sending it (§M14.25).  5 adds the hint to `E`
 size, `S`, `F`, `c`; §M14.11).  7 adds the columnar result format (`B`)
 and `COPY FROM STDIN` (`I`, `d`, `e`, `f`).  8 subject keys (`k`), 9
 requests on documents (`O`), 10 waits on streams (`w`), 11 replication
-(`L`).  An older client gets what
+(`L`), 17 cancellations (`q`, and `W`'s secret).  An older client gets what
 its version knows — registered types as text before 2; before 3,
 `smallint` and `integer` as `bigint` (tag 2), `real` as a double (tag 3),
 `bytea`, `time`, `char(n)`, `inet`, `cidr` and enums as text — so older
@@ -14338,7 +14378,7 @@ untyped literal would be).
 ## 11. Drivers (`drivers/`)
 
 **Rust:** `nucleus-client` (`crates/client`, no dependencies).
-It speaks protocol version 15: `Client::replicate(slot, start)` turns a
+It speaks protocol version 17: `Client::replicate(slot, start)` turns a
 connection into a replica's `ReplicationStream` (`receive`, `applied`),
 which the server's replicas use (§9 "Read replicas"; 13 adds the routes
 `r` to the stream, 14 the branches `b`, 15 each branch's own `n`); the
@@ -14358,7 +14398,10 @@ with text or CSV from any `Read`) and `copy_rows(sql, rows)` (rows sent
 as columnar batches, each value fitted to its column's type; a value
 that does not fit is `Error::Value`), `pipeline(&[(sql, params)])` —
 statements sent without waiting for each reply (§10, *Pipelining*), each
-one's result or error in its place —, `status()`, `close()`.  `Value` covers
+one's result or error in its place —, `cancel_token()` — taken before a
+statement, it names that one, and `cancel()` on it from any thread ends
+it while it runs (`57014`; §10, *Cancellation*): `true` if it was still
+to be answered —, `status()`, `close()`.  `Value` covers
 every nucleus type (`SmallInt(i16)`, `Integer(i32)`, `Int(i64)`,
 `Real(f32)`, `Float(f64)`, numeric as mantissa and scale, `Bytes`,
 dates and timestamps as days and µs since 2000-01-01, `Time` as µs since

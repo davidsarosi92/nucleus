@@ -24,6 +24,7 @@ pub mod budget;
 pub mod builtin;
 mod by_text;
 pub mod bytea;
+pub mod cancel;
 pub mod catalog;
 pub mod catalog_cache;
 pub mod check;

@@ -371,6 +371,8 @@ pub struct Session {
     login: Arc<crate::access::Who>,
     /// Its place in `nc_catalog.sessions`, once a front end admitted it.
     listed: Option<crate::sessions::Entry>,
+    /// Its client's requests, each cancelled by its number.
+    requests: Arc<crate::cancel::Requests>,
     /// When its last statements ran (µs), for a rate ceiling.
     recent: std::collections::VecDeque<i64>,
     /// The next statement's text, for the audit log ([`Session::note_text`]).
@@ -501,6 +503,7 @@ impl Session {
             who: Arc::new(crate::access::Who::system()),
             login: Arc::new(crate::access::Who::system()),
             listed: None,
+            requests: Default::default(),
             recent: std::collections::VecDeque::new(),
             text: None,
             audited: true,
@@ -591,6 +594,7 @@ impl Session {
             && self.presented.is_empty();
         if clean {
             self.listed = None;
+            self.requests = Default::default();
             self.recent.clear();
             self.text = None;
             *self
@@ -811,6 +815,7 @@ impl Session {
             ceiling: who.ceiling.timeout,
             max_scan: who.ceiling.max_scan,
             max_rows: who.ceiling.max_rows,
+            requests: Arc::clone(&self.requests),
             now: crate::datetime::from_system(self.kv.wall_clock()),
         }
     }
@@ -1053,7 +1058,16 @@ impl Session {
             crate::stream::head_key(&crate::stream::of(&*txn, name)?)
         };
         let wait = timeout.min(std::time::Duration::from_secs(3600));
-        Ok(self.kv.wait_appended(&head, after.max(0) as u64, wait)? as i64)
+        let mut last = now;
+        crate::cancel::wait(
+            wait,
+            || self.requests.check(),
+            |t| {
+                last = self.kv.wait_appended(&head, after.max(0) as u64, t)? as i64;
+                Ok(last > after)
+            },
+        )?;
+        Ok(last)
     }
 
     /// Runs one statement, `COPY … FROM STDIN`'s data read from `data`; its
@@ -1087,6 +1101,8 @@ impl Session {
         sink: &mut dyn Sink,
     ) -> Result<String> {
         crate::budget::refuse_if_stopping()?;
+        // (A request of several statements cancelled between two.)
+        self.requests.check()?;
         let last = self.last_commit;
         crate::tokens_commit::with_last(last, || {
             self.with_catalog(|s| {
@@ -1095,6 +1111,13 @@ impl Session {
                     .map_err(crate::hint::complete)
             })
         })
+    }
+
+    /// The session's requests: a front end begins one for each its client
+    /// sends ([`crate::cancel::Requests::begin`]), and another connection
+    /// cancels it by its number.
+    pub fn requests(&self) -> &Arc<crate::cancel::Requests> {
+        &self.requests
     }
 
     /// The session's newest commit, or snapshot read: its commit token
@@ -1798,6 +1821,7 @@ impl Session {
                     let unsettled = crate::budget::Budget {
                         max_scan: who.ceiling.max_scan,
                         max_rows: who.ceiling.max_rows,
+                        requests: crate::cancel::Of(Some(Arc::clone(&self.requests))),
                         ..Default::default()
                     };
                     (unsettled, Some(pending))
@@ -1837,7 +1861,7 @@ impl Session {
                 "embedding.pending = wait needs a query that begins its transaction (its snapshot would not see the vectors)",
             ));
         }
-        crate::embedding::drain(&self.kv, &self.registry, budget.deadline)
+        crate::embedding::drain(&self.kv, &self.registry, budget)
     }
 
     /// Runs a statement in a transaction, its rows into `sink`; its
@@ -2276,10 +2300,15 @@ impl Session {
             // DDL one at a time in this process (`audit::ddl_turn`), till
             // this try ends: two at once never both commit.
             // Among a cluster's servers too (`Kv::schema_turn`, gh #62).
-            let turn = ddl
-                .then(|| crate::audit::ddl_turn(self.kv.instance()))
-                .flatten()
-                .map(|t| (self.kv.schema_turn(), t));
+            let turn = if ddl {
+                crate::audit::ddl_turn(self.kv.instance())?.map(|t| {
+                    let mut go_on = || crate::budget::check_cancelled().is_ok();
+                    (self.kv.schema_turn(&mut go_on), t)
+                })
+            } else {
+                None
+            };
+            crate::budget::check_cancelled()?;
             let mut txn = self.kv.begin(opts)?;
             let now = crate::datetime::from_system(self.kv.wall_clock());
             let who = crate::access::current();
@@ -2960,6 +2989,7 @@ struct BudgetInputs {
     ceiling: Option<i64>,
     max_scan: Option<u64>,
     max_rows: Option<u64>,
+    requests: Arc<crate::cancel::Requests>,
     now: i64,
 }
 
@@ -2999,6 +3029,7 @@ impl BudgetInputs {
             work_mem: Some(work_mem),
             batch: Some(batch),
             workers: Some(workers),
+            requests: crate::cancel::Of(Some(self.requests)),
         })
     }
 }

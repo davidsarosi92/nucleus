@@ -14,7 +14,7 @@ they claim (CI).
 |  | version |
 |---|---|
 | The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.4.7 |
-| The client protocol (ncp; `crates/wire`) | speaks 1–16 |
+| The client protocol (ncp; `crates/wire`) | speaks 1–17 |
 | The store (pager and WAL; `crates/storage`) | reads formats 1–4, writes 4 |
 | The extension API (modules; `nucleus_sql::ext`) | 1 |
 | A database's level (`crates/storage/src/compat.rs`; PLAN.md §M29) | opens 1–1, a new one at 1 |
@@ -114,7 +114,7 @@ a server they agree on the lower of theirs.
 
 | driver | version | speaks protocol | with this server | embedded engine |
 |---|---|---|---|---|
-| Rust (`nucleus-client`) | 0.4.7 | 16 | protocol 16 | — |
+| Rust (`nucleus-client`) | 0.4.7 | 17 | protocol 17 | — |
 | Python | 0.3.1 | 12 | protocol 12 | this release's (store 1–4) |
 | Django backend | 0.2.1 | 12 | protocol 12 | — |
 | JavaScript / TypeScript | 0.1.3 | 12 | protocol 12 | this release's (store 1–4) |

@@ -812,7 +812,11 @@ impl ScalarFunction for Wait {
         let t = readable(cx, name)?;
         let wait = Duration::from_millis((*ms).max(0) as u64).min(MAX_WAIT);
         let after = (*after).max(0) as u64;
-        let n = cx.txn().wait_appended(&head_key(&t), after, wait)?;
+        let mut n = 0;
+        crate::cancel::wait(wait, crate::budget::check_deadline, |slice| {
+            n = cx.txn().wait_appended(&head_key(&t), after, slice)?;
+            Ok(n > after)
+        })?;
         Ok(Value::Int(n as i64))
     }
 }

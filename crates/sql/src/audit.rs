@@ -299,13 +299,14 @@ impl Drop for DdlTurn {
 
 /// This process's DDL turn for `instance` — none when this thread holds
 /// one already (a statement inside another's), nor after waiting about
-/// 30 s for it (it then runs beside the holder, as a first try does).
-pub(crate) fn ddl_turn(instance: u64) -> Option<DdlTurn> {
+/// 30 s for it (it then runs beside the holder, as a first try does); the
+/// statement's end, cancelled while it waits.
+pub(crate) fn ddl_turn(instance: u64) -> Result<Option<DdlTurn>> {
     static LINES: [Line; 16] =
         [const { std::sync::Mutex::new(std::collections::VecDeque::new()) }; 16];
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if IN_DDL_TURN.with(std::cell::Cell::get) {
-        return None;
+        return Ok(None);
     }
     let line = &LINES[(instance % 16) as usize];
     let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -321,13 +322,17 @@ pub(crate) fn ddl_turn(instance: u64) -> Option<DdlTurn> {
     for _ in 0..30_000 {
         if mine {
             IN_DDL_TURN.with(|t| t.set(true));
-            return Some(DdlTurn { line, ticket });
+            return Ok(Some(DdlTurn { line, ticket }));
+        }
+        if let Err(e) = crate::budget::check_cancelled() {
+            leave(line, ticket);
+            return Err(e);
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
         mine = first(false);
     }
     leave(line, ticket);
-    None
+    Ok(None)
 }
 
 /// Appends `r` (its number, previous hash and hash filled in) in `txn`.
