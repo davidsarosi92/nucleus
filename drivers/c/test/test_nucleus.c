@@ -115,7 +115,7 @@ static void texts(void) {
     size_t i;
     CHECK(db != NULL);
     if (!db) return;
-    nc_result_free(must(db, "SET TIME ZONE 'UTC'", NULL, 0));
+    nc_result_free(must(db, "SET timezone = 'UTC'", NULL, 0));
     for (i = 0; i < sizeof values / sizeof *values; i++) {
         nc_result *r;
         snprintf(sql, sizeof sql, "SELECT %s, CAST(%s AS text)", values[i], values[i]);
@@ -891,8 +891,9 @@ static void custom_transport(void) {
     CHECK(r && strcmp(text_of(r, 0, 0), "42") == 0);
     nc_result_free(r);
     /* Cancelled over a second transport of ours: early, the next statement
-     * alone; by the driver itself, refused. */
-    {
+     * alone; by the driver itself, refused.  (A server from before
+     * protocol 17 cancels nothing.) */
+    if (!getenv("NUCLEUS_NO_CANCEL")) {
         nc_cancel_token *t = nc_cancel_token_new(db);
         int second = socket(at.ss_family, SOCK_STREAM, 0);
         nc_io other = io;
@@ -1601,6 +1602,7 @@ static void cancellation_on(const nc_config *cfg) {
 static void cancellation(void) {
     nc_config cfg = config();
     const char *path = getenv("NUCLEUS_SOCKET"), *ca = getenv("NUCLEUS_TLS_CA");
+    if (getenv("NUCLEUS_NO_CANCEL")) return; /* a server from before protocol 17 */
     cancellation_on(&cfg);
     if (ca && nc_tls_supported()) {
         cfg.tls_ca = ca;

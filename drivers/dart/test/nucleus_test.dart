@@ -30,6 +30,7 @@ bool _inApp = false;
 
 Future<void> main() async {
   embedded = url != null && (url!.startsWith('file:') || url == ':memory:');
+  noCancel = env['NUCLEUS_NO_CANCEL'] != null;
   open = () => url == null ? connect(options) : connectTo(url!, options: options);
   exit(await runTests(_all) == 0 ? 0 : 1);
 }

@@ -52,6 +52,7 @@ LONG_QUERY = ("SELECT count(*) FROM generate_series(1, 100000) a, generate_serie
               "WHERE a.a + b.b = -1")
 
 
+@unittest.skipIf(os.environ.get("NUCLEUS_NO_CANCEL"), "a server from before protocol 17")
 class Cancellation(unittest.TestCase):
     """A running statement cancelled: that one, and no other."""
 

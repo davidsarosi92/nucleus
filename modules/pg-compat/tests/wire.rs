@@ -919,7 +919,6 @@ fn a_running_statement_is_cancelled() {
         addr.port()
     );
     let mut c = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let token = c.cancel_token();
     const LONG: &str = "SELECT count(*) FROM generate_series(1, 1000000) a, \
                         generate_series(1, 1000000) b WHERE a <> b";
@@ -940,7 +939,7 @@ fn a_running_statement_is_cancelled() {
         assert_eq!(c.query_one("SELECT 1", &[]).unwrap().get::<_, i32>(0), 1);
     }
     // Between two statements: the next is not stopped for it.
-    let ask = |session: i32, key: i32| {
+    let ask = move |session: i32, key: i32| {
         let mut raw = TcpStream::connect(addr).unwrap();
         let mut m = 16i32.to_be_bytes().to_vec();
         for word in [80_877_102, session, key] {
@@ -995,11 +994,14 @@ fn a_running_statement_is_cancelled() {
     early.write_all(&m).unwrap();
     assert_eq!(early.read(&mut [0; 1]).unwrap(), 0);
     assert!(ready(&mut s).iter().all(|m| m.0 != b'E'));
-    // Another session's key does not stop this one's.
+    // Another session's key does not stop this one's.  (The raw session's,
+    // whose request's end is waited for: `postgres` returns before the
+    // server has it, and it would stop the session's next statement.)
     let t = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        other.cancel_token().cancel_query(postgres::NoTls).unwrap();
-        other.query_one("SELECT 1", &[]).unwrap();
+        assert_eq!(ask(id, key).read(&mut [0; 1]).unwrap(), 0);
+        s.write_all(&message(b'Q', b"SELECT 1\0")).unwrap();
+        assert!(ready(&mut s).iter().all(|m| m.0 != b'E'));
     });
     let n: i64 = c
         .query_one(

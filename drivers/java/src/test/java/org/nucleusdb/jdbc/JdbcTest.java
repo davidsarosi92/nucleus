@@ -343,6 +343,7 @@ public final class JdbcTest {
         });
 
         test("cancel", () -> {
+            if (System.getenv("NUCLEUS_NO_CANCEL") != null) return; // a server from before protocol 17
             try (Connection c = connect(); Statement s = c.createStatement(); Statement other = c.createStatement()) {
                 s.cancel(); // nothing ran yet
                 Thread t = new Thread(() -> {

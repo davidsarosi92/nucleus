@@ -756,6 +756,9 @@ public final class NucleusTest {
         System.out.println("ok " + name);
     }
 
+    /** A server from before protocol 17, which cancels nothing. */
+    private static final boolean NO_CANCEL = System.getenv("NUCLEUS_NO_CANCEL") != null;
+
     /** A login over a transport of the test's own: a socket's streams. */
     static void ownTransport() {
         Config c = config();
@@ -765,6 +768,7 @@ public final class NucleusTest {
                 equal(db.query("SELECT 40 + $1", 2).rows().get(0).get(0), 42, "over the streams");
             }
             check(s.isClosed(), "the transport closed with the client");
+            if (NO_CANCEL) return;
             // Made by a dialer: asked for another to cancel over.
             try (NucleusClient db = NucleusClient.connect(() -> {
                 java.net.Socket t = new java.net.Socket(c.host, c.port);
@@ -931,6 +935,7 @@ public final class NucleusTest {
 
     /** A running statement cancelled, and that one alone. */
     static void cancellation() {
+        if (NO_CANCEL) return;
         List<Config> ways = new java.util.ArrayList<>(List.of(config()));
         if (System.getenv("NUCLEUS_SOCKET") != null) ways.add(config().host(System.getenv("NUCLEUS_SOCKET")));
         if (System.getenv("NUCLEUS_TLS_CA") != null) {

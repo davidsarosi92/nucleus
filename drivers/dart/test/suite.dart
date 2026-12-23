@@ -22,6 +22,9 @@ bool embedded = false;
 /// cursor's whole result is made, a wait holds every session up.
 bool stepped = false;
 
+/// A server from before protocol 17, which cancels nothing.
+bool noCancel = false;
+
 /// Where results go (print, or a page's log).
 void Function(String) log = print;
 
@@ -628,7 +631,12 @@ void common() {
     final next = db.query('SELECT count(*) FROM generate_series(1, 1000) a, generate_series(1, 1000) b');
     eq(await late.cancel(), false);
     eq((await next).rows[0][0], 1000000);
-  }, skip: stepped ? 'a statement in a page runs on its own thread' : null);
+  },
+      skip: stepped
+          ? 'a statement in a page runs on its own thread'
+          : noCancel
+              ? 'a server from before protocol 17'
+              : null);
 
   dbTest("a subject's key", (admin) async {
     final name = table();

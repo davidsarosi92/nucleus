@@ -518,7 +518,8 @@ int main() {
             CHECK(e.code() == "42704");
         }
     }
-    {
+    // (A server from before protocol 17 cancels nothing.)
+    if (!std::getenv("NUCLEUS_NO_CANCEL")) {
         // A running statement cancelled, and that one alone.
         Connection db(config());
         auto token = db.cancel_token();

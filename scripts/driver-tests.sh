@@ -78,6 +78,14 @@ NUCLEUS_TOKEN=$(cat "$root/scripts/fixtures/oidc/token")
 export NUCLEUS_TOKEN
 # The encrypted columns' format's test vectors, which every driver checks.
 export NUCLEUS_VECTORS="$root/drivers/encrypted-columns.txt"
+# A server from before protocol 17 cancels no statement: the drivers' tests
+# of it are passed over there.
+speaks=$("$bin" --version | sed -n 's/^protocol [0-9]*–\([0-9]*\),.*/\1/p')
+if [ -z "$speaks" ]; then echo "no protocol version in $bin --version"; exit 1; fi
+if [ "$speaks" -lt 17 ]; then
+  export NUCLEUS_NO_CANCEL=1
+  echo "the server speaks protocol $speaks: cancellation (17) not tested"
+fi
 
 have() { command -v "$1" >/dev/null; }
 langs=("$@")

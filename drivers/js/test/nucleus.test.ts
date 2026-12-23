@@ -48,7 +48,9 @@ const table = () => `js_${randomBytes(4).toString("hex")}`;
 const longQuery = `SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b
   WHERE a.a + b.b = -1`;
 
-test("a statement is cancelled, and that one alone", { skip: overHttp }, async () => {
+const noCancel = process.env.NUCLEUS_NO_CANCEL !== undefined && "a server from before protocol 17";
+
+test("a statement is cancelled, and that one alone", { skip: overHttp || noCancel }, async () => {
   const db = await connect(options);
   const is57014 = (e: NucleusError) => e.code === "57014";
   // (In WebAssembly a statement runs on the caller's own thread: nothing
