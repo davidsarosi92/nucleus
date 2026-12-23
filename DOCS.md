@@ -12884,7 +12884,20 @@ of reach — fails with that error (`58030` on a cluster), on every front
 end: not a wrong password, not counted, not audited as refused.
 *Connection limits*: a role's `CONNECTION LIMIT` (administrators aside)
 and the server's `--max-connections` (`Config::max_connections`) — past
-either, `53300`.  *Statement budgets* (`budget.rs`): `SET
+either, `53300`.  *A login deadline*: a connection not logged in 60 s
+after it came (`--login-timeout <seconds>`, `Config::login_timeout`; 0:
+none — PostgreSQL's `authentication_timeout`) is shut down, on the
+nucleus protocol, PostgreSQL's and MongoDB's front ends — the proxy
+header, TLS's handshake and the login within it; one that said nothing,
+or a byte at a time, held its thread for ever before (1 000 silent
+connections, 1 000 threads).  One thread watches the deadlines and shuts
+a late socket down, which ends its session's read on every platform,
+TLS or not; a per-read timeout would let a byte at a time through.
+MongoDB's drivers keep a monitoring connection that never logs in and
+sends `hello` every 10 s, so there each message restarts it until the
+login.  (The HTTP front ends bound each request's read, 30 s.)
+
+> **New in 0.4.7.** `--login-timeout <seconds>` (`Config::login_timeout`, 60 by default): a connection not logged in by then is shut down; before, one that said nothing held its thread for ever.  *Statement budgets* (`budget.rs`): `SET
 statement_timeout = …` (or the database's) ends a statement that runs
 longer (`57014`), checked as rows are read or made — scans, table
 functions, recursive rounds, an index build's rows (on its workers too;

@@ -68,6 +68,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut ldap: std::collections::BTreeMap<&str, String> = Default::default();
     let mut trusted_proxies = Vec::new();
     let mut max_connections = None;
+    let mut login_timeout = Some(nucleus_server::deadline::LOGIN_TIMEOUT);
     let mut sync = nucleus_kv::SyncPolicy::default();
     let mut wal_minimal = true;
     let mut cache_bytes = None;
@@ -412,6 +413,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("--max-connections {n}: not a number"))?,
                 );
             }
+            "--login-timeout" => {
+                let n = rest.next().ok_or("--login-timeout needs seconds")?;
+                let s: u64 = n
+                    .parse()
+                    .map_err(|_| format!("--login-timeout {n}: not a number of seconds"))?;
+                login_timeout = (s > 0).then(|| std::time::Duration::from_secs(s));
+            }
             "--trusted-proxy" => {
                 let cidr = rest
                     .next()
@@ -592,6 +600,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         },
         trusted_proxies,
         max_connections,
+        login_timeout,
         throttle: Default::default(),
         replication: None,
         cluster: None,

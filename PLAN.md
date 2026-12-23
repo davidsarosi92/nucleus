@@ -24830,6 +24830,26 @@ fails part-way left recoverable.
   task free: it returns none now, as a `SKIP LOCKED` read would (the
   consumer polls again); in a block the conflict still surfaces.  Test:
   32 takers on 2 000 tasks (fails three runs in four on the old code).
+- **2026-12-23** — **Bug hunt 4: connections that never log in.**  1 000
+  TCP connections to the release server that said nothing: 1 006
+  threads, 45 MB, all still open after 40 s — and for ever, on the
+  nucleus protocol, PostgreSQL's and MongoDB's front ends (the HTTP ones
+  bound each request's read, 30 s); a client sending a byte at a time
+  would hold one past any per-read timeout.  PostgreSQL ends a
+  connection not authenticated in `authentication_timeout` (60 s);
+  taken: `Config::login_timeout` (`--login-timeout`, 60 s, 0: none) —
+  a `LoginDeadline` from the connection's arrival to its login, the
+  proxy header and TLS's handshake within it.  One thread watches the
+  deadlines and shuts a late socket down (`crates/server/src/deadline.rs`):
+  that ends the session's blocked read on every platform, TLS or not,
+  where a read timeout set on a clone of a Windows socket reaches only
+  that handle.  MongoDB's drivers keep monitoring connections that
+  never log in (a `hello` every 10 s): there each message restarts the
+  deadline until a login.  Measured on the release server, limit 3 s:
+  300 silent connections on each front end → 0 open, threads 309 → 9; a
+  logged-in session idle past it kept.  Tests: silent, a byte every
+  100 ms and logged-in idle on ncp (`crates/client/tests/login_deadline.rs`),
+  pg and mongo (their `tests/wire.rs`; a `hello` every 400 ms kept).
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

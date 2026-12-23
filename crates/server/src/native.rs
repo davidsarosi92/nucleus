@@ -331,6 +331,9 @@ impl Write for SharedSocket {
 /// Serves one client until it says Bye or goes away.
 pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) -> io::Result<()> {
     let log = logger(config, id);
+    // Logged in by then, or shut down: the proxy's header, TLS's handshake
+    // and the login all within it.
+    let login = crate::LoginDeadline::start(&stream, config.login_timeout);
     // Behind a trusted proxy, the address its header names.
     let peer = crate::transport::client_address(&mut stream, &config.trusted_proxies)?;
     // A client that starts with a TLS handshake asks for TLS (§10).
@@ -362,7 +365,7 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
         socket = Some(Arc::clone(&shared));
         Box::new(SharedSocket(shared))
     };
-    serve(stream, kv, config, id, peer, tls_info, socket)
+    serve(stream, kv, config, id, peer, tls_info, socket, Some(login))
 }
 
 /// Serves one client over any byte stream until it says Bye or goes
@@ -374,7 +377,7 @@ pub fn handle_stream(
     config: &Config,
     id: u32,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, None, None, None)
+    serve(stream, kv, config, id, None, None, None, None)
 }
 
 /// Serves one client over a byte stream a front end opened — `ncp`
@@ -389,7 +392,7 @@ pub fn handle_carried(
     peer: Option<std::net::IpAddr>,
     tls_info: Option<crate::TlsInfo>,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, peer, tls_info, None)
+    serve(stream, kv, config, id, peer, tls_info, None, None)
 }
 
 /// No node of the cluster's ranges here.
@@ -418,6 +421,7 @@ fn kv_key(op: &nucleus_wire::kv::Op) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve(
     stream: Box<dyn crate::Stream>,
     kv: Arc<dyn Kv>,
@@ -426,6 +430,7 @@ fn serve(
     peer: Option<std::net::IpAddr>,
     tls_info: Option<crate::TlsInfo>,
     socket: Option<Arc<TcpStream>>,
+    deadline: Option<crate::LoginDeadline>,
 ) -> io::Result<()> {
     let log = logger(config, id);
     let (r, w) = crate::transport::split(stream);
@@ -451,6 +456,7 @@ fn serve(
     };
     welcome(&mut out, version, id, &session, role(config, kv.as_ref()))?;
     out.flush()?;
+    drop(deadline);
 
     loop {
         let (kind, body) = read_message(&mut input)?;

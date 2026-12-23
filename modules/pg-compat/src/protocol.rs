@@ -435,8 +435,10 @@ impl Transport {
 
 /// Serves one client connection until it terminates.
 pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) -> io::Result<()> {
+    // Logged in by then, or shut down (PostgreSQL's authentication_timeout).
+    let login = nucleus_server::LoginDeadline::start(&stream, config.login_timeout);
     let peer = nucleus_server::transport::client_address(&mut stream, &config.trusted_proxies)?;
-    serve(Transport::Tcp(stream), kv, config, id, peer)
+    serve(Transport::Tcp(stream), kv, config, id, peer, Some(login))
 }
 
 /// Serves one client over any byte stream until it terminates — a
@@ -448,7 +450,7 @@ pub fn handle_stream(
     config: &Config,
     id: u32,
 ) -> io::Result<()> {
-    serve(Transport::Other(stream), kv, config, id, None)
+    serve(Transport::Other(stream), kv, config, id, None, None)
 }
 
 fn serve(
@@ -457,6 +459,7 @@ fn serve(
     config: &Config,
     id: u32,
     peer: Option<std::net::IpAddr>,
+    login: Option<nucleus_server::LoginDeadline>,
 ) -> io::Result<()> {
     // Startup, possibly after SSL (accepted when the server has TLS) and
     // GSSAPI (declined) requests.  Read unbuffered: nothing a client sends
@@ -647,6 +650,7 @@ fn serve(
         return Ok(());
     }
     out.write_all(&Msg::new(b'R').i32(0).finish())?;
+    drop(login);
     // The client's zone (pgjdbc sends its JVM's), if nucleus knows it.
     let zone = params
         .iter()

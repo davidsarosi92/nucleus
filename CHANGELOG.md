@@ -35,6 +35,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
   any consumer that does not retry) saw an error; it now returns no task,
   as a `SKIP LOCKED` read finds none.  Found by a stress of 16 consumers
   on one queue (every task still done exactly once, none lost).
+- Fixed: a connection that never logged in — saying nothing, or a byte
+  at a time — held its server thread for ever (1 000 silent connections:
+  1 000 threads).  Now one not logged in 60 s after it came is shut
+  down (`--login-timeout <seconds>`, `Config::login_timeout`; 0: none),
+  on the nucleus, PostgreSQL and MongoDB front ends, as PostgreSQL's
+  `authentication_timeout`.
 - Releases wait for the Central Portal to validate each Maven bundle
   (`registries.py maven-upload`: its state PUBLISHING or PUBLISHED, else
   the release fails with the portal's errors); before, an upload the

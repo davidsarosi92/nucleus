@@ -878,3 +878,33 @@ fn a_negative_count_is_a_protocol_error() {
     assert_eq!(text.matches("08P01").count(), 2, "{text}");
     assert!(text.contains("42"), "{text}");
 }
+
+/// The login deadline (`Config::login_timeout`, PostgreSQL's
+/// `authentication_timeout`; PLAN.md bug hunt 4): a connection that says
+/// nothing is ended when it runs out; one logged in idles past it.
+#[test]
+fn the_login_deadline_ends_the_silent_not_the_logged_in() {
+    use postgres::{Client as Pg, NoTls};
+
+    let limit = std::time::Duration::from_millis(800);
+    let addr = start(Config {
+        login_timeout: Some(limit),
+        ..Config::trust()
+    });
+    let t0 = std::time::Instant::now();
+    let mut silent = TcpStream::connect(addr).unwrap();
+    let url = format!(
+        "host={} port={} user=test dbname=nucleus",
+        addr.ip(),
+        addr.port()
+    );
+    let mut pg = Pg::connect(&url, NoTls).unwrap();
+    std::thread::sleep(limit * 3);
+    let row = pg.query_one("SELECT 1::int4", &[]).unwrap();
+    assert_eq!(row.get::<_, i32>(0), 1);
+    silent
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    let ended = !matches!(silent.read(&mut [0u8; 1]), Ok(n) if n > 0);
+    assert!(ended && t0.elapsed() < limit * 6, "{:?}", t0.elapsed());
+}

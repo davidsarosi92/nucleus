@@ -112,7 +112,8 @@ usage:
                       --ldap-search-base <dn> [--ldap-search-attribute <attr>]
                       [--ldap-search-dn <dn> --ldap-search-password <pw>])
                       [--ldap-starttls] [--ldap-ca <pem file>]]
-                     [--trusted-proxy <cidr> …] [--max-connections <n>] [--insecure]
+                     [--trusted-proxy <cidr> …] [--max-connections <n>]
+                     [--login-timeout <seconds>] [--insecure]
                      [--confidential]
                      [--sync ordered|full] [--wal minimal|full] [--cache <size>]
                      [--index-cache <size>] [--secrets-key <file>] [--subject-keys <file>]

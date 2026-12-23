@@ -489,3 +489,33 @@ fn a_driver_logs_in_and_runs_crud_and_queries() {
     );
     assert_eq!(bson::get(&r, "ok"), Some(&B::Double(0.0)));
 }
+
+/// The login deadline (`Config::login_timeout`, PLAN.md bug hunt 4): a
+/// connection that says nothing is ended when it runs out; one that never
+/// logs in but sends `hello` within it each time — a driver's monitoring
+/// connection — is kept, and so is one logged in, however long it idles.
+#[test]
+fn the_login_deadline_ends_the_silent_and_keeps_the_monitoring() {
+    let limit = std::time::Duration::from_millis(800);
+    let addr = start(Config {
+        login_timeout: Some(limit),
+        ..Config::default()
+    });
+    let t0 = std::time::Instant::now();
+    let mut silent = TcpStream::connect(addr).unwrap();
+    let mut monitor = Client::connect(addr);
+    monitor.legacy_hello();
+    let mut user = Client::connect(addr);
+    user.legacy_hello();
+    user.login("nucleus", "nucleus");
+    for _ in 0..6 {
+        std::thread::sleep(limit / 2);
+        monitor.ok(d(&[("hello", B::Int32(1))]), None);
+    }
+    user.ok(d(&[("ping", B::Int32(1))]), None);
+    silent
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    let ended = !matches!(silent.read(&mut [0u8; 1]), Ok(n) if n > 0);
+    assert!(ended && t0.elapsed() < limit * 6, "{:?}", t0.elapsed());
+}

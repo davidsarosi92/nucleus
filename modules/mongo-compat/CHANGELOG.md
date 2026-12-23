@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fixed: a connection that never logged in and said nothing, or a byte
+  at a time, held its thread for ever; one whose next message has not
+  come within the server's `login_timeout` (60 s, `--login-timeout`)
+  before it logs in is now shut down — a driver's monitoring connection,
+  a `hello` every 10 s, is kept (needs nucleus 0.4.7).
+
 ## 0.1.3 — 2026-12-21 (preview)
 
 - Built against nucleus 0.4.0 (its crates' requirements raised).

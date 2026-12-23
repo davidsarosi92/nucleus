@@ -28,6 +28,10 @@ const MAX_BSON: usize = 16 * 1024 * 1024;
 /// handshake gets TLS when the server has it (`tls=true` in a connection
 /// string).
 pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) -> io::Result<()> {
+    // Each message by then until it logs in, or shut down: a driver's
+    // monitoring connection, which never logs in, sends `hello` every
+    // 10 s; one that says nothing, or a byte at a time, is ended.
+    let login = Login::start(&stream, config.login_timeout);
     let peer = nucleus_server::transport::client_address(&mut stream, &config.trusted_proxies)?;
     let mut first = [0u8; 1];
     if stream.peek(&mut first)? == 0 {
@@ -38,9 +42,37 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
             return Ok(());
         };
         let secured = tls.accept(stream)?;
-        return serve(secured.stream, kv, config, id, peer, true);
+        return serve(secured.stream, kv, config, id, peer, true, Some(login));
     }
-    serve(Box::new(stream), kv, config, id, peer, false)
+    serve(Box::new(stream), kv, config, id, peer, false, Some(login))
+}
+
+/// A connection's deadline for its next message until it logs in.
+struct Login {
+    socket: Option<TcpStream>,
+    within: Option<std::time::Duration>,
+    deadline: Option<nucleus_server::LoginDeadline>,
+}
+
+impl Login {
+    fn start(stream: &TcpStream, within: Option<std::time::Duration>) -> Self {
+        Self {
+            socket: stream.try_clone().ok(),
+            within,
+            deadline: Some(nucleus_server::LoginDeadline::start(stream, within)),
+        }
+    }
+
+    /// A message came: the next one's deadline, or none once logged in.
+    fn after_message(&mut self, logged_in: bool) {
+        self.deadline = None;
+        if logged_in {
+            self.socket = None;
+        }
+        if let Some(s) = &self.socket {
+            self.deadline = Some(nucleus_server::LoginDeadline::start(s, self.within));
+        }
+    }
 }
 
 /// Serves one client over any byte stream (a connection made in the
@@ -51,7 +83,7 @@ pub fn handle_stream(
     config: &Config,
     id: u32,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, None, false)
+    serve(stream, kv, config, id, None, false, None)
 }
 
 fn serve(
@@ -61,6 +93,7 @@ fn serve(
     id: u32,
     peer: Option<IpAddr>,
     tls: bool,
+    mut login: Option<Login>,
 ) -> io::Result<()> {
     let (r, w) = nucleus_server::transport::split(stream);
     let mut input = BufReader::with_capacity(64 << 10, r);
@@ -118,6 +151,12 @@ fn serve(
             }
         }
         out.flush()?;
+        if let Some(l) = &mut login {
+            l.after_message(conn.session.is_some());
+            if l.socket.is_none() {
+                login = None;
+            }
+        }
     }
     Ok(())
 }

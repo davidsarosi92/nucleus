@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed: a connection that never logged in — saying nothing, or a byte
+  at a time — held its thread for ever; one not logged in within the
+  server's `login_timeout` (60 s, `--login-timeout`) is now shut down,
+  as PostgreSQL's `authentication_timeout` (needs nucleus 0.4.7).
+
 ## 0.1.3 — 2026-12-21 (preview)
 
 - A client's startup `TimeZone` is the session's zone, reported back in

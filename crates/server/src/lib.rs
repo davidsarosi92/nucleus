@@ -18,6 +18,8 @@ pub mod backups;
 pub mod cluster;
 pub mod clusterkv;
 mod columnar;
+pub mod deadline;
+pub use deadline::LoginDeadline;
 pub mod keyfile;
 pub mod keyring;
 pub mod kvnode;
@@ -371,6 +373,9 @@ pub struct Config {
     /// The most sessions at once, administrators' not counted (`None`: no
     /// limit).
     pub max_connections: Option<usize>,
+    /// How long a connection may take to log in before it is shut down
+    /// ([`LoginDeadline`]; `None`: no limit) — 60 s by default.
+    pub login_timeout: Option<std::time::Duration>,
     /// Failed logins, slowed and locked ([`throttle`]).
     pub throttle: Arc<throttle::Throttle>,
     /// Replicas served ([`replication::Primary`]; `None`: a replica that
@@ -410,6 +415,7 @@ impl Config {
             directory: None,
             trusted_proxies: Vec::new(),
             max_connections: None,
+            login_timeout: Some(deadline::LOGIN_TIMEOUT),
             throttle: Arc::default(),
             replication: None,
             cluster: None,
