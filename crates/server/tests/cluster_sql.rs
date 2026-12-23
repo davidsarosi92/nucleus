@@ -1173,9 +1173,24 @@ fn a_schema_turn_goes_from_server_to_server() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// What a node's store (its node stopped) holds: the stored entries of
-/// versions, in all, and of the local engine's keys.
+/// The versions a node's store (its node stopped) holds.
 fn stored_versions(dir: &std::path::Path) -> usize {
+    // `… 00 01 · 01 · !ts`: a version's.
+    stored(dir, |k| {
+        k.len() > 11 && k[k.len() - 11..k.len() - 8] == [0, 1, 1]
+    })
+}
+
+/// The transactions' records it holds.
+fn stored_records(dir: &std::path::Path) -> usize {
+    // `… 00 01 · 02 · id`.
+    stored(dir, |k| {
+        k.len() > 19 && k[k.len() - 19..k.len() - 16] == [0, 1, 2]
+    })
+}
+
+/// The entries of its ranges' keys that are `what`.
+fn stored(dir: &std::path::Path, what: impl Fn(&[u8]) -> bool) -> usize {
     use nucleus_kv::{Database, Kv as _, Options, TxnOptions};
     let until = Instant::now() + Duration::from_secs(20);
     let db = loop {
@@ -1188,11 +1203,7 @@ fn stored_versions(dir: &std::path::Path) -> usize {
     };
     let t = db.begin(TxnOptions::read_only()).unwrap();
     let entries = nucleus_raft::mvcc::entries(t.as_ref(), &[], None).unwrap();
-    entries
-        .iter()
-        // `… 00 01 · 01 · !ts`: a version's.
-        .filter(|(k, _)| k.len() > 11 && k[k.len() - 11..k.len() - 8] == [0, 1, 1])
-        .count()
+    entries.iter().filter(|(k, _)| what(k)).count()
 }
 
 /// A query's first row, as text; tried again as [`run`] does.
@@ -1287,6 +1298,83 @@ fn versions_written_over_are_collected() {
     assert!(left[2].iter().all(|&n| n > written), "{left:?}");
     assert!(
         left[..2].iter().flatten().all(|&n| n < written / 2),
+        "{left:?}"
+    );
+}
+
+/// Records of transactions over several ranges are removed on every
+/// replica once older than the history kept (gh #64) — with transfers
+/// running all the while on every server, meeting each other, no money
+/// made or lost; with the default history, all are kept.
+#[test]
+fn ended_transactions_records_are_removed() {
+    const ACCOUNTS: i64 = 200;
+    const EACH: i64 = 500;
+    let mut left = Vec::new();
+    for (name, source, history) in [
+        ("records-oracle", "oracle", Some(Duration::from_secs(2))),
+        ("records-hlc", "hlc", Some(Duration::from_secs(2))),
+        ("records-none", "hlc", None),
+    ] {
+        let root = temp(name);
+        let (nodes, ports) = match history {
+            Some(h) => servers_keeping(&root, source, h),
+            None => servers(&root, source),
+        };
+        let mut c = client(ports[0]);
+        run(&mut c, "CREATE TABLE a (id int PRIMARY KEY, n int)");
+        run(
+            &mut c,
+            &format!("INSERT INTO a SELECT g, 0 FROM generate_series(1, {ACCOUNTS}) g"),
+        );
+        cut(&nodes, 2);
+        let began = Instant::now();
+        let moving: Vec<_> = (0..4)
+            .map(|w| {
+                let mut c = client(ports[w % 3]);
+                std::thread::spawn(move || {
+                    for i in 0..EACH {
+                        // One of the first few, one of the last: on both
+                        // ranges, and often another's too.
+                        let from = 1 + (i * 7 + w as i64) % 20;
+                        let to = ACCOUNTS - (i * 11 + w as i64) % 20;
+                        run(
+                            &mut c,
+                            &format!(
+                                "UPDATE a SET n = n + CASE id WHEN {from} THEN -1 ELSE 1 END \
+                                 WHERE id IN ({from}, {to})"
+                            ),
+                        );
+                    }
+                })
+            })
+            .collect();
+        for m in moving {
+            m.join().unwrap();
+        }
+        let took = began.elapsed();
+        if history.is_some() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        let r = row(
+            &mut c,
+            "SELECT CAST(sum(n) AS text), CAST(sum(CASE WHEN id <= 20 THEN -n ELSE n END) AS text) FROM a",
+        );
+        assert!(r.contains("\"0\""), "{r}");
+        assert!(r.contains(&format!("\"{}\"", 2 * 4 * EACH)), "{r}");
+        drop(c);
+        drop(nodes);
+        let n: Vec<usize> = (0..3)
+            .map(|i| stored_records(&root.join(format!("n{i}"))))
+            .collect();
+        eprintln!("{name}: {n:?} records stored, {took:?}");
+        left.push(n);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    let made = usize::try_from(4 * EACH).unwrap();
+    assert!(left[2].iter().all(|&n| n >= made), "{left:?}");
+    assert!(
+        left[..2].iter().flatten().all(|&n| n < made / 2),
         "{left:?}"
     );
 }

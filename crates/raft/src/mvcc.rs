@@ -49,6 +49,18 @@
 //! may run and how far back `AS OF` reads.  The
 //! idea is CockroachDB's GC threshold (and TiKV's safe point).
 //!
+//! **Records too** (gh #64).  An ended transaction's record goes with a
+//! [`Collect`](TxnOp::Collect) that names it, once its rank and its
+//! timestamp are at or below the threshold — a committed one only when
+//! none of its intents stands any more, which its writes, kept in it once
+//! committed ([`Record::writes`]), let the sender find out
+//! ([`crate::txn::settle`]).  What a record told, the threshold tells from
+//! then on ([`forgotten`]): of a transaction ranked at or below it with no
+//! record, a stage still on its way is refused — so one aborted never
+//! commits —, whoever meets an intent of it takes it for aborted, as no
+//! committed one has any left, and its own coordinator, asking how it
+//! ended, is told that nothing is known.
+//!
 //! Nothing here is replicated by itself: the range's state machine
 //! applies these as its log's commands, so every member holds the same.
 
@@ -328,12 +340,22 @@ pub struct Record {
     pub rank: Hybrid,
     /// When its coordinator last said it is alive.
     pub heartbeat: Hybrid,
+    /// Committed, the keys it wrote: for who removes the record, to see
+    /// that none of its intents is left (gh #64).  Kept in the store
+    /// alone (never in an answer), and only by a range with a threshold
+    /// ([`crate::range::Range::gone`]): every member reads this form then.
+    /// Empty: not known.
+    pub writes: Vec<Vec<u8>>,
 }
 
 impl Record {
     fn write(&self, w: &mut Writer) {
         match &self.status {
             Status::Pending => w.u8(0),
+            Status::Committed if !self.writes.is_empty() => {
+                w.u8(4);
+                keys(w, &self.writes);
+            }
             Status::Committed => w.u8(1),
             Status::Aborted => w.u8(2),
             Status::Staging(ks) => {
@@ -347,11 +369,16 @@ impl Record {
     }
 
     fn read(r: &mut Reader<'_>) -> Option<Self> {
+        let mut writes = Vec::new();
         let status = match r.u8()? {
             0 => Status::Pending,
             1 => Status::Committed,
             2 => Status::Aborted,
             3 => Status::Staging(read_keys(r)?),
+            4 => {
+                writes = read_keys(r)?;
+                Status::Committed
+            }
             _ => return None,
         };
         Some(Self {
@@ -359,6 +386,7 @@ impl Record {
             ts: Hybrid::from_raw(r.u64()?),
             rank: Hybrid::from_raw(r.u64()?),
             heartbeat: Hybrid::from_raw(r.u64()?),
+            writes,
         })
     }
 
@@ -379,6 +407,19 @@ impl Record {
     /// Ended: committed or aborted.
     pub fn ended(&self) -> bool {
         matches!(self.status, Status::Committed | Status::Aborted)
+    }
+
+    /// Nothing of it is asked for any more below `gone` ([`forgotten`]).
+    /// (Rank 0: made before its range had a threshold, by who did not
+    /// know its transaction's: it may be of any age.)
+    fn past(&self, gone: Hybrid) -> bool {
+        self.rank != Hybrid::ZERO && self.rank <= gone && self.ts <= gone
+    }
+
+    /// An answer to a stage refused ([`forgotten`]), not a record: its
+    /// transaction is older than the history kept.
+    pub fn too_old(&self) -> bool {
+        self.status == Status::Aborted && self.ts == Hybrid::from_raw(u64::MAX)
     }
 
     /// Staging: committing in parallel (§M21 T6).
@@ -1048,11 +1089,27 @@ fn collect(t: &mut dyn KvTxn, keys: &[Vec<u8>], gone: Hybrid, most: u32) -> Resu
     Ok((removed, left))
 }
 
+/// Of `records`, those of transactions ended and past `gone` removed: how
+/// many.  Whether a committed one's intents are resolved, the sender knows.
+fn collect_records(t: &mut dyn KvTxn, records: &[(Vec<u8>, TxnId)], gone: Hybrid) -> Result<u32> {
+    let mut removed = 0;
+    for (anchor, txn) in records {
+        if record(t, anchor, *txn)?.is_some_and(|r| r.ended() && r.past(gone)) {
+            t.delete(&record_key(anchor, *txn))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// What a look for keys to collect found ([`garbage`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Garbage {
     /// Keys with something [`TxnOp::Collect`] would remove.
     pub keys: Vec<Vec<u8>>,
+    /// Records of transactions past the threshold, with their anchors:
+    /// to settle first ([`crate::txn::settle`]).
+    pub records: Vec<(Vec<u8>, TxnId, Record)>,
     /// The keys met that stay.
     pub kept: u64,
     /// Where to look on (`None`: the span is done).
@@ -1074,10 +1131,10 @@ pub fn garbage(
     let (mut from, to) = span(start, end);
     let mut out = Garbage::default();
     let mut looked = 0;
+    // The key being read, its entries' common start, what they say.
+    let mut key: Option<(Vec<u8>, Vec<u8>, Look)> = None;
     'seek: loop {
         let mut it = t.scan(Bound::Included(&from), Bound::Excluded(&to))?;
-        // The key being read, its entries' common start, what they say.
-        let mut key: Option<(Vec<u8>, Vec<u8>, Look)> = None;
         loop {
             let entry = it.next().transpose()?;
             if let (Some((_, prefix, l)), Some((stored, v))) = (&mut key, &entry)
@@ -1106,17 +1163,20 @@ pub fn garbage(
                 l.take(&stored[n..], &v, gone)?;
                 key = Some((client, stored[..n].to_vec(), l));
             }
-            if key.as_ref().is_some_and(|(.., l)| l.goes) {
-                // Its other entries skipped, however many.
-                let (k, ..) = key.take().expect("one");
-                from = after(&k);
-                out.kept += 1;
-                let next = successor(&k);
-                out.keys.push(k);
-                if out.keys.len() >= most || looked >= entries {
-                    out.next = Some(next);
+            let Some((k, _, l)) = &mut key else { continue };
+            if let Some((txn, r)) = l.record.take() {
+                if out.records.len() >= most {
+                    // The rest of a key's with the next look.
+                    out.next = Some(k.clone());
                     return Ok(out);
                 }
+                out.records.push((k.clone(), txn, r));
+            }
+            if l.goes && !l.listed {
+                // Its other versions skipped, however many.
+                l.listed = true;
+                out.keys.push(k.clone());
+                from = kind_key(k, RECORD);
                 continue 'seek;
             }
         }
@@ -1132,9 +1192,13 @@ struct Look {
     goes: bool,
     /// Something of the key stays.
     stays: bool,
+    /// The key is among those found already.
+    listed: bool,
     /// Its read mark may go (with the key: a mark alone, left by a read
     /// of a key not there, or deleted and collected).
     mark: bool,
+    /// The record just met, if it may go.
+    record: Option<(TxnId, Record)>,
 }
 
 impl Look {
@@ -1161,7 +1225,20 @@ impl Look {
                 self.mark = m.ts <= gone;
                 self.stays |= !self.mark;
             }
-            // An intent, a record.
+            Some(&RECORD) => {
+                self.stays = true;
+                let txn = rest
+                    .get(1..)
+                    .and_then(|b| b.try_into().ok())
+                    .map(TxnId::from_be_bytes)
+                    .ok_or_else(|| corrupt("transaction record"))?;
+                let r = Record::decode(v).ok_or_else(|| corrupt("transaction record"))?;
+                // (A committed one whose writes are not known stays.)
+                if r.past(gone) && (r.status != Status::Committed || !r.writes.is_empty()) {
+                    self.record = Some((txn, r));
+                }
+            }
+            // An intent.
             _ => self.stays = true,
         }
         Ok(())
@@ -1430,6 +1507,9 @@ pub enum TxnOp {
         keys: Vec<Vec<u8>>,
         #[allow(missing_docs)]
         most: u32,
+        /// Records to remove, by their anchors: of transactions ended, no
+        /// intent of a committed one left ([`crate::txn::settle`]).
+        records: Vec<(Vec<u8>, TxnId)>,
     },
 }
 
@@ -1533,8 +1613,14 @@ impl TxnOp {
         match self {
             TxnOp::OnePhase { writes, .. } => writes.iter().map(|w| w.0.as_slice()).collect(),
             TxnOp::Reads { keys, .. } => keys.iter().map(Vec::as_slice).collect(),
-            TxnOp::Collect { start, keys, .. } => std::iter::once(start)
+            TxnOp::Collect {
+                start,
+                keys,
+                records,
+                ..
+            } => std::iter::once(start)
                 .chain(keys)
+                .chain(records.iter().map(|r| &r.0))
                 .map(Vec::as_slice)
                 .collect(),
             TxnOp::Scans { spans, .. } => spans.iter().map(|s| s.0.as_slice()).collect(),
@@ -1573,12 +1659,18 @@ impl TxnOp {
                 threshold,
                 keys: ks,
                 most,
+                records,
             } => {
                 w.u8(13);
                 w.bytes(start);
                 w.u64(threshold.raw());
                 keys(w, ks);
                 w.u32(*most);
+                w.u32(u32::try_from(records.len()).expect("fewer"));
+                for (anchor, txn) in records {
+                    w.bytes(anchor);
+                    id(w, *txn);
+                }
             }
             TxnOp::Write { key, intent } => {
                 w.u8(1);
@@ -1886,6 +1978,12 @@ impl TxnOp {
                 threshold: ts(r)?,
                 keys: read_keys(r)?,
                 most: r.u32()?,
+                records: {
+                    let n = r.u32()?;
+                    (0..n)
+                        .map(|_| Some((r.bytes()?.to_vec(), read_id(r)?)))
+                        .collect::<Option<_>>()?
+                },
             },
             _ => return None,
         })
@@ -2123,10 +2221,12 @@ pub fn apply(
             threshold,
             keys,
             most,
+            records,
             ..
         } => {
             *gone = (*gone).max(*threshold);
             let (removed, left) = collect(t, keys, *gone, *most)?;
+            let removed = removed + collect_records(t, records, *gone)?;
             TxnOut::Collected(removed, left)
         }
         TxnOp::Write { key, intent } => TxnOut::Written(write(t, floor, over, key, intent)?),
@@ -2206,11 +2306,21 @@ pub fn apply(
         } => TxnOut::Found(query(t, key, *txn, *ts, (*prevent).then_some(*by))?),
         TxnOp::Record { anchor, txn, op } => {
             let now = record(t, anchor, *txn)?;
-            let next = record_change(now.as_ref(), *txn, op);
+            if now.is_none()
+                && let Some(out) = forgotten(*txn, op, *gone)
+            {
+                return Ok(TxnOut::Record(out));
+            }
+            let mut next = record_change(now.as_ref(), *txn, op, *gone);
             if next != now
                 && let Some(r) = &next
             {
+                // (Something to collect one day, as a version written over.)
+                *over += u64::from(now.is_none());
                 set_record(t, anchor, *txn, r)?;
+            }
+            if let Some(r) = &mut next {
+                r.writes.clear();
             }
             TxnOut::Record(next)
         }
@@ -2240,14 +2350,46 @@ pub fn query(
     Ok(false)
 }
 
-/// A record (`None`: none) after `op`.
-fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Record> {
+/// The answer of `op` on transaction `txn`'s record where there is none
+/// and its range, collected up to `gone`, may have had one (*Records too*,
+/// above).  `None`: there never was.
+fn forgotten(txn: TxnId, op: &RecordOp, gone: Hybrid) -> Option<Option<Record>> {
+    if gone == Hybrid::ZERO {
+        return None;
+    }
+    let aborted = |ts| {
+        Some(Record {
+            status: Status::Aborted,
+            ts,
+            rank: Hybrid::ZERO,
+            heartbeat: Hybrid::ZERO,
+            writes: Vec::new(),
+        })
+    };
+    match op {
+        RecordOp::Begin { ts: rank, .. } | RecordOp::Stage { rank, .. } if *rank <= gone => {
+            Some(aborted(Hybrid::from_raw(u64::MAX)))
+        }
+        // (An intent is written at or above its transaction's rank; a
+        // coordinator asking of its own gives the rank.)
+        RecordOp::Push { pusher, since, .. } if *since <= gone => Some(if *pusher == txn {
+            None
+        } else {
+            aborted(Hybrid::ZERO)
+        }),
+        _ => None,
+    }
+}
+
+/// A record (`None`: none) after `op`, in a range collected up to `gone`.
+fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp, gone: Hybrid) -> Option<Record> {
     let open = now.is_none_or(|r| !r.ended());
     let aborted = |r: Option<&Record>| Record {
         status: Status::Aborted,
         ts: r.map_or(Hybrid::ZERO, |r| r.ts),
         rank: r.map_or(Hybrid::ZERO, |r| r.rank),
         heartbeat: r.map_or(Hybrid::ZERO, |r| r.heartbeat),
+        writes: Vec::new(),
     };
     match (op, now) {
         (RecordOp::Begin { ts, now: at }, None) => Some(Record {
@@ -2255,6 +2397,7 @@ fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Reco
             ts: *ts,
             rank: *ts,
             heartbeat: *at,
+            writes: Vec::new(),
         }),
         (RecordOp::Heartbeat { now: at }, Some(r)) if open => Some(Record {
             heartbeat: r.heartbeat.max(*at),
@@ -2274,6 +2417,7 @@ fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Reco
                 ts: *ts,
                 rank: *rank,
                 heartbeat: *at,
+                writes: Vec::new(),
             }),
             Some(r) if r.status == Status::Pending || (r.staging() && r.ts <= *ts) => {
                 Some(Record {
@@ -2281,6 +2425,7 @@ fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Reco
                     ts: *ts,
                     rank: r.rank,
                     heartbeat: r.heartbeat.max(*at),
+                    writes: Vec::new(),
                 })
             }
             Some(r) => Some(r.clone()),
@@ -2289,7 +2434,13 @@ fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Reco
             Some(if *commit {
                 Record {
                     status: Status::Committed,
-                    ..r.clone()
+                    ts: r.ts,
+                    rank: r.rank,
+                    heartbeat: r.heartbeat,
+                    writes: match &r.status {
+                        Status::Staging(w) if gone != Hybrid::ZERO => w.clone(),
+                        _ => Vec::new(),
+                    },
                 }
             } else {
                 aborted(Some(r))
@@ -2301,6 +2452,7 @@ fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Reco
                 ts: *at,
                 rank: now.map_or(Hybrid::ZERO, |r| r.rank),
                 heartbeat: now.map_or(Hybrid::ZERO, |r| r.heartbeat),
+                writes: Vec::new(),
             },
             Outcome::Abort => aborted(now),
         }),
@@ -2323,7 +2475,12 @@ fn record_change(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Reco
                 }
             };
             if abort {
-                Some(aborted(now))
+                let mut r = aborted(now);
+                // (At or above the rank not known here.)
+                if now.is_none() && gone != Hybrid::ZERO {
+                    r.rank = *since;
+                }
+                Some(r)
             } else {
                 now.cloned()
             }
@@ -2343,6 +2500,11 @@ mod tests {
 
     fn at(n: u64) -> Hybrid {
         Hybrid::at(n)
+    }
+
+    /// A record after `op`, its range never collected.
+    fn changed(now: Option<&Record>, txn: TxnId, op: &RecordOp) -> Option<Record> {
+        record_change(now, txn, op, Hybrid::ZERO)
     }
 
     fn intent_of(txn: TxnId, ts: u64, v: Option<&[u8]>) -> Intent {
@@ -2670,15 +2832,16 @@ mod tests {
             ts: at(ts),
             rank: at(10),
             heartbeat: at(hb),
+            writes: Vec::new(),
         };
         let p = rec(Status::Pending, 10, 10);
         let begin = |ts| RecordOp::Begin {
             ts: at(ts),
             now: at(ts),
         };
-        assert_eq!(record_change(None, 9, &begin(10)), Some(p.clone()));
-        assert_eq!(record_change(Some(&p), 9, &begin(20)), Some(p.clone()));
-        let hb = record_change(Some(&p), 9, &RecordOp::Heartbeat { now: at(15) }).unwrap();
+        assert_eq!(changed(None, 9, &begin(10)), Some(p.clone()));
+        assert_eq!(changed(Some(&p), 9, &begin(20)), Some(p.clone()));
+        let hb = changed(Some(&p), 9, &RecordOp::Heartbeat { now: at(15) }).unwrap();
         assert_eq!(hb, rec(Status::Pending, 10, 15));
         // Wound-wait: an older pusher aborts it; a younger does not,
         // unless it is abandoned.
@@ -2690,21 +2853,18 @@ mod tests {
             since: at(10),
         };
         let aborted = |r: Option<Record>| r.is_some_and(|r| r.status == Status::Aborted);
-        assert!(aborted(record_change(Some(&hb), 9, &push(9, 1, 16))));
-        assert!(!aborted(record_change(Some(&hb), 9, &push(11, 1, 16))));
-        assert!(!aborted(record_change(Some(&hb), 9, &push(10, 10, 16))));
-        assert!(aborted(record_change(Some(&hb), 9, &push(10, 8, 16))));
+        assert!(aborted(changed(Some(&hb), 9, &push(9, 1, 16))));
+        assert!(!aborted(changed(Some(&hb), 9, &push(11, 1, 16))));
+        assert!(!aborted(changed(Some(&hb), 9, &push(10, 10, 16))));
+        assert!(aborted(changed(Some(&hb), 9, &push(10, 8, 16))));
         assert!(
-            aborted(record_change(Some(&hb), 9, &push(11, 1, 116))),
+            aborted(changed(Some(&hb), 9, &push(11, 1, 116))),
             "abandoned"
         );
         // None: its intent recent, its record may be on its way — left;
         // its intent old, aborted (a late stage finds it so).
-        assert_eq!(record_change(None, 9, &push(11, 1, 16)), None);
-        assert!(
-            aborted(record_change(None, 9, &push(11, 1, 111))),
-            "never begun"
-        );
+        assert_eq!(changed(None, 9, &push(11, 1, 16)), None);
+        assert!(aborted(changed(None, 9, &push(11, 1, 111))), "never begun");
         // Staging: not wounded, not aborted when silent (its recovery
         // decides); staged again higher, not lower; it ends.
         let stage = |ts| RecordOp::Stage {
@@ -2713,35 +2873,27 @@ mod tests {
             now: at(16),
             writes: vec![b"k".to_vec()],
         };
-        let st = record_change(Some(&hb), 9, &stage(20)).unwrap();
+        let st = changed(Some(&hb), 9, &stage(20)).unwrap();
         assert_eq!(st.status, Status::Staging(vec![b"k".to_vec()]));
         assert_eq!((st.ts, st.rank, st.heartbeat), (at(20), at(10), at(16)));
         for p in [push(1, 1, 17), push(11, 1, 999)] {
-            assert_eq!(record_change(Some(&st), 9, &p), Some(st.clone()));
+            assert_eq!(changed(Some(&st), 9, &p), Some(st.clone()));
         }
-        assert_eq!(record_change(Some(&st), 9, &stage(15)), Some(st.clone()));
-        assert_eq!(record_change(Some(&st), 9, &stage(25)).unwrap().ts, at(25));
+        assert_eq!(changed(Some(&st), 9, &stage(15)), Some(st.clone()));
+        assert_eq!(changed(Some(&st), 9, &stage(25)).unwrap().ts, at(25));
         // Made by its stage when none is there, ranked as it says.
-        let made = record_change(None, 9, &stage(20)).unwrap();
+        let made = changed(None, 9, &stage(20)).unwrap();
         assert_eq!((made.ts, made.rank), (at(20), at(1)));
         // Recovered: only as staged at that timestamp.
         let rec_op = |ts, commit| RecordOp::Recover { ts: at(ts), commit };
+        assert_eq!(changed(Some(&st), 9, &rec_op(19, true)), Some(st.clone()));
         assert_eq!(
-            record_change(Some(&st), 9, &rec_op(19, true)),
-            Some(st.clone())
-        );
-        assert_eq!(
-            record_change(Some(&st), 9, &rec_op(20, true))
-                .unwrap()
-                .status,
+            changed(Some(&st), 9, &rec_op(20, true)).unwrap().status,
             Status::Committed
         );
-        assert!(aborted(record_change(Some(&st), 9, &rec_op(20, false))));
-        assert_eq!(
-            record_change(Some(&p), 9, &rec_op(10, false)),
-            Some(p.clone())
-        );
-        let c = record_change(
+        assert!(aborted(changed(Some(&st), 9, &rec_op(20, false))));
+        assert_eq!(changed(Some(&p), 9, &rec_op(10, false)), Some(p.clone()));
+        let c = changed(
             Some(&st),
             9,
             &RecordOp::End {
@@ -2760,10 +2912,10 @@ mod tests {
             begin(1),
             RecordOp::Heartbeat { now: at(99) },
         ] {
-            assert_eq!(record_change(Some(&c), 9, &op), Some(c.clone()));
+            assert_eq!(changed(Some(&c), 9, &op), Some(c.clone()));
         }
         // Aborted before it began: a late begin finds it aborted.
-        let a = record_change(
+        let a = changed(
             None,
             9,
             &RecordOp::End {
@@ -2771,7 +2923,7 @@ mod tests {
             },
         );
         assert!(aborted(a.clone()));
-        assert!(aborted(record_change(a.as_ref(), 9, &begin(1))));
+        assert!(aborted(changed(a.as_ref(), 9, &begin(1))));
     }
 
     #[test]
@@ -2887,6 +3039,7 @@ mod tests {
             ts: at(1),
             rank: at(3),
             heartbeat: at(2),
+            writes: Vec::new(),
         };
         let rec = |op| TxnOp::Record {
             anchor: b"a".to_vec(),
@@ -2899,6 +3052,7 @@ mod tests {
                 threshold: at(7),
                 keys: vec![b"a".to_vec(), Vec::new(), b"k\x00".to_vec()],
                 most: 9,
+                records: vec![],
             },
             TxnOp::Write {
                 key: b"k".to_vec(),
@@ -3187,6 +3341,7 @@ mod tests {
                 threshold: gone,
                 keys: want.clone(),
                 most: 1,
+                records: vec![],
             };
             let out = apply(t, &mut floor, &mut limit, &mut over, &op).unwrap();
             assert_eq!(seen(t), before, "round {rounds}");
@@ -3234,6 +3389,7 @@ mod tests {
                 threshold: at(30),
                 keys: Vec::new(),
                 most: 1,
+                records: vec![],
             },
         );
         let read = |ts| TxnOp::Read {
@@ -3281,8 +3437,109 @@ mod tests {
                 threshold: at(5),
                 keys: Vec::new(),
                 most: 1,
+                records: vec![],
             },
         );
         assert_eq!(run(t, read(29)), TxnOut::Read(Read::Uncertain(at(30))));
+    }
+
+    /// Records go once past the threshold and named, and what they told
+    /// the threshold tells (gh #64).
+    #[test]
+    fn records_go_below_the_threshold_and_never_come_back() {
+        let db = db();
+        let mut t = db.begin(TxnOptions::default()).unwrap();
+        let t = t.as_mut();
+        let (mut gone, mut over) = (Hybrid::ZERO, 0);
+        let mut run = |t: &mut dyn KvTxn, op: TxnOp| {
+            apply(t, &mut Mark::default(), &mut gone, &mut over, &op).unwrap()
+        };
+        let rec = |txn, op| TxnOp::Record {
+            anchor: b"a".to_vec(),
+            txn,
+            op,
+        };
+        let stage = |ts, rank| RecordOp::Stage {
+            ts: at(ts),
+            rank: at(rank),
+            now: at(ts),
+            writes: vec![b"a".to_vec(), b"b".to_vec()],
+        };
+        let commit = |ts| RecordOp::Recover {
+            ts: at(ts),
+            commit: true,
+        };
+        let push = |pusher, since| RecordOp::Push {
+            pusher,
+            pusher_ts: Hybrid::ZERO,
+            now: at(1_000),
+            expiry: 0,
+            since: at(since),
+        };
+        let collect = |threshold, records: &[TxnId]| TxnOp::Collect {
+            start: b"a".to_vec(),
+            threshold: at(threshold),
+            keys: vec![],
+            most: 10,
+            records: records.iter().map(|&x| (b"a".to_vec(), x)).collect(),
+        };
+        let status = |o: TxnOut| match o {
+            TxnOut::Record(r) => r.map(|r| {
+                assert!(r.writes.is_empty(), "an answer without them");
+                (r.status.clone(), r.too_old())
+            }),
+            o => panic!("{o:?}"),
+        };
+        // Before a threshold: the form every release reads.
+        run(t, rec(1, stage(10, 10)));
+        run(t, rec(1, commit(10)));
+        assert_eq!(
+            record(t, b"a", 1).unwrap().unwrap().writes,
+            [] as [Vec<u8>; 0]
+        );
+        run(t, collect(5, &[]));
+        // From it on, a committed one keeps its writes.
+        run(t, rec(2, stage(20, 12)));
+        run(t, rec(2, commit(20)));
+        assert_eq!(record(t, b"a", 2).unwrap().unwrap().writes.len(), 2);
+        // Pushed with none there: aborted, no younger than its intent.
+        run(t, rec(3, push(9, 21)));
+        assert_eq!(record(t, b"a", 3).unwrap().unwrap().rank, at(21));
+        run(t, rec(4, stage(22, 13)));
+        run(t, rec(5, stage(40, 14)));
+        run(t, rec(5, commit(40)));
+        let found = |t: &dyn KvTxn, gone| {
+            let g = garbage(t, b"a", None, at(gone), 10, 100).unwrap();
+            g.records.iter().map(|r| r.1).collect::<Vec<_>>()
+        };
+        assert_eq!(found(t, 20), [2]);
+        // (1's writes are not known; 5 committed later.)
+        assert_eq!(found(t, 30), [2, 3, 4]);
+        // 4 still stages and 5 is not past it: named, they stay.
+        let out = run(t, collect(30, &[2, 3, 4, 5, 6]));
+        assert_eq!(out, TxnOut::Collected(2, false));
+        for (x, there) in [(1, true), (2, false), (3, false), (4, true), (5, true)] {
+            assert_eq!(record(t, b"a", x).unwrap().is_some(), there, "{x}");
+        }
+        // 3 was aborted: its stage, late, is refused, and leaves nothing.
+        assert_eq!(
+            status(run(t, rec(3, stage(50, 21)))),
+            Some((Status::Aborted, true))
+        );
+        assert!(record(t, b"a", 3).unwrap().is_none());
+        // Of 2, committed, its coordinator learns that nothing is known;
+        // who met an intent that is resolved by now, that it is nothing.
+        assert_eq!(status(run(t, rec(2, push(2, 12)))), None);
+        assert_eq!(
+            status(run(t, rec(2, push(9, 12)))),
+            Some((Status::Aborted, false))
+        );
+        assert_eq!(status(run(t, rec(2, commit(20)))), None);
+        assert!(record(t, b"a", 2).unwrap().is_none());
+        // One ranked later is as ever.
+        assert!(matches!(
+            status(run(t, rec(7, stage(50, 31)))),
+            Some((Status::Staging(_), false))
+        ));
     }
 }

@@ -131,7 +131,8 @@ pub enum Ended {
     Committed(Hybrid),
     /// Given up: nothing of it took effect.
     Failed(String),
-    /// Its commit's answer lost: it may have taken effect.
+    /// Its commit's answer lost, and its record collected before its
+    /// coordinator asked for it (gh #64): it may have taken effect.
     Unknown,
 }
 
@@ -146,6 +147,8 @@ pub struct Done {
     pub ret: Micros,
     #[allow(missing_docs)]
     pub ended: Ended,
+    /// Its last attempt's id.
+    pub txn: TxnId,
     /// What it did (a failed one's appends only).
     pub mops: Vec<Mop>,
     /// Attempts it took.
@@ -491,6 +494,30 @@ async fn run(txn: &mut Txn<&SimTransport>, plan: &[Plan]) -> Result<Vec<Mop>, Er
 }
 
 /// A client: transactions one after another, a pause between.
+/// Records on their way out (gh #64): those the leaders' looks found, for
+/// [`sweeper`] to settle, and those settled, for a leader to remove.
+#[derive(Debug, Default)]
+pub(super) struct Sweep {
+    pub(super) found: Vec<crate::txn::Old>,
+    pub(super) settled: Vec<(Vec<u8>, TxnId)>,
+    /// How the transactions of the records found ended (committed: when),
+    /// for the checks: none of them can be asked for once removed.
+    pub(super) ended: BTreeMap<TxnId, Option<Hybrid>>,
+}
+
+/// Settles the records found, as a node's collector does, for all nodes.
+async fn sweeper(t: SimTransport, sweep: Rc<RefCell<Sweep>>) {
+    loop {
+        let until = t.0.borrow().now + COLLECT_EVERY / 2;
+        t.ask(Want::Pause(until)).await;
+        let old = std::mem::take(&mut sweep.borrow_mut().found);
+        if !old.is_empty() {
+            let done = crate::txn::settle(&t, old).await;
+            sweep.borrow_mut().settled.extend(done);
+        }
+    }
+}
+
 async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micros) {
     let mut next = 0u64;
     loop {
@@ -545,6 +572,7 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
         let mut attempts = 0;
         let mut retried = Vec::new();
         let mut rest = None;
+        let mut txn_id = 0;
         let (ended, mops) = loop {
             attempts += 1;
             let begun = if past {
@@ -562,25 +590,26 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
                 Err(e) => break (Ended::Failed(e.to_string()), Vec::new()),
             };
             rank = Some(txn.rank());
+            txn_id = txn.id();
             let r = run(&mut txn, &plan).await;
-            let r = match r {
-                Ok(mops) => txn.commit().await.map(|c| (c, mops)),
-                Err(e) => Err(e),
+            let (r, mops) = match r {
+                Ok(mops) => (txn.commit().await, mops),
+                Err(e) => (Err(e), Vec::new()),
             };
             match r {
-                Ok((c, mops)) => {
+                Ok(c) => {
                     let ts = c.ts;
                     rest = Some(c);
                     break (Ended::Committed(ts), mops);
                 }
                 Err(Error::Retry(why)) if attempts < ATTEMPTS => retried.push(why),
-                Err(Error::Ambiguous) => break (Ended::Unknown, Vec::new()),
+                Err(Error::Ambiguous) => break (Ended::Unknown, mops),
                 Err(e) => break (Ended::Failed(e.to_string()), Vec::new()),
             }
         };
         let mops = match ended {
-            Ended::Committed(_) => mops,
-            _ => plan
+            Ended::Committed(_) | Ended::Unknown => mops,
+            Ended::Failed(_) => plan
                 .iter()
                 .filter_map(|p| match *p {
                     Plan::Append(k, x) => Some(Mop::Append(k, x)),
@@ -596,6 +625,7 @@ async fn client(t: SimTransport, shared: Rc<RefCell<Keys>>, keys: u64, gap: Micr
                 call,
                 ret,
                 ended,
+                txn: txn_id,
                 mops,
                 attempts,
                 retried,
@@ -694,7 +724,8 @@ impl Cluster {
             generation: vec![0; keys as usize + 1],
             appends: BTreeMap::new(),
         }));
-        for i in 0..clients {
+        // (One more for the collection: its records' settling.)
+        for i in 0..clients + u64::from(self.collecting) {
             let id = 1_000 + i;
             let port = Rc::new(RefCell::new(Port {
                 now: self.now,
@@ -709,12 +740,12 @@ impl Cluster {
                 die: self.txns.die,
                 past: matches!(self.source, Source::Hlc { .. }),
             }));
-            let task = Box::pin(client(
-                SimTransport(port.clone()),
-                shared.clone(),
-                keys,
-                gap,
-            ));
+            let t = SimTransport(port.clone());
+            let task: Pin<Box<dyn Future<Output = ()>>> = if i < clients {
+                Box::pin(client(t, shared.clone(), keys, gap))
+            } else {
+                Box::pin(sweeper(t, self.sweep.clone()))
+            };
             self.txns.clients.push(TxnClient {
                 id,
                 seqs: Vec::new(),
@@ -1171,9 +1202,31 @@ impl Cluster {
             .iter()
             .filter(|d| d.past && matches!(d.ended, Ended::Committed(_)))
             .count();
-        check(&self.txns.history, self.source).map(|s| {
+        // One whose coordinator was told nothing, its record collected
+        // (gh #64): how it ended the collection saw.  (Nowhere seen: it
+        // never committed — else what it wrote is found by the replay as
+        // nobody's.)
+        let ended = &self.sweep.borrow().ended;
+        let mut unknown = 0;
+        let history: Vec<Done> = self
+            .txns
+            .history
+            .iter()
+            .cloned()
+            .map(|mut d| {
+                if d.ended == Ended::Unknown && self.collecting {
+                    unknown += 1;
+                    d.ended = match ended.get(&d.txn) {
+                        Some(Some(ts)) => Ended::Committed(*ts),
+                        _ => Ended::Failed("its record collected".into()),
+                    };
+                }
+                d
+            })
+            .collect();
+        check(&history, self.source).map(|s| {
             format!(
-                "{s}; {past} in the past, {} of their reads by members not leading",
+                "{s}; {unknown} not told how they ended; {past} in the past, {} of their reads by members not leading",
                 self.stats.follower_reads
             )
         })

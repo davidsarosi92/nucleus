@@ -780,6 +780,28 @@ pub fn stored(t: &dyn KvTxn) -> Result<Vec<GroupId>> {
     Ok(ids)
 }
 
+/// Of committed transaction `txn`'s writes `keys`, those this store does
+/// not show to be resolved: a range of `here` that serves the key and is
+/// collected up to `ts`, the commit's, or later applied every intent of
+/// it — one that came after its threshold it refused — so one not there
+/// is resolved.  (Of another range nothing is known.)
+pub fn unresolved(
+    t: &dyn KvTxn,
+    here: &[Range],
+    keys: &[Vec<u8>],
+    txn: crate::mvcc::TxnId,
+    ts: Hybrid,
+) -> Result<Vec<Vec<u8>>> {
+    let mut open = Vec::new();
+    for k in keys {
+        let told = here.iter().any(|r| r.gone >= ts && r.serves(k));
+        if !told || crate::mvcc::intent(t, k)?.is_some_and(|i| i.txn == txn) {
+            open.push(k.clone());
+        }
+    }
+    Ok(open)
+}
+
 /// Whether range `id` was removed here for good.
 pub fn is_destroyed(t: &dyn KvTxn, id: GroupId) -> Result<bool> {
     Ok(t.get(&local(id, TOMBSTONE))?.is_some())
@@ -1513,6 +1535,7 @@ mod tests {
                 threshold: Hybrid::at(at),
                 keys: Vec::new(),
                 most: 1,
+                records: vec![],
             })
         };
         run(&db, &mut l, &cmd(9, 1, collect(0, 10)));

@@ -20,6 +20,14 @@
 //! after a start: at once, and when all that was written before it is old
 //! enough.
 //!
+//! **Transactions' records** (gh #64) go the same way, found by the same
+//! look: once a transaction is older than the history, its record is
+//! removed — a committed one's after the leader made sure none of its
+//! intents is left, which its own store shows for the ranges it has a
+//! member of, and the others' leaders are asked for
+//! ([`nucleus_raft::txn::settle`]).  A new record counts as a version
+//! written over does.
+//!
 //! **The node's store.**  Its keys are read at its newest snapshot alone —
 //! the cluster's timestamps are part of the keys — so what is deleted
 //! there is swept as on a single server ([`crate::Sweeper`]).
@@ -28,14 +36,17 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use nucleus_kv::{Database, Kv, TxnOptions};
+use nucleus_kv::{Database, Kv, KvTxn, TxnOptions};
 use nucleus_raft::host::Answer;
 use nucleus_raft::kv::Op;
 use nucleus_raft::multi::GroupId;
-use nucleus_raft::mvcc::{TxnOp, TxnOut, garbage};
+use nucleus_raft::mvcc::{Record, TxnId, TxnOp, TxnOut, garbage};
+use nucleus_raft::range;
 use nucleus_raft::time::Hybrid;
+use nucleus_raft::txn::{Old, block_on, settle};
 use nucleus_storage::compat;
 
+use crate::clusterkv::NodeTransport;
 use crate::kvnode::KvNode;
 use crate::{Stop, Sweeper, VACUUM_CHECK_EVERY, VACUUM_PAUSE_FACTOR};
 
@@ -126,7 +137,7 @@ pub(crate) fn run(node: &Weak<KvNode>, db: Database, history: Duration, stop: &S
 /// One look at the node's ranges: those it leads and that are due
 /// collected.
 fn collect(
-    node: &KvNode,
+    node: &Arc<KvNode>,
     db: &Database,
     history: Duration,
     stop: &Stop,
@@ -159,11 +170,40 @@ fn collect(
     }
 }
 
+/// Whether range `id`'s member here has no threshold yet.
+fn never_collected(t: &dyn KvTxn, id: GroupId) -> nucleus_kv::Result<bool> {
+    Ok(range::load(t, id)?.is_some_and(|s| s.range.gone == Hybrid::ZERO))
+}
+
+/// The records found, with the committed ones' writes not known here to be
+/// resolved.
+fn old(t: &dyn KvTxn, records: Vec<(Vec<u8>, TxnId, Record)>) -> nucleus_kv::Result<Vec<Old>> {
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut here = Vec::new();
+    for id in range::stored(t)? {
+        here.extend(range::load(t, id)?.map(|s| s.range));
+    }
+    records
+        .into_iter()
+        .map(|(anchor, txn, record)| {
+            let open = range::unresolved(t, &here, &record.writes, txn, record.ts)?;
+            Ok(Old {
+                anchor,
+                txn,
+                record,
+                open,
+            })
+        })
+        .collect()
+}
+
 /// Range `desc` collected up to `gone`: the keys left.  `None`: not
 /// through (the range moved, split, or the node stops): looked at again
 /// with the next turn.
 fn collect_range(
-    node: &KvNode,
+    node: &Arc<KvNode>,
     db: &Database,
     desc: &nucleus_raft::range::Descriptor,
     gone: Hybrid,
@@ -174,10 +214,13 @@ fn collect_range(
     loop {
         let began = Instant::now();
         // (A snapshot a piece: none is held for long.)
-        let found = db
-            .begin(TxnOptions::read_only())
-            .and_then(|t| garbage(t.as_ref(), &from, desc.end.as_deref(), gone, KEYS, ENTRIES));
-        let found = match found {
+        let found = db.begin(TxnOptions::read_only()).and_then(|t| {
+            let t = t.as_ref();
+            let mut f = garbage(t, &from, desc.end.as_deref(), gone, KEYS, ENTRIES)?;
+            let records = std::mem::take(&mut f.records);
+            Ok((f, old(t, records)?, never_collected(t, desc.id)?))
+        });
+        let (found, old, first) = match found {
             Ok(f) => f,
             Err(e) => {
                 nucleus_platform::log!("nucleus-server: collecting range {}: {e}", desc.id);
@@ -185,13 +228,29 @@ fn collect_range(
             }
         };
         kept += found.kept;
-        let mut left = !found.keys.is_empty();
+        let mut records = Vec::new();
+        if !old.is_empty() {
+            match NodeTransport::new(Arc::clone(node), false) {
+                Ok(t) => records = block_on(settle(&t, old)),
+                Err(e) => {
+                    nucleus_platform::log!("nucleus-server: collecting range {}: {e}", desc.id);
+                    return None;
+                }
+            }
+            if stop.stopped() {
+                return None;
+            }
+        }
+        // (A range never collected is told its threshold even with nothing
+        // to remove: from it on its records keep what their removal needs.)
+        let mut left = first || !found.keys.is_empty() || !records.is_empty();
         while left {
             let op = Op::Txn(TxnOp::Collect {
                 start: desc.start.clone(),
                 threshold: gone,
                 keys: found.keys.clone(),
                 most: MOST,
+                records: std::mem::take(&mut records),
             });
             let Answer::Done(Some(out)) = node.call_here(op) else {
                 return None;

@@ -34,6 +34,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
   release.  A cluster's level is counted apart from a database's, which
   stays 1.  5,000 updates of 50 rows: 5,465 versions stored on each of
   three nodes → 60.
+- Fixed: a cluster kept the record of every transaction that wrote to
+  several ranges for good (gh #64).  They go with the old versions, a
+  committed one's once none of its intents is left.  2,000 transfers
+  between two ranges: 2,005 records on each of three nodes → 0 to 487,
+  those left waiting for the range's next look.
+  A committed transaction's record written by an earlier release stays.
 - Releases: every Maven Central artifact (the Java driver, the Android
   library, the Hibernate dialect, the Spring Boot starter) is held until
   2027-01-21, when Maven Central's grace period for December's releases

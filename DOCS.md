@@ -3909,11 +3909,29 @@ a single server sweeps its tables (§5).
 - The command and the threshold are behind the gate `cluster-collect`,
   the cluster's level 2 (§6.3): nothing is collected until every node
   runs a release that knows them.
+- *Transactions' records* (gh #64; those of transactions that wrote to
+  several ranges) go with the same look and the same command, once the
+  transaction's rank and timestamp are at or below the threshold.  A
+  committed one's only when none of its intents is left, or a write would
+  be lost: its record keeps the keys it wrote (only the store's; an
+  answer never carries them), and the leader looks for an intent on each —
+  in its own store where a member of the key's range with that threshold
+  is there, else asking the range's leader — and resolves those it finds
+  (`nucleus_raft::txn::settle`).  One left staging by a coordinator that
+  died is recovered first.  With no record, the threshold answers: a
+  stage of a transaction ranked at or below it is refused, so one told
+  aborted never commits; whoever meets an intent of one takes it for
+  aborted; and its own coordinator, asking later than the history how it
+  ended, is told that its outcome is unknown (`40003`).  Records written
+  before a range's first threshold — by an earlier release — do not name
+  their keys, and those of committed transactions stay.
 - The simulator's leaders collect up to 0–150 ms behind the clock, far
-  closer than a server, under its faults, splits and merges; its
-  histories stay serializable (2,000 seeds).
+  closer than a server, under its faults, splits and merges, and
+  coordinators that die; its histories stay serializable (2,000 seeds).
 
 > **New in 0.4.8.** A cluster removes versions written over once they are older than `--node-history <seconds>` (4 hours unless given); before, it kept every one.
+
+> **New in 0.4.8.** Ended transactions' records are removed with them; before, a cluster kept every one.
 
 > **Changed in 0.4.8.** On a cluster, `AS OF SYSTEM TIME` further back than `--node-history` may fail with `72000`, and a transaction open for longer with `40001`; before, both went on, every version being kept.
 

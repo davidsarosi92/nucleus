@@ -70,6 +70,9 @@ const LOOK_AFTER: u64 = 16 * WAIT;
 
 /// Times a commit given up asks for its own record at least, its deadline
 /// past or not, before its outcome is left unknown ([`Error::Ambiguous`]).
+/// The keys [`settle`] asks about at once.
+const SETTLE_AT_ONCE: usize = 64;
+
 const GIVE_UP_TRIES: u32 = 5;
 /// How long a transaction may take, retries of its commands included
 /// (µs), by default.
@@ -1272,6 +1275,10 @@ impl<T: Transport> Txn<T> {
                     // there at its staged timestamp.
                     Status::Committed => return self.done(anchor, keys, r.ts).await,
                     Status::Aborted => {
+                        if r.too_old() {
+                            // Retried ever since: as a new one from now on.
+                            self.rank = self.ts;
+                        }
                         self.resolve_all(&keys, Outcome::Abort).await;
                         return Err(Error::Retry("aborted by an older transaction"));
                     }
@@ -1384,9 +1391,10 @@ impl<T: Transport> Txn<T> {
             op: RecordOp::Push {
                 pusher: self.id,
                 pusher_ts: Hybrid::ZERO,
-                now: self.t.now(),
+                // (Past its rank, whatever this clock says: aborted.)
+                now: self.t.now().max(Hybrid::at(self.rank.micros() + 1)),
                 expiry: 0,
-                since: Hybrid::ZERO,
+                since: self.rank,
             },
         };
         // Asked again while its range is unreachable (a leader being
@@ -1443,6 +1451,78 @@ impl<T: Transport> Txn<T> {
         self.calls += ops.len() as u64;
         let _ = self.t.call_all(ops).await;
     }
+}
+
+/// A record met by a look for what to collect ([`crate::mvcc::garbage`]).
+#[derive(Debug, Clone)]
+pub struct Old {
+    /// Where it is.
+    pub anchor: Vec<u8>,
+    #[allow(missing_docs)]
+    pub txn: TxnId,
+    #[allow(missing_docs)]
+    pub record: Record,
+    /// Of a committed one's writes, those not known to be resolved.
+    pub open: Vec<Vec<u8>>,
+}
+
+/// Which of the records `old`, all of transactions past the threshold
+/// they were found with, may be removed (gh #64): an aborted one, and a
+/// committed one none of whose intents is left — looked for, and resolved
+/// where one is.  One still staging, its coordinator gone, is recovered
+/// first: it goes with a later look.
+pub async fn settle<T: Transport>(t: &T, old: Vec<Old>) -> Vec<(Vec<u8>, TxnId)> {
+    let mut done = Vec::new();
+    for o in old {
+        match &o.record.status {
+            Status::Pending => {}
+            Status::Aborted => done.push((o.anchor, o.txn)),
+            Status::Staging(_) => {
+                let mut by = Txn::at(t, o.record.ts);
+                let _ = by.recover(&o.anchor, o.txn, &o.record, true).await;
+            }
+            Status::Committed => {
+                if resolved(t, &o).await {
+                    done.push((o.anchor, o.txn));
+                }
+            }
+        }
+    }
+    done
+}
+
+/// Committed transaction `o`'s intents resolved, each found or known gone.
+async fn resolved<T: Transport>(t: &T, o: &Old) -> bool {
+    for keys in o.open.chunks(SETTLE_AT_ONCE) {
+        let ops = keys
+            .iter()
+            .map(|key| TxnOp::Query {
+                key: key.clone(),
+                txn: o.txn,
+                ts: o.record.ts,
+                by: 0,
+                prevent: false,
+            })
+            .collect();
+        let mut left = Vec::new();
+        for (key, found) in keys.iter().zip(t.call_all(ops).await) {
+            match found {
+                Ok(TxnOut::Found(false)) => {}
+                Ok(TxnOut::Found(true)) => left.push(TxnOp::Resolve {
+                    key: key.clone(),
+                    txn: o.txn,
+                    outcome: Outcome::Commit(o.record.ts),
+                }),
+                _ => return false,
+            }
+        }
+        for r in t.call_all(left).await {
+            if !matches!(r, Ok(TxnOut::Resolved(_))) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// What a committed parallel commit leaves to do.

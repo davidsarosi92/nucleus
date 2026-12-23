@@ -578,6 +578,9 @@ pub struct Stats {
     pub txn_commands: u64,
     /// Collections of a range's old versions proposed (gh #61).
     pub collections: u64,
+    /// Records of ended transactions settled and proposed for removal
+    /// (gh #64).
+    pub records: u64,
     /// Nodes stopped for a clock off (§M21 T5).
     pub clock_stops: u64,
     /// Nodes stopped as too old for the cluster's level (§M29 U5).
@@ -696,6 +699,7 @@ pub struct Cluster {
     /// Its leaders collect their ranges' old versions (gh #61).
     pub collecting: bool,
     collected_at: BTreeMap<NodeId, Micros>,
+    sweep: std::rc::Rc<std::cell::RefCell<txn::Sweep>>,
     next_command: u64,
     /// The terms some node led, by group, and when first seen leading.
     led: BTreeMap<(GroupId, Term), Micros>,
@@ -872,6 +876,7 @@ impl Cluster {
             closing: false,
             collecting: false,
             collected_at: BTreeMap::new(),
+            sweep: std::rc::Rc::default(),
             next_command: 0,
             led: BTreeMap::new(),
             trace: std::env::var_os("NUCLEUS_SIM_TRACE").is_some(),
@@ -1445,9 +1450,44 @@ impl Cluster {
                 .read(|t| crate::mvcc::garbage(t, &d.start, d.end.as_deref(), at, 4, 64));
             // (A store's fault: met by the node's own next write.)
             let Ok(found) = found else { continue };
-            if found.keys.is_empty() {
+            // Records: settled ones removed, those found given to be, with
+            // what this member's store shows of their writes.
+            let mut sweep = self.sweep.borrow_mut();
+            let records: Vec<_> = sweep.settled.extract_if(.., |r| d.contains(&r.0)).collect();
+            if sweep.found.len() < 16 {
+                let here: Vec<crate::range::Range> = n
+                    .node
+                    .apps
+                    .values()
+                    .filter(|a| a.ready)
+                    .map(|a| a.range().clone())
+                    .collect();
+                for (anchor, txn, record) in found.records {
+                    match record.status {
+                        crate::mvcc::Status::Committed => {
+                            sweep.ended.insert(txn, Some(record.ts));
+                        }
+                        crate::mvcc::Status::Aborted => {
+                            sweep.ended.insert(txn, None);
+                        }
+                        _ => {}
+                    }
+                    let open = n.node.db.read(|t| {
+                        crate::range::unresolved(t, &here, &record.writes, txn, record.ts)
+                    });
+                    let Ok(open) = open else { continue };
+                    sweep.found.push(crate::txn::Old {
+                        anchor,
+                        txn,
+                        record,
+                        open,
+                    });
+                }
+            }
+            if found.keys.is_empty() && records.is_empty() {
                 continue;
             }
+            self.stats.records += records.len() as u64;
             let (seq, _) = self.closers.entry(id).or_insert((0, 0));
             *seq += 1;
             let cmd = Command {
@@ -1458,6 +1498,7 @@ impl Cluster {
                     threshold: at,
                     keys: found.keys,
                     most: 3,
+                    records,
                 }),
             };
             if n.node

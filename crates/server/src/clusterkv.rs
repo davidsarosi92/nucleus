@@ -134,6 +134,17 @@ impl std::fmt::Debug for NodeTransport {
 }
 
 impl NodeTransport {
+    /// Through `node`; its reads of the nearest member first, if `near`.
+    pub(crate) fn new(node: Arc<KvNode>, near: bool) -> std::io::Result<Self> {
+        Ok(Self {
+            node,
+            platform: RealPlatform::new()?,
+            finishing: Mutex::default(),
+            finished: std::sync::Condvar::new(),
+            near,
+        })
+    }
+
     fn run(&self, op: &TxnOp) -> std::result::Result<TxnOut, Fault> {
         self.ask(op, &WireOp::Txn { op: op.to_bytes() })
     }
@@ -399,18 +410,9 @@ impl Watch {
 impl ClusterKv {
     /// Over `node`'s cluster.
     pub fn new(node: Arc<KvNode>) -> std::io::Result<Self> {
-        let transport = |node, near| {
-            Ok::<_, std::io::Error>(Arc::new(NodeTransport {
-                node,
-                platform: RealPlatform::new()?,
-                finishing: Mutex::default(),
-                finished: std::sync::Condvar::new(),
-                near,
-            }))
-        };
         Ok(Self {
-            t: transport(Arc::clone(&node), false)?,
-            near: transport(node, true)?,
+            t: Arc::new(NodeTransport::new(Arc::clone(&node), false)?),
+            near: Arc::new(NodeTransport::new(node, true)?),
             watch: Arc::default(),
         })
     }

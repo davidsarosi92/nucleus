@@ -25069,3 +25069,23 @@ fails part-way left recoverable.
   server adds the statement: the one that runs, if it began before the
   request's connection came.  What stays is a request that reaches the
   server after the next statement began; `DOCS.md` says so.
+- **2026-12-23** — **gh #64: ended transactions' records removed.**
+  *Known*: CockroachDB's GC of transaction records and its timestamp
+  cache standing in for them (from its documentation and its "Parallel
+  Commits" article): with no record, a floor answers.  Taken: the floor —
+  gh #61's threshold, replicated already.  Not taken: a record removed as
+  its coordinator finishes, one more command for each transaction on its
+  way; the look that finds old versions reads past them anyway.
+  Removing a committed record with an intent left loses a write, so its
+  record keeps its keys, and most are seen resolved in the leader's own
+  store, without a call.
+  Two answers needed care: a coordinator asking of its own transaction is
+  never told "aborted" for want of a record (it may have committed), and
+  a retry refused for its rank takes a new one, or it would be refused
+  for ever.
+  *Checked*: 2,000 simulator seeds, 61,533 transactions committed and
+  16,087 records removed; 31 coordinators were told nothing, and the
+  check takes from the collection how those ended.  Seven faults put in
+  on purpose: three caught by the simulator (5, 10 and 10 of 600 seeds),
+  five by the unit test, none by neither.
+
