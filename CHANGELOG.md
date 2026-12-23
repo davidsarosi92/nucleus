@@ -73,6 +73,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   typed — returned an unknown type, which clients read as text, and
   `abs('-2.5')` was `42883`; they are now a double's, as PostgreSQL
   resolves them (`round(x, n)` and `trunc(x, n)` a numeric's).
+- Tests: an idle TLS connection is not taken for one its server ended
+  (`Client::hung_up`, the pools' check; `modules/tls/tests/tls.rs`), and
+  the Python pool over TLS lends the same connection again.
 - Fuzzing: the targets that take SQL (`sql_parse`, `ncp`, `pg_wire`) run
   each input on a session's stack (four times over, for the sanitizer),
   as nucleus runs a statement: on the fuzzer's own 8 MB thread the

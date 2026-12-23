@@ -324,3 +324,24 @@ fn members_reach_each_other_over_tls() {
     f.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A TLS connection idle after its queries is not taken for one its server
+/// ended (`Client::hung_up`, what a pool asks before it lends one): what
+/// TLS sends after the handshake (TLS 1.3's session tickets) is read with
+/// the login, nothing left on the socket.  (One its server ended:
+/// `crates/client/tests/pool.rs`, through a proxy.)
+#[test]
+fn an_idle_tls_connection_is_not_taken_for_ended() {
+    let (ca, chain, key) = certificates();
+    let addr = start(Some(
+        ServerTls::from_pem(chain.as_bytes(), key.as_bytes()).unwrap(),
+    ));
+    let tls = ClientTls::with_ca_pem(ca.as_bytes()).unwrap();
+    let mut c = connect(addr, "localhost", Some(tls.clone())).unwrap();
+    assert!(!c.hung_up(), "right after the login");
+    c.rows("SELECT 1", &[]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!c.hung_up(), "idle after a query");
+    c.rows("SELECT 2", &[]).unwrap();
+    assert!(!c.hung_up(), "idle after another");
+}
