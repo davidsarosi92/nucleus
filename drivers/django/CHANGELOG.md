@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed: the cache's writes (`set`, `set_many`, `add`, `touch`,
+  `delete`, `delete_many`, `clear`) failed `40001` now and then when
+  others wrote the same keys at once; each is tried again on a conflict,
+  as `incr` was, when it is a transaction of its own.
+
 ## 0.2.0 — 2026-12-22 (preview)
 
 - A cache: `django_nucleus.cache.NucleusCache` (`CACHES`), a table whose

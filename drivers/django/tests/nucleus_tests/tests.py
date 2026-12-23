@@ -133,6 +133,32 @@ class CacheTests(TransactionTestCase):
         self.assertEqual(errors, [])
         self.assertEqual(self.cache.get("count"), 100)
 
+    def test_writes_of_the_same_keys_at_once_do_not_fail(self):
+        """Writers of the same keys at once — set_many, delete_many, set,
+        delete — conflict and are tried again, none failing (16 threads
+        failed once in a while before)."""
+        errors = []
+
+        def write(k):
+            try:
+                c = caches["default"]
+                for i in range(10):
+                    c.set_many({f"w{j}": k for j in range(10)})
+                    c.delete_many([f"w{j}" for j in range(0, 10, 2)])
+                    c.set("w0", i)
+                    c.delete("w1")
+            except Exception as e:  # pragma: no cover - reported below
+                errors.append(e)
+            finally:
+                connections.close_all()
+
+        threads = [threading.Thread(target=write, args=(k,)) for k in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(120)
+        self.assertEqual(errors, [])
+
     def test_writes_are_the_transactions(self):
         c = self.cache
         c.set("kept", 1)

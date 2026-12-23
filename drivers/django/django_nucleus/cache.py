@@ -36,7 +36,7 @@ from django.db import connections, transaction
 # Every read sees only live entries: the row expiry deletes the others,
 # within a minute.
 _LIVE = "(expires IS NULL OR expires > now())"
-# A conflict (40001) on incr is tried again this many times, after a
+# A conflict (40001) on a write is tried again this many times, after a
 # random wait growing with each (writers of one key part).
 _RETRIES = 50
 
@@ -96,6 +96,27 @@ class NucleusCache(BaseCache):
             c.execute(sql, params)
             return c.fetchall() if c.description else []
 
+    def _retried(self, work):
+        """``work()``, tried again on a conflict (``40001``) when it is a
+        transaction of its own — not inside the caller's, whose whole
+        transaction must be tried again — after a random wait growing with
+        each: writers of one key part, as PostgreSQL's would wait on the
+        row's lock (16 threads setting and deleting the same keys failed
+        once in a while before)."""
+        own = not self._connection.in_atomic_block
+        for attempt in range(_RETRIES):
+            try:
+                return work()
+            except Exception as e:
+                if not own or sqlstate(e) != "40001" or attempt == _RETRIES - 1:
+                    raise
+                time.sleep(random.uniform(0, 0.001 * min(2 ** attempt, 64)))
+
+    def _write(self, sql, params=()):
+        """A statement that writes, tried again on a conflict
+        (``_retried``)."""
+        return self._retried(lambda: self._execute(sql, params))
+
     def _expires(self, timeout):
         """The SQL for when an entry set now with ``timeout`` expires, and
         its parameters: ``None`` never; 0 or less already."""
@@ -136,10 +157,10 @@ class NucleusCache(BaseCache):
     def set(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
         key = self.make_and_validate_key(key, version=version)
         if self._gone(timeout):
-            self._execute(f"DELETE FROM {self._t} WHERE key = %s", [key])
+            self._write(f"DELETE FROM {self._t} WHERE key = %s", [key])
             return
         expires, p = self._expires(timeout)
-        self._execute(
+        self._write(
             f"INSERT INTO {self._t} (key, value, expires) VALUES (%s, %s, {expires}) "
             "ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires",
             [key, self._dumps(value), *p])
@@ -151,13 +172,19 @@ class NucleusCache(BaseCache):
             self.delete_many(list(data), version=version)
             return []
         expires, p = self._expires(timeout)
-        with transaction.atomic(using=self.database):
-            with self._connection.cursor() as c:
-                c.executemany(
-                    f"INSERT INTO {self._t} (key, value, expires) VALUES (%s, %s, {expires}) "
-                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires",
-                    [[self.make_and_validate_key(k, version=version), self._dumps(v), *p]
-                     for k, v in data.items()])
+        rows = [[self.make_and_validate_key(k, version=version), self._dumps(v), *p]
+                for k, v in data.items()]
+
+        def put():
+            with transaction.atomic(using=self.database):
+                with self._connection.cursor() as c:
+                    c.executemany(
+                        f"INSERT INTO {self._t} (key, value, expires) VALUES (%s, %s, {expires}) "
+                        "ON CONFLICT (key) DO UPDATE SET value = excluded.value, "
+                        "expires = excluded.expires",
+                        rows)
+
+        self._retried(put)
         return []
 
     def add(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
@@ -167,7 +194,7 @@ class NucleusCache(BaseCache):
             # Added and expired at once: true if no live entry was there.
             return not self._execute(f"SELECT 1 FROM {self._t} WHERE key = %s AND {_LIVE}", [key])
         # An entry past its time, not yet deleted, is replaced.
-        return bool(self._execute(
+        return bool(self._write(
             f"INSERT INTO {self._t} AS c (key, value, expires) VALUES (%s, %s, {expires}) "
             "ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires "
             "WHERE c.expires IS NOT NULL AND c.expires <= now() RETURNING key",
@@ -176,22 +203,22 @@ class NucleusCache(BaseCache):
     def touch(self, key, timeout=DEFAULT_TIMEOUT, version=None):
         key = self.make_and_validate_key(key, version=version)
         if self._gone(timeout):
-            return bool(self._execute(
+            return bool(self._write(
                 f"DELETE FROM {self._t} WHERE key = %s AND {_LIVE} RETURNING key", [key]))
         expires, p = self._expires(timeout)
-        return bool(self._execute(
+        return bool(self._write(
             f"UPDATE {self._t} SET expires = {expires} WHERE key = %s AND {_LIVE} RETURNING key",
             [*p, key]))
 
     def delete(self, key, version=None):
         key = self.make_and_validate_key(key, version=version)
-        return bool(self._execute(
+        return bool(self._write(
             f"DELETE FROM {self._t} WHERE key = %s AND {_LIVE} RETURNING key", [key]))
 
     def delete_many(self, keys, version=None):
         made = [self.make_and_validate_key(k, version=version) for k in keys]
         if made:
-            self._execute(f"DELETE FROM {self._t} WHERE key IN ({_marks(made)})", made)
+            self._write(f"DELETE FROM {self._t} WHERE key IN ({_marks(made)})", made)
 
     def has_key(self, key, version=None):
         key = self.make_and_validate_key(key, version=version)
@@ -203,23 +230,19 @@ class NucleusCache(BaseCache):
         on a conflict when it is a transaction of its own.  ``ValueError``
         when there is no live entry, as Django's backends say."""
         made = self.make_and_validate_key(key, version=version)
-        conn = self._connection
-        own = not conn.in_atomic_block
-        for attempt in range(_RETRIES):
-            try:
-                with transaction.atomic(using=self.database):
-                    rows = self._execute(
-                        f"SELECT value FROM {self._t} WHERE key = %s AND {_LIVE}", [made])
-                    if not rows:
-                        raise ValueError(f"Key '{key}' not found")
-                    value = self._loads(rows[0][0]) + delta
-                    self._execute(f"UPDATE {self._t} SET value = %s WHERE key = %s",
-                                  [self._dumps(value), made])
-                return value
-            except Exception as e:
-                if not own or sqlstate(e) != "40001" or attempt == _RETRIES - 1:
-                    raise
-                time.sleep(random.uniform(0, 0.001 * min(2 ** attempt, 64)))
+
+        def add():
+            with transaction.atomic(using=self.database):
+                rows = self._execute(
+                    f"SELECT value FROM {self._t} WHERE key = %s AND {_LIVE}", [made])
+                if not rows:
+                    raise ValueError(f"Key '{key}' not found")
+                value = self._loads(rows[0][0]) + delta
+                self._execute(f"UPDATE {self._t} SET value = %s WHERE key = %s",
+                              [self._dumps(value), made])
+            return value
+
+        return self._retried(add)
 
     def clear(self):
-        self._execute(f"DELETE FROM {self._t}")
+        self._write(f"DELETE FROM {self._t}")

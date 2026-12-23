@@ -62,6 +62,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
   and DDL on its own is tried 40 times (a data statement 10): 20
   sessions × 20 declarations, 0 failed (134 before); 20 sessions making
   tables of their own, 1 of 400 (135) — gh #62 has the rest.
+- Fixed (Django 0.2.1): the cache's writes failed `40001` now and then
+  when others wrote the same keys at once (16 threads, `set_many` and
+  `delete_many` of overlapping keys: 10 failures in a run); each is tried
+  again on a conflict when it is a transaction of its own, as `incr` was.
+  `incr`, `add` and `get_or_set` held under 16 threads (1 600 of 1 600;
+  one winner per key).
 - Fuzzing: the targets that take SQL (`sql_parse`, `ncp`, `pg_wire`) run
   each input on a session's stack (four times over, for the sanitizer),
   as nucleus runs a statement: on the fuzzer's own 8 MB thread the

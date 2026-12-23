@@ -24922,6 +24922,18 @@ fails part-way left recoverable.
   after commit, or ids reserved apart as identities are.  Test:
   `ddl_race.rs` (16 sessions declaring, 8 making their own; ~86 failed
   on the old code, 0 now in eight runs).
+- **2026-12-23** — **Bug hunt 9: Django's cache under 16 threads.**
+  `scratchpad/fz/djcache.py`: `incr` 1 600 of 1 600, `add` one winner of
+  16 for each of 20 keys, `get_or_set` one value per key — but
+  `set_many` / `delete_many` of overlapping keys failed `40001` (10 in a
+  run): `set_many` is a transaction block, whose conflict is the
+  caller's, and an autocommit statement's ten tries ran out; Django's
+  cache on PostgreSQL would wait on the row's lock.  The backend's
+  writes now go through `_retried` (50 tries, a growing random wait;
+  only when a transaction of its own — inside the caller's `atomic()`
+  the conflict is theirs), as `incr`'s were.  Test: 8 threads writing
+  the same keys (`nucleus_tests`; fails three runs of three on the old
+  code).
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.
