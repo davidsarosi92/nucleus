@@ -158,6 +158,7 @@ func microsOf(_ d: Date) -> Int64 {
 func format(_ v: UnsafePointer<nc_value>) -> String {
     var buf = [CChar](repeating: 0, count: 256)
     let n = nc_format(v, &buf, buf.count)
+    precondition(n >= 0, "out of memory")
     if n >= buf.count {
         buf = [CChar](repeating: 0, count: n + 1)
         _ = nc_format(v, &buf, buf.count)

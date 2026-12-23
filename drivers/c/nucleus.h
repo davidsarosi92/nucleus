@@ -527,8 +527,9 @@ int nc_numeric(const char *text, nc_value *out);
 int32_t nc_days_from_ymd(int year, int month, int day);
 void nc_ymd_from_days(int32_t days, int *year, int *month, int *day);
 
-/* Writes v as text (as ncsql prints it) into buf, like snprintf: returns
- * the length the full text needs. */
+/* Writes v as text (as ncsql prints it; a timestamptz in UTC) into buf,
+ * like snprintf: returns the length the full text needs ((size_t)-1: an
+ * array, out of memory). */
 size_t nc_format(const nc_value *v, char *buf, size_t size);
 
 #ifdef __cplusplus

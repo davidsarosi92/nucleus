@@ -6,6 +6,9 @@
   statement, and that one alone, cancelled from another thread while it
   runs (protocol version 17); `nc_cancel_io` over a transport of the
   caller's, for a connection of `nc_connect_io`'s.
+- Fixed: `nc_format` wrote an array's elements without quotes, so
+  `{"a,b",c}` came out as three; and intervals, floats and years BC in
+  forms of its own (gh #65).  It is the server's text now.
 
 ## 0.1.1 — 2026-12-22 (preview)
 

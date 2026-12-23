@@ -2872,28 +2872,144 @@ void nc_ymd_from_days(int32_t days, int *year, int *month, int *day) {
     *day = (int)d;
 }
 
-static size_t fmt_time(char *out, size_t size, int64_t us_of_day) {
-    int64_t h = us_of_day / 3600000000LL, mi = us_of_day / 60000000LL % 60;
-    int64_t s = us_of_day / 1000000 % 60, f = us_of_day % 1000000;
-    if (f == 0) return (size_t)snprintf(out, size, "%02lld:%02lld:%02lld", (long long)h, (long long)mi, (long long)s);
-    {
-        char frac[8];
-        int n;
-        snprintf(frac, sizeof frac, "%06lld", (long long)f);
-        for (n = 5; n > 0 && frac[n] == '0'; n--) frac[n] = 0;
-        return (size_t)snprintf(out, size, "%02lld:%02lld:%02lld.%s", (long long)h, (long long)mi, (long long)s, frac);
-    }
+static size_t fmt_time(char *out, size_t size, uint64_t us) {
+    unsigned long long h = us / 3600000000ULL, mi = us / 60000000 % 60, s = us / 1000000 % 60, f = us % 1000000;
+    char frac[8];
+    int n;
+    if (f == 0) return (size_t)snprintf(out, size, "%02llu:%02llu:%02llu", h, mi, s);
+    snprintf(frac, sizeof frac, "%06llu", f);
+    for (n = 5; n > 0 && frac[n] == '0'; n--) frac[n] = 0;
+    return (size_t)snprintf(out, size, "%02llu:%02llu:%02llu.%s", h, mi, s, frac);
 }
 
-/* A float in the shortest digits that read back to it. */
-static size_t fmt_real4(char *out, size_t size, float f) {
-    char tmp[32];
-    int p;
-    for (p = 1; p < 9; p++) {
-        snprintf(tmp, sizeof tmp, "%.*g", p, (double)f);
-        if (strtof(tmp, NULL) == f) break;
+/* The shortest digits (a point after the first) that read back to f, finite
+ * and not 0, and the first one's power of ten. */
+static int shortest(double f, int real, char digits[24]) {
+    char tmp[40];
+    int p, i, len = 0, most = real ? 9 : 17;
+    for (p = 0; p < most; p++) {
+        snprintf(tmp, sizeof tmp, "%.*e", p, f < 0 ? -f : f);
+        if (real ? strtof(tmp, NULL) == (float)(f < 0 ? -f : f) : strtod(tmp, NULL) == (f < 0 ? -f : f)) break;
     }
-    return (size_t)snprintf(out, size, "%.*g", p, (double)f);
+    /* (Whatever the locale's decimal point is, it is not a digit.) */
+    for (i = 0; tmp[i] != 'e'; i++)
+        if (tmp[i] >= '0' && tmp[i] <= '9') digits[len++] = tmp[i];
+    while (len > 1 && digits[len - 1] == '0') len--;
+    digits[len] = 0;
+    return atoi(tmp + i + 1);
+}
+
+/* Those digits written out. */
+static size_t fmt_plain(char *out, size_t size, int neg, const char *digits, int exp) {
+    static const char zeros[] = "0000000000000000000000000000000000000000000000"; /* (a real's 45 at most) */
+    const char *sign = neg ? "-" : "";
+    int len = (int)strlen(digits);
+    if (exp < 0) return (size_t)snprintf(out, size, "%s0.%.*s%s", sign, -exp - 1, zeros, digits);
+    if (len <= exp + 1) return (size_t)snprintf(out, size, "%s%s%.*s", sign, digits, exp + 1 - len, zeros);
+    return (size_t)snprintf(out, size, "%s%.*s.%s", sign, exp + 1, digits, digits + exp + 1);
+}
+
+static size_t fmt_not_finite(char *out, size_t size, double f) {
+    return (size_t)snprintf(out, size, "%s", f != f ? "NaN" : f < 0 ? "-Infinity" : "Infinity");
+}
+
+static size_t fmt_zero(char *out, size_t size, double f) {
+    return (size_t)snprintf(out, size, "%s", 1 / f < 0 ? "-0" : "0");
+}
+
+/* A float as nucleus prints it: its shortest digits, written out if the
+ * first one's power of ten is in -4 .. limit, else with an exponent (a
+ * real: limit 6; a double: 15). */
+static size_t fmt_float(char *out, size_t size, double f, int real) {
+    char digits[24];
+    int exp;
+    if (f - f != 0) return fmt_not_finite(out, size, f);
+    if (f == 0) return fmt_zero(out, size, f);
+    exp = shortest(f, real, digits);
+    if (exp >= -4 && exp < (real ? 6 : 15)) return fmt_plain(out, size, f < 0, digits, exp);
+    return (size_t)snprintf(out, size, "%s%c%s%se%c%02d", f < 0 ? "-" : "", digits[0], digits[1] ? "." : "", digits + 1,
+                            exp < 0 ? '-' : '+', exp < 0 ? -exp : exp);
+}
+
+/* A vector's component as nucleus prints it: the shorter of the two forms. */
+static size_t fmt_component(char *out, size_t size, float f) {
+    char digits[24], sci[40], plain[80];
+    int exp;
+    if (f - f != 0) return fmt_not_finite(out, size, f);
+    if (f == 0) return fmt_zero(out, size, f);
+    exp = shortest(f, 1, digits);
+    snprintf(sci, sizeof sci, "%s%c%s%se%d", f < 0 ? "-" : "", digits[0], digits[1] ? "." : "", digits + 1, exp);
+    fmt_plain(plain, sizeof plain, f < 0, digits, exp);
+    return (size_t)snprintf(out, size, "%s", strlen(sci) < strlen(plain) ? sci : plain);
+}
+
+/* An interval as nucleus prints it: "1 year -2 mons +3 days 04:05:06", a
+ * part after a negative one with its sign. */
+static size_t fmt_interval(char *out, size_t size, int32_t months, int32_t days, int64_t micros) {
+    static const char *const units[3] = {"year", "mon", "day"};
+    int32_t parts[3];
+    char tmp[128], time[40];
+    int n = 0, i, negative = 0;
+    uint64_t t = micros < 0 ? 0 - (uint64_t)micros : (uint64_t)micros;
+    parts[0] = months / 12;
+    parts[1] = months % 12;
+    parts[2] = days;
+    tmp[0] = 0;
+    for (i = 0; i < 3; i++) {
+        if (!parts[i]) continue;
+        n += snprintf(tmp + n, sizeof tmp - (size_t)n, "%s%s%ld %s%s", n ? " " : "", negative && parts[i] > 0 ? "+" : "",
+                      (long)parts[i], units[i], parts[i] == 1 ? "" : "s");
+        negative = parts[i] < 0;
+    }
+    if (n && !micros) return (size_t)snprintf(out, size, "%s", tmp);
+    fmt_time(time, sizeof time, t);
+    return (size_t)snprintf(out, size, "%s%s%s%s", tmp, n ? " " : "", micros < 0 ? "-" : negative ? "+" : "", time);
+}
+
+/* Whether an array's element, its text s, is quoted: it would not read back
+ * as it is — empty, NULL, or with a comma, brace, quote, backslash or a
+ * space (Unicode's others in UTF-8 too: a reader trims them). */
+static int element_quoted(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    if (!*p) return 1;
+    if ((p[0] | 32) == 'n' && (p[1] | 32) == 'u' && (p[2] | 32) == 'l' && (p[3] | 32) == 'l' && !p[4]) return 1;
+    for (; *p; p++) {
+        if (*p == ' ' || (*p >= 9 && *p <= 13) || strchr(",{}\"\\", *p)) return 1;
+        if (*p == 0xc2 && (p[1] == 0x85 || p[1] == 0xa0)) return 1;
+        if (*p == 0xe1 && p[1] == 0x9a && p[2] == 0x80) return 1;
+        if (*p == 0xe2 && p[1] == 0x80 && ((p[2] >= 0x80 && p[2] <= 0x8a) || p[2] == 0xa8 || p[2] == 0xa9 || p[2] == 0xaf))
+            return 1;
+        if (*p == 0xe2 && p[1] == 0x81 && p[2] == 0x9f) return 1;
+        if (*p == 0xe3 && p[1] == 0x80 && p[2] == 0x80) return 1;
+    }
+    return 0;
+}
+
+static size_t put_char(char *buf, size_t size, size_t n, char c) {
+    if (n + 1 < size) buf[n] = c, buf[n + 1] = 0;
+    return n + 1;
+}
+
+/* An array's element at n of buf: the length after it; (size_t)-1 out of
+ * memory. */
+static size_t fmt_element(char *buf, size_t size, size_t n, const nc_value *e) {
+    size_t len = nc_format(e, NULL, 0), i;
+    char *text;
+    int quoted;
+    if (len == (size_t)-1 || !(text = malloc(len + 1))) return (size_t)-1;
+    if (nc_format(e, text, len + 1) == (size_t)-1) {
+        free(text);
+        return (size_t)-1;
+    }
+    quoted = element_quoted(text);
+    if (quoted) n = put_char(buf, size, n, '"');
+    for (i = 0; text[i]; i++) {
+        if (quoted && (text[i] == '"' || text[i] == '\\')) n = put_char(buf, size, n, '\\');
+        n = put_char(buf, size, n, text[i]);
+    }
+    if (quoted) n = put_char(buf, size, n, '"');
+    free(text);
+    return n;
 }
 
 size_t nc_format(const nc_value *v, char *buf, size_t size) {
@@ -2908,13 +3024,13 @@ size_t nc_format(const nc_value *v, char *buf, size_t size) {
     case NC_INT: return (size_t)snprintf(buf, size, "%lld", (long long)v->as.integer);
     case NC_SMALLINT:
     case NC_INTEGER: return (size_t)snprintf(buf, size, "%lld", (long long)v->as.integer);
-    case NC_FLOAT: return (size_t)snprintf(buf, size, "%.17g", v->as.real);
-    case NC_REAL: return fmt_real4(buf, size, v->as.real4);
+    case NC_FLOAT: return fmt_float(buf, size, v->as.real, 0);
+    case NC_REAL: return fmt_float(buf, size, v->as.real4, 1);
     case NC_VECTOR:
         n = (size_t)snprintf(buf, size, "[");
         for (i = 0; i < v->as.vector.len; i++) {
             if (i) n += (size_t)snprintf(n < size ? buf + n : NULL, n < size ? size - n : 0, ",");
-            n += fmt_real4(n < size ? buf + n : NULL, n < size ? size - n : 0, v->as.vector.ptr[i]);
+            n += fmt_component(n < size ? buf + n : NULL, n < size ? size - n : 0, v->as.vector.ptr[i]);
         }
         return n + (size_t)snprintf(n < size ? buf + n : NULL, n < size ? size - n : 0, "]");
     case NC_SPARSEVEC:
@@ -2923,7 +3039,7 @@ size_t nc_format(const nc_value *v, char *buf, size_t size) {
             if (i) n += (size_t)snprintf(n < size ? buf + n : NULL, n < size ? size - n : 0, ",");
             n += (size_t)snprintf(n < size ? buf + n : NULL, n < size ? size - n : 0, "%llu:",
                                   (unsigned long long)v->as.sparse.indices[i] + 1);
-            n += fmt_real4(n < size ? buf + n : NULL, n < size ? size - n : 0, v->as.sparse.values[i]);
+            n += fmt_component(n < size ? buf + n : NULL, n < size ? size - n : 0, v->as.sparse.values[i]);
         }
         return n + (size_t)snprintf(n < size ? buf + n : NULL, n < size ? size - n : 0, "}/%lu",
                                     (unsigned long)v->as.sparse.dims);
@@ -2932,7 +3048,7 @@ size_t nc_format(const nc_value *v, char *buf, size_t size) {
         for (i = 0; i < v->as.bytes.len; i++)
             n += (size_t)snprintf(n < size ? buf + n : NULL, n < size ? size - n : 0, "%02x", v->as.bytes.ptr[i]);
         return n;
-    case NC_TIME: return fmt_time(buf, size, v->as.time);
+    case NC_TIME: return fmt_time(buf, size, (uint64_t)v->as.time);
     case NC_INET:
     case NC_CIDR: {
         const uint8_t *a = v->as.net.addr;
@@ -3000,7 +3116,7 @@ size_t nc_format(const nc_value *v, char *buf, size_t size) {
     case NC_DATE: {
         int y, m, d;
         nc_ymd_from_days(v->as.date, &y, &m, &d);
-        return (size_t)snprintf(buf, size, "%04d-%02d-%02d", y, m, d);
+        return (size_t)snprintf(buf, size, "%04d-%02d-%02d%s", y > 0 ? y : 1 - y, m, d, y > 0 ? "" : " BC");
     }
     case NC_TIMESTAMP:
     case NC_TIMESTAMPTZ: {
@@ -3012,16 +3128,12 @@ size_t nc_format(const nc_value *v, char *buf, size_t size) {
             days--;
         }
         nc_ymd_from_days((int32_t)days, &y, &m, &d);
-        fmt_time(tmp, sizeof tmp, rem);
-        return (size_t)snprintf(buf, size, "%04d-%02d-%02d %s%s", y, m, d, tmp,
-                                v->type == NC_TIMESTAMPTZ ? "+00" : "");
+        fmt_time(tmp, sizeof tmp, (uint64_t)rem);
+        return (size_t)snprintf(buf, size, "%04d-%02d-%02d %s%s%s", y > 0 ? y : 1 - y, m, d, tmp,
+                                v->type == NC_TIMESTAMPTZ ? "+00" : "", y > 0 ? "" : " BC");
     }
-    case NC_INTERVAL: {
-        int64_t us = v->as.interval.micros;
-        fmt_time(tmp, sizeof tmp, us < 0 ? -us : us);
-        return (size_t)snprintf(buf, size, "%d mons %d days %s%s", (int)v->as.interval.months,
-                                (int)v->as.interval.days, us < 0 ? "-" : "", tmp);
-    }
+    case NC_INTERVAL:
+        return fmt_interval(buf, size, v->as.interval.months, v->as.interval.days, v->as.interval.micros);
     case NC_UUID: {
         const uint8_t *b = v->as.uuid.bytes;
         return (size_t)snprintf(buf, size,
@@ -3041,8 +3153,8 @@ size_t nc_format(const nc_value *v, char *buf, size_t size) {
             if (i) n += (size_t)snprintf(n < size ? buf + n : NULL, n < size ? size - n : 0, ",");
             if (e->type == NC_NULL)
                 n += (size_t)snprintf(n < size ? buf + n : NULL, n < size ? size - n : 0, "NULL");
-            else
-                n += nc_format(e, n < size ? buf + n : NULL, n < size ? size - n : 0);
+            else if ((n = fmt_element(buf, size, n, e)) == (size_t)-1)
+                return n;
         }
         n += (size_t)snprintf(n < size ? buf + n : NULL, n < size ? size - n : 0, "}");
         return n;

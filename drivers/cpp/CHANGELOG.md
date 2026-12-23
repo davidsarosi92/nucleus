@@ -4,6 +4,9 @@
 
 - `Connection::cancel_token()`: cancels the next statement, and that one
   alone, from another thread while it runs (protocol version 17).
+- Fixed: `Value::str()` wrote an array's elements without quotes, so
+  `{"a,b",c}` came out as three; and intervals, floats and years BC in
+  forms of its own (gh #65).  It is the server's text now.
 
 ## 0.1.1 — 2026-12-22 (preview)
 

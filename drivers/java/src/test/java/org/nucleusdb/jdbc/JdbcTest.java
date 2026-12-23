@@ -111,6 +111,17 @@ public final class JdbcTest {
                         equal(k.getLong("id"), 1L, "the generated id");
                     }
                 }
+                // An array's and an interval's text is the server's (gh #65).
+                for (String x : new String[] {
+                        "ARRAY['a,b', 'c', NULL, 'NULL', '', ' x', 'q\"q', 'b\\b', '{x}', 'nb\u00a0sp']",
+                        "ARRAY[E'tab\\tx', E'line\\nx']", "ARRAY[INTERVAL '1 day 2 hours']",
+                        "INTERVAL '14 mons 2 days 11.0455 seconds'", "INTERVAL '0'", "INTERVAL '-1 year 2 mons 3 days'",
+                        "INTERVAL '-1 day 02:03:04'", "INTERVAL '1 mon -1 day -00:00:00.5'", "INTERVAL '-13 mons'"}) {
+                    try (Statement q = c.createStatement(); ResultSet r = q.executeQuery("SELECT " + x + ", CAST(" + x + " AS text)")) {
+                        check(r.next(), "a row");
+                        equal(r.getString(1), r.getString(2), x);
+                    }
+                }
                 try (PreparedStatement p = c.prepareStatement("SELECT name, price, at, day, ok, data, u, n, '?' AS q FROM " + t + " WHERE id = ?")) {
                     p.setLong(1, 1);
                     try (ResultSet r = p.executeQuery()) {

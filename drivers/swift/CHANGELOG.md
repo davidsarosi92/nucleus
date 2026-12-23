@@ -7,6 +7,9 @@
   server and on a database in the app.
 - `Connection(adopting:cancelling:)`: how a connection over a transport
   of one's own sends its cancellations.
+- Fixed: a value's text wrote an array's elements without quotes, so
+  `{"a,b",c}` came out as three; and intervals, floats and years BC in
+  forms of its own (gh #65).  It is the server's text now.
 
 ## 0.1.2 — 2026-12-23 (preview)
 

@@ -112,6 +112,80 @@ fn typed_values_both_ways() {
     );
 }
 
+/// A value's `Display` is the text the server writes (gh #65), and an
+/// array's reads back as the same array.
+#[test]
+fn values_as_the_server_writes_them() {
+    let mut c = Client::connect(config(start(None))).unwrap();
+    c.execute("SET TIME ZONE 'UTC'", &[]).unwrap();
+    for x in [
+        r#"ARRAY['a,b', 'c', NULL, 'NULL', '', 'null', ' x', 'a b', 'q"q', 'b\\b', '{x}', 'é', 'NULLS']"#,
+        r#"ARRAY['nb sp', 'id　sp', E'tab\tx', E'line\nx']"#,
+        r#"CAST(ARRAY[] AS text[])"#,
+        r#"ARRAY[1, NULL, 3]"#,
+        r#"ARRAY[1.5, 1e20]"#,
+        r#"ARRAY[true, false]"#,
+        r#"ARRAY[TIMESTAMP '2024-01-02 03:04:05.5']"#,
+        r#"ARRAY[INTERVAL '1 day 2 hours']"#,
+        r#"ARRAY[CAST('\\x00ff' AS bytea)]"#,
+        r#"INTERVAL '14 mons 2 days 11.0455 seconds'"#,
+        r#"INTERVAL '0'"#,
+        r#"INTERVAL '1 year 1 mon 1 day'"#,
+        r#"INTERVAL '-1 year 2 mons 3 days'"#,
+        r#"INTERVAL '-1 day 02:03:04'"#,
+        r#"INTERVAL '1 mon -1 day -00:00:00.5'"#,
+        r#"INTERVAL '-13 mons'"#,
+        r#"INTERVAL '100 hours'"#,
+        r#"CAST(1e300 AS float8)"#,
+        r#"CAST(1e15 AS float8)"#,
+        r#"CAST(123456789012345 AS float8)"#,
+        r#"CAST(0.1 AS float8)"#,
+        r#"CAST(-0.0001 AS float8)"#,
+        r#"CAST(0.00001 AS float8)"#,
+        r#"CAST(1.0 / 3 AS float8)"#,
+        r#"CAST(100 AS float8)"#,
+        r#"CAST('Infinity' AS float8)"#,
+        r#"CAST('-Infinity' AS float8)"#,
+        r#"CAST('NaN' AS float8)"#,
+        r#"CAST('-0' AS float8)"#,
+        r#"CAST(1234567 AS real)"#,
+        r#"CAST(123456.7 AS real)"#,
+        r#"CAST(0.1 AS real)"#,
+        r#"CAST(100 AS real)"#,
+        r#"DATE '0044-03-15 BC'"#,
+        r#"DATE '2024-02-29'"#,
+        r#"TIMESTAMP '0044-03-15 01:02:03 BC'"#,
+        r#"TIMESTAMP '10000-01-01 00:00:00.25'"#,
+        r#"TIME '24:00:00'"#,
+        r#"CAST('[1,0.5,1e10,1e-7]' AS vector(4))"#,
+        r#"CAST('{1:0.5,3:1e10}/4' AS sparsevec(4))"#,
+        r#"CAST(-0.050 AS numeric(5, 3))"#,
+    ] {
+        let r = c
+            .execute(&format!("SELECT {x}, CAST({x} AS text)"), &[])
+            .unwrap_or_else(|e| panic!("{x}: {e}"));
+        let row = &r.rows[0];
+        assert_eq!(row[0].to_string(), row[1].to_string(), "{x}");
+        if let (Value::Array(_), Type::Array(of)) = (&row[0], &r.columns[0].ty)
+            && **of == Type::Text
+        {
+            let back = c
+                .execute(
+                    "SELECT CAST($1 AS text[])",
+                    &[Value::from(row[0].to_string())],
+                )
+                .unwrap();
+            assert_eq!(back.rows[0][0], row[0], "{x}");
+        }
+    }
+    let least = Value::Interval {
+        months: 0,
+        days: 0,
+        micros: i64::MIN,
+    };
+    assert_eq!(least.to_string(), "-2562047788:00:54.775808");
+}
+
 #[test]
 fn errors_statements_and_transactions() {
     let mut c = Client::connect(config(start(None))).unwrap();

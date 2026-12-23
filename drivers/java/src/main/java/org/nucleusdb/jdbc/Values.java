@@ -189,7 +189,8 @@ final class Values {
                     b.append("NULL");
                 } else {
                     String s = text(x);
-                    boolean plain = !s.isEmpty() && s.chars().noneMatch(ch -> ",{}\" \\".indexOf(ch) >= 0)
+                    boolean plain = !s.isEmpty() && s.chars().noneMatch(ch -> ",{}\"\\\u0085".indexOf(ch) >= 0
+                            || Character.isWhitespace(ch) || Character.isSpaceChar(ch))
                             && !s.equalsIgnoreCase("null");
                     b.append(plain ? s : '"' + s.replace("\\", "\\\\").replace("\"", "\\\"") + '"');
                 }
@@ -218,21 +219,31 @@ final class Values {
         return out;
     }
 
+    /** As the server prints it: {@code 1 year -2 mons +3 days 04:05:06}, a part after a negative one with its sign. */
     private static String interval(Interval iv) {
         StringBuilder b = new StringBuilder();
-        int y = iv.months() / 12, m = iv.months() % 12;
-        if (y != 0) b.append(y).append(Math.abs(y) == 1 ? " year " : " years ");
-        if (m != 0) b.append(m).append(Math.abs(m) == 1 ? " mon " : " mons ");
-        if (iv.days() != 0) b.append(iv.days()).append(Math.abs(iv.days()) == 1 ? " day " : " days ");
+        int[] parts = {iv.months() / 12, iv.months() % 12, iv.days()};
+        String[] units = {" year", " mon", " day"};
+        boolean negative = false;
+        for (int i = 0; i < parts.length; i++) {
+            int n = parts[i];
+            if (n == 0) continue;
+            if (b.length() > 0) b.append(' ');
+            if (negative && n > 0) b.append('+');
+            b.append(n).append(units[i]).append(n == 1 ? "" : "s");
+            negative = n < 0;
+        }
         long us = iv.micros();
         if (us != 0 || b.length() == 0) {
+            if (b.length() > 0) b.append(' ');
             if (us < 0) b.append('-');
-            us = Math.abs(us);
-            b.append(String.format(Locale.ROOT, "%02d:%02d:%02d", us / 3_600_000_000L, us / 60_000_000L % 60, us / 1_000_000L % 60));
-            long f = us % 1_000_000L;
+            else if (negative) b.append('+');
+            // (Unsigned: the least long has no positive.)
+            long t = Math.abs(us), s = Long.divideUnsigned(t, 1_000_000L), f = Long.remainderUnsigned(t, 1_000_000L);
+            b.append(String.format(Locale.ROOT, "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60));
             if (f != 0) b.append(String.format(Locale.ROOT, ".%06d", f).replaceAll("0+$", ""));
         }
-        return b.toString().trim();
+        return b.toString();
     }
 
     private static String hex(byte[] b) {

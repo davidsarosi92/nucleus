@@ -699,6 +699,101 @@ pub fn date_parts(days: i32) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// A year as nucleus prints it, and what follows the date: year 0 is
+/// 1 BC.
+fn year_text(y: i64) -> (i64, &'static str) {
+    if y <= 0 { (1 - y, " BC") } else { (y, "") }
+}
+
+/// A float as nucleus prints it: the shortest digits that read back to it
+/// (`sci`, its `{:e}` form), written out if the first one's power of ten is
+/// in `-4..limit`, else with an exponent of two digits at least.
+fn fmt_float(f: &mut fmt::Formatter<'_>, v: f64, sci: &str, limit: i32) -> fmt::Result {
+    if v.is_nan() {
+        return f.write_str("NaN");
+    }
+    if v.is_infinite() {
+        return f.write_str(if v < 0.0 { "-Infinity" } else { "Infinity" });
+    }
+    let (digits, exp) = sci.split_once('e').unwrap_or((sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if v != 0.0 && !(-4..limit).contains(&exp) {
+        let sign = if exp < 0 { '-' } else { '+' };
+        return write!(f, "{digits}e{sign}{:02}", exp.unsigned_abs());
+    }
+    // (Rust's own form is the same digits, never with an exponent.)
+    if limit == REAL_DIGITS {
+        write!(f, "{}", v as f32)
+    } else {
+        write!(f, "{v}")
+    }
+}
+
+/// The powers of ten a real and a double are written out up to.
+const REAL_DIGITS: i32 = 6;
+const DOUBLE_DIGITS: i32 = 15;
+
+/// A vector's component as nucleus prints it: the shorter of its two forms.
+fn fmt_component(f: &mut fmt::Formatter<'_>, c: f32) -> fmt::Result {
+    let (plain, sci) = (c.to_string(), format!("{c:e}"));
+    f.write_str(if sci.len() < plain.len() {
+        &sci
+    } else {
+        &plain
+    })
+}
+
+/// An interval as nucleus prints it (PostgreSQL's `postgres` style):
+/// `1 year 2 mons -3 days +04:05:06`, a part after a negative one with
+/// its sign.
+fn fmt_interval(f: &mut fmt::Formatter<'_>, months: i32, days: i32, micros: i64) -> fmt::Result {
+    let (mut first, mut negative) = (true, false);
+    for (n, unit) in [(months / 12, "year"), (months % 12, "mon"), (days, "day")] {
+        if n == 0 {
+            continue;
+        }
+        let space = if first { "" } else { " " };
+        let plus = if negative && n > 0 { "+" } else { "" };
+        let s = if n == 1 { "" } else { "s" };
+        write!(f, "{space}{plus}{n} {unit}{s}")?;
+        (first, negative) = (false, n < 0);
+    }
+    if !first && micros == 0 {
+        return Ok(());
+    }
+    let sign = match (micros < 0, negative) {
+        (true, _) => "-",
+        (false, true) => "+",
+        _ => "",
+    };
+    let t = micros.unsigned_abs();
+    let (h, m, s) = (t / 3_600_000_000, t / 60_000_000 % 60, t / 1_000_000 % 60);
+    let space = if first { "" } else { " " };
+    write!(f, "{space}{sign}{h:02}:{m:02}:{s:02}")?;
+    match t % 1_000_000 {
+        0 => Ok(()),
+        us => write!(f, ".{}", format!("{us:06}").trim_end_matches('0')),
+    }
+}
+
+/// An array's element, its text `s`: quoted if it would not read back as
+/// it is — empty, `NULL`, or with a comma, brace, quote, backslash or
+/// space.
+fn fmt_element(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    let special = |c: char| matches!(c, ',' | '{' | '}' | '"' | '\\') || c.is_whitespace();
+    if !s.is_empty() && !s.eq_ignore_ascii_case("null") && !s.contains(special) {
+        return f.write_str(s);
+    }
+    f.write_str("\"")?;
+    for c in s.chars() {
+        if matches!(c, '"' | '\\') {
+            f.write_str("\\")?;
+        }
+        write!(f, "{c}")?;
+    }
+    f.write_str("\"")
+}
+
 fn fmt_ts(f: &mut fmt::Formatter<'_>, us: i64, tz: bool) -> fmt::Result {
     const DAY: i64 = 86_400_000_000;
     let (y, m, d) = date_parts(us.div_euclid(DAY) as i32);
@@ -709,6 +804,7 @@ fn fmt_ts(f: &mut fmt::Formatter<'_>, us: i64, tz: bool) -> fmt::Result {
         t / 1_000_000 % 60,
         t % 1_000_000,
     );
+    let (y, bc) = year_text(y);
     write!(f, "{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}")?;
     if frac != 0 {
         write!(f, ".{}", format!("{frac:06}").trim_end_matches('0'))?;
@@ -716,11 +812,13 @@ fn fmt_ts(f: &mut fmt::Formatter<'_>, us: i64, tz: bool) -> fmt::Result {
     if tz {
         write!(f, "+00")?;
     }
-    Ok(())
+    f.write_str(bc)
 }
 
 impl fmt::Display for Value {
-    /// As nucleus prints values (NULL as an empty string).
+    /// As nucleus prints values (NULL as an empty string; a timestamptz in
+    /// UTC, not in the session's zone; a value of a type this driver does
+    /// not know as its bytes).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Null => Ok(()),
@@ -728,8 +826,8 @@ impl fmt::Display for Value {
             Value::SmallInt(i) => write!(f, "{i}"),
             Value::Integer(i) => write!(f, "{i}"),
             Value::Int(i) => write!(f, "{i}"),
-            Value::Real(x) => write!(f, "{x}"),
-            Value::Float(x) => write!(f, "{x}"),
+            Value::Real(x) => fmt_float(f, f64::from(*x), &format!("{x:e}"), REAL_DIGITS),
+            Value::Float(x) => fmt_float(f, *x, &format!("{x:e}"), DOUBLE_DIGITS),
             Value::Text(s) | Value::Json(s) => f.write_str(s),
             Value::Bytes(b) => {
                 f.write_str("\\x")?;
@@ -770,7 +868,8 @@ impl fmt::Display for Value {
             }
             Value::Date(d) => {
                 let (y, m, day) = date_parts(*d);
-                write!(f, "{y:04}-{m:02}-{day:02}")
+                let (y, bc) = year_text(y);
+                write!(f, "{y:04}-{m:02}-{day:02}{bc}")
             }
             Value::Timestamp(t) => fmt_ts(f, *t, false),
             Value::TimestampTz(t) => fmt_ts(f, *t, true),
@@ -778,7 +877,7 @@ impl fmt::Display for Value {
                 months,
                 days,
                 micros,
-            } => write!(f, "{months} mons {days} days {micros} us"),
+            } => fmt_interval(f, *months, *days, *micros),
             Value::Uuid(b) => f.write_str(&uuid_text(b)),
             Value::Vector(v) => {
                 f.write_str("[")?;
@@ -786,7 +885,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(",")?;
                     }
-                    write!(f, "{c}")?;
+                    fmt_component(f, *c)?;
                 }
                 f.write_str("]")
             }
@@ -800,7 +899,8 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(",")?;
                     }
-                    write!(f, "{}:{v}", u64::from(*at) + 1)?;
+                    write!(f, "{}:", u64::from(*at) + 1)?;
+                    fmt_component(f, *v)?;
                 }
                 write!(f, "}}/{dims}")
             }
@@ -817,7 +917,7 @@ impl fmt::Display for Value {
                     if v.is_null() {
                         f.write_str("NULL")?;
                     } else {
-                        write!(f, "{v}")?;
+                        fmt_element(f, &v.to_string())?;
                     }
                 }
                 f.write_str("}")

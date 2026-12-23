@@ -62,6 +62,77 @@ static nc_result *must(nc_conn *db, const char *sql, const nc_value *p, size_t n
     return r;
 }
 
+/* nc_format writes a value as the server does (gh #65). */
+static void texts(void) {
+    static const char *const values[] = {
+        "ARRAY['a,b', 'c', NULL, 'NULL', '', 'null', ' x', 'a b', 'q\"q', 'b\\\\b', '{x}', 'é', 'NULLS']",
+        "ARRAY['nb sp', 'id　sp', E'tab\\tx', E'line\\nx']",
+        "CAST(ARRAY[] AS text[])",
+        "ARRAY[1, NULL, 3]",
+        "ARRAY[1.5, 1e20]",
+        "ARRAY[true, false]",
+        "ARRAY[TIMESTAMP '2024-01-02 03:04:05.5']",
+        "ARRAY[INTERVAL '1 day 2 hours']",
+        "ARRAY[CAST('\\\\x00ff' AS bytea)]",
+        "INTERVAL '14 mons 2 days 11.0455 seconds'",
+        "INTERVAL '0'",
+        "INTERVAL '1 year 1 mon 1 day'",
+        "INTERVAL '-1 year 2 mons 3 days'",
+        "INTERVAL '-1 day 02:03:04'",
+        "INTERVAL '1 mon -1 day -00:00:00.5'",
+        "INTERVAL '-13 mons'",
+        "INTERVAL '100 hours'",
+        "CAST(1e300 AS float8)",
+        "CAST(1e15 AS float8)",
+        "CAST(123456789012345 AS float8)",
+        "CAST(0.1 AS float8)",
+        "CAST(-0.0001 AS float8)",
+        "CAST(0.00001 AS float8)",
+        "CAST(1.0 / 3 AS float8)",
+        "CAST(100 AS float8)",
+        "CAST('Infinity' AS float8)",
+        "CAST('-Infinity' AS float8)",
+        "CAST('NaN' AS float8)",
+        "CAST('-0' AS float8)",
+        "CAST(1234567 AS real)",
+        "CAST(123456.7 AS real)",
+        "CAST(0.1 AS real)",
+        "CAST(100 AS real)",
+        "DATE '0044-03-15 BC'",
+        "DATE '2024-02-29'",
+        "TIMESTAMP '0044-03-15 01:02:03 BC'",
+        "TIMESTAMP '10000-01-01 00:00:00.25'",
+        "TIME '24:00:00'",
+        "CAST('[1,0.5,1e10,1e-7]' AS vector(4))",
+        "CAST('{1:0.5,3:1e10}/4' AS sparsevec(4))",
+        "CAST(-0.050 AS numeric(5, 3))",
+    };
+    nc_error err;
+    nc_config cfg = config();
+    nc_conn *db = nc_connect(&cfg, &err);
+    char sql[512], small[6];
+    nc_value least = nc_interval(0, 0, INT64_MIN), item = nc_text("a\"b"), list = nc_array(&item, 1);
+    size_t i;
+    CHECK(db != NULL);
+    if (!db) return;
+    nc_result_free(must(db, "SET TIME ZONE 'UTC'", NULL, 0));
+    for (i = 0; i < sizeof values / sizeof *values; i++) {
+        nc_result *r;
+        snprintf(sql, sizeof sql, "SELECT %s, CAST(%s AS text)", values[i], values[i]);
+        if (!(r = must(db, sql, NULL, 0))) continue;
+        if (strcmp(text_of(r, 0, 0), nc_value_at(r, 0, 1)->as.text.ptr) != 0) {
+            fprintf(stderr, "%s: %s, the server's %s\n", values[i], text_of(r, 0, 0), nc_value_at(r, 0, 1)->as.text.ptr);
+            failures++;
+        }
+        nc_result_free(r);
+    }
+    nc_format(&least, sql, sizeof sql);
+    CHECK(strcmp(sql, "-2562047788:00:54.775808") == 0);
+    /* Cut short as snprintf's, the full length told: {"a\"b"}. */
+    CHECK(nc_format(&list, small, sizeof small) == 8 && strcmp(small, "{\"a\\\"") == 0);
+    nc_close(db);
+}
+
 static void types_both_ways(void) {
     nc_error err;
     nc_config cfg = config();
@@ -1549,6 +1620,7 @@ static void cancellation(void) {
 int main(void) {
     if (getenv("NUCLEUS_CLUSTER")) return cluster();
     types_both_ways();
+    texts();
     errors_and_transactions();
     uuids();
     vectors();

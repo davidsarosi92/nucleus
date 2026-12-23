@@ -40,6 +40,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   between two ranges: 2,005 records on each of three nodes → 0 to 487,
   those left waiting for the range's next look.
   A committed transaction's record written by an earlier release stays.
+- Fixed: the Rust client's `Value` as text (`Display`) wrote an array's
+  elements without quotes — `{"a,b",c}` as `{a,b,c}`, which reads back as
+  three — an interval as `14 mons 2 days 11045500 us`, and floats, vectors
+  and years BC otherwise than the server (gh #65).  It is the server's text
+  now, in the C, C++ and Swift drivers too.
 - Releases: every Maven Central artifact (the Java driver, the Android
   library, the Hibernate dialect, the Spring Boot starter) is held until
   2027-01-21, when Maven Central's grace period for December's releases

@@ -7,6 +7,9 @@
   `Statement.cancel()` does it, where it threw.
 - `NucleusClient.connect(Dialer, Config)`: over transports the caller
   makes, a second one for a cancellation.
+- Fixed: `getString` of an array left an element with a tab, a line's end
+  or another such space unquoted, and of an interval left out the `+`
+  after a negative part (gh #65).  It is the server's text now.
 
 ## 0.2.2 — 2026-12-22 (preview)
 
