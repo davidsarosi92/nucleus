@@ -10,7 +10,7 @@
 use libfuzzer_sys::fuzz_target;
 use nucleus_server::Config;
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(|data: &[u8]| nucleus_fuzz::on_session_stack(|| {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
@@ -21,4 +21,4 @@ fuzz_target!(|data: &[u8]| {
     };
     let client = Box::new(nucleus_fuzz::Client::new(rest));
     let _ = nucleus_server::handle_native_stream(client, nucleus_fuzz::database(), &config, 1);
-});
+}));

@@ -6,7 +6,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(|data: &[u8]| nucleus_fuzz::on_session_stack(|| {
     let Ok(sql) = std::str::from_utf8(data) else {
         return;
     };
@@ -20,4 +20,4 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let _ = nucleus_sql::parser::parse_expr(sql);
-});
+}));

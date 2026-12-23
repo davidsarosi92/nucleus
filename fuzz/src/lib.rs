@@ -124,3 +124,20 @@ pub fn split(data: &[u8]) -> (&[u8], &[u8]) {
         None => (data, &[]),
     }
 }
+
+/// Runs `f` on a thread with a session's stack — as nucleus runs a
+/// statement ([`nucleus_platform::SESSION_STACK`]) — four times over, the
+/// sanitizer's frames being larger: on the fuzzer's own thread (8 MB) the
+/// deepest statement nucleus takes (`parser::MAX_NESTING`) overflowed it
+/// under AddressSanitizer, a finding of the harness, not of nucleus
+/// (`crates/sql/tests/nesting.rs` checks that stack).  A panic in `f` is
+/// the fuzzer's still.
+pub fn on_session_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    std::thread::scope(|s| {
+        let t = std::thread::Builder::new()
+            .stack_size(4 * nucleus_platform::SESSION_STACK)
+            .spawn_scoped(s, f)
+            .expect("a thread for the input");
+        t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}

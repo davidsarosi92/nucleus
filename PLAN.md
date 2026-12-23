@@ -24883,6 +24883,23 @@ fails part-way left recoverable.
   server: both trickles closed at 30.0 s, a request answered as before.
   Test: the head told apart from the body (`http-serve`); the 30 s run
   not in the suite (its time).
+- **2026-12-23** — **Bug hunt 7: the fuzz targets, longer.**  The old
+  findings (`artifacts/copy`, `artifacts/json`, November) run clean.  Six
+  minutes each with `-O` (CI gives three): `ncp` 130 k runs, `pg_wire`
+  125 k, `values` 1.9 M, `json` 1.0 M, `copy` 1.5 M, `text_search`
+  0.9 M — nothing; `sql_parse` a stack overflow on 3 000 nested
+  parentheses under AddressSanitizer.  Not nucleus's: the parser stops
+  at `MAX_NESTING` (1 000, 54001), which `tests/nesting.rs` checks on a
+  session's 16 MB stack; the fuzzer ran it on its own 8 MB thread, the
+  sanitizer's frames two to three times larger.  The targets that take
+  SQL now run each input on four times a session's stack
+  (`nucleus_fuzz::on_session_stack`); the input is a seed
+  (`seeds/sql_parse/nesting-3000-parentheses`); six more minutes of
+  `sql_parse` (1.3 M runs): nothing.  Every path that runs a statement
+  was checked for its stack: the server's and the embedded edition's
+  sessions are `session_thread`s; `nce_exchange` (the caller's thread)
+  is the browser's, whose stack `drivers/js/wasm/build.sh` sets, and
+  there `MAX_NESTING` is 500.
   Left open: a cluster node's store is
   never vacuumed at all (gh #61) — its reads come at remote
   timestamps a local watermark does not know, so not switched on blind.

@@ -53,6 +53,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   read was within the timeout; TLS's handshake and each head now have
   30 s (the console's 60 s) as a whole, as nginx's
   `client_header_timeout`.
+- Fuzzing: the targets that take SQL (`sql_parse`, `ncp`, `pg_wire`) run
+  each input on a session's stack (four times over, for the sanitizer),
+  as nucleus runs a statement: on the fuzzer's own 8 MB thread the
+  deepest statement nucleus takes overflowed it under AddressSanitizer —
+  the harness's finding, not nucleus's; the input is a seed now.
 - Releases wait for the Central Portal to validate each Maven bundle
   (`registries.py maven-upload`: its state PUBLISHING or PUBLISHED, else
   the release fails with the portal's errors); before, an upload the
