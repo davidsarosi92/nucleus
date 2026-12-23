@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `on_interrupt`: a call each time the process is asked to stop, which
+  may stop something smaller instead (a shell's running statement).
+
 ## 0.1.0 — 2026-12-16 (preview)
 
 - Stop requests (issue #17): `on_stop` calls the server's shutdown on

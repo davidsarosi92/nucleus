@@ -350,10 +350,39 @@ public final class Connection {
         return r == 1
     }
 
+    /// What cancels the *next* statement sent here, from another thread
+    /// while it runs (`57014`; the connection goes on).  Taken before the
+    /// statement, it names that one alone: late, it stops nothing.  nil
+    /// where there is no way to: a server older than protocol version 17,
+    /// a database in the app.
+    public func cancelToken() -> CancelToken? {
+        c.flatMap { nc_cancel_token_new($0) }.map { CancelToken($0) }
+    }
+
     /// Says Bye and frees the connection (also when it is released).
     public func close() {
         if let c { nc_close(c) }
         c = nil
+    }
+}
+
+/// Cancels one statement (`Connection.cancelToken`), from any thread.
+public final class CancelToken: @unchecked Sendable {
+    // (Never changed once made: threads may share it.)
+    private let token: OpaquePointer
+
+    init(_ token: OpaquePointer) { self.token = token }
+
+    deinit { nc_cancel_token_free(token) }
+
+    /// true: the statement was still to be answered — it ends with `57014`,
+    /// unless it finishes first; false: it had ended, nothing is stopped.
+    @discardableResult
+    public func cancel() throws -> Bool {
+        var err = nc_error()
+        let r = nc_cancel(token, &err)
+        if r < 0 { throw NucleusError(err) }
+        return r == 1
     }
 }
 

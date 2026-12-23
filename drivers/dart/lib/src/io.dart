@@ -91,7 +91,7 @@ Future<Client> connect([ConnectOptions options = const ConnectOptions()]) async 
     options.timeout,
     onTimeout: () => throw NucleusError('cannot connect to ${options.host}:${options.port}: timed out', '08001'),
   );
-  return Client.hello(transport, options).timeout(options.timeout, onTimeout: () {
+  return Client.hello(transport, options, dial: () => _open(options).timeout(options.timeout)).timeout(options.timeout, onTimeout: () {
     transport.destroy();
     throw NucleusError('the server did not answer the login in time', '08001');
   });

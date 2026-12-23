@@ -39,6 +39,7 @@ typedef SOCKET nc_socket;
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <signal.h>
 #include <sys/un.h>
@@ -65,6 +66,9 @@ struct nc_conn {
     int status;
     char server[128];
     uint32_t session;
+    unsigned char secret[16]; /* the session's, for a cancellation (version 17) */
+    uint64_t requests;        /* Q, O, w and k messages sent, as the server counts them */
+    nc_config *made;          /* what it connected with (no password), for nc_cancel_token */
     int version;       /* the protocol version agreed with the server */
     nc_cursor *active; /* a cursor the server is still sending */
     /* A message read starting a COPY that did not take data. */
@@ -909,6 +913,7 @@ static void put_frame(buf *w, char kind, const buf *body) {
 static int send_frame(nc_conn *c, char kind, const buf *body) {
     buf f = {0};
     int r;
+    if (kind == 'Q' || kind == 'O' || kind == 'w' || kind == 'k') c->requests++;
     put_frame(&f, kind, body);
     r = f.failed ? -1 : send_all(c, f.b, f.len);
     free(f.b);
@@ -953,6 +958,7 @@ static void drop_conn(nc_conn *c) {
     if (c->sock != NC_BAD_SOCKET) nc_closesocket(c->sock);
     if (c->io.close) c->io.close(c->io.context);
     free(c->again);
+    free(c->made);
     free(c);
 }
 
@@ -1087,6 +1093,7 @@ static void server_error(nc_error *err, const unsigned char *body, size_t len) {
 }
 
 static nc_conn *login(nc_conn *c, const nc_config *cfg, nc_error *err);
+static void keep_made(nc_conn *c, const nc_config *cfg);
 
 static nc_conn *connect_one(const nc_config *cfg, nc_error *err);
 static nc_conn *connect_cluster(const nc_config *cfg, nc_error *err);
@@ -1152,6 +1159,7 @@ static nc_conn *connect_one(const nc_config *cfg, nc_error *err) {
             free(c);
             return NULL;
         }
+        keep_made(c, cfg);
         return login(c, cfg, err);
     }
 #endif
@@ -1192,6 +1200,7 @@ static nc_conn *connect_one(const nc_config *cfg, nc_error *err) {
         drop_conn(c);
         return NULL;
     }
+    keep_made(c, cfg);
     return login(c, cfg, err);
 }
 
@@ -1328,6 +1337,10 @@ static nc_conn *login(nc_conn *c, const nc_config *cfg, nc_error *err) {
             free(server);
             c->session = (uint32_t)get_le(&r, 4);
             if (c->version >= 12) c->role = (int)get_le(&r, 1);
+            if (c->version >= 17) {
+                int i;
+                for (i = 0; i < 16; i++) c->secret[i] = (unsigned char)get_le(&r, 1);
+            }
         } else if (kind == 'R') {
             on_ready(c, body, len);
             free(body);
@@ -1636,6 +1649,7 @@ int nc_pipeline(nc_conn *c, const nc_statement *stmts, size_t n, nc_result **res
             free(q.b);
             end++;
         }
+        c->requests += end - done;
         if (w.failed || send_all(c, w.b, w.len) != 0) {
             free(w.b);
             set_error(err, "08006", "connection lost");
@@ -2175,6 +2189,123 @@ static nc_config *config_keep(const nc_config *cfg) {
     return k;
 }
 
+/* Keeps on c what a second connection to its server needs: how it was
+ * reached and its TLS, not what it logs in with.  (Out of memory: no
+ * cancellation from this connection.) */
+static void keep_made(nc_conn *c, const nc_config *cfg) {
+    nc_config d = nc_default_config(), k = *cfg;
+    if (!k.host) k.host = d.host;
+    k.user = k.password = k.token = k.database = k.client_name = NULL;
+    k.hosts = k.target = NULL;
+    c->made = config_keep(&k);
+}
+
+struct nc_cancel_token {
+    nc_config *cfg;
+    struct sockaddr_storage at; /* the address reached, not its name */
+    socklen_t at_len;
+    uint32_t session;
+    unsigned char secret[16];
+    uint64_t request;
+};
+
+nc_cancel_token *nc_cancel_token_new(const nc_conn *c) {
+    nc_cancel_token *t;
+    if (!c || c->version < 17 || !c->made || c->sock == NC_BAD_SOCKET) return NULL;
+    t = calloc(1, sizeof *t);
+    if (!t) return NULL;
+    t->cfg = config_keep(c->made);
+#ifndef _WIN32
+    if (t->cfg && t->cfg->host[0] == '/') {
+        struct sockaddr_un local;
+        memset(&local, 0, sizeof local);
+        local.sun_family = AF_UNIX;
+        memcpy(local.sun_path, t->cfg->host, strlen(t->cfg->host) + 1); /* (fitted when c connected) */
+        memcpy(&t->at, &local, sizeof local);
+        t->at_len = sizeof local;
+    } else
+#endif
+    {
+        t->at_len = sizeof t->at;
+        if (getpeername(c->sock, (struct sockaddr *)&t->at, &t->at_len) != 0) t->at_len = 0;
+    }
+    if (!t->cfg || t->at_len == 0) {
+        nc_cancel_token_free(t);
+        return NULL;
+    }
+    t->session = c->session;
+    memcpy(t->secret, c->secret, sizeof t->secret);
+    t->request = c->requests + 1;
+    return t;
+}
+
+void nc_cancel_token_free(nc_cancel_token *t) {
+    if (!t) return;
+    free(t->cfg);
+    free(t);
+}
+
+int nc_cancel(const nc_cancel_token *t, nc_error *err) {
+    nc_conn *c = calloc(1, sizeof *c);
+    buf m = {0};
+    char kind;
+    unsigned char *body = NULL;
+    size_t len;
+    int one = 1, stopped = -1;
+#ifdef _WIN32
+    DWORD wait = 10000;
+#else
+    struct timeval wait = {10, 0};
+#endif
+    if (!c) {
+        set_error(err, "", "out of memory");
+        return -1;
+    }
+    c->sock = socket(t->at.ss_family, SOCK_STREAM, 0);
+    if (c->sock == NC_BAD_SOCKET) {
+        set_error(err, "08001", "cannot connect to cancel the statement");
+        drop_conn(c);
+        return -1;
+    }
+#ifdef SO_NOSIGPIPE
+    setsockopt(c->sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    setsockopt(c->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&wait, sizeof wait);
+    if (t->at.ss_family != AF_UNIX) setsockopt(c->sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+    if (connect(c->sock, (const struct sockaddr *)&t->at, t->at_len) != 0) {
+        set_error(err, "08001", "cannot connect to cancel the statement");
+        drop_conn(c);
+        return -1;
+    }
+    if ((t->cfg->tls || t->cfg->tls_ca) && start_tls(c, t->cfg, t->cfg->host, err) != 0) {
+        drop_conn(c);
+        return -1;
+    }
+    put_le(&m, NC_PROTOCOL_VERSION, 2);
+    put_le(&m, t->session, 4);
+    put(&m, t->secret, sizeof t->secret);
+    put_le(&m, t->request, 8);
+    if (!m.failed && send_frame(c, 'q', &m) == 0 && read_frame(c, &kind, &body, &len) == 0) {
+        if (kind == 'K') {
+            reader r = {body, len, 0, 0};
+            free(get_str(&r));
+            stopped = get_le(&r, 8) != 0;
+            if (r.bad) stopped = -1;
+        } else if (kind == 'E') {
+            server_error(err, body, len);
+            free(body);
+            free(m.b);
+            drop_conn(c);
+            return -1;
+        }
+        free(body);
+    }
+    if (stopped < 0) set_error(err, "08006", "the cancellation was not answered");
+    free(m.b);
+    drop_conn(c);
+    return stopped;
+}
+
 #define NC_MAX_SERVERS 32
 
 typedef struct {
@@ -2357,6 +2488,7 @@ int nc_reconnect(nc_conn *c, nc_error *err) {
     if (c->sock != NC_BAD_SOCKET) nc_closesocket(c->sock);
     if (c->io.close) c->io.close(c->io.context);
     free(c->copy_body);
+    free(c->made);
     free(n->again);
     again = c->again;
     token = c->last_commit;

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `CancelToken`, given to `query` or `queryAll`: cancels that statement,
+  and no other, while it runs (protocol version 17).
+
 ## 0.1.2 — 2026-12-23 (preview)
 
 - `Pool` (`Pool.open(target)`, or `Pool(connect)`): `query`, `queryAll`,

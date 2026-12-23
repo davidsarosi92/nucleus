@@ -22,7 +22,7 @@ import 'wire.dart';
 /// 7: columnar results and COPY's data; 8: a subject's key presented; 9:
 /// requests on a collection's documents; 10: waiting on a stream; 12: the
 /// server's role and commit tokens.
-const protocolVersion = 12;
+const protocolVersion = 17;
 
 /// A server's role, from its Welcome.
 const rolePrimary = 0;
@@ -166,6 +166,32 @@ class Statement {
   const Statement(this.sql, [this.params = const []]);
 }
 
+/// Cancels one statement: given to [Client.query] or [Client.queryAll],
+/// [cancel] stops that one and no other of the connection's, whenever it
+/// comes — not sent yet, it is not sent; running, the server is asked,
+/// over a connection of its own, to stop it (protocol version 17); ended,
+/// nothing.  A cancelled statement throws `57014`, and the connection goes
+/// on.  A database in this process and an older server cannot stop one that
+/// runs: it goes to its end.
+class CancelToken {
+  bool _asked = false;
+  bool _done = false;
+  Future<bool> Function()? _stop;
+
+  /// Whether [cancel] was called.
+  bool get isCancelled => _asked;
+
+  /// Cancels the statement: whether it was still to be answered.
+  Future<bool> cancel() async {
+    if (_done) return false;
+    _asked = true;
+    final stop = _stop;
+    return stop == null ? true : stop();
+  }
+}
+
+NucleusError _cancelled() => NucleusError('canceling statement due to user request', '57014');
+
 int _subscriptions = 0;
 final _random = Random.secure();
 
@@ -196,6 +222,15 @@ class Client {
   /// The server's version and this session's id.
   String serverVersion = '';
   int sessionId = 0;
+
+  /// A second connection to its server (null: none can be made).
+  Future<Transport> Function()? _dial;
+
+  /// The session's secret, for a cancellation (protocol version 17).
+  Uint8List? _secret;
+
+  /// `Q`, `O`, `w` and `k` messages sent, as the server counts them.
+  int _requests = 0;
 
   /// The protocol version agreed with the server.
   int version = protocolVersion;
@@ -242,8 +277,10 @@ class Client {
   }
 
   /// Says Hello over [transport] (a connection already made) and logs in.
-  static Future<Client> hello(Transport transport, ConnectOptions options) async {
-    final c = Client._(transport);
+  /// [dial] makes another connection to the same server, to cancel a
+  /// statement ([CancelToken]).
+  static Future<Client> hello(Transport transport, ConnectOptions options, {Future<Transport> Function()? dial}) async {
+    final c = Client._(transport).._dial = dial;
     try {
       await c._hello(options);
       return c;
@@ -299,6 +336,7 @@ class Client {
           serverVersion = r.str();
           sessionId = r.u32();
           if (version >= 12) role = r.u8();
+          if (version >= 17) _secret = Uint8List.fromList(m.body.sublist(m.body.length - 16));
         case 'R':
           _setStatus(m.body);
           return;
@@ -310,7 +348,35 @@ class Client {
     }
   }
 
-  void _send(String kind, List<int> body) => _t.add(frame(kind, body));
+  void _send(String kind, List<int> body) {
+    if (const {'Q', 'O', 'w', 'k'}.contains(kind)) _requests++;
+    _t.add(frame(kind, body));
+  }
+
+  /// Asks the server, over a connection of its own, to stop this session's
+  /// request [n] alone: whether it was still to be answered.
+  Future<bool> _cancelRequest(int n) async {
+    final dial = _dial, secret = _secret;
+    if (dial == null || secret == null) return false;
+    final c = Client._(await dial());
+    try {
+      final w = Writer()
+        ..u16(protocolVersion)
+        ..u32(sessionId)
+        ..raw(secret)
+        ..i64(n);
+      c._send('q', w.bytes());
+      final m = await c._read().timeout(const Duration(seconds: 10), onTimeout: () {
+        throw NucleusError('the cancellation was not answered', '08006');
+      });
+      final r = Reader(m.body);
+      if (m.kind == 'E') throw r.serverError();
+      r.str();
+      return r.u64Big() != BigInt.zero;
+    } finally {
+      c._t.destroy();
+    }
+  }
 
   /// The next whole frame.
   Future<_Message> _read() async {
@@ -378,18 +444,27 @@ class Client {
   }
 
   /// Runs [sql] (one statement or several: the last one's result).
-  Future<Result> query(String sql, [List<Object?> params = const []]) async {
-    final all = await queryAll(sql, params);
+  /// [cancel] cancels it: see [CancelToken].
+  Future<Result> query(String sql, [List<Object?> params = const [], CancelToken? cancel]) async {
+    final all = await queryAll(sql, params, cancel);
     return all.isEmpty ? Result.empty : all.last;
   }
 
   /// Runs [sql]; the result of each statement.  A failing statement throws
-  /// its error.
-  Future<List<Result>> queryAll(String sql, [List<Object?> params = const []]) => _serial(() async {
+  /// its error.  [cancel] cancels it: see [CancelToken].
+  Future<List<Result>> queryAll(String sql, [List<Object?> params = const [], CancelToken? cancel]) => _serial(() async {
+        // Cancelled while it waited its turn: not sent.
+        if (cancel != null && cancel._asked) throw _cancelled();
         _sendQuery(sql, params, 0, 0);
-        final (results, error) = await _replies();
-        if (error != null) throw error;
-        return results;
+        final n = _requests;
+        cancel?._stop = () => _cancelRequest(n);
+        try {
+          final (results, error) = await _replies();
+          if (error != null) throw error;
+          return results;
+        } finally {
+          cancel?._done = true;
+        }
       });
 
   /// Runs [sql]'s statements with every value as its text (the server's
@@ -418,6 +493,7 @@ class Client {
             size += m.length;
             end++;
           }
+          _requests += end - at;
           _t.add(window.takeBytes());
           for (; at < end; at++) {
             final (results, error) = await _replies();
@@ -447,7 +523,7 @@ class Client {
   }
 
   void _sendQuery(String sql, List<Object?> params, int format, int fetch) =>
-      _t.add(frame('Q', _queryBody(sql, params, format, fetch)));
+      _send('Q', _queryBody(sql, params, format, fetch));
 
   Uint8List _queryBody(String sql, List<Object?> params, int format, int fetch) {
     final w = Writer()
@@ -520,6 +596,7 @@ class Client {
         Object? failure;
         if (_t.eager) {
           // Gathered first, sent with the COPY in one write.
+          _requests++;
           final all = BytesBuilder(copy: false)..add(frame('Q', _queryBody(sql, const [], 0, 0)));
           if (data is String) {
             all.add(frame('d', utf8.encode(data)));

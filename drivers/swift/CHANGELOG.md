@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `Connection.cancelToken()`: cancels the next statement, and that one
+  alone, from another thread while it runs (protocol version 17).
+
 ## 0.1.2 — 2026-12-23 (preview)
 
 - The size budget is 13 MiB on arm64 (was 12 MiB), as Android's: an app's

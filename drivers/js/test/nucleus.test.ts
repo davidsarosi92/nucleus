@@ -45,6 +45,33 @@ const overHttp = url !== undefined && /^https?:\/\//.test(url) && "over HTTP eac
 const loginSkip = embedded && "a database in the process has no login";
 const table = () => `js_${randomBytes(4).toString("hex")}`;
 
+const longQuery = `SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b
+  WHERE a.a + b.b = -1`;
+
+test("a statement is cancelled, and that one alone", { skip: (embedded && "no second connection to a database in the process") || overHttp }, async () => {
+  const db = await connect(options);
+  const is57014 = (e: NucleusError) => e.code === "57014";
+  const running = new AbortController();
+  setTimeout(() => running.abort(), 200);
+  await assert.rejects(db.query(longQuery, [], { signal: running.signal }), is57014);
+  assert.equal((await db.query("SELECT 1")).rows.length, 1);
+  // One that waits its turn is not sent; those around it run.
+  const waiting = new AbortController();
+  const before = db.query("SELECT 1");
+  const refused = db.query("SELECT 2", [], { signal: waiting.signal });
+  const after = db.query("SELECT 3");
+  waiting.abort();
+  await assert.rejects(refused, is57014);
+  assert.equal((await before).rows.length + (await after).rows.length, 2);
+  // Late: nothing, not the statement that runs then.
+  const late = new AbortController();
+  await db.query("SELECT 1", [], { signal: late.signal });
+  const next = db.query("SELECT count(*) FROM generate_series(1, 1000) a, generate_series(1, 1000) b");
+  late.abort();
+  assert.equal(Number((await next).rows[0][0]), 1_000_000);
+  await db.close();
+});
+
 test("types both ways", async () => {
   const db = await connect(options);
   const t = table();

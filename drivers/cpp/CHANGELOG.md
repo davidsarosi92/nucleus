@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `Connection::cancel_token()`: cancels the next statement, and that one
+  alone, from another thread while it runs (protocol version 17).
+
 ## 0.1.1 — 2026-12-22 (preview)
 
 - On the C driver 0.1.1: a cursor stopped by another statement on its

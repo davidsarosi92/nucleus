@@ -607,6 +607,29 @@ void common() {
     eq(SparseVector.of({3: 2.0, 0: 1.0, 5: 0}, 10).toString(), '{1:1,4:2}/10');
   });
 
+  dbTest('a statement is cancelled, and that one alone', (db) async {
+    const long = 'SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b WHERE a.a + b.b = -1';
+    final running = CancelToken();
+    final stopped = Future.delayed(const Duration(milliseconds: 200), running.cancel);
+    await fails('57014', () => db.query(long, const [], running));
+    eq(await stopped, true);
+    eq((await db.query('SELECT 1')).rows.length, 1);
+    // One that waits its turn is not sent; those around it run.
+    final waiting = CancelToken();
+    final before = db.query('SELECT 1');
+    final refused = fails('57014', () => db.query('SELECT 2', const [], waiting));
+    final after = db.query('SELECT 3');
+    eq(await waiting.cancel(), true);
+    await refused;
+    eq((await before).rows.length + (await after).rows.length, 2);
+    // Late: nothing, not the statement that runs then.
+    final late = CancelToken();
+    await db.query('SELECT 1', const [], late);
+    final next = db.query('SELECT count(*) FROM generate_series(1, 1000) a, generate_series(1, 1000) b');
+    eq(await late.cancel(), false);
+    eq((await next).rows[0][0], 1000000);
+  }, skip: embedded ? 'no second connection to a database in the process' : null);
+
   dbTest("a subject's key", (admin) async {
     final name = table();
     final who = 'dart-${_random.nextInt(1 << 30)}';

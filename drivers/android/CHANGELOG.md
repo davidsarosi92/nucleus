@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The Java driver's `cancelToken()`, for a server (a database in the app
+  has none).
+
 ## 0.2.2 — 2026-12-22 (preview)
 
 - The Java driver 0.2.2 inside: a cursor stopped by another statement on

@@ -10,6 +10,7 @@ import datetime as dt
 import decimal
 import os
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -45,6 +46,52 @@ def _has(module):
 
 def table():
     return "py_" + uuid.uuid4().hex[:8]
+
+
+LONG_QUERY = ("SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b "
+              "WHERE a.a + b.b = -1")
+
+
+@server_only
+class Cancellation(unittest.TestCase):
+    """A running statement cancelled: that one, and no other."""
+
+    def check(self, **kw):
+        host = kw.pop("host", HOST)
+        with nucleus.connect(host, PORT, **kw) as c:
+            for run in (lambda: c.execute(LONG_QUERY),
+                        lambda: c.cursor().execute(LONG_QUERY).fetchall()):
+                token, said = c.cancel_token(), []
+                t = threading.Timer(0.2, lambda: said.append(token.cancel()))
+                t.start()
+                with self.assertRaises(nucleus.OperationalError) as e:
+                    run()
+                t.join()
+                self.assertEqual((e.exception.code, said), ("57014", [True]))
+                # The session goes on, and the token is spent.
+                self.assertEqual(c.execute("SELECT 1").rows, [(1,)])
+                self.assertFalse(token.cancel())
+            # Early: the next statement, not the one after it.
+            self.assertTrue(c.cancel_token().cancel())
+            with self.assertRaises(nucleus.OperationalError) as e:
+                c.execute("SELECT 1")
+            self.assertEqual(e.exception.code, "57014")
+            # Counted right past a pipeline.
+            c.pipeline([("SELECT 1", ()), ("SELECT 2", ())])
+            token = c.cancel_token()
+            self.assertEqual(c.execute("SELECT 1").rows, [(1,)])
+            self.assertFalse(token.cancel())
+
+    def test_over_tcp(self):
+        self.check()
+
+    @unittest.skipUnless(os.environ.get("NUCLEUS_TLS_CA"), "no TLS server")
+    def test_over_tls(self):
+        self.check(tls_ca=os.environ["NUCLEUS_TLS_CA"])
+
+    @unittest.skipUnless(os.environ.get("NUCLEUS_SOCKET"), "no Unix socket")
+    def test_over_a_unix_socket(self):
+        self.check(host=os.environ["NUCLEUS_SOCKET"])
 
 
 class Conformance(unittest.TestCase):

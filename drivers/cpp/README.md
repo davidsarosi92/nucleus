@@ -32,6 +32,22 @@ c++ -std=c++17 -I../c -I. your.cpp nucleus.o
 
 Example: `examples/cpp/quickstart.cpp`.
 
+## Cancelling a statement
+
+```cpp
+auto token = db.cancel_token();                   // of the next statement
+std::thread t([token] { token.cancel(); });       // from another thread
+db.query("SELECT ...");                           // throws nucleus::Error, code() 57014
+```
+
+It names that one alone: late, it stops nothing — never the
+statement after it — and early, the statement ends as it starts.  The
+server answers over a connection of its own (protocol version 17;
+`0A000` from an
+older server), the statement ends with `57014`, and the connection goes on.
+
+> **New in 0.4.8.** `Connection::cancel_token()`.
+
 ## Encrypted columns
 
 A column's values encrypted here and decrypted here: the server stores

@@ -14504,6 +14504,17 @@ of the password: Rust `Config::token`, C / C++ `token`, Python `token=`,
 JavaScript `token`, Java `Config.token(…)`, `ncsql --token` or `NCTOKEN`.
 Every driver answers PLAIN (a directory's password) and only over TLS.
 
+**Cancelling a statement** in every driver (§10, *Cancellation*) names
+that statement alone.  A token of the *next* statement, taken before it
+and used from another thread: `cancel_token()` (Rust, Python, C++),
+`cancelToken()` (Java, Swift), `nc_cancel_token_new` and `nc_cancel` (C);
+JDBC's `Statement.cancel()` is the token of that statement's execution.
+Where requests queue on a connection the statement itself is given its
+token: an `AbortSignal` (JavaScript, `{ signal }`), a `CancelToken`
+(Dart) — cancelled while it waits its turn, it is not sent.
+
+> **New in 0.4.8.** Cancelling a running statement, in every driver.
+
 **C:** `drivers/c` (`nucleus.h`, `nucleus.c`; C99, POSIX sockets or
 Winsock).  `nc_connect(&cfg, &err)`, `nc_query(conn, sql, params, n, &err)`
 (the last statement's result, or NULL with the SQLSTATE in `err`),

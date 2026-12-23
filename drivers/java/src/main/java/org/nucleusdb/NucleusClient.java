@@ -79,9 +79,10 @@ public final class NucleusClient implements AutoCloseable {
      * SCRAM-SHA-256, never sent; 5: errors carry a hint; 6: results stream, fetched in batches;
      * 7: columnar results; 8: a subject's key presented ({@link #presentSubjectKey}); 9:
      * requests on a collection's documents ({@link #collection}); 10: waiting on a stream
-     * ({@link #waitStream}, {@link #streamOf}).
+     * ({@link #waitStream}, {@link #streamOf}); 17: a running statement cancelled
+     * ({@link #cancelToken}; 11 and 13 to 16 are the servers' own).
      */
-    public static final int PROTOCOL_VERSION = 12;
+    public static final int PROTOCOL_VERSION = 17;
     /** Rows a cursor asks the server for at a time. */
     public static final int DEFAULT_FETCH = 1000;
     /** Rows a columnar batch holds when none is given. */
@@ -128,6 +129,14 @@ public final class NucleusClient implements AutoCloseable {
     private Status status = Status.IDLE;
     private String serverVersion = "";
     private long sessionId;
+    /** The session's secret, for a cancellation (version 17), or null. */
+    private byte[] secret;
+    /** Q, O, w and k messages sent, as the server counts them. */
+    private long requests;
+    /** What it connected with: a second connection to its server; null over a caller's transport. */
+    private Config made;
+    /** The address reached (not its name); null for a Unix socket. */
+    private java.net.InetAddress reached;
     /** The protocol version agreed with the server. */
     private int version = PROTOCOL_VERSION;
     /** A cursor the server is still sending. */
@@ -328,6 +337,10 @@ public final class NucleusClient implements AutoCloseable {
         status = n.status;
         serverVersion = n.serverVersion;
         sessionId = n.sessionId;
+        secret = n.secret;
+        requests = n.requests;
+        made = n.made;
+        reached = n.reached;
         version = n.version;
         role = n.role;
         serverHost = n.serverHost;
@@ -336,6 +349,71 @@ public final class NucleusClient implements AutoCloseable {
         active = null;
         broken = false;
         lostTransaction = false;
+    }
+
+    /**
+     * What cancels the <em>next</em> statement sent on this connection, from another thread
+     * while it runs ({@code 57014}). Taken before the statement, it names that one alone:
+     * used late it stops nothing, used early the statement ends as it starts. The connection
+     * goes on after (a transaction block has failed, as after any error). Null where there
+     * is no way to: a server older than protocol version 17, a connection over a transport
+     * of the caller's.
+     */
+    public CancelToken cancelToken() {
+        if (made == null || secret == null) return null;
+        return new CancelToken(made, reached, new Writer().u16(PROTOCOL_VERSION).i32((int) sessionId)
+                .raw(ByteBuffer.wrap(secret)).i64(requests + 1).bytes());
+    }
+
+    /** Cancels one statement ({@link NucleusClient#cancelToken}), from any thread. */
+    public static final class CancelToken {
+        private final Config config;
+        private final java.net.InetAddress at;
+        private final byte[] body;
+
+        private CancelToken(Config config, java.net.InetAddress at, byte[] body) {
+            this.config = config;
+            this.at = at;
+            this.body = body;
+        }
+
+        /**
+         * Asks the server to stop the statement, over a connection of its own. True: it was
+         * still to be answered, and ends with {@code 57014} unless it finishes first; false:
+         * it had ended, and nothing is stopped — never the statement after it.
+         */
+        public boolean cancel() {
+            try {
+                if (at == null) {
+                    try (java.nio.channels.SocketChannel ch = unixSocket(config.host)) {
+                        return ask(new NucleusClient(ch, java.nio.channels.Channels.newInputStream(ch),
+                                java.nio.channels.Channels.newOutputStream(ch), null));
+                    }
+                }
+                Socket s = new Socket();
+                try {
+                    int wait = config.timeoutMillis > 0 ? config.timeoutMillis : 10_000;
+                    s.connect(new InetSocketAddress(at, config.port), wait);
+                    s.setTcpNoDelay(true);
+                    s.setSoTimeout(wait);
+                    if (config.tls) s = Tls.wrap(s, config);
+                    return ask(new NucleusClient(s, s.getInputStream(), s.getOutputStream(), null));
+                } finally {
+                    s.close();
+                }
+            } catch (IOException e) {
+                throw new NucleusException("the statement could not be cancelled: " + e.getMessage(), e);
+            }
+        }
+
+        private boolean ask(NucleusClient c) throws IOException {
+            c.send('q', body);
+            Message m = c.read();
+            Reader r = new Reader(m.body);
+            if (m.kind == 'E') throw r.serverError();
+            r.str();
+            return r.i64() != 0;
+        }
     }
 
     /** The server's role: ROLE_PRIMARY, ROLE_REPLICA, ROLE_READ_ONLY (-1 from an older server). */
@@ -365,6 +443,7 @@ public final class NucleusClient implements AutoCloseable {
                 java.nio.channels.SocketChannel ch = unixSocket(config.host);
                 NucleusClient c = new NucleusClient(ch, java.nio.channels.Channels.newInputStream(ch),
                         java.nio.channels.Channels.newOutputStream(ch), null);
+                c.made = copy(config);
                 return c.login(config);
             } catch (IOException e) {
                 throw NucleusException.unreachable(config.host, e);
@@ -374,12 +453,15 @@ public final class NucleusClient implements AutoCloseable {
             Socket s = new Socket();
             s.connect(new InetSocketAddress(config.host, config.port), config.timeoutMillis);
             s.setTcpNoDelay(true);
+            java.net.InetAddress reached = s.getInetAddress();
             if (config.tls) {
                 // The handshake starts at once; the server sees it (DOCS §10).
                 s = Tls.wrap(s, config);
             }
             NucleusClient c = new NucleusClient(s, s.getInputStream(), s.getOutputStream(),
                     s instanceof javax.net.ssl.SSLSocket ssl ? ssl : null);
+            c.made = copy(config);
+            c.reached = reached;
             return c.login(config);
         } catch (IOException e) {
             throw NucleusException.unreachable(config.host + ":" + config.port, e);
@@ -466,6 +548,10 @@ public final class NucleusClient implements AutoCloseable {
                         c.serverVersion = r.str();
                         c.sessionId = r.u32();
                         if (c.version >= 12) c.role = r.u8();
+                        if (c.version >= 17) {
+                            c.secret = new byte[16];
+                            for (int i = 0; i < 16; i++) c.secret[i] = (byte) r.u8();
+                        }
                     }
                     case 'R' -> {
                         c.setStatus(m.body);
@@ -1636,6 +1722,7 @@ public final class NucleusClient implements AutoCloseable {
 
     /** A frame into the output buffer, not yet flushed. */
     private void write(char kind, byte[] body) throws IOException {
+        if (kind == 'Q' || kind == 'O' || kind == 'w' || kind == 'k') requests++;
         ByteBuffer h = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN);
         h.put((byte) kind).putInt(body.length);
         out.write(h.array());

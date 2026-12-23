@@ -177,7 +177,7 @@ for lang in "${langs[@]}"; do
       cc -std=c99 -Wall -Wextra -Werror ${cflags[@]+"${cflags[@]}"} -c -o "$work/cpp/nucleus.o" "$root/drivers/c/nucleus.c"
       for src in "$root/drivers/cpp/test/test_nucleus.cpp" "$root/examples/cpp/quickstart.cpp"; do
         exe="$work/cpp/$(basename "$src" .cpp)"
-        c++ -std=c++17 -Wall -Wextra -Werror -I"$root/drivers/c" -I"$root/drivers/cpp" \
+        c++ -std=c++17 -Wall -Wextra -Werror -pthread -I"$root/drivers/c" -I"$root/drivers/cpp" \
           -o "$exe" "$src" "$work/cpp/nucleus.o" ${clibs[@]+"${clibs[@]}"}
         "$exe"
       done ;;

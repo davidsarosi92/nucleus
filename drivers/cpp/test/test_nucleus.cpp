@@ -3,11 +3,13 @@
 
 // The C++ driver against a running nucleus server (NUCLEUS_HOST,
 // NUCLEUS_PORT; scripts/driver-tests.sh starts one).
+#include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include "nucleus.hpp"
 
@@ -515,6 +517,26 @@ int main() {
         } catch (const Error& e) {
             CHECK(e.code() == "42704");
         }
+    }
+    {
+        // A running statement cancelled, and that one alone.
+        Connection db(config());
+        auto token = db.cancel_token();
+        std::thread t([token] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            CHECK(token.cancel());
+        });
+        try {
+            db.query("SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b "
+                     "WHERE a.a + b.b = -1");
+            CHECK(false);
+        } catch (const Error& e) {
+            CHECK(e.code() == "57014");
+        }
+        t.join();
+        db.query("SELECT 1");
+        CHECK(!token.cancel());
+        db.query("SELECT 1");
     }
     if (failures) {
         std::cerr << failures << " check(s) failed\n";

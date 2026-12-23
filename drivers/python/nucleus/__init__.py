@@ -111,7 +111,7 @@ def TimestampFromTicks(ticks):
 # subject's key presented (present_subject_key); 9: requests on a
 # collection's documents (collection); 10: waiting on a stream
 # (wait_stream, stream_of).
-PROTOCOL_VERSION = 12
+PROTOCOL_VERSION = 17
 # A server's role (the Welcome, protocol version 12).
 ROLE_PRIMARY = 0
 ROLE_REPLICA = 1
@@ -666,6 +666,79 @@ class _Scram:
             raise InterfaceError("the server could not prove it knows the password")
 
 
+def _open_socket(host, port, timeout, tls, name):
+    """A connected socket: to ``host``'s Unix socket when it is a path,
+    else over TCP, with TLS (its certificate checked for ``name``) if
+    ``tls`` asks for it."""
+    secure, ca, verify, cert, key = tls
+    if isinstance(host, str) and host.startswith("/"):
+        # The server's Unix socket (``nucleus server --socket``), on this
+        # machine: no TLS there.
+        if secure:
+            raise InterfaceError("TLS is not offered on a Unix socket")
+        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(host)
+        except OSError:
+            sock.close()
+            raise
+        return sock
+    sock = _socket.create_connection((host, port), timeout=timeout)
+    try:
+        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+        if secure:
+            # The handshake starts at once; the server sees it (DOCS §10).
+            ctx = _ssl.create_default_context(cafile=ca)
+            if not verify:
+                ctx.check_hostname = False
+                ctx.verify_mode = _ssl.CERT_NONE
+            if cert is not None:
+                ctx.load_cert_chain(cert, key)
+            sock = ctx.wrap_socket(sock, server_hostname=name)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+class CancelToken:
+    """Cancels one statement of a connection (``Connection.cancel_token``),
+    from any thread."""
+
+    def __init__(self, dial, session, secret, request):
+        self._dial = dial
+        self._body = (_struct.pack("<HI", PROTOCOL_VERSION, session) + secret
+                      + _struct.pack("<Q", request))
+
+    def cancel(self):
+        """Asks the server to stop the statement, over a connection of its
+        own.  True: it was still to be answered, and ends with ``57014``
+        (``OperationalError``) unless it finishes first; False: it had
+        ended, and nothing is stopped — never the statement after it."""
+        try:
+            sock = self._dial()
+        except OSError as e:
+            raise OperationalError(f"cannot connect to cancel the statement: {e}", "08001") from e
+        try:
+            sock.sendall(_frame(b"q", self._body))
+            got = bytearray()
+            while len(got) < 5 or len(got) < 5 + _struct.unpack_from("<I", got, 1)[0]:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise OperationalError("the cancellation was not answered", "08006")
+                got += chunk
+        except OSError as e:
+            raise OperationalError(f"the cancellation was not answered: {e}", "08006") from e
+        finally:
+            sock.close()
+        r = _Reader(bytes(got[5:]))
+        if got[:1] == b"E":
+            raise _server_error(r)
+        r.str()
+        return r.unpack("<Q")[0] != 0
+
+
 class Connection:
     """A connection to a nucleus server, or to a database in this process
     (see ``connect``)."""
@@ -689,6 +762,9 @@ class Connection:
         # refused (08007), not run alone on another server.
         self._lost = False
         self._again = None  # the settings, with several servers
+        self._dial = None  # a second connection to its server (cancel_token)
+        self._secret = None  # the session's, for it (protocol version 17)
+        self._requests = 0  # Q, O, w and k messages sent, as the server counts
         self.server_host, self.server_port = host, port
         if hosts or target != "primary":
             self._cluster(dict(host=host, port=port, user=user, password=password,
@@ -701,26 +777,12 @@ class Connection:
             self._sock = _stream
         else:
             try:
-                if isinstance(host, str) and host.startswith("/"):
-                    # The server's Unix socket (``nucleus server --socket``),
-                    # on this machine: no TLS there.
-                    if tls or tls_ca is not None:
-                        raise InterfaceError("TLS is not offered on a Unix socket")
-                    self._sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-                    self._sock.settimeout(timeout)
-                    self._sock.connect(host)
-                else:
-                    self._sock = _socket.create_connection((host, port), timeout=timeout)
-                    self._sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
-                if tls or tls_ca is not None:
-                    # The handshake starts at once; the server sees it (DOCS §10).
-                    ctx = _ssl.create_default_context(cafile=tls_ca)
-                    if not tls_verify:
-                        ctx.check_hostname = False
-                        ctx.verify_mode = _ssl.CERT_NONE
-                    if tls_cert is not None:
-                        ctx.load_cert_chain(tls_cert, tls_key)
-                    self._sock = ctx.wrap_socket(self._sock, server_hostname=host)
+                tls_settings = (tls or tls_ca is not None, tls_ca, tls_verify, tls_cert, tls_key)
+                self._sock = _open_socket(host, port, timeout, tls_settings, host)
+                # For a cancellation: the address reached, not its name.
+                at, on = ((host, port) if isinstance(host, str) and host.startswith("/")
+                          else self._sock.getpeername()[:2])
+                self._dial = lambda: _open_socket(at, on, timeout or 10.0, tls_settings, host)
             except OSError as e:
                 raise OperationalError(f"cannot connect to {host}:{port}: {e}", "08001") from e
         self._sock.settimeout(None)
@@ -781,6 +843,8 @@ class Connection:
                 (self.session_id,) = r.unpack("<I")
                 if self._version >= 12:
                     (self.role,) = r.unpack("<B")
+                if self._version >= 17:
+                    self._secret = bytes(r.take(16))
             elif kind == b"R":
                 self._ready(body)
                 return
@@ -881,12 +945,32 @@ class Connection:
             return e
         return OperationalError(f"connection lost: {e}", "08006")
 
+    def cancel_token(self):
+        """What cancels the *next* statement sent on this connection, from
+        another thread while it runs::
+
+            token = db.cancel_token()
+            threading.Timer(5, token.cancel).start()
+            db.execute("SELECT ...")      # OperationalError 57014
+
+        Taken before the statement, it names that one alone: used late it
+        stops nothing, used early the statement ends as it starts.  The
+        connection goes on after (a transaction block has failed, as after
+        any error).  ``NotSupportedError`` where there is no way to: a
+        server older than protocol version 17, a database in this
+        process."""
+        if self._dial is None or self._secret is None:
+            raise NotSupportedError("this connection's statements cannot be cancelled", "0A000")
+        return CancelToken(self._dial, self.session_id, self._secret, self._requests + 1)
+
     def wait_commit(self, token, timeout_ms):
         """Waits until this server's snapshot has commit ``token``, at most
         ``timeout_ms``: whether it does."""
         return bool(self.query("SELECT nc_wait_commit($1, $2)", (token, timeout_ms))[-1].rows[0][0])
 
     def _send(self, kind, body):
+        if kind in (b"Q", b"O", b"w", b"k"):
+            self._requests += 1
         self._sock.sendall(_frame(kind, body))
 
     def _fill(self, n):
@@ -988,6 +1072,7 @@ class Connection:
                 window += m
                 n += 1
                 nxt = next(pending, None)
+            self._requests += n
             self._sock.sendall(window)
             for _ in range(n):
                 results, error = self._replies()

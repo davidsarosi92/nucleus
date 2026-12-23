@@ -115,16 +115,16 @@ a server they agree on the lower of theirs.
 | driver | version | speaks protocol | with this server | embedded engine |
 |---|---|---|---|---|
 | Rust (`nucleus-client`) | 0.4.7 | 17 | protocol 17 | — |
-| Python | 0.3.1 | 12 | protocol 12 | this release's (store 1–4) |
-| Django backend | 0.2.1 | 12 | protocol 12 | — |
-| JavaScript / TypeScript | 0.1.3 | 12 | protocol 12 | this release's (store 1–4) |
-| Java | 0.2.2 | 12 | protocol 12 | — |
-| Hibernate dialect | 0.1.2 | 12 | protocol 12 | — |
-| Android | 0.2.2 | 12 | protocol 12 | this release's (store 1–4) |
-| C | 0.1.1 | 12 | protocol 12 | — |
-| C++ | 0.1.1 | 12 | protocol 12 | — |
-| Swift | 0.1.2 | 12 | protocol 12 | this release's (store 1–4) |
-| Dart / Flutter | 0.1.2 | 12 | protocol 12 | — |
+| Python | 0.3.1 | 17 | protocol 17 | this release's (store 1–4) |
+| Django backend | 0.2.1 | 17 | protocol 17 | — |
+| JavaScript / TypeScript | 0.1.3 | 17 | protocol 17 | this release's (store 1–4) |
+| Java | 0.2.2 | 17 | protocol 17 | — |
+| Hibernate dialect | 0.1.2 | 17 | protocol 17 | — |
+| Android | 0.2.2 | 17 | protocol 17 | this release's (store 1–4) |
+| C | 0.1.1 | 17 | protocol 17 | — |
+| C++ | 0.1.1 | 17 | protocol 17 | — |
+| Swift | 0.1.2 | 17 | protocol 17 | this release's (store 1–4) |
+| Dart / Flutter | 0.1.2 | 17 | protocol 17 | — |
 
 ## How the versions move
 

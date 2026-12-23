@@ -65,6 +65,22 @@ Tests: `npm test`; example: `examples/js/quickstart.ts`.
 Types from your schema: `nucleus codegen ts <db> --out schema.ts` writes an
 interface per table with its `select` and `fromRow(row)` (DOCS §8.37).
 
+## Cancelling a statement
+
+```ts
+const stop = new AbortController();
+setTimeout(() => stop.abort(), 5000);
+await db.query("SELECT ...", [], { signal: stop.signal });   // rejects: code 57014
+```
+
+The signal cancels its own statement and no other of the connection's:
+not sent yet, it is not sent; running, the server stops it, asked over a
+connection of its own (protocol version 17); ended, nothing.  The
+connection goes on.  A database in this process, one over HTTP and an
+older server cannot stop a statement that runs: it goes to its end.
+
+> **New in 0.4.8.** `{ signal }` on `query` and `queryAll`.
+
 ## A pool
 
 > **New in 0.4.7.** `Pool`, a pool of connections (Node), as the Python driver's.

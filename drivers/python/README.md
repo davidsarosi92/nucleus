@@ -80,6 +80,23 @@ the files and searches them (`found == 0`: none of their values is left).  Tests
 Types from your schema: `nucleus codegen python <db> --out schema.py` writes
 a dataclass per table with its `SELECT` and `from_row(row)` (DOCS §8.37).
 
+## Cancelling a statement
+
+```python
+token = db.cancel_token()                  # of the next statement
+threading.Timer(5, token.cancel).start()   # from another thread
+db.execute("SELECT ...")                   # OperationalError, code 57014
+```
+
+It names that one alone: late, it stops nothing — never the
+statement after it — and early, the statement ends as it starts.  The
+server answers over a connection of its own (protocol version 17;
+`NotSupportedError` from
+an older server and for a database in this process), the statement ends with `57014`, and the connection goes on.  `cancel()` is
+`True` if the statement was still to be answered.
+
+> **New in 0.4.8.** `Connection.cancel_token()`.
+
 ## In this process (the embedded edition)
 
 The same API on a database in a directory, or in memory, inside this

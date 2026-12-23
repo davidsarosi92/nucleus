@@ -43,6 +43,22 @@ query, it throws when read again — 0.4.6, it ended before), `copy(sql, text:)`
 `NucleusError` with `code` (SQLSTATE), `message` and `hint`.  No TLS in
 this build.
 
+## Cancelling a statement
+
+```swift
+let token = db.cancelToken()                      // of the next statement
+DispatchQueue.global().asyncAfter(deadline: .now() + 5) { try? token?.cancel() }
+try db.query("SELECT ...")                        // throws NucleusError, code 57014
+```
+
+It names that one alone: late, it stops nothing — never the
+statement after it — and early, the statement ends as it starts.  The
+server answers over a connection of its own (protocol version 17;
+nil from an older
+server and for a database in the app), the statement ends with `57014`, and the connection goes on.
+
+> **New in 0.4.8.** `Connection.cancelToken()`.
+
 ## Building the engine for iOS
 
 ```sh

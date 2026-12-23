@@ -45,7 +45,7 @@ export type { PlainValue } from "./columns.ts";
 // subject's key presented (presentSubjectKey); 9: requests on a
 // collection's documents (collection); 10: waiting on a stream
 // (waitStream, streamOf).
-export const PROTOCOL_VERSION = 12;
+export const PROTOCOL_VERSION = 17;
 
 /** A server's role, from the Welcome (protocol version 12). */
 export const ROLE_PRIMARY = 0;
@@ -1153,6 +1153,20 @@ export function setTransport(t: (options: ConnectOptions) => Promise<Socket>): v
   transport = t;
 }
 
+/** How one statement runs (`Client.query`, `queryAll`). */
+export interface QueryOptions {
+  /** Aborted, it cancels this statement — and no other of the
+   *  connection's, whenever it comes: not sent yet, it is not sent;
+   *  running, the server is asked, over a connection of its own, to stop
+   *  it (protocol version 17); ended, nothing.  A cancelled statement
+   *  rejects with `57014`, and the connection goes on.  A database in this
+   *  process, HTTP and an older server cannot stop one that runs: it goes
+   *  to its end. */
+  signal?: AbortSignal;
+}
+
+const cancelled = () => new NucleusError("canceling statement due to user request", "57014");
+
 type Message = { kind: string; body: Buffer };
 type Status = "idle" | "transaction" | "failed";
 
@@ -1175,6 +1189,12 @@ export class Client {
   status: Status = "idle";
   serverVersion = "";
   sessionId = 0;
+  /** A second connection to its server (null: none can be made). */
+  dial: (() => Promise<Socket>) | null = null;
+  /** The session's secret, for a cancellation (protocol version 17). */
+  secret: Buffer | null = null;
+  /** `Q`, `O`, `w` and `k` messages sent, as the server counts them. */
+  requests = 0;
   /** The protocol version agreed with the server. */
   version = PROTOCOL_VERSION;
   /** A stream the server is still sending. */
@@ -1343,6 +1363,9 @@ export class Client {
     this.version = n.version;
     this.serverVersion = n.serverVersion;
     this.sessionId = n.sessionId;
+    this.dial = n.dial;
+    this.secret = n.secret;
+    this.requests = n.requests;
     this.role = n.role;
     this.serverHost = n.serverHost;
     this.serverPort = n.serverPort;
@@ -1372,11 +1395,19 @@ export class Client {
       c.version = socket.version;
       return c;
     }
-    if (options.webSocket !== undefined) return Client.hello(await openWebSocket(options.webSocket, options.timeoutMs), options);
+    if (options.webSocket !== undefined) {
+      const url = options.webSocket;
+      const dial = () => openWebSocket(url, options.timeoutMs);
+      const c = await Client.hello(await dial(), options);
+      c.dial = dial;
+      return c;
+    }
     if (transport === null) {
       throw new NucleusError("no network here: a browser reaches a database in the page (file:, :memory:), not a server");
     }
-    const c = await Client.hello(await transport(options), options);
+    const open = transport;
+    const c = await Client.hello(await open(options), options);
+    c.dial = () => open(options);
     c.serverHost = options.host ?? "127.0.0.1";
     c.serverPort = options.port ?? DEFAULT_PORT;
     return c;
@@ -1433,6 +1464,7 @@ export class Client {
         c.serverVersion = r.str();
         c.sessionId = r.u32();
         if (c.version >= 12) c.role = r.u8();
+        if (c.version >= 17) c.secret = Buffer.from(m.body.subarray(m.body.length - 16));
       } else if (m.kind === "R") {
         c.setStatus(m.body);
         return c;
@@ -1446,12 +1478,47 @@ export class Client {
     }
   }
 
+  /** Asks the server, over a connection of its own, to stop this session's
+   *  request `n` alone: whether it was still to be answered. */
+  private async cancelRequest(n: number): Promise<boolean> {
+    if (this.dial === null || this.secret === null) return false;
+    const body = new Writer().u16(PROTOCOL_VERSION).u32(this.sessionId).bytes();
+    const number = new Writer().i64(BigInt(n)).bytes();
+    const c = new Client(await this.dial());
+    try {
+      c.socket.write(frame("q", Buffer.concat([body, this.secret, number])));
+      const m = await c.read();
+      const r = new Reader(m.body);
+      if (m.kind === "E") throw r.serverError();
+      r.str();
+      return r.u64() !== 0n;
+    } finally {
+      c.socket.destroy();
+    }
+  }
+
   /** Runs `sql`; the result of each statement.  A failing statement
-   * rejects with its error. */
-  queryAll(sql: string, params: Value[] = []): Promise<Result[]> {
+   * rejects with its error.  `options.signal` cancels it: see
+   * `QueryOptions`. */
+  queryAll(sql: string, params: Value[] = [], options: QueryOptions = {}): Promise<Result[]> {
+    const signal = options.signal;
+    if (signal?.aborted) return Promise.reject(cancelled());
     // A stream left unfinished is closed first: one result at a time.
     void this.active?.interrupt();
     const run = async (): Promise<Result[]> => {
+      if (signal === undefined) return whole();
+      // Aborted while it waited its turn: not sent.
+      if (signal.aborted) throw cancelled();
+      // While it runs, `requests` is this statement's number.
+      const stop = () => void this.cancelRequest(this.requests).catch(() => undefined);
+      signal.addEventListener("abort", stop, { once: true });
+      try {
+        return await whole();
+      } finally {
+        signal.removeEventListener("abort", stop);
+      }
+    };
+    const whole = async (): Promise<Result[]> => {
       if (this.again === null) {
         this.sendQuery(sql, params, 0, 0);
         const [results, error] = await this.replies();
@@ -1542,6 +1609,7 @@ export class Client {
           size += m.length;
           end++;
         }
+        this.requests += window.length;
         this.socket.write(Buffer.concat(window, size));
         for (; at < end; at++) {
           const [results, error] = await this.replies();
@@ -1652,6 +1720,7 @@ export class Client {
     void this.active?.interrupt();
     const run = async (): Promise<void> => {
       const body = new Writer().u8(action).str(subject).u32(32).bytes();
+      this.requests++;
       this.socket.write(frame("k", Buffer.concat([body, Buffer.from(secret)])));
       let error: NucleusError | null = null;
       for (;;) {
@@ -1765,6 +1834,7 @@ export class Client {
     void this.active?.interrupt();
     const run = async (): Promise<number> => {
       const w = new Writer().str(stream).i64(BigInt(after)).u32(timeoutMs);
+      this.requests++;
       this.socket.write(frame("w", w.bytes()));
       const [results, error] = await this.replies();
       if (error) throw error;
@@ -1793,6 +1863,7 @@ export class Client {
         .str(documentText(parts.sort))
         .i64(BigInt(parts.skip ?? 0))
         .i64(BigInt(parts.limit ?? 0));
+      this.requests++;
       this.socket.write(frame("O", w.bytes()));
       const [results, error] = await this.replies();
       if (error) throw error;
@@ -1805,6 +1876,7 @@ export class Client {
 
   /** Sends `Q`: rows `fetch` at a time (0: all at once; from version 6). */
   sendQuery(sql: string, params: Value[], format: number, fetch: number): void {
+    this.requests++;
     this.socket.write(frame("Q", this.queryBody(sql, params, format, fetch)));
   }
 
@@ -1924,6 +1996,7 @@ export class Client {
         this.collected = [];
         try {
           await send(columns);
+          this.requests++;
           const all = [frame("Q", this.queryBody(sql, [], 0, 0)), ...this.collected, frame("e", Buffer.alloc(0))];
           this.socket.write(Buffer.concat(all));
         } finally {
@@ -1969,9 +2042,10 @@ export class Client {
     return next;
   }
 
-  /** Runs one statement (or several: the last one's result). */
-  async query(sql: string, params: Value[] = []): Promise<Result> {
-    const all = await this.queryAll(sql, params);
+  /** Runs one statement (or several: the last one's result).
+   * `options.signal` cancels it: see `QueryOptions`. */
+  async query(sql: string, params: Value[] = [], options: QueryOptions = {}): Promise<Result> {
+    const all = await this.queryAll(sql, params, options);
     return all[all.length - 1] ?? new Result([], [], "", 0);
   }
 

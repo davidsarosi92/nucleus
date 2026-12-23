@@ -40,8 +40,9 @@ extern "C" {
  * a hint; 6: results stream, fetched in batches; 7: columnar results;
  * 8: a subject's key presented (nc_present_subject_key); 9: requests on a
  * collection's documents (nc_document); 10: waiting on a stream
- * (nc_wait_stream). */
-#define NC_PROTOCOL_VERSION 12
+ * (nc_wait_stream); 17: a running statement cancelled (nc_cancel; 11, 13 to
+ * 16 are the servers' own). */
+#define NC_PROTOCOL_VERSION 17
 /* Rows a cursor asks the server for at a time. */
 #define NC_DEFAULT_FETCH 1000
 /* Rows a columnar batch holds when none is given. */
@@ -280,6 +281,26 @@ int nc_copy_start(nc_conn *c, const char *sql, nc_error *err);
 int nc_copy_write(nc_conn *c, const void *data, size_t len, nc_error *err);
 int64_t nc_copy_end(nc_conn *c, const char *fail, nc_error *err);
 int64_t nc_copy(nc_conn *c, const char *sql, const void *data, size_t len, nc_error *err);
+
+/* Cancels a statement while it runs (protocol version 17), from any
+ * thread, over a connection of its own.  A token names one statement: the
+ * NEXT one sent on c (nc_query, a cursor, a document request, a stream
+ * wait; of nc_pipeline the first), so it is taken before it, on c's thread.
+ *
+ *     nc_cancel_token *t = nc_cancel_token_new(db);
+ *     ... another thread: nc_cancel(t, &err);
+ *     nc_result *r = nc_query(db, "SELECT ...", NULL, 0, &err);  (57014)
+ *     nc_cancel_token_free(t);
+ *
+ * nc_cancel: 1 the statement was still to be answered — it ends with 57014,
+ * unless it finishes first, and the connection goes on; 0 it had ended:
+ * nothing is stopped, never the statement after it; -1 with err: the server
+ * was not reached.  nc_cancel_token_new is NULL from a server older than
+ * version 17 and on nc_connect_io's connections. */
+typedef struct nc_cancel_token nc_cancel_token;
+nc_cancel_token *nc_cancel_token_new(const nc_conn *c);
+int nc_cancel(const nc_cancel_token *t, nc_error *err);
+void nc_cancel_token_free(nc_cancel_token *t);
 
 /* 0 idle, 1 in a transaction block, 2 in a failed block. */
 int nc_status(const nc_conn *c);

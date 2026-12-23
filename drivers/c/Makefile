@@ -21,7 +21,7 @@ $(OUT)/libnucleus.a: $(OUT)/nucleus.o
 test: $(OUT)/test_nucleus
 
 $(OUT)/test_nucleus: test/test_nucleus.c $(OUT)/libnucleus.a
-	$(CC) $(CFLAGS) -I. -o $@ test/test_nucleus.c $(OUT)/libnucleus.a $(LDLIBS)
+	$(CC) $(CFLAGS) -pthread -I. -o $@ test/test_nucleus.c $(OUT)/libnucleus.a $(LDLIBS)
 
 clean:
 	rm -rf $(OUT)

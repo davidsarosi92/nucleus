@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `{ signal }` on `query` and `queryAll`: an `AbortSignal` cancels that
+  statement, and no other, while it runs (protocol version 17).
+
 ## 0.1.3 — 2026-12-23 (preview)
 
 - `Pool` (Node; `PoolOf` for any `connect` function): `query`,

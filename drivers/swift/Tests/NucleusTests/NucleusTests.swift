@@ -79,6 +79,25 @@ final class NucleusTests: XCTestCase {
         XCTAssertEqual(try other.query("SELECT body FROM \(t)").rows[0][0], .text("held"))
     }
 
+    /// A running statement cancelled, and that one alone.
+    func testCancel() throws {
+        let db = try connect()
+        let token = try XCTUnwrap(db.cancelToken())
+        let done = expectation(description: "cancelled")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+            XCTAssertEqual(try? token.cancel(), true)
+            done.fulfill()
+        }
+        assertFails("57014") {
+            try db.query("SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b "
+                + "WHERE a.a + b.b = -1")
+        }
+        wait(for: [done], timeout: 10)
+        try db.query("SELECT 1")
+        XCTAssertFalse(try token.cancel())
+        try db.query("SELECT 1")
+    }
+
     func testPassword() throws {
         _ = try connect()
         let env = ProcessInfo.processInfo.environment

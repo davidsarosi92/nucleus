@@ -30,6 +30,8 @@ public class NucleusStatement implements Statement {
     /** The results of the last execution, the current one first. */
     private final List<Object> results = new ArrayList<>();
     private NucleusResultSet current;
+    /** What cancels the last execution (nothing, once it has ended); null before the first. */
+    private volatile NucleusClient.CancelToken running;
     private long updateCount = -1;
     private ResultSet generated;
     private final List<String> batch = new ArrayList<>();
@@ -67,6 +69,7 @@ public class NucleusStatement implements Statement {
         connection.beforeStatement(text);
         try {
             if (fetchSize > 0 && !wantKeys && !connection.getAutoCommit() && single(text)) {
+                running = c.cancelToken();
                 NucleusClient.Cursor cursor = c.cursor(fetchSize, text, params);
                 cursor.hasNext(); // the columns arrive before the rows
                 List<Column> cols = cursor.columns();
@@ -83,6 +86,7 @@ public class NucleusStatement implements Statement {
                 advance();
                 return;
             }
+            running = c.cancelToken();
             List<Result> all = c.queryAll(text, params);
             connection.afterStatement();
             for (Result r : all) {
@@ -377,9 +381,21 @@ public class NucleusStatement implements Statement {
         connection.statementTimeout(seconds);
     }
 
+    /**
+     * Cancels this statement's execution from another thread: it ends with {@code 57014}, and
+     * the connection goes on. Nothing when it has ended — what another statement of the
+     * connection runs is never stopped. A batch is not cancelled.
+     */
     @Override
     public void cancel() throws SQLException {
-        throw new SQLFeatureNotSupportedException("cancelling a running statement: set a query timeout instead");
+        open();
+        NucleusClient.CancelToken t = running;
+        if (t == null) return;
+        try {
+            t.cancel();
+        } catch (NucleusException e) {
+            throw NucleusConnection.sqlError(e);
+        }
     }
 
     @Override public SQLWarning getWarnings() throws SQLException { open(); return null; }

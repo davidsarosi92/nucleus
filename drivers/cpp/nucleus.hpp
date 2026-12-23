@@ -22,6 +22,7 @@
 #include <cstring>
 #include <deque>
 #include <istream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -524,6 +525,26 @@ inline std::string Value::str() const {
     return s;
 }
 
+/// Cancels one statement (Connection::cancel_token), from any thread.
+class CancelToken {
+public:
+    /// true: the statement was still to be answered — it ends with `57014`,
+    /// unless it finishes first; false: it had ended, nothing is stopped.
+    bool cancel() const {
+        nc_error err;
+        int r = nc_cancel(token_.get(), &err);
+        if (r < 0) throw Error(err.message, err.code, err.hint);
+        return r == 1;
+    }
+
+private:
+    friend class Connection;
+    explicit CancelToken(nc_cancel_token* t) : token_(t, nc_cancel_token_free) {
+        if (!t) throw Error("this connection's statements cannot be cancelled", "0A000", "");
+    }
+    std::shared_ptr<nc_cancel_token> token_;
+};
+
 /// A connection; closes when destroyed.  One thread at a time.
 class Collection;
 class StreamOf;
@@ -773,6 +794,13 @@ public:
             throw;
         }
     }
+
+    /// What cancels the *next* statement sent here, from another thread
+    /// while it runs (`57014`; the connection goes on): taken before it, it
+    /// names that one alone — late, it stops nothing.  Throws `0A000` where
+    /// there is no way to (a server older than protocol version 17, a
+    /// connection over a transport of the caller's).
+    CancelToken cancel_token() const { return CancelToken(nc_cancel_token_new(conn_)); }
 
     /// 0 idle, 1 in a transaction block, 2 in a failed block.
     int status() const { return nc_status(conn_); }

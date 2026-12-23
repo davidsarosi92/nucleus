@@ -16,6 +16,7 @@
 
 #ifndef _WIN32
 #include <netdb.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -1459,6 +1460,73 @@ static int cluster(void) {
 #endif
 }
 
+static const char *const LONG_QUERY =
+    "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b WHERE a.a + b.b = -1";
+
+#ifndef _WIN32
+static void *cancel_soon(void *arg) {
+    nc_error err;
+    struct timespec t = {0, 200 * 1000 * 1000};
+    nanosleep(&t, NULL);
+    CHECK(nc_cancel(arg, &err) == 1);
+    return NULL;
+}
+#endif
+
+/* A running statement cancelled; a cancellation stops its own alone. */
+static void cancellation_on(const nc_config *cfg) {
+    nc_error err;
+    nc_conn *db = nc_connect(cfg, &err);
+    nc_cancel_token *first, *next;
+    CHECK(db != NULL);
+    if (!db) return;
+    first = nc_cancel_token_new(db);
+    CHECK(first != NULL);
+    if (first) {
+#ifndef _WIN32
+        pthread_t thread;
+        pthread_create(&thread, NULL, cancel_soon, first);
+        CHECK(nc_query(db, LONG_QUERY, NULL, 0, &err) == NULL);
+        CHECK(strcmp(err.code, "57014") == 0);
+        pthread_join(thread, NULL);
+#else
+        nc_result_free(must(db, "SELECT 1", NULL, 0));
+#endif
+        /* The session goes on; late, it stops nothing. */
+        CHECK(nc_status(db) == 0);
+        nc_result_free(must(db, "SELECT 1", NULL, 0));
+        CHECK(nc_cancel(first, &err) == 0);
+        /* Early: the next statement, not the one after it. */
+        next = nc_cancel_token_new(db);
+        CHECK(nc_cancel(next, &err) == 1);
+        CHECK(nc_query(db, "SELECT 1", NULL, 0, &err) == NULL);
+        CHECK(strcmp(err.code, "57014") == 0);
+        nc_result_free(must(db, "SELECT 1", NULL, 0));
+        nc_cancel_token_free(next);
+    }
+    nc_cancel_token_free(first);
+    nc_close(db);
+}
+
+static void cancellation(void) {
+    nc_config cfg = config();
+    const char *path = getenv("NUCLEUS_SOCKET"), *ca = getenv("NUCLEUS_TLS_CA");
+    cancellation_on(&cfg);
+    if (ca && nc_tls_supported()) {
+        cfg.tls_ca = ca;
+        cancellation_on(&cfg);
+        cfg.tls_ca = NULL;
+    }
+#ifndef _WIN32
+    if (path) {
+        cfg.host = path;
+        cancellation_on(&cfg);
+    }
+#else
+    (void)path;
+#endif
+}
+
 int main(void) {
     if (getenv("NUCLEUS_CLUSTER")) return cluster();
     types_both_ways();
@@ -1484,6 +1552,7 @@ int main(void) {
     streams();
     queues();
     live_queries();
+    cancellation();
     targets();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

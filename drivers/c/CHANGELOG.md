@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `nc_cancel_token_new`, `nc_cancel`, `nc_cancel_token_free`: the next
+  statement, and that one alone, cancelled from another thread while it
+  runs (protocol version 17).
+
 ## 0.1.1 — 2026-12-22 (preview)
 
 - Fixed: a cursor (`nc_cursor_open`) stopped by another statement on its

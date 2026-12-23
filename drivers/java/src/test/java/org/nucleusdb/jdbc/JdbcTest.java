@@ -331,6 +331,37 @@ public final class JdbcTest {
             }
         });
 
+        test("cancel", () -> {
+            try (Connection c = connect(); Statement s = c.createStatement(); Statement other = c.createStatement()) {
+                s.cancel(); // nothing ran yet
+                Thread t = new Thread(() -> {
+                    try {
+                        Thread.sleep(200);
+                        other.cancel(); // runs nothing: stops nothing
+                        s.cancel();
+                    } catch (Exception e) {
+                        e.printStackTrace();
+                    }
+                });
+                t.start();
+                try {
+                    s.executeQuery("SELECT count(*) FROM generate_series(1, 100000) a, "
+                            + "generate_series(1, 100000) b WHERE a.a + b.b = -1");
+                    check(false, "cancelled");
+                } catch (SQLException e) {
+                    equal(e.getSQLState(), "57014", "cancelled");
+                }
+                t.join();
+                try (ResultSet r = s.executeQuery("SELECT 1")) {
+                    check(r.next(), "the connection goes on");
+                }
+                s.cancel(); // ended: nothing
+                try (ResultSet r = other.executeQuery("SELECT 1")) {
+                    check(r.next(), "another statement is not stopped");
+                }
+            }
+        });
+
         System.out.println("JDBC: " + passed + " tests passed");
     }
 }

@@ -172,6 +172,22 @@ to do about it (or is null).
   The data is a `String`, bytes, or a `Stream` of byte chunks (a file's
   `openRead()`).
 
+## Cancelling a statement
+
+```dart
+final stop = CancelToken();
+Timer(const Duration(seconds: 5), stop.cancel);
+await db.query('SELECT ...', const [], stop);   // throws: code 57014
+```
+
+The token cancels its own statement and no other of the connection's:
+not sent yet, it is not sent; running, the server stops it, asked over a
+connection of its own (protocol version 17); ended, nothing.  The
+connection goes on.  A database in the app and an older server cannot
+stop a statement that runs: it goes to its end.
+
+> **New in 0.4.8.** `CancelToken`, for `query` and `queryAll`.
+
 ## A pool
 
 > **New in 0.4.7.** `Pool`, a pool of connections, as the Python driver's.

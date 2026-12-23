@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `Connection.cancel_token()`: cancels the next statement, and that one
+  alone, from another thread while it runs (protocol version 17).
+
 ## 0.3.1 — 2026-12-23 (preview)
 
 - Fixed: after a server restart the pool lent each idle connection once

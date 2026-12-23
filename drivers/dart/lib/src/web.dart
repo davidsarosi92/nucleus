@@ -270,17 +270,22 @@ Future<Client> connect([ConnectOptions options = const ConnectOptions()]) async 
   if (url == null) {
     throw NucleusError('a page reaches a server over a WebSocket only: webSocket: wss://…/ncp', '08001');
   }
+  Future<Transport> dial() => _openWebSocket(url, options.timeout);
+  return Client.hello(await dial(), options, dial: dial);
+}
+
+Future<Transport> _openWebSocket(String url, Duration timeout) async {
   final ws = _WebSocket(url.toJS, ['ncp'.toJS].toJS)..binaryType = 'arraybuffer'.toJS;
   final opened = Completer<void>();
   ws.onopen = ((JSObject _) => opened.complete()).toJS;
   ws.onerror = ((JSObject _) {
     if (!opened.isCompleted) opened.completeError(NucleusError('cannot connect to $url', '08001'));
   }).toJS;
-  await opened.future.timeout(options.timeout, onTimeout: () {
+  await opened.future.timeout(timeout, onTimeout: () {
     ws.close();
     throw NucleusError('cannot connect to $url: timed out', '08001');
   });
-  return Client.hello(_WebSocketTransport(ws, url.startsWith('wss:')), options);
+  return _WebSocketTransport(ws, url.startsWith('wss:'));
 }
 
 /// Connects by a connection string: `:memory:` or `file:name?cache=64MB` a

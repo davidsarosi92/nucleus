@@ -14,6 +14,7 @@ library;
 
 export 'src/client.dart'
     show
+        CancelToken,
         Client,
         Collection,
         Change,

@@ -917,6 +917,45 @@ public final class NucleusTest {
         }
     }
 
+    private static final String LONG_QUERY = "SELECT count(*) FROM generate_series(1, 100000) a, "
+            + "generate_series(1, 100000) b WHERE a.a + b.b = -1";
+
+    /** A running statement cancelled, and that one alone. */
+    static void cancellation() {
+        List<Config> ways = new java.util.ArrayList<>(List.of(config()));
+        if (System.getenv("NUCLEUS_SOCKET") != null) ways.add(config().host(System.getenv("NUCLEUS_SOCKET")));
+        if (System.getenv("NUCLEUS_TLS_CA") != null) {
+            ways.add(config().tlsCa(java.nio.file.Path.of(System.getenv("NUCLEUS_TLS_CA"))));
+        }
+        for (Config way : ways) {
+            try (NucleusClient db = NucleusClient.connect(way)) {
+                NucleusClient.CancelToken token = db.cancelToken();
+                boolean[] stopped = new boolean[1];
+                Thread t = new Thread(() -> {
+                    try {
+                        Thread.sleep(200);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    stopped[0] = token.cancel();
+                });
+                t.start();
+                check("57014".equals(code(() -> db.query(LONG_QUERY))), "cancelled");
+                try {
+                    t.join();
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+                check(stopped[0], "the statement was running");
+                db.query("SELECT 1");
+                check(!token.cancel(), "late, it stops nothing");
+                check(db.cancelToken().cancel(), "early, it waits for its statement");
+                check("57014".equals(code(() -> db.query("SELECT 1"))), "the next statement");
+                db.query("SELECT 1");
+            }
+        }
+    }
+
     public static void main(String[] args) {
         String list = System.getenv("NUCLEUS_CLUSTER");
         if (list != null) {
@@ -934,8 +973,9 @@ public final class NucleusTest {
         run("a subject's key", NucleusTest::subjectKey);
         run("a stream's wait wakes", NucleusTest::streamWaitWakes);
         run("a live query wakes", NucleusTest::liveQueryWakes);
+        run("cancellation", NucleusTest::cancellation);
         run("targets", NucleusTest::targets);
-        check(cases == 17 && passed == 28, "all tests ran");
+        check(cases == 17 && passed == 29, "all tests ran");
         System.out.println(passed + " tests passed");
     }
 }
