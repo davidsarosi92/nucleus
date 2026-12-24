@@ -180,6 +180,20 @@ pub fn current() -> Arc<Who> {
         .unwrap_or_else(|| Arc::new(Who::system()))
 }
 
+/// The error of a write where only reading is allowed.
+pub(crate) fn read_only_here() -> Error {
+    Error::read_only("cannot execute this in a read-only transaction")
+}
+
+/// [`read_only_here`] if the current identity may only read: asked by
+/// what writes in transactions of its own.
+pub(crate) fn refuse_read_only() -> Result<()> {
+    if current().ceiling.read_only {
+        return Err(read_only_here());
+    }
+    Ok(())
+}
+
 /// `42501`: `what` needs an administrator.
 pub fn denied(what: &str) -> Error {
     Error::insufficient_privilege(format!("permission denied: {what}"))

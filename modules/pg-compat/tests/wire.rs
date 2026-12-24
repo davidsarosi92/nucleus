@@ -1152,3 +1152,39 @@ fn sessions_are_seen_and_stopped_by_their_process_ids() {
     assert_eq!(code, "57P01");
     assert_eq!(raw.s.read(&mut [0; 1]).unwrap(), 0, "closed after it");
 }
+
+/// A client that asks for a read-only session as it connects has one, or
+/// no session (gh #71).
+#[test]
+fn a_session_starts_read_only_when_asked_to() {
+    let addr = start(Config::trust());
+    let connect = |options: &str| {
+        postgres::Client::connect(
+            &format!("host=127.0.0.1 port={} user=nucleus {options}", addr.port()),
+            postgres::NoTls,
+        )
+    };
+    connect("")
+        .unwrap()
+        .batch_execute("CREATE TABLE ro (id int)")
+        .unwrap();
+    for options in [
+        "options='-c default_transaction_read_only=on'",
+        "options='-cstatement_timeout=0 --default-transaction-read-only=on'",
+    ] {
+        let mut c = connect(options).unwrap();
+        let e = c.batch_execute("INSERT INTO ro VALUES (1)").unwrap_err();
+        assert_eq!(e.code().unwrap().code(), "25006", "{options}");
+        let on: String = c
+            .query_one("SHOW transaction_read_only", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(on, "on");
+        c.batch_execute("BEGIN READ WRITE; INSERT INTO ro VALUES (1); COMMIT")
+            .unwrap();
+    }
+    let e = connect("options='-c default_transaction_read_only=perhaps'")
+        .err()
+        .expect("no session");
+    assert_eq!(e.code().unwrap().code(), "22023");
+}

@@ -10,6 +10,19 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- **A `READ ONLY` token or access rule could still write** by the
+  statements that work in transactions of their own, given the role's
+  privilege for them: `ALTER TABLE … SET (…)`, `SET STORAGE`, `SET
+  STORAGE POLICY` and `SET RETENTION` (which deletes rows), `CREATE INDEX
+  CONCURRENTLY`, `ALTER COLUMN … TYPE … CONCURRENTLY`, `CREATE`, `DROP`
+  and `ALTER BRANCH`, `ROTATE KEY`, and `SYNC`'s writes.  They are
+  refused now (`25006`), as every other write was (found with #71).
+- `SET default_transaction_read_only = on` and `SET SESSION
+  CHARACTERISTICS AS TRANSACTION READ ONLY` make the session's
+  transactions read-only unless they say `READ WRITE`; both were accepted
+  and did nothing (#71).  `SHOW` and `SET transaction_read_only`; `SET
+  SESSION CHARACTERISTICS` leaves the isolation level alone when it does
+  not name one.
 - An idle session of an embedded database that `nc_end_session` ended
   stayed listed, its transaction open, until its client's next word; it
   goes at once now, in the browser edition too (#70).

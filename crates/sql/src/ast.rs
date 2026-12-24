@@ -1006,6 +1006,9 @@ pub enum Statement {
     Release(String),
     /// `SET TRANSACTION …`.
     SetTransaction(TxnMode),
+    /// `SET SESSION CHARACTERISTICS AS TRANSACTION …`: the session's
+    /// defaults, those given.
+    SetCharacteristics(TxnMode),
     /// `SET name = value`.
     Set {
         /// Variable.

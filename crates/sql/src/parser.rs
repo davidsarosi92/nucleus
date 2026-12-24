@@ -1653,13 +1653,10 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kws(&["session", "characteristics", "as", "transaction"]) {
             let mode = self.txn_mode()?;
-            return Ok(Statement::Set {
-                name: "default_transaction_isolation".into(),
-                value: match mode.isolation {
-                    Some(IsolationLevel::Serializable) => "serializable".into(),
-                    _ => "repeatable read".into(),
-                },
-            });
+            if mode.as_of.is_some() {
+                return Err(self.error("a session reads at a past time by SET read_as_of"));
+            }
+            return Ok(Statement::SetCharacteristics(mode));
         }
         let _ = self.eat_kw("session") || self.eat_kw("local");
         if self.eat_kw("role") {

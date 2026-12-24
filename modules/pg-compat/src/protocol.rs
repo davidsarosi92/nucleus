@@ -779,6 +779,17 @@ fn serve(
         out.flush()?;
         return Ok(());
     }
+    // Asked for as the connection starts, a protection: kept or refused.
+    if let Some(on) = read_only_from_start(&params)
+        && let Err(e) = session.execute(&format!(
+            "SET default_transaction_read_only = '{}'",
+            on.replace('\'', "''")
+        ))
+    {
+        send_error(&mut out, &e)?;
+        out.flush()?;
+        return Ok(());
+    }
     out.write_all(&Msg::new(b'R').i32(0).finish())?;
     drop(login);
     // The client's zone (pgjdbc sends its JVM's), if nucleus knows it.
@@ -1720,6 +1731,31 @@ fn format_for(formats: &[i16], i: usize) -> i16 {
         1 => formats[0],
         _ => formats.get(i).copied().unwrap_or(0),
     }
+}
+
+/// `default_transaction_read_only` as a startup packet sets it: a
+/// parameter of its own, or in `options` (libpq's `PGOPTIONS`: `-c
+/// name=value`, `-cname=value`, `--name=value`), the last one counting.
+fn read_only_from_start(params: &HashMap<String, String>) -> Option<String> {
+    const NAME: &str = "default_transaction_read_only";
+    if let Some((_, v)) = params.iter().find(|(k, _)| k.eq_ignore_ascii_case(NAME)) {
+        return Some(v.clone());
+    }
+    let mut words = params.get("options")?.split_whitespace();
+    let mut last = None;
+    while let Some(w) = words.next() {
+        let set = match w.strip_prefix("--").or_else(|| w.strip_prefix("-c")) {
+            Some("") => words.next().unwrap_or(""),
+            Some(set) => set,
+            None => continue,
+        };
+        if let Some((name, value)) = set.split_once('=')
+            && name.replace('-', "_").eq_ignore_ascii_case(NAME)
+        {
+            last = Some(value.to_string());
+        }
+    }
+    last
 }
 
 #[cfg(test)]

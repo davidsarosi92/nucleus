@@ -6491,6 +6491,22 @@ as snapshot isolation; `SERIALIZABLE` as §5.2.  `SET
 default_transaction_isolation`; `SHOW transaction_isolation |
 server_version | …`.
 
+**A read-only session** (gh #71).  `SET default_transaction_read_only =
+on`, or `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` (it takes
+`ISOLATION LEVEL …` too, and leaves what it does not name): every
+transaction of the session from the next on is read-only — a write is
+`25006` — unless it says `READ WRITE` (`BEGIN READ WRITE`, or `SET
+TRANSACTION READ WRITE` before its first statement).  So it guards
+against a mistake, not against who writes the SQL: for that a role
+without the privilege, a token or an access rule that is `READ ONLY`
+(§9), which nothing in the session lifts.  `SHOW transaction_read_only`
+says how the current transaction is; `SET transaction_read_only` sets it
+as `SET TRANSACTION` does.  `RESET` and `DISCARD ALL` end it.  A client
+of the PostgreSQL front end may ask for it as it connects
+(`PGOPTIONS='-c default_transaction_read_only=on'`).
+
+> **Changed in 0.4.9.** `default_transaction_read_only` and `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` make the session read-only. Before, both were accepted and did nothing.
+
 **At a past time** (§M14.14 TT2).  `BEGIN [READ ONLY] AS OF TIMESTAMP
 expr` (also `AS OF SYSTEM TIME`, CockroachDB's words), `AS OF COMMIT n`,
 or `SET TRANSACTION AS OF …` before the block's first statement: the

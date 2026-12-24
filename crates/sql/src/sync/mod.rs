@@ -1382,6 +1382,7 @@ fn push(cx: &Context<'_>, device: &str, acked: u64, ws: &[Write]) -> Result<Vec<
     let user = crate::access::current_who()
         .map(|w| w.user.clone())
         .unwrap_or_default();
+    crate::access::refuse_read_only()?;
     let key = device_key(&user, device);
     let mut tries = 0;
     loop {

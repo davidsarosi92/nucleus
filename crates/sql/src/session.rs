@@ -359,6 +359,9 @@ pub struct Session {
     registry: Arc<Registry>,
     block: Option<Block>,
     default_isolation: IsolationLevel,
+    /// `default_transaction_read_only`: its transactions are read-only
+    /// unless they say `READ WRITE`.
+    default_read_only: bool,
     settings: BTreeMap<String, String>,
     /// The database's format record has been checked (or written).
     format_checked: bool,
@@ -466,6 +469,52 @@ fn options(mode: &TxnMode, default: IsolationLevel, read_only: bool) -> TxnOptio
     }
 }
 
+/// The session setting that makes its transactions read-only unless they
+/// say `READ WRITE`, and the one that is its transaction's own (gh #71).
+const DEFAULT_READ_ONLY: &str = "default_transaction_read_only";
+const READ_ONLY: &str = "transaction_read_only";
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// A setting that is on or off.
+fn switch(name: &str, value: &str) -> Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" | "t" | "y" => Ok(true),
+        "off" | "false" | "no" | "0" | "f" | "n" => Ok(false),
+        _ => Err(Error::invalid_parameter(format!(
+            "parameter \"{name}\" requires a Boolean value"
+        ))),
+    }
+}
+
+/// Whether a statement changes the database in transactions of its own,
+/// outside the one its session would begin for it.  (`SYNC` looks itself:
+/// a device may read through one that writes nothing.  `VACUUM` and
+/// `BACKUP` change no data.)
+fn writes_apart(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::SetTableOptions { .. }
+            | Statement::SetStorage { .. }
+            | Statement::AlterColumnType {
+                concurrently: true,
+                ..
+            }
+            | Statement::CreateIndex {
+                concurrently: true,
+                ..
+            }
+            | Statement::CreateBranch { .. }
+            | Statement::DropBranch { .. }
+            | Statement::ResetBranch { .. }
+            | Statement::RotateKey { .. }
+            | Statement::SetStoragePolicy { .. }
+            | Statement::SetRetention { .. }
+    )
+}
+
 /// Whether a statement only reads (a query, `EXPLAIN`, `SHOW`, `ANALYZE
 /// QUERY`, `SUMMARIZE`).
 pub fn read_only(stmt: &Statement) -> bool {
@@ -497,6 +546,7 @@ impl Session {
             registry,
             block: None,
             default_isolation: IsolationLevel::Snapshot,
+            default_read_only: false,
             settings: BTreeMap::new(),
             format_checked: false,
             last_commit: 0,
@@ -589,6 +639,7 @@ impl Session {
         let clean = self.block.is_none()
             && self.settings.is_empty()
             && self.default_isolation == IsolationLevel::Snapshot
+            && !self.default_read_only
             && Arc::ptr_eq(&self.who, &self.login)
             && self.live.is_empty()
             && self.presented.is_empty();
@@ -621,6 +672,7 @@ impl Session {
         }
         self.settings.clear();
         self.default_isolation = IsolationLevel::Snapshot;
+        self.default_read_only = false;
         self.who = self.login.clone();
         self.live = Default::default();
         self.presented = Default::default();
@@ -629,6 +681,12 @@ impl Session {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
         Ok(())
+    }
+
+    fn set_default_read_only(&mut self, on: bool) {
+        self.default_read_only = on;
+        self.settings
+            .insert(DEFAULT_READ_ONLY.into(), on_off(on).into());
     }
 
     /// The branch the session is over ([`Kv::branch_name`]).
@@ -1161,6 +1219,18 @@ impl Session {
         })
     }
 
+    /// Whether its transaction — the open block's, else the next
+    /// statement's — is read-only as declared: by the block, the session's
+    /// default, its login's ceiling or a past snapshot.
+    fn reads_only(&self) -> bool {
+        self.who.ceiling.read_only
+            || self.read_as_of().is_some()
+            || match &self.block {
+                Some(b) => b.mode.read_only == Some(true) || b.mode.as_of.is_some(),
+                None => self.default_read_only,
+            }
+    }
+
     /// Runs `f` with the session's catalog cache lent to this thread.
     fn with_catalog<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         if !Arc::ptr_eq(&self.catalog_who, &self.who) {
@@ -1174,12 +1244,7 @@ impl Session {
         }
         // Whether a transaction would be read-only as declared: there
         // `nextval` is refused, as PostgreSQL refuses it.
-        let read_only = self.who.ceiling.read_only
-            || self.read_as_of().is_some()
-            || self
-                .block
-                .as_ref()
-                .is_some_and(|b| b.mode.read_only == Some(true) || b.mode.as_of.is_some());
+        let read_only = self.reads_only();
         let values = self.sequences.clone();
         if let Ok(mut v) = values.lock() {
             v.read_only = read_only;
@@ -1200,13 +1265,25 @@ impl Session {
         params: &[Value],
         sink: &mut dyn Sink,
     ) -> Result<Output> {
+        // What writes in transactions of its own never meets the one
+        // below, which refuses a write by itself.
+        if self.block.is_none()
+            && (self.who.ceiling.read_only || self.default_read_only)
+            && writes_apart(stmt)
+        {
+            return Err(crate::access::read_only_here());
+        }
         match stmt {
             Statement::Begin(mode) => {
                 if self.block.is_none() {
+                    let mut mode = mode.clone();
+                    if self.default_read_only {
+                        mode.read_only.get_or_insert(true);
+                    }
                     self.block = Some(Block {
                         txn: None,
                         now: 0,
-                        mode: mode.clone(),
+                        mode,
                         failed: false,
                         dropped: false,
                         savepoints: Vec::new(),
@@ -1459,6 +1536,8 @@ impl Session {
                 // budget of its own (not the wait), as a live query's.
                 let mut who = (*self.who).clone();
                 who.settings = self.settings.clone();
+                // (Its transactions are its own: those that write look.)
+                who.ceiling.read_only |= self.default_read_only;
                 let who = Arc::new(who);
                 self.charge_rate(&who)?;
                 let presented = Arc::clone(&self.presented);
@@ -1672,6 +1751,36 @@ impl Session {
                 }
                 Ok(Output::Command("SET".into()))
             }
+            Statement::SetCharacteristics(mode) => {
+                if let Some(level) = mode.isolation {
+                    self.default_isolation = level;
+                    let shown = if level == IsolationLevel::Serializable {
+                        "serializable"
+                    } else {
+                        "repeatable read"
+                    };
+                    self.settings
+                        .insert("default_transaction_isolation".into(), shown.into());
+                }
+                if let Some(on) = mode.read_only {
+                    self.set_default_read_only(on);
+                }
+                Ok(Output::Command("SET".into()))
+            }
+            Statement::Set { name, value } if name == DEFAULT_READ_ONLY => {
+                self.set_default_read_only(
+                    !value.eq_ignore_ascii_case("default") && switch(name, value)?,
+                );
+                Ok(Output::Command("SET".into()))
+            }
+            // The open transaction's own, as `SET TRANSACTION READ ONLY`.
+            Statement::Set { name, value } if name == READ_ONLY => {
+                let mode = TxnMode {
+                    read_only: Some(switch(name, value)?),
+                    ..TxnMode::default()
+                };
+                self.run_statement(&Statement::SetTransaction(mode), params, sink)
+            }
             Statement::Set { name, value } => {
                 if crate::access::CONTEXT_SETTINGS.contains(&name.as_str()) {
                     return Err(Error::cant_change(format!(
@@ -1754,10 +1863,14 @@ impl Session {
                         if n == "default_transaction_isolation" {
                             self.default_isolation = IsolationLevel::Snapshot;
                         }
+                        if n == DEFAULT_READ_ONLY {
+                            self.default_read_only = false;
+                        }
                     }
                     None => {
                         self.settings.clear();
                         self.default_isolation = IsolationLevel::Snapshot;
+                        self.default_read_only = false;
                     }
                 }
                 Ok(Output::Command("RESET".into()))
@@ -1777,6 +1890,8 @@ impl Session {
                         }
                         .to_string()
                     }
+                    READ_ONLY => on_off(self.reads_only()).into(),
+                    DEFAULT_READ_ONLY => on_off(self.default_read_only).into(),
                     "server_version" => "16.0 (nucleus)".into(),
                     "server_encoding" | "client_encoding" => "UTF8".into(),
                     "timezone" => self
@@ -1818,6 +1933,10 @@ impl Session {
             _ => {
                 let mut who = (*self.who).clone();
                 who.settings = self.settings.clone();
+                // (For `current_setting`; `off` is what it says unset.)
+                if self.reads_only() {
+                    who.settings.insert(READ_ONLY.into(), "on".into());
+                }
                 let who = Arc::new(who);
                 self.charge_rate(&who)?;
                 // The database's settings read by the statement's own
@@ -2100,7 +2219,8 @@ impl Session {
         params: &[Value],
         sink: &mut dyn Sink,
     ) -> Result<Output> {
-        let opts = options(&TxnMode::default(), self.default_isolation, read_only(stmt));
+        let reads = read_only(stmt) || self.default_read_only;
+        let opts = options(&TxnMode::default(), self.default_isolation, reads);
         let mut txn = self.kv.begin(opts)?;
         let now = crate::datetime::from_system(self.kv.wall_clock());
         let before = crate::foreign::install(crate::foreign::Held::default());
@@ -2175,6 +2295,7 @@ impl Session {
                 | Statement::RollbackTo(_)
                 | Statement::Release(_)
                 | Statement::SetTransaction(_)
+                | Statement::SetCharacteristics(_)
                 | Statement::Set { .. }
                 | Statement::Reset(_)
                 | Statement::DiscardAll
@@ -2317,7 +2438,7 @@ impl Session {
         }
         // Autocommit, retried on conflicts.
         let mut opts = options(&TxnMode::default(), default, read_only(stmt));
-        opts.read_only |= self.who.ceiling.read_only;
+        opts.read_only |= self.who.ceiling.read_only || self.default_read_only;
         if let Some(as_of) = self.read_as_of() {
             opts.at = Some(self.snapshot_of(&as_of)?);
         }
@@ -4649,6 +4770,7 @@ pub(crate) fn execute_statement(
         | Statement::RollbackTo(_)
         | Statement::Release(_)
         | Statement::SetTransaction(_)
+        | Statement::SetCharacteristics(_)
         | Statement::Set { .. }
         | Statement::Show(_) => {
             return Err(Error::internal("session statement reached the executor"));

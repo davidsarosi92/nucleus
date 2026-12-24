@@ -265,6 +265,7 @@ pub(crate) fn capture(
 /// Runs `f` in a serializable transaction of its own, again on a
 /// serialization failure.
 fn in_txn<T>(cx: &Context<'_>, mut f: impl FnMut(&mut dyn KvTxn) -> Result<T>) -> Result<T> {
+    crate::access::refuse_read_only()?;
     let mut tries = 0;
     loop {
         tries += 1;

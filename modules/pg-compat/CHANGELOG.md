@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `default_transaction_read_only` asked for as the connection starts (a
+  startup parameter, or `PGOPTIONS='-c …'`) makes the session read-only;
+  it was ignored (gh #71).
+
 ## 0.1.5 — 2026-12-24 (preview)
 
 - A running statement can be cancelled (`CancelRequest`: `psql`'s Ctrl-C,

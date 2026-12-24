@@ -1,0 +1,173 @@
+# A session read-only by default (gh #71): default_transaction_read_only,
+# SET SESSION CHARACTERISTICS, transaction_read_only.  Checked against
+# PostgreSQL 18.
+
+statement ok
+CREATE TABLE ro (id int PRIMARY KEY, v text)
+
+query T
+SHOW default_transaction_read_only
+----
+off
+
+query T
+SHOW transaction_read_only
+----
+off
+
+statement ok
+SET default_transaction_read_only = on
+
+query TTTT
+SELECT current_setting('default_transaction_read_only'), current_setting('transaction_read_only'), 'x', 'y'
+----
+on on x y
+
+statement error 25006
+INSERT INTO ro VALUES (1, 'a')
+
+statement error 25006
+CREATE TABLE ro2 (id int)
+
+# A block takes it as it begins
+statement ok
+BEGIN
+
+query T
+SHOW transaction_read_only
+----
+on
+
+statement error 25006
+INSERT INTO ro VALUES (1, 'a')
+
+statement ok
+ROLLBACK
+
+# ... unless it says READ WRITE, at once or before its first statement
+statement ok
+BEGIN READ WRITE
+
+statement ok
+INSERT INTO ro VALUES (1, 'a')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+SET TRANSACTION READ WRITE
+
+statement ok
+INSERT INTO ro VALUES (2, 'b')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+SET transaction_read_only = off
+
+statement ok
+INSERT INTO ro VALUES (3, 'c')
+
+statement ok
+COMMIT
+
+# Set within a block: from the next transaction on
+statement ok
+SET default_transaction_read_only = off
+
+statement ok
+BEGIN
+
+statement ok
+SET default_transaction_read_only = on
+
+statement ok
+INSERT INTO ro VALUES (4, 'd')
+
+statement ok
+COMMIT
+
+statement error 25006
+DELETE FROM ro
+
+statement ok
+RESET default_transaction_read_only
+
+statement ok
+INSERT INTO ro VALUES (5, 'e')
+
+# The standard's words; what is not given stays
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+
+query T
+SHOW default_transaction_isolation
+----
+serializable
+
+query T
+SHOW default_transaction_read_only
+----
+on
+
+statement error 25006
+UPDATE ro SET v = 'z'
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE
+
+statement ok
+UPDATE ro SET v = 'z' WHERE id = 5
+
+statement ok
+SET default_transaction_read_only = true
+
+statement error 25006
+DELETE FROM ro
+
+statement ok
+SET default_transaction_read_only TO DEFAULT
+
+statement error 22023
+SET default_transaction_read_only = maybe
+
+statement ok
+SET default_transaction_read_only = on
+
+statement ok
+RESET ALL
+
+# One transaction's own
+statement ok
+BEGIN
+
+statement ok
+SET transaction_read_only = on
+
+statement error 25006
+DELETE FROM ro
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT id, v FROM ro ORDER BY id
+----
+1 a
+2 b
+3 c
+4 d
+5 z
+
+statement ok
+DROP TABLE ro
