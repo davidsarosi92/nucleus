@@ -389,7 +389,7 @@ checksum = "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74"
 
 [[package]]
 name = "nucleus-crypto"
-version = "0.4.8"
+version = "0.4.9"
 
 [[package]]
 name = "nucleus-json-bench"
@@ -403,11 +403,11 @@ dependencies = [
 
 [[package]]
 name = "nucleus-kernels"
-version = "0.4.8"
+version = "0.4.9"
 
 [[package]]
 name = "nucleus-kv"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",
@@ -416,14 +416,14 @@ dependencies = [
 
 [[package]]
 name = "nucleus-platform"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "getrandom 0.4.3",
 ]
 
 [[package]]
 name = "nucleus-sql"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "nucleus-crypto",
  "nucleus-kernels",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-storage"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "nucleus-crypto",
  "nucleus-kernels",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-txn"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "nucleus-platform",
  "nucleus-storage",

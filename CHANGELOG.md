@@ -10,6 +10,8 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.4.9 — 2026-12-24 (preview)
+
 - **A `READ ONLY` token or access rule could still write** by the
   statements that work in transactions of their own, given the role's
   privilege for them: `ALTER TABLE … SET (…)`, `SET STORAGE`, `SET

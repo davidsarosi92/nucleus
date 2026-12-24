@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.3 — 2026-12-24 (preview)
+
+- The database in the process is nucleus 0.4.9: an idle session ended by
+  `nc_end_session` goes at once, and `SET default_transaction_read_only`
+  makes a session read-only.
+
 ## 0.3.2 — 2026-12-24 (preview)
 
 - `Connection.cancel_token()`: cancels the next statement, and that one

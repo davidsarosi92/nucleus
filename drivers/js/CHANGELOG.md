@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.5 — 2026-12-24 (preview)
+
+- The database in the process, or in the browser, is nucleus 0.4.9: an idle session ended by
+  `nc_end_session` goes at once, and `SET default_transaction_read_only`
+  makes a session read-only.
+
 ## 0.1.4 — 2026-12-24 (preview)
 
 - `{ signal }` on `query` and `queryAll`: an `AbortSignal` cancels that

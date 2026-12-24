@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-pg-compat"
 description = "PostgreSQL compatibility for nucleus: the PostgreSQL protocol, pg_catalog and information_schema, the pg_* functions"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -16,8 +16,8 @@ extension-api = 1
 # path is for building inside the repository; a published copy drops it).
 [dependencies]
 nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
-nucleus-sql = { version = "0.4.8", path = "../../crates/sql" }
-nucleus-server = { version = "0.4.8", path = "../../crates/server" }
+nucleus-sql = { version = "0.4.9", path = "../../crates/sql" }
+nucleus-server = { version = "0.4.9", path = "../../crates/server" }
 
 [dev-dependencies]
 nucleus-client = { version = "0.4.0", path = "../../crates/client" }

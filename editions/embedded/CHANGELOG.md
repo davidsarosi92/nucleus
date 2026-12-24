@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.4.9 — 2026-12-24 (preview)
+
+- An idle session ended from another by `nc_end_session` goes at once,
+  its transaction rolled back; it stayed until its client's next word
+  (gh #70).
+
 ## 0.4.8 — 2026-12-24 (preview)
 
 - A running statement can be cancelled: `Connection::cancel(request)`, C
