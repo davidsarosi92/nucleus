@@ -30,7 +30,18 @@ tag=${4:?usage: scripts/release-mirror.sh <dist dir> <bucket> <endpoint URL> <ta
 # Spaces ignores the region; the command wants one.
 export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
 
-s3() { aws s3 "$@" --endpoint-url "$endpoint" --only-show-errors --no-progress; }
+# Each up to three times: one upload that timed out stopped v0.4.8's.
+s3() {
+  local try
+  for try in 1 2 3; do
+    if aws s3 "$@" --endpoint-url "$endpoint" --only-show-errors --no-progress; then
+      return 0
+    fi
+    echo "release-mirror: aws s3 $1 failed (try $try of 3)" >&2
+    [ "$try" = 3 ] || sleep "${RETRY_WAIT:-$((try * 15))}"
+  done
+  return 1
+}
 
 # A tag's files never change: cached for a year.  The newest ones: for
 # five minutes, so the next release is seen soon.

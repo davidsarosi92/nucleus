@@ -262,7 +262,14 @@ jobs:
                 cat "$RUNNER_TEMP/notes.md"; } > "$RUNNER_TEMP/notes-pre.md"
               mv "$RUNNER_TEMP/notes-pre.md" "$RUNNER_TEMP/notes.md" ;;
           esac
-          gh release create "$GITHUB_REF_NAME" dist/* "${pre[@]}" --repo "$GITHUB_REPOSITORY" --title "nucleus $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+          # Made already by a run of this job that failed after it: its
+          # files replaced (the .rpm packages are signed anew, the sums
+          # with them), its text kept.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* "${pre[@]}" --repo "$GITHUB_REPOSITORY" --title "nucleus $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+          fi
       # The apt and dnf repositories on GitHub Pages
       # (davidsarosi92/nucleus-packages, its deploy key): the new packages
       # added, the indexes rebuilt and signed, the page's links updated.
@@ -279,16 +286,26 @@ jobs:
             scripts/package-repos.sh dist "$RUNNER_TEMP/packages" https://davidsarosi92.github.io/nucleus-packages
           cd "$RUNNER_TEMP/packages"
           git add -A
-          git -c user.name="nucleus release" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+          # (Nothing new when this job runs again: no commit.)
+          git diff --cached --quiet || git -c user.name="nucleus release" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -q -m "nucleus $GITHUB_REF_NAME"
           git push -q origin HEAD
+
+  # Apart from the release's own job, which the registries wait for: a
+  # mirror that fails holds none of them back (as v0.4.8's did), and runs
+  # again alone.
+  download-mirror:
+    name: the download mirror
+    needs: release
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v5
       # A mirror of the release's files on DigitalOcean Spaces
       # (scripts/release-mirror.sh: releases/<tag>/, latest/), where the
       # SPACES_BUCKET variable is set: its region in SPACES_REGION (fra1,
       # nyc3, …), the access key in the SPACES_KEY and SPACES_SECRET
       # secrets, its public address (the CDN's subdomain) in SPACES_URL.
-      # Last: the GitHub release and the repositories are done whatever
-      # happens here.
       - name: The mirror on DigitalOcean Spaces
         if: ${{ vars.SPACES_BUCKET != '' }}
         env:
@@ -297,7 +314,10 @@ jobs:
           BUCKET: ${{ vars.SPACES_BUCKET }}
           REGION: ${{ vars.SPACES_REGION }}
           URL: ${{ vars.SPACES_URL }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir dist
+          (cd dist && sha256sum --quiet -c SHA256SUMS)
           bash scripts/release-mirror.sh dist "$BUCKET" "https://$REGION.digitaloceanspaces.com" "$GITHUB_REF_NAME"
           echo "${URL:-https://$BUCKET.$REGION.digitaloceanspaces.com}/releases/$GITHUB_REF_NAME/" >> "$GITHUB_STEP_SUMMARY"
       # The website's download page (davidsarosi92/nucleus-web): its own
@@ -307,6 +327,7 @@ jobs:
       # set, refused or expired: a warning, and the website's daily run
       # finds the release.
       - name: The website's download page
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.WEB_DISPATCH_TOKEN }}
         run: |
