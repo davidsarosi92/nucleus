@@ -584,13 +584,14 @@ impl FrontEnd for Web {
                     websocket::accept(&req, &mut stream, Some("ncp"))?;
                     control.set_read_timeout(None)?;
                     let ws = WebSocket::server(stream, prefix);
-                    return nucleus_server::handle_native_carried(
+                    return nucleus_server::handle_native_carried_over(
                         Box::new(ws),
                         kv,
                         config,
                         id,
                         peer,
                         tls,
+                        Some(Arc::new(control)),
                     );
                 }
                 ("POST", "/ncp") => {

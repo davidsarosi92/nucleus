@@ -8,6 +8,8 @@
   `PQcancel`, JDBC's `Statement.cancel()`): `57014`, the session goes on.
   The message names a session alone, so only a statement that already ran
   when the request's connection came is stopped (gh #63).
+- A statement is stopped when its client is gone
+  (`Config::client_check`, gh #68).
 
 ## 0.1.4 — 2026-12-23 (preview)
 

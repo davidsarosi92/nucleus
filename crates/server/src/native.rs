@@ -309,25 +309,6 @@ fn logger(config: &Config, id: u32) -> impl Fn(&str, &str) + '_ {
     }
 }
 
-/// A socket read and written through a handle shared with
-/// [`handle`]'s `socket`.
-struct SharedSocket(Arc<TcpStream>);
-
-impl Read for SharedSocket {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        (&*self.0).read(buf)
-    }
-}
-
-impl Write for SharedSocket {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        (&*self.0).write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        (&*self.0).flush()
-    }
-}
-
 /// Serves one client until it says Bye or goes away.
 pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) -> io::Result<()> {
     let log = logger(config, id);
@@ -363,7 +344,7 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
     } else {
         let shared = Arc::new(stream);
         socket = Some(Arc::clone(&shared));
-        Box::new(SharedSocket(shared))
+        Box::new(crate::transport::SharedSocket(shared))
     };
     serve(
         stream,
@@ -372,6 +353,7 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
         id,
         peer,
         tls_info,
+        socket.clone().map(|s| s as Arc<dyn crate::Peer>),
         socket,
         Some(login),
         None,
@@ -387,7 +369,32 @@ pub fn handle_stream(
     config: &Config,
     id: u32,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, None, None, None, None, None)
+    serve(stream, kv, config, id, None, None, None, None, None, None)
+}
+
+/// [`handle_stream`] over a Unix socket.
+#[cfg(unix)]
+pub fn handle_local(
+    stream: std::os::unix::net::UnixStream,
+    kv: Arc<dyn Kv>,
+    config: &Config,
+    id: u32,
+) -> io::Result<()> {
+    let shared = Arc::new(stream);
+    let peer: Arc<dyn crate::Peer> = Arc::clone(&shared) as _;
+    let stream = Box::new(crate::transport::SharedSocket(shared));
+    serve(
+        stream,
+        kv,
+        config,
+        id,
+        None,
+        None,
+        Some(peer),
+        None,
+        None,
+        None,
+    )
 }
 
 /// [`handle_stream`] for a session of this process: `requests` is given
@@ -409,6 +416,7 @@ pub fn handle_in_process(
         None,
         None,
         None,
+        None,
         Some(requests),
     )
 }
@@ -425,7 +433,23 @@ pub fn handle_carried(
     peer: Option<std::net::IpAddr>,
     tls_info: Option<crate::TlsInfo>,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, peer, tls_info, None, None, None)
+    handle_carried_over(stream, kv, config, id, peer, tls_info, None)
+}
+
+/// [`handle_carried`], with the connection it is carried on: its client
+/// looked for while a statement runs ([`crate::ClientCheck`]).
+pub fn handle_carried_over(
+    stream: Box<dyn crate::Stream>,
+    kv: Arc<dyn Kv>,
+    config: &Config,
+    id: u32,
+    peer: Option<std::net::IpAddr>,
+    tls_info: Option<crate::TlsInfo>,
+    over: Option<Arc<dyn crate::Peer>>,
+) -> io::Result<()> {
+    serve(
+        stream, kv, config, id, peer, tls_info, over, None, None, None,
+    )
 }
 
 /// No node of the cluster's ranges here.
@@ -462,6 +486,7 @@ fn serve(
     id: u32,
     peer: Option<std::net::IpAddr>,
     tls_info: Option<crate::TlsInfo>,
+    client: Option<Arc<dyn crate::Peer>>,
     socket: Option<Arc<TcpStream>>,
     deadline: Option<crate::LoginDeadline>,
     requests: Option<&OnceLock<Arc<nucleus_sql::cancel::Requests>>>,
@@ -498,6 +523,7 @@ fn serve(
     if let Some(r) = requests {
         let _ = r.set(Arc::clone(session.requests()));
     }
+    let _check = crate::ClientCheck::start(client, session.requests(), config.client_check);
     let reachable = reachable(kv.as_ref(), id, &session);
     welcome(
         &mut out,

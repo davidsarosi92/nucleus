@@ -150,3 +150,40 @@ fn other_requests_are_answered_and_closed() {
     );
     assert!(out.starts_with("HTTP/1.1 404 "), "{out}");
 }
+
+/// A statement whose page went away is stopped (`Config::client_check`,
+/// gh #68): looked for on the connection under the WebSocket.
+#[test]
+fn a_statement_stops_when_its_client_is_gone() {
+    let addr = start();
+    let mut watching = client(addr, "nucleus").unwrap();
+    watching.execute("CREATE TABLE t (id int)", &[]).unwrap();
+    let mut tcp = TcpStream::connect(addr).unwrap();
+    let cut = tcp.try_clone().unwrap();
+    let prefix = websocket::connect(&mut tcp, &addr.to_string(), "/ncp", Some("ncp")).unwrap();
+    let ws = WebSocket::client(tcp, prefix);
+    let mut c = Client::over(Box::new(ws), Config::default()).unwrap();
+    let running = std::thread::spawn(move || {
+        c.execute(
+            "INSERT INTO t SELECT count(*)::int FROM generate_series(1, 100000000000)",
+            &[],
+        )
+        .map(|_| ())
+    });
+    let mut count = |of: &str| {
+        int(&watching
+            .rows(&format!("SELECT count(*) FROM {of}"), &[])
+            .unwrap()[0][0])
+    };
+    // Looked for each second by default: still there after two looks.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(count("nc_catalog.sessions"), 2);
+    cut.shutdown(std::net::Shutdown::Both).unwrap();
+    assert!(running.join().unwrap().is_err());
+    let t0 = std::time::Instant::now();
+    while count("nc_catalog.sessions") != 1 {
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(count("t"), 0);
+}

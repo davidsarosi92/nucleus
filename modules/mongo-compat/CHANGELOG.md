@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.5 — 2026-12-24 (preview)
+
+- A command is stopped when its client is gone (`Config::client_check`,
+  gh #68).
+
 ## 0.1.4 — 2026-12-23 (preview)
 
 - Fixed: a connection that never logged in and said nothing, or a byte

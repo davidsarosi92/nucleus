@@ -1016,3 +1016,46 @@ fn a_running_statement_is_cancelled() {
     assert_eq!(ask(1, 0x6e75_636c).read(&mut [0; 1]).unwrap(), 0);
     c.batch_execute("SELECT 1").unwrap();
 }
+
+/// A statement whose client went away is stopped (`Config::client_check`,
+/// gh #68), what it wrote is not kept, and its session ends.
+#[test]
+fn a_statement_stops_when_its_client_is_gone() {
+    let every = std::time::Duration::from_millis(100);
+    let addr = start(Config {
+        client_check: Some(every),
+        ..Config::trust()
+    });
+    let url = format!(
+        "host=127.0.0.1 port={} user=nucleus dbname=nucleus",
+        addr.port()
+    );
+    let mut watching = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    watching.batch_execute("CREATE TABLE t (id int)").unwrap();
+    let mut s = TcpStream::connect(addr).unwrap();
+    let mut hello = 196_608i32.to_be_bytes().to_vec();
+    hello.extend_from_slice(b"user\0nucleus\0\0");
+    let mut m = ((hello.len() + 4) as i32).to_be_bytes().to_vec();
+    m.extend_from_slice(&hello);
+    m.extend_from_slice(&message(
+        b'Q',
+        b"INSERT INTO t SELECT count(*)::int FROM generate_series(1, 100000000000)\0",
+    ));
+    s.write_all(&m).unwrap();
+    let mut sessions = || {
+        watching
+            .query_one("SELECT count(*) FROM nc_catalog.sessions", &[])
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    std::thread::sleep(every * 6);
+    assert_eq!(sessions(), 2, "it runs while its client is there");
+    drop(s);
+    let t0 = std::time::Instant::now();
+    while sessions() != 1 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20));
+        std::thread::sleep(every / 5);
+    }
+    let n = watching.query_one("SELECT count(*) FROM t", &[]).unwrap();
+    assert_eq!(n.get::<_, i64>(0), 0);
+}

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.5 — 2026-12-24 (preview)
+
+- A statement over the WebSocket `/ncp` is stopped when its client is
+  gone (`Config::client_check`, gh #68).
+
 ## 0.1.4 — 2026-12-23 (preview)
 
 - Fixed: a request's head sent a byte at a time, or blank lines before

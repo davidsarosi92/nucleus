@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nucleus_kv::Kv;
-use nucleus_server::{Config, ScramServer, Stream};
+use nucleus_server::{Config, Peer, ScramServer, Stream};
 use nucleus_sql::ext::documents::{Op, Request};
 use nucleus_sql::ext::{Output, Session, Value};
 
@@ -41,10 +41,26 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config, id: u32) 
         let Some(tls) = &config.tls else {
             return Ok(());
         };
-        let secured = tls.accept(stream)?;
-        return serve(secured.stream, kv, config, id, peer, true, Some(login));
+        let client = stream
+            .try_clone()
+            .ok()
+            .map(|s| Arc::new(s) as Arc<dyn Peer>);
+        let stream = tls.accept(stream)?.stream;
+        return serve(stream, kv, config, id, peer, true, client, Some(login));
     }
-    serve(Box::new(stream), kv, config, id, peer, false, Some(login))
+    let shared = Arc::new(stream);
+    let client: Arc<dyn Peer> = Arc::clone(&shared) as _;
+    let stream = Box::new(nucleus_server::transport::SharedSocket(shared));
+    serve(
+        stream,
+        kv,
+        config,
+        id,
+        peer,
+        false,
+        Some(client),
+        Some(login),
+    )
 }
 
 /// A connection's deadline for its next message until it logs in.
@@ -83,9 +99,10 @@ pub fn handle_stream(
     config: &Config,
     id: u32,
 ) -> io::Result<()> {
-    serve(stream, kv, config, id, None, false, None)
+    serve(stream, kv, config, id, None, false, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve(
     stream: Box<dyn Stream>,
     kv: Arc<dyn Kv>,
@@ -93,6 +110,7 @@ fn serve(
     id: u32,
     peer: Option<IpAddr>,
     tls: bool,
+    client: Option<Arc<dyn Peer>>,
     mut login: Option<Login>,
 ) -> io::Result<()> {
     let (r, w) = nucleus_server::transport::split(stream);
@@ -104,6 +122,8 @@ fn serve(
         id,
         peer,
         tls,
+        client,
+        check: None,
         session: None,
         user: None,
         scram: None,
@@ -172,6 +192,10 @@ struct Conn<'c> {
     id: u32,
     peer: Option<IpAddr>,
     tls: bool,
+    /// Its connection, and once logged in the look at it while a
+    /// statement runs.
+    client: Option<Arc<dyn Peer>>,
+    check: Option<nucleus_server::ClientCheck>,
     session: Option<Session>,
     user: Option<String>,
     /// A login under way: its exchange, its user, and whether the client
@@ -748,6 +772,11 @@ impl Conn<'_> {
             .and_then(|()| nucleus_server::room_for(self.config, &self.kv, &session))
             .and_then(|()| session.admit(self.context(method)))
             .map_err(|e| from_sql(&e))?;
+        self.check = Some(nucleus_server::ClientCheck::start(
+            self.client.clone(),
+            session.requests(),
+            self.config.client_check,
+        ));
         self.session = Some(session);
         self.user = Some(user);
         Ok(())
@@ -758,6 +787,7 @@ impl Conn<'_> {
     fn sql(&mut self, sql: &str) -> Result<Output, nucleus_sql::ext::Error> {
         self.log("statement", sql);
         let session = self.session.as_mut().expect("logged in");
+        let _running = session.requests().begin();
         let mut out = session.execute(sql)?;
         Ok(out.pop().unwrap_or(Output::Command(String::new())))
     }

@@ -12998,6 +12998,26 @@ and each request's head as a whole in the same way (30 s; the console's
 `client_body_timeout`; before, a head a byte every few seconds, or blank
 lines before it, held the connection for ever.
 
+*A client that is gone*: while a statement runs, its session reads
+nothing from its client, so the server looks every second
+(`--client-check <seconds>`, `Config::client_check`; 0: never —
+PostgreSQL's `client_connection_check_interval`, off there by default)
+whether the client's side of the connection is still open.  Closed or
+broken, the statement ends as a cancelled one does: nothing it wrote is
+kept, its transaction is rolled back, the session ends, and requests the
+client had sent after it do not run.  A client that went without a word
+(its network gone, its machine asleep) is found out by TCP's keepalive
+in about 90 s; it is on only while a statement runs longer than the
+interval, so an idle session outlives a closed lid.  On the nucleus
+protocol (TCP, TLS, a Unix socket, a WebSocket) and PostgreSQL's and
+MongoDB's front ends; a request over HTTP (`POST /ncp`, REST, GraphQL,
+gRPC, MCP, the console) still runs to its end.  A client that closes only
+its sending half counts as gone; a statement already committing is
+committed.  One thread looks for every connection (`gone.rs`), and only
+at those whose request still runs since the look before.
+
+> **New in 0.4.8.** `--client-check <seconds>` (`Config::client_check`, 1 by default): a statement is stopped when its client is gone; before, it ran to its end and its write was committed.
+
 > **New in 0.4.7.** `--login-timeout <seconds>` (`Config::login_timeout`, 60 by default): a connection not logged in by then is shut down; before, one that said nothing held its thread for ever.  *Statement budgets* (`budget.rs`): `SET
 statement_timeout = …` (or the database's) ends a statement that runs
 longer (`57014`), checked as rows are read or made — scans, table

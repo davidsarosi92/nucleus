@@ -345,3 +345,63 @@ fn an_idle_tls_connection_is_not_taken_for_ended() {
     c.rows("SELECT 2", &[]).unwrap();
     assert!(!c.hung_up(), "idle after another");
 }
+
+/// A statement whose client went away is stopped over TLS too
+/// (`Config::client_check`, gh #68): looked for on the socket under it.
+#[test]
+fn a_statement_stops_when_its_client_is_gone() {
+    use std::net::{Shutdown, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let (ca, chain, key) = certificates();
+    let addr = start(Some(
+        ServerTls::from_pem(chain.as_bytes(), key.as_bytes()).unwrap(),
+    ));
+    let tls = ClientTls::with_ca_pem(ca.as_bytes()).unwrap();
+    let mut watching = connect(addr, "localhost", Some(tls.clone())).unwrap();
+    watching.execute("CREATE TABLE t (id int)", &[]).unwrap();
+    // A way between, to cut the server's end of.
+    let between = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = between.local_addr().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (client, _) = between.accept().unwrap();
+        let server = TcpStream::connect(addr).unwrap();
+        tell.send(server.try_clone().unwrap()).unwrap();
+        for (mut from, mut to) in [
+            (client.try_clone().unwrap(), server.try_clone().unwrap()),
+            (server, client),
+        ] {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    let mut c = connect(at, "localhost", Some(tls)).unwrap();
+    let running = std::thread::spawn(move || {
+        c.execute(
+            "INSERT INTO t SELECT count(*)::int FROM generate_series(1, 100000000000)",
+            &[],
+        )
+        .map(|_| ())
+    });
+    let mut count = |of: &str| {
+        let sql = format!("SELECT count(*) FROM {of}");
+        match watching.rows(&sql, &[]).unwrap()[0][0] {
+            Value::Int(n) => n,
+            ref v => panic!("{v:?}"),
+        }
+    };
+    // Looked for each second by default: still there after two looks.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(count("nc_catalog.sessions"), 2);
+    told.recv().unwrap().shutdown(Shutdown::Both).unwrap();
+    assert!(running.join().unwrap().is_err());
+    let t0 = Instant::now();
+    while count("nc_catalog.sessions") != 1 {
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(count("t"), 0);
+}

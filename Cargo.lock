@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-mongo-compat"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nucleus-kv",
  "nucleus-platform",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-web"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nucleus-client",
  "nucleus-crypto",

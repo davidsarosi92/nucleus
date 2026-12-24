@@ -25088,4 +25088,23 @@ fails part-way left recoverable.
   check takes from the collection how those ended.  Seven faults put in
   on purpose: three caught by the simulator (5, 10 and 10 of 600 seeds),
   five by the unit test, none by neither.
+- **2026-12-24** — **gh #68: a statement whose client is gone.**  Killed
+  in the middle of a statement, a client left it running to its end, its
+  autocommit write committed.  PostgreSQL's
+  `client_connection_check_interval` (its documentation) is the model:
+  each backend polls its own socket from a timer, off by default.  Here
+  one thread looks for all connections (`crates/server/src/gone.rs`),
+  and only at those whose request is the one that ran at the look before,
+  so a statement pays nothing and a short one is never looked at; on by
+  default, 1 s.  The look is `poll` with no wait (`WSAPoll` on Windows;
+  `crates/platform/src/net.rs`), not the drivers' non-blocking peek: that
+  switches the socket for the thread writing to it as well, and stops at
+  bytes the client sent before it closed.  Found gone, the request ends as
+  a cancelled one (#63) and so do those sent after it.  Keepalive (30 s,
+  then six probes 10 s apart) only while a statement runs: always on, it
+  would end the idle session of a laptop closed for two minutes.  *Checked*
+  on a release server with the issue's steps: the session ends within 1 s
+  of the `kill -9` and no row is there; with `--client-check 0`, 12 s and
+  the row.  HTTP's requests are left out: a request there runs to its end
+  by custom.
 

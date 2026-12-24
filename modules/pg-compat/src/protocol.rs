@@ -427,10 +427,24 @@ impl Transport {
         }
     }
 
-    fn boxed(self) -> Box<dyn nucleus_server::Stream> {
+    /// The stream the session is on — `secured`, or this one — and the
+    /// socket under it, to see its client gone.
+    fn after_startup(
+        self,
+        secured: Option<Box<dyn nucleus_server::Stream>>,
+    ) -> (
+        Box<dyn nucleus_server::Stream>,
+        Option<Arc<dyn nucleus_server::Peer>>,
+    ) {
         match self {
-            Transport::Tcp(t) => Box::new(t),
-            Transport::Other(s) => s,
+            Transport::Tcp(t) => {
+                let socket = Arc::new(t);
+                let stream = secured.unwrap_or_else(|| {
+                    Box::new(nucleus_server::transport::SharedSocket(Arc::clone(&socket)))
+                });
+                (stream, Some(socket))
+            }
+            Transport::Other(s) => (secured.unwrap_or(s), None),
         }
     }
 }
@@ -644,7 +658,7 @@ fn serve(
             }
         }
     };
-    let stream = secured.unwrap_or_else(|| transport.boxed());
+    let (stream, client) = transport.after_startup(secured);
     let (r, w) = nucleus_server::transport::split(stream);
     let mut input = BufReader::with_capacity(WIRE_BUFFER, r);
     let mut out = BufWriter::with_capacity(WIRE_BUFFER, w);
@@ -793,6 +807,8 @@ fn serve(
     }
     let mut key = [0; 4];
     kv.random_bytes(&mut key);
+    let _check =
+        nucleus_server::ClientCheck::start(client, session.requests(), config.client_check);
     let reachable = Reachable::new(id, u32::from_be_bytes(key), session.requests());
     out.write_all(
         &Msg::new(b'K')

@@ -54,6 +54,8 @@ pub struct Requests {
     /// The request that runs is cancelled: read at every look at the
     /// deadline, by its workers too.
     stop: AtomicBool,
+    /// The client went away: this request and every later one is stopped.
+    gone: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -78,7 +80,7 @@ impl Requests {
         s.last += 1;
         s.running = true;
         let n = s.last;
-        let stop = s.early.contains(&n);
+        let stop = s.early.contains(&n) || self.gone.load(Ordering::Acquire);
         s.early.retain(|&e| e > n);
         self.stop.store(stop, Ordering::Release);
         Running(Arc::clone(self))
@@ -101,6 +103,14 @@ impl Requests {
         false
     }
 
+    /// The session's client is gone: the request that runs is stopped, and
+    /// so is each it sent after it.  Nobody waits for their answers.
+    pub fn client_gone(&self) {
+        let _s = self.state();
+        self.gone.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// The request that runs now, if one does.
     pub fn running(&self) -> Option<u64> {
         let s = self.state();
@@ -116,7 +126,11 @@ impl Requests {
     pub fn check(&self) -> Result<()> {
         if self.stopped() {
             return Err(Error::query_canceled(
-                "canceling statement due to user request",
+                if self.gone.load(Ordering::Acquire) {
+                    "canceling statement: its client is gone"
+                } else {
+                    "canceling statement due to user request"
+                },
             ));
         }
         Ok(())
@@ -133,7 +147,9 @@ impl Drop for Running {
         // before this, and undone here, or after, and finds it ended.
         let mut s = self.0.state();
         s.running = false;
-        self.0.stop.store(false, Ordering::Release);
+        self.0
+            .stop
+            .store(self.0.gone.load(Ordering::Acquire), Ordering::Release);
     }
 }
 
@@ -268,6 +284,17 @@ mod tests {
         assert!(a.stopped() && !b.stopped());
         drop(of_a);
         assert!(!cancel(id, &[1; 16], 1), "a session that ended");
+    }
+
+    #[test]
+    fn a_client_that_is_gone_stops_all_it_sent() {
+        let r = Arc::new(Requests::default());
+        let one = r.begin();
+        r.client_gone();
+        assert_eq!(r.check().unwrap_err().code, "57014");
+        drop(one);
+        let _two = r.begin();
+        assert!(r.check().is_err(), "sent before it went, never read");
     }
 
     #[test]

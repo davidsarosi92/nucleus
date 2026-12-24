@@ -29,6 +29,12 @@ release's notes list what changed in them (`scripts/compat.py release`).
   `nce_cancel`, and the Rust, Python, JavaScript, Dart, Swift and
   Android drivers' tokens; over PostgreSQL's protocol its
   `CancelRequest` (gh #63).
+- Fixed: a statement went on, and its write was committed, after its
+  client was gone — killed, or its network lost (gh #68).  The server
+  looks every second whether a running statement's client is still there
+  (`--client-check <seconds>`, 0: never) and stops the statement as a
+  cancellation does; over the nucleus protocol, PostgreSQL's and
+  MongoDB's.  HTTP requests still run to their end.
 - `stream_wait` and `nc_wait_commit` look at the statement's deadline
   while they wait (`statement_timeout` did not end them before).
 - Fixed: DDL sent through several of a cluster's servers at once

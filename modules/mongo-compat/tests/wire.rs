@@ -19,14 +19,21 @@ use nucleus_platform::sim::SimPlatform;
 use nucleus_server::{Config, ScramClient, serve_front_end};
 
 fn start(config: Config) -> SocketAddr {
-    let db: Arc<dyn Kv> = Arc::new(
+    start_on(database(), config)
+}
+
+fn database() -> Arc<dyn Kv> {
+    Arc::new(
         Database::open_on(
             Arc::new(SimPlatform::new(1)),
             Path::new("/db"),
             Options::default(),
         )
         .unwrap(),
-    );
+    )
+}
+
+fn start_on(db: Arc<dyn Kv>, config: Config) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || serve_front_end(Arc::new(Mongo), listener, db, config));
@@ -518,4 +525,60 @@ fn the_login_deadline_ends_the_silent_and_keeps_the_monitoring() {
         .unwrap();
     let ended = !matches!(silent.read(&mut [0u8; 1]), Ok(n) if n > 0);
     assert!(ended && t0.elapsed() < limit * 6, "{:?}", t0.elapsed());
+}
+
+/// A command whose client went away is stopped (`Config::client_check`,
+/// gh #68), and its session ends.
+#[test]
+fn a_command_stops_when_its_client_is_gone() {
+    use nucleus_sql::ext::{Output, Session, Value};
+    use std::time::{Duration, Instant};
+
+    let every = Duration::from_millis(100);
+    let db = database();
+    let mut sql = Session::new(Arc::clone(&db));
+    // A delete that looks at each with a hundred patterns takes a while.
+    sql.execute(
+        "CREATE COLLECTION slow; INSERT INTO slow (doc) \
+         SELECT json_build_object('a', repeat('x', 1000)) FROM generate_series(1, 40000)",
+    )
+    .unwrap();
+    let addr = start_on(
+        db,
+        Config {
+            client_check: Some(every),
+            ..Config::default()
+        },
+    );
+    let mut c = Client::connect(addr);
+    c.legacy_hello();
+    c.login("nucleus", "nucleus");
+    let cut = c.s.try_clone().unwrap();
+    let running = std::thread::spawn(move || {
+        let pattern = |i| d(&[("a", d(&[("$regex", s(&format!("[xz]y{i}")))]))]);
+        let none = B::Arr((0..100).map(pattern).collect());
+        let every = d(&[("q", d(&[("$nor", none)])), ("limit", B::Int32(0))]);
+        let delete = d(&[("delete", s("slow")), ("deletes", B::Arr(vec![every]))]);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.run(delete, None))).is_err()
+    });
+    let mut count = |of: &str| {
+        let r = sql.execute(&format!("SELECT count(*) FROM {of}")).unwrap();
+        let Some(Output::Rows { rows, .. }) = r.into_iter().next() else {
+            panic!("rows");
+        };
+        match rows[0][0] {
+            Value::Int(n) => n,
+            ref v => panic!("{v:?}"),
+        }
+    };
+    std::thread::sleep(every * 3);
+    assert_eq!(count("nc_catalog.sessions"), 1, "it runs");
+    cut.shutdown(std::net::Shutdown::Both).unwrap();
+    assert!(running.join().unwrap(), "no answer came");
+    let t0 = Instant::now();
+    while count("nc_catalog.sessions") != 0 {
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(every / 5);
+    }
+    assert_eq!(count("slow"), 40_000, "it deleted for nobody");
 }

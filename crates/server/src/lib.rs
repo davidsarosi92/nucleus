@@ -21,6 +21,8 @@ mod collect;
 mod columnar;
 pub mod deadline;
 pub use deadline::LoginDeadline;
+pub mod gone;
+pub use gone::{ClientCheck, Peer};
 pub mod keyfile;
 pub mod keyring;
 pub mod kvnode;
@@ -44,6 +46,7 @@ use nucleus_kv::Kv;
 pub use native::VERSION as PROTOCOL_VERSION;
 pub use native::handle as handle_native;
 pub use native::handle_carried as handle_native_carried;
+pub use native::handle_carried_over as handle_native_carried_over;
 pub use native::handle_in_process as handle_native_in_process;
 pub use native::handle_stream as handle_native_stream;
 pub use native::{Caller, Credential, Exchange, session_for, session_for_reusing};
@@ -378,6 +381,9 @@ pub struct Config {
     /// How long a connection may take to log in before it is shut down
     /// ([`LoginDeadline`]; `None`: no limit) — 60 s by default.
     pub login_timeout: Option<std::time::Duration>,
+    /// How often a running statement's client is looked for: gone, the
+    /// statement is stopped ([`gone`]; `None`: never) — 1 s by default.
+    pub client_check: Option<std::time::Duration>,
     /// Failed logins, slowed and locked ([`throttle`]).
     pub throttle: Arc<throttle::Throttle>,
     /// Replicas served ([`replication::Primary`]; `None`: a replica that
@@ -418,6 +424,7 @@ impl Config {
             trusted_proxies: Vec::new(),
             max_connections: None,
             login_timeout: Some(deadline::LOGIN_TIMEOUT),
+            client_check: Some(gone::CLIENT_CHECK),
             throttle: Arc::default(),
             replication: None,
             cluster: None,
@@ -598,7 +605,7 @@ pub fn serve_local(
         let id = ids.fetch_add(1, Ordering::Relaxed);
         let session =
             nucleus_platform::session_thread(format!("nucleus session {id}")).spawn(move || {
-                if let Err(e) = native::handle_stream(Box::new(stream), kv, &config, id)
+                if let Err(e) = native::handle_local(stream, kv, &config, id)
                     && e.kind() != io::ErrorKind::UnexpectedEof
                 {
                     nucleus_platform::log!("nucleus-server: socket connection {id}: {e}");
