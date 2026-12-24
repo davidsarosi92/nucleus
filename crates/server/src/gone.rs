@@ -46,10 +46,6 @@ pub trait Peer: Send + Sync {
     fn end(&self, runs: bool);
 }
 
-fn how(runs: bool) -> Shutdown {
-    if runs { Shutdown::Read } else { Shutdown::Both }
-}
-
 impl Peer for TcpStream {
     fn gone(&self) -> bool {
         nucleus_platform::net::hung_up(self)
@@ -60,7 +56,11 @@ impl Peer for TcpStream {
     }
     fn end(&self, runs: bool) {
         // (Gone already: nothing to end.)
-        let _ = self.shutdown(how(runs));
+        let _ = if runs {
+            self.shutdown(Shutdown::Read)
+        } else {
+            nucleus_platform::net::shutdown_waking(self)
+        };
     }
 }
 
@@ -71,7 +71,7 @@ impl Peer for std::os::unix::net::UnixStream {
     }
     fn keep_alive(&self, _: bool) {}
     fn end(&self, runs: bool) {
-        let _ = self.shutdown(how(runs));
+        let _ = self.shutdown(if runs { Shutdown::Read } else { Shutdown::Both });
     }
 }
 

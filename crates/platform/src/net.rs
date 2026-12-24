@@ -4,7 +4,8 @@
 //! What `std` cannot ask of a socket: whether its peer is gone, without
 //! reading from it or changing how it blocks — another thread may be
 //! reading or writing it, and a non-blocking peek would switch the whole
-//! socket for both — and TCP's keepalive.
+//! socket for both — TCP's keepalive, and the end of another thread's
+//! wait on it.
 
 use std::io;
 use std::net::TcpStream;
@@ -36,6 +37,17 @@ pub fn hung_up_local(s: &std::os::unix::net::UnixStream) -> bool {
 /// without a word (its network gone, its machine asleep) is found out.
 pub fn keep_alive(s: &TcpStream, on: bool) -> io::Result<()> {
     sys::keep_alive(sys::raw(s), on)
+}
+
+/// Closes the connection under a thread that may be waiting to read from
+/// it (through this socket or a clone of it): its read ends now, and so
+/// does every later one.  `shutdown` alone does that on Unix; on Windows
+/// it leaves a read that already waits waiting until the peer's next word.
+pub fn shutdown_waking(s: &TcpStream) -> io::Result<()> {
+    // (In this order: a read that begins after the first finds the end.)
+    let r = s.shutdown(std::net::Shutdown::Both);
+    sys::end_waits(sys::raw(s));
+    r
 }
 
 #[cfg(unix)]
@@ -82,6 +94,9 @@ mod sys {
     pub fn raw(s: &TcpStream) -> i32 {
         s.as_raw_fd()
     }
+
+    /// (`shutdown` ended them.)
+    pub fn end_waits(_fd: i32) {}
 
     pub fn hung_up(fd: i32) -> bool {
         let mut p = PollFd {
@@ -158,6 +173,11 @@ mod sys {
         fn setsockopt(fd: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CancelIoEx(file: usize, overlapped: *mut std::ffi::c_void) -> i32;
+    }
+
     const POLLERR: i16 = 0x1;
     const POLLHUP: i16 = 0x2;
     const POLLRDNORM: i16 = 0x100;
@@ -165,6 +185,14 @@ mod sys {
     pub fn raw(s: &TcpStream) -> usize {
         // (A socket is a pointer's size.)
         s.as_raw_socket() as usize
+    }
+
+    /// Every read and write that waits on the socket, in any thread.
+    pub fn end_waits(fd: usize) {
+        // SAFETY: a socket is a file handle, kept open by the caller's
+        // socket; no `OVERLAPPED` is named, so none is read.  (It fails
+        // when nothing waits: nothing to end.)
+        unsafe { CancelIoEx(fd, std::ptr::null_mut()) };
     }
 
     pub fn hung_up(fd: usize) -> bool {
@@ -210,6 +238,8 @@ mod sys {
     use std::net::TcpStream;
 
     pub fn raw(_: &TcpStream) {}
+
+    pub fn end_waits((): ()) {}
 
     pub fn hung_up((): ()) -> bool {
         false
@@ -276,6 +306,40 @@ mod tests {
         keep_alive(&server, true).unwrap();
         keep_alive(&server, false).unwrap();
         assert!(!hung_up(&server));
+    }
+
+    /// Another thread's read ends, whether it waits already or is about
+    /// to (no pause: either), on the socket itself or on a clone.
+    #[test]
+    #[cfg_attr(target_os = "wasi", ignore)]
+    fn a_waiting_read_is_ended() {
+        for round in 0..60 {
+            let (_client, server) = pair();
+            let mut reader = server.try_clone().unwrap();
+            let closer = if round % 2 == 0 {
+                reader.try_clone().unwrap()
+            } else {
+                server
+            };
+            let (tell, told) = std::sync::mpsc::channel();
+            let t = std::thread::spawn(move || {
+                tell.send(None).unwrap();
+                let first = reader.read(&mut [0; 8]);
+                tell.send(Some((first, reader.read(&mut [0; 8])))).unwrap();
+            });
+            assert!(told.recv().unwrap().is_none());
+            if round % 3 != 0 {
+                std::thread::sleep(Duration::from_millis(round % 20));
+            }
+            shutdown_waking(&closer).unwrap();
+            let (first, then) = told
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("round {round}: the read still waits"))
+                .unwrap();
+            assert!(!matches!(first, Ok(1..)), "{first:?}");
+            assert!(matches!(then, Ok(0)), "after {first:?}: {then:?}");
+            t.join().unwrap();
+        }
     }
 
     #[cfg(unix)]
