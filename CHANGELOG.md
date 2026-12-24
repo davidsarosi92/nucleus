@@ -10,6 +10,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+## 0.4.8 — 2026-12-24 (preview)
+
+- **Before upgrading a cluster:** once every node runs 0.4.8 the
+  cluster's level becomes 2, and a 0.4.7 node no longer starts in it
+  (`docs/upgrading.md`; `--upgrade hold` keeps the way back open).  A
+  single server and an embedded database are not affected.
+- **To check after upgrading:** a column written with several `CHECK`s
+  before 0.4.8 kept only the last, and the others were never enforced.
+  Add the missing ones by hand (`ALTER TABLE … ADD CONSTRAINT … CHECK`);
+  it is refused (`23514`) while a row that got in meanwhile breaks it.
 - A running statement can be cancelled (protocol version 17, `q`): over
   a connection of its own, with the session's number and a secret, and
   naming one request — a cancellation that comes late stops nothing, not

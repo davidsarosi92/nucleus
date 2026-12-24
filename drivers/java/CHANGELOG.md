@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.3 — 2026-12-24 (preview)
+
 - `NucleusClient.cancelToken()`: cancels the next statement, and that one
   alone, from another thread while it runs (protocol version 17); JDBC's
   `Statement.cancel()` does it, where it threw.

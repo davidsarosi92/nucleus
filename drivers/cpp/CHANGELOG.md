@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-24 (preview)
+
 - `Connection::cancel_token()`: cancels the next statement, and that one
   alone, from another thread while it runs (protocol version 17).
 - Fixed: `Value::str()` wrote an array's elements without quotes, so

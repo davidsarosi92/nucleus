@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-24 (preview)
+
 - `on_interrupt`: a call each time the process is asked to stop, which
   may stop something smaller instead (a shell's running statement).
 

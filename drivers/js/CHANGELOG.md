@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-24 (preview)
+
 - `{ signal }` on `query` and `queryAll`: an `AbortSignal` cancels that
   statement, and no other, while it runs (protocol version 17);
   on a server and on a database in the process.

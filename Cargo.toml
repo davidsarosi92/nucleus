@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "modules/*", "editions/*", "integrations/d-os", "examples/rust", "examples/extension", "examples/migrations/rust"]
 
 [workspace.package]
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -52,7 +52,7 @@ nucleus-gcp-kms = { version = "0.1.0", path = "modules/gcp-kms" }
 nucleus-azure-kv = { version = "0.1.0", path = "modules/azure-kv" }
 nucleus-pkcs11 = { version = "0.1.0", path = "modules/pkcs11" }
 nucleus-confidential = { version = "0.1.0", path = "modules/confidential" }
-nucleus-signals = { version = "0.1.0", path = "modules/signals" }
+nucleus-signals = { version = "0.1.1", path = "modules/signals" }
 nucleus-service = { version = "0.1.0", path = "modules/service" }
 nucleus-pg-fdw = { version = "0.1.0", path = "modules/pg-fdw" }
 nucleus-ncp-fdw = { version = "0.1.0", path = "modules/ncp-fdw" }

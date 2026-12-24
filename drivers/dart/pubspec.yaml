@@ -4,7 +4,7 @@ name: nucleus_db
 description: >-
   The Dart and Flutter driver for nucleus: its own protocol over TCP, TLS,
   a Unix socket or a WebSocket. No dependencies.
-version: 0.1.2
+version: 0.1.3
 homepage: https://github.com/davidsarosi92/nucleus
 repository: https://github.com/davidsarosi92/nucleus-dart
 issue_tracker: https://github.com/davidsarosi92/nucleus/issues

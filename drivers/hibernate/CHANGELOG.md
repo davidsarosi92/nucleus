@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-24 (preview)
+
+- On the Java driver 0.2.3 (`Statement.cancel()`, an array's and an
+  interval's text as the server's).
+
 ## 0.1.2 — 2026-12-22 (preview)
 
 - On the Java driver 0.2.2 (a cursor stopped by another statement throws

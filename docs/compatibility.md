@@ -9,11 +9,11 @@ Which versions of nucleus's parts work together, in this tree (PLAN.md
 drivers of each release tested against the oldest and the newest server
 they claim (CI).
 
-## The server — 0.4.7
+## The server — 0.4.8
 
 |  | version |
 |---|---|
-| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.4.7 |
+| The server, the CLI (`nucleus`, `ncsql`), the Rust crates, the embedded library | 0.4.8 |
 | The client protocol (ncp; `crates/wire`) | speaks 1–17 |
 | The store (pager and WAL; `crates/storage`) | reads formats 1–4, writes 4 |
 | The extension API (modules; `nucleus_sql::ext`) | 1 |
@@ -103,14 +103,14 @@ extension API it is written for.
 | `ndjson` | 0.1.3 | 1 | yes |
 | `oidc` | 0.1.3 | 1 | yes |
 | `otlp` | 0.1.3 | 1 | yes |
-| `pg-compat` | 0.1.4 | 1 | yes |
+| `pg-compat` | 0.1.5 | 1 | yes |
 | `pg-fdw` | 0.1.2 | 1 | yes |
 | `pkcs11` | 0.1.3 | 1 | yes |
 | `prometheus` | 0.1.3 | 1 | yes |
 | `rest` | 0.1.3 | 1 | yes |
 | `s3` | 0.1.3 | 1 | yes |
 | `service` | 0.1.0 | 1 | yes |
-| `signals` | 0.1.0 | 1 | yes |
+| `signals` | 0.1.1 | 1 | yes |
 | `tls` | 0.1.5 | 1 | yes |
 | `tls-client` | 0.1.1 | 1 | yes |
 | `vault-transit` | 0.1.3 | 1 | yes |
@@ -123,17 +123,17 @@ a server they agree on the lower of theirs.
 
 | driver | version | speaks protocol | with this server | embedded engine |
 |---|---|---|---|---|
-| Rust (`nucleus-client`) | 0.4.7 | 17 | protocol 17 | — |
-| Python | 0.3.1 | 17 | protocol 17 | this release's (store 1–4) |
-| Django backend | 0.2.1 | 17 | protocol 17 | — |
-| JavaScript / TypeScript | 0.1.3 | 17 | protocol 17 | this release's (store 1–4) |
-| Java | 0.2.2 | 17 | protocol 17 | — |
-| Hibernate dialect | 0.1.2 | 17 | protocol 17 | — |
-| Android | 0.2.2 | 17 | protocol 17 | this release's (store 1–4) |
-| C | 0.1.1 | 17 | protocol 17 | — |
-| C++ | 0.1.1 | 17 | protocol 17 | — |
-| Swift | 0.1.2 | 17 | protocol 17 | this release's (store 1–4) |
-| Dart / Flutter | 0.1.2 | 17 | protocol 17 | — |
+| Rust (`nucleus-client`) | 0.4.8 | 17 | protocol 17 | — |
+| Python | 0.3.2 | 17 | protocol 17 | this release's (store 1–4) |
+| Django backend | 0.2.2 | 17 | protocol 17 | — |
+| JavaScript / TypeScript | 0.1.4 | 17 | protocol 17 | this release's (store 1–4) |
+| Java | 0.2.3 | 17 | protocol 17 | — |
+| Hibernate dialect | 0.1.3 | 17 | protocol 17 | — |
+| Android | 0.2.3 | 17 | protocol 17 | this release's (store 1–4) |
+| C | 0.1.2 | 17 | protocol 17 | — |
+| C++ | 0.1.2 | 17 | protocol 17 | — |
+| Swift | 0.1.3 | 17 | protocol 17 | this release's (store 1–4) |
+| Dart / Flutter | 0.1.3 | 17 | protocol 17 | — |
 
 ## How the versions move
 

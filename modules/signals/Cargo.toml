@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-signals"
 description = "Stop requests for nucleus: SIGTERM, SIGINT and SIGHUP (Ctrl-C, Ctrl-Break and a console closing on Windows) handed to the server as a call, for a shutdown with a checkpoint"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"

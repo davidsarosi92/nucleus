@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-24 (preview)
+
 - `Connection.cancelToken()`: cancels the next statement, and that one
   alone, from another thread while it runs (protocol version 17); on a
   server and on a database in the app.

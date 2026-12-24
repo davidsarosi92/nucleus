@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.3 — 2026-12-24 (preview)
+
 - `cancelToken()`: cancels the next statement, and that one alone, from
   another thread while it runs — on a database in the app and on a
   server (protocol version 17).

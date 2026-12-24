@@ -33,7 +33,7 @@ extern "C" {
 #endif
 
 /* This driver's version. */
-#define NC_VERSION "0.1.1"
+#define NC_VERSION "0.1.2"
 /* 2: registered types (uuid, modules' types) arrive in their binary form;
  * 3: smallint, integer, real, bytea, time, inet and cidr in theirs;
  * 4: the password is proved by SCRAM-SHA-256, never sent; 5: errors carry

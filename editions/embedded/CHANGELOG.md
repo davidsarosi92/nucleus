@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.8 — 2026-12-24 (preview)
+
 - A running statement can be cancelled: `Connection::cancel(request)`, C
   `nce_cancel(c, request)`, from any thread and for that request alone
   (`57014`; the session goes on).

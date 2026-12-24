@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.2.2 — 2026-12-24 (preview)
+
+- With the Python driver 0.3.2 (`cancel_token()`).
+- Fixed: `django_nucleus.__version__` said 0.2.0 in 0.2.1.
+
 ## 0.2.1 — 2026-12-23 (preview)
 
 - Fixed: the cache's writes (`set`, `set_many`, `add`, `touch`,
