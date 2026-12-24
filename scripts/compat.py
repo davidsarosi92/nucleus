@@ -755,6 +755,20 @@ def upgrade_notes(old, tree, prev):
                        "replica does not read it.")
             out.append("- A cluster node by node: its level is raised once every node runs this "
                        "release; meanwhile ranges are not reshaped and schema changes wait.")
+        elif nl.get("cluster", 1) > ol.get("cluster", 1):
+            # A cluster's level is apart from its nodes' databases'.
+            gates = ", ".join(f"`{g['name']}`" for g in nl.get("cluster_gates", [])
+                              if g["level"] > ol.get("cluster", 1))
+            out.append(f"A single database: no level change (level {nl.get('writes', 1)}), {prev} "
+                       "still opens what this release writes; a primary and its replicas are "
+                       "upgraded one by one, nothing to finalize.")
+            out.append("")
+            out.append(f"**A cluster**: its level rises from {ol.get('cluster', 1)} to {nl['cluster']}"
+                       + (f" ({gates})" if gates else "") + ".  Upgrade it node by node; schema "
+                       "changes are refused meanwhile.  Once every node runs this release the "
+                       f"level is raised on its own, and from then on {prev} no longer starts in "
+                       "the cluster.  To keep the way back open, start one node with "
+                       "`--upgrade hold`.")
         else:
             out.append(f"No level change (level {nl.get('writes', 1)}): {prev} still opens what "
                        "this release writes.  Replicas and clusters are upgraded node by node, "
