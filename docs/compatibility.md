@@ -111,7 +111,7 @@ extension API it is written for.
 | `s3` | 0.1.3 | 1 | yes |
 | `service` | 0.1.0 | 1 | yes |
 | `signals` | 0.1.1 | 1 | yes |
-| `tls` | 0.1.5 | 1 | yes |
+| `tls` | 0.1.6 | 1 | yes |
 | `tls-client` | 0.1.1 | 1 | yes |
 | `vault-transit` | 0.1.3 | 1 | yes |
 | `web` | 0.1.5 | 1 | yes |

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.6 — 2026-12-24 (preview)
+
+- A test that a statement stops when its client is gone, over TLS
+  (nucleus gh #68); the module itself is as it was.
+
 ## 0.1.5 — 2026-12-23 (preview)
 
 - Tests: an idle TLS connection is not taken for one its server ended
