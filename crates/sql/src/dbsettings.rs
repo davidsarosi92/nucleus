@@ -246,6 +246,12 @@ pub const KNOWN: &[Known] = &[
         check: list,
     },
     Known {
+        name: "monitor_roles",
+        default: "",
+        description: "these roles (and their members) see every session and its statement in nc_catalog.sessions, a comma-separated list",
+        check: list,
+    },
+    Known {
         name: "audit_tables",
         default: "",
         description: "the statements that touch these tables are recorded, a comma-separated list",

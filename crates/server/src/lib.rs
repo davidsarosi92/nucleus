@@ -187,7 +187,7 @@ pub fn room_for(
 ) -> nucleus_sql::Result<()> {
     if let Some(max) = config.max_connections
         && !session.who().superuser
-        && nucleus_sql::sessions::count(kv, None) >= max
+        && nucleus_sql::sessions::count(kv) >= max
     {
         return Err(nucleus_sql::Error::too_many_connections(
             "sorry, too many clients already",

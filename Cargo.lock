@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-console"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nucleus-http-serve",
  "nucleus-kv",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "nucleus-ndjson"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nucleus-kv",
  "nucleus-platform",

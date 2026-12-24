@@ -6724,7 +6724,7 @@ catalog when scanned (D13), registered by the built-in module (§8.12).
 | `nc_catalog.roles` | `name`, `superuser`, `login`, `inherit`, `createrole`, `connection_limit`, `has_password`, `valid_until` |
 | `nc_catalog.role_members` | `role`, `member`, `admin_option`, `condition` (a `WHEN` condition, or NULL) |
 | `nc_catalog.access_rules` | `position`, `name`, `roles`, `addresses`, `front_ends`, `auth_methods`, `tls`, `action`, `read_only`, `as_role` (in order) |
-| `nc_catalog.audit` | `seq`, `at`, `kind` (`login`, `ddl`, `statement`, `read`, `retention`, …), `ok`, `code`, `session_user_name`, `user_name`, `client_addr`, `front_end`, `auth_method`, `tls`, `access_rule`, `detail` (NULL once an erasure blanked it), `hash`, `erasure` (the one that blanked it) (an administrator's; empty for others) |
+| `nc_catalog.audit` | `seq`, `at`, `kind` (`login`, `ddl`, `statement`, `read`, `session`, `retention`, …), `ok`, `code`, `session_user_name`, `user_name`, `client_addr`, `front_end`, `auth_method`, `tls`, `access_rule`, `detail` (NULL once an erasure blanked it), `hash`, `erasure` (the one that blanked it) (an administrator's; empty for others) |
 | `nc_catalog.audit_chain` | `records`, `intact`, `broken_at`, `problem` (the chain walked), `removed` (the records before them `audit_retention` removed) |
 | `nc_catalog.erasures` | `erasure`, `at`, `session_user_name`, `user_name`, `tables` (text[], `'name: rows'`), `rows`, `scrubbed`, `found`, `audit_erased` — each `FORGET SUBJECT` (an administrator's all, a role's own; §8.29) |
 | `nc_catalog.database_settings` | `name`, `value`, `is_set`, `default`, `description` (`ALTER DATABASE nucleus SET …`) |
@@ -6734,7 +6734,7 @@ catalog when scanned (D13), registered by the built-in module (§8.12).
 | `nc_catalog.migrations` | `version`, `name`, `checksum`, `applied_at`, `applied_by` — each migration applied (`RECORD MIGRATION`, `nucleus migrate`, §8.34) |
 | `nc_catalog.definitions` | `position`, `kind`, `name`, `table_name`, `definition` — every schema object as the statement that makes it, in an order that replays (§8.33) |
 | `nc_catalog.history` | `retention` (the retention by time; NULL without one), `oldest_time`, `oldest_commit` (how far back `AS OF` reaches: the oldest snapshot whose commit time is recorded), `newest_commit` — one row (§8.7, §M14.14) |
-| `nc_catalog.sessions` | `id`, `user_name`, `session_user_name`, `client_addr`, `front_end`, `auth_method`, `tls`, `access_rule`, `read_only`, `as_role`, `roles` (active at login), `started` (the sessions a front end admitted; an administrator sees all, others their own) |
+| `nc_catalog.sessions` | `id`, `user_name`, `session_user_name`, `client_addr`, `front_end`, `auth_method`, `tls`, `access_rule`, `read_only`, `as_role`, `roles` (active at login), `started`, `state` (`active`, `idle`, `in transaction`, `failed transaction`), `state_changed`, `statement_number`, `statement`, `statement_started`, `transaction_started`, `branch`, `node` (the sessions a front end admitted, and what each runs or ran last; an administrator and `monitor_roles` see all, others their own; *Sessions* in §9) |
 | `nc_catalog.policies` | `table_name`, `name`, `permissive`, `command`, `roles`, `using`, `with_check` |
 | `nc_catalog.tokens` | `name`, `login`, `role`, `read_only`, `tables`, `valid_until`, `created`, `created_by`, `max_rows`, `max_scan`, `timeout`, `rate_per_minute` (the tokens the current role may manage; never a secret) |
 | `nc_catalog.models` | `name`, `owner`, `provider`, `dimensions`, `max_batch`, `secret`, `query_prefix`, `document_prefix`, `options`, `files`, `bytes`, `created`, `calls`, `texts`, `cached`, `errors`, `total_ms`, `tokens`, `throttled_ms`, `batch_tokens`, `requests_per_minute`, `tokens_per_minute`, `parallel` (the models the current role may call; the calls since the process started, §8.23, §8.27) |
@@ -10212,7 +10212,7 @@ metrics: nucleus does not measure the disk.
 | `NucleusDiskSpaceLow` (critical) | under 10% free | Free space or grow the volume before writes fail; `nucleus_data_file_free_bytes` is space the file reuses before it grows; `VACUUM` frees versions no one reads, a shorter `--history` keeps fewer. |
 | `NucleusDiskFillingUp` | full within a day at the 6-hour rate | As above, before it is urgent; find what writes (`nc_catalog.statements` by rows). |
 | `NucleusWalNotCheckpointed` | over 4 GiB of WAL since a checkpoint for 15 min | Checkpoints normally run every 1 GiB: one failing (the log says why, often the disk) or a branch's writes very fast.  A long WAL makes a crash's recovery long. |
-| `NucleusLongTransaction` | one transaction over an hour | Find it (`nc_catalog.sessions`); an idle client holding `BEGIN` keeps every version since alive (vacuum waits) and its writes' conflicts open.  End the session if it is abandoned. |
+| `NucleusLongTransaction` | one transaction over an hour | Find it (`nc_catalog.sessions`); an idle client holding `BEGIN` keeps every version since alive (vacuum waits) and its writes' conflicts open.  End the session if it is abandoned (`SELECT nc_end_session(id)`). |
 | `NucleusConflictRateHigh` | over 5% of commits meet a serialization conflict (and > 0.1/s) | Clients must retry `40001`; many conflicts mean hot rows written by many — narrow the transactions or the rows they write. |
 | `NucleusCacheHitRatioLow` (info) | under 90% of page reads from the cache, at > 100 reads/s, for 30 min | The working set outgrew `--cache`: give it more memory, or find the scans (`nc_catalog.statements` by `rows_read`, `nc_catalog.index_advice`). |
 | `NucleusLoginFailures` | over one refused login a second for 5 min | A misconfigured client or someone guessing passwords: the audit log (`nc_catalog.audit`) has who and from where; the throttle locks a role after repeated failures. |
@@ -12979,6 +12979,48 @@ unknown names count alike; the counts are the server's memory.  A
 login the server cannot check — the roles unread, a cluster's ranges out
 of reach — fails with that error (`58030` on a cluster), on every front
 end: not a wrong password, not counted, not audited as refused.
+*Sessions* (`crates/sql/src/sessions.rs`): `nc_catalog.sessions` shows
+what each session does — its `state`, the statement it runs or ran last
+(its number in the session, its text, when it began), when its
+transaction began — and a session is stopped from another:
+
+```sql
+SELECT id, user_name, state, statement_number, statement
+  FROM nc_catalog.sessions WHERE id <> nc_session_id();
+SELECT nc_cancel_statement(41, 7);  -- statement 7 of session 41, if it still runs
+SELECT nc_cancel_statement(41);     -- whatever session 41 runs now
+SELECT nc_end_session(41);          -- the session itself
+```
+
+`nc_session_id()` is the session's own number (`NULL` in an embedded
+database, whose sessions no front end admits).  A cancelled statement
+ends with `57014` and its session goes on; named with its number, it is
+stopped alone, and one that ended meanwhile stops nothing in its place.
+An ended session's statement fails with `57P01`, its transaction is
+rolled back and its connection closed; a page of the console is logged
+out; over HTTP a session is one request, so that ends.  Both answer
+whether there was anything to stop, and both are in the audit log (kind
+`session`, by whom and whose).
+*Who may*: an administrator (not one under an access rule's `AS ROLE` or
+a token's tables), and a role its own login's sessions; a read-only
+session none (`25006`).  *Who sees*: the same, and the members of the
+roles in `monitor_roles` (`ALTER DATABASE nucleus SET monitor_roles =
+'ops'`), who see every session and stop none but their own.  A
+statement's text may hold values, so where many share a login — by
+tokens, or an identity provider's `sub` — each sees its own alone and
+the others' as `NULL`; its first 4 KiB are kept, a password or a secret
+in it is `'***'`, and `FORGET SUBJECT` clears one that holds the
+subject's values.  *Branches*: roles are a branch's, so another branch's
+administrator sees and stops that branch's sessions, the main one's all.
+*On a cluster* each node lists its own sessions, `node` says which it
+is, and the number holds it (the node × 2^40 + the session): another
+node's number is refused with the node to connect to, never taken for a
+session here.
+
+> **New in 0.4.8.** `nc_catalog.sessions` shows what each session runs, and `nc_session_id()`, `nc_cancel_statement(session [, statement])` and `nc_end_session(session)` stop it; the `monitor_roles` setting.
+
+> **Changed in 0.4.8.** An administrator of the main branch sees every branch's sessions, and `--max-connections` counts them; a role's `CONNECTION LIMIT` holds on a branch too. Before, sessions on other branches were neither listed nor counted.
+
 *Connection limits*: a role's `CONNECTION LIMIT` (administrators aside)
 and the server's `--max-connections` (`Config::max_connections`) — past
 either, `53300`.  *A login deadline*: a connection not logged in 60 s
@@ -14125,6 +14167,19 @@ the next statement began stops that one; a client that must rule that
 out uses ncp, or sends nothing until its cancellation is through.
 
 > **New in 0.4.8.** `CancelRequest` is taken; before, it was ignored.
+
+`pg_stat_activity` shows the sessions as `nc_catalog.sessions` does (to
+the same roles; a statement not shown is `<insufficient privilege>`),
+and `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)` stop one, as
+`nc_cancel_statement` and `nc_end_session` do.  The process id is the one
+`BackendKeyData` gave the client, `pg_backend_pid()`: the session's
+number without a cluster's node, so on a cluster it is a session of the
+node connected to.  `pg_cancel_backend` names no statement either: it
+stops the one that runs as it is called.
+
+> **New in 0.4.8.** `pg_stat_activity`, `pg_cancel_backend` and `pg_terminate_backend`.
+
+> **Changed in 0.4.8.** `pg_backend_pid()` is the session's own number, the one the client was told; before, it was the server process's, the same for every session.
 
 `psql`'s `\d` family works through
 the compatibility catalog (§8.11).

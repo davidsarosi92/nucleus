@@ -400,6 +400,13 @@ pub trait Kv: Send + Sync {
         0
     }
 
+    /// The [`instance`](Self::instance) of the whole database this is a
+    /// branch of: its main branch's, the same through every branch's
+    /// handle.  The default: its own (no branches).
+    fn database_instance(&self) -> u64 {
+        self.instance()
+    }
+
     /// A turn for a schema change among the processes that write this
     /// store (a cluster's servers), held until dropped: two schema changes
     /// at once never both commit, so they had better not run at once.  A
@@ -1957,6 +1964,16 @@ impl Kv for Database {
 
     fn instance(&self) -> u64 {
         self.instance
+    }
+
+    fn database_instance(&self) -> u64 {
+        self.instances
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&nucleus_storage::MAIN)
+            .copied()
+            .unwrap_or(self.instance)
     }
 
     fn wall_clock(&self) -> SystemTime {

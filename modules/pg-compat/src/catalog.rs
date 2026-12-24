@@ -39,6 +39,7 @@ use std::sync::Arc;
 use nucleus_kv::KvTxn;
 use nucleus_sql::ext::catalog::{self, Column, ConstraintKind, FkAction, Table};
 use nucleus_sql::ext::sequences::{self, Sequence};
+use nucleus_sql::ext::sessions;
 use nucleus_sql::ext::{
     Arg, ArgInfo, CallContext, CatalogView, DataType, Error, Module, Registry, Result, Returns,
     Row, ScalarFunction, Signature, Value, Volatility,
@@ -433,6 +434,34 @@ const DEFS: &[Def] = &[
     },
     Def {
         ns: NS_CATALOG,
+        name: "pg_stat_activity",
+        cols: &[
+            ("datid", I),
+            ("datname", T),
+            ("pid", I),
+            ("leader_pid", I),
+            ("usesysid", I),
+            ("usename", T),
+            ("application_name", T),
+            ("client_addr", DataType::Inet),
+            ("client_hostname", T),
+            ("client_port", I),
+            ("backend_start", DataType::TimestampTz),
+            ("xact_start", DataType::TimestampTz),
+            ("query_start", DataType::TimestampTz),
+            ("state_change", DataType::TimestampTz),
+            ("wait_event_type", T),
+            ("wait_event", T),
+            ("state", T),
+            ("backend_xid", I),
+            ("backend_xmin", I),
+            ("query_id", I),
+            ("query", T),
+            ("backend_type", T),
+        ],
+    },
+    Def {
+        ns: NS_CATALOG,
         name: "pg_tablespace",
         cols: &[
             ("oid", I),
@@ -762,6 +791,12 @@ fn type_of(c: &Column) -> (i64, i64) {
         type_oid(c.ty)
     };
     (oid, typmod)
+}
+
+/// A session's process id as PostgreSQL's clients know it, an `int4`: its
+/// number in `nc_catalog.sessions`, without a cluster's node.
+pub fn pid(session: u64) -> i32 {
+    (session & 0x7fff_ffff) as i32
 }
 
 /// A role's oid: stable, from its name (the bootstrap administrator's is
@@ -1617,6 +1652,54 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 ]));
             }
         }
+        "pg_stat_activity" => {
+            for s in sessions::visible(txn)? {
+                let at = |t: Option<i64>| t.map_or(Value::Null, Value::TimestampTz);
+                let state = match s.state() {
+                    "in transaction" => "idle in transaction",
+                    "failed transaction" => "idle in transaction (aborted)",
+                    other => other,
+                };
+                let ran = s.doing.statement != 0;
+                let main = s.info.branch == nucleus_kv::MAIN_BRANCH;
+                out.push(r(&[
+                    ("datid", int(DATABASE_OID)),
+                    (
+                        "datname",
+                        text(if main {
+                            nucleus_server::DATABASE_NAME
+                        } else {
+                            &s.info.branch
+                        }),
+                    ),
+                    ("pid", int(i64::from(pid(s.info.id)))),
+                    ("usesysid", int(role_oid(&s.info.session_user))),
+                    ("usename", text(&s.info.session_user)),
+                    ("application_name", text("")),
+                    (
+                        "client_addr",
+                        s.info.client().map_or(Value::Null, Value::Inet),
+                    ),
+                    ("backend_start", at(Some(s.info.started))),
+                    ("xact_start", at(s.doing.transaction)),
+                    ("query_start", at(ran.then_some(s.doing.started))),
+                    (
+                        "state_change",
+                        at(Some(if ran { s.doing.changed } else { s.info.started })),
+                    ),
+                    ("state", text(state)),
+                    (
+                        "query",
+                        text(match &s.doing.text {
+                            Some(t) => t,
+                            None if ran => "<insufficient privilege>",
+                            None => "",
+                        }),
+                    ),
+                    ("backend_type", text("client backend")),
+                ]));
+            }
+        }
         "pg_roles" => {
             let roles = catalog::roles(txn)?;
             if roles.is_empty() {
@@ -2030,6 +2113,12 @@ enum PgFn {
     HasPrivilege,
     /// `pg_backend_pid()`.
     BackendPid,
+    /// `pg_cancel_backend(pid)`: stops what the session runs as it is
+    /// called.
+    CancelBackend,
+    /// `pg_terminate_backend(pid [, timeout])`: ends the session (the
+    /// timeout, its wait for that, is not used).
+    TerminateBackend,
     /// `pg_typeof(x)`: the argument's type name, a constant.
     TypeOf,
     /// `to_regtype(name)`: a type's oid, or NULL when there is none.
@@ -2087,6 +2176,8 @@ const FUNCTIONS: &[(PgFn, &[&str], RangeInclusive<usize>)] = &[
         1..=4,
     ),
     (PgFn::BackendPid, &["pg_backend_pid"], 0..=0),
+    (PgFn::CancelBackend, &["pg_cancel_backend"], 1..=1),
+    (PgFn::TerminateBackend, &["pg_terminate_backend"], 1..=2),
     (PgFn::TypeOf, &["pg_typeof"], 1..=1),
     (PgFn::ToRegType, &["to_regtype"], 1..=1),
 ];
@@ -2118,6 +2209,10 @@ impl ScalarFunction for PgFunction {
             // regclass: text (a name) to an oid, an oid to its name.
             PgFn::RegClass => keep(if args[0].ty == Some(I) { T } else { I }),
             PgFn::TableIsVisible | PgFn::RelationIsPublishable | PgFn::HasPrivilege => keep(B),
+            PgFn::CancelBackend | PgFn::TerminateBackend => Ok(Signature::new(
+                vec![Arg::Untyped(I); n],
+                Returns::Type(Some(B)),
+            )),
             PgFn::PartitionAncestors => Ok(Signature::new(
                 vec![Arg::Untyped(I)],
                 Returns::Type(Some(I)),
@@ -2142,7 +2237,10 @@ impl ScalarFunction for PgFunction {
 
     /// They read the catalog.
     fn volatility(&self) -> Volatility {
-        Volatility::Stable
+        match self.f {
+            PgFn::BackendPid | PgFn::CancelBackend | PgFn::TerminateBackend => Volatility::Volatile,
+            _ => Volatility::Stable,
+        }
     }
 
     fn call(&self, cx: &CallContext<'_>, args: &[Value]) -> Result<Value> {
@@ -2293,7 +2391,25 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
             }
         }
         PgFn::HasPrivilege => Value::Bool(true),
-        PgFn::BackendPid => Value::Int(i64::from(std::process::id())),
+        PgFn::BackendPid => Value::Int(
+            sessions::current().map_or_else(|| i64::from(std::process::id()), |n| pid(n).into()),
+        ),
+        PgFn::CancelBackend | PgFn::TerminateBackend => {
+            let Some(p) = as_int(0) else {
+                return Ok(Value::Null);
+            };
+            // (The newest of that number: process ids come again after
+            // 2^31 sessions.)
+            let id = sessions::numbers()
+                .into_iter()
+                .rev()
+                .find(|&n| i64::from(pid(n)) == p);
+            Value::Bool(match id {
+                None => false,
+                Some(id) if f == PgFn::CancelBackend => sessions::cancel_statement(id, None)?,
+                Some(id) => sessions::end(id)?,
+            })
+        }
         PgFn::TypeOf => unreachable!("a constant"),
     })
 }

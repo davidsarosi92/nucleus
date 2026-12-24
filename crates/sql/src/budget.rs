@@ -451,6 +451,15 @@ pub fn check_cancelled() -> Result<()> {
     })
 }
 
+/// The current statement's session's requests, if it runs in one.
+pub fn requests() -> Option<std::sync::Arc<crate::cancel::Requests>> {
+    SPENT.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|s| s.budget().requests.0.clone())
+    })
+}
+
 fn check_time(b: &Budget) -> Result<()> {
     refuse_if_stopping()?;
     b.requests.check()?;

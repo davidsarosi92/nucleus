@@ -55,8 +55,11 @@ const APP_CSS: &str = include_str!("web/app.css");
 /// The console: the front end, and the sessions its page holds.
 #[derive(Default)]
 pub struct Console {
-    sessions: Mutex<HashMap<String, Arc<Mutex<Held>>>>,
+    sessions: Arc<Sessions>,
 }
+
+/// The sessions, by their pages' cookies.
+type Sessions = Mutex<HashMap<String, Arc<Mutex<Held>>>>;
 
 /// A logged-in page's database session.
 struct Held {
@@ -298,6 +301,15 @@ impl Ctx<'_> {
         } else {
             database.to_string()
         };
+        // Ended from another session: let go, its page logged out.
+        let of = (Arc::downgrade(&self.console.sessions), token.clone());
+        session.requests().on_end(Some(Arc::new(move |_| {
+            let held =
+                of.0.upgrade()
+                    .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).remove(&of.1));
+            // (Dropped with the list let go.)
+            drop(held);
+        })));
         let held = Held {
             session,
             user: user.to_string(),

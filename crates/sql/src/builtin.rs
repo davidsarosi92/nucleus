@@ -176,6 +176,7 @@ impl Module for Builtin {
         crate::bits::register(r)?;
         crate::inet::register(r)?;
         crate::statements::register(r)?;
+        crate::sessions::register_functions(r)?;
         crate::time_travel::register(r)?;
         r.add_table_function(Arc::new(Unnest))?;
         r.add_table_function(Arc::new(crate::chunks::Chunks))?;

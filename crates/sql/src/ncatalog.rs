@@ -266,6 +266,14 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("as_role", T),
             ("roles", TA),
             ("started", DataType::TimestampTz),
+            ("state", T),
+            ("state_changed", DataType::TimestampTz),
+            ("statement_number", I),
+            ("statement", T),
+            ("statement_started", DataType::TimestampTz),
+            ("transaction_started", DataType::TimestampTz),
+            ("branch", T),
+            ("node", I),
         ],
     ),
     (
@@ -1126,14 +1134,17 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
         }
         "sessions" => {
-            for s in crate::sessions::visible() {
+            let node = crate::sessions::node();
+            for s in crate::sessions::visible(txn)? {
+                let (state, doing) = (s.state(), s.doing);
+                let s = s.info;
+                let ran = doing.statement != 0;
+                let client = s.client();
                 out.push(vec![
                     Value::Int(s.id as i64),
                     text(s.user),
                     text(s.session_user),
-                    s.context
-                        .client_addr
-                        .map_or(Value::Null, |a| text(crate::rules::host(a).host_text())),
+                    client.map_or(Value::Null, |a| text(a.host_text())),
                     text(s.context.front_end),
                     text(s.context.auth_method),
                     Value::Bool(s.context.tls),
@@ -1142,6 +1153,22 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     s.as_role.map_or(Value::Null, text),
                     Value::Array(s.roles.into_iter().map(text).collect()),
                     Value::TimestampTz(s.started),
+                    text(state.to_string()),
+                    Value::TimestampTz(if ran { doing.changed } else { s.started }),
+                    if ran {
+                        Value::Int(doing.statement as i64)
+                    } else {
+                        Value::Null
+                    },
+                    doing.text.map_or(Value::Null, text),
+                    if ran {
+                        Value::TimestampTz(doing.started)
+                    } else {
+                        Value::Null
+                    },
+                    doing.transaction.map_or(Value::Null, Value::TimestampTz),
+                    text(s.branch),
+                    node.map_or(Value::Null, |n| Value::Int(n as i64)),
                 ]);
             }
         }

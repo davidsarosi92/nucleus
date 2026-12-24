@@ -15,7 +15,7 @@
 //! their answers — is kept until its request starts.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -48,15 +48,61 @@ pub fn wait(
 /// Cancellations kept for requests not yet begun, at most.
 const EARLY: usize = 64;
 
-/// A session's requests, as a cancellation sees them.
-#[derive(Debug, Default)]
+/// Why a session's statements stop ([`Requests::stop`]'s bits): the
+/// request that runs was cancelled …
+const REQUEST: u8 = 1;
+/// … the statement that runs was, from another session …
+const STATEMENT: u8 = 2;
+/// … the client went away: this request and every later one is stopped …
+const GONE: u8 = 4;
+/// … or the session was ended from another: so is all it would run.
+const ENDED: u8 = 8;
+
+/// What a statement's text is kept to, for others to see (bytes).
+const SHOWN: usize = 4096;
+
+/// What ends a session's wait for its client ([`Requests::on_end`]).
+type Closer = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// A session's requests, as a cancellation sees them, and what it runs.
+#[derive(Default)]
 pub struct Requests {
-    /// The request that runs is cancelled: read at every look at the
-    /// deadline, by its workers too.
-    stop: AtomicBool,
-    /// The client went away: this request and every later one is stopped.
-    gone: AtomicBool,
+    /// Why it stops, if it does: read at every look at the deadline, by
+    /// a statement's workers too.
+    stop: AtomicU8,
+    /// The session's number in `nc_catalog.sessions` (0: not listed).
+    number: AtomicU64,
     state: Mutex<State>,
+    closer: Mutex<Option<Closer>>,
+}
+
+impl std::fmt::Debug for Requests {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Requests")
+            .field("stop", &self.stop)
+            .field("number", &self.number)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a session does ([`Requests::doing`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Doing {
+    /// Whether a statement runs.
+    pub active: bool,
+    /// The statement that runs or ran last: its number in the session,
+    /// from 1 (0: none yet).
+    pub statement: u64,
+    /// Its text, as much of it as is kept (`None`: not known).
+    pub text: Option<String>,
+    /// When it began (µs since 2000-01-01 UTC).
+    pub started: i64,
+    /// When the last one ended, or this one began.
+    pub changed: i64,
+    /// When the open transaction began.
+    pub transaction: Option<i64>,
+    /// The open transaction failed.
+    pub failed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -67,6 +113,11 @@ struct State {
     running: bool,
     /// Requests cancelled before they began.
     early: Vec<u64>,
+    /// The statement that runs or ran last, for `nc_catalog.sessions`;
+    /// its text here, in a buffer used again.
+    doing: Doing,
+    text: String,
+    has_text: bool,
 }
 
 impl Requests {
@@ -80,9 +131,12 @@ impl Requests {
         s.last += 1;
         s.running = true;
         let n = s.last;
-        let stop = s.early.contains(&n) || self.gone.load(Ordering::Acquire);
+        if s.early.contains(&n) {
+            self.stop.fetch_or(REQUEST, Ordering::AcqRel);
+        } else {
+            self.stop.fetch_and(!REQUEST, Ordering::AcqRel);
+        }
         s.early.retain(|&e| e > n);
-        self.stop.store(stop, Ordering::Release);
         Running(Arc::clone(self))
     }
 
@@ -91,7 +145,7 @@ impl Requests {
     pub fn cancel(&self, n: u64) -> bool {
         let mut s = self.state();
         if n == s.last && s.running {
-            self.stop.store(true, Ordering::Release);
+            self.stop.fetch_or(REQUEST, Ordering::AcqRel);
             return true;
         }
         if n > s.last && s.early.len() < EARLY {
@@ -107,8 +161,122 @@ impl Requests {
     /// so is each it sent after it.  Nobody waits for their answers.
     pub fn client_gone(&self) {
         let _s = self.state();
-        self.gone.store(true, Ordering::Release);
-        self.stop.store(true, Ordering::Release);
+        self.stop.fetch_or(GONE, Ordering::AcqRel);
+    }
+
+    /// The session's next statement begins, at `now`: what others see of
+    /// it, and may stop ([`cancel_statement`](Self::cancel_statement)).
+    pub fn statement_begins(&self, text: Option<&str>, now: i64) {
+        let mut s = self.state();
+        self.stop.fetch_and(!STATEMENT, Ordering::AcqRel);
+        s.text.clear();
+        // (A long one's buffer is not kept.)
+        s.text.shrink_to(SHOWN);
+        s.has_text = text.is_some();
+        if let Some(t) = text {
+            let end = t.floor_char_boundary(SHOWN);
+            s.text.push_str(&t[..end]);
+        }
+        s.doing.active = true;
+        s.doing.statement += 1;
+        s.doing.started = now;
+        s.doing.changed = now;
+        s.doing.transaction.get_or_insert(now);
+    }
+
+    /// It ended, at `now`, the session's transaction as it left it.
+    pub fn statement_ends(&self, status: crate::session::TxnStatus, now: i64) {
+        use crate::session::TxnStatus;
+        let mut s = self.state();
+        self.stop.fetch_and(!STATEMENT, Ordering::AcqRel);
+        s.doing.active = false;
+        s.doing.changed = now;
+        if status == TxnStatus::Idle {
+            s.doing.transaction = None;
+        }
+        s.doing.failed = status == TxnStatus::Failed;
+    }
+
+    /// What the session does.
+    pub fn doing(&self) -> Doing {
+        let s = self.state();
+        Doing {
+            text: s.has_text.then(|| s.text.clone()),
+            ..s.doing.clone()
+        }
+    }
+
+    /// Forgets the statement's text if it holds one of `values` (an
+    /// erasure).
+    pub(crate) fn erase(&self, values: &[String]) {
+        let mut s = self.state();
+        if values.iter().any(|v| s.text.contains(v.as_str())) {
+            s.text.clear();
+            s.has_text = false;
+        }
+    }
+
+    /// The statement that runs stopped — only if it is statement `n` of
+    /// the session, when given; its number, or `None`: it does not run
+    /// (any more), and nothing was stopped.
+    pub fn cancel_statement(&self, n: Option<u64>) -> Option<u64> {
+        let s = self.state();
+        let runs = s.doing.active && n.is_none_or(|n| n == s.doing.statement);
+        runs.then(|| {
+            self.stop.fetch_or(STATEMENT, Ordering::AcqRel);
+            s.doing.statement
+        })
+    }
+
+    /// The session ended from outside it: what runs is stopped (`57P01`),
+    /// so is all it would run after, and its connection closed
+    /// ([`on_end`](Self::on_end)) — its transaction rolls back.  `false`:
+    /// it was ended already.
+    pub fn end(&self) -> bool {
+        let runs = {
+            let s = self.state();
+            if self.stop.fetch_or(ENDED, Ordering::AcqRel) & ENDED != 0 {
+                return false;
+            }
+            s.running || s.doing.active
+        };
+        let closer = self.closer().clone();
+        if let Some(close) = closer {
+            close(runs);
+        }
+        true
+    }
+
+    /// Whether [`end`](Self::end) was called.
+    pub fn ended(&self) -> bool {
+        self.stop.load(Ordering::Acquire) & ENDED != 0
+    }
+
+    fn closer(&self) -> MutexGuard<'_, Option<Closer>> {
+        self.closer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How [`end`](Self::end) reaches a session that waits for its
+    /// client: `close` is called once, with whether a statement still runs
+    /// (whose answer, an error, is to reach the client first).  `None`:
+    /// not any more.
+    pub fn on_end(&self, close: Option<Closer>) {
+        self.closer().clone_from(&close);
+        // (Ended before there was one.)
+        if self.ended()
+            && let Some(close) = close
+        {
+            close(false);
+        }
+    }
+
+    /// The session's number in `nc_catalog.sessions`, if it is listed.
+    pub fn number(&self) -> Option<u64> {
+        Some(self.number.load(Ordering::Acquire)).filter(|&n| n != 0)
+    }
+
+    pub(crate) fn set_number(&self, n: u64) {
+        self.number.store(n, Ordering::Release);
     }
 
     /// The request that runs now, if one does.
@@ -117,23 +285,26 @@ impl Requests {
         s.running.then_some(s.last)
     }
 
-    /// Whether the request that runs is cancelled.
+    /// Whether what runs is to stop.
     pub fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        self.stop.load(Ordering::Acquire) != 0
     }
 
-    /// `57014` if the request that runs is cancelled.
+    /// `57014` if the request or the statement that runs is cancelled,
+    /// `57P01` if the session was ended.
     pub fn check(&self) -> Result<()> {
-        if self.stopped() {
-            return Err(Error::query_canceled(
-                if self.gone.load(Ordering::Acquire) {
-                    "canceling statement: its client is gone"
-                } else {
-                    "canceling statement due to user request"
-                },
-            ));
+        match self.stop.load(Ordering::Acquire) {
+            0 => Ok(()),
+            s if s & ENDED != 0 => Err(Error::admin_shutdown(
+                "terminating the session: it was ended from another session",
+            )),
+            s if s & GONE != 0 => Err(Error::query_canceled(
+                "canceling statement: its client is gone",
+            )),
+            _ => Err(Error::query_canceled(
+                "canceling statement due to user request",
+            )),
         }
-        Ok(())
     }
 }
 
@@ -147,9 +318,7 @@ impl Drop for Running {
         // before this, and undone here, or after, and finds it ended.
         let mut s = self.0.state();
         s.running = false;
-        self.0
-            .stop
-            .store(self.0.gone.load(Ordering::Acquire), Ordering::Release);
+        self.0.stop.fetch_and(!REQUEST, Ordering::AcqRel);
     }
 }
 
@@ -295,6 +464,67 @@ mod tests {
         drop(one);
         let _two = r.begin();
         assert!(r.check().is_err(), "sent before it went, never read");
+    }
+
+    #[test]
+    fn a_statement_is_stopped_by_its_number_alone() {
+        use crate::session::TxnStatus;
+        let r = Arc::new(Requests::default());
+        assert_eq!(r.cancel_statement(None), None, "nothing runs");
+        r.statement_begins(Some("SELECT 1"), 10);
+        assert_eq!(r.cancel_statement(Some(2)), None, "not begun");
+        assert!(r.check().is_ok());
+        assert_eq!(r.cancel_statement(Some(1)), Some(1));
+        assert_eq!(r.check().unwrap_err().code, "57014");
+        r.statement_ends(TxnStatus::InBlock, 20);
+        assert!(r.check().is_ok(), "the session goes on");
+        assert_eq!(r.cancel_statement(None), None, "between two");
+        r.statement_begins(None, 30);
+        assert_eq!(r.cancel_statement(Some(1)), None, "late");
+        assert!(r.check().is_ok(), "statement 2 stopped for statement 1");
+        let d = r.doing();
+        assert_eq!((d.active, d.statement, d.text), (true, 2, None));
+        assert_eq!((d.started, d.transaction), (30, Some(10)));
+        r.statement_ends(TxnStatus::Idle, 40);
+        assert_eq!(r.doing().transaction, None);
+        // A cancelled request stays so past its statements' ends.
+        let one = r.begin();
+        r.statement_begins(None, 50);
+        assert!(r.cancel(1));
+        r.statement_ends(TxnStatus::Idle, 60);
+        assert!(r.check().is_err());
+        drop(one);
+        assert!(r.check().is_ok());
+    }
+
+    #[test]
+    fn a_session_ended_runs_nothing_more_and_is_closed_once() {
+        use std::sync::atomic::AtomicUsize;
+        let r = Arc::new(Requests::default());
+        let closed = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&closed);
+        r.on_end(Some(Arc::new(move |runs| {
+            assert!(runs);
+            c.fetch_add(1, Ordering::SeqCst);
+        })));
+        r.statement_begins(Some("SELECT 1"), 0);
+        assert!(r.end());
+        assert!(!r.end(), "ended already");
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(r.check().unwrap_err().code, "57P01");
+        r.statement_ends(crate::session::TxnStatus::Idle, 0);
+        let _next = r.begin();
+        r.statement_begins(None, 0);
+        assert_eq!(r.check().unwrap_err().code, "57P01");
+    }
+
+    #[test]
+    fn a_long_text_is_cut_at_a_character() {
+        let r = Requests::default();
+        r.statement_begins(Some(&format!("x{}", "é".repeat(SHOWN))), 0);
+        let text = r.doing().text.unwrap();
+        assert_eq!(text.len(), SHOWN - 1);
+        assert!(text.ends_with('é'));
     }
 
     #[test]

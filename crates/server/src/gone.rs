@@ -19,7 +19,7 @@
 //! so that a session that idles outlives a closed lid as before.
 
 use std::collections::HashMap;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,15 @@ pub trait Peer: Send + Sync {
     fn gone(&self) -> bool;
     /// TCP's keepalive on or off, where there is one.
     fn keep_alive(&self, on: bool);
+    /// Ends the session's wait for its client, the session ended from
+    /// another ([`Requests::end`]): what it reads next is the end — and,
+    /// unless a statement `runs` whose answer is still to go out, the
+    /// connection is closed.
+    fn end(&self, runs: bool);
+}
+
+fn how(runs: bool) -> Shutdown {
+    if runs { Shutdown::Read } else { Shutdown::Both }
 }
 
 impl Peer for TcpStream {
@@ -49,6 +58,10 @@ impl Peer for TcpStream {
         // (Refused: a close is still seen.)
         let _ = nucleus_platform::net::keep_alive(self, on);
     }
+    fn end(&self, runs: bool) {
+        // (Gone already: nothing to end.)
+        let _ = self.shutdown(how(runs));
+    }
 }
 
 #[cfg(unix)]
@@ -57,6 +70,9 @@ impl Peer for std::os::unix::net::UnixStream {
         nucleus_platform::net::hung_up_local(self)
     }
     fn keep_alive(&self, _: bool) {}
+    fn end(&self, runs: bool) {
+        let _ = self.shutdown(how(runs));
+    }
 }
 
 struct Client {
@@ -142,18 +158,26 @@ impl Watcher {
 }
 
 /// A session whose client is looked for while a request of its runs
-/// ([`Requests::begin`]), until dropped.
+/// ([`Requests::begin`]), and whose connection another session can end
+/// ([`Requests::end`]), until dropped.
 #[must_use = "the client is looked for until this is dropped"]
-pub struct ClientCheck(Option<u64>);
+pub struct ClientCheck {
+    id: Option<u64>,
+    requests: Arc<Requests>,
+}
 
 impl ClientCheck {
     /// `requests`, of the client at `peer`, looked at `every` so often
-    /// (`None`, or no connection to look at: never).
+    /// (`None`, or no connection to look at: never), and closed when the
+    /// session is ended.
     pub fn start(
         peer: Option<Arc<dyn Peer>>,
         requests: &Arc<Requests>,
         every: Option<Duration>,
     ) -> Self {
+        if let Some(peer) = peer.clone() {
+            requests.on_end(Some(Arc::new(move |runs| peer.end(runs))));
+        }
         let id = (|| {
             let (peer, every) = (peer?, every?);
             let r = watcher()?;
@@ -174,13 +198,18 @@ impl ClientCheck {
             r.changed.notify_one();
             Some(id)
         })();
-        Self(id)
+        Self {
+            id,
+            requests: Arc::clone(requests),
+        }
     }
 }
 
 impl Drop for ClientCheck {
     fn drop(&mut self) {
-        if let (Some(id), Some(r)) = (self.0, watcher()) {
+        // (The connection held no longer.)
+        self.requests.on_end(None);
+        if let (Some(id), Some(r)) = (self.id, watcher()) {
             r.watched
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

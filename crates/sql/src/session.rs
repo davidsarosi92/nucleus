@@ -722,7 +722,7 @@ impl Session {
         if !self.login.superuser
             && let Some(limit) =
                 crate::roles::get(&*txn, &self.login.session_user)?.and_then(|r| r.connection_limit)
-            && crate::sessions::count(&self.kv, Some(&self.login.session_user)) >= limit as usize
+            && crate::sessions::count_of(&self.kv, &self.login.session_user) >= limit as usize
         {
             return Err(Error::too_many_connections(format!(
                 "too many connections for role \"{}\"",
@@ -746,8 +746,12 @@ impl Session {
         let started = crate::datetime::from_system(self.kv.wall_clock());
         self.listed = Some(crate::sessions::register(
             &self.kv,
+            &self.requests,
             crate::sessions::Info {
                 id: 0,
+                branch: self.kv.branch_name(),
+                token: who.token.clone(),
+                claims: who.claims.clone(),
                 user: who.user.clone(),
                 session_user: who.session_user.clone(),
                 context: who.context.clone(),
@@ -1101,16 +1105,28 @@ impl Session {
         sink: &mut dyn Sink,
     ) -> Result<String> {
         crate::budget::refuse_if_stopping()?;
+        // What `nc_catalog.sessions` shows of it, if the session is there.
+        let listed = self.listed.is_some();
+        if listed {
+            let now = crate::datetime::from_system(self.kv.wall_clock());
+            self.requests.statement_begins(self.text.as_deref(), now);
+        }
         // (A request of several statements cancelled between two.)
-        self.requests.check()?;
-        let last = self.last_commit;
-        crate::tokens_commit::with_last(last, || {
-            self.with_catalog(|s| {
-                s.run_statement(stmt, params, sink)
-                    .and_then(|out| deliver(stmt, out, sink))
-                    .map_err(crate::hint::complete)
+        let r = self.requests.check().and_then(|()| {
+            let last = self.last_commit;
+            crate::tokens_commit::with_last(last, || {
+                self.with_catalog(|s| {
+                    s.run_statement(stmt, params, sink)
+                        .and_then(|out| deliver(stmt, out, sink))
+                        .map_err(crate::hint::complete)
+                })
             })
-        })
+        });
+        if listed {
+            let now = crate::datetime::from_system(self.kv.wall_clock());
+            self.requests.statement_ends(self.status(), now);
+        }
+        r
     }
 
     /// The session's requests: a front end begins one for each its client
@@ -1904,9 +1920,19 @@ impl Session {
             rows: 0,
             cited: request.as_ref().map(|_| (None, Vec::new())),
         };
+        crate::sessions::begin_acts();
         let r = self.run_in_txn_audited(stmt, params, text.as_deref(), &mut counted);
         crate::audit::end_statement();
         let noted = crate::audit::end_read();
+        // What it stopped of other sessions, done whether or not it went
+        // through itself.
+        for detail in crate::sessions::end_acts() {
+            let now = crate::datetime::from_system(self.kv.wall_clock());
+            let record = crate::datetime::with_now(now, &self.kv, || {
+                crate::audit::record_of(&crate::access::current(), "session", true, "", &detail)
+            });
+            self.audit_apart(record)?;
+        }
         if let (Some(request), Some((tables, Some(at))), Ok(_)) = (&request, noted, &r) {
             let ids = counted.cited.take().map(|(_, ids)| ids).unwrap_or_default();
             let statement = text.as_deref().map_or_else(

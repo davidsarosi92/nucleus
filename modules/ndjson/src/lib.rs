@@ -97,15 +97,23 @@ pub fn handle(mut stream: TcpStream, kv: Arc<dyn Kv>, config: &Config) -> io::Re
         let Some(tls) = &config.tls else {
             return Ok(());
         };
+        let socket = socket(&stream);
         let secured = tls.accept(stream)?;
-        return serve(secured.stream, kv, config, peer, true);
+        return serve(secured.stream, kv, config, peer, true, socket);
     }
-    serve(Box::new(stream), kv, config, peer, false)
+    let socket = socket(&stream);
+    serve(Box::new(stream), kv, config, peer, false, socket)
+}
+
+/// The socket itself, for another session to end this one by.
+fn socket(stream: &TcpStream) -> Option<Arc<dyn nucleus_server::Peer>> {
+    let s = stream.try_clone().ok()?;
+    Some(Arc::new(s))
 }
 
 /// Serves one client over any byte stream (no TLS, no client address).
 pub fn handle_stream(stream: Box<dyn Stream>, kv: Arc<dyn Kv>, config: &Config) -> io::Result<()> {
-    serve(stream, kv, config, None, false)
+    serve(stream, kv, config, None, false, None)
 }
 
 /// A JSON string (the engine's own writer, as `jsonb`'s text is made).
@@ -200,6 +208,7 @@ fn serve(
     config: &Config,
     peer: Option<IpAddr>,
     tls: bool,
+    socket: Option<Arc<dyn nucleus_server::Peer>>,
 ) -> io::Result<()> {
     let (r, w) = nucleus_server::transport::split(stream);
     let mut input = BufReader::with_capacity(64 << 10, r);
@@ -211,6 +220,8 @@ fn serve(
         tls,
     };
     let mut session: Option<Session> = None;
+    // (A client gone is found out by the next line sent: not looked for.)
+    let mut _ends = None;
     let mut line = String::new();
     loop {
         line.clear();
@@ -246,6 +257,11 @@ fn serve(
             };
             match conn.login(user, password) {
                 Ok(s) => {
+                    _ends = Some(nucleus_server::ClientCheck::start(
+                        socket.clone(),
+                        s.requests(),
+                        None,
+                    ));
                     session = Some(s);
                     send(&mut out, "{\"ok\": \"login\"}")?;
                     continue;

@@ -1,7 +1,7 @@
 [package]
 name = "nucleus-console"
 description = "The nucleus web console: a page served by the server to browse tables, run SQL, see plans drawn and the linter's findings"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/davidsarosi92/nucleus"
@@ -18,8 +18,8 @@ extension-api = 1
 [dependencies]
 nucleus-http-serve = { version = "0.1.4", path = "../http-serve" }
 nucleus-kv = { version = "0.4.0", path = "../../crates/kv" }
-nucleus-sql = { version = "0.4.0", path = "../../crates/sql" }
-nucleus-server = { version = "0.4.7", path = "../../crates/server" }
+nucleus-sql = { version = "0.4.8", path = "../../crates/sql" }
+nucleus-server = { version = "0.4.8", path = "../../crates/server" }
 # The page's requests and replies.
 serde_json = "1"
 

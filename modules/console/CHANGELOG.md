@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.5 — 2026-12-24 (preview)
+
+- A session ended from another one (`nc_end_session`) is let go at once,
+  its transaction with it, and its page logged out (gh #69; needs nucleus
+  0.4.8).
+
 ## 0.1.4 — 2026-12-23 (preview)
 
 - Fixed: a request's head sent a byte at a time, or blank lines before

@@ -809,10 +809,15 @@ fn serve(
     kv.random_bytes(&mut key);
     let _check =
         nucleus_server::ClientCheck::start(client, session.requests(), config.client_check);
-    let reachable = Reachable::new(id, u32::from_be_bytes(key), session.requests());
+    // (The process id its client is told, `pg_backend_pid()`.)
+    let pid = session
+        .requests()
+        .number()
+        .map_or(id as i32, crate::catalog::pid);
+    let reachable = Reachable::new(pid as u32, u32::from_be_bytes(key), session.requests());
     out.write_all(
         &Msg::new(b'K')
-            .i32(id as i32)
+            .i32(pid)
             .i32(reachable.target.key as i32)
             .finish(),
     )?;
@@ -828,6 +833,10 @@ fn serve(
     // After an error in the extended protocol, skip until Sync.
     let mut skipping = false;
     loop {
+        if conn.session.requests().ended() {
+            // Ended from another session: an error was its last answer.
+            return conn.out.flush();
+        }
         let (tag, body) = read_message(&mut input)?;
         if skipping && tag != b'S' && tag != b'X' {
             continue;

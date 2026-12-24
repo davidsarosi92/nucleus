@@ -892,6 +892,7 @@ static PUBLISHED: Mutex<Option<Arc<KvNode>>> = Mutex::new(None);
 
 /// Makes this server's node seen in the catalogs.
 pub fn publish(node: Option<Arc<KvNode>>) {
+    nucleus_sql::sessions::set_node(node.as_ref().map(|n| n.id()));
     *lock(&PUBLISHED) = node;
 }
 

@@ -74,6 +74,8 @@ pub use crate::json::text::write_str as json_string;
 pub use crate::parser::{parse, parse_with_text};
 pub use crate::secrets::Revealed;
 pub use crate::session::{OutColumn, Output, Session, Sink, TxnStatus, command_tag, read_only};
+/// The sessions, what each runs, and stopping one.
+pub use crate::sessions;
 pub use crate::statements::redacted;
 pub use crate::stats::Sample;
 pub use crate::storage::{BatchSource, NewRow, RowIter, Scan as StorageScan, TableStorage};

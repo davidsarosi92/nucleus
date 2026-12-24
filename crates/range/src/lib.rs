@@ -365,6 +365,9 @@ impl Kv for Ranged {
     fn instance(&self) -> u64 {
         self.inner.instance()
     }
+    fn database_instance(&self) -> u64 {
+        self.inner.database_instance()
+    }
     fn scratch(&self) -> Result<Box<dyn Scratch>> {
         self.inner.scratch()
     }

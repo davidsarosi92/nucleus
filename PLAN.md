@@ -25107,4 +25107,23 @@ fails part-way left recoverable.
   of the `kill -9` and no row is there; with `--client-check 0`, 12 s and
   the row.  HTTP's requests are left out: a request there runs to its end
   by custom.
+- **2026-12-24** — **gh #69: what each session runs, and stopping it from
+  another.**  PostgreSQL's `pg_stat_activity`, `pg_cancel_backend` and
+  `pg_terminate_backend` (their documentation) are the model.  Taken: the
+  columns, that a role may stop its own login's sessions, that ending one
+  is `57P01`.  Otherwise here: statements are numbered in their session
+  and `nc_cancel_statement` takes the number, so a late cancellation
+  stops nothing (PostgreSQL's names the process alone); the number holds
+  the cluster's node, so another node's is refused instead of hitting a
+  session here; a login shared by tokens or an identity provider's
+  subjects is not one person, so they do not read each other's
+  statements; roles are a branch's, so a branch's administrator does not
+  reach the main one's sessions.  A list of roles (`monitor_roles`, as
+  `audit_roles`) instead of a predefined `pg_read_all_stats`: nucleus has
+  no predefined roles.  Ending an idle session shuts its socket down, as
+  the login deadline does; one at a statement has its read side shut
+  alone, so the error still goes out.  The audit record is written after
+  the statement, in a transaction of its own (a record inside it would
+  conflict with the statement's own under `audit_statements = all`).
+  *Checked*: a key's read 6,840 → 6,869 ns with its statement noted.
 

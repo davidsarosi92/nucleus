@@ -10,6 +10,9 @@
   when the request's connection came is stopped (gh #63).
 - A statement is stopped when its client is gone
   (`Config::client_check`, gh #68).
+- `pg_stat_activity`, `pg_cancel_backend` and `pg_terminate_backend`;
+  `pg_backend_pid()` is the session's own number, the one the client was
+  told, no longer the server process's (gh #69).
 
 ## 0.1.4 — 2026-12-23 (preview)
 

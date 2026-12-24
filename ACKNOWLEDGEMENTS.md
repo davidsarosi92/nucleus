@@ -19,6 +19,7 @@ checked against.
 
 ## Client protocol
 
+- **PostgreSQL's `pg_stat_activity`, `pg_cancel_backend`, `pg_terminate_backend`** — what each session runs, and stopping it from another (here a statement is named by its number too). DOCS.md, *Sessions*.
 - **PostgreSQL's `CancelRequest`** — a running statement given up over a connection of its own, by a session number and a secret (here it names the request too). DOCS.md §10.
 
 ## SQL planner and optimizer

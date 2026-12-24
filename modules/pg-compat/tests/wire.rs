@@ -1059,3 +1059,96 @@ fn a_statement_stops_when_its_client_is_gone() {
     let n = watching.query_one("SELECT count(*) FROM t", &[]).unwrap();
     assert_eq!(n.get::<_, i64>(0), 0);
 }
+
+/// `pg_stat_activity`, `pg_cancel_backend` and `pg_terminate_backend`
+/// (gh #69), by the process id the client was told.
+#[test]
+fn sessions_are_seen_and_stopped_by_their_process_ids() {
+    use std::time::{Duration, Instant};
+    let addr = start(Config::trust());
+    let connect = || {
+        let url = format!(
+            "host=127.0.0.1 port={} user=nucleus dbname=nucleus",
+            addr.port()
+        );
+        postgres::Client::connect(&url, postgres::NoTls).unwrap()
+    };
+    let (mut watching, mut c) = (connect(), connect());
+    let pid: i64 = c.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0);
+    let mine: i64 = watching
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    assert_ne!(pid, mine);
+    let mut state = |want: &str| {
+        let t0 = Instant::now();
+        loop {
+            let r = watching
+                .query_one(
+                    "SELECT state, query FROM pg_stat_activity WHERE pid = $1",
+                    &[&pid],
+                )
+                .unwrap();
+            if r.get::<_, String>(0) == want {
+                return r.get::<_, String>(1);
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "{want}: {r:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    c.batch_execute("BEGIN").unwrap();
+    assert_eq!(state("idle in transaction"), "BEGIN");
+    c.batch_execute("SELECT 1 / 0").unwrap_err();
+    state("idle in transaction (aborted)");
+    c.batch_execute("ROLLBACK").unwrap();
+    const LONG: &str = "SELECT count(*) FROM generate_series(1, 1000000) a, \
+                        generate_series(1, 1000000) b WHERE a <> b";
+    let call = |f: &str, pid: i64| {
+        connect()
+            .query_one(&format!("SELECT {f}({pid})"), &[])
+            .unwrap()
+            .get::<_, bool>(0)
+    };
+    let t = std::thread::spawn(move || {
+        let e = c.batch_execute(LONG).unwrap_err();
+        (c, e)
+    });
+    assert_eq!(state("active"), LONG);
+    assert!(call("pg_cancel_backend", pid));
+    let (mut c, e) = t.join().unwrap();
+    assert_eq!(e.code().unwrap().code(), "57014", "{e}");
+    // Ended as it idles: its connection closed, and there is none of that
+    // number.
+    assert!(call("pg_terminate_backend", pid));
+    assert!(c.batch_execute("SELECT 1").is_err());
+    let t0 = Instant::now();
+    while call("pg_terminate_backend", pid) {
+        assert!(t0.elapsed() < Duration::from_secs(20));
+    }
+    // At a statement: that is answered with 57P01 first.  (Read off the
+    // wire: `postgres` may tell of the closed connection instead.)
+    let mut raw = Client::connect(addr, None).unwrap();
+    let pid: i64 = raw.run("SELECT pg_backend_pid()").unwrap().unwrap()[0][0]
+        .as_ref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let t = std::thread::spawn(move || (raw.run(LONG).unwrap_err().code, raw));
+    let t0 = Instant::now();
+    while watching
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid = $1 AND state = 'active'",
+            &[&pid],
+        )
+        .unwrap()
+        .get::<_, i64>(0)
+        == 0
+    {
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(call("pg_terminate_backend", pid));
+    let (code, mut raw) = t.join().unwrap();
+    assert_eq!(code, "57P01");
+    assert_eq!(raw.s.read(&mut [0; 1]).unwrap(), 0, "closed after it");
+}

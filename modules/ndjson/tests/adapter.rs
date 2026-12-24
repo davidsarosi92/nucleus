@@ -263,3 +263,23 @@ fn refusals() {
     assert!(c.line().contains(r#""symbol": "A""#));
     assert!(c.line().contains(r#""symbol": "B""#));
 }
+
+/// A session ended from another one (gh #69): its connection closes, as it
+/// waits for a line and as it follows a stream.
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
+fn a_session_ended_from_another_is_closed() {
+    let (addr, db, _) = start();
+    let mut idle = Client::login(addr);
+    let mut follows = Client::login(addr);
+    follows.send(r#"{"subscribe": "ticks", "after": 0}"#);
+    // (Until it waits for the stream's first entry.)
+    std::thread::sleep(Duration::from_millis(300));
+    let mut admin = Session::new(db);
+    admin
+        .execute("SELECT nc_end_session(id) FROM nc_catalog.sessions")
+        .unwrap();
+    assert_eq!(idle.line(), "");
+    let last = follows.line();
+    assert!(last.is_empty() || code(&last) == "57P01", "{last}");
+}

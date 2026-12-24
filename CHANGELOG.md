@@ -35,6 +35,20 @@ release's notes list what changed in them (`scripts/compat.py release`).
   (`--client-check <seconds>`, 0: never) and stops the statement as a
   cancellation does; over the nucleus protocol, PostgreSQL's and
   MongoDB's.  HTTP requests still run to their end.
+- What each session runs is seen, and stopped, from another (gh #69):
+  `nc_catalog.sessions` has `state`, `state_changed`, `statement_number`,
+  `statement`, `statement_started`, `transaction_started`, `branch` and
+  `node`; `nc_session_id()` is one's own number; `nc_cancel_statement(session
+  [, statement])` stops a statement (`57014`, the session goes on) and
+  `nc_end_session(session)` the session (`57P01`, rolled back, its
+  connection closed) — an administrator's any, a role's its own, both in
+  the audit log.  Members of the roles in `monitor_roles` (`ALTER DATABASE
+  nucleus SET …`) see every session.  Over PostgreSQL's protocol,
+  `pg_stat_activity`, `pg_cancel_backend` and `pg_terminate_backend`.
+- Changed: sessions on other branches are listed for the main branch's
+  administrator and counted by `--max-connections`, and a role's
+  `CONNECTION LIMIT` holds on a branch; they were neither listed nor
+  counted.
 - `stream_wait` and `nc_wait_commit` look at the statement's deadline
   while they wait (`statement_timeout` did not end them before).
 - Fixed: DDL sent through several of a cluster's servers at once

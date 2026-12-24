@@ -628,6 +628,7 @@ pub(crate) fn finish(
     // Statement statistics keep each statement's last text for the index
     // advisor (memory only; shown normalized, without constants).
     crate::statements::erase(kv, &p.said);
+    crate::sessions::erase(kv, &p.said);
     let mut ranges = Vec::new();
     for t in &p.tables {
         let id = t.id.to_be_bytes();

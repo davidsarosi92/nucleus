@@ -695,6 +695,8 @@ fn serve(
             &log,
             false,
         )? {
+            // Ended from another session: its error was the answer.
+            Next::Go if session.requests().ended() => return out.flush(),
             Next::Go => {
                 // A client that sent the next message already (pipelined)
                 // gets the replies together: written when it waits.

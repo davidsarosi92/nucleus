@@ -19,6 +19,7 @@ foreign_secrets (empty) false
 login_lock_failures 10 false
 login_lock_time 15 minutes false
 model_urls (empty) false
+monitor_roles (empty) false
 parallel_workers 0 false
 password_lifetime infinity false
 password_min_length 1 false

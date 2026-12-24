@@ -87,7 +87,7 @@ extension API it is written for.
 | `aws-kms` | 0.1.3 | 1 | yes |
 | `azure-kv` | 0.1.3 | 1 | yes |
 | `confidential` | 0.1.2 | 1 | yes |
-| `console` | 0.1.4 | 1 | yes |
+| `console` | 0.1.5 | 1 | yes |
 | `embeddings` | 0.1.3 | 1 | yes |
 | `files` | 0.1.3 | 1 | yes |
 | `gcp-kms` | 0.1.3 | 1 | yes |
@@ -100,7 +100,7 @@ extension API it is written for.
 | `mcp` | 0.1.3 | 1 | yes |
 | `mongo-compat` | 0.1.5 | 1 | yes |
 | `ncp-fdw` | 0.1.2 | 1 | yes |
-| `ndjson` | 0.1.3 | 1 | yes |
+| `ndjson` | 0.1.4 | 1 | yes |
 | `oidc` | 0.1.3 | 1 | yes |
 | `otlp` | 0.1.3 | 1 | yes |
 | `pg-compat` | 0.1.5 | 1 | yes |
