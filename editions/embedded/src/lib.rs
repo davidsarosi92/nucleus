@@ -29,7 +29,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nucleus_kv::{Kv, Options, SyncPolicy};
-use nucleus_server::{Config, Stop, Trust};
+use nucleus_server::{Config, Peer, Stop, Trust};
 use nucleus_sql::ext::Registry;
 
 pub mod ffi;
@@ -274,6 +274,8 @@ impl Database {
         let config = Config {
             auth: Arc::new(Trust),
             registry: registry(),
+            // A connection closed ends its session after its statement.
+            client_check: None,
             ..Config::default()
         };
         let stop = Stop::new();
@@ -346,6 +348,7 @@ impl Database {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let config = self.inner.config.clone();
         let server = ServerEnd(Arc::clone(&pipes));
+        let client = Arc::clone(&pipes) as Arc<dyn Peer>;
         let requests = Arc::new(OnceLock::new());
         let of = Arc::clone(&requests);
         let thread = nucleus_platform::session_thread(format!("nucleus session {id}"))
@@ -356,6 +359,7 @@ impl Database {
                     &config,
                     id,
                     &of,
+                    client,
                 );
             })
             .map_err(|e| format!("a session's thread: {e}"))?;
@@ -511,6 +515,20 @@ impl Pipes {
     fn close(&self) {
         self.to_server.close();
         self.to_client.close();
+    }
+}
+
+/// The session ended from another (`nc_end_session`): its wait for the
+/// client's next message is over.
+impl Peer for Pipes {
+    fn gone(&self) -> bool {
+        lock(&self.to_server.state).closed
+    }
+    fn keep_alive(&self, _: bool) {}
+    fn end(&self, _runs: bool) {
+        // What it still answers reaches the client: the session closes
+        // the pipe back as it goes.
+        self.to_server.close();
     }
 }
 

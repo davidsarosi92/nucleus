@@ -10,6 +10,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- An idle session of an embedded database that `nc_end_session` ended
+  stayed listed, its transaction open, until its client's next word; it
+  goes at once now, in the browser edition too (#70).
+
 ## 0.4.8 — 2026-12-24 (preview)
 
 - **Before upgrading a cluster:** once every node runs 0.4.8 the

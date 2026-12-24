@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::ops::ControlFlow;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use nucleus_kv::Kv;
 use nucleus_sql::ext::TypeRef;
@@ -406,6 +406,7 @@ pub fn handle_in_process(
     config: &Config,
     id: u32,
     requests: &OnceLock<Arc<nucleus_sql::cancel::Requests>>,
+    client: Arc<dyn crate::Peer>,
 ) -> io::Result<()> {
     serve(
         stream,
@@ -414,7 +415,7 @@ pub fn handle_in_process(
         id,
         None,
         None,
-        None,
+        Some(client),
         None,
         None,
         Some(requests),
@@ -964,13 +965,48 @@ pub struct Exchange {
     kv: Arc<dyn Kv>,
     config: Config,
     id: u32,
-    /// The protocol version and session, once logged in.
-    session: Option<(u16, Session)>,
+    /// The protocol version, once logged in.
+    version: Option<u16>,
+    /// The session, once logged in — until it ends.
+    session: Slot,
+    /// Its requests, once logged in.
+    requests: Option<Arc<nucleus_sql::cancel::Requests>>,
     /// Its place among the sessions a cancellation reaches.
     reachable: Option<nucleus_sql::cancel::Reachable>,
     /// What came in and is not yet a whole message.
     input: Vec<u8>,
     ended: bool,
+}
+
+/// An [`Exchange`]'s session, which another session's end of it takes out
+/// ([`reap`]).
+type Slot = Arc<Mutex<Option<Session>>>;
+
+/// The exchanges' sessions ended from another one while idle: nobody waits
+/// for their clients, so nobody would let them go before the next word.
+static IDLE_ENDED: Mutex<Vec<Weak<Mutex<Option<Session>>>>> = Mutex::new(Vec::new());
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drops the sessions ended while idle: their transactions roll back.
+/// After an exchange's messages, not in the statement that ended them —
+/// it may hold what a rollback needs, and there is no other thread.
+fn reap() {
+    let ended = std::mem::take(&mut *locked(&IDLE_ENDED));
+    for s in ended.iter().filter_map(Weak::upgrade) {
+        let session = locked(&s).take();
+        drop(session);
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        if let Some(r) = &self.requests {
+            r.on_end(None);
+        }
+    }
 }
 
 impl Exchange {
@@ -980,11 +1016,28 @@ impl Exchange {
             kv,
             config,
             id,
-            session: None,
+            version: None,
+            session: Slot::default(),
+            requests: None,
             reachable: None,
             input: Vec::new(),
             ended: false,
         }
+    }
+
+    /// The session logged in, and how another ends it while it is idle.
+    fn logs_in(&mut self, version: u16, session: Session) {
+        let requests = Arc::clone(session.requests());
+        self.version = Some(version);
+        *locked(&self.session) = Some(session);
+        let slot = Arc::downgrade(&self.session);
+        // (One that runs sees it itself, in `feed`.)
+        requests.on_end(Some(Arc::new(move |runs| {
+            if !runs {
+                locked(&IDLE_ENDED).push(Weak::clone(&slot));
+            }
+        })));
+        self.requests = Some(requests);
     }
 
     /// A session logged in at once, for one request carried over HTTP
@@ -999,25 +1052,20 @@ impl Exchange {
         id: u32,
         caller: Caller,
     ) -> Result<Self, Error> {
-        let session = login_once(&kv, &config, caller, &logger(&config, id), None)?;
-        Ok(Self {
-            kv,
-            config,
-            id,
-            session: Some(session),
-            reachable: None,
-            input: Vec::new(),
-            ended: false,
-        })
+        let (version, session) = login_once(&kv, &config, caller, &logger(&config, id), None)?;
+        let mut x = Self::new(kv, config, id);
+        x.logs_in(version, session);
+        Ok(x)
     }
 
     /// The protocol version agreed, once logged in.
     pub fn version(&self) -> Option<u16> {
-        self.session.as_ref().map(|(v, _)| *v)
+        self.version
     }
 
     /// Whether the session has ended (Bye, a failed login, a protocol
-    /// error); it then takes nothing more.
+    /// error, its end from another session, once told); it then takes
+    /// nothing more.
     pub fn ended(&self) -> bool {
         self.ended
     }
@@ -1029,6 +1077,13 @@ impl Exchange {
         let mut out = Vec::new();
         if self.ended {
             return out;
+        }
+        // Ended from another session since the last word: told now.
+        if locked(&self.session).is_none()
+            && let Some(Err(e)) = self.requests.as_ref().map(|r| r.check())
+        {
+            self.ended = true;
+            return error_msg(&e, self.version.unwrap_or(0));
         }
         self.input.extend_from_slice(bytes);
         while !self.ended && message_waiting(&self.input) {
@@ -1044,14 +1099,21 @@ impl Exchange {
                         "a statement read past what was sent ({e}): send COPY data \
                          with its COPY, fetch results whole"
                     ));
-                    let version = self.session.as_ref().map_or(0, |(v, _)| *v);
+                    let version = self.version.unwrap_or(0);
                     out.extend_from_slice(&error_msg(&e, version));
                     self.ended = true;
                 }
             }
             let rest = reader.buffer().len() + reader.get_ref().len();
             self.input = input[input.len() - rest..].to_vec();
+            // Ended while it ran: its error was the answer.
+            if self.requests.as_ref().is_some_and(|r| r.ended()) {
+                self.ended = true;
+                let session = locked(&self.session).take();
+                drop(session);
+            }
         }
+        reap();
         // No maintenance thread here: the tables where enough rows were
         // deleted are swept after the messages (`Kv::vacuum_garbage`, as
         // the thread does) — about one entry read for each deleted, once
@@ -1067,7 +1129,7 @@ impl Exchange {
 
     fn step(&mut self, input: &mut BufReader<&[u8]>, out: &mut Vec<u8>) -> io::Result<Next> {
         let log = logger(&self.config, self.id);
-        let Some((version, session)) = self.session.as_mut() else {
+        let Some(version) = self.version else {
             let first = read_message(input)?;
             if first.0 == nucleus_wire::kind::CANCEL {
                 out.write_all(&cancel(&first.1, &log))?;
@@ -1079,7 +1141,8 @@ impl Exchange {
                     let reachable = reachable(self.kv.as_ref(), self.id, &session);
                     welcome(out, version, &session, role, &reachable, self.id)?;
                     self.reachable = Some(reachable);
-                    self.session = Some((version, session));
+                    drop(log);
+                    self.logs_in(version, session);
                     return Ok(Next::Go);
                 }
                 Err(e) => {
@@ -1088,8 +1151,12 @@ impl Exchange {
                 }
             }
         };
+        let mut session = locked(&self.session);
+        let Some(session) = session.as_mut() else {
+            return Ok(Next::End);
+        };
         let (kind, body) = read_message(input)?;
-        message(session, *version, kind, &body, input, out, &log, true)
+        message(session, version, kind, &body, input, out, &log, true)
     }
 }
 

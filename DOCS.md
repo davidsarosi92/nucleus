@@ -12992,8 +12992,7 @@ SELECT nc_cancel_statement(41);     -- whatever session 41 runs now
 SELECT nc_end_session(41);          -- the session itself
 ```
 
-`nc_session_id()` is the session's own number (`NULL` in an embedded
-database, whose sessions no front end admits).  A cancelled statement
+`nc_session_id()` is the session's own number.  A cancelled statement
 ends with `57014` and its session goes on; named with its number, it is
 stopped alone, and one that ended meanwhile stops nothing in its place.
 An ended session's statement fails with `57P01`, its transaction is

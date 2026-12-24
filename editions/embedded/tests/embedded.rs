@@ -490,3 +490,57 @@ fn the_c_api_cancels_a_request() {
         assert_eq!(ffi::nce_close(db, ptr::null_mut()), 0);
     }
 }
+
+/// Two sessions of one database, `b` ended by `a` (gh #70).
+fn ended_while_idle(connect: impl Fn(&Database) -> Client) {
+    let db = Database::open(MEMORY, "").unwrap();
+    let mut a = connect(&db);
+    a.execute("CREATE TABLE t (id int PRIMARY KEY, n int)", &[])
+        .unwrap();
+    a.execute("INSERT INTO t VALUES (1, 1)", &[]).unwrap();
+    for in_transaction in [true, false] {
+        let mut b = connect(&db);
+        let Value::Int(id) = one(&mut b, "SELECT nc_session_id()") else {
+            panic!("an embedded session has a number");
+        };
+        if in_transaction {
+            b.execute("BEGIN", &[]).unwrap();
+            b.execute("UPDATE t SET n = 2 WHERE id = 1", &[]).unwrap();
+        }
+        let end = format!("SELECT nc_end_session({id})");
+        assert_eq!(one(&mut a, &end), Value::Bool(true));
+        let t0 = std::time::Instant::now();
+        while one(&mut a, "SELECT count(*) FROM nc_catalog.sessions") != Value::Int(1) {
+            assert!(t0.elapsed().as_secs() < 10, "it stays: {in_transaction}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Gone, rolled back; its client is told at its next word.
+        assert_eq!(one(&mut a, &end), Value::Bool(false));
+        assert_eq!(one(&mut a, "SELECT n FROM t"), Value::Integer(1));
+        assert!(b.execute("COMMIT", &[]).is_err());
+        assert!(b.execute("SELECT 1", &[]).is_err());
+    }
+    // One that ends itself has its answer first, an error.
+    let mut c = connect(&db);
+    let e = c
+        .execute("SELECT nc_end_session(nc_session_id())", &[])
+        .unwrap_err();
+    assert!(e.to_string().contains("ended"), "{e}");
+    assert!(c.execute("SELECT 1", &[]).is_err());
+    drop(c);
+    let t0 = std::time::Instant::now();
+    while one(&mut a, "SELECT count(*) FROM nc_catalog.sessions") != Value::Int(1) {
+        assert!(t0.elapsed().as_secs() < 10, "it stays");
+    }
+    db.close().unwrap();
+}
+
+#[test]
+fn an_idle_session_is_ended_in_the_process() {
+    ended_while_idle(client);
+}
+
+#[test]
+fn an_idle_stepped_session_is_ended() {
+    ended_while_idle(stepped);
+}
