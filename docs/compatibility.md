@@ -125,7 +125,7 @@ a server they agree on the lower of theirs.
 |---|---|---|---|---|
 | Rust (`nucleus-client`) | 0.4.9 | 17 | protocol 17 | — |
 | Python | 0.3.3 | 17 | protocol 17 | this release's (store 1–4) |
-| Django backend | 0.2.2 | 17 | protocol 17 | — |
+| Django backend | 0.2.3 | 17 | protocol 17 | — |
 | JavaScript / TypeScript | 0.1.5 | 17 | protocol 17 | this release's (store 1–4) |
 | Java | 0.2.3 | 17 | protocol 17 | — |
 | Hibernate dialect | 0.1.3 | 17 | protocol 17 | — |

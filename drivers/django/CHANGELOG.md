@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.3 — 2026-12-24 (preview)
+
+- With the Python driver 0.3.3 (nucleus 0.4.9 in the process).
+
 ## 0.2.2 — 2026-12-24 (preview)
 
 - With the Python driver 0.3.2 (`cancel_token()`).
