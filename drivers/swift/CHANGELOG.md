@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- TLS, by the system's Network framework: `Connection.connect(…, tls:
+  TLS())` — the system's CAs, CAs of one's own, a client certificate
+  (PKCS #12 or a `SecIdentity`), the login bound to the session; for each
+  of a cluster's servers and a cancellation too.  Apple's systems; on
+  Linux it throws.
+
 ## 0.1.3 — 2026-12-24 (preview)
 
 - `Connection.cancelToken()`: cancels the next statement, and that one

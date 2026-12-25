@@ -40,8 +40,42 @@ position or column name); also `execute`, `executeMany`, `pipeline`,
 `cursor(sql, params, fetch:)` (`next()`, `all()`; stopped by the next
 query, it throws when read again — 0.4.6, it ended before), `copy(sql, text:)` /
 `copy(sql, data:)`, `status`, `serverVersion`, `close()`.  Errors are
-`NucleusError` with `code` (SQLSTATE), `message` and `hint`.  No TLS in
-this build.
+`NucleusError` with `code` (SQLSTATE), `message` and `hint`.
+
+## Installing
+
+In Xcode: *File › Add Package Dependencies…*, with
+`https://github.com/davidsarosi92/nucleus-swift`.  In a `Package.swift`:
+
+```swift
+.package(url: "https://github.com/davidsarosi92/nucleus-swift", from: "0.1.3")
+// …and in the target's dependencies, one or both:
+.product(name: "Nucleus", package: "nucleus-swift"),
+.product(name: "NucleusEmbedded", package: "nucleus-swift"),
+```
+
+## TLS
+
+```swift
+let db = try Connection.connect(host: "db.example.com", tls: TLS())
+```
+
+`TLS()` checks the server's certificate against the CAs the system
+trusts, and that it names the host; `TLS(ca: pem)` against CAs of your
+own (PEM text); `TLS(verify: false)` not at all, for trying things out.
+A certificate of the client's own logs in without a password, if the
+server accepts its CA: `TLS(identity: try TLS.identity(pkcs12: data,
+password: "…"))`, or a `SecIdentity` from the keychain.  TLS 1.3 or 1.2,
+by the system's Network framework, so nothing is linked in; the login is
+bound to the session (SCRAM-SHA-256-PLUS).  It holds for each of
+`hosts`, a connection made anew after a failover, and a cancellation.
+Not on Linux: connecting with it throws there.
+
+Apple's rules for certificates apply to your own CA's too: the host in
+`subjectAltName`, `serverAuth` among the extended key usages, at most 825
+days valid.
+
+> **New in 0.5.0.** TLS: `connect(…, tls:)`.
 
 ## Cancelling a statement
 

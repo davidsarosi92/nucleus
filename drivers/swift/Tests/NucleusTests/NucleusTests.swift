@@ -98,6 +98,79 @@ final class NucleusTests: XCTestCase {
         try db.query("SELECT 1")
     }
 
+    #if canImport(Network)
+    /// TLS by the system's library: the certificate checked, the login
+    /// bound to the session, several servers, a cancellation, a client's
+    /// own certificate (scripts/driver-tests.sh makes them).
+    func testTLS() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let caFile = env["NUCLEUS_TLS_CA"], let port = env["NUCLEUS_PORT"].flatMap(UInt16.init) else {
+            throw XCTSkip("no TLS server: NUCLEUS_TLS_CA is not set")
+        }
+        let ca = try String(contentsOfFile: caFile, encoding: .utf8)
+        for host in ["localhost", "127.0.0.1"] {
+            let db = try Connection.connect(host: host, port: port, tls: TLS(ca: ca))
+            XCTAssertEqual(try db.query("SELECT 'over tls'").rows[0][0], .text("over tls"))
+        }
+        let db = try Connection.connect(host: "localhost", port: port, tls: TLS(ca: ca))
+        // More than a record, both ways, and a pipeline.
+        let long = String(repeating: "árvíztűrő ", count: 200_000)
+        XCTAssertEqual(try db.query("SELECT $1::text", [.text(long)]).rows[0][0], .text(long))
+        XCTAssertEqual(try db.query("SELECT count(*) FROM (SELECT g FROM generate_series(1, 200000) g) x").rows[0][0],
+                       .int(200_000))
+        XCTAssertEqual(try db.query("SELECT g FROM generate_series(1, 200000) g").rows.count, 200_000)
+
+        // The CA is not the system's; the certificate unchecked works; a
+        // name it does not hold is refused; so is a file with none in it.
+        assertFails("") { try Connection.connect(host: "localhost", port: port, tls: TLS()) }
+        _ = try Connection.connect(host: "localhost", port: port, tls: TLS(verify: false))
+        assertFails("") { try Connection.connect(host: "foo.localhost", port: port, tls: TLS(ca: ca)) } // (RFC 6761)
+        assertFails("") { try Connection.connect(host: "localhost", port: port, tls: TLS(ca: "no certificate")) }
+        // The password is still asked for, and nobody listens on port 1.
+        assertFails("28P01") {
+            try Connection.connect(host: "localhost", port: port, password: "wrong", tls: TLS(ca: ca))
+        }
+        assertFails("08001") { try Connection.connect(host: "127.0.0.1", port: 1, tls: TLS(ca: ca)) }
+
+        // The next server when the first does not answer.
+        let cluster = try Connection.connect(host: "127.0.0.1", port: 1, hosts: "localhost:\(port)", target: "any",
+                                             tls: TLS(ca: ca))
+        XCTAssertEqual(try cluster.query("SELECT 1").rows.count, 1)
+
+        // A cancellation goes over TLS too, and stops that statement alone.
+        let token = try XCTUnwrap(db.cancelToken())
+        let done = expectation(description: "cancelled")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+            XCTAssertEqual(try? token.cancel(), true)
+            done.fulfill()
+        }
+        assertFails("57014") {
+            try db.query("SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b "
+                + "WHERE a.a + b.b = -1")
+        }
+        wait(for: [done], timeout: 10)
+        try db.query("SELECT 1")
+        XCTAssertFalse(try token.cancel())
+
+        // A directory checks this role's password: sent itself, over TLS.
+        if let user = env["NUCLEUS_LDAP_USER"], let password = env["NUCLEUS_LDAP_PASSWORD"] {
+            let ldap = try Connection.connect(host: "localhost", port: port, user: user, password: password,
+                                              tls: TLS(ca: ca))
+            XCTAssertEqual(try ldap.query("SELECT current_user").rows[0][0], .text(user))
+            assertFails("28000") {
+                try Connection.connect(host: "127.0.0.1", port: port, user: user, password: password)
+            }
+        }
+        // The user's certificate instead of a password.
+        if let file = env["NUCLEUS_TLS_P12"] {
+            let identity = try TLS.identity(pkcs12: Data(contentsOf: URL(fileURLWithPath: file)), password: "nucleus")
+            let mine = try Connection.connect(host: "localhost", port: port, password: "wrong",
+                                              tls: TLS(ca: ca, identity: identity))
+            XCTAssertEqual(try mine.query("SELECT current_user").rows[0][0], .text("nucleus"))
+        }
+    }
+    #endif
+
     func testPassword() throws {
         _ = try connect()
         let env = ProcessInfo.processInfo.environment

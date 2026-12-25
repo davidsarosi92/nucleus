@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `nc_config.dial`: a transport of the caller's to each server — TLS by
+  the platform's own library, a tunnel — for the first connection, each
+  of `hosts`, one made anew after a failover, and a cancellation.  It
+  says whether it is encrypted, and its channel binding for the login.
+
 ## 0.1.2 — 2026-12-24 (preview)
 
 - `nc_cancel_token_new`, `nc_cancel`, `nc_cancel_token_free`: the next

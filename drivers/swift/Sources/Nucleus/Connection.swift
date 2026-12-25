@@ -137,8 +137,9 @@ public final class Connection {
 
     deinit { close() }
 
-    /// Connects and logs in.  TLS is not in this package's build of the C
-    /// driver: a server over TLS is reached with another driver for now.
+    /// Connects and logs in; `tls` encrypts it (`TLS()`: the certificate
+    /// checked against the system's CAs).  Without it everything goes in
+    /// the clear but the password, which is proved, not sent.
     ///
     /// A cluster: `hosts` names more servers (`"host:port,host:port"`),
     /// `target` which to settle on (`"primary"`, `"any"`, `"replica"`,
@@ -149,7 +150,7 @@ public final class Connection {
                                password: String = "nucleus", database: String = "nucleus",
                                clientName: String = "nucleus-swift", token: String? = nil,
                                hosts: String? = nil, target: String? = nil, loadBalance: Bool = false,
-                               failoverTimeoutMs: Int32 = 0) throws -> Connection
+                               failoverTimeoutMs: Int32 = 0, tls: TLS? = nil) throws -> Connection
     {
         let arena = Arena()
         var cfg = nc_default_config()
@@ -165,6 +166,20 @@ public final class Connection {
         cfg.load_balance = loadBalance ? 1 : 0
         cfg.failover_timeout_ms = failoverTimeoutMs
         var err = nc_error()
+        if let tls {
+            #if canImport(Network)
+            let dialer = try Dialer(tls)
+            dialer.use(in: &cfg)
+            guard let c = nc_connect(&cfg, &err) else { throw NucleusError(err) }
+            // The dialer lives as long as the connection and its tokens do.
+            return Connection(adopting: c, cancelling: { token, err in
+                withExtendedLifetime(dialer) { nc_cancel(token, err) }
+            })
+            #else
+            _ = tls
+            throw NucleusError(message: "TLS in the Swift driver is the system's (Apple's); there is none here")
+            #endif
+        }
         guard let c = nc_connect(&cfg, &err) else { throw NucleusError(err) }
         return Connection(adopting: c)
     }

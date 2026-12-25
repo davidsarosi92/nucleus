@@ -331,6 +331,7 @@ are marked ✅.
 | | M27 | Public benchmarks in the cloud and on the leaderboards, by §M14.31's method | ⬜ |
 | | M28 | Releases and distribution: versions and a compatibility matrix of server, modules and drivers; the drivers' repositories; npm, PyPI, Maven Central, crates.io; Docker Hub; native installers (MSI, `.pkg`) built in CI — then the first production release | ⏳ notices and SBOM, D1 compatibility matrix, D2 drivers' repositories (mirrored), D5 unsigned `.msi` and `.pkg`, apt and dnf repositories (2026-12-16), the installer's logo and a mirror on DigitalOcean Spaces (`download.nucleusdb.org`, 2026-12-18), a Droplet's user data (2026-12-20); previews released: 0.1.0, 0.1.1, 0.2.0, 0.2.1, 0.2.2, 0.3.0, 0.3.1, 0.4.0 (2026-12-16 … 21); D3 registries and D4 Docker Hub coded (2026-12-19: each publishes once its account is set; Docker Hub and PyPI switched on 2026-12-20, crates.io, npm and Maven Central (`org.nucleusdb`) with 0.4.0); open: signing (Certum, Apple), the registries' accounts, Grafana and Helm, RHEL on a real machine (gh #52: UBI tests and the SELinux policy done 2026-12-17; enforced on AlmaLinux 9 2026-12-18) |
 | | M29 | Upgrading a database in place: a running database — embedded file, server, replicas, cluster — moved to a new nucleus version without dumping and loading it; the way to do it still to be found (the owner's word, 2026-12-09) | ✅ (2026-12-15) study written (D33): two versions persisted, gates read one release before written, an automatic backup (on, configurable) before an upgrade, catalog at once and data lazily, finalization; U1–U7 agreed 2026-12-15; U1 ✅ (the level and gates), U2 ✅ (backup, then upgrade at the open), U3 ✅ (an unreadable entry or snapshot stops the node), U4 ✅ (replicas first, the primary last), U5 ✅ (the cluster's level, finalized; mixed-version rules; three WAL durability bugs found and fixed), U6 ✅ (each release's corpus, builds through crashes, rolling upgrades under faults), U7 ✅ (docs/upgrading.md, the release notes' upgrade part); from the first release on, its corpus checked by every later build |
+| | M30 | What migrating applications meet (0.5.0): the SQL their schemas and libraries use, `SKIP LOCKED`, TLS in Swift, drivers for Go and .NET, a Helm chart (2026-12-26) | ⏳ |
 
 ---
 
@@ -22906,6 +22907,59 @@ clustered, is upgraded to the newest without dumping and loading it
 and without downtime for replicated and clustered deployments, the
 path tested in CI from every released version, and an upgrade that
 fails part-way left recoverable.
+
+### §M30 — What migrating applications meet ⏳
+
+Agreed with the owner, 2026-12-26, for 0.5.0.  Common SQL was tried on a
+0.4.8 program: what failed, and what the drivers lack, is this
+milestone.  Each step ships alone: tests (against PostgreSQL 18 where it
+has the feature), DOCS, changelog.
+
+**A — SQL.**
+
+- **A1 — partial indexes.**  `CREATE [UNIQUE] INDEX … WHERE p`: rows the
+  predicate holds for, uniqueness among them; used by a query whose
+  conditions imply `p`; `ON CONFLICT (…) WHERE p`.
+- **A2 — `MERGE`**, and `UPDATE … SET (a, b) = (…)`, from a row or a
+  subquery, also in `ON CONFLICT DO UPDATE`.
+- **A3 — schemas.**  `CREATE SCHEMA`, qualified names, `search_path`,
+  `USAGE` and `CREATE` on a schema, the catalog's and `pg-compat`'s
+  columns telling the truth.
+- **A4 — foreign keys** `NOT VALID` / `VALIDATE CONSTRAINT`, and
+  `DEFERRABLE`, checked at the commit (`SET CONSTRAINTS`).
+- **A5 — row-level `FOR UPDATE`, then `SKIP LOCKED`.**  Today a locking
+  read's premise is each table it read, so two workers taking different
+  rows conflict.  The premise becomes the rows returned.  Then a table of
+  claims in memory, row → running transaction: `SKIP LOCKED` passes over
+  a row another claimed, or changed since the snapshot.  No waiting
+  locks, so no deadlocks; the commit's check stays what makes it correct
+  — a claim lost costs a `40001`, never a row taken twice.  For the job
+  libraries that exist (Solid Queue, GoodJob, Oban, River, pg-boss); a
+  queue's `CLAIM` stays the advice for new code.  One server first; on a
+  cluster `0A000` until claims live with the ranges.
+- **A6 — types.**  Arrays of enums, `CREATE DOMAIN`, composite types,
+  range types.
+- **A7 — sessions.**  `PREPARE` / `EXECUTE` / `DEALLOCATE`, `LISTEN` /
+  `NOTIFY` (delivered at the commit), advisory locks.
+- **A8 — functions and triggers.**  `CREATE FUNCTION … LANGUAGE sql`
+  first; triggers over it.  A procedural language is a decision of its
+  own.
+
+**B — drivers and distribution.**
+
+- **B1 — TLS in the Swift driver**, by the system's Network framework:
+  no OpenSSL in an app.
+  ✅ 2026-12-26.  The C driver asks for its transports
+  (`nc_config.dial`), so `hosts`, failover and cancellation stay its own;
+  Swift opens them by `NWConnection` and gives the certificate's hash, by
+  which the login is bound (RFC 5929; a spoiled one is refused by the
+  server).  SecureTransport, the C way, is deprecated and stops at TLS
+  1.2.  Linux has no Network framework: connecting throws.
+- **B2 — Go** (`drivers/go`, mirrored to `nucleus-go`): `database/sql`
+  and an API of its own, no dependencies.
+- **B3 — .NET** (`drivers/dotnet`, mirrored to `nucleus-dotnet`):
+  ADO.NET.
+- **B4 — a Helm chart**, and the Grafana dashboard published.
 
 ---
 

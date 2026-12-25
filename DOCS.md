@@ -14670,7 +14670,10 @@ client is, and `nucleus_tls::ClientTls` re-exports it); C:
 same fields on `nucleus::Config`; Python `connect(tls=True, tls_ca=…,
 tls_verify=False)` (`ssl`); JavaScript `{ tls, tlsCa, tlsVerify }`
 (`node:tls`); Java `Config.tls(true)`, `tlsCa(path)`, `tlsVerify(false)`
-(JSSE).
+(JSSE); Swift `connect(…, tls: TLS(ca:verify:identity:))` (Apple's
+Network framework; none on Linux).
+
+> **New in 0.5.0.** TLS in the Swift driver.
 
 > **Changed in 0.4.4.** The Rust client's TLS is the `nucleus-tls-client`
 > crate (MIT); it was `nucleus-tls`'s, which carries the server's side
@@ -14679,7 +14682,8 @@ tls_verify=False)` (`ssl`); JavaScript `{ tls, tlsCa, tlsVerify }`
 A client certificate (mutual TLS): Rust
 `ClientTls::with_client_certificate_files`, C / C++ `tls_cert`,
 `tls_key`, Python `tls_cert=`, `tls_key=`, JavaScript `tlsCert`,
-`tlsKey`, Java `tlsCertificate(cert, key)` (a PKCS #8 key); `ncsql
+`tlsKey`, Java `tlsCertificate(cert, key)` (a PKCS #8 key), Swift
+`TLS(identity:)` (a `SecIdentity`, or a PKCS #12 file's); `ncsql
 --tls-cert <pem> --tls-key <pem>`.  An identity token (OAUTHBEARER) instead
 of the password: Rust `Config::token`, C / C++ `token`, Python `token=`,
 JavaScript `token`, Java `Config.token(…)`, `ncsql --token` or `NCTOKEN`.
@@ -14713,7 +14717,10 @@ accessors (`nc_rows`, `nc_value_at`, `nc_column_type`, `nc_command`,
 `nc_result_free`, `nc_close`; `nc_connect_io(&cfg, &io, &err)` logs in
 over a transport of the caller's (`nc_io`: `send`, `recv`, `close` and
 their context) — the embedded edition's session on iOS; `nc_cancel` is
-`0A000` there, `nc_cancel_io` cancels.  `uuid` is `NC_UUID` (an `nc_uuid` of 16
+`0A000` there, `nc_cancel_io` cancels.  `cfg.dial` opens a transport of
+the caller's to each server instead (`nc_dialed`: an `nc_io`, whether it
+is encrypted, its channel binding, the address reached): for `hosts`, a
+failover and `nc_cancel` too — the Swift driver's TLS.  `uuid` is `NC_UUID` (an `nc_uuid` of 16
 bytes), `vector` `NC_VECTOR` (`as.vector`: a `float` pointer and the
 dimensions; in a batch the column's bytes are the floats), `sparsevec`
 `NC_SPARSEVEC` (`as.sparse`: the dimensions, the positions from 0 and

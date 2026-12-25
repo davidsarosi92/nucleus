@@ -59,6 +59,11 @@ typedef int nc_socket;
 struct nc_conn {
     nc_socket sock;
     nc_io io; /* io.send set: the bytes go through it, not a socket */
+    int dialed;       /* io is the configuration's dial's */
+    int secure;       /* ... and encrypted; its channel binding: */
+    unsigned char binding[64];
+    unsigned binding_len;
+    char address[64]; /* ... and where it went */
 #ifdef NC_WITH_OPENSSL
     SSL *ssl; /* NULL: plain TCP */
     SSL_CTX *ssl_ctx;
@@ -762,11 +767,9 @@ static int scram_verify(const scram_state *st, const char *server_final) {
 /* Whether a TLS session is up. */
 static int tls_active(const nc_conn *c) {
 #ifdef NC_WITH_OPENSSL
-    return c->ssl != NULL;
-#else
-    (void)c;
-    return 0;
+    if (c->ssl) return 1;
 #endif
+    return c->secure;
 }
 
 /* Whether the space-separated list has the word. */
@@ -978,6 +981,12 @@ static void on_ready(nc_conn *c, const unsigned char *body, size_t len) {
  * certificate hashed by its signature's hash, SHA-256 for MD5 and SHA-1)
  * into out (64 bytes); -1 without TLS or a hash. */
 static int end_point(nc_conn *c, unsigned char *out, unsigned *len) {
+    if (c->dialed) {
+        if (c->binding_len == 0 || c->binding_len > sizeof c->binding) return -1;
+        memcpy(out, c->binding, c->binding_len);
+        *len = c->binding_len;
+        return 0;
+    }
 #ifdef NC_WITH_OPENSSL
     X509 *cert;
     int md = NID_undef, pk = NID_undef, rc = -1;
@@ -1112,6 +1121,34 @@ nc_conn *nc_connect(const nc_config *cfg, nc_error *err) {
     return c;
 }
 
+/* A connection over cfg's dial, not logged in; NULL with err set. */
+static nc_conn *dial(const nc_config *cfg, const char *address, nc_error *err) {
+    nc_config d = nc_default_config();
+    nc_dialed out;
+    nc_conn *c = calloc(1, sizeof *c);
+    if (!c) {
+        set_error(err, "", "out of memory");
+        return NULL;
+    }
+    memset(&out, 0, sizeof out);
+    set_error(err, "08001", "cannot connect to %s", cfg->host ? cfg->host : d.host);
+    if (cfg->dial(cfg->dial_context, cfg->host ? cfg->host : d.host, cfg->port ? cfg->port : NC_DEFAULT_PORT, address,
+                  &out, err) != 0 ||
+        !out.io.send || !out.io.recv) {
+        free(c);
+        return NULL;
+    }
+    c->sock = NC_BAD_SOCKET;
+    c->io = out.io;
+    c->dialed = 1;
+    c->secure = out.secure;
+    memcpy(c->binding, out.binding, sizeof c->binding);
+    c->binding_len = out.binding_len;
+    memcpy(c->address, out.address, sizeof c->address);
+    c->address[sizeof c->address - 1] = 0;
+    return c;
+}
+
 static nc_conn *connect_one(const nc_config *cfg, nc_error *err) {
     nc_config d = nc_default_config();
     struct addrinfo hints, *res = NULL, *ai;
@@ -1119,6 +1156,12 @@ static nc_conn *connect_one(const nc_config *cfg, nc_error *err) {
     nc_conn *c;
     int one = 1, rc;
     if (!cfg) cfg = &d;
+    if (cfg->dial) {
+        c = dial(cfg, NULL, err);
+        if (!c) return NULL;
+        keep_made(c, cfg);
+        return login(c, cfg, err);
+    }
 #ifdef _WIN32
     {
         WSADATA wsa;
@@ -2204,6 +2247,7 @@ struct nc_cancel_token {
     nc_config *cfg; /* NULL: of nc_connect_io's, for nc_cancel_io */
     struct sockaddr_storage at; /* the address reached, not its name */
     socklen_t at_len;
+    char address[64]; /* the same, of a dial's */
     uint32_t session;
     unsigned char secret[16];
     uint64_t request;
@@ -2211,14 +2255,21 @@ struct nc_cancel_token {
 
 nc_cancel_token *nc_cancel_token_new(const nc_conn *c) {
     nc_cancel_token *t;
-    if (!c || c->version < 17 || (!c->io.send && (!c->made || c->sock == NC_BAD_SOCKET))) return NULL;
+    if (!c || c->version < 17) return NULL;
+    if (c->dialed ? !c->made : !c->io.send && (!c->made || c->sock == NC_BAD_SOCKET)) return NULL;
     t = calloc(1, sizeof *t);
     if (!t) return NULL;
     t->session = c->session;
     memcpy(t->secret, c->secret, sizeof t->secret);
     t->request = c->requests + 1;
-    if (c->io.send) return t;
+    if (c->io.send && !c->dialed) return t;
     t->cfg = config_keep(c->made);
+    if (c->dialed) {
+        memcpy(t->address, c->address, sizeof t->address);
+        if (t->cfg) return t;
+        nc_cancel_token_free(t);
+        return NULL;
+    }
 #ifndef _WIN32
     if (t->cfg && t->cfg->host[0] == '/') {
         struct sockaddr_un local;
@@ -2301,6 +2352,10 @@ int nc_cancel(const nc_cancel_token *t, nc_error *err) {
     if (!t->cfg) {
         set_error(err, "0A000", "a connection of nc_connect_io's: nc_cancel_io, over another of its kind");
         return -1;
+    }
+    if (t->cfg->dial) {
+        c = dial(t->cfg, t->address, err);
+        return c ? ask_cancel(c, t, err) : -1;
     }
     c = calloc(1, sizeof *c);
     if (!c) {

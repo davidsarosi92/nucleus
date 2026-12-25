@@ -37,9 +37,14 @@ if command -v openssl >/dev/null; then
     openssl req -newkey rsa:2048 -nodes -keyout client.key -out client.csr -subj "/CN=nucleus"
     printf "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n" >client.cnf
     openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out client.pem -days 1 -extfile client.cnf
+    # The same as a PKCS #12 file, for Swift (OpenSSL 3's own defaults are
+    # newer than macOS's keychain reads; LibreSSL has no -legacy).
+    openssl pkcs12 -export -legacy -in client.pem -inkey client.key -out client.p12 -passout pass:nucleus ||
+      openssl pkcs12 -export -in client.pem -inkey client.key -out client.p12 -passout pass:nucleus
   ) >/dev/null 2>&1
   tls=(--tls-cert "$work/server.pem" --tls-key "$work/server.key" --tls-client-ca "$work/ca.pem")
-  export NUCLEUS_TLS_CA="$work/ca.pem" NUCLEUS_TLS_CERT="$work/client.pem" NUCLEUS_TLS_KEY="$work/client.key"
+  export NUCLEUS_TLS_CA="$work/ca.pem" NUCLEUS_TLS_CERT="$work/client.pem" NUCLEUS_TLS_KEY="$work/client.key" \
+    NUCLEUS_TLS_P12="$work/client.p12"
 fi
 # A directory (scripts/fake-ldap.py) for drivers_ldap's password, which
 # needs TLS.

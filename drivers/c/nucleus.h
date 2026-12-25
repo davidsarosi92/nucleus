@@ -111,6 +111,9 @@ struct nc_value {
     } as;
 };
 
+typedef struct nc_error nc_error;
+typedef struct nc_dialed nc_dialed;
+
 typedef struct nc_config {
     const char *host; /* a name or address, or a path: the server's Unix socket */
     uint16_t port;
@@ -148,16 +151,28 @@ typedef struct nc_config {
     const char *target;
     int load_balance;
     int failover_timeout_ms;
+    /* A transport of the caller's to each server (NULL: a socket of the
+     * driver's): dial opens one to host:port — TLS by the platform's own
+     * library, a tunnel — and fills out; 0, or -1 with err filled.  It is
+     * called for the first connection, each of hosts, a reconnection, and
+     * a cancellation (address is then where the connection went, as out's
+     * address said, else NULL; it may come from another thread).
+     * dial_context is passed to it, and outlives the connection and its
+     * cancellation tokens.  tls and the fields after it are dial's
+     * business then. */
+    int (*dial)(void *dial_context, const char *host, uint16_t port, const char *address, nc_dialed *out,
+                nc_error *err);
+    void *dial_context;
 } nc_config;
 
 /* An error: SQLSTATE (empty for a driver or network error), message, and
  * hint — what to do about it, the name meant, the cast that would work
  * (empty: none). */
-typedef struct nc_error {
+struct nc_error {
     char code[6];
     char message[512];
     char hint[512];
-} nc_error;
+};
 
 typedef struct nc_conn nc_conn;
 typedef struct nc_result nc_result;
@@ -185,6 +200,20 @@ typedef struct nc_io {
     long (*recv)(void *context, void *p, size_t n);
     void (*close)(void *context);
 } nc_io;
+
+/* What an nc_config's dial opened.  secure: encrypted, and the server's
+ * certificate checked as the caller wants it (a password may be sent to a
+ * server that asks for it).  binding: the tls-server-end-point value
+ * (RFC 5929: the certificate hashed), which binds the login to this
+ * session; binding_len 0: none.  address: the address reached ("" :
+ * unknown).  All zero but io is a plain transport. */
+struct nc_dialed {
+    nc_io io;
+    int secure;
+    unsigned char binding[64];
+    unsigned binding_len;
+    char address[64];
+};
 
 /* Logs in over io (cfg's user, database and client name; host, port and
  * TLS are not used).  NULL (and err filled) on failure; io's close has
