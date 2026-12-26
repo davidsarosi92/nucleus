@@ -2243,7 +2243,7 @@ pub fn lsm_range_of(key: &[u8], value: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((start, end))
 }
 
-fn table_key(name: &str) -> Vec<u8> {
+pub(crate) fn table_key(name: &str) -> Vec<u8> {
     let mut k = CATALOG.to_vec();
     k.extend_from_slice(name.as_bytes());
     k
@@ -2296,6 +2296,9 @@ pub fn with_hypothetical<T>(table: Table, f: impl FnOnce() -> T) -> T {
 pub fn table(txn: &dyn KvTxn, name: &str) -> Result<Table> {
     match get_table(txn, name)? {
         Some(t) => Ok(t),
+        None if crate::views::get(txn, name)?.is_some() => Err(Error::wrong_object_type(format!(
+            "\"{name}\" is a view, not a table"
+        ))),
         None => Err(no_such_table(txn, name, &[])),
     }
 }
@@ -2457,7 +2460,9 @@ fn reserved_rowids(kv: &std::sync::Arc<dyn nucleus_kv::Kv>, id: u32, n: u64) -> 
 /// B+tree one's keys in the LSM tree: the right rows, the other engine.
 pub fn create_table(txn: &mut dyn KvTxn, mut table: Table) -> Result<Table> {
     crate::schemas::holds_new(&*txn, &table.name)?;
-    if get_table(txn, &table.name)?.is_some() || crate::sequences::get(txn, &table.name)?.is_some()
+    if get_table(txn, &table.name)?.is_some()
+        || crate::sequences::get(txn, &table.name)?.is_some()
+        || crate::views::get(txn, &table.name)?.is_some()
     {
         return Err(Error::duplicate_table(format!(
             "relation \"{}\" already exists",

@@ -319,12 +319,12 @@ fn is_table(toks: &[(Token, std::ops::Range<usize>)], i: usize, table: &str) -> 
 }
 
 /// `sql` with column `from` of `table` renamed `to`.
-fn rename_column_in(sql: &str, table: &str, from: &str, to: &str) -> Result<String> {
+pub(crate) fn rename_column_in(sql: &str, table: &str, from: &str, to: &str) -> Result<String> {
     replace(sql, to, |toks, i| is_column(toks, i, from, table))
 }
 
 /// `sql` with table `from` renamed `to`.
-fn rename_table_in(sql: &str, from: &str, to: &str) -> Result<String> {
+pub(crate) fn rename_table_in(sql: &str, from: &str, to: &str) -> Result<String> {
     use crate::schemas::{plain, schema_of};
     let toks = tokenize_spans(sql)?;
     let mut out = String::with_capacity(sql.len());
@@ -360,7 +360,7 @@ fn names_column(sql: &str, table: &str, column: &str) -> bool {
 }
 
 /// Whether `sql` may name table `table`.
-fn names_table(sql: &str, table: &str) -> bool {
+pub(crate) fn names_table(sql: &str, table: &str) -> bool {
     tokenize_spans(sql)
         .map(|toks| (0..toks.len()).any(|i| is_table(&toks, i, table)))
         .unwrap_or(true)
@@ -449,7 +449,7 @@ fn policies_naming(txn: &dyn KvTxn, t: &Table, column: &str) -> Result<Vec<Polic
 /// `ALTER TABLE from RENAME TO to`.
 fn rename_table(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> Result<()> {
     let mut t = catalog::table(&*txn, from)?;
-    if catalog::get_table(&*txn, to)?.is_some() {
+    if catalog::get_table(&*txn, to)?.is_some() || crate::views::get(&*txn, to)?.is_some() {
         return Err(Error::duplicate_table(format!(
             "relation \"{to}\" already exists"
         )));
@@ -530,6 +530,7 @@ fn rename_table(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> Re
             policies::put(txn, &q)?;
         }
     }
+    crate::views::relation_renamed(txn, from, to)?;
     crate::tokens::rename_table(txn, from, to)
 }
 
@@ -611,6 +612,12 @@ pub(crate) fn rename_schema(
             set_schema(txn, reg, &t.name, to)?;
         }
     }
+    for v in crate::views::all(&*txn)? {
+        if schemas::schema_of(&v.name) == from {
+            let new = schemas::qualified(to, schemas::plain(&v.name));
+            crate::views::rename(txn, v, &new)?;
+        }
+    }
     for s in crate::sequences::all(&*txn)? {
         if schemas::schema_of(&s.name) == from {
             let rename = crate::sequences::AlterSequence::Rename(schemas::qualified(
@@ -687,6 +694,7 @@ fn rename_column(
             policies::put(txn, &q)?;
         }
     }
+    crate::views::column_renamed(txn, table, from, Some(to))?;
     privileges::rename_column(txn, table, from, Some(to))
 }
 
@@ -1011,6 +1019,7 @@ fn drop_column(
         }
         catalog::update_table(txn, &ct)?;
     }
+    crate::views::column_renamed(txn, table, column, None)?;
     privileges::rename_column(txn, table, column, None)?;
     // The rows, without it (a partitioned table's are its partitions'),
     // written again whole.

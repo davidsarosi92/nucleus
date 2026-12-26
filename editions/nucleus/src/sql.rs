@@ -65,7 +65,8 @@ Without -c it reads statements from stdin (a shell on a terminal).
 const HELP: &str = "\
 Statements end with ;.  Commands (they read nc_catalog):
   \\d                 tables (also \\dt, \\tables)
-  \\d <table>         a table: columns, keys, indexes, foreign keys, checks
+  \\d <table>         a table or a view: columns, keys, indexes, foreign keys, checks
+  \\dv                views (also \\views)
   \\indexes [<table>] indexes (also \\di)
   \\fks [<table>]     foreign keys, from or to the table
   \\stats <table>     statistics gathered by ANALYZE
@@ -165,6 +166,8 @@ struct TableNames {
     referenced: &'static str,
     /// What a foreign key's definition says after its actions.
     attributes: &'static str,
+    /// Whether the server has views (they came with schemas).
+    views: bool,
 }
 
 impl TableNames {
@@ -174,6 +177,7 @@ impl TableNames {
         table: "table_name",
         referenced: "referenced_table",
         attributes: "''",
+        views: false,
     };
 }
 
@@ -694,6 +698,7 @@ impl Shell {
             || line.starts_with("\\fks")
             || line.starts_with("\\tables")
             || line.starts_with("\\indexes")
+            || line.starts_with("\\views")
         {
             self.table_names()
         } else {
@@ -717,6 +722,17 @@ impl Shell {
                 out,
             )?,
             ("\\d", Some(t)) => self.describe_table(t, out)?,
+            ("\\dv" | "\\views", _) if named.views => self.show(
+                &format!(
+                    "SELECT {name} AS \"view\", owner, array_to_string(columns, ', ') AS columns, \
+                     array_to_string(reads, ', ') AS reads, updatable, \
+                     coalesce(comment, '') AS comment FROM nc_catalog.views{} ORDER BY 1",
+                    filter(named.name),
+                    name = named.name,
+                ),
+                Some("Views"),
+                out,
+            )?,
             ("\\indexes" | "\\di", _) => self.show(
                 &format!(
                     "SELECT {table} AS \"table\", name AS index, index_id AS id, columns, \
@@ -934,10 +950,66 @@ impl Shell {
             name: "(CASE schema_name WHEN 'public' THEN name ELSE schema_name || '.' || name END)",
             table: "(CASE schema_name WHEN 'public' THEN table_name ELSE schema_name || '.' || table_name END)",
             referenced: "(CASE referenced_schema WHEN 'public' THEN referenced_table ELSE referenced_schema || '.' || referenced_table END)",
+            views: true,
             attributes: "(CASE WHEN is_deferrable THEN ' deferrable' ELSE '' END \
                 || CASE WHEN is_deferred THEN ' initially deferred' ELSE '' END \
                 || CASE WHEN is_validated THEN '' ELSE ' not valid' END)",
         }
+    }
+
+    /// `\d view`: its columns, its options, its query; `false`: no view of
+    /// this name.
+    fn describe_view(&mut self, v: &str, name: &str, out: &mut dyn Write) -> Result<bool> {
+        let q = quote(v);
+        let Some(info) = self.fetch(
+            &format!(
+                "SELECT schema_name, name, owner, definition, security_invoker, security_barrier, \
+                 check_option, comment FROM nc_catalog.views WHERE {name} = {q}"
+            ),
+            out,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(row) = info.rows.first() else {
+            return Ok(false);
+        };
+        let cell = |i: usize| row[i].clone().unwrap_or_default();
+        let Some(cols) = self.fetch(
+            &format!(
+                "SELECT name AS \"column\", type FROM nc_catalog.view_columns \
+                 WHERE schema_name = {} AND view_name = {} ORDER BY position",
+                quote(&cell(0)),
+                quote(&cell(1))
+            ),
+            out,
+        )?
+        else {
+            return Ok(false);
+        };
+        print_table(
+            out,
+            &cols,
+            Some(&format!("View \"{v}\" (owner {})", cell(2))),
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(comment) = &row[7] {
+            writeln!(out, "Comment: {comment}").map_err(|e| e.to_string())?;
+        }
+        let mut options = Vec::new();
+        for (i, o) in [(4, "security_invoker"), (5, "security_barrier")] {
+            if matches!(cell(i).as_str(), "t" | "true") {
+                options.push(o.to_string());
+            }
+        }
+        if let Some(c) = &row[6] {
+            options.push(format!("check_option={c}"));
+        }
+        if !options.is_empty() {
+            writeln!(out, "Options: {}", options.join(", ")).map_err(|e| e.to_string())?;
+        }
+        writeln!(out, "Definition:\n    {}", cell(3)).map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// `\d table`, from nc_catalog.
@@ -948,6 +1020,7 @@ impl Shell {
             table,
             referenced,
             attributes,
+            views,
         } = self.table_names();
         let Some(info) = self.fetch(
             &format!(
@@ -958,6 +1031,9 @@ impl Shell {
         else {
             return Ok(false);
         };
+        if info.rows.is_empty() && views && self.describe_view(t, name, out)? {
+            return Ok(true);
+        }
         let Some(row) = info.rows.first() else {
             writeln!(out, "Did not find a table named \"{t}\".").map_err(|e| e.to_string())?;
             return Ok(false);

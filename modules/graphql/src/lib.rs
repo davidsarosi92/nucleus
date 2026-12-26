@@ -455,11 +455,30 @@ fn read_schema_now(
             ..TableInfo::default()
         });
     }
+    // The views, after them: read as a table without a key is.
     for r in rows(
+        session,
+        "SELECT name, comment FROM nc_catalog.views WHERE schema_name = 'public' ORDER BY name",
+    )? {
+        let Some(name) = text(&r[0]) else { continue };
+        at.insert(name.clone(), tables.len());
+        tables.push(TableInfo {
+            name,
+            comment: text(&r[1]),
+            ..TableInfo::default()
+        });
+    }
+    let mut columns = rows(
         session,
         "SELECT table_name, name, type, nullable, comment FROM nc_catalog.columns \
          WHERE schema_name = 'public' ORDER BY table_id, position",
-    )? {
+    )?;
+    columns.extend(rows(
+        session,
+        "SELECT view_name, name, type, true, NULL::text FROM nc_catalog.view_columns \
+         WHERE schema_name = 'public' ORDER BY view_name, position",
+    )?);
+    for r in columns {
         let (Some(table), Some(name), Some(ty)) = (text(&r[0]), text(&r[1]), text(&r[2])) else {
             continue;
         };

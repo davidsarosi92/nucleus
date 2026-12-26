@@ -261,6 +261,14 @@ to check a query without running it).  Sample: `examples/migrations`.
 (`describe_table`, `nc_catalog.tables.comment`, `nc_catalog.columns.comment`)
 to learn what the data means.
 
+**Views** (from 0.5.0): `CREATE [OR REPLACE] VIEW v [(cols)] AS SELECT …`,
+`DROP VIEW v`, `ALTER VIEW v RENAME TO w`.  A view is read as a table is,
+with its owner's rights on what it reads (`WITH (security_invoker)`: the
+reader's); one that hides rows from its readers wants `WITH
+(security_barrier)`.  `INSERT`, `UPDATE`, `DELETE` work through a view of
+one table without grouping, `DISTINCT` or `LIMIT` (`nc_catalog.views`:
+`updatable`); not `ON CONFLICT`, `MERGE`, `UPDATE … FROM`: write the table.
+
 **Writes:** `INSERT INTO t [(cols)] VALUES (…), (…) | SELECT … | DEFAULT
 VALUES [ON CONFLICT (key) DO UPDATE SET a = excluded.a | DO NOTHING]
 [RETURNING …]`; `UPDATE t SET a = … [FROM other o] [WHERE …] [RETURNING

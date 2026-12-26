@@ -20,6 +20,8 @@
 //! | `nc_catalog.queues` | task queue (`CREATE QUEUE`): its dead letters' stream, lease, attempts, backoff |
 //! | `nc_catalog.consumers` | consumer group of a stream: its position and how far behind it is |
 //! | `nc_catalog.columns` | column |
+//! | `nc_catalog.views` | view ([`crate::views`]): its query, options and what it reads |
+//! | `nc_catalog.view_columns` | column of a view |
 //! | `nc_catalog.indexes` | index (the primary index is index 0) |
 //! | `nc_catalog.constraints` | primary key, unique, check, foreign key |
 //! | `nc_catalog.foreign_keys` | foreign key |
@@ -370,6 +372,25 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("owner", T),
             ("options", TA),
         ],
+    ),
+    (
+        "views",
+        &[
+            ("name", T),
+            ("columns", TA),
+            ("definition", T),
+            ("owner", T),
+            ("security_invoker", B),
+            ("security_barrier", B),
+            ("check_option", T),
+            ("updatable", B),
+            ("reads", TA),
+            ("comment", T),
+        ],
+    ),
+    (
+        "view_columns",
+        &[("view_name", T), ("name", T), ("type", T), ("position", I)],
     ),
     (
         "foreign_tables",
@@ -743,6 +764,8 @@ const IN_SCHEMAS: &[(&str, &[&str])] = &[
     ("definitions", &["name", "table_name"]),
     ("ranges", &["table_name"]),
     ("index_advice", &["table_name"]),
+    ("views", &["name"]),
+    ("view_columns", &["view_name"]),
     ("foreign_tables", &["name"]),
     ("foreign_columns", &["table_name"]),
     ("sequences", &["name"]),
@@ -1679,6 +1702,46 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     text(a.owner),
                     options_array(&a.options),
                 ]);
+            }
+        }
+        "views" => {
+            let texts = |v: Vec<String>| Value::Array(v.into_iter().map(text).collect());
+            for v in crate::views::all(txn)? {
+                let updatable = crate::binder::view_write::updatable(txn, registry, &v)?;
+                let definition = text(crate::views::definition(txn, &v)?);
+                let reads: std::collections::BTreeSet<String> = v
+                    .bases
+                    .iter()
+                    .map(|b| crate::schemas::shown(&b.now))
+                    .collect();
+                out.push(vec![
+                    text(v.name),
+                    texts(v.columns.into_iter().map(|(n, _)| n).collect()),
+                    definition,
+                    text(v.owner),
+                    Value::Bool(v.invoker),
+                    Value::Bool(v.barrier),
+                    match v.check {
+                        None => Value::Null,
+                        Some(crate::views::Check::Local) => text("local"),
+                        Some(crate::views::Check::Cascaded) => text("cascaded"),
+                    },
+                    Value::Bool(updatable),
+                    texts(reads.into_iter().collect()),
+                    v.comment.map_or(Value::Null, text),
+                ]);
+            }
+        }
+        "view_columns" => {
+            for v in crate::views::all(txn)? {
+                for (i, (name, ty)) in v.columns.into_iter().enumerate() {
+                    out.push(vec![
+                        text(v.name.clone()),
+                        text(name),
+                        text(ty.name().to_string()),
+                        Value::Int(i as i64 + 1),
+                    ]);
+                }
             }
         }
         "foreign_tables" => {

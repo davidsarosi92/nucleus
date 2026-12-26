@@ -298,6 +298,32 @@ fn the_tables_of_public_are_served() {
     assert_eq!(get(addr, "admin", "/rest/other").0, 404);
 }
 
+/// A view is read, and a plain one written, as a table without a key is.
+#[test]
+fn views_are_served() {
+    let addr = start();
+    let mut c = blog(addr);
+    for sql in [
+        "CREATE VIEW mine AS SELECT id, title FROM posts WHERE id > 12",
+        "CREATE VIEW counts AS SELECT author_id, count(*) AS n FROM posts GROUP BY author_id",
+        "GRANT SELECT ON mine TO alice",
+    ] {
+        c.execute(sql, &[]).unwrap();
+    }
+    assert_eq!(
+        get(addr, "alice", "/rest/mine?select=id&order=id"),
+        (200, json!([{ "id": 13 }, { "id": 14 }]))
+    );
+    assert_eq!(
+        get(addr, "admin", "/rest/counts?author_id=eq.1"),
+        (200, json!([{ "author_id": 1, "n": 2 }]))
+    );
+    assert_eq!(get(addr, "alice", "/rest/counts").0, 403);
+    // Made anew, it is served so.
+    c.execute("DROP VIEW mine", &[]).unwrap();
+    assert_eq!(get(addr, "alice", "/rest/mine").0, 404);
+}
+
 #[test]
 fn what_cannot_be_answered_is_said_as_postgrest_says_it() {
     let addr = start();

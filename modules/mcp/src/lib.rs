@@ -204,12 +204,15 @@ struct Names {
     table: &'static str,
     /// A foreign key's `referenced_table`.
     referenced: &'static str,
+    /// Whether the server has views (they came with schemas).
+    views: bool,
 }
 
 const PLAIN: Names = Names {
     name: "name",
     table: "table_name",
     referenced: "referenced_table",
+    views: false,
 };
 
 const WITH_SCHEMAS: Names = Names {
@@ -218,6 +221,7 @@ const WITH_SCHEMAS: Names = Names {
             ELSE schema_name || '.' || table_name END)",
     referenced: "(CASE referenced_schema WHEN 'public' THEN referenced_table \
                  ELSE referenced_schema || '.' || referenced_table END)",
+    views: true,
 };
 
 /// The answer to a message that is not JSON.
@@ -690,6 +694,46 @@ impl<'a> Server<'a> {
         })
     }
 
+    /// A view's description: its columns and its query.
+    fn view(&mut self, view: &str) -> Result<Option<Json>, Failure> {
+        let names = self.names()?;
+        if !names.views {
+            return Ok(None);
+        }
+        let v = literal(view);
+        let name = names.name;
+        let mut found = self.objects(&format!(
+            "SELECT {name} AS name, comment, owner, definition, reads FROM nc_catalog.views \
+             WHERE {name} = {v}"
+        ))?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let mut d = found.remove(0);
+        d.insert("view".into(), Json::Bool(true));
+        d.insert(
+            "columns".into(),
+            Json::from(self.objects(&format!(
+                "SELECT name, type FROM nc_catalog.view_columns \
+                 WHERE (CASE schema_name WHEN 'public' THEN view_name \
+                 ELSE schema_name || '.' || view_name END) = {v} ORDER BY position"
+            ))?),
+        );
+        Ok(Some(Json::Object(d)))
+    }
+
+    /// The views, if the server has them.
+    fn views(&mut self) -> Result<Vec<serde_json::Map<String, Json>>, Failure> {
+        let names = self.names()?;
+        if !names.views {
+            return Ok(Vec::new());
+        }
+        self.objects(&format!(
+            "SELECT {} AS name, comment FROM nc_catalog.views ORDER BY 1",
+            names.name
+        ))
+    }
+
     /// A foreign table's description (PLAN.md §M24 X11): its server, its
     /// connector, its columns — read where it is, at a query's cost.
     fn foreign_table(&mut self, table: &str) -> Result<Option<Json>, Failure> {
@@ -734,6 +778,16 @@ impl<'a> Server<'a> {
                 "uri": format!("nucleus://table/{}", uri_part(&name)),
                 "name": name,
                 "description": if comment.is_empty() { "A table.".to_string() } else { comment },
+                "mimeType": "application/json",
+            }));
+        }
+        for v in self.views()? {
+            let name = text(&v, "name");
+            let comment = text(&v, "comment");
+            out.push(json!({
+                "uri": format!("nucleus://table/{}", uri_part(&name)),
+                "name": name,
+                "description": if comment.is_empty() { "A view.".to_string() } else { comment },
                 "mimeType": "application/json",
             }));
         }
@@ -864,6 +918,7 @@ impl Server<'_> {
                         "SELECT {named} AS name, comment, analyzed_rows AS rows \
                          FROM nc_catalog.tables ORDER BY 1"
                     ))?,
+                    "views": self.views()?,
                     "foreign_tables": self.objects(&format!(
                         "SELECT {named} AS name, server, wrapper, columns \
                          FROM nc_catalog.foreign_tables ORDER BY 1"
@@ -877,6 +932,7 @@ impl Server<'_> {
                     name: named,
                     table: of,
                     referenced,
+                    ..
                 } = self.names()?;
                 let mut found = self.objects(&format!(
                     "SELECT {named} AS name, comment, analyzed_rows AS rows, primary_key, owner, \
@@ -885,6 +941,9 @@ impl Server<'_> {
                 if found.is_empty() {
                     if let Some(f) = self.foreign_table(&table)? {
                         return Ok(f);
+                    }
+                    if let Some(v) = self.view(&table)? {
+                        return Ok(v);
                     }
                     // The database's own error, with its hint (the name meant).
                     let target = self.table_ref(&table)?;

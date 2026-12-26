@@ -580,6 +580,7 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
             }
             crate::enums::rename_owner(txn, name, to)?;
             crate::schemas::rename_owner(txn, name, to)?;
+            crate::views::rename_owner(txn, name, to)?;
             crate::secrets::rename_owner(txn, name, to)?;
             crate::models::rename_owner(txn, name, to)?;
             crate::foreign::rename_role(txn, name, to)?;
@@ -636,6 +637,12 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
                     crate::schemas::owned_by(&*txn, name)?
                         .into_iter()
                         .map(|s| format!("schema {s}")),
+                );
+                owned.extend(
+                    crate::views::all(&*txn)?
+                        .into_iter()
+                        .filter(|v| v.owner == *name)
+                        .map(|v| format!("view {}", v.name)),
                 );
                 owned.extend(crate::foreign::owned_by(&*txn, name)?);
                 owned.extend(crate::privileges::held_by(&*txn, name)?);

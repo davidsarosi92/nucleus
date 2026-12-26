@@ -271,7 +271,13 @@ internal static partial class Tests
         using (var command = c.CreateCommand("SELECT g AS id, 'x' AS name FROM generate_series(1, 25) g"))
         using (var r = command.ExecuteReader()) table.Load(r);
         Equal(25, table.Rows.Count);
-        True(c.GetSchema("Tables").Columns.Count == 2 && c.GetSchema().Rows.Count == 4);
+        True(c.GetSchema("Tables").Columns.Count == 2 && c.GetSchema().Rows.Count == 6);
+        string view = Table();
+        try { Run(c, $"CREATE VIEW {view} AS SELECT 1 AS id, 'x' AS name"); }
+        catch (NucleusException e) when (e.SqlState == "42601") { return; } // from before 0.5.0
+        Equal(1, c.GetSchema("Views", [view]).Rows.Count);
+        Equal(2, c.GetSchema("ViewColumns", [view]).Rows.Count);
+        Run(c, $"DROP VIEW {view}");
     }
 
     [Test]

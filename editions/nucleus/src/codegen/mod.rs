@@ -68,18 +68,22 @@ struct Schema {
 fn read(b: &mut Backend, only: Option<&[String]>) -> Result<Schema> {
     // (Those of `public`: a server from before 0.5.0 has no others, and
     // does not say.)
-    let (and, only_public) = match b.has_schemas() {
+    // (Views came with them.)
+    let (and, only_public, views, view_columns) = match b.has_schemas() {
         true => (
             " AND schema_name = 'public'",
             " WHERE schema_name = 'public'",
+            " UNION ALL SELECT name FROM nc_catalog.views WHERE schema_name = 'public'",
+            " UNION ALL SELECT view_name, name, type, true, position \
+             FROM nc_catalog.view_columns WHERE schema_name = 'public'",
         ),
-        false => ("", ""),
+        false => ("", "", "", ""),
     };
     let names: Vec<String> = rows(
         b,
         &format!(
             "SELECT name FROM nc_catalog.tables WHERE name NOT IN \
-             (SELECT partition FROM nc_catalog.partitions{only_public}){and} ORDER BY name"
+             (SELECT partition FROM nc_catalog.partitions{only_public}){and}{views} ORDER BY 1"
         ),
     )?
     .into_iter()
@@ -93,8 +97,8 @@ fn read(b: &mut Backend, only: Option<&[String]>) -> Result<Schema> {
     let cols = rows(
         b,
         &format!(
-            "SELECT table_name, name, type, nullable FROM nc_catalog.columns{only_public} \
-             ORDER BY table_name, position"
+            "SELECT table_name, name, type, nullable, position FROM nc_catalog.columns{only_public}\
+             {view_columns} ORDER BY 1, 5"
         ),
     )?;
     let mut tables = Vec::new();
@@ -874,13 +878,11 @@ fn write(out: Option<String>, text: String) -> Result<()> {
 fn proto(b: &mut Backend, only: Option<&[String]>) -> Result<String> {
     use nucleus_grpc::tables;
     let sql = if b.has_schemas() {
-        tables::SCHEMA_SQL.to_string()
-    } else {
         tables::SCHEMA_SQL
-            .replace("t.schema_name = 'public' AND ", "")
-            .replace(" WHERE schema_name = 'public'", "")
+    } else {
+        tables::OLD_SCHEMA_SQL
     };
-    let rows = rows(b, &sql)?
+    let rows = rows(b, sql)?
         .into_iter()
         .map(|r| std::array::from_fn(|i| r.get(i).cloned().flatten()))
         .collect();

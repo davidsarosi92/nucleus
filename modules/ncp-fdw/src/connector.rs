@@ -573,6 +573,7 @@ impl Connector for Nucleus {
                 "schema \"{schema}\" does not exist on the remote server"
             ))
         };
+        let mut views = String::new();
         let only = if has_schemas(&mut client)? {
             let there = client
                 .rows(
@@ -583,7 +584,13 @@ impl Connector for Nucleus {
             if there.is_empty() {
                 return Err(missing());
             }
-            format!(" WHERE schema_name = '{}'", schema.replace('\'', "''"))
+            let only = format!(" WHERE schema_name = '{}'", schema.replace('\'', "''"));
+            // Its views too, as PostgreSQL's wrapper imports them.
+            views = format!(
+                " UNION ALL SELECT view_name, name, type, true, position \
+                 FROM nc_catalog.view_columns{only}"
+            );
+            only
         } else if in_public {
             String::new()
         } else {
@@ -592,8 +599,8 @@ impl Connector for Nucleus {
         let rows = client
             .rows(
                 &format!(
-                    "SELECT table_name, name, type, nullable FROM nc_catalog.columns{only} \
-                     ORDER BY table_name, position"
+                    "SELECT table_name, name, type, nullable, position FROM nc_catalog.columns{only}\
+                     {views} ORDER BY 1, 5"
                 ),
                 &[],
             )
@@ -621,7 +628,7 @@ impl Connector for Nucleus {
             out.last_mut()
                 .expect("pushed")
                 .columns
-                .push(source_column(&row[1..], cx.call().registry()));
+                .push(source_column(&row[1..4], cx.call().registry()));
         }
         Ok(out)
     }

@@ -1,0 +1,86 @@
+# Views as PostgreSQL's catalogs tell them (PLAN.md §M30 A9).
+
+statement ok
+CREATE TABLE slt_vt (id int PRIMARY KEY, a text)
+
+statement ok
+CREATE SCHEMA slt_vs
+
+statement ok
+CREATE VIEW slt_v AS SELECT id, a FROM slt_vt
+
+statement ok
+CREATE VIEW slt_vs.w (n, big) AS SELECT count(*), max(id) FROM slt_v
+
+statement ok
+COMMENT ON VIEW slt_v IS 'rows'
+
+query TTI
+SELECT c.relname, c.relkind, c.relnatts FROM pg_class c WHERE c.relname IN ('slt_vt', 'slt_v', 'w') ORDER BY 1
+----
+slt_v v 2
+slt_vt r 2
+w v 2
+
+query TT
+SELECT schemaname, viewname FROM pg_views WHERE viewname IN ('slt_v', 'w') ORDER BY 2
+----
+public slt_v
+slt_vs w
+
+query TTT
+SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_name LIKE 'slt_v%' OR table_schema = 'slt_vs' ORDER BY 2
+----
+public slt_v VIEW
+public slt_vt BASE TABLE
+slt_vs w VIEW
+
+query TTTI
+SELECT table_name, column_name, data_type, ordinal_position FROM information_schema.columns WHERE table_name IN ('slt_v', 'w') ORDER BY 1, 4
+----
+slt_v id integer 1
+slt_v a text 2
+w n bigint 1
+w big integer 2
+
+query TT
+SELECT table_name, check_option FROM information_schema.views WHERE table_name IN ('slt_v', 'w') ORDER BY 1
+----
+slt_v NONE
+w NONE
+
+query T
+SELECT obj_description('slt_v'::regclass, 'pg_class')
+----
+rows
+
+query B
+SELECT pg_get_viewdef('slt_v'::regclass) IS NOT NULL
+----
+true
+
+query TI
+SELECT attname, attnum FROM pg_attribute WHERE attrelid = 'slt_v'::regclass AND attnum > 0 ORDER BY 2
+----
+id 1
+a 2
+
+statement ok
+CREATE VIEW slt_vc AS SELECT id FROM slt_v WHERE id > 0 WITH CHECK OPTION
+
+query TTTT
+SELECT table_name, check_option, is_updatable, is_insertable_into FROM information_schema.views WHERE table_name IN ('slt_vc', 'w') ORDER BY 1
+----
+slt_vc CASCADED YES YES
+w NONE NO NO
+
+statement ok
+DROP SCHEMA slt_vs CASCADE
+
+statement ok
+DROP TABLE slt_vt CASCADE
+
+query I
+SELECT count(*) FROM pg_views WHERE viewname IN ('slt_v', 'w')
+----
+0

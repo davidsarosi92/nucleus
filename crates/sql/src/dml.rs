@@ -9,6 +9,7 @@ use std::sync::Arc;
 use nucleus_kv::KvTxn;
 
 use crate::ast::{self, SelectItem};
+use crate::binder::view_write::{Through, over_row, scope_of};
 use crate::binder::{Binder, GivenCte, Scope, ScopeCol, conjunction, conjuncts};
 use crate::catalog::{self, Table};
 use crate::error::{Error, Result};
@@ -1694,11 +1695,12 @@ fn returning_as(
     items: &[SelectItem],
     table: &Table,
     alias: Option<&str>,
+    via: Option<&Through>,
 ) -> Result<Option<(Vec<Expr>, Vec<(String, Option<DataType>)>)>> {
     if items.is_empty() {
         return Ok(None);
     }
-    let scope = table_scope_as(table, alias);
+    let scope = scope_of(via, table, alias);
     let mut exprs = Vec::new();
     let mut cols = Vec::new();
     for item in items {
@@ -1709,7 +1711,15 @@ fn returning_as(
                 )));
             }
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                if let Some(v) = via {
+                    for (e, name, ty) in v.whole(binder)? {
+                        exprs.push(e);
+                        cols.push((name, Some(ty)));
+                    }
+                    continue;
+                }
                 for (i, c) in table.columns.iter().enumerate() {
+                    binder.read_column(&scope.cols[i])?;
                     exprs.push(Expr::Column(i));
                     cols.push((c.name.clone(), Some(c.ty)));
                 }
@@ -1719,7 +1729,7 @@ fn returning_as(
                 let name = alias
                     .clone()
                     .unwrap_or_else(|| crate::binder::default_name(expr));
-                exprs.push(x);
+                exprs.push(over_row(via, x)?);
                 cols.push((name, t));
             }
         }
@@ -1759,7 +1769,13 @@ pub fn insert(
     params: &[Value],
     given: &[GivenCte],
 ) -> Result<Written> {
-    let t = catalog::table(&*txn, table)?;
+    let via = Binder::new(&*txn, reg).checked().through_only(
+        table,
+        on_conflict.is_some(),
+        "ON CONFLICT",
+    )?;
+    let via = via.as_ref();
+    let t = written_table(&*txn, table, via)?;
     crate::chunk_tables::refuse(&t, "insert into")?;
     crate::matview::refuse(&t, "insert into")?;
     let targets = if crate::stream::is_stream(&t) {
@@ -1767,7 +1783,11 @@ pub fn insert(
         // left to the commit.
         let targets = match columns {
             None => (2..t.columns.len()).collect(),
-            Some(_) => target_columns(&t, columns)?,
+            Some(_) => targets_through(&t, columns, via)?,
+        };
+        let targets = match (via, columns) {
+            (Some(v), None) => v.targets(columns)?,
+            _ => targets,
         };
         crate::stream::check_insert(
             &t,
@@ -1777,7 +1797,7 @@ pub fn insert(
         )?;
         targets
     } else {
-        target_columns(&t, columns)?
+        targets_through(&t, columns, via)?
     };
     let (source, ignored) = insert_source(&t, &targets, overriding, source)?;
     let source = &*source;
@@ -1786,7 +1806,14 @@ pub fn insert(
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
         // INSERT on each target column (or the table).
-        if let Some(c) = binder.checker() {
+        if let Some(v) = via {
+            for &col in &targets {
+                v.require(&binder, INSERT, Some(col))?;
+            }
+            if targets.is_empty() {
+                v.require(&binder, INSERT, None)?;
+            }
+        } else if let Some(c) = binder.checker() {
             for &col in &targets {
                 c.require(ro, Kind::Table, &t.name, INSERT, Some(&t.columns[col].name))?;
             }
@@ -1807,11 +1834,13 @@ pub fn insert(
                 "INSERT has more target columns than expressions",
             ));
         }
-        let ret = returning_as(&mut binder, returning_items, &t, alias)?;
+        let ret = returning_as(&mut binder, returning_items, &t, alias, via)?;
         let upsert = on_conflict
             .map(|oc| Upsert::bind(&mut binder, &t, alias, oc))
             .transpose()?;
-        let check = new_row_check(&binder, &t, crate::policies::Command::Insert)?;
+        let check = as_writer(via, || {
+            new_row_check(&binder, &t, crate::policies::Command::Insert)
+        })?;
         let builder =
             RowBuilder::new(Writer::new(ro, reg, t.clone())?, targets, check).ignoring(ignored);
         let ctx = Ctx::new(ro, reg, params);
@@ -1819,7 +1848,11 @@ pub fn insert(
         // table), in bounded memory.
         let mut rows = crate::spill::Stash::new();
         for src in exec::build(&plan, &ctx, None)? {
-            rows.push(builder.build_values(&ctx, src?)?)?;
+            let row = builder.build_values(&ctx, src?)?;
+            if let Some(v) = via {
+                v.admit(&row, &ctx)?;
+            }
+            rows.push(row)?;
         }
         (std::rc::Rc::new(rows.seal()?), builder.writer, ret, upsert)
     };
@@ -2396,23 +2429,65 @@ fn arbiters(binder: &mut Binder, t: &Table, target: &ast::ConflictTarget) -> Res
 }
 
 /// The access path and filter for `WHERE filter` on `table`.
-pub fn bind_filter(
+pub(crate) fn bind_filter(
     binder: &mut Binder,
     table: &Table,
     alias: Option<&str>,
     filter: Option<&ast::Expr>,
+    via: Option<&Through>,
 ) -> Result<(Access, Option<Expr>)> {
-    let Some(f) = filter else {
-        return Ok((Access::Full, None));
-    };
-    let pred = binder.condition(f, &table_scope_as(table, alias))?;
     let mut parts = Vec::new();
-    conjuncts(pred, &mut parts);
+    if let Some(f) = filter {
+        let pred = binder.condition(f, &scope_of(via, table, alias))?;
+        conjuncts(over_row(via, pred)?, &mut parts);
+    }
+    // (The view's conditions may choose the path; they are held to the
+    // rows before the statement's own: Through::shown.)
+    let mut by = parts.clone();
+    for e in via.iter().flat_map(|v| v.shows()) {
+        conjuncts(e.clone(), &mut by);
+    }
+    if by.is_empty() {
+        return Ok((Access::Full, None));
+    }
     let stats = crate::stats::Stats::new(binder.txn());
-    Ok((
-        choose_access(table, &parts, Some(&stats)),
-        conjunction(parts),
-    ))
+    Ok((choose_access(table, &by, Some(&stats)), conjunction(parts)))
+}
+
+/// The table a statement that names `table` writes.
+fn written_table(txn: &dyn KvTxn, table: &str, via: Option<&Through>) -> Result<Table> {
+    match via {
+        Some(v) => Ok(v.table.clone()),
+        None => catalog::table(txn, table),
+    }
+}
+
+/// [`target_columns`], a view's when written through one.
+pub(crate) fn targets_through(
+    t: &Table,
+    columns: &Option<Vec<String>>,
+    via: Option<&Through>,
+) -> Result<Vec<usize>> {
+    match via {
+        Some(v) => v.targets(columns),
+        None => target_columns(t, columns),
+    }
+}
+
+/// `f` as the one the table is written as.
+fn as_writer<T>(via: Option<&Through>, f: impl FnOnce() -> T) -> T {
+    match via {
+        Some(v) => v.as_writer(f),
+        None => f(),
+    }
+}
+
+/// `policy` and, through a view, what the view shows.
+fn shown(via: Option<&Through>, policy: Option<Expr>) -> Option<Expr> {
+    match via {
+        Some(v) => v.shown(policy),
+        None => policy,
+    }
 }
 
 /// The columns an `UPDATE`'s `SET` changes and their new values, over
@@ -2423,15 +2498,19 @@ pub(crate) fn bind_sets(
     t: &Table,
     assignments: &[(String, ast::Expr)],
     scope: &Scope,
+    via: Option<&Through>,
 ) -> Result<Vec<(usize, Expr)>> {
     let mut sets: Vec<(usize, Expr)> = Vec::with_capacity(assignments.len());
     for (col, e) in assignments {
-        let c = t.column(col).ok_or_else(|| {
-            Error::undefined_column(format!(
-                "column \"{col}\" of relation \"{}\" does not exist",
-                t.name
-            ))
-        })?;
+        let c = match via {
+            Some(v) => v.column(col, "update")?,
+            None => t.column(col).ok_or_else(|| {
+                Error::undefined_column(format!(
+                    "column \"{col}\" of relation \"{}\" does not exist",
+                    t.name
+                ))
+            })?,
+        };
         if sets.iter().any(|(x, _)| *x == c) {
             return Err(Error::syntax(format!(
                 "multiple assignments to same column \"{col}\""
@@ -2444,14 +2523,17 @@ pub(crate) fn bind_sets(
             crate::chunk_tables::refuse(t, &format!("update column \"{col}\" of"))?;
         }
         // UPDATE on each column set (or the table).
-        if let Some(ch) = binder.checker() {
+        if let Some(v) = via {
+            v.require(binder, UPDATE, Some(c))?;
+        } else if let Some(ch) = binder.checker() {
             ch.require(binder.txn(), Kind::Table, &t.name, UPDATE, Some(col))?;
         }
         let e = assigned(t, c, e)?;
         if let ast::Expr::Param(n) = &*e {
             binder.note_param(n - 1, Some(t.columns[c].ty));
         }
-        sets.push((c, binder.expr(&e, scope)?.0));
+        let e = binder.expr(&e, scope)?.0;
+        sets.push((c, over_row(via, e)?));
     }
     Ok(sets)
 }
@@ -2470,7 +2552,12 @@ pub fn update(
     params: &[Value],
     given: &[GivenCte],
 ) -> Result<Written> {
-    let t = catalog::table(&*txn, table)?;
+    let via =
+        Binder::new(&*txn, reg)
+            .checked()
+            .through_only(table, !from.is_empty(), "UPDATE … FROM")?;
+    let via = via.as_ref();
+    let t = written_table(&*txn, table, via)?;
     crate::matview::refuse(&t, "update")?;
     if !from.is_empty() {
         return crate::joined::update(
@@ -2497,12 +2584,17 @@ pub fn update(
         let ro: &dyn KvTxn = &*txn;
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
-        let scope = table_scope_as(&t, alias);
-        let sets = bind_sets(&mut binder, &t, assignments, &scope)?;
-        let (access, pred) = bind_filter(&mut binder, &t, alias, filter)?;
-        let ret = returning_as(&mut binder, returning_items, &t, alias)?;
-        let using = row_policy(&binder, &t, crate::policies::Command::Update)?;
-        let check = new_row_check(&binder, &t, crate::policies::Command::Update)?;
+        let scope = scope_of(via, &t, alias);
+        let sets = bind_sets(&mut binder, &t, assignments, &scope, via)?;
+        let (access, pred) = bind_filter(&mut binder, &t, alias, filter, via)?;
+        let ret = returning_as(&mut binder, returning_items, &t, alias, via)?;
+        let (using, check) = as_writer(via, || -> Result<_> {
+            Ok((
+                row_policy(&binder, &t, crate::policies::Command::Update)?,
+                new_row_check(&binder, &t, crate::policies::Command::Update)?,
+            ))
+        })?;
+        let using = shown(via, using);
         let writer = Writer::new(ro, reg, t.clone())?;
         let ctx = Ctx::new(ro, reg, params);
         // Each change kept as key, old row, new row — stashed, so every
@@ -2524,6 +2616,9 @@ pub fn update(
                 }
                 writer.complete(&mut new, &ctx)?;
                 admit(&check, &t, &new, &ctx)?;
+                if let Some(v) = via {
+                    v.admit(&new, &ctx)?;
+                }
                 let mut change = vec![Value::Int(ti as i64)];
                 change.extend(exec::keyed(key, old));
                 change.extend(new);
@@ -2991,7 +3086,13 @@ pub fn delete(
     params: &[Value],
     given: &[GivenCte],
 ) -> Result<Written> {
-    let t = catalog::table(&*txn, table)?;
+    let via = Binder::new(&*txn, reg).checked().through_only(
+        table,
+        !using.is_empty(),
+        "DELETE … USING",
+    )?;
+    let via = via.as_ref();
+    let t = written_table(&*txn, table, via)?;
     crate::chunk_tables::refuse(&t, "delete from")?;
     crate::matview::refuse(&t, "delete from")?;
     if !using.is_empty() {
@@ -3011,12 +3112,17 @@ pub fn delete(
         let ro: &dyn KvTxn = &*txn;
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
-        if let Some(c) = binder.checker() {
+        if let Some(v) = via {
+            v.require(&binder, DELETE, None)?;
+        } else if let Some(c) = binder.checker() {
             c.require(ro, Kind::Table, &t.name, DELETE, None)?;
         }
-        let (access, pred) = bind_filter(&mut binder, &t, alias, filter)?;
-        let ret = returning_as(&mut binder, returning_items, &t, alias)?;
-        let using = row_policy(&binder, &t, crate::policies::Command::Delete)?;
+        let (access, pred) = bind_filter(&mut binder, &t, alias, filter, via)?;
+        let ret = returning_as(&mut binder, returning_items, &t, alias, via)?;
+        let using = as_writer(via, || {
+            row_policy(&binder, &t, crate::policies::Command::Delete)
+        })?;
+        let using = shown(via, using);
         let mut ctx = Ctx::new(ro, reg, params);
         // Only the rows' keys wanted: found so.
         if ret.is_none()
@@ -3606,9 +3712,12 @@ pub fn explain_scan(
     table: &str,
     filter: Option<&ast::Expr>,
 ) -> Result<Plan> {
-    let t = catalog::table(txn, table)?;
     let mut binder = Binder::new(txn, reg).checked();
-    let (access, filter) = bind_filter(&mut binder, &t, None, filter)?;
+    let via = binder.through(table)?;
+    let via = via.as_ref();
+    let t = written_table(txn, table, via)?;
+    let (access, filter) = bind_filter(&mut binder, &t, None, filter, via)?;
+    let filter = conjunction(shown(via, None).into_iter().chain(filter).collect());
     Ok(Plan::Scan {
         table: t,
         access,

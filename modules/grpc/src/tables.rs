@@ -183,16 +183,29 @@ pub fn param(n: usize, c: &Col) -> String {
     format!("${n}::{}", c.sql_type)
 }
 
-/// The tables of the session's database in `public` (not partitions), each with its
+/// The tables of the session's database in `public` (not partitions), then its views, each with its
 /// columns in order — the name, the SQL type, the number, the place in
 /// the primary key — one row a column: one statement, since a call
-/// reads it.
-pub const SCHEMA_SQL: &str = "SELECT t.name, c.name, c.type, c.number, \
+/// reads it.  (A view's columns keep their places: `CREATE OR REPLACE`
+/// adds after them, so a place is a number that stays.)
+pub const SCHEMA_SQL: &str = "SELECT a.t, a.c, a.type, a.number, a.ord FROM (\
+     SELECT t.table_id AS id, t.name AS t, c.name AS c, c.type, c.number, c.position, \
      (SELECT k.ord FROM unnest(t.primary_key) WITH ORDINALITY AS k(col, ord) \
-     WHERE k.col = c.name) \
+     WHERE k.col = c.name) AS ord \
      FROM nc_catalog.tables t LEFT JOIN nc_catalog.columns c ON c.table_id = t.table_id \
      WHERE t.schema_name = 'public' AND t.name NOT IN \
      (SELECT partition FROM nc_catalog.partitions WHERE schema_name = 'public') \
+     UNION ALL \
+     SELECT NULL, view_name, name, type, position, position, NULL \
+     FROM nc_catalog.view_columns WHERE schema_name = 'public') a \
+     ORDER BY a.id NULLS LAST, a.t, a.position";
+
+/// [`SCHEMA_SQL`] for a server from before 0.5.0, without schemas or views.
+pub const OLD_SCHEMA_SQL: &str = "SELECT t.name, c.name, c.type, c.number, \
+     (SELECT k.ord FROM unnest(t.primary_key) WITH ORDINALITY AS k(col, ord) \
+     WHERE k.col = c.name) \
+     FROM nc_catalog.tables t LEFT JOIN nc_catalog.columns c ON c.table_id = t.table_id \
+     WHERE t.name NOT IN (SELECT partition FROM nc_catalog.partitions) \
      ORDER BY t.table_id, c.position";
 
 /// The tables of the session's database, read from `nc_catalog` with the

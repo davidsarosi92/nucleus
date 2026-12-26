@@ -830,6 +830,26 @@ fn ncsql_local_and_over_the_network() {
     ] {
         assert!(out.contains(want), "missing {want:?} in\n{out}");
     }
+    // A view: its columns, what it reads, its definition; dumped, it is
+    // made again.
+    let (ok, out) = ncsql(
+        &[d],
+        "CREATE VIEW rich WITH (security_barrier) AS SELECT id, salary FROM emp WHERE salary > 50;\n\
+         COMMENT ON VIEW rich IS 'who earns';\nSELECT * FROM rich;\n\\dv\n\\d rich\n",
+    );
+    assert!(ok, "{out}");
+    for want in [
+        "| emp ",
+        "View \"rich\" (owner nucleus)",
+        " salary | numeric",
+        "Comment: who earns",
+        "Options: security_barrier",
+        "SELECT id, salary FROM emp WHERE salary > 50",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in\n{out}");
+    }
+    let (ok, out) = ncsql(&[d, "-c", "DROP VIEW rich"], "");
+    assert!(ok, "{out}");
     let (ok, out) = ncsql(&[d, "-c", "\\nope"], "");
     assert!(!ok && out.contains("invalid command"), "{out}");
     // \copy loads a file (COPY … FROM STDIN), locally …

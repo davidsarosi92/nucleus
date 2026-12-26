@@ -42,6 +42,7 @@ use nucleus_sql::ext::catalog::{self, Column, ConstraintKind, FkAction, Table};
 use nucleus_sql::ext::schemas;
 use nucleus_sql::ext::sequences::{self, Sequence};
 use nucleus_sql::ext::sessions;
+use nucleus_sql::ext::views::{self, View};
 use nucleus_sql::ext::{
     Arg, ArgInfo, CallContext, CatalogView, DataType, Error, Module, Registry, Result, Returns,
     Row, ScalarFunction, Signature, Value, Volatility,
@@ -485,6 +486,32 @@ const DEFS: &[Def] = &[
             ("hasrules", B),
             ("hastriggers", B),
             ("rowsecurity", B),
+        ],
+    },
+    Def {
+        ns: NS_CATALOG,
+        name: "pg_views",
+        cols: &[
+            ("schemaname", T),
+            ("viewname", T),
+            ("viewowner", T),
+            ("definition", T),
+        ],
+    },
+    Def {
+        ns: NS_INFO,
+        name: "views",
+        cols: &[
+            ("table_catalog", T),
+            ("table_schema", T),
+            ("table_name", T),
+            ("view_definition", T),
+            ("check_option", T),
+            ("is_updatable", T),
+            ("is_insertable_into", T),
+            ("is_trigger_updatable", T),
+            ("is_trigger_deletable", T),
+            ("is_trigger_insertable_into", T),
         ],
     },
     Def {
@@ -1126,6 +1153,18 @@ struct Rel {
     has_triggers: bool,
     /// The user table it is (or indexes).
     table: Option<(Table, Option<Option<usize>>)>,
+    /// The view it is.
+    view: Option<View>,
+}
+
+/// A view's oid: past the schemas'.
+fn view_oid(v: &View) -> i64 {
+    1_700_000_000 + name_hash(&v.name) % (1 << 28)
+}
+
+/// `pg_get_viewdef`'s text.
+fn view_def(txn: &dyn KvTxn, v: &View) -> Result<String> {
+    Ok(format!(" {};", views::definition(txn, v)?))
 }
 
 fn column_attrs(t: &Table, c: usize) -> (String, i64, i64, bool, bool, i64, &'static str) {
@@ -1183,6 +1222,29 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
             has_index: false,
             has_triggers: false,
             table: None,
+            view: None,
+        });
+    }
+    for v in views::all(txn)? {
+        out.push(Rel {
+            oid: view_oid(&v),
+            name: schemas::plain(&v.name).to_string(),
+            ns: ns_oid(schemas::schema_of(&v.name)),
+            kind: "v",
+            am: 0,
+            cols: v
+                .columns
+                .iter()
+                .map(|(n, ty)| {
+                    let coll = if *ty == T { 100 } else { 0 };
+                    (n.clone(), type_oid(*ty), -1, false, false, coll, "")
+                })
+                .collect(),
+            checks: 0,
+            has_index: false,
+            has_triggers: false,
+            table: None,
+            view: Some(v),
         });
     }
     for t in tables {
@@ -1197,6 +1259,7 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
             has_index: !t.primary_key.is_empty() || !t.indexes.is_empty(),
             has_triggers: !t.foreign_keys.is_empty() || !t.referenced_by.is_empty(),
             table: Some((t.clone(), None)),
+            view: None,
         });
         let mut indexes: Vec<(Option<usize>, String, Vec<usize>)> = Vec::new();
         if !t.primary_key.is_empty() {
@@ -1217,6 +1280,7 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
                 has_index: false,
                 has_triggers: false,
                 table: Some((t.clone(), Some(i))),
+                view: None,
             });
         }
     }
@@ -1246,6 +1310,7 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
             has_index: false,
             has_triggers: false,
             table: None,
+            view: None,
         });
     }
     let nc = registry
@@ -1268,6 +1333,7 @@ fn relations(txn: &dyn KvTxn, tables: &[Table], registry: &Registry) -> Result<V
             has_index: false,
             has_triggers: false,
             table: None,
+            view: None,
         });
     }
     Ok(out)
@@ -1449,7 +1515,53 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             ]));
         }
         // Comments: tables' (objsubid 0) and columns' (their number).
+        "pg_views" => {
+            for v in views::all(txn)? {
+                out.push(r(&[
+                    ("schemaname", text(schemas::schema_of(&v.name))),
+                    ("viewname", text(schemas::plain(&v.name))),
+                    ("viewowner", text(v.owner.clone())),
+                    ("definition", text(view_def(txn, &v)?)),
+                ]));
+            }
+        }
+        "views" => {
+            for v in views::all(txn)? {
+                let no = || text("NO");
+                let updatable = views::updatable(txn, registry, &v)?;
+                let written = || text(if updatable { "YES" } else { "NO" });
+                out.push(r(&[
+                    ("table_catalog", text("nucleus")),
+                    ("table_schema", text(schemas::schema_of(&v.name))),
+                    ("table_name", text(schemas::plain(&v.name))),
+                    ("view_definition", text(view_def(txn, &v)?)),
+                    (
+                        "check_option",
+                        text(match v.check {
+                            None => "NONE",
+                            Some(views::Check::Local) => "LOCAL",
+                            Some(views::Check::Cascaded) => "CASCADED",
+                        }),
+                    ),
+                    ("is_updatable", written()),
+                    ("is_insertable_into", written()),
+                    ("is_trigger_updatable", no()),
+                    ("is_trigger_deletable", no()),
+                    ("is_trigger_insertable_into", no()),
+                ]));
+            }
+        }
         "pg_description" => {
+            for v in views::all(txn)? {
+                if let Some(c) = &v.comment {
+                    out.push(r(&[
+                        ("objoid", int(view_oid(&v))),
+                        ("classoid", int(1259)),
+                        ("objsubid", int(0)),
+                        ("description", text(c)),
+                    ]));
+                }
+            }
             for t in &tables {
                 let comments = std::iter::once((0, &t.comment)).chain(
                     t.columns
@@ -1483,6 +1595,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                             .table
                             .as_ref()
                             .and_then(|(t, _)| t.owner.as_deref())
+                            .or(rel.view.as_ref().map(|v| v.owner.as_str()))
                             .map_or(OWNER, role_oid)),
                     ),
                     ("relam", int(rel.am)),
@@ -1498,7 +1611,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     ("relkind", text(rel.kind)),
                     ("relnatts", int(rel.cols.len() as i64)),
                     ("relchecks", int(rel.checks)),
-                    ("relhasrules", Value::Bool(false)),
+                    ("relhasrules", Value::Bool(rel.view.is_some())),
                     ("relhastriggers", Value::Bool(rel.has_triggers)),
                     ("relhassubclass", Value::Bool(false)),
                     ("relrowsecurity", Value::Bool(false)),
@@ -2018,6 +2131,23 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     ("is_typed", text("NO")),
                 ]));
             }
+            for v in views::all(txn)? {
+                out.push(r(&[
+                    ("table_catalog", text("nucleus")),
+                    ("table_schema", text(schemas::schema_of(&v.name))),
+                    ("table_name", text(schemas::plain(&v.name))),
+                    ("table_type", text("VIEW")),
+                    (
+                        "is_insertable_into",
+                        text(if views::updatable(txn, registry, &v)? {
+                            "YES"
+                        } else {
+                            "NO"
+                        }),
+                    ),
+                    ("is_typed", text("NO")),
+                ]));
+            }
             for d in DEFS {
                 out.push(r(&[
                     ("table_catalog", text("nucleus")),
@@ -2037,6 +2167,27 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
         }
         "columns" => {
+            for v in views::all(txn)? {
+                for (c, (name, ty)) in v.columns.iter().enumerate() {
+                    let oid = type_oid(*ty);
+                    let udt = TYPES.iter().find(|x| x.0 == oid).map_or("", |x| x.1);
+                    out.push(r(&[
+                        ("table_catalog", text("nucleus")),
+                        ("table_schema", text(schemas::schema_of(&v.name))),
+                        ("table_name", text(schemas::plain(&v.name))),
+                        ("column_name", text(name.clone())),
+                        ("ordinal_position", int(c as i64 + 1)),
+                        ("is_nullable", text("YES")),
+                        (
+                            "data_type",
+                            text(format_type(oid, None).unwrap_or_default()),
+                        ),
+                        ("udt_name", text(udt)),
+                        ("is_identity", text("NO")),
+                        ("is_generated", text("NEVER")),
+                    ]));
+                }
+            }
             for t in &tables {
                 for (c, col) in t.columns.iter().enumerate() {
                     let nullable = col.nullable && !t.primary_key.contains(&c);
@@ -2204,6 +2355,8 @@ enum PgFn {
     GetExpr,
     /// `pg_get_indexdef(index oid [, column, pretty])`.
     GetIndexdef,
+    /// `pg_get_viewdef(view oid | name [, pretty | wrap])`.
+    GetViewdef,
     /// `pg_get_constraintdef(constraint oid [, pretty])`.
     GetConstraintdef,
     /// `pg_partition_ancestors(relation)`: the relation (nothing is
@@ -2261,6 +2414,7 @@ const FUNCTIONS: &[(PgFn, &[&str], RangeInclusive<usize>)] = &[
     (PgFn::FormatType, &["format_type"], 2..=2),
     (PgFn::GetExpr, &["pg_get_expr"], 2..=3),
     (PgFn::GetIndexdef, &["pg_get_indexdef"], 1..=3),
+    (PgFn::GetViewdef, &["pg_get_viewdef"], 1..=2),
     (PgFn::GetConstraintdef, &["pg_get_constraintdef"], 1..=2),
     (PgFn::PartitionAncestors, &["pg_partition_ancestors"], 1..=1),
     (
@@ -2451,6 +2605,21 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
                 })
                 .map_or(Value::Null, Value::Text)
         }
+        PgFn::GetViewdef => {
+            let oid = match args.first() {
+                Some(Value::Text(name)) => {
+                    regclass_oid(txn, &catalog::tables(txn)?, registry, name)?
+                }
+                _ => match as_int(0) {
+                    Some(oid) => oid,
+                    None => return Ok(Value::Null),
+                },
+            };
+            match views::all(txn)?.iter().find(|v| view_oid(v) == oid) {
+                Some(v) => Value::Text(view_def(txn, v)?),
+                None => Value::Null,
+            }
+        }
         PgFn::GetConstraintdef => {
             let Some(oid) = as_int(0) else {
                 return Ok(Value::Null);
@@ -2471,7 +2640,12 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
                 Some(oid) if class.is_none_or(|c| c == "pg_class") => catalog::tables(txn)?
                     .into_iter()
                     .find(|t| rel_oid(t) == oid)
-                    .and_then(|t| t.comment)
+                    .map(|t| t.comment)
+                    .or(views::all(txn)?
+                        .into_iter()
+                        .find(|v| view_oid(v) == oid)
+                        .map(|v| v.comment))
+                    .flatten()
                     .map_or(Value::Null, Value::Text),
                 _ => Value::Null,
             }

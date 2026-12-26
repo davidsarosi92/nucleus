@@ -131,6 +131,7 @@ FORMATS = [
     ("orderings", "disk", "crates/sql/src/catalog.rs", r"ORDERING_VERSION"),
     ("rows", "disk", "crates/sql/src/encoding.rs", r"ROW_VERSION"),
     ("schemas", "disk", "crates/sql/src/schemas.rs", r"VERSION"),
+    ("views", "disk", "crates/sql/src/views.rs", r"VIEW_VERSION"),
     ("enums", "disk", "crates/sql/src/enums.rs", r"VERSION"),
     ("roles", "disk", "crates/sql/src/roles.rs", r"VERSION"),
     ("privileges", "disk", "crates/sql/src/privileges.rs", r"VERSION"),

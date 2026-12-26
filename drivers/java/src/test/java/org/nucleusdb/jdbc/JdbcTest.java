@@ -303,6 +303,22 @@ public final class JdbcTest {
                     equal(r.getString("TABLE_NAME"), child, "name");
                     equal(r.getString("TABLE_TYPE"), "TABLE", "type");
                 }
+                String view = table();
+                boolean views = true;
+                try {
+                    s.execute("CREATE VIEW " + view + " AS SELECT id, name FROM " + child);
+                } catch (SQLException e) {
+                    equal(e.getSQLState(), "42601", "a server from before 0.5.0 has no views");
+                    views = false;
+                }
+                try (ResultSet r = m.getTables(null, null, view, new String[] {"VIEW"})) {
+                    check(r.next() == views, "the view");
+                    if (views) equal(r.getString("TABLE_TYPE"), "VIEW", "type");
+                }
+                try (ResultSet r = m.getColumns(null, null, view, "name")) {
+                    check(r.next() == views, "its column");
+                }
+                if (views) s.execute("DROP VIEW " + view);
                 try (ResultSet r = m.getColumns(null, null, child, "%")) {
                     List<String> names = new ArrayList<>();
                     while (r.next()) {

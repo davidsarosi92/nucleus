@@ -1972,6 +1972,7 @@ work the same locally and remotely:
 |---------|-------|
 | `\d`, `\dt`, `\tables` | tables, with index, foreign key and statistics counts |
 | `\d <table>` | columns, then indexes (with index ids), foreign keys, referencing tables, checks; the title has the table id, key prefix and whether it is analyzed |
+| `\views`, `\dv` · `\d <view>` | views; one view's columns, options and definition |
 | `\indexes [<table>]`, `\di` | indexes |
 | `\fks [<table>]` | foreign keys from or to a table |
 | `\stats <table>` | `ANALYZE` statistics |
@@ -2749,6 +2750,9 @@ agent keeps memories without being given every write.  With
 (subject: `FORGET SUBJECT`, §8.29, its row back).  A tool not
 offered is unknown (`-32602`).  The initialize answer's instructions
 tell the model where to start.
+
+> **New in 0.5.0.** `list_tables` has `views`, and `describe_table`
+> describes one (`view: true`, its columns, definition and what it reads).
 
 Foreign tables (§8.53) are listed beside the tables (`list_tables`'
 `foreign_tables`: name, server, connector, columns) and described like
@@ -6949,6 +6953,8 @@ column, not repeated below (§8.54).
 |-------|------|
 | `nc_catalog.schemas` | `name`, `description`, `owner` (nucleus's own, a module's, and those made, §8.54; `owner` NULL but for these) |
 | `nc_catalog.tables` | `table_id`, `name`, `columns`, `primary_key` (names), `has_row_id`, `indexes`, `checks`, `foreign_keys`, `referenced_by`, `key_prefix` (hex), `analyzed_rows`, `owner`, `row_security`, `force_row_security`, `comment`, `storage` (§8.15), `engine` (`btree` or `lsm`, §4.6) |
+| `nc_catalog.views` | `name`, `columns`, `definition`, `owner`, `security_invoker`, `security_barrier`, `check_option` (`local`, `cascaded` or NULL), `updatable`, `reads` (the relations it names), `comment` (§8.55) |
+| `nc_catalog.view_columns` | `view_name`, `name`, `type`, `position` |
 | `nc_catalog.storages` | `name` (the table storages registered, §8.15) |
 | `nc_catalog.text_analyzers` | `name` (the text analyzers registered, §8.19) |
 | `nc_catalog.partitions` | `table_name`, `partition`, `strategy` (`range`, `list`, `hash`), `key` (names), `bound` (`FOR VALUES …` or `DEFAULT`), `storage` (§8.16) |
@@ -7465,7 +7471,7 @@ and its subqueries:
 | `cartesian_product` | a join with no condition (or `ON true`) between inputs estimated at more than one row each | a join condition (ignore when every pair is meant) |
 | `not_in_nullable` | `NOT IN (subquery)` whose column can be NULL (nullability followed through scans, filters that reject NULLs, projections, joins, aggregates) | `NOT EXISTS`, or `IS NOT NULL` in the subquery |
 
-`SELECT *` in views comes with views.
+`SELECT *` in a view is not a finding: it is fixed when the view is made (§8.55).
 
 **The index advisor** (`nc_catalog.index_advice`): from the statement
 statistics (the caller's own, or every role's for an administrator) and
@@ -12646,7 +12652,7 @@ DROP SCHEMA shop CASCADE;                   -- RESTRICT, the default: 2BP01 unle
 
 **What is in one**: tables of every shape (partitions, streams, queues,
 collections, memory stores, chunk tables, materialized views, foreign
-tables), sequences, indexes, enum types, property graphs, `CREATE
+tables), views, sequences, indexes, enum types, property graphs, `CREATE
 STATISTICS`.  An index and a constraint are in their table's schema.
 Models, roles, secrets and servers are the database's, in no schema.  A
 statement names any of them `schema.name`; a function that takes a name
@@ -12718,6 +12724,94 @@ before 0.5.0 opens such a database, reads and writes `public`'s tables as
 ever, and sees the others under names that hold that character, which no
 statement of its can write by accident; its checks (a foreign key from
 one of them) hold.  It knows no `USAGE`, and lists no made schema.
+
+### 8.55 Views (`views`, `binder/view_write`, §M30 A9)
+
+> **New in 0.5.0.** `CREATE`, `ALTER` and `DROP VIEW`; reading and writing
+> through a view; `nc_catalog.views` and `nc_catalog.view_columns`.
+
+A view is a query with a name, read as a table is.  It holds no rows: a
+statement that names it runs its query, in the same plan.
+
+```sql
+CREATE VIEW open_orders AS
+  SELECT id, customer, total FROM orders WHERE closed_at IS NULL;
+SELECT * FROM open_orders WHERE customer = 7;      -- the index on customer serves it
+UPDATE open_orders SET total = 10 WHERE id = 1;    -- writes orders
+
+CREATE OR REPLACE VIEW open_orders AS              -- the same columns, more after them
+  SELECT id, customer, total, placed_at FROM orders WHERE closed_at IS NULL;
+ALTER VIEW open_orders RENAME TO live_orders;      -- SET SCHEMA, OWNER TO, RENAME COLUMN a TO b
+COMMENT ON VIEW live_orders IS 'not yet closed';
+GRANT SELECT ON live_orders TO clerk;              -- or of columns: SELECT (id, total)
+DROP VIEW live_orders;                             -- [IF EXISTS] … [CASCADE]
+```
+
+`CREATE [OR REPLACE] VIEW name [(columns)] [WITH (security_invoker,
+security_barrier, check_option = local | cascaded)] AS query [WITH [LOCAL
+| CASCADED] CHECK OPTION]`.  A view may read tables of every shape, other
+views, materialized views and foreign tables.
+
+**What is fixed when it is made**: the names in it (a later `search_path`
+changes nothing) and what `*` stands for (a column added to the table
+later is not in the view).  A table, column or schema renamed since is
+followed.  `OR REPLACE` keeps the view's columns, their names and types,
+and may add after them (`42P16`).  A statement already prepared reads the
+view as it is when it runs.
+
+**What is used cannot go**: a table, column, type or schema a view reads
+is not dropped without `CASCADE`, which drops the view too (`2BP01`), and
+the type of a column it reads does not change (`0A000`).
+
+**Whose rights.**  The reader needs `SELECT` on the view; what lies beneath
+is read with the rights of the view's *owner*, row-level security
+included.  With `security_invoker` it is read with the reader's own.  To
+make a view one needs the right to read what it reads.
+
+> **A view that hides rows from its readers should have
+> `security_barrier`.**  Without it, a condition of the reader's may run
+> before the view's own, and a function or an error in it (`1 / (n - 5)`)
+> can tell of rows the view does not show.  With it the view's conditions
+> run first, at the price of an index the reader's conditions could have
+> used.  A write through a view always runs the view's conditions first.
+
+**Writing through a view** (`INSERT`, `UPDATE`, `DELETE`, with
+`RETURNING`): when it reads one table or writable view, without `DISTINCT`,
+`GROUP BY`, aggregates, window functions, `LIMIT`, `WITH` or a set
+operation (`nc_catalog.views.updatable`); another is `55000`.  A computed
+column is read only (`0A000`).  The writer needs the right on the view, its
+owner (or, with `security_invoker`, the writer) the right on the table.  A
+row may be written that the view then does not show, unless it has `WITH
+CHECK OPTION` (`44000`): `LOCAL` asks this view's conditions, `CASCADED`,
+the default, those of the views beneath as well.
+
+**Refused**: `ON CONFLICT`, `UPDATE … FROM` and `DELETE … USING` on a view
+(`0A000`: write the table); `MERGE`, `TRUNCATE`, `COPY … FROM`, `ANALYZE`,
+indexes, policies, changefeeds, `COMMENT ON COLUMN` and a foreign key to
+one (`42809`); `CREATE TEMPORARY VIEW`, and `AS OF` or `FOR UPDATE` inside
+a view's query (`0A000`); a view that would read itself (`42P17`); views
+over views past some 25 levels, or whose text becomes too large (`54001`).
+`SELECT … FROM v AS OF …` reads the view as it was then; a branch has its
+own views.
+
+**Measured** (500 000 rows, one server, a MacBook): a sum over a view and
+over the same query written out take the same 6–7 ms, a view over a view
+too; a row by its key 0.06 ms against 0.04.
+
+**In the catalog**: `nc_catalog.views`, `nc_catalog.view_columns`,
+`nc_catalog.definitions` (kind `view`, after what each reads), so `nucleus
+dump --schema` and `migrate diff` carry them; `ncsql`'s `\dv` and `\d
+view`; for PostgreSQL's clients `pg_views`, `pg_class` (`relkind` `v`),
+`pg_get_viewdef`, `information_schema.views`.  GraphQL, REST, gRPC's table
+services, `nucleus codegen` and MCP serve views beside the tables, as
+tables without a key.
+
+**How it is kept.**  A view's record is `00 2C <name>`: its owner, options,
+columns, its query as written, and what each name in it stands for, which
+is all a rename changes.  A release before 0.5.0 opens such a database and
+works on its tables; it does not know the views (`42P01`), so it lets a
+table or a column they read be dropped.  Such a view fails with `42P01` or
+`42703` when it is read, is still listed, and can be dropped or replaced.
 
 ## 9. Server (`nucleus-server`)
 

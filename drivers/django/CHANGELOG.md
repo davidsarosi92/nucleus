@@ -3,6 +3,8 @@
 ## Unreleased
 
 - `select_for_update(skip_locked=True)` on nucleus 0.5.0 and later.
+- Introspection knows views (`inspectdb --include-views`), on nucleus
+  0.5.0 and later.
 
 ## 0.2.3 — 2026-12-24 (preview)
 

@@ -271,6 +271,13 @@ final class NucleusDatabaseMetaData implements DatabaseMetaData {
         {"SELF_REFERENCING_COL_NAME", "text"}, {"REF_GENERATION", "text"},
     };
 
+    /** Whether the server has views: from 0.5.0 (no error on one before: {@code owner} is then the outer query's). */
+    private boolean hasViews() throws SQLException {
+        Object n = query("SELECT (SELECT count(*) FROM nc_catalog.schemas WHERE owner IS DISTINCT FROM '') "
+                + "FROM (SELECT '' AS owner) AS none").rows().get(0).get(0);
+        return ((Number) n).longValue() != 0;
+    }
+
     @Override
     public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types)
             throws SQLException {
@@ -283,6 +290,14 @@ final class NucleusDatabaseMetaData implements DatabaseMetaData {
                     String name = (String) r.get(0);
                     if (matches(p, name)) {
                         out.add(row(connection.database(), SCHEMA, name, "TABLE", r.get(1), null, null, null, null, null));
+                    }
+                }
+            }
+            if ((want == null || want.contains("VIEW")) && hasViews()) {
+                for (List<Object> r : query("SELECT name, comment FROM nc_catalog.views WHERE schema_name = 'public' ORDER BY name").rows()) {
+                    String name = (String) r.get(0);
+                    if (matches(p, name)) {
+                        out.add(row(connection.database(), SCHEMA, name, "VIEW", r.get(1), null, null, null, null, null));
                     }
                 }
             }
@@ -319,7 +334,7 @@ final class NucleusDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getTableTypes() {
-        return rows(new String[][] {{"TABLE_TYPE", "text"}}, List.of(row("SEQUENCE"), row("TABLE")));
+        return rows(new String[][] {{"TABLE_TYPE", "text"}}, List.of(row("SEQUENCE"), row("TABLE"), row("VIEW")));
     }
 
     private static final String[][] COLUMNS = {
@@ -369,7 +384,10 @@ final class NucleusDatabaseMetaData implements DatabaseMetaData {
             Pattern tp = pattern(tableNamePattern);
             Pattern cp = pattern(columnNamePattern);
             Result r = query("SELECT table_name, name, type, nullable, default_expr, position, comment, generated "
-                    + "FROM nc_catalog.columns ORDER BY table_name, position");
+                    + "FROM nc_catalog.columns"
+                    + (hasViews() ? " UNION ALL SELECT view_name, name, type, true, NULL, position, NULL, NULL "
+                            + "FROM nc_catalog.view_columns WHERE schema_name = 'public'" : "")
+                    + " ORDER BY 1, 6");
             for (List<Object> c : r.rows()) {
                 String table = (String) c.get(0);
                 String name = (String) c.get(1);

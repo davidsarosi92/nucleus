@@ -6,6 +6,7 @@
   not in the GraphQL schema.
 - The row a foreign key not validated (`NOT VALID`, §M30 A4) leads to may
   be null: an older row's may be missing.
+- Views of `public` (§M30 A9) are in the schema, as tables without a key.
 
 ## 0.1.3 — 2026-12-21 (preview)
 

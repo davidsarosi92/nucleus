@@ -459,7 +459,7 @@ pub fn create(
     options: &[SeqOption],
     if_not_exists: bool,
 ) -> Result<bool> {
-    if get(&*txn, name)?.is_some() || crate::catalog::get_table(&*txn, name)?.is_some() {
+    if crate::schemas::is_relation(&*txn, name)? {
         if if_not_exists {
             return Ok(false);
         }
@@ -538,7 +538,7 @@ pub fn alter(
             }
         }
         AlterSequence::Rename(to) => {
-            if get(&*txn, to)?.is_some() || crate::catalog::get_table(&*txn, to)?.is_some() {
+            if crate::schemas::is_relation(&*txn, to)? {
                 return Err(Error::duplicate_table(format!(
                     "relation \"{to}\" already exists"
                 )));
@@ -667,7 +667,7 @@ pub fn auto_identity(
         crate::ast::Auto::Identity {
             name: Some(name), ..
         } => {
-            if get(txn, name)?.is_some() || crate::catalog::get_table(txn, name)?.is_some() {
+            if crate::schemas::is_relation(txn, name)? {
                 return Err(Error::duplicate_table(format!(
                     "relation \"{name}\" already exists"
                 )));

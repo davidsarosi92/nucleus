@@ -72,7 +72,23 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
 
     def get_table_list(self, cursor):
         cursor.execute("SELECT name, comment FROM nc_catalog.tables ORDER BY name")
-        return [TableInfo(name, "t", comment) for name, comment in cursor.fetchall()]
+        out = [TableInfo(name, "t", comment) for name, comment in cursor.fetchall()]
+        if self._has_views(cursor):
+            cursor.execute(
+                "SELECT name, comment FROM nc_catalog.views "
+                "WHERE schema_name = 'public' ORDER BY name"
+            )
+            out += [TableInfo(name, "v", comment) for name, comment in cursor.fetchall()]
+        return out
+
+    def _has_views(self, cursor):
+        """Whether the server has views: from 0.5.0 (no error on one before:
+        ``owner`` is then the outer query's)."""
+        cursor.execute(
+            "SELECT (SELECT count(*) FROM nc_catalog.schemas WHERE owner IS DISTINCT FROM '') "
+            "FROM (SELECT '' AS owner) AS none"
+        )
+        return cursor.fetchone()[0] != 0
 
     def _columns(self, cursor, table_name):
         cursor.execute(
@@ -80,7 +96,15 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
             "FROM nc_catalog.columns WHERE table_name = %s ORDER BY position",
             [table_name],
         )
-        return cursor.fetchall()
+        columns = cursor.fetchall()
+        if not columns and self._has_views(cursor):
+            cursor.execute(
+                "SELECT name, type, true, NULL, NULL, NULL FROM nc_catalog.view_columns "
+                "WHERE schema_name = 'public' AND view_name = %s ORDER BY position",
+                [table_name],
+            )
+            columns = cursor.fetchall()
+        return columns
 
     def _sequences(self, cursor, table_name):
         """The sequences of ``table_name``'s columns: {column: sequence}."""

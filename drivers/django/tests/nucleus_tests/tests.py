@@ -10,7 +10,7 @@ import time
 
 from django.core.cache import caches
 from django.core.management import call_command
-from django.db import connection, connections, transaction
+from django.db import DatabaseError, connection, connections, transaction
 from django.tasks import task_backends
 from django.tasks.base import TaskResultStatus
 from django.tasks.exceptions import TaskResultDoesNotExist
@@ -189,6 +189,23 @@ class CacheTests(TransactionTestCase):
         self.assertEqual(c.get("k"), [1])
         (engine,) = run("SELECT engine FROM nc_catalog.tables WHERE name = 'test_cache_lsm'")[0]
         self.assertEqual(engine, "lsm")
+
+
+class ViewIntrospectionTests(TransactionTestCase):
+    def test_a_view_is_told_from_a_table(self):
+        try:
+            run("CREATE VIEW seen_view AS SELECT 1 AS id, 'x' AS name")
+        except DatabaseError:
+            self.skipTest("a server from before 0.5.0")
+        try:
+            with connection.cursor() as cursor:
+                names = connection.introspection
+                self.assertNotIn("seen_view", names.table_names(cursor))
+                self.assertIn("seen_view", names.table_names(cursor, include_views=True))
+                columns = names.get_table_description(cursor, "seen_view")
+            self.assertEqual([c.name for c in columns], ["id", "name"])
+        finally:
+            run("DROP VIEW seen_view")
 
 
 class TaskTests(TransactionTestCase):

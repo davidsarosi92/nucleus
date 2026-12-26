@@ -4,6 +4,8 @@
 
 - Tables in another schema than `public` are listed, described, sampled
   and summarized as `schema.table` (§M30 A3).
+- Views (§M30 A9): `list_tables` has `views`, `describe_table` describes
+  one, and each is a resource; from a server from 0.5.0.
 
 ## 0.1.3 — 2026-12-21 (preview)
 

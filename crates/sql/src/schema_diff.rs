@@ -138,6 +138,8 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
     let mut schema_drops = Vec::new();
     let (mut removals, mut additions) = (Vec::new(), Vec::new());
     let (mut base, mut tables, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    // Views over what changes: dropped first and made again.
+    let remade = remade_views(from, &a, &in_b)?;
     // Definitions that changed and were dealt with in place.
     let mut in_place: HashSet<Key> = HashSet::new();
 
@@ -161,7 +163,9 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
 
     for d in a.iter().rev() {
         let k = key(d);
+        let again = d.table.as_ref().is_some_and(|t| remade.contains(t));
         match in_b.get(&k) {
+            Some(_) if again => {}
             Some(e) if e.sql == d.sql => continue,
             Some(e) => {
                 let done = match d.kind {
@@ -268,8 +272,9 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
     }
     for d in &b {
         let k = key(d);
+        let again = d.table.as_ref().is_some_and(|t| remade.contains(t));
         match in_a.get(&k) {
-            Some(e) if e.sql == d.sql => {}
+            Some(e) if e.sql == d.sql && !again => {}
             Some(_) if in_place.contains(&k) => {}
             _ if BASE.contains(&d.kind) => base.push(d.sql.clone()),
             _ if TABLES.contains(&d.kind) => tables.push(d.sql.clone()),
@@ -292,6 +297,39 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
     // (A name in a note is one to read.)
     for n in &mut out.notes {
         *n = crate::schemas::for_people(std::mem::take(n));
+    }
+    Ok(out)
+}
+
+/// The views (materialized ones too) of `from` that read, through one
+/// another, a relation whose definition is another in the new schema, or
+/// are other ones there themselves.
+fn remade_views(
+    from: &dyn KvTxn,
+    a: &[Definition],
+    in_b: &HashMap<Key, &Definition>,
+) -> Result<HashSet<String>> {
+    let changed = |d: &Definition| in_b.get(&key(d)).is_none_or(|e| e.sql != d.sql);
+    let is_view = |d: &Definition| matches!(d.kind, "view" | "materialized view");
+    let mut moved: HashSet<String> = a
+        .iter()
+        .filter(|d| (TABLES.contains(&d.kind) || is_view(d)) && changed(d))
+        .map(|d| d.name.clone())
+        .collect();
+    let views = crate::views::all(from)?;
+    let mut out: HashSet<String> = HashSet::new();
+    // (The definitions come each after what it reads.)
+    for d in a.iter().filter(|d| is_view(d)) {
+        let reads = match views.iter().find(|v| v.name == d.name) {
+            Some(v) => v.bases.iter().any(|b| moved.contains(&b.now)),
+            // A materialized one keeps its rows while tables change: it
+            // is a query of its own.
+            None => out.iter().any(|v| crate::alter::names_table(&d.sql, v)),
+        };
+        if reads || moved.contains(&d.name) {
+            moved.insert(d.name.clone());
+            out.insert(d.name.clone());
+        }
     }
     Ok(out)
 }
@@ -336,6 +374,8 @@ fn drop_sql(d: &Definition) -> Option<String> {
         "stream" => Some(format!("DROP STREAM {name}")),
         "changefeed" => Some(format!("DROP CHANGEFEED {name}")),
         "queue" => Some(format!("DROP QUEUE {name}")),
+        "view" => Some(format!("DROP VIEW {name}")),
+        "materialized view" => Some(format!("DROP MATERIALIZED VIEW {name}")),
         "column" => alter(&format!("DROP COLUMN {name}")),
         "constraint" | "foreign key" => alter(&format!("DROP CONSTRAINT {name}")),
         "index" => Some(format!("DROP INDEX {name}")),

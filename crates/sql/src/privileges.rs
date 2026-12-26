@@ -265,7 +265,10 @@ pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> 
         Ok(match kind {
             Kind::Table => match crate::catalog::get_table(txn, name)? {
                 Some(t) => t.owner,
-                None => crate::foreign::table(txn, name)?.map(|t| t.owner),
+                None => match crate::views::get(txn, name)? {
+                    Some(v) => Some(v.owner),
+                    None => crate::foreign::table(txn, name)?.map(|t| t.owner),
+                },
             },
             Kind::Server => crate::foreign::server(txn, name)?.map(|s| s.owner),
             Kind::Schema => schemas::get(txn, name)?.map(|s| s.owner),
@@ -821,9 +824,15 @@ pub fn grant(
                 )));
             }
             if !item.columns.is_empty() {
-                let t = crate::catalog::table(&*txn, object)?;
+                let has = match crate::views::get(&*txn, object)? {
+                    Some(v) => v.columns.into_iter().map(|(n, _)| n).collect(),
+                    None => {
+                        let t = crate::catalog::table(&*txn, object)?;
+                        t.columns.into_iter().map(|c| c.name).collect::<Vec<_>>()
+                    }
+                };
                 for c in &item.columns {
-                    if t.column(c).is_none() {
+                    if !has.contains(c) {
                         return Err(Error::undefined_column(format!(
                             "column \"{c}\" of relation \"{object}\" does not exist"
                         )));
@@ -939,6 +948,7 @@ fn exists(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<()> {
         Kind::Table => {
             crate::catalog::get_table(txn, name)?.is_some()
                 || crate::foreign::table(txn, name)?.is_some()
+                || crate::views::get(txn, name)?.is_some()
         }
         Kind::Server => crate::foreign::server(txn, name)?.is_some(),
         Kind::Schema => schemas::exists(txn, name)?,
@@ -1077,6 +1087,34 @@ pub fn authorize_ddl(
                     && other(r)
                 {
                     references(r)?;
+                }
+            }
+        }
+        // (One in place of another is its owner's, checked where it is made.)
+        Statement::CreateView(v) => {
+            if crate::views::get(txn, &v.name)?.is_some() {
+                c.require_owner(txn, Kind::Table, &v.name)?;
+            } else {
+                create(&v.name)?;
+            }
+        }
+        Statement::AlterView { name, change, .. } => {
+            if crate::views::get(txn, name)?.is_some() {
+                c.require_owner(txn, Kind::Table, name)?;
+                if let crate::ast::ViewChange::SetSchema(s) = change {
+                    create(&schemas::qualified(s, ""))?;
+                }
+            }
+        }
+        Statement::CommentView { name, .. } => {
+            if crate::views::get(txn, name)?.is_some() {
+                c.require_owner(txn, Kind::Table, name)?;
+            }
+        }
+        Statement::DropView { names, .. } => {
+            for name in names {
+                if crate::views::get(txn, name)?.is_some() {
+                    c.require_owner(txn, Kind::Table, name)?;
                 }
             }
         }

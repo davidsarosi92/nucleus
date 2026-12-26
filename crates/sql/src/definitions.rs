@@ -49,6 +49,53 @@ pub struct Definition {
     pub sql: String,
 }
 
+/// A relation that is a query.
+enum Reading {
+    View(crate::views::View),
+    Materialized(Table),
+}
+
+impl Reading {
+    fn name(&self) -> &str {
+        match self {
+            Reading::View(v) => &v.name,
+            Reading::Materialized(t) => &t.name,
+        }
+    }
+
+    fn reads(&self, name: &str) -> bool {
+        match self {
+            Reading::View(v) => v.bases.iter().any(|b| b.now == name),
+            Reading::Materialized(t) => t
+                .materialized
+                .as_ref()
+                .is_some_and(|m| crate::alter::names_table(&m.query, name)),
+        }
+    }
+}
+
+/// The materialized views (in the order made) and the views, each after
+/// what it reads of them.
+fn in_order<'a>(
+    txn: &dyn KvTxn,
+    kept: impl IntoIterator<Item = &'a Table>,
+) -> Result<Vec<Reading>> {
+    let mut left: Vec<Reading> = kept
+        .into_iter()
+        .cloned()
+        .map(Reading::Materialized)
+        .chain(crate::views::all(txn)?.into_iter().map(Reading::View))
+        .collect();
+    let mut out = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let next = (0..left.len())
+            .find(|&i| (0..left.len()).all(|j| i == j || !left[i].reads(left[j].name())))
+            .unwrap_or(0);
+        out.push(left.remove(next));
+    }
+    Ok(out)
+}
+
 /// `name` as an identifier: bare when it reads back as itself (lower
 /// case, not a reserved word), else in double quotes.
 ///
@@ -650,10 +697,53 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
             ),
         );
     }
-    // Materialized views, after the tables they read (in the order made:
-    // one may read another); computed as they are made.
-    for t in by_shape(Shape::Materialized) {
-        let Some(m) = &t.materialized else { continue };
+    // Views and materialized views, after the tables they read, each
+    // after those of them it reads.
+    for v in in_order(txn, by_shape(Shape::Materialized))? {
+        let (t, m) = match &v {
+            Reading::View(v) => {
+                let mut options = Vec::new();
+                for (on, name) in [
+                    (v.invoker, "security_invoker"),
+                    (v.barrier, "security_barrier"),
+                ] {
+                    if on {
+                        options.push((name.to_string(), "true".to_string()));
+                    }
+                }
+                let columns: Vec<String> = v.columns.iter().map(|(c, _)| ident(c)).collect();
+                def(
+                    "view",
+                    &v.name,
+                    Some(&v.name),
+                    format!(
+                        "CREATE VIEW {} ({}){} AS {}{}",
+                        ident(&v.name),
+                        columns.join(", "),
+                        with(&options),
+                        crate::views::definition(txn, v)?,
+                        match v.check {
+                            None => "",
+                            Some(crate::views::Check::Local) => " WITH LOCAL CHECK OPTION",
+                            Some(crate::views::Check::Cascaded) => " WITH CASCADED CHECK OPTION",
+                        }
+                    ),
+                );
+                if let Some(c) = &v.comment {
+                    def(
+                        "comment",
+                        &v.name,
+                        Some(&v.name),
+                        format!("COMMENT ON VIEW {} IS {}", ident(&v.name), literal(c)),
+                    );
+                }
+                continue;
+            }
+            Reading::Materialized(t) => match &t.materialized {
+                Some(m) => (t, m),
+                None => continue,
+            },
+        };
         let mut options = Vec::new();
         if let Some(c) = &m.continuous {
             options.push(("continuous".to_string(), "true".to_string()));

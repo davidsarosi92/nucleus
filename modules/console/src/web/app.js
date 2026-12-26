@@ -183,8 +183,10 @@
 
   async function loadTables() {
     const r = await backend.query(
-      "SELECT name, analyzed_rows, schema_name FROM nc_catalog.tables ORDER BY schema_name <> 'public', schema_name, name;" +
-      "SELECT table_name, name, type, in_primary_key, schema_name FROM nc_catalog.columns ORDER BY schema_name, table_name, position", 10000);
+      "SELECT name, analyzed_rows, schema_name FROM (SELECT name, analyzed_rows, schema_name FROM nc_catalog.tables" +
+      " UNION ALL SELECT name, NULL, schema_name FROM nc_catalog.views) t ORDER BY schema_name <> 'public', schema_name, name;" +
+      "SELECT table_name, name, type, in_primary_key, schema_name, position FROM nc_catalog.columns" +
+      " UNION ALL SELECT view_name, name, type, false, schema_name, position FROM nc_catalog.view_columns ORDER BY 5, 1, 6", 10000);
     if (!r.ok || r.results.length < 2) {
       known = [];
       tables.replaceChildren(h("div", { class: "empty" }, r.error ? r.error.message : "No tables."));

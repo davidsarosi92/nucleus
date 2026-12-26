@@ -502,8 +502,11 @@ public sealed partial class NucleusConnection : DbConnection
             "TABLES" => ("Tables", "SELECT name AS table_name, comment FROM nc_catalog.tables", "name"),
             "COLUMNS" => ("Columns", "SELECT table_name, name AS column_name, position AS ordinal_position, type AS data_type, nullable AS is_nullable, "
                 + "default_expr AS column_default, comment FROM nc_catalog.columns", "table_name"),
+            "VIEWS" => ("Views", "SELECT name AS table_name, definition, comment FROM nc_catalog.views", "name"),
+            "VIEWCOLUMNS" => ("ViewColumns", "SELECT view_name AS table_name, name AS column_name, position AS ordinal_position, type AS data_type "
+                + "FROM nc_catalog.view_columns", "view_name"),
             "INDEXES" => ("Indexes", "SELECT table_name, name AS index_name, columns, is_unique, is_primary FROM nc_catalog.indexes", "table_name"),
-            _ => throw new ArgumentException($"no schema collection \"{collection}\": MetaDataCollections, Tables, Columns, Indexes"),
+            _ => throw new ArgumentException($"no schema collection \"{collection}\": MetaDataCollections, Tables, Columns, Views, ViewColumns, Indexes"),
         };
         var table = new DataTable(name) { Locale = System.Globalization.CultureInfo.InvariantCulture };
         if (sql.Length == 0)
@@ -511,10 +514,16 @@ public sealed partial class NucleusConnection : DbConnection
             table.Columns.Add("CollectionName", typeof(string));
             table.Columns.Add("NumberOfRestrictions", typeof(int));
             table.Columns.Add("NumberOfIdentifierParts", typeof(int));
-            foreach (string c in (string[])["MetaDataCollections", "Tables", "Columns", "Indexes"]) table.Rows.Add(c, c[0] == 'M' ? 0 : 1, 1);
+            foreach (string c in (string[])["MetaDataCollections", "Tables", "Columns", "Views", "ViewColumns", "Indexes"]) table.Rows.Add(c, c[0] == 'M' ? 0 : 1, 1);
             return table;
         }
-        string order = name == "Columns" ? " ORDER BY table_name, position" : name == "Tables" ? " ORDER BY name" : " ORDER BY table_name, name";
+        string order = name switch
+        {
+            "Columns" => " ORDER BY table_name, position",
+            "ViewColumns" => " ORDER BY view_name, position",
+            "Tables" or "Views" => " ORDER BY name",
+            _ => " ORDER BY table_name, name",
+        };
         var r = await Run(of is null ? Request.Of(sql + order) : Request.Of($"{sql} WHERE {column} = $1{order}", of), async, ct).ConfigureAwait(false);
         foreach (var c in r.Columns) table.Columns.Add(c.Name, c.ClrType);
         foreach (var row in r.Rows) table.Rows.Add(Array.ConvertAll(row, v => v ?? DBNull.Value));

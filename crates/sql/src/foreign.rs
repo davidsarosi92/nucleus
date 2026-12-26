@@ -1275,7 +1275,7 @@ pub fn merged(layers: &[&[(String, String)]]) -> Options {
 }
 
 fn object_exists(txn: &dyn KvTxn, name: &str) -> Result<bool> {
-    Ok(crate::catalog::get_table(txn, name)?.is_some() || table(txn, name)?.is_some())
+    crate::schemas::is_relation(txn, name)
 }
 
 /// `CREATE SERVER [IF NOT EXISTS] name FOREIGN DATA WRAPPER w OPTIONS (…)`.

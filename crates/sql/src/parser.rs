@@ -263,11 +263,82 @@ struct Parser<'a> {
     /// The tokens naming something without a schema ([`mentions`]), while
     /// they are asked for.
     noted: Option<Vec<(usize, Names)>>,
+    /// The relations read ([`relations_read`]), while they are asked for.
+    read: Option<ReadSpans>,
     /// The `WITH` queries in scope: their names are no tables'.
     with: Vec<String>,
     /// An expression kept with its table: `schema.table.column` means the
     /// table's own column, whatever schema the table is in by now.
     stored: bool,
+}
+
+/// A relation a query's `FROM` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadRelation {
+    /// The name's place in the text, its schema's too, `[start, end)`.
+    pub start: usize,
+    /// See `start`.
+    pub end: usize,
+    /// The name, as the engine has it.
+    pub name: String,
+    /// Whether an alias follows.
+    pub aliased: bool,
+}
+
+/// Tokens while parsing: each relation's first, the one past its last,
+/// its name and whether it has an alias; and the first of each
+/// `schema.table.column`.
+#[derive(Default)]
+struct ReadSpans {
+    relations: Vec<(usize, usize, String, bool)>,
+    qualified: Vec<usize>,
+}
+
+/// A view's query, and how high it is of [`MAX_NESTING`].
+pub fn parse_view(sql: &str) -> Result<(Query, usize)> {
+    let mut p = Parser::new(sql)?;
+    let q = p.query()?;
+    if !p.at_end() {
+        return Err(p.error("expected the end of the query"));
+    }
+    Ok((q, p.inner.max(p.links)))
+}
+
+/// What a query's text reads: the relations its `FROM`s name, and where
+/// a column (or `*`) is named with its table's schema, `schema.` — all in
+/// order.
+pub fn relations_read(sql: &str) -> Result<(Vec<ReadRelation>, Vec<std::ops::Range<usize>>)> {
+    let mut p = Parser::new(sql)?;
+    p.read = Some(ReadSpans::default());
+    p.query()?;
+    if !p.at_end() {
+        return Err(p.error("expected the end of the query"));
+    }
+    let read = p.read.take().unwrap_or_default();
+    let ends: Vec<usize> = crate::lexer::tokenize_spans(sql)?
+        .into_iter()
+        .map(|(_, r)| r.end)
+        .collect();
+    // (A form tried twice is there twice: the last reading holds.)
+    let mut relations = std::collections::BTreeMap::new();
+    for (from, to, name, aliased) in read.relations {
+        relations.insert(from, (to, name, aliased));
+    }
+    let relations = relations
+        .into_iter()
+        .map(|(from, (to, name, aliased))| ReadRelation {
+            start: p.toks[from].1,
+            end: ends[to - 1],
+            name,
+            aliased,
+        })
+        .collect();
+    let qualified: std::collections::BTreeSet<usize> = read.qualified.into_iter().collect();
+    let qualified = qualified
+        .into_iter()
+        .map(|at| p.toks[at].1..p.toks[at + 2].1)
+        .collect();
+    Ok((relations, qualified))
 }
 
 /// What a frame saves of the one around it.
@@ -356,6 +427,7 @@ impl<'a> Parser<'a> {
             noted: None,
             with: Vec::new(),
             stored: false,
+            read: None,
         })
     }
 
@@ -867,6 +939,115 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// `CREATE [OR REPLACE] [RECURSIVE] VIEW …` after those words.
+    fn create_view(&mut self, or_replace: bool, recursive: bool) -> Result<Statement> {
+        use crate::definitions::ident;
+        let name = self.new_relation()?;
+        let columns = if recursive || self.peek_op("(") {
+            self.ident_list()?
+        } else {
+            Vec::new()
+        };
+        let options = self.table_options()?;
+        self.expect_kw("as")?;
+        // A recursive one's name is, inside, its own rows'.
+        let own = crate::schemas::plain(&name).to_string();
+        if recursive {
+            self.with.push(own.clone());
+        }
+        let parsed = self.text_of(|p| p.query());
+        if recursive {
+            self.with.pop();
+        }
+        let (mut query, mut text) = parsed?;
+        if self.into.take().is_some() {
+            return Err(Error::syntax("views must not contain SELECT INTO"));
+        }
+        let check = if self.eat_kw("with") {
+            let check = if self.eat_kw("local") {
+                crate::views::Check::Local
+            } else {
+                self.eat_kw("cascaded");
+                crate::views::Check::Cascaded
+            };
+            self.expect_kw("check")?;
+            self.expect_kw("option")?;
+            if recursive {
+                return Err(Error::feature(
+                    "WITH CHECK OPTION not supported on recursive views",
+                ));
+            }
+            Some(check)
+        } else {
+            None
+        };
+        if recursive {
+            let cols = columns
+                .iter()
+                .map(|c| ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let own = ident(&own);
+            text = format!("WITH RECURSIVE {own} ({cols}) AS ({text}) SELECT {cols} FROM {own}");
+            query = match parse_one(&text)? {
+                Statement::Query(q) => q,
+                _ => return Err(Error::internal("a recursive view's query")),
+            };
+        }
+        Ok(Statement::CreateView(Box::new(crate::ast::CreateView {
+            name,
+            or_replace,
+            columns,
+            options,
+            query: Box::new(query),
+            text,
+            check,
+        })))
+    }
+
+    /// `ALTER VIEW …` after those words.
+    fn alter_view(&mut self) -> Result<Statement> {
+        use crate::ast::ViewChange;
+        let if_exists = self.eat_kws(&["if", "exists"]);
+        let name = self.relation()?;
+        let change = if self.eat_kws(&["rename", "to"]) {
+            ViewChange::Rename(beside(&name, &self.ident()?))
+        } else if self.eat_kw("rename") {
+            self.eat_kw("column");
+            let from = self.ident()?;
+            self.expect_kw("to")?;
+            let to = self.ident()?;
+            ViewChange::RenameColumn { from, to }
+        } else if self.eat_kws(&["set", "schema"]) {
+            ViewChange::SetSchema(self.ident()?)
+        } else if self.eat_kws(&["owner", "to"]) {
+            ViewChange::Owner(
+                if ["current_user", "current_role", "session_user"]
+                    .iter()
+                    .any(|w| self.eat_kw(w))
+                {
+                    None
+                } else {
+                    Some(self.ident()?)
+                },
+            )
+        } else if self.eat_kw("set") {
+            ViewChange::Set(self.option_list()?)
+        } else if self.eat_kw("reset") {
+            ViewChange::Reset(self.ident_list()?)
+        } else {
+            return Err(Error::feature(
+                "ALTER VIEW supports RENAME TO, RENAME COLUMN, SET SCHEMA, OWNER TO, SET (…) and RESET (…)",
+            )
+            .with_hint("CREATE OR REPLACE VIEW changes its query."));
+        };
+        Ok(Statement::AlterView {
+            name,
+            if_exists,
+            change,
+        })
+    }
+
     /// `CREATE ACCESS RULE name …` after its first three words.
     fn create_access_rule(&mut self) -> Result<Statement> {
         use crate::rules::{Action, Place, Rule};
@@ -959,6 +1140,13 @@ impl<'a> Parser<'a> {
                 Ok(q)
             }
             _ => Err(self.error("expected a name")),
+        }
+    }
+
+    /// Notes a `schema.table.column` that begins at token `at`.
+    fn read_qualified(&mut self, at: usize) {
+        if let Some(r) = &mut self.read {
+            r.qualified.push(at);
         }
     }
 
@@ -1607,13 +1795,23 @@ impl<'a> Parser<'a> {
             "comment" => {
                 self.pos += 1;
                 self.expect_kw("on")?;
+                if self.eat_kw("view") {
+                    let name = self.relation()?;
+                    self.expect_kw("is")?;
+                    let text = if self.eat_kw("null") {
+                        None
+                    } else {
+                        Some(self.string()?)
+                    };
+                    return Ok(Statement::CommentView { name, text });
+                }
                 let (table, column) = if self.eat_kw("table") {
                     (self.relation()?, None)
                 } else if self.eat_kw("column") {
                     let (table, column) = self.relation_column()?;
                     (table, Some(column))
                 } else {
-                    return Err(Error::feature("COMMENT ON supports TABLE and COLUMN"));
+                    return Err(Error::feature("COMMENT ON supports TABLE, VIEW and COLUMN"));
                 };
                 self.expect_kw("is")?;
                 let text = if self.eat_kw("null") {
@@ -2059,6 +2257,24 @@ impl<'a> Parser<'a> {
                 None
             };
             return Ok(Statement::CreateBranch { name, from, as_of });
+        }
+        for replace in [false, true] {
+            let words: &[&str] = if replace { &["or", "replace"] } else { &[] };
+            let save = self.pos;
+            if !self.eat_kws(words) && replace {
+                continue;
+            }
+            let temp = self.eat_kw("temp") || self.eat_kw("temporary");
+            let recursive = self.eat_kw("recursive");
+            if self.eat_kw("view") {
+                if temp {
+                    return Err(Error::feature(
+                        "CREATE TEMPORARY VIEW: nucleus has no temporary relations; a WITH query serves one statement",
+                    ));
+                }
+                return self.create_view(replace, recursive);
+            }
+            self.pos = save;
         }
         if self.eat_kws(&["materialized", "view"]) {
             let if_not_exists = self.eat_kws(&["if", "not", "exists"]);
@@ -2721,6 +2937,8 @@ impl<'a> Parser<'a> {
                     "true".to_string()
                 } else if self.eat_kw("false") {
                     "false".to_string()
+                } else if self.eat_kw("on") {
+                    "on".to_string()
                 } else {
                     match self.peek() {
                         Some(Token::Str(_)) => self.string()?,
@@ -3327,6 +3545,22 @@ impl<'a> Parser<'a> {
             }
             return Ok(Statement::DropForeignTable { names, if_exists });
         }
+        if self.eat_kw("view") {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let mut names = vec![self.relation()?];
+            while self.eat_op(",") {
+                names.push(self.relation()?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropView {
+                names,
+                if_exists,
+                cascade,
+            });
+        }
         if self.eat_kws(&["materialized", "view"]) {
             let if_exists = self.eat_kws(&["if", "exists"]);
             let mut names = vec![self.relation()?];
@@ -3796,6 +4030,9 @@ impl<'a> Parser<'a> {
 
     fn alter(&mut self) -> Result<Statement> {
         self.expect_kw("alter")?;
+        if self.eat_kw("view") {
+            return self.alter_view();
+        }
         if self.eat_kw("schema") {
             let name = self.ident()?;
             if self.eat_kws(&["rename", "to"]) {
@@ -5689,6 +5926,7 @@ impl<'a> Parser<'a> {
                 && matches!(self.peek_at(4), Some(Token::Op("*")))
             {
                 // schema.table.*, the table as `schema.table.column` names it.
+                self.read_qualified(self.pos);
                 let schema = self.ident()?;
                 self.pos += 1;
                 let t = self.ident()?;
@@ -5897,9 +6135,11 @@ impl<'a> Parser<'a> {
                 named,
             });
         }
-        if schema.is_none() && !self.with.contains(&name) {
+        let is_with = schema.is_none() && self.with.contains(&name);
+        if schema.is_none() && !is_with {
             self.note(at, Names::Relation);
         }
+        let past = self.pos;
         // `t AS OF …` / `t FOR SYSTEM_TIME AS OF …` before an alias.
         let as_of = if self.peek_kw("as")
             && self.peek_at(1).is_some_and(|t| t.is("of"))
@@ -5920,6 +6160,10 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        if !is_with && let Some(r) = &mut self.read {
+            let name = crate::schemas::with_schema(schema.as_deref(), &name);
+            r.relations.push((at, past, name, alias.is_some()));
+        }
         let sample = if self.eat_kw("tablesample") {
             let method = self.ident()?.to_lowercase();
             self.expect_op("(")?;
@@ -7030,6 +7274,7 @@ impl<'a> Parser<'a> {
             }
             // schema.table.column
             if self.eat_op(".") {
+                self.read_qualified(self.pos - 4);
                 let column = self.ident()?;
                 return Ok(Expr::Column {
                     table: Some(self.table_of(&first, name)),

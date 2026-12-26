@@ -4,6 +4,7 @@
 
 - Serves the tables of `public`: a table in another schema (§M30 A3) has
   no path.
+- Views of `public` (§M30 A9) are served.
 
 ## 0.1.3 — 2026-12-21 (preview)
 

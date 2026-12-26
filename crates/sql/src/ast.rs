@@ -277,6 +277,33 @@ pub enum Statement {
         /// The view.
         name: String,
     },
+    /// `CREATE [OR REPLACE] [RECURSIVE] VIEW` ([`crate::views`]).
+    CreateView(Box<CreateView>),
+    /// `ALTER VIEW [IF EXISTS] name change`.
+    AlterView {
+        /// The view.
+        name: String,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// What changes.
+        change: ViewChange,
+    },
+    /// `DROP VIEW [IF EXISTS] name, … [CASCADE | RESTRICT]`.
+    DropView {
+        /// The views.
+        names: Vec<String>,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// `CASCADE`.
+        cascade: bool,
+    },
+    /// `COMMENT ON VIEW name IS 'text' | NULL`.
+    CommentView {
+        /// The view.
+        name: String,
+        /// The comment.
+        text: Option<String>,
+    },
     /// `DROP MATERIALIZED VIEW [IF EXISTS] name, … [CASCADE | RESTRICT]`.
     DropMaterializedView {
         /// The views.
@@ -2639,6 +2666,47 @@ pub struct Remember {
 }
 
 /// A change [`Statement::AlterTable`] makes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewChange {
+    /// `RENAME TO name`.
+    Rename(String),
+    /// `SET SCHEMA s`.
+    SetSchema(String),
+    /// `OWNER TO role` (`CURRENT_USER`: `None`).
+    Owner(Option<String>),
+    /// `RENAME [COLUMN] a TO b`.
+    RenameColumn {
+        /// The column.
+        from: String,
+        /// Its new name.
+        to: String,
+    },
+    /// `SET (option [= value], …)`.
+    Set(Vec<(String, String)>),
+    /// `RESET (option, …)`.
+    Reset(Vec<String>),
+}
+
+/// What `CREATE VIEW` makes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateView {
+    /// Its name.
+    pub name: String,
+    /// `OR REPLACE`.
+    pub or_replace: bool,
+    /// Its columns' names, where given.
+    pub columns: Vec<String>,
+    /// `WITH (security_invoker, security_barrier, check_option = …)`.
+    pub options: Vec<(String, String)>,
+    /// Its query.
+    pub query: Box<Query>,
+    /// The query's text.
+    pub text: String,
+    /// `WITH [LOCAL | CASCADED] CHECK OPTION`.
+    pub check: Option<crate::views::Check>,
+}
+
+/// What an `ALTER TABLE` changes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableChange {
     /// `RENAME TO name`.

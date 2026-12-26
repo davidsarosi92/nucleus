@@ -125,6 +125,7 @@ fn another_nucleus() {
         "CREATE SCHEMA archive",
         "CREATE TABLE archive.orders (id bigint PRIMARY KEY, note text)",
         "INSERT INTO archive.orders VALUES (-1, 'old')",
+        "CREATE VIEW archive.notes AS SELECT note, id FROM archive.orders",
     ] {
         c.execute(sql, &[]).unwrap();
     }
@@ -170,6 +171,11 @@ fn another_nucleus() {
     assert_eq!(
         rows(&mut s, "SELECT * FROM remote.orders"),
         vec![vec!["-1", "old"]]
+    );
+    // Its views are imported too.
+    assert_eq!(
+        rows(&mut s, "SELECT * FROM remote.notes"),
+        vec![vec!["old", "-1"]]
     );
     let e = fails(
         &mut s,

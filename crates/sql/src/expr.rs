@@ -960,7 +960,7 @@ const MEMO_ROWS: usize = 1024;
 /// The values (level above `plan`, column) a subquery's plan reads of the
 /// rows around it — 1 the row it runs for — or `None` if its result may
 /// differ for the same ones.
-fn outer_reads(plan: &Plan) -> Option<Vec<(usize, usize)>> {
+pub(crate) fn outer_reads(plan: &Plan) -> Option<Vec<(usize, usize)>> {
     fn walk(plan: &Plan, nesting: usize, out: &mut Vec<(usize, usize)>, ok: &mut bool) {
         if matches!(plan, Plan::Function { .. }) {
             *ok = false;

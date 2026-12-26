@@ -125,6 +125,12 @@ pub mod schemas {
     };
 }
 
+/// The views as modules see them, read-only ([`crate::views`]).
+pub mod views {
+    pub use crate::binder::view_write::updatable;
+    pub use crate::views::{Check, View, all, definition};
+}
+
 /// The sequences as modules see them, read-only ([`crate::sequences`]):
 /// their definitions and the values last handed out.
 pub mod sequences {

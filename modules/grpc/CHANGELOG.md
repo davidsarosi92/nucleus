@@ -4,6 +4,8 @@
 
 - The table services are those of the tables in `public`; `Query` and
   `Subscribe` reach every schema, by the user's `search_path` (§M30 A3).
+- Views of `public` (§M30 A9) have table services; `SCHEMA_SQL` lists
+  them, `OLD_SCHEMA_SQL` is for a server from before 0.5.0.
 
 ## 0.1.3 — 2026-12-21 (preview)
 

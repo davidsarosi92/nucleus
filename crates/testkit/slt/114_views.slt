@@ -1,0 +1,490 @@
+# Views (PLAN.md §M30 A9): made, replaced, read, renamed, dropped, and what
+# depends on them.
+
+statement ok
+CREATE TABLE vt (id int PRIMARY KEY, a text, n int)
+
+statement ok
+INSERT INTO vt VALUES (1, 'x', 10), (2, 'y', 20), (3, 'z', 30), (4, NULL, NULL)
+
+statement ok
+CREATE VIEW vv AS SELECT * FROM vt WHERE n > 10
+
+query ITI
+SELECT * FROM vv ORDER BY id
+----
+2 y 20
+3 z 30
+
+# Its columns named; an aggregate; a view over a view.
+statement ok
+CREATE VIEW vsum (k, total) AS SELECT vv.a, sum(vv.n) FROM vv GROUP BY vv.a
+
+query TI
+SELECT * FROM vsum ORDER BY k
+----
+y 20
+z 30
+
+query TI
+SELECT q.k, vv.id FROM vsum AS q JOIN vv ON vv.a = q.k WHERE q.total > 20
+----
+z 3
+
+# A column added later is not the view's.
+statement ok
+ALTER TABLE vt ADD COLUMN later int DEFAULT 7
+
+query ITI
+SELECT * FROM vv ORDER BY id
+----
+2 y 20
+3 z 30
+
+# What it reads renamed: it follows, its own names stay.
+statement ok
+ALTER TABLE vt RENAME COLUMN a TO label
+
+statement ok
+ALTER TABLE vt RENAME TO vbase
+
+query ITI
+SELECT id, a, n FROM vv ORDER BY id
+----
+2 y 20
+3 z 30
+
+query TI
+SELECT * FROM vsum ORDER BY k
+----
+y 20
+z 30
+
+# What it uses stays: without CASCADE nothing under it goes or changes.
+statement error 2BP01
+DROP TABLE vbase
+
+statement error 2BP01
+ALTER TABLE vbase DROP COLUMN label
+
+statement error 0A000
+ALTER TABLE vbase ALTER COLUMN n TYPE bigint
+
+statement error 2BP01
+DROP VIEW vv
+
+statement ok
+CREATE OR REPLACE VIEW vv AS SELECT id, label AS a, n, id * 2 AS twice FROM vbase WHERE n > 20
+
+query ITII
+SELECT * FROM vv
+----
+3 z 30 6
+
+query TI
+SELECT * FROM vsum
+----
+z 30
+
+# In place of a view: its columns stay, others may follow.
+statement error 42P16
+CREATE OR REPLACE VIEW vv AS SELECT id FROM vbase
+
+statement error 42P16
+CREATE OR REPLACE VIEW vv AS SELECT id AS other, label AS a, n, id * 2 AS twice FROM vbase
+
+statement error 42P16
+CREATE OR REPLACE VIEW vv AS SELECT id::text AS id, label AS a, n, id * 2 AS twice FROM vbase
+
+# Names are the relations': one each.
+statement error 42P07
+CREATE VIEW vv AS SELECT 1 AS x
+
+statement error 42P07
+CREATE VIEW vbase AS SELECT 1 AS x
+
+statement error 42P07
+CREATE TABLE vv (x int)
+
+statement error 42809
+CREATE OR REPLACE VIEW vbase AS SELECT 1 AS x
+
+statement error 42809
+DROP TABLE vv
+
+statement error 42809
+DROP VIEW vbase
+
+statement error 42P01
+DROP VIEW nosuchview
+
+statement ok
+DROP VIEW IF EXISTS nosuchview
+
+statement error 42701
+CREATE VIEW vdup AS SELECT id, id FROM vbase
+
+statement error 42601
+CREATE VIEW vmany (p, q) AS SELECT 1
+
+statement error 42P01
+CREATE VIEW vgone AS SELECT * FROM nosuchtable
+
+statement error 42703
+CREATE VIEW vgone AS SELECT nosuchcolumn FROM vbase
+
+# A recursive one.
+statement ok
+CREATE RECURSIVE VIEW vnums (n) AS VALUES (1) UNION ALL SELECT n + 1 FROM vnums WHERE n < 4
+
+query I
+SELECT * FROM vnums ORDER BY n
+----
+1
+2
+3
+4
+
+# Itself, through another, it cannot read.
+statement ok
+CREATE VIEW vone AS SELECT 1 AS x
+
+statement ok
+CREATE VIEW vtwo AS SELECT x FROM vone
+
+# nucleus-only: PostgreSQL makes it, and fails as it is read.
+statement error 42P17
+CREATE OR REPLACE VIEW vone AS SELECT x FROM vtwo
+
+# Renamed, and its column.
+statement ok
+ALTER VIEW vone RENAME TO vuno
+
+statement ok
+ALTER VIEW vuno RENAME COLUMN x TO y
+
+query I
+SELECT x FROM vtwo
+----
+1
+
+query I
+SELECT y FROM vuno
+----
+1
+
+statement error 42703
+SELECT x FROM vuno
+
+statement ok
+ALTER VIEW IF EXISTS nosuchview RENAME TO other
+
+statement error 22023
+ALTER VIEW vuno SET (nosuchoption = 1)
+
+statement ok
+ALTER VIEW vuno SET (security_barrier = true, security_invoker = on)
+
+statement ok
+ALTER VIEW vuno RESET (security_barrier, security_invoker)
+
+statement ok
+COMMENT ON VIEW vuno IS 'one'
+
+# Moved to another schema.
+statement ok
+CREATE SCHEMA vapp
+
+statement ok
+ALTER VIEW vuno SET SCHEMA vapp
+
+query I
+SELECT x FROM vtwo
+----
+1
+
+query I
+SELECT vapp.vuno.y FROM vapp.vuno
+----
+1
+
+statement error 2BP01
+DROP SCHEMA vapp
+
+statement ok
+DROP SCHEMA vapp CASCADE
+
+statement error 42P01
+SELECT * FROM vtwo
+
+# Rows held through a view.
+query I
+SELECT id FROM vv FOR UPDATE
+----
+3
+
+# Queries of every kind beneath: a subquery, WITH, a set operation, a
+# window, outer names.
+statement ok
+CREATE VIEW vmix AS WITH w AS (SELECT id, n FROM vbase WHERE n IS NOT NULL) SELECT w.id, rank() OVER (ORDER BY w.n DESC) AS r, (SELECT max(b.n) FROM vbase b WHERE b.id <= w.id) AS top FROM w UNION ALL SELECT 0, 0, 0
+
+query III
+SELECT * FROM vmix ORDER BY id
+----
+0 0 0
+1 3 10
+2 2 20
+3 1 30
+
+query I
+SELECT count(*) FROM vbase t WHERE EXISTS (SELECT 1 FROM vv WHERE vv.id = t.id)
+----
+1
+
+# In a transaction, and undone with it.
+# nucleus-only: the comparison runs each record in a session of its own.
+statement ok
+BEGIN
+
+# nucleus-only: as above.
+statement ok
+CREATE VIEW vtx AS SELECT 1 AS one
+
+# nucleus-only: as above.
+query I
+SELECT one FROM vtx
+----
+1
+
+# nucleus-only: as above.
+statement ok
+ROLLBACK
+
+# nucleus-only: as above.
+statement error 42P01
+SELECT one FROM vtx
+
+statement ok
+DROP TABLE vbase CASCADE
+
+statement error 42P01
+SELECT * FROM vv
+
+statement error 42P01
+SELECT * FROM vsum
+
+statement ok
+DROP VIEW vnums
+
+# Written through: a view of one table with plain columns.
+statement ok
+CREATE TABLE vw (id int PRIMARY KEY, a text DEFAULT 'none', n int CHECK (n < 1000), g int GENERATED ALWAYS AS (n * 2) STORED)
+
+statement ok
+CREATE VIEW vw1 (k, label, num, twice) AS SELECT id, a, n, n * 2 FROM vw WHERE n > 0
+
+statement ok
+INSERT INTO vw1 (k, num) VALUES (1, 10), (2, 20)
+
+query ITII
+INSERT INTO vw1 (num, k, label) VALUES (30, 3, 'three') RETURNING *
+----
+3 three 30 60
+
+query IT
+INSERT INTO vw1 AS x (k, num) SELECT id + 10, n FROM vw WHERE id < 3 RETURNING x.k, upper(x.label)
+----
+11 NONE
+12 NONE
+
+# A computed column is read, not written.
+statement error 0A000
+INSERT INTO vw1 (k, twice) VALUES (9, 9)
+
+statement error 0A000
+UPDATE vw1 SET twice = 1
+
+statement error 42703
+INSERT INTO vw1 (id) VALUES (9)
+
+statement error 42703
+UPDATE vw1 SET a = 'x'
+
+statement error 42703
+DELETE FROM vw1 WHERE n = 1
+
+query III
+UPDATE vw1 SET num = num + twice WHERE twice >= 60 RETURNING k, num, twice
+----
+3 90 180
+
+# Rows the view does not show are not there.
+statement ok
+INSERT INTO vw (id, n) VALUES (20, -5)
+
+statement ok
+UPDATE vw1 SET label = 'seen'
+
+query IT
+SELECT id, a FROM vw ORDER BY id
+----
+1 seen
+2 seen
+3 seen
+11 seen
+12 seen
+20 none
+
+statement ok
+DELETE FROM vw1 WHERE k = 20
+
+query I
+SELECT count(*) FROM vw WHERE id = 20
+----
+1
+
+# Without a check option a row may leave the view, or never be in it.
+statement ok
+UPDATE vw1 SET num = -1 WHERE k = 12
+
+statement ok
+INSERT INTO vw1 (k, num) VALUES (21, -9)
+
+query I
+SELECT k FROM vw1 ORDER BY k
+----
+1
+2
+3
+11
+
+# The table's own checks.
+statement error 23514
+UPDATE vw1 SET num = 5000 WHERE k = 1
+
+statement error 23505
+INSERT INTO vw1 (k, num) VALUES (1, 1)
+
+# Subqueries that read the row written.
+query I
+DELETE FROM vw1 WHERE EXISTS (SELECT 1 FROM vw o WHERE o.id = vw1.k + 1 AND o.id = 2) RETURNING k
+----
+1
+
+query I
+UPDATE vw1 v SET label = (SELECT 'n' || o.n FROM vw o WHERE o.id = v.k) WHERE k IN (2, 3) RETURNING k
+----
+2
+3
+
+query IT
+SELECT id, a FROM vw WHERE id IN (2, 3) ORDER BY id
+----
+2 n20
+3 n90
+
+# Views over views, and the check options.
+statement ok
+CREATE VIEW vw2 AS SELECT k AS kk, label, num FROM vw1 WHERE num < 100
+
+statement ok
+CREATE VIEW vlocal AS SELECT kk, num FROM vw2 WHERE num <> 7 WITH LOCAL CHECK OPTION
+
+statement ok
+CREATE VIEW vcasc AS SELECT kk, num FROM vw2 WHERE num <> 7 WITH CASCADED CHECK OPTION
+
+statement ok
+INSERT INTO vw2 VALUES (30, 'two deep', 50)
+
+query IT
+UPDATE vw2 SET label = label || '!' WHERE kk = 30 RETURNING kk, label
+----
+30 two deep!
+
+statement error 44000
+INSERT INTO vlocal VALUES (31, 7)
+
+statement ok
+INSERT INTO vlocal VALUES (32, 500)
+
+statement error 44000
+INSERT INTO vcasc VALUES (33, 500)
+
+statement error 44000
+INSERT INTO vcasc VALUES (33, -1)
+
+statement error 44000
+UPDATE vcasc SET num = 7 WHERE kk = 30
+
+statement error 44000
+INSERT INTO vcasc VALUES (33, NULL)
+
+statement ok
+UPDATE vcasc SET num = 8 WHERE kk = 30
+
+# A view above one with a check keeps it.
+statement ok
+CREATE VIEW vabove AS SELECT kk, num FROM vlocal
+
+statement error 44000
+INSERT INTO vabove VALUES (34, 7)
+
+statement ok
+DELETE FROM vcasc WHERE kk = 30
+
+query I
+SELECT count(*) FROM vw WHERE id = 30
+----
+0
+
+# What nothing is written through.
+statement ok
+CREATE VIEW vagg AS SELECT a, count(*) AS c FROM vw GROUP BY a
+
+statement ok
+CREATE VIEW vjoin AS SELECT x.id FROM vw x JOIN vw y ON x.id = y.id
+
+statement ok
+CREATE VIEW vlim AS SELECT id FROM vw LIMIT 3
+
+statement error 55000
+DELETE FROM vagg
+
+statement error 55000
+UPDATE vjoin SET id = 1
+
+statement error 55000
+INSERT INTO vlim VALUES (99)
+
+statement error 0A000
+CREATE VIEW vbad AS SELECT DISTINCT a FROM vw WITH CHECK OPTION
+
+statement error 0A000
+ALTER VIEW vagg SET (check_option = local)
+
+# nucleus-only: PostgreSQL writes these through a view too.
+statement error 0A000
+INSERT INTO vw1 (k, num) VALUES (2, 1) ON CONFLICT DO NOTHING
+
+# nucleus-only: as above.
+statement error 0A000
+UPDATE vw1 SET num = o.n FROM vw o WHERE o.id = vw1.k
+
+# nucleus-only: as above.
+statement error 0A000
+DELETE FROM vw1 USING vw o WHERE o.id = vw1.k
+
+statement error 42809
+TRUNCATE vw1
+
+# nucleus-only: nucleus's catalog.
+query TTB
+SELECT name, check_option, updatable FROM nc_catalog.views WHERE name IN ('vw1', 'vlocal', 'vcasc', 'vagg') ORDER BY name
+----
+vagg NULL false
+vcasc cascaded true
+vlocal local true
+vw1 NULL true
+
+statement ok
+DROP TABLE vw CASCADE

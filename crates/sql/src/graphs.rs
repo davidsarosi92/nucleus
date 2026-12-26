@@ -350,6 +350,12 @@ pub fn create(txn: &mut dyn KvTxn, def: &CreateGraph) -> Result<()> {
             def.name
         )));
     }
+    if crate::views::get(&*txn, &def.name)?.is_some() {
+        return Err(Error::duplicate_table(format!(
+            "relation \"{}\" already exists",
+            def.name
+        )));
+    }
     crate::schemas::holds_new(&*txn, &def.name)?;
     let mut elements: Vec<Element> = Vec::new();
     for (d, edge) in def

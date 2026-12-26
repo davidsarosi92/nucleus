@@ -445,7 +445,20 @@ fn returning(
         };
         (Expr::Column(c), column)
     };
+    // (`*` reads every column: each needs its SELECT.)
     for item in items {
+        match item {
+            SelectItem::Wildcard => all
+                .iter()
+                .filter(|&&c| !scope.cols[c].hidden)
+                .try_for_each(|&c| binder.read_column(&scope.cols[c]))?,
+            SelectItem::QualifiedWildcard(q) => scope
+                .cols
+                .iter()
+                .filter(|c| c.of_table(q))
+                .try_for_each(|c| binder.read_column(c))?,
+            SelectItem::Expr { .. } => {}
+        }
         match item {
             SelectItem::Wildcard => out.extend(
                 all.iter()
@@ -616,7 +629,7 @@ pub(crate) fn update(
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
         let sides = Sides::bind(&mut binder, t, alias, from)?;
-        let sets = dml::bind_sets(&mut binder, t, assignments, &sides.scope)?;
+        let sets = dml::bind_sets(&mut binder, t, assignments, &sides.scope, None)?;
         let (source, conds) = split(&mut binder, &sides, filter)?;
         let all: Vec<usize> = (0..sides.scope.cols.len()).collect();
         let ret = returning(&mut binder, items, &sides.scope, &all)?;
@@ -792,7 +805,7 @@ fn bind_merge(
                 for (name, _) in sets {
                     require(UPDATE, Some(name))?;
                 }
-                Act::Update(dml::bind_sets(binder, t, sets, scope)?)
+                Act::Update(dml::bind_sets(binder, t, sets, scope, None)?)
             }
             MergeAction::Insert {
                 columns,
@@ -1163,7 +1176,7 @@ pub(crate) fn describe(
         } => {
             let t = catalog::table(binder.txn(), table)?;
             let sides = Sides::bind(binder, &t, alias.as_deref(), from)?;
-            dml::bind_sets(binder, &t, assignments, &sides.scope)?;
+            dml::bind_sets(binder, &t, assignments, &sides.scope, None)?;
             split(binder, &sides, filter.as_ref())?;
             let all: Vec<usize> = (0..sides.scope.cols.len()).collect();
             returning(binder, items, &sides.scope, &all)?

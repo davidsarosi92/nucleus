@@ -6,6 +6,8 @@
 
 use nucleus_kv::KvTxn;
 
+pub(crate) mod view_write;
+
 use crate::ast::{self, BinaryOp, JoinKind, SelectItem, SetExpr, TableRef, UnaryOp};
 use crate::builtin;
 use crate::catalog::{self, Table};
@@ -176,6 +178,22 @@ pub struct Binder<'a> {
     lock_out: Vec<Locked>,
     /// Hidden key columns named so far.
     lock_names: usize,
+    /// The view whose query is being bound.
+    viewing: Option<Viewing>,
+    /// How high the views being expanded are ([`crate::views::MAX_HEIGHT`]).
+    within: usize,
+    /// How many times the statement read a view so far.
+    expanded: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Beneath a view: who calls the functions its query names.
+    callers: Option<std::rc::Rc<crate::privileges::Checker>>,
+}
+
+/// A view's query being bound: what it reads, by the names it was
+/// written with ([`crate::views`]).
+struct Viewing {
+    bases: std::cell::RefCell<Vec<crate::views::Base>>,
+    /// The view is being made: what it reads is noted, not looked up.
+    recording: bool,
 }
 
 /// The locking clauses of a query, while its `FROM` is bound.
@@ -615,7 +633,188 @@ impl<'a> Binder<'a> {
             operator_origin: Default::default(),
             expansions: Vec::new(),
             realtime: Vec::new(),
+            viewing: None,
+            within: 0,
+            expanded: Default::default(),
+            callers: None,
         }
+    }
+
+    /// Binds a view's query as it is made: its output, and what it reads.
+    pub fn view_made(mut self, q: &ast::Query) -> Result<(Bound, Vec<crate::views::Base>)> {
+        self.viewing = Some(Viewing {
+            bases: Default::default(),
+            recording: true,
+        });
+        let b = self.query(q)?;
+        if !self.params.is_empty() {
+            return Err(Error::undefined_parameter("there is no parameter $1")
+                .with_hint("A view's query takes no parameters."));
+        }
+        let bases = self.viewing.take().map(|v| v.bases.into_inner());
+        Ok((b, bases.unwrap_or_default()))
+    }
+
+    /// The relation a view's text names `written`: the name it has now
+    /// (`None`: no relation of the user's was meant).
+    fn meant(&self, written: &str) -> Option<String> {
+        match &self.viewing {
+            Some(v) if !v.recording => v
+                .bases
+                .borrow()
+                .iter()
+                .find(|b| b.written == written)
+                .map(|b| b.now.clone()),
+            _ => Some(written.to_string()),
+        }
+    }
+
+    /// The columns of a relation a view's query reads, as the view knows
+    /// them: noted while it is made (`all`: every one as used); later by
+    /// the names written, those it never saw out of its sight.
+    fn viewed(&self, written: &str, now: &str, scope: &mut Scope, all: bool) {
+        let Some(v) = &self.viewing else { return };
+        let mut bases = v.bases.borrow_mut();
+        if v.recording {
+            match bases.iter_mut().find(|b| b.written == written) {
+                Some(b) if all => b.cols.iter_mut().for_each(|c| c.used = true),
+                Some(_) => {}
+                None => bases.push(crate::views::Base {
+                    written: written.to_string(),
+                    now: now.to_string(),
+                    cols: scope
+                        .cols
+                        .iter()
+                        .map(|c| crate::views::BaseColumn {
+                            written: c.name.clone(),
+                            now: c.name.clone(),
+                            used: all,
+                        })
+                        .collect(),
+                }),
+            }
+            return;
+        }
+        let Some(b) = bases.iter().find(|b| b.written == written) else {
+            return;
+        };
+        for c in &mut scope.cols {
+            match b.cols.iter().find(|x| x.now == c.name) {
+                Some(x) => c.name = x.written.clone(),
+                None => {
+                    c.name = "\u{1}unseen".into();
+                    c.hidden = true;
+                }
+            }
+        }
+    }
+
+    /// A view read: its query bound in its place, beneath as the one it
+    /// reads as ([`crate::views::reader`]).
+    fn view_ref(
+        &mut self,
+        view: &crate::views::View,
+        written: &str,
+        qual: &str,
+        columns: &[String],
+    ) -> Result<Bound> {
+        use crate::privileges::{Checker, Kind, SELECT, UPDATE, denied};
+        // (Views that each read another twice are many soon.)
+        crate::budget::check_deadline()?;
+        crate::budget::check_cancelled()?;
+        self.expanded.set(self.expanded.get() + 1);
+        if self.expanded.get() > crate::views::MAX_EXPANDED {
+            return Err(Error::statement_too_complex(format!(
+                "the statement reads views more than {} times, those its views read counted",
+                crate::views::MAX_EXPANDED
+            )));
+        }
+        let (query, height) = crate::parser::parse_view(&view.query)?;
+        let height = self.within + height + crate::parser::QUERY_WEIGHT;
+        if height > crate::views::MAX_HEIGHT {
+            return Err(Error::statement_too_complex(format!(
+                "view \"{}\" is read through too many views, or its query nests too deeply",
+                view.name
+            )));
+        }
+        let lock = self.locks.as_mut().and_then(|l| {
+            let on = l.on(qual);
+            l.items += usize::from(on.is_some());
+            on
+        });
+        if let Some(c) = &self.checker {
+            for (asked, privilege) in [(true, SELECT), (lock.is_some(), UPDATE)] {
+                if asked && !c.has_any_column(self.txn, &view.name, privilege)? {
+                    return Err(denied(Kind::Table, &view.name, privilege, None));
+                }
+            }
+        }
+        let mut inner = Binder::new(self.txn, self.registry);
+        inner.viewing = Some(Viewing {
+            bases: std::cell::RefCell::new(view.bases.clone()),
+            recording: false,
+        });
+        inner.within = height;
+        inner.expanded = self.expanded.clone();
+        inner.lock_names = self.lock_names;
+        inner.lock_within = lock.map(|(strength, wait)| ast::Locking {
+            strength,
+            of: Vec::new(),
+            wait,
+        });
+        let mut b = if self.checker.is_some() {
+            inner.callers = Some(match &self.callers {
+                Some(c) => c.clone(),
+                None => std::rc::Rc::new(Checker::new()),
+            });
+            match crate::views::reader(self.txn, view)? {
+                Some(owner) => crate::access::with_who(&owner, || {
+                    inner.checker = Some(Checker::new());
+                    inner.query(&query)
+                })?,
+                None => {
+                    inner.checker = Some(Checker::new());
+                    inner.query(&query)?
+                }
+            }
+        } else {
+            inner.query(&query)?
+        };
+        self.lock_names = inner.lock_names;
+        if lock.is_some()
+            && let Some(l) = &mut self.locks
+        {
+            l.held.append(&mut inner.lock_out);
+        }
+        // What the view reads gives the columns it was made with.
+        let mut names = view.columns.iter();
+        for c in b.scope.cols.iter_mut() {
+            c.table = Some(qual.to_string());
+            if c.hidden {
+                c.origin = None;
+                continue;
+            }
+            let Some((name, ty)) = names.next() else {
+                return Err(changed(view));
+            };
+            if c.ty.unwrap_or(DataType::Text) != *ty {
+                return Err(changed(view));
+            }
+            c.name = name.clone();
+            c.origin = Some((view.name.clone(), name.clone()));
+        }
+        if names.next().is_some() {
+            return Err(changed(view));
+        }
+        self.viewed(written, &view.name, &mut b.scope, !columns.is_empty());
+        rename_columns(&mut b.scope, qual, columns)?;
+        if view.barrier {
+            b.plan = Plan::Secure {
+                input: Box::new(b.plan),
+                policy: Expr::Literal(Value::Bool(true)),
+            };
+        }
+        Ok(b)
     }
 
     /// Checks the current role's privileges on what the statement reads
@@ -638,8 +837,17 @@ impl<'a> Binder<'a> {
     }
 
     /// `SELECT` on a column of a table, if this binding checks.
-    fn read_column(&self, col: &ScopeCol) -> Result<()> {
+    pub(crate) fn read_column(&self, col: &ScopeCol) -> Result<()> {
         self.last_origin.replace(col.origin.clone());
+        if let (Some(v), Some((t, name))) = (&self.viewing, &col.origin)
+            && v.recording
+        {
+            for b in v.bases.borrow_mut().iter_mut().filter(|b| b.now == *t) {
+                for c in b.cols.iter_mut().filter(|c| c.now == *name) {
+                    c.used = true;
+                }
+            }
+        }
         if let (Some(c), Some((t, name))) = (&self.checker, &col.origin) {
             c.require(
                 self.txn,
@@ -654,7 +862,7 @@ impl<'a> Binder<'a> {
 
     /// `EXECUTE` on a function or aggregate, if this binding checks.
     fn execute(&self, name: &str) -> Result<()> {
-        if let Some(c) = &self.checker {
+        if let Some(c) = self.callers.as_deref().or(self.checker.as_ref()) {
             c.require(
                 self.txn,
                 crate::privileges::Kind::Function,
@@ -1688,6 +1896,10 @@ impl<'a> Binder<'a> {
         else {
             unreachable!("a table reference")
         };
+        if self.viewing.is_some() {
+            return Err(Error::feature("AS OF in a view's query")
+                .with_hint("Read the view itself AS OF a time."));
+        }
         if let Some(l) = &mut self.locks
             && l.on(alias.as_deref().unwrap_or(crate::schemas::plain(name)))
                 .is_some()
@@ -1714,7 +1926,8 @@ impl<'a> Binder<'a> {
         })?;
         if let Some(c) = &self.checker
             && let name = &crate::schemas::with_schema(schema.as_deref(), name)
-            && catalog::get_table(self.txn, name)?.is_some()
+            && (catalog::get_table(self.txn, name)?.is_some()
+                || crate::views::get(self.txn, name)?.is_some())
             && !c.has_any_column(self.txn, name, crate::privileges::SELECT)?
         {
             return Err(crate::privileges::denied(
@@ -1813,8 +2026,22 @@ impl<'a> Binder<'a> {
                 // Views of searched schemas (pg_catalog, with pg-compat)
                 // after the user's tables; others only by schema.
                 // A foreign table (PLAN.md §M24) where no table is.
-                let full = crate::schemas::with_schema(schema.as_deref(), name);
-                if catalog::get_table(self.txn, &full)?.is_none()
+                let written = crate::schemas::with_schema(schema.as_deref(), name);
+                // (In a view's query, by the name it has now.)
+                let meant = self.meant(&written);
+                let full = meant.clone().unwrap_or_else(|| written.clone());
+                let is_table = catalog::get_table(self.txn, &full)?.is_some();
+                if !is_table
+                    && meant.is_some()
+                    && let Some(view) = crate::views::get(self.txn, &full)?
+                {
+                    if sample.is_some() {
+                        return Err(not_a_table());
+                    }
+                    return self.view_ref(&view, &written, &qual, columns);
+                }
+                if !is_table
+                    && meant.is_some()
                     && let Some(ft) = crate::foreign::table(self.txn, &full)?
                 {
                     if sample.is_some() {
@@ -1830,7 +2057,10 @@ impl<'a> Binder<'a> {
                         )?;
                     }
                     let source = crate::foreign::Source::of_table(self.txn, &ft)?;
-                    return self.foreign_ref(source, &qual, columns);
+                    let mut b = self.foreign_ref(source, &qual, &[])?;
+                    self.viewed(&written, &ft.name, &mut b.scope, true);
+                    rename_columns(&mut b.scope, &qual, columns)?;
+                    return Ok(b);
                 }
                 // A table of an attached server's schema (§M24.5 Y8).
                 if let Some(sch) = schema.as_deref()
@@ -1854,7 +2084,8 @@ impl<'a> Binder<'a> {
                     return self.foreign_ref(source, &qual, columns);
                 }
                 let user = match schema.as_deref() {
-                    None => catalog::get_table(self.txn, name)?,
+                    _ if is_table && meant.is_some() => Some(self.table(&full)?),
+                    None => None,
                     Some("public") => Some(self.table(name)?),
                     Some(s) if self.registry.schema(s).is_none() => Some(self.table(&full)?),
                     Some(_) => None,
@@ -1942,6 +2173,7 @@ impl<'a> Binder<'a> {
                     }
                     self.realtime.push(table.id);
                     let checker = self.checker.take();
+                    let viewing = self.viewing.take();
                     let names: Vec<String> = if columns.is_empty() {
                         table.columns.iter().map(|c| c.name.clone()).collect()
                     } else {
@@ -1953,8 +2185,11 @@ impl<'a> Binder<'a> {
                         columns: names,
                     });
                     self.checker = checker;
+                    self.viewing = viewing;
                     self.realtime.pop();
-                    return bound;
+                    let mut bound = bound?;
+                    self.viewed(&written, &table.name, &mut bound.scope, true);
+                    return Ok(bound);
                 }
                 let mut scope = Scope {
                     cols: table
@@ -1970,6 +2205,7 @@ impl<'a> Binder<'a> {
                         })
                         .collect(),
                 };
+                self.viewed(&written, &table.name, &mut scope, !columns.is_empty());
                 rename_columns(&mut scope, &qual, columns)?;
                 // Its rows held: the keys are its columns, or a hidden one.
                 let whole = lock.is_some()
@@ -5313,6 +5549,16 @@ fn member_locking(s: &ast::Select) -> Option<&ast::Locking> {
         [TableRef::Subquery { query, alias, .. }] if alias == "__member" => query.locking.first(),
         _ => None,
     }
+}
+
+/// `42P16`: what a view reads gives other columns than it did (another
+/// server's table, a function).
+fn changed(v: &crate::views::View) -> Error {
+    Error::invalid_table_definition(format!(
+        "what view \"{}\" reads has other columns than when it was made",
+        v.name
+    ))
+    .with_hint("CREATE OR REPLACE VIEW, or DROP VIEW and CREATE VIEW, make it anew.")
 }
 
 fn rename_columns(scope: &mut Scope, alias: &str, names: &[String]) -> Result<()> {

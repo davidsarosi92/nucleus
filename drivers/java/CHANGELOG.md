@@ -7,6 +7,8 @@
   Which server it is, is for TLS to say.
 - JDBC: generated keys (`RETURN_GENERATED_KEYS`, column names) of a
   `MERGE` too, against a server from 0.5.0.
+- JDBC: `getTables` gives views (`VIEW`), `getColumns` their columns,
+  from a server from 0.5.0.
 
 ## 0.2.3 — 2026-12-24 (preview)
 

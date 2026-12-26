@@ -77,6 +77,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - Dollar-quoted strings (§M30 A9): `$$ … $$` and `$tag$ … $tag$`,
   wherever a string is taken.  `nucleus sql` ends a statement at its own
   `;` alone: one at a line's end inside a string or a comment ended it.
+- Views (§M30 A9): `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`,
+  `security_invoker`, `security_barrier`, `WITH CHECK OPTION`; `INSERT`,
+  `UPDATE` and `DELETE` through a simple view; `nc_catalog.views` and
+  `view_columns`, `ncsql`'s `\dv`, PostgreSQL's catalogs, the metadata of
+  the JDBC, .NET and Django drivers, GraphQL, REST, gRPC, MCP and
+  `codegen`.  A release before 0.5.0 opens such a database, without the
+  views.
+- Fixed (security): `RETURNING` gave columns to a role that may write a
+  table and not read it.  It asks for `SELECT` on what it returns, as
+  PostgreSQL's does (`42501`).
 
 ## 0.4.9 — 2026-12-24 (preview)
 

@@ -155,6 +155,7 @@ pub mod uuid;
 pub mod validating;
 pub mod vector;
 pub mod vectors;
+pub mod views;
 pub mod window;
 
 pub use ast::Statement;

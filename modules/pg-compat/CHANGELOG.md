@@ -14,6 +14,8 @@
   deferrable and unvalidated constraints (§M30 A4).
 - `search_path` asked for as the connection starts (pgjdbc's
   `currentSchema`, `options=-csearch_path=…`) is the session's.
+- Views (§M30 A9): `pg_views`, `pg_class` (`v`), `pg_attribute`,
+  `pg_get_viewdef`, `information_schema.views`; `psql`'s `\dv`, `\d view`.
 
 ## 0.1.6 — 2026-12-24 (preview)
 

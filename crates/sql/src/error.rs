@@ -48,6 +48,7 @@ macro_rules! codes {
 codes! {
     syntax => "42601",
     undefined_table => "42P01",
+    undefined_parameter => "42P02",
     undefined_column => "42703",
     undefined_function => "42883",
     undefined_object => "42704",
@@ -109,6 +110,7 @@ codes! {
     query_canceled => "57014",
     admin_shutdown => "57P01",
     program_limit => "54000",
+    check_option => "44000",
     statement_too_complex => "54001",
     configuration_limit => "53400",
     too_many_connections => "53300",

@@ -3067,8 +3067,13 @@ impl Session {
                 returning,
             } => {
                 // `VALUES ($1, …)`: a parameter takes its target column's type.
-                let t = catalog::table(txn, table)?;
+                let via = binder.through_only(table, on_conflict.is_some(), "ON CONFLICT")?;
+                let t = match &via {
+                    Some(v) => v.table.clone(),
+                    None => catalog::table(txn, table)?,
+                };
                 let targets: Vec<usize> = match columns {
+                    _ if via.is_some() => dml::targets_through(&t, columns, via.as_ref())?,
                     None => (0..t.columns.len()).collect(),
                     Some(names) => names.iter().filter_map(|n| t.column(n)).collect(),
                 };
@@ -3106,15 +3111,23 @@ impl Session {
                 returning,
                 ..
             } => {
-                let t = catalog::table(txn, table)?;
-                let scope = dml::table_scope_as(&t, alias.as_deref());
+                let via = binder.through(table)?;
+                let t = match &via {
+                    Some(v) => v.table.clone(),
+                    None => catalog::table(txn, table)?,
+                };
+                let scope = crate::binder::view_write::scope_of(via.as_ref(), &t, alias.as_deref());
                 for (col, e) in assignments {
-                    let e = match t.column(col) {
+                    let at = match &via {
+                        Some(v) => Some(v.column(col, "update")?),
+                        None => t.column(col),
+                    };
+                    let e = match at {
                         Some(c) => dml::assigned(&t, c, e)?,
                         None => std::borrow::Cow::Borrowed(e),
                     };
                     // A parameter assigned to a column takes its type.
-                    if let (crate::ast::Expr::Param(n), Some(c)) = (&*e, t.column(col)) {
+                    if let (crate::ast::Expr::Param(n), Some(c)) = (&*e, at) {
                         binder.note_param(n - 1, Some(t.columns[c].ty));
                     }
                     binder.expr(&e, &scope)?;
@@ -3131,9 +3144,15 @@ impl Session {
                 returning,
                 ..
             } => {
-                let t = catalog::table(txn, table)?;
+                let via = binder.through(table)?;
+                let t = match &via {
+                    Some(v) => v.table.clone(),
+                    None => catalog::table(txn, table)?,
+                };
                 if let Some(f) = filter {
-                    binder.condition(f, &dml::table_scope_as(&t, alias.as_deref()))?;
+                    let scope =
+                        crate::binder::view_write::scope_of(via.as_ref(), &t, alias.as_deref());
+                    binder.condition(f, &scope)?;
                 }
                 returning_columns(binder, txn, table, alias.as_deref(), returning)?
             }
@@ -3151,6 +3170,30 @@ fn returning_columns(
 ) -> Result<Option<Vec<OutColumn>>> {
     if items.is_empty() {
         return Ok(None);
+    }
+    if let Some(v) = binder.through(table)? {
+        let scope = v.scope_as(alias);
+        let mut cols = Vec::new();
+        for item in items {
+            match item {
+                crate::ast::SelectItem::Expr { expr, alias } => {
+                    let (_, ty) = binder.expr(expr, &scope)?;
+                    cols.push(OutColumn {
+                        name: alias
+                            .clone()
+                            .unwrap_or_else(|| crate::binder::default_name(expr)),
+                        ty: ty.unwrap_or(DataType::Text),
+                        not_null: false,
+                    });
+                }
+                _ => cols.extend(v.whole(binder)?.into_iter().map(|(_, name, ty)| OutColumn {
+                    name,
+                    ty,
+                    not_null: false,
+                })),
+            }
+        }
+        return Ok(Some(cols));
     }
     let t = catalog::table(txn, table)?;
     let scope = dml::table_scope_as(&t, alias);
@@ -3532,6 +3575,16 @@ fn empty_schema(
         _ if t.partition_of.is_some() => 3,
         _ => 2,
     };
+    for v in crate::views::all(&*txn)? {
+        if schemas::schema_of(&v.name) == schema && crate::views::get(&*txn, &v.name)?.is_some() {
+            let drop = Statement::DropView {
+                names: vec![v.name],
+                if_exists,
+                cascade,
+            };
+            execute_statement(txn, reg, &drop, &[], sink)?;
+        }
+    }
     for (kind, name) in schemas::contents(&*txn, schema)? {
         if kind == "property graph" {
             crate::graphs::drop(txn, &name, true)?;
@@ -3583,6 +3636,111 @@ fn empty_schema(
         }
     }
     Ok(())
+}
+
+/// What a relation about to go (or a `column` of it) leaves without: the
+/// views that read it and, over a view, the materialized ones.  Dropped
+/// too with `CASCADE`, else refused (`2BP01`); `going` go anyway.
+#[allow(clippy::too_many_arguments)]
+fn drop_dependents(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    kind: &str,
+    name: &str,
+    column: Option<&str>,
+    going: &[String],
+    cascade: bool,
+    sink: &mut dyn Sink,
+) -> Result<()> {
+    let going = |n: &String| going.contains(n);
+    let views: Vec<String> = crate::views::dependents(&*txn, name, column)?
+        .into_iter()
+        .map(|v| v.name)
+        .filter(|n| !going(n))
+        .collect();
+    let mut kept: Vec<String> = Vec::new();
+    if kind == "view" {
+        for t in catalog::tables(&*txn)? {
+            if let Some(m) = &t.materialized
+                && !going(&t.name)
+                && crate::alter::names_table(&m.query, name)
+            {
+                kept.push(t.name);
+            }
+        }
+    }
+    if views.is_empty() && kept.is_empty() {
+        return Ok(());
+    }
+    if !cascade {
+        let what = views
+            .iter()
+            .map(|v| format!("view {v}"))
+            .chain(kept.iter().map(|v| format!("materialized view {v}")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let of = match column {
+            Some(c) => format!("column {c} of {kind} {name}"),
+            None => format!("{kind} {name}"),
+        };
+        return Err(Error::dependent_objects(format!(
+            "cannot drop {of} because other objects depend on it: {what}"
+        ))
+        .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+    }
+    // (One may have gone with another.)
+    for v in views {
+        let drop = Statement::DropView {
+            names: vec![v],
+            if_exists: true,
+            cascade,
+        };
+        execute_dependent(txn, reg, &drop, sink)?;
+    }
+    if !kept.is_empty() {
+        let drop = Statement::DropMaterializedView {
+            names: kept,
+            if_exists: true,
+            cascade,
+        };
+        execute_dependent(txn, reg, &drop, sink)?;
+    }
+    Ok(())
+}
+
+/// Drops what depends on something its role may drop: with it, whoever
+/// owns it (PostgreSQL's rule).
+fn execute_dependent(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    stmt: &Statement,
+    sink: &mut dyn Sink,
+) -> Result<()> {
+    let mut who = (*crate::access::current()).clone();
+    who.superuser = true;
+    crate::access::with_who(&std::sync::Arc::new(who), || {
+        execute_statement(txn, reg, stmt, &[], sink)
+    })
+    .map(|_| ())
+}
+
+/// Runs `change`, which must leave every view that could be read one that
+/// still can.
+fn keeping_views(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    what: &str,
+    change: impl FnOnce(&mut dyn KvTxn) -> Result<()>,
+) -> Result<()> {
+    let before = crate::views::broken(&*txn, reg)?;
+    change(txn)?;
+    let after = crate::views::broken(&*txn, reg)?;
+    match after.into_iter().find(|v| !before.contains(v)) {
+        Some(v) => Err(Error::dependent_objects(format!(
+            "cannot {what} because other objects depend on it: view {v}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn execute_statement(
@@ -4205,6 +4363,39 @@ pub(crate) fn execute_statement(
             )?;
             Output::Command("CREATE MATERIALIZED VIEW".into())
         }
+        Statement::CreateView(v) => {
+            crate::views::create(txn, reg, v)?;
+            Output::Command("CREATE VIEW".into())
+        }
+        Statement::AlterView {
+            name,
+            if_exists,
+            change,
+        } => {
+            crate::views::alter(txn, reg, name, *if_exists, change)?;
+            Output::Command("ALTER VIEW".into())
+        }
+        Statement::CommentView { name, text } => {
+            let mut v = crate::views::existing(&*txn, name)?;
+            v.comment = text.clone().filter(|s| !s.is_empty());
+            crate::views::put(txn, &v)?;
+            Output::Command("COMMENT".into())
+        }
+        Statement::DropView {
+            names,
+            if_exists,
+            cascade,
+        } => {
+            for name in names {
+                if *if_exists && !schemas::is_relation(&*txn, name)? {
+                    continue;
+                }
+                crate::views::existing(&*txn, name)?;
+                drop_dependents(txn, reg, "view", name, None, names, *cascade, sink)?;
+                crate::views::forget(txn, name)?;
+            }
+            Output::Command("DROP VIEW".into())
+        }
         Statement::RefreshMaterializedView { name } => {
             crate::privileges::Checker::new().require_owner(
                 &*txn,
@@ -4515,6 +4706,12 @@ pub(crate) fn execute_statement(
                 match catalog::get_table(&*txn, name)? {
                     Some(mut t) => {
                         checker.require_owner(&*txn, crate::privileges::Kind::Table, name)?;
+                        let kind = if t.materialized.is_some() {
+                            "materialized view"
+                        } else {
+                            "table"
+                        };
+                        drop_dependents(txn, reg, kind, name, None, names, *cascade, sink)?;
                         // Its changefeeds (with CASCADE) first; a feed
                         // leaves its table's list.
                         let mut feeds = crate::changefeed::on_drop(txn, &t, names, *cascade)?;
@@ -4561,6 +4758,12 @@ pub(crate) fn execute_statement(
                         catalog::drop_table(txn, &t)?;
                         // The sequences its columns own.
                         crate::sequences::drop_owned(txn, name, None, *cascade)?;
+                    }
+                    None if crate::views::get(&*txn, name)?.is_some() => {
+                        return Err(
+                            Error::wrong_object_type(format!("\"{name}\" is not a table"))
+                                .with_hint("Use DROP VIEW to remove a view."),
+                        );
                     }
                     None if *if_exists => {}
                     None => {
@@ -4634,6 +4837,13 @@ pub(crate) fn execute_statement(
             Output::Command("ALTER TABLE".into())
         }
         Statement::AlterTable { table, change } => {
+            if let crate::ast::TableChange::DropColumn {
+                column, cascade, ..
+            } = change
+            {
+                let c = Some(column.as_str());
+                drop_dependents(txn, reg, "table", table, c, &[], *cascade, sink)?;
+            }
             crate::alter::alter_table(txn, reg, table, change)?;
             Output::Command("ALTER TABLE".into())
         }
@@ -4824,6 +5034,7 @@ pub(crate) fn execute_statement(
         }
         Statement::DropForeignTable { names, if_exists } => {
             for n in names {
+                drop_dependents(txn, reg, "foreign table", n, None, names, false, sink)?;
                 crate::foreign::drop_table(txn, n, *if_exists)?;
             }
             Output::Command("DROP FOREIGN TABLE".into())
@@ -5029,7 +5240,9 @@ pub(crate) fn execute_statement(
             Output::Command("CREATE TYPE".into())
         }
         Statement::DropType { name, if_exists } => {
-            crate::enums::drop(txn, name, *if_exists)?;
+            keeping_views(txn, reg, &format!("drop type {name}"), |txn| {
+                crate::enums::drop(txn, name, *if_exists)
+            })?;
             Output::Command("DROP TYPE".into())
         }
         Statement::CreateStatistics {
@@ -6664,6 +6877,13 @@ fn alter_column_type(
             "column \"{column}\" of relation \"{table}\" does not exist"
         ))
     })?;
+    if let Some(v) = crate::views::dependents(&*txn, table, Some(column))?.first() {
+        return Err(Error::feature(format!(
+            "cannot alter type of a column used by a view or rule: view {} depends on column \"{column}\"",
+            v.name
+        ))
+        .with_hint("Drop the view, change the type, and make the view again."));
+    }
     let in_fk = old.foreign_keys.iter().any(|fk| fk.columns.contains(&c))
         || old.referenced_by.iter().any(|(child, name)| {
             catalog::table(&*txn, child).is_ok_and(|ct| {

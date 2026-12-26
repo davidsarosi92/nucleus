@@ -49,6 +49,7 @@ refused, naming both, and older ones still read:
 | orderings | disk | 1 | `crates/sql/src/catalog.rs` |
 | rows | disk | 4 | `crates/sql/src/encoding.rs` |
 | schemas | disk | 1 | `crates/sql/src/schemas.rs` |
+| views | disk | 1 | `crates/sql/src/views.rs` |
 | enums | disk | 2 | `crates/sql/src/enums.rs` |
 | roles | disk | 1 | `crates/sql/src/roles.rs` |
 | privileges | disk | 1 | `crates/sql/src/privileges.rs` |

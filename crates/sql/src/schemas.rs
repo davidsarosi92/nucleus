@@ -246,6 +246,9 @@ pub fn contents(txn: &dyn KvTxn, schema: &str) -> Result<Vec<(&'static str, Stri
     for t in crate::foreign::tables(txn)? {
         add("foreign table", t.name);
     }
+    for v in crate::views::all(txn)? {
+        add("view", v.name);
+    }
     for g in crate::graphs::all(txn)? {
         add("property graph", g.name);
     }
@@ -290,7 +293,7 @@ fn reserved(txn: &dyn KvTxn, reg: &Registry, name: &str) -> Result<()> {
 
 /// Whether the current role may give objects to `owner`: an
 /// administrator, or a member of it.
-fn may_be_owner(txn: &dyn KvTxn, owner: &str) -> Result<()> {
+pub(crate) fn may_be_owner(txn: &dyn KvTxn, owner: &str) -> Result<()> {
     if crate::roles::get(txn, owner)?.is_none() {
         return Err(Error::undefined_object(format!(
             "role \"{owner}\" does not exist"
@@ -581,11 +584,13 @@ fn relation_in<'a>(txn: &dyn KvTxn, path: &'a [String], name: &str) -> Result<Op
     Ok(None)
 }
 
-fn is_relation(txn: &dyn KvTxn, name: &str) -> Result<bool> {
+/// Whether a relation has the engine's name `name`.
+pub fn is_relation(txn: &dyn KvTxn, name: &str) -> Result<bool> {
     Ok(crate::catalog::get_table(txn, name)?.is_some()
         || crate::sequences::get(txn, name)?.is_some()
         || crate::foreign::table(txn, name)?.is_some()
-        || crate::graphs::get(txn, name)?.is_some())
+        || crate::graphs::get(txn, name)?.is_some()
+        || crate::views::get(txn, name)?.is_some())
 }
 
 /// `sql`, a statement's text, with every name it writes without a schema
