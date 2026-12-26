@@ -390,6 +390,17 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
             format!("CREATE TYPE {} AS ENUM ({labels})", ident(&e.name)),
         );
     }
+    for t in crate::usertypes::in_order(txn)? {
+        def("domain", &t.name, None, crate::usertypes::definition(&t));
+        if let Some(c) = &t.comment {
+            def(
+                "domain comment",
+                &t.name,
+                None,
+                format!("COMMENT ON DOMAIN {} IS {}", ident(&t.name), literal(c)),
+            );
+        }
+    }
     for o in catalog::orderings(txn)? {
         def(
             "ordering",

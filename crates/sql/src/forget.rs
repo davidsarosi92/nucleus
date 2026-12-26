@@ -301,7 +301,7 @@ fn forget_rows(
         let mut terms = Vec::new();
         for &c in &t.subject {
             let column = &t.columns[c];
-            let cast = format!("CAST($1 AS {})", crate::ncatalog::type_text(column));
+            let cast = format!("CAST($1 AS {})", crate::ncatalog::base_text(column));
             let check = sql(&format!("SELECT CAST({cast} AS text)"))?;
             let fits = crate::access::with_who(&system, || {
                 run(txn, reg, &check, std::slice::from_ref(&value))

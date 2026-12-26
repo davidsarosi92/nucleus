@@ -232,6 +232,9 @@ pub struct Column {
     pub name: String,
     /// Type.
     pub ty: DataType,
+    /// The domain ([`crate::usertypes`]) it was declared of, if one: `ty`
+    /// and the modifiers are its base type's, the values held to it.
+    pub domain: Option<String>,
     /// Whether `NULL` is allowed.
     pub nullable: bool,
     /// The `DEFAULT` expression, as SQL text.
@@ -1217,6 +1220,9 @@ impl Table {
             .u32(self.columns.len() as u32);
         for c in &self.columns {
             w.str(&c.name);
+            if let Some(d) = &c.domain {
+                w.u8(DOMAIN_TAG).str(d);
+            }
             write_type(&mut w, c.ty);
             w.u8(u8::from(c.nullable))
                 .opt_str(c.default.as_deref())
@@ -1592,6 +1598,13 @@ impl Table {
         let mut columns = Vec::with_capacity(n);
         for _ in 0..n {
             let name = r.str()?;
+            let domain = match r.peek() {
+                Some(DOMAIN_TAG) => {
+                    r.u8()?;
+                    Some(r.str()?)
+                }
+                _ => None,
+            };
             let ty = read_type(&mut r)?;
             let nullable = r.u8()? == 1;
             let default = r.opt_str()?;
@@ -1610,6 +1623,7 @@ impl Table {
             columns.push(Column {
                 name,
                 ty,
+                domain,
                 nullable,
                 default,
                 max_len,
@@ -2140,6 +2154,9 @@ const EXT_ARRAY_TAG: u8 = 0x80 | EXT_TAG;
 const RECORD_TAG: u8 = 0x7D;
 /// An enum's column tag; its name follows.
 const ENUM_TAG: u8 = 0x7E;
+/// Before the type of a column of a domain (since 0.5.0, unknown to older
+/// releases as the arrays' are): the domain's name follows, then the type.
+const DOMAIN_TAG: u8 = 0x7C;
 /// The tag of an array of an enum; the enum's name follows.
 const ENUM_ARRAY_TAG: u8 = 0x80 | ENUM_TAG;
 
@@ -3145,6 +3162,7 @@ mod tests {
                 Column {
                     name: "id".into(),
                     ty: DataType::BigInt,
+                    domain: None,
                     nullable: false,
                     default: Some("nextval('people_id_seq')".into()),
                     max_len: None,
@@ -3160,6 +3178,7 @@ mod tests {
                 Column {
                     name: "name".into(),
                     ty: DataType::Text,
+                    domain: None,
                     nullable: true,
                     default: Some("'anon'".into()),
                     max_len: Some(20),
@@ -3172,6 +3191,7 @@ mod tests {
                 Column {
                     name: "price".into(),
                     ty: DataType::Numeric,
+                    domain: None,
                     nullable: true,
                     default: None,
                     max_len: None,

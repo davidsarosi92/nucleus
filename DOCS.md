@@ -4339,6 +4339,7 @@ and batch paid).
 | sparsevec | `SPARSEVEC`, `SPARSEVEC(n)` | up to 10⁹ dimensions, 16000 of them non-zero, a registered type (§8.12) |
 | json | `JSON`, `JSONB` | a JSON value in a binary form read in place, a registered type (§8.31) |
 | enums | `CREATE TYPE name AS ENUM (…)` | a label of the database's enum |
+| domains | `CREATE DOMAIN name AS type …` | a value of another type that holds the domain's conditions |
 | registered types | their name (`geopoint`) | a module's type: its canonical bytes (§8.12) |
 
 > **New in 0.5.0.** Arrays of `json`, `uuid` and every other registered
@@ -4548,6 +4549,50 @@ declaration; a label renamed or added is seen in the arrays that hold it.
 The protocol tells such a column as an array of text, its values their
 labels.  A release before 0.5.0 refuses a table that has one, as it does
 one of `json[]`.
+
+**Domains** (`usertypes.rs`), a type with conditions, written once and
+used by many columns:
+
+```sql
+CREATE DOMAIN email AS text NOT NULL CHECK (VALUE LIKE '%@%');
+CREATE DOMAIN price AS numeric(10, 2) DEFAULT 0 CONSTRAINT positive CHECK (VALUE >= 0);
+CREATE TABLE item (id int PRIMARY KEY, contact email, cost price);
+```
+
+> **New in 0.5.0.** `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN`.
+
+A domain is made over any type, an enum, an array or another domain,
+whose conditions hold too.  Every write of a column of one — `INSERT`,
+`UPDATE`, `MERGE`, `COPY`, through a view — holds its value to it, as
+does a cast (`'x'::email`): `23514`, or `23502` for a NULL where it is
+`NOT NULL`.  Its `DEFAULT` is the column's when the column has none.
+Beside other values a domain's are its base type's: it has their
+operators, indexes and representation on the wire.
+
+`ALTER DOMAIN name` has `ADD [CONSTRAINT c] CHECK (…) [NOT VALID]`,
+`VALIDATE CONSTRAINT c`, `DROP CONSTRAINT [IF EXISTS] c`, `RENAME
+CONSTRAINT c TO d`, `SET | DROP NOT NULL`, `SET DEFAULT e | DROP
+DEFAULT`, `RENAME TO`, `OWNER TO`, `SET SCHEMA`.  A condition added reads
+the values stored in every column of the domain; with `NOT VALID` only
+new ones are held to it, until `VALIDATE`.  A write running beside such a
+change conflicts with it (`40001`), so no value slips in between.  `ALTER
+TABLE … ALTER COLUMN … TYPE` takes a column to a domain and from one; not
+`CONCURRENTLY` (`0A000`).
+
+`DROP DOMAIN` (and `DROP TYPE`) is refused while something uses the type
+(`2BP01`): a column, another domain, a view, or an expression — a
+default, a check, an index, a policy.  `CASCADE` drops the columns, the
+domains over it and the views; an expression that names it is still
+refused, to be changed first.  So is a new name for a type that an
+expression or a view writes, which PostgreSQL carries along.
+
+`nc_catalog.domains` lists them; `nc_catalog.columns` shows the base type
+as `type` and the domain as `domain`.  To make one a role needs `CREATE`
+on the schema, to use one in a table or a domain `USAGE` on it, which
+everyone has until it is revoked.  A condition reads no table (`0A000`).
+Not supported: arrays of a domain, and a domain as the type of a column
+that `AS t (c type)` declares.  A release before 0.5.0 refuses a
+table that has a column of one.
 
 **`time`**: input as `HH:MM[:SS[.f]]`, `HHMM`, `HHMMSS`, with `AM` /
 `PM`, or `allballs` (a zone after it is ignored, as PostgreSQL's `time`
@@ -6995,7 +7040,8 @@ column, not repeated below (§8.54).
 > `chunk_tables`, `collections`, `streams`, `queues`, `consumers`,
 > `sync_outbox`, `embedding_jobs`, `property_graphs`, `ranges` and
 > `grants`; `nc_catalog.schemas.owner`; `is_validated`, `is_deferrable`
-> and `is_deferred` in `constraints` and `foreign_keys`.
+> and `is_deferred` in `constraints` and `foreign_keys`; the view
+> `domains`, and `domain` in `columns`.
 
 | Table | Rows |
 |-------|------|
@@ -7007,7 +7053,7 @@ column, not repeated below (§8.54).
 | `nc_catalog.text_analyzers` | `name` (the text analyzers registered, §8.19) |
 | `nc_catalog.partitions` | `table_name`, `partition`, `strategy` (`range`, `list`, `hash`), `key` (names), `bound` (`FOR VALUES …` or `DEFAULT`), `storage` (§8.16) |
 | `nc_catalog.segments` | `table_name`, `segment` (id, hex), `rows`, `deleted`, `bytes` (encoded) — each segment of each `column` table (§8.15) |
-| `nc_catalog.columns` | `table_id`, `table_name`, `position`, `name`, `type`, `nullable`, `default_expr`, `in_primary_key`, `comment`, `generated` (`stored`, `embedding`, or NULL), `generation_expr`, `model`, `model_version`, `next_model` (§8.24), `number` (the column's number: given when it is added, kept through renames, type changes and other columns' drops, never given again — gRPC's field numbers, §M16.6b P2) |
+| `nc_catalog.columns` | `table_id`, `table_name`, `position`, `name`, `type`, `nullable`, `default_expr`, `in_primary_key`, `comment`, `generated` (`stored`, `embedding`, or NULL), `generation_expr`, `model`, `model_version`, `next_model` (§8.24), `number` (the column's number: given when it is added, kept through renames, type changes and other columns' drops, never given again — gRPC's field numbers, §M16.6b P2), `domain` |
 | `nc_catalog.indexes` | `table_id`, `table_name`, `index_id` (0 = primary), `name`, `columns`, `is_unique`, `is_primary`, `key_prefix`, `orderings` (per column, the taught ordering it is indexed in, or NULL), `method` (`btree` or a registered method's, §8.17), `opclasses` (per column, its operator class, or NULL), `options` (`name=value`), `is_ready` (false while it is built online: writers keep it, queries do not use it), `predicate` (a partial index's `WHERE`, or NULL) |
 | `nc_catalog.constraints` | `table_id`, `table_name`, `name`, `kind`, `definition`, `is_validated`, `is_deferrable`, `is_deferred` (§8.10) |
 | `nc_catalog.foreign_keys` | `table_id`, `table_name`, `name`, `columns`, `referenced_table`, `referenced_columns`, `on_delete`, `on_update`, `is_validated`, `is_deferrable`, `is_deferred` (§8.10) |
@@ -7025,6 +7071,7 @@ column, not repeated below (§8.54).
 | `nc_catalog.operators` | `symbol`, `left_type`, `right_type`, `function`, `source` (`distance`: a type's ability; `registered`: a module's; `taught`) |
 | `nc_catalog.casts` | `from_type`, `to_type`, `function`, `context` |
 | `nc_catalog.enums` | `type`, `label`, `position`, `sort_key` (hex) |
+| `nc_catalog.domains` | `name`, `type` (the base type), `over` (the domain or enum it is made over, or NULL), `not_null`, `default_expr`, `checks`, `definition`, `owner`, `comment` |
 | `nc_catalog.roles` | `name`, `superuser`, `login`, `inherit`, `createrole`, `connection_limit`, `has_password`, `valid_until` |
 | `nc_catalog.role_members` | `role`, `member`, `admin_option`, `condition` (a `WHEN` condition, or NULL) |
 | `nc_catalog.access_rules` | `position`, `name`, `roles`, `addresses`, `front_ends`, `auth_methods`, `tls`, `action`, `read_only`, `as_role` (in order) |

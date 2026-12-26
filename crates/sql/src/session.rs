@@ -3077,7 +3077,7 @@ impl Session {
                     None => (0..t.columns.len()).collect(),
                     Some(names) => names.iter().filter_map(|n| t.column(n)).collect(),
                 };
-                let (source, _) = dml::insert_source(&t, &targets, *overriding, source)?;
+                let (source, _) = dml::insert_source(&*txn, &t, &targets, *overriding, source)?;
                 let source = &*source;
                 if let crate::ast::SetExpr::Values(rows) = &source.body {
                     for row in rows {
@@ -3123,7 +3123,7 @@ impl Session {
                         None => t.column(col),
                     };
                     let e = match at {
-                        Some(c) => dml::assigned(&t, c, e)?,
+                        Some(c) => dml::assigned(binder.txn(), &t, c, e)?,
                         None => std::borrow::Cow::Borrowed(e),
                     };
                     // A parameter assigned to a column takes its type.
@@ -3622,11 +3622,12 @@ fn empty_schema(
         };
         execute_statement(txn, reg, &stmt, &[], sink)?;
     }
+    let mut types = Vec::new();
     for (kind, name) in schemas::contents(&*txn, schema)? {
         match kind {
             "foreign table" => crate::foreign::drop_table(txn, &name, true)?,
             "sequence" => crate::sequences::drop(txn, &[name], true, true)?,
-            "type" => crate::enums::drop(txn, &name, true)?,
+            "type" => types.push(name),
             _ => {
                 return Err(Error::dependent_objects(format!(
                     "cannot drop schema {schema}: {kind} {} is still in it",
@@ -3634,6 +3635,10 @@ fn empty_schema(
                 )));
             }
         }
+    }
+    for name in types {
+        drop_users(txn, reg, &name, sink)?;
+        crate::usertypes::drop(txn, &name, true, false)?;
     }
     Ok(())
 }
@@ -3726,6 +3731,24 @@ fn execute_dependent(
 
 /// Runs `change`, which must leave every view that could be read one that
 /// still can.
+/// `DROP TYPE … CASCADE`: the columns that have type `name`, and the
+/// types made over it with theirs.
+fn drop_users(txn: &mut dyn KvTxn, reg: &Registry, name: &str, sink: &mut dyn Sink) -> Result<()> {
+    for t in crate::usertypes::types_using(&*txn, name)? {
+        drop_users(txn, reg, &t, sink)?;
+        crate::usertypes::drop(txn, &t, true, false)?;
+    }
+    for (table, column) in crate::usertypes::columns_using(&*txn, name)? {
+        let stmt = crate::parser::parse_one(&format!(
+            "ALTER TABLE {} DROP COLUMN {} CASCADE",
+            crate::definitions::ident(&table),
+            crate::definitions::ident(&column)
+        ))?;
+        execute_statement(txn, reg, &stmt, &[], sink)?;
+    }
+    Ok(())
+}
+
 fn keeping_views(
     txn: &mut dyn KvTxn,
     reg: &Registry,
@@ -5192,7 +5215,7 @@ pub(crate) fn execute_statement(
                 let known = match target.kind {
                     Kind::Function => reg.function(o).is_some() || reg.aggregate(o).is_some(),
                     Kind::Type => {
-                        reg.type_named(o).is_some() || crate::enums::get(&*txn, o)?.is_some()
+                        reg.type_named(o).is_some() || crate::usertypes::is_type(&*txn, o)?
                     }
                     _ => true,
                 };
@@ -5239,11 +5262,37 @@ pub(crate) fn execute_statement(
             crate::enums::create(txn, reg, name, labels)?;
             Output::Command("CREATE TYPE".into())
         }
-        Statement::DropType { name, if_exists } => {
-            keeping_views(txn, reg, &format!("drop type {name}"), |txn| {
-                crate::enums::drop(txn, name, *if_exists)
+        Statement::CreateDomain(d) => {
+            crate::usertypes::create(txn, reg, d)?;
+            Output::Command("CREATE DOMAIN".into())
+        }
+        Statement::AlterDomain { name, change } => {
+            let what = format!("alter domain {}", schemas::shown(name));
+            keeping_views(txn, reg, &what, |txn| {
+                crate::usertypes::alter(txn, reg, name, change)
             })?;
-            Output::Command("DROP TYPE".into())
+            Output::Command("ALTER DOMAIN".into())
+        }
+        Statement::CommentType { name, text } => {
+            crate::usertypes::comment(txn, name, text.as_deref())?;
+            Output::Command("COMMENT".into())
+        }
+        Statement::DropType {
+            names,
+            domain,
+            cascade,
+            if_exists,
+        } => {
+            for name in names {
+                if *cascade {
+                    drop_users(txn, reg, name, sink)?;
+                }
+                let what = format!("drop type {}", schemas::shown(name));
+                keeping_views(txn, reg, &what, |txn| {
+                    crate::usertypes::drop(txn, name, *if_exists, *domain)
+                })?;
+            }
+            Output::Command(if *domain { "DROP DOMAIN" } else { "DROP TYPE" }.into())
         }
         Statement::CreateStatistics {
             name,
@@ -5768,15 +5817,22 @@ fn add_column(
             "ADD COLUMN with PRIMARY KEY or UNIQUE is not supported yet",
         ));
     }
+    let mut column = column.clone();
+    let domain = crate::usertypes::settle(
+        &*txn,
+        &mut column.ty,
+        &mut column.max_len,
+        &mut column.numeric,
+    )?;
     let ty = crate::binder::column_type_with(&*txn, reg, &column.ty, column.max_len)?;
     // `serial` or identity: its sequence made first, so the rows there
     // take its values.
-    let mut column = column.clone();
     let auto = crate::sequences::prepare_auto(&*txn, table, &mut column, ty)?;
     let column = &column;
     t.columns.push(Column {
         name: column.name.clone(),
         ty,
+        domain,
         nullable: !column.not_null,
         default: column.default.clone(),
         max_len: column.max_len,
@@ -5836,6 +5892,7 @@ fn add_column(
     // makes the change fail.  A row a writer stores meanwhile under the
     // old definition is one of them.
     if !volatile
+        && t.columns[t.columns.len() - 1].domain.is_none()
         && column.references.is_none()
         && column.checks.is_empty()
         && missing_fits(&*txn, reg, &t, &fill)?
@@ -5866,7 +5923,11 @@ fn add_column(
                 column.name
             )));
         }
-        if !fill.is_null() || column.default.is_some() || !column.checks.is_empty() {
+        if !fill.is_null()
+            || column.default.is_some()
+            || !column.checks.is_empty()
+            || t.columns[t.columns.len() - 1].domain.is_some()
+        {
             dml::rewrite_rows(txn, reg, &t)?;
         }
     }
@@ -6408,6 +6469,7 @@ pub(crate) fn create_table(
                 s.name
             )));
         }
+        let domain = crate::usertypes::settle(&*txn, &mut s.ty, &mut s.max_len, &mut s.numeric)?;
         let ty = crate::binder::column_type_with(&*txn, reg, &s.ty, s.max_len)?;
         let auto = crate::sequences::prepare_auto(&*txn, name, s, ty)?;
         if let Some(a) = &auto {
@@ -6416,6 +6478,7 @@ pub(crate) fn create_table(
         columns.push(Column {
             name: s.name.clone(),
             ty,
+            domain,
             nullable: !s.not_null,
             default: s.default.clone(),
             max_len: s.max_len,
@@ -6862,7 +6925,37 @@ fn alter_type(
 /// index entry rewritten, the table's checks and keys holding afterwards.
 /// One transaction: readers see the old column until it commits.
 #[allow(clippy::too_many_arguments)]
+/// `ALTER COLUMN … TYPE`, to a domain or from one too: the change of the
+/// base type, then the values held to the new domain.
 fn alter_column_type(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    table: &str,
+    column: &str,
+    ty: &crate::ast::SqlType,
+    typmod: &crate::ast::TypeMod,
+    using: Option<&crate::ast::Expr>,
+) -> Result<()> {
+    let (mut ty, mut m) = (ty.clone(), *typmod);
+    let domain = crate::usertypes::settle(&*txn, &mut ty, &mut m.max_len, &mut m.numeric)?;
+    let mut t = catalog::table(&*txn, table)?;
+    let of_domain = t.column(column).filter(|&c| t.columns[c].domain.is_some());
+    if let Some(c) = of_domain {
+        t.columns[c].domain = None;
+        catalog::update_table(txn, &t)?;
+    }
+    alter_base_type(txn, reg, table, column, &ty, &m, using)?;
+    if domain.is_some() {
+        let mut t = catalog::table(&*txn, table)?;
+        let c = t.column(column).expect("its type changed");
+        t.columns[c].domain = domain;
+        crate::usertypes::check_column(&*txn, reg, &t, c)?;
+        catalog::update_table(txn, &t)?;
+    }
+    Ok(())
+}
+
+fn alter_base_type(
     txn: &mut dyn KvTxn,
     reg: &Registry,
     table: &str,

@@ -93,6 +93,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
   cannot list or drop any).
 - Arrays of enums (§M30 A6): `mood[]`, in columns, keys and expressions.
   A release before 0.5.0 refuses a table that has one.
+- Domains (§M30 A6): `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN`,
+  `COMMENT ON DOMAIN`: a type with `NOT NULL`, `DEFAULT` and `CHECK`
+  conditions, held by every write and cast; `nc_catalog.domains`,
+  `nc_catalog.columns.domain`, `information_schema.domains`.  A release
+  before 0.5.0 refuses a table that has a column of one.
+- `DROP TYPE` takes several names and `CASCADE`.  Fixed: it dropped an
+  enum that a default, a check, an index or a policy names, whose table
+  could then not be written.
+- Fixed: `ALTER SCHEMA … OWNER TO` left the old owner's rights with it
+  where the schema's rights had been changed, and the new owner without.
 - Fixed: `ALTER COLUMN … TYPE text[]` of an array column asked for `USING`
   where its elements cast by themselves; `tags || '{a,b}'` took the text
   for one element where the array is not of text.

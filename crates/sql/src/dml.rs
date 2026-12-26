@@ -909,6 +909,8 @@ struct Bound {
     /// The definition bound (an entry serves this one only).
     table: Table,
     checks: Vec<(String, Expr)>,
+    /// The columns of a domain, and what their values must hold.
+    domains: Vec<(usize, crate::usertypes::Held)>,
     defaults: Vec<Option<Expr>>,
     /// The stored generated columns and their expressions, in order.
     generated: Vec<(usize, Expr)>,
@@ -938,8 +940,15 @@ impl Bound {
         }
         let empty = Scope::default();
         let mut defaults = Vec::new();
-        for c in &table.columns {
-            defaults.push(match &c.default {
+        let mut domains = Vec::new();
+        for (i, c) in table.columns.iter().enumerate() {
+            if let Some(d) = &c.domain {
+                let held = crate::usertypes::Held::of(txn, reg, d)?;
+                if !held.is_free() {
+                    domains.push((i, held));
+                }
+            }
+            defaults.push(match &default_text(txn, c)? {
                 None => None,
                 Some(text) => Some(binder.expr(&parse_expr(text)?, &empty)?.0),
             });
@@ -973,6 +982,7 @@ impl Bound {
         Ok(Self {
             table: table.clone(),
             checks,
+            domains,
             defaults,
             generated,
             embeddings,
@@ -1187,6 +1197,9 @@ impl Writer {
                 )));
             }
         }
+        for (c, held) in &self.parts.domains {
+            held.hold(&row[*c], ctx)?;
+        }
         let env = Env {
             row,
             outer: None,
@@ -1302,10 +1315,18 @@ pub fn generated_given(t: &Table, c: usize) -> Error {
 
 /// Column `c`'s default as an expression: `NULL` without one (what a
 /// `DEFAULT` in a `VALUES` row or an `UPDATE`'s `SET` stands for).
-pub fn default_expr(t: &Table, c: usize) -> Result<ast::Expr> {
-    match &t.columns[c].default {
-        Some(text) => parse_expr(text),
+pub fn default_expr(txn: &dyn KvTxn, t: &Table, c: usize) -> Result<ast::Expr> {
+    match default_text(txn, &t.columns[c])? {
+        Some(text) => parse_expr(&text),
         None => Ok(ast::Expr::Literal(Value::Null)),
+    }
+}
+
+/// A column's default as written: its own, else its domain's.
+fn default_text(txn: &dyn KvTxn, c: &crate::catalog::Column) -> Result<Option<String>> {
+    match (&c.default, &c.domain) {
+        (None, Some(d)) if c.generated.is_none() => crate::usertypes::default_of(txn, d),
+        (own, _) => Ok(own.clone()),
     }
 }
 
@@ -1317,12 +1338,13 @@ fn always_identity(t: &Table, c: usize) -> bool {
 /// column's default; an `ALWAYS` identity column takes nothing else
 /// (`428C9`).
 pub fn assigned<'e>(
+    txn: &dyn KvTxn,
     t: &Table,
     c: usize,
     e: &'e ast::Expr,
 ) -> Result<std::borrow::Cow<'e, ast::Expr>> {
     if matches!(e, ast::Expr::Default) {
-        return Ok(std::borrow::Cow::Owned(default_expr(t, c)?));
+        return Ok(std::borrow::Cow::Owned(default_expr(txn, t, c)?));
     }
     if always_identity(t, c) {
         let name = &t.columns[c].name;
@@ -1342,6 +1364,7 @@ pub fn assigned<'e>(
 /// with `OVERRIDING USER VALUE` the values given for identity columns
 /// are not taken (the columns returned: they take their defaults).
 pub fn insert_source<'q>(
+    txn: &dyn KvTxn,
     t: &Table,
     targets: &[usize],
     overriding: Option<ast::Overriding>,
@@ -1398,7 +1421,7 @@ pub fn insert_source<'q>(
         let mut row = Vec::with_capacity(r.len());
         for (j, e) in r.iter().enumerate() {
             row.push(match (e, targets.get(j)) {
-                (ast::Expr::Default, Some(&c)) => default_expr(t, c)?,
+                (ast::Expr::Default, Some(&c)) => default_expr(txn, t, c)?,
                 _ => e.clone(),
             });
         }
@@ -1482,6 +1505,7 @@ impl RowBuilder {
                 .checks
                 .iter()
                 .all(|(_, e)| crate::vector::parallel_safe(e))
+            && (w.parts.domains.iter()).all(|(_, d)| d.exprs().all(crate::vector::parallel_safe))
             && self.check.as_ref().is_none_or(crate::vector::parallel_safe)
     }
 
@@ -1799,7 +1823,7 @@ pub fn insert(
     } else {
         targets_through(&t, columns, via)?
     };
-    let (source, ignored) = insert_source(&t, &targets, overriding, source)?;
+    let (source, ignored) = insert_source(&*txn, &t, &targets, overriding, source)?;
     let source = &*source;
     let (rows, writer, ret, upsert) = {
         let ro: &dyn KvTxn = &*txn;
@@ -2014,7 +2038,7 @@ impl Upsert {
             if let Some(ch) = binder.checker() {
                 ch.require(binder.txn(), Kind::Table, &t.name, UPDATE, Some(col))?;
             }
-            let e = assigned(t, c, e)?;
+            let e = assigned(binder.txn(), t, c, e)?;
             // A parameter assigned to a column takes its type.
             if let ast::Expr::Param(n) = &*e {
                 binder.note_param(n - 1, Some(t.columns[c].ty));
@@ -2528,7 +2552,7 @@ pub(crate) fn bind_sets(
         } else if let Some(ch) = binder.checker() {
             ch.require(binder.txn(), Kind::Table, &t.name, UPDATE, Some(col))?;
         }
-        let e = assigned(t, c, e)?;
+        let e = assigned(binder.txn(), t, c, e)?;
         if let ast::Expr::Param(n) = &*e {
             binder.note_param(n - 1, Some(t.columns[c].ty));
         }

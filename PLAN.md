@@ -23027,6 +23027,18 @@ has the feature), DOCS, changelog.
   ranges); a plain `UPDATE` claims nothing.
 - **A6 — types.**  Arrays of enums, `CREATE DOMAIN`, composite types,
   range types.
+  - *Arrays of enums* ✅ 2026-12-26 (DOCS §8.5): the element's name kept
+    with the type, each reader fills the labels in.
+  - *Domains* ✅ 2026-12-26: `usertypes`.  A column keeps its base type and
+    beside it the domain's name, so operators, indexes, storage and the
+    wire see nothing new; the table's writer holds each value to the
+    domain, one place for `INSERT`, `UPDATE`, `MERGE`, `COPY` and views.
+    A change of a domain writes the records of the tables that use it:
+    that is the conflict with the writes beside it.  A type that an
+    expression names is not dropped or renamed: the texts kept name types
+    as written (an enum was dropped from under a default before).  150
+    records of the script as PostgreSQL 18's.
+    Not done: arrays of domains, `DROP … CASCADE` of an expression.
 - **A7 — sessions.**  `PREPARE` / `EXECUTE` / `DEALLOCATE`, `LISTEN` /
   `NOTIFY` (delivered at the commit), advisory locks.
 - **A8 — stored functions, procedures and triggers**, whole (the owner,

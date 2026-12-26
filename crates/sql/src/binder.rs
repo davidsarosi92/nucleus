@@ -4913,6 +4913,30 @@ impl<'a> Binder<'a> {
                     ty,
                 )
             }
+            A::Cast { expr, ty, typmod }
+                if let Some(d) = crate::usertypes::named_domain(self.txn, ty)? =>
+            {
+                // As a value of its base type, held to its conditions.
+                if typmod.max_len.is_some() {
+                    return Err(Error::syntax(format!(
+                        "type modifier is not allowed for type \"{}\"",
+                        crate::schemas::shown(&d.name)
+                    )));
+                }
+                let base = A::Cast {
+                    expr: expr.clone(),
+                    ty: ast::SqlType::builtin(d.domain.ty),
+                    typmod: ast::TypeMod {
+                        max_len: d.domain.max_len,
+                        numeric: d.domain.numeric,
+                    },
+                };
+                let (e, t) = sub(&base, self)?;
+                (
+                    crate::usertypes::cast_to(self.txn, self.registry, &d.name, e)?,
+                    t,
+                )
+            }
             A::Cast { expr, ty, typmod } => {
                 let Some(ty) = &resolve_type(self.txn, self.registry, ty)? else {
                     // Not a type: a cast function (`::regclass`), or nothing.
@@ -5978,6 +6002,13 @@ pub fn resolve_type(
         }
         ast::SqlType::Named { schema, name, .. } => {
             let own = crate::schemas::with_schema(schema.as_deref(), name);
+            if crate::usertypes::get(txn, &own)?.is_some() {
+                return Err(Error::feature(format!(
+                    "domain {} is not supported here",
+                    crate::schemas::shown(&own)
+                ))
+                .with_hint("Use its base type."));
+            }
             let made = |own: &str| -> Result<Option<DataType>> {
                 Ok(crate::enums::get(txn, own)?
                     .map(|_| DataType::Enum(crate::enums::EnumRef::named(own))))

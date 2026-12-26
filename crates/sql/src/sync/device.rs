@@ -482,7 +482,7 @@ fn table_for(cx: &Context<'_>, txn: &mut dyn KvTxn, answer: &[u8], pending: bool
             && t.columns
                 .iter()
                 .zip(&cols)
-                .all(|(c, (n, ty, _))| &c.name == n && &crate::ncatalog::type_text(c) == ty)
+                .all(|(c, (n, ty, _))| &c.name == n && &crate::ncatalog::base_text(c) == ty)
             && t.primary_key.len() == key.len()
             && t.primary_key
                 .iter()

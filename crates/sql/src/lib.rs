@@ -151,6 +151,7 @@ pub mod topk;
 pub mod types;
 pub mod tz;
 pub mod unnest;
+pub mod usertypes;
 pub mod uuid;
 pub mod validating;
 pub mod vector;

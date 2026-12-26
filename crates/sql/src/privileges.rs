@@ -275,7 +275,7 @@ pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> 
             Kind::Secret => crate::secrets::get(txn, name)?.map(|s| s.owner),
             Kind::Model => crate::models::get(txn, name)?.map(|m| m.owner),
             Kind::Sequence => crate::sequences::get(txn, name)?.map(|s| s.owner),
-            _ => crate::enums::get(txn, name)?.and_then(|e| e.owner),
+            _ => crate::usertypes::owner(txn, name)?,
         })
     })
 }
@@ -339,6 +339,27 @@ pub fn rename(txn: &mut dyn KvTxn, kind: Kind, from: &str, to: &str) -> Result<(
     if let Some(b) = txn.get(&acl_key(kind, from))? {
         txn.delete(&acl_key(kind, from))?;
         txn.put(&acl_key(kind, to), &b)?;
+    }
+    Ok(())
+}
+
+/// An object given from one owner to another: what the old one held in its
+/// stored ACL, as the owner, is the new one's.
+pub fn new_owner(txn: &mut dyn KvTxn, kind: Kind, name: &str, from: &str, to: &str) -> Result<()> {
+    let Some(b) = txn.get(&acl_key(kind, name))? else {
+        return Ok(());
+    };
+    let mut acl = decode(&b)?;
+    if from != to
+        && let Some(e) = acl.remove(from)
+    {
+        let into = acl.entry(to.to_string()).or_default();
+        into.privileges |= e.privileges;
+        into.grantable |= e.grantable;
+        for (column, p) in e.columns {
+            into.columns.entry(column).or_insert(p);
+        }
+        put_acl(txn, kind, name, &acl)?;
     }
     Ok(())
 }
@@ -1142,6 +1163,10 @@ pub fn authorize_ddl(
                 )?;
             }
         }
+        Statement::CreateDomain(d) => {
+            create(&d.name)?;
+            type_usage(&d.ty)?;
+        }
         Statement::CreateEnum { name, .. }
         | Statement::CreateMemoryStore { name, .. }
         | Statement::CreateCollection { name, .. }
@@ -1278,11 +1303,24 @@ pub fn authorize_ddl(
                 c.require_owner(txn, Kind::Table, &t.name)?;
             }
         }
-        Statement::AlterType { type_name, .. }
-        | Statement::DropType {
-            name: type_name, ..
-        } => {
-            c.require_owner(txn, Kind::Type, type_name)?;
+        Statement::AlterDomain { name, change } => {
+            c.require_owner(txn, Kind::Type, name)?;
+            if let crate::usertypes::DomainChange::Rename(to) = change
+                && schemas::schema_of(to) != schemas::schema_of(name)
+            {
+                create(to)?;
+            }
+        }
+        Statement::AlterType {
+            type_name: name, ..
+        }
+        | Statement::CommentType { name, .. } => {
+            c.require_owner(txn, Kind::Type, name)?;
+        }
+        Statement::DropType { names, .. } => {
+            for name in names {
+                c.require_owner(txn, Kind::Type, name)?;
+            }
         }
         Statement::Analyze(Some(table)) if crate::catalog::get_table(txn, table)?.is_some() => {
             c.require_owner(txn, Kind::Table, table)?;

@@ -366,6 +366,38 @@ pub(crate) fn names_table(sql: &str, table: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether `sql` may name type `name`: `x::t`, `CAST(x AS t)`, `t 'text'`,
+/// with its schema or, of `public`, without.
+pub(crate) fn names_type(sql: &str, name: &str) -> bool {
+    let (schema, plain) = crate::schemas::split(name);
+    let Ok(toks) = tokenize_spans(sql) else {
+        return true;
+    };
+    (0..toks.len()).any(|i| {
+        if name_of(&toks[i].0) != Some(plain) {
+            return false;
+        }
+        let dotted = i >= 2 && matches!(toks[i - 1].0, Token::Op("."));
+        let first = if dotted { i - 2 } else { i };
+        let here = if dotted {
+            name_of(&toks[first].0) == Some(schema)
+        } else {
+            schema == crate::schemas::PUBLIC
+        };
+        let typed = first > 0
+            && (matches!(toks[first - 1].0, Token::Op("::")) || toks[first - 1].0.is("as"));
+        here && (typed || matches!(toks.get(i + 1).map(|t| &t.0), Some(Token::Str(_))))
+    })
+}
+
+/// The SQL texts a table keeps, defaults too.
+pub(crate) fn texts(t: &Table) -> Vec<String> {
+    let mut t = t.clone();
+    let mut out: Vec<String> = t.columns.iter().filter_map(|c| c.default.clone()).collect();
+    out.extend(texts_mut(&mut t).into_iter().map(|s| s.clone()));
+    out
+}
+
 /// The SQL texts a table keeps over its columns: its checks, its
 /// generated columns' expressions, its index expressions.
 fn texts_mut(t: &mut Table) -> Vec<&mut String> {

@@ -612,6 +612,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("model_version", I),
             ("next_model", T),
             ("number", I),
+            ("domain", T),
         ],
     ),
     (
@@ -730,6 +731,20 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
         &[("type", T), ("label", T), ("position", I), ("sort_key", T)],
     ),
     (
+        "domains",
+        &[
+            ("name", T),
+            ("type", T),
+            ("over", T),
+            ("not_null", B),
+            ("default_expr", T),
+            ("checks", TA),
+            ("definition", T),
+            ("owner", T),
+            ("comment", T),
+        ],
+    ),
+    (
         "property_graphs",
         &[("name", T), ("owner", T), ("tables", TA), ("definition", T)],
     ),
@@ -785,6 +800,7 @@ const IN_SCHEMAS: &[(&str, &[&str])] = &[
     ("column_groups", &["table_name"]),
     ("dependencies", &["table_name"]),
     ("enums", &["type"]),
+    ("domains", &["name"]),
     ("property_graphs", &["name"]),
     ("grants", &["object"]),
 ];
@@ -914,9 +930,22 @@ pub fn views() -> Vec<Arc<dyn CatalogView>> {
         .collect()
 }
 
-/// A column's type as nucleus writes it.
+/// A column's type as SQL declares it: its domain, else [`base_text`].
 pub fn type_text(c: &Column) -> String {
-    match (c.ty, c.max_len, c.numeric) {
+    match &c.domain {
+        Some(d) => crate::definitions::ident(d),
+        None => base_text(c),
+    }
+}
+
+/// A column's type — a domain's base type — as nucleus writes it.
+pub fn base_text(c: &Column) -> String {
+    type_with(c.ty, c.max_len, c.numeric)
+}
+
+/// Type `ty` with its modifiers, as nucleus writes it.
+pub fn type_with(ty: DataType, max_len: Option<u32>, numeric: Option<(u32, u32)>) -> String {
+    match (ty, max_len, numeric) {
         (DataType::Text, Some(n), _) => format!("varchar({n})"),
         (DataType::Char, Some(n), _) => format!("char({n})"),
         (DataType::Numeric, _, Some((p, s))) => format!("numeric({p},{s})"),
@@ -1864,7 +1893,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         text(t.name.clone()),
                         Value::Int(c as i64 + 1),
                         text(col.name.clone()),
-                        text(type_text(col)),
+                        text(base_text(col)),
                         Value::Bool(col.nullable && !in_pk),
                         col.default.clone().map_or(Value::Null, text),
                         Value::Bool(in_pk),
@@ -1890,6 +1919,9 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                             .and_then(|g| g.next_model())
                             .map_or(Value::Null, |m| text(m.to_string())),
                         Value::Int(i64::from(numbers[c])),
+                        col.domain
+                            .as_deref()
+                            .map_or(Value::Null, |d| text(crate::schemas::shown(d))),
                     ]);
                 }
             }
@@ -2106,6 +2138,29 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         text(hex(key)),
                     ]);
                 }
+            }
+        }
+        "domains" => {
+            for t in crate::usertypes::all(txn)? {
+                let d = &t.domain;
+                out.push(vec![
+                    text(t.name.clone()),
+                    text(type_with(d.ty, d.max_len, d.numeric)),
+                    d.over
+                        .as_deref()
+                        .map_or(Value::Null, |o| text(crate::schemas::shown(o))),
+                    Value::Bool(d.not_null),
+                    d.default.clone().map_or(Value::Null, text),
+                    Value::Array(
+                        d.checks
+                            .iter()
+                            .map(|c| text(crate::usertypes::check_sql(c)))
+                            .collect(),
+                    ),
+                    text(crate::usertypes::definition(&t)),
+                    text(t.owner.clone()),
+                    t.comment.clone().map_or(Value::Null, text),
+                ]);
             }
         }
         "property_graphs" => {

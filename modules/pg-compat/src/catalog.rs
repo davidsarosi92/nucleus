@@ -42,6 +42,7 @@ use nucleus_sql::ext::catalog::{self, Column, ConstraintKind, FkAction, Table};
 use nucleus_sql::ext::schemas;
 use nucleus_sql::ext::sequences::{self, Sequence};
 use nucleus_sql::ext::sessions;
+use nucleus_sql::ext::usertypes;
 use nucleus_sql::ext::views::{self, View};
 use nucleus_sql::ext::{
     Arg, ArgInfo, CallContext, CatalogView, DataType, Error, Module, Registry, Result, Returns,
@@ -558,10 +559,28 @@ const DEFS: &[Def] = &[
             ("numeric_precision", I),
             ("numeric_scale", I),
             ("datetime_precision", I),
+            ("domain_catalog", T),
+            ("domain_schema", T),
+            ("domain_name", T),
             ("udt_name", T),
             ("is_identity", T),
             ("is_generated", T),
             ("generation_expression", T),
+        ],
+    },
+    Def {
+        ns: NS_INFO,
+        name: "domains",
+        cols: &[
+            ("domain_catalog", T),
+            ("domain_schema", T),
+            ("domain_name", T),
+            ("data_type", T),
+            ("character_maximum_length", I),
+            ("numeric_precision", I),
+            ("numeric_scale", I),
+            ("domain_default", T),
+            ("udt_name", T),
         ],
     },
     Def {
@@ -737,6 +756,7 @@ fn def_table(k: usize) -> Table {
             .iter()
             .map(|(n, ty)| Column {
                 name: (*n).to_string(),
+                domain: None,
                 ty: *ty,
                 nullable: true,
                 default: None,
@@ -2179,6 +2199,41 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 ]));
             }
         }
+        "domains" => {
+            for d in usertypes::all(txn)? {
+                let name = d.name.clone();
+                let d = d.domain;
+                let (precision, scale) =
+                    (d.numeric).map_or((Value::Null, Value::Null), |(p, s)| (int(p), int(s)));
+                let oid = match d.ty {
+                    DataType::Text if d.max_len.is_some() => 1043,
+                    DataType::Char => 1042,
+                    ty => type_oid(ty),
+                };
+                let udt = TYPES.iter().find(|x| x.0 == oid).map_or("", |x| x.1);
+                out.push(r(&[
+                    ("domain_catalog", text("nucleus")),
+                    ("domain_schema", text(schemas::schema_of(&name))),
+                    ("domain_name", text(schemas::plain(&name))),
+                    (
+                        "data_type",
+                        text(if d.ty.element().is_some() {
+                            "ARRAY".into()
+                        } else {
+                            format_type(oid, None).unwrap_or_default()
+                        }),
+                    ),
+                    (
+                        "character_maximum_length",
+                        d.max_len.map_or(Value::Null, int),
+                    ),
+                    ("numeric_precision", precision),
+                    ("numeric_scale", scale),
+                    ("domain_default", d.default.map_or(Value::Null, text)),
+                    ("udt_name", text(udt)),
+                ]));
+            }
+        }
         "columns" => {
             for v in views::all(txn)? {
                 for (c, (name, ty)) in v.columns.iter().enumerate() {
@@ -2237,6 +2292,20 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                             } else {
                                 Value::Null
                             },
+                        ),
+                        (
+                            "domain_catalog",
+                            col.domain.as_ref().map_or(Value::Null, |_| text("nucleus")),
+                        ),
+                        (
+                            "domain_schema",
+                            (col.domain.as_deref())
+                                .map_or(Value::Null, |d| text(schemas::schema_of(d))),
+                        ),
+                        (
+                            "domain_name",
+                            (col.domain.as_deref())
+                                .map_or(Value::Null, |d| text(schemas::plain(d))),
                         ),
                         ("udt_name", text(udt)),
                         (

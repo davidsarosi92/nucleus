@@ -1805,13 +1805,25 @@ impl<'a> Parser<'a> {
                     };
                     return Ok(Statement::CommentView { name, text });
                 }
+                if self.eat_kw("domain") || self.eat_kw("type") {
+                    let name = self.relation_as(Names::Type)?;
+                    self.expect_kw("is")?;
+                    let text = if self.eat_kw("null") {
+                        None
+                    } else {
+                        Some(self.string()?)
+                    };
+                    return Ok(Statement::CommentType { name, text });
+                }
                 let (table, column) = if self.eat_kw("table") {
                     (self.relation()?, None)
                 } else if self.eat_kw("column") {
                     let (table, column) = self.relation_column()?;
                     (table, Some(column))
                 } else {
-                    return Err(Error::feature("COMMENT ON supports TABLE, VIEW and COLUMN"));
+                    return Err(Error::feature(
+                        "COMMENT ON supports TABLE, VIEW, COLUMN, DOMAIN and TYPE",
+                    ));
                 };
                 self.expect_kw("is")?;
                 let text = if self.eat_kw("null") {
@@ -2617,6 +2629,9 @@ impl<'a> Parser<'a> {
                 valid_until,
                 budget,
             });
+        }
+        if self.eat_kw("domain") {
+            return self.create_domain();
         }
         if self.eat_kw("type") {
             let name = self.new_relation()?;
@@ -3713,14 +3728,26 @@ impl<'a> Parser<'a> {
             }
             return Ok(Statement::DropRole { names, if_exists });
         }
-        if self.eat_kw("type") {
-            let if_exists = self.eat_kws(&["if", "exists"]);
-            let name = self.relation_as(Names::Type)?;
-            if self.eat_kw("cascade") {
-                return Err(Error::feature("DROP TYPE … CASCADE is not supported"));
+        if self.peek_kw("type") || self.peek_kw("domain") {
+            let domain = self.eat_kw("domain");
+            if !domain {
+                self.expect_kw("type")?;
             }
-            self.eat_kw("restrict");
-            return Ok(Statement::DropType { name, if_exists });
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let mut names = vec![self.relation_as(Names::Type)?];
+            while self.eat_op(",") {
+                names.push(self.relation_as(Names::Type)?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropType {
+                names,
+                domain,
+                cascade,
+                if_exists,
+            });
         }
         self.expect_kw("table")?;
         let if_exists = self.eat_kws(&["if", "exists"]);
@@ -4041,8 +4068,124 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// After `CREATE DOMAIN`: `name [AS] type [DEFAULT e] [NOT NULL |
+    /// NULL | [CONSTRAINT c] CHECK (e)] …`.
+    fn create_domain(&mut self) -> Result<Statement> {
+        let name = self.new_relation()?;
+        self.eat_kw("as");
+        let (ty, typmod) = self.data_type()?;
+        let mut d = crate::usertypes::CreateDomain {
+            name,
+            ty,
+            typmod,
+            default: None,
+            not_null: false,
+            checks: Vec::new(),
+        };
+        let mut null = false;
+        loop {
+            let constraint = match self.eat_kw("constraint") {
+                true => Some(self.ident()?),
+                false => None,
+            };
+            if constraint.is_none() && self.eat_kw("default") {
+                let (_, text) = self.text_of(|p| p.expr_prec(PREC_ADD))?;
+                if d.default.replace(text).is_some() {
+                    return Err(Error::syntax("multiple default expressions"));
+                }
+            } else if self.eat_kws(&["not", "null"]) {
+                d.not_null = true;
+            } else if self.eat_kw("null") {
+                null = true;
+            } else if self.eat_kw("check") {
+                let text = self.check_text()?;
+                let validated = !self.eat_kws(&["not", "valid"]);
+                d.checks.push((constraint, text, validated));
+            } else if constraint.is_some() {
+                return Err(self.error("expected NOT NULL, NULL or CHECK"));
+            } else {
+                break;
+            }
+            if null && d.not_null {
+                return Err(Error::syntax("conflicting NULL/NOT NULL constraints"));
+            }
+        }
+        Ok(Statement::CreateDomain(Box::new(d)))
+    }
+
+    /// After `CHECK`: `(expression)`, its text.
+    fn check_text(&mut self) -> Result<String> {
+        self.expect_op("(")?;
+        let (_, text) = self.text_of(|p| p.expr())?;
+        self.expect_op(")")?;
+        Ok(text)
+    }
+
+    /// After `ALTER DOMAIN`.
+    fn alter_domain(&mut self) -> Result<Statement> {
+        use crate::usertypes::DomainChange as Change;
+        let name = self.relation_as(Names::Type)?;
+        let change = if self.eat_kws(&["set", "default"]) {
+            Change::Default(Some(self.text_of(|p| p.expr())?.1))
+        } else if self.eat_kws(&["drop", "default"]) {
+            Change::Default(None)
+        } else if self.eat_kws(&["set", "not", "null"]) {
+            Change::NotNull(true)
+        } else if self.eat_kws(&["drop", "not", "null"]) {
+            Change::NotNull(false)
+        } else if self.eat_kws(&["set", "schema"]) {
+            Change::Rename(qualified(&self.ident()?, plain(&name)))
+        } else if self.eat_kw("add") {
+            let constraint = match self.eat_kw("constraint") {
+                true => Some(self.ident()?),
+                false => None,
+            };
+            if self.eat_kws(&["not", "null"]) {
+                Change::NotNull(true)
+            } else {
+                self.expect_kw("check")?;
+                Change::Add {
+                    name: constraint,
+                    text: self.check_text()?,
+                    validate: !self.eat_kws(&["not", "valid"]),
+                }
+            }
+        } else if self.eat_kws(&["drop", "constraint"]) {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let name = self.ident()?;
+            if !self.eat_kw("cascade") {
+                self.eat_kw("restrict");
+            }
+            Change::Drop { name, if_exists }
+        } else if self.eat_kws(&["rename", "constraint"]) {
+            let from = self.ident()?;
+            self.expect_kw("to")?;
+            Change::RenameConstraint {
+                from,
+                to: self.ident()?,
+            }
+        } else if self.eat_kws(&["validate", "constraint"]) {
+            Change::Validate(self.ident()?)
+        } else if self.eat_kws(&["rename", "to"]) {
+            Change::Rename(beside(&name, &self.ident()?))
+        } else {
+            self.expect_kw("owner")?;
+            self.expect_kw("to")?;
+            Change::Owner(match self.ident()? {
+                r if ["current_user", "current_role", "session_user"].contains(&r.as_str()) => {
+                    crate::access::current().user.clone()
+                }
+                r => r,
+            })
+        };
+        Ok(Statement::AlterDomain { name, change })
+    }
+
     fn alter(&mut self) -> Result<Statement> {
         self.expect_kw("alter")?;
+        if self.eat_kw("domain") {
+            return self.alter_domain();
+        }
         if self.eat_kw("view") {
             return self.alter_view();
         }

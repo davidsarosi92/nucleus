@@ -80,8 +80,16 @@ impl Diff {
 }
 
 /// The kinds columns and tables are made of.
-const BASE: [&str; 7] = [
-    "schema", "model", "type", "ordering", "operator", "cast", "sequence",
+const BASE: [&str; 9] = [
+    "schema",
+    "model",
+    "type",
+    "domain",
+    "domain comment",
+    "ordering",
+    "operator",
+    "cast",
+    "sequence",
 ];
 /// The kinds that are tables.
 const TABLES: [&str; 8] = [
@@ -195,6 +203,24 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
                         true
                     }
                     "type" => enum_additions(from, to, &d.name, &mut base)?,
+                    "domain" => {
+                        let of = |txn: &dyn KvTxn| {
+                            Ok::<_, crate::error::Error>(
+                                crate::usertypes::get(txn, &d.name)?.expect("it is defined"),
+                            )
+                        };
+                        match crate::usertypes::changes(&of(from)?, &of(to)?) {
+                            Some(steps) => {
+                                base.extend(steps);
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                    "domain comment" => {
+                        base.push(e.sql.clone());
+                        true
+                    }
                     // Only its schema changed: set or reset.
                     "collection"
                         if ta[&d.name].engine == tb[&d.name].engine
@@ -257,8 +283,10 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
         }
         if let Some(s) = drop_sql(d) {
             // A sequence once no default calls it: after the tables'
-            // changes.
-            if d.kind == "sequence" {
+            // changes; a type once no column is of it.
+            if d.kind == "sequence"
+                || (matches!(d.kind, "type" | "domain") && !in_b.contains_key(&k))
+            {
                 seq_drops.push(s);
             } else if d.kind == "schema" {
                 // Once nothing is in it.
@@ -359,6 +387,8 @@ fn drop_sql(d: &Definition) -> Option<String> {
         "schema" => Some(format!("DROP SCHEMA {name}")),
         "model" => Some(format!("DROP MODEL {name}")),
         "type" => Some(format!("DROP TYPE {name}")),
+        "domain" => Some(format!("DROP DOMAIN {name}")),
+        "domain comment" => Some(format!("COMMENT ON DOMAIN {name} IS NULL")),
         "ordering" => d
             .sql
             .split_once(" ADD ORDERING ")

@@ -258,6 +258,9 @@ pub fn contents(txn: &dyn KvTxn, schema: &str) -> Result<Vec<(&'static str, Stri
     for e in crate::enums::all(txn)? {
         add("type", e.name);
     }
+    for t in crate::usertypes::all(txn)? {
+        add("type", t.name);
+    }
     Ok(out)
 }
 
@@ -349,6 +352,7 @@ fn existing(txn: &dyn KvTxn, name: &str, what: &str) -> Result<Schema> {
 pub fn set_owner(txn: &mut dyn KvTxn, name: &str, owner: &str) -> Result<()> {
     let mut s = existing(&*txn, name, "given to a role")?;
     may_be_owner(&*txn, owner)?;
+    crate::privileges::new_owner(txn, Kind::Schema, name, &s.owner, owner)?;
     s.owner = owner.to_string();
     put(txn, &s)
 }
@@ -670,14 +674,14 @@ pub fn resolve(txn: &dyn KvTxn, reg: &Registry, sql: &str, path: &str) -> Result
                 } else {
                     let mut s = None;
                     for schema in &schemas {
-                        if crate::enums::get(txn, &qualified(schema, &name))?.is_some() {
+                        if crate::usertypes::is_type(txn, &qualified(schema, &name))? {
                             s = Some(schema.as_str());
                             break;
                         }
                     }
                     match s {
-                        // (Not an enum: a function's, or no type at all.)
-                        None if crate::enums::get(txn, &name)?.is_none() => written.to_string(),
+                        // (Not the database's: a function's, or no type at all.)
+                        None if !crate::usertypes::is_type(txn, &name)? => written.to_string(),
                         s => found(s),
                     }
                 }

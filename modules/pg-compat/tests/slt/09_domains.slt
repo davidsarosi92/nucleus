@@ -1,0 +1,24 @@
+# Domains as PostgreSQL's clients see them (PLAN.md §M30 A6): each result as
+# PostgreSQL 18 has it.
+
+statement ok
+CREATE DOMAIN dq_price AS numeric(8, 2) DEFAULT 1 CHECK (VALUE >= 0)
+
+statement ok
+CREATE DOMAIN dq_code AS varchar(3)
+
+statement ok
+CREATE TABLE dq (id int PRIMARY KEY, p dq_price, c dq_code)
+
+query TTIITT
+SELECT domain_name, data_type, character_maximum_length, numeric_precision, domain_default, udt_name FROM information_schema.domains WHERE domain_name LIKE 'dq%' ORDER BY 1
+----
+dq_code character varying 3 NULL NULL varchar
+dq_price numeric NULL 8 1 numeric
+
+query TTTTT
+SELECT column_name, data_type, domain_schema, domain_name, udt_name FROM information_schema.columns WHERE table_name = 'dq' ORDER BY ordinal_position
+----
+id integer NULL NULL int4
+p numeric public dq_price numeric
+c character varying public dq_code varchar

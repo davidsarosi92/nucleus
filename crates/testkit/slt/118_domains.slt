@@ -1,0 +1,447 @@
+# Domains (PLAN.md §M30 A6): each result as PostgreSQL 18 has it, but the
+# records marked.
+
+statement ok
+CREATE DOMAIN dm_pos AS int CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN dm_mail text NOT NULL CONSTRAINT dm_at CHECK (VALUE LIKE '%@%') CHECK (length(VALUE) < 20)
+
+statement ok
+CREATE DOMAIN dm_code AS varchar(3) DEFAULT 'abc'
+
+statement ok
+CREATE DOMAIN dm_small AS dm_pos DEFAULT 7 CONSTRAINT less CHECK (VALUE < 100)
+
+statement error 42710
+CREATE DOMAIN dm_pos AS text
+
+statement error 42704
+CREATE DOMAIN dm_x AS nope
+
+statement error 42601
+CREATE DOMAIN dm_x AS int NOT NULL NULL
+
+statement ok
+CREATE TABLE dm (id int PRIMARY KEY, n dm_pos, mail dm_mail, code dm_code, s dm_small)
+
+statement ok
+INSERT INTO dm VALUES (1, 5, 'a@b', 'x', 3)
+
+statement ok
+INSERT INTO dm (id, mail) VALUES (2, 'c@d')
+
+query IITTI
+SELECT * FROM dm ORDER BY id
+----
+1 5 a@b x 3
+2 NULL c@d abc 7
+
+statement error 23514
+INSERT INTO dm VALUES (3, 0, 'a@b')
+
+statement error 23514
+INSERT INTO dm VALUES (3, 1, 'ab')
+
+statement error 23514
+INSERT INTO dm VALUES (3, 1, 'a@123456789012345678901234567890')
+
+statement error 23502
+INSERT INTO dm VALUES (3, 1, NULL)
+
+statement error 23502
+INSERT INTO dm (id) VALUES (3)
+
+statement error 22001
+INSERT INTO dm VALUES (3, 1, 'a@b', 'abcd')
+
+statement error 23514
+INSERT INTO dm VALUES (3, 1, 'a@b', 'abc', 100)
+
+statement error 23514
+INSERT INTO dm VALUES (3, 1, 'a@b', 'abc', -1)
+
+statement error 22P02
+INSERT INTO dm VALUES (3, 'x', 'a@b')
+
+statement ok
+INSERT INTO dm VALUES (3, '12', 'e@f', DEFAULT, DEFAULT)
+
+statement error 23514
+UPDATE dm SET n = n - 5 WHERE id = 1
+
+statement error 23502
+UPDATE dm SET mail = NULL WHERE id = 1
+
+statement ok
+UPDATE dm SET n = n + 1, s = DEFAULT WHERE id = 1
+
+query IITTI
+SELECT * FROM dm ORDER BY id
+----
+1 6 a@b x 7
+2 NULL c@d abc 7
+3 12 e@f abc 7
+
+statement error 23514
+INSERT INTO dm SELECT 4, -1, 'a@b'
+
+statement error 23514
+INSERT INTO dm VALUES (1, 1, 'g@h') ON CONFLICT (id) DO UPDATE SET n = -1
+
+# Casts.
+
+query II
+SELECT 5::dm_pos, CAST('8' AS dm_pos) + 1
+----
+5 9
+
+statement error 23514
+SELECT 0::dm_pos
+
+statement error 23514
+SELECT (n - 6)::dm_pos FROM dm WHERE id = 1
+
+query I
+SELECT NULL::dm_pos
+----
+NULL
+
+statement error 23502
+SELECT NULL::dm_mail
+
+statement error 23514
+SELECT 100::dm_small
+
+statement error 23514
+SELECT (-1)::dm_small
+
+query T
+SELECT 'abcdef'::dm_code
+----
+abc
+
+query I
+SELECT n FROM dm WHERE n = 6::dm_pos
+----
+6
+
+query II
+SELECT max(n), sum(s) FROM dm
+----
+12 21
+
+statement error 42601
+SELECT 1::dm_pos(3)
+
+# Altered: the values there are checked, new ones held to it.
+
+statement error 23514
+ALTER DOMAIN dm_pos ADD CONSTRAINT big CHECK (VALUE > 10)
+
+statement ok
+ALTER DOMAIN dm_pos ADD CONSTRAINT big CHECK (VALUE > 10) NOT VALID
+
+statement error 23514
+INSERT INTO dm VALUES (4, 9, 'a@b')
+
+statement error 23514
+ALTER DOMAIN dm_pos VALIDATE CONSTRAINT big
+
+statement ok
+ALTER DOMAIN dm_pos RENAME CONSTRAINT big TO bigger
+
+statement error 42704
+ALTER DOMAIN dm_pos DROP CONSTRAINT big
+
+statement ok
+ALTER DOMAIN dm_pos DROP CONSTRAINT IF EXISTS big
+
+statement ok
+ALTER DOMAIN dm_pos DROP CONSTRAINT bigger
+
+statement ok
+INSERT INTO dm VALUES (4, NULL, 'a@b')
+
+statement error 23502
+ALTER DOMAIN dm_pos SET NOT NULL
+
+statement ok
+UPDATE dm SET n = 1 WHERE n IS NULL
+
+statement ok
+ALTER DOMAIN dm_pos SET NOT NULL
+
+statement error 23502
+INSERT INTO dm VALUES (5, NULL, 'a@b')
+
+statement ok
+ALTER DOMAIN dm_pos DROP NOT NULL
+
+statement ok
+ALTER DOMAIN dm_code SET DEFAULT 'new'
+
+statement ok
+INSERT INTO dm VALUES (5, 1, 'a@b')
+
+statement ok
+ALTER DOMAIN dm_code DROP DEFAULT
+
+statement ok
+INSERT INTO dm VALUES (6, 1, 'a@b')
+
+query IT
+SELECT id, code FROM dm WHERE id > 4 ORDER BY id
+----
+5 new
+6 NULL
+
+statement ok
+ALTER DOMAIN dm_pos RENAME TO dm_positive
+
+statement error 23514
+INSERT INTO dm VALUES (7, 0, 'a@b')
+
+statement error 42704
+SELECT 1::dm_pos
+
+statement ok
+COMMENT ON DOMAIN dm_positive IS 'more than none'
+
+# Columns added, retyped.
+
+statement ok
+ALTER TABLE dm ADD COLUMN p dm_small
+
+query II
+SELECT id, p FROM dm WHERE id < 3 ORDER BY id
+----
+1 7
+2 7
+
+statement error 23502
+ALTER TABLE dm ADD COLUMN q dm_mail
+
+statement error 23514
+ALTER TABLE dm ADD COLUMN q dm_positive DEFAULT 0
+
+statement ok
+ALTER TABLE dm ADD COLUMN plain int DEFAULT 200
+
+statement error 23514
+ALTER TABLE dm ALTER COLUMN plain TYPE dm_small
+
+statement ok
+ALTER TABLE dm ALTER COLUMN plain TYPE dm_positive
+
+statement error 23514
+UPDATE dm SET plain = -1
+
+statement ok
+ALTER TABLE dm ALTER COLUMN plain TYPE bigint
+
+statement ok
+UPDATE dm SET plain = -1 WHERE id = 1
+
+query I
+SELECT plain FROM dm WHERE id = 1
+----
+-1
+
+# What uses it holds it.
+
+statement error 2BP01
+DROP DOMAIN dm_positive
+
+statement error 2BP01
+DROP TYPE dm_mail
+
+statement ok
+CREATE TYPE dm_mood AS ENUM ('sad', 'ok')
+
+statement error 42809
+DROP DOMAIN dm_mood
+
+statement ok
+CREATE DOMAIN dm_fine AS dm_mood CHECK (VALUE <> 'sad')
+
+statement ok
+CREATE DOMAIN dm_tags AS text[] CHECK (array_length(VALUE, 1) < 3)
+
+statement ok
+CREATE TABLE dm2 (m dm_fine, tags dm_tags)
+
+statement ok
+INSERT INTO dm2 VALUES ('ok', '{a,b}')
+
+statement error 23514
+INSERT INTO dm2 VALUES ('sad', '{a}')
+
+statement error 23514
+INSERT INTO dm2 VALUES ('ok', '{a,b,c}')
+
+statement error 2BP01
+DROP TYPE dm_mood
+
+query TT
+SELECT m, tags[2] FROM dm2
+----
+ok b
+
+statement ok
+DROP TYPE dm_mood CASCADE
+
+query T
+SELECT * FROM dm2
+----
+{a,b}
+
+statement ok
+DROP DOMAIN dm_positive CASCADE
+
+query I
+SELECT count(*) FROM dm
+----
+6
+
+statement error 42703
+SELECT s FROM dm
+
+statement ok
+DROP DOMAIN IF EXISTS dm_positive, dm_nope
+
+statement ok
+CREATE SCHEMA dm_s
+
+statement ok
+CREATE DOMAIN dm_s.d AS numeric(5, 2) CHECK (VALUE >= 0)
+
+statement ok
+CREATE TABLE dm3 (v dm_s.d)
+
+statement ok
+INSERT INTO dm3 VALUES (1.239)
+
+statement error 23514
+INSERT INTO dm3 VALUES (-1)
+
+query R
+SELECT v FROM dm3
+----
+1.240
+
+statement error 0A000
+CREATE DOMAIN dm_sub AS int CHECK (VALUE IN (SELECT 1))
+
+# Written every way.
+
+statement ok
+CREATE DOMAIN dm_w AS int DEFAULT 4 CHECK (VALUE < 10)
+
+statement ok
+CREATE TABLE dm4 (id int PRIMARY KEY, v dm_w, w dm_w DEFAULT 5)
+
+statement ok
+MERGE INTO dm4 USING (VALUES (1, 2), (2, 3)) AS s (i, x) ON id = s.i WHEN NOT MATCHED THEN INSERT (id, w) VALUES (s.i, DEFAULT)
+
+statement error 23514
+MERGE INTO dm4 USING (VALUES (1, 20)) AS s (i, x) ON id = s.i WHEN MATCHED THEN UPDATE SET v = s.x
+
+statement ok
+MERGE INTO dm4 USING (VALUES (1, 6)) AS s (i, x) ON id = s.i WHEN MATCHED THEN UPDATE SET w = s.x, v = DEFAULT
+
+query III
+SELECT * FROM dm4 ORDER BY id
+----
+1 4 6
+2 4 5
+
+statement error 23514
+UPDATE dm4 SET v = s.x FROM (VALUES (1, 11)) AS s (i, x) WHERE id = s.i
+
+statement ok
+CREATE VIEW dm_v AS SELECT id, v FROM dm4
+
+statement error 23514
+INSERT INTO dm_v VALUES (3, 12)
+
+statement ok
+INSERT INTO dm_v (id) VALUES (3)
+
+query II
+SELECT * FROM dm_v WHERE id = 3
+----
+3 4
+
+statement error 2BP01
+DROP DOMAIN dm_w
+
+query I
+SELECT count(*) FROM (SELECT v FROM dm4 UNION SELECT 4::dm_w) AS u
+----
+1
+
+statement ok
+CREATE INDEX dm4_v ON dm4 (v)
+
+query I
+SELECT id FROM dm4 WHERE v = 4 ORDER BY id
+----
+1
+2
+3
+
+# What an expression names stays (PostgreSQL drops it so too; a name it
+# would carry along, here it does not change).
+
+statement ok
+CREATE DOMAIN dm_n AS int CHECK (VALUE > 0)
+
+statement ok
+CREATE TABLE dm6 (id int PRIMARY KEY, n int DEFAULT 5::dm_n, note text DEFAULT 'as dm_n')
+
+statement error 2BP01
+DROP DOMAIN dm_n
+
+# nucleus-only: the rename is refused.
+statement error 2BP01
+ALTER DOMAIN dm_n RENAME TO dm_n2
+
+statement ok
+ALTER TABLE dm6 ALTER COLUMN n DROP DEFAULT
+
+statement ok
+ALTER DOMAIN dm_n RENAME TO dm_n2
+
+statement ok
+CREATE DOMAIN dm_o AS int CHECK (CAST(VALUE AS dm_n2) < 9)
+
+statement error 2BP01
+DROP DOMAIN dm_n2
+
+statement error 23514
+SELECT 0::dm_o
+
+statement ok
+DROP DOMAIN dm_o
+
+statement ok
+CREATE TYPE dm_e AS ENUM ('a', 'b')
+
+statement ok
+ALTER TABLE dm6 ADD CONSTRAINT dm6_note CHECK (note <> ('a'::dm_e)::text)
+
+statement error 2BP01
+DROP TYPE dm_e
+
+statement ok
+INSERT INTO dm6 VALUES (1, 1)
+
+statement ok
+ALTER TABLE dm6 DROP CONSTRAINT dm6_note
+
+statement ok
+DROP TYPE dm_e
+
+statement ok
+DROP DOMAIN dm_n2

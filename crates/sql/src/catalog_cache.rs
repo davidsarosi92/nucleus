@@ -41,8 +41,8 @@ pub(crate) const WATCHED: [(&[u8], &[u8]); 7] = [
     (&[0x00, 0x29], &[0x00, 0x2A]),
     // Schemas (`00 2B`).
     (&[0x00, 0x2B], &[0x00, 0x2C]),
-    // Views (`00 2C`).
-    (&[0x00, 0x2C], &[0x00, 0x2D]),
+    // Views (`00 2C`), domains (`00 2D`).
+    (&[0x00, 0x2C], &[0x00, 0x2E]),
 ];
 
 /// Asks `kv` to watch the catalog.
@@ -61,6 +61,8 @@ pub(crate) enum Part {
     Schema,
     /// A view (`Option<View>`).
     View,
+    /// A type of the database's (`Option<UserType>`).
+    Type,
     /// A model's definition (`Option<Model>`).
     Model,
     /// A sequence's definition (`Option<Arc<Sequence>>`).

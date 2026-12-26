@@ -414,6 +414,9 @@ pub fn fall_back(kv: &Arc<dyn Kv>, reg: &Registry, stmt: &crate::ast::Statement)
         let Some(c) = t.column(column) else {
             return Ok(false);
         };
+        if t.columns[c].domain.is_some() || crate::usertypes::named_domain(&*txn, ty)?.is_some() {
+            return Ok(false);
+        }
         let to = crate::binder::column_type(&*txn, reg, ty)?;
         // Values kept as they are: the catalog's change (or a check).
         let fit = crate::validating::fit(&t.columns[c], to, typmod.max_len, typmod.numeric);
@@ -452,6 +455,12 @@ fn start(
             "column \"{column}\" of relation \"{table}\" does not exist"
         ))
     })?;
+    if t.columns[c].domain.is_some() {
+        return Err(Error::feature(format!(
+            "changing the type of column \"{column}\", of a domain, CONCURRENTLY is not supported"
+        ))
+        .with_hint("ALTER TABLE … ALTER COLUMN … TYPE without CONCURRENTLY changes it."));
+    }
     let to = crate::binder::column_type(&*txn, reg, ty)?;
     crate::binder::check_modifier(to, typmod.max_len)?;
     if let Some(cv) = &t.converting

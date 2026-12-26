@@ -473,6 +473,9 @@ fn begin_type(
     let Some(c) = t.column(column) else {
         return Ok(None);
     };
+    if t.columns[c].domain.is_some() || crate::usertypes::named_domain(&*txn, ty)?.is_some() {
+        return Ok(None);
+    }
     let to = crate::binder::column_type(&*txn, reg, ty)?;
     if fit(&t.columns[c], to, typmod.max_len, typmod.numeric) != Fit::Narrower
         || !in_place(&t, c)

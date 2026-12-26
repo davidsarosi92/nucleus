@@ -390,7 +390,7 @@ fn answer_shape(
             let c = t.columns.iter().find(|c| c.name == o.name);
             (
                 o.name.clone(),
-                c.map(crate::ncatalog::type_text)
+                c.map(crate::ncatalog::base_text)
                     .unwrap_or_else(|| o.ty.to_string()),
                 c.is_some_and(|c| !c.nullable),
             )

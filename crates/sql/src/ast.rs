@@ -909,10 +909,30 @@ pub enum Statement {
         /// Its labels, in order.
         labels: Vec<String>,
     },
-    /// `DROP TYPE [IF EXISTS] name` (an enum).
-    DropType {
-        /// The type's name.
+    /// `CREATE DOMAIN` ([`crate::usertypes`]).
+    CreateDomain(Box<crate::usertypes::CreateDomain>),
+    /// `ALTER DOMAIN name change`.
+    AlterDomain {
+        /// The domain.
         name: String,
+        /// What changes.
+        change: crate::usertypes::DomainChange,
+    },
+    /// `COMMENT ON DOMAIN | TYPE name IS …`.
+    CommentType {
+        /// The type.
+        name: String,
+        /// The comment (`None`: no longer any).
+        text: Option<String>,
+    },
+    /// `DROP TYPE | DOMAIN [IF EXISTS] name, … [CASCADE | RESTRICT]`.
+    DropType {
+        /// The types' names.
+        names: Vec<String>,
+        /// `DROP DOMAIN`: another type is refused.
+        domain: bool,
+        /// `CASCADE`: the columns that have it too.
+        cascade: bool,
         /// `IF EXISTS`.
         if_exists: bool,
     },

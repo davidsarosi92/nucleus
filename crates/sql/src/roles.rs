@@ -579,6 +579,7 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
                 }
             }
             crate::enums::rename_owner(txn, name, to)?;
+            crate::usertypes::rename_owner(txn, name, to)?;
             crate::schemas::rename_owner(txn, name, to)?;
             crate::views::rename_owner(txn, name, to)?;
             crate::secrets::rename_owner(txn, name, to)?;
@@ -614,6 +615,12 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
                         .into_iter()
                         .filter(|e| e.owner.as_deref() == Some(name.as_str()))
                         .map(|e| format!("type {}", e.name)),
+                );
+                owned.extend(
+                    crate::usertypes::all(&*txn)?
+                        .into_iter()
+                        .filter(|t| t.owner == *name)
+                        .map(|t| format!("type {}", t.name)),
                 );
                 owned.extend(
                     crate::secrets::all(&*txn)?

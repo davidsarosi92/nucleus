@@ -125,6 +125,11 @@ pub mod schemas {
     };
 }
 
+/// The domains as modules see them, read-only ([`crate::usertypes`]).
+pub mod usertypes {
+    pub use crate::usertypes::{Check, Domain, UserType, all, definition};
+}
+
 /// The views as modules see them, read-only ([`crate::views`]).
 pub mod views {
     pub use crate::binder::view_write::updatable;
