@@ -52,7 +52,7 @@ pub struct Definition {
 /// A relation that is a query.
 enum Reading {
     View(crate::views::View),
-    Materialized(Table),
+    Materialized(Box<Table>),
 }
 
 impl Reading {
@@ -83,7 +83,7 @@ fn in_order<'a>(
     let mut left: Vec<Reading> = kept
         .into_iter()
         .cloned()
-        .map(Reading::Materialized)
+        .map(|t| Reading::Materialized(Box::new(t)))
         .chain(crate::views::all(txn)?.into_iter().map(Reading::View))
         .collect();
     let mut out = Vec::with_capacity(left.len());

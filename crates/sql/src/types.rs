@@ -63,7 +63,8 @@ pub enum DataType {
 }
 
 impl DataType {
-    /// The array type of a scalar type (`None` for an array).
+    /// The array type of a scalar type (`None` for an array, and for an
+    /// enum: not yet).
     pub fn array_of(self) -> Option<DataType> {
         Some(DataType::Array(match self {
             DataType::Bool => &DataType::Bool,
@@ -84,10 +85,8 @@ impl DataType {
             DataType::Inet => &DataType::Inet,
             DataType::Cidr => &DataType::Cidr,
             DataType::Record => &DataType::Record,
-            // Arrays of registered types and enums: not yet.
-            DataType::Array(_) | DataType::Ext(_) | DataType::Enum(_) => {
-                return None;
-            }
+            DataType::Ext(t) => t.as_element(),
+            DataType::Array(_) | DataType::Enum(_) => return None,
         }))
     }
 
@@ -138,7 +137,8 @@ impl DataType {
                 DataType::Inet => "inet[]",
                 DataType::Cidr => "cidr[]",
                 DataType::Record => "record[]",
-                DataType::Array(_) | DataType::Ext(_) | DataType::Enum(_) => "array",
+                DataType::Ext(t) => t.array_name(),
+                DataType::Array(_) | DataType::Enum(_) => "array",
             },
             DataType::Ext(t) => t.name(),
             DataType::Enum(e) => e.name(),

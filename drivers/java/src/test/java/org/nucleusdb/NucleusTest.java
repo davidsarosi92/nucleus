@@ -132,6 +132,19 @@ public final class NucleusTest {
             equal(r.columns().get(0).type(), "json", "json column type");
             equal(r.rows().get(0).get(0), new Json("{\"a\": null, \"b\": [1, 2.5]}"), "json value");
             equal(errorCode(() -> db.query("SELECT '{bad'::json")), "22P02", "malformed json");
+            // Arrays of json and uuid came with 0.5.0.
+            try {
+                db.query("SELECT ARRAY['1'::json]");
+            } catch (NucleusException e) {
+                equal(e.code(), "0A000", "no arrays of json");
+                return;
+            }
+            UUID u = UUID.fromString("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
+            List<Object> docs = java.util.Arrays.asList(new Json("{\"a\": [1, \"x\"]}"), null, new Json("\"two\""));
+            List<Object> ids = java.util.Arrays.asList(u, null);
+            db.query("CREATE TABLE " + t + "_a (docs JSON[], ids UUID[])");
+            db.query("INSERT INTO " + t + "_a VALUES ($1, $2)", docs, ids);
+            equal(db.query("SELECT docs, ids FROM " + t + "_a").rows(), List.of(List.of(docs, ids)), "arrays of json and uuid");
         }
     }
 

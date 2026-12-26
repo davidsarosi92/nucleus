@@ -148,6 +148,19 @@ int main() {
         CHECK(r.rows[0][0] == Value(Json{"{\"a\": null, \"b\": [1, 2.5]}"}));
         CHECK(r.rows[0][0].str() == "{\"a\": null, \"b\": [1, 2.5]}");
         CHECK(error_code(db, "SELECT '{bad'::json") == "22P02");
+        // Arrays of json and uuid came with 0.5.0.
+        std::string code = error_code(db, "SELECT ARRAY['1'::json]");
+        CHECK(code.empty() || code == "0A000");
+        if (code.empty()) {
+            Value docs(Array{Value(Json{"{\"a\": [1, \"x\"]}"}), Value(), Value(Json{"2"})});
+            Value ids(Array{Value(Uuid::parse("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")), Value()});
+            db.query("CREATE TABLE " + t + "_a (docs JSON[], ids UUID[])");
+            db.query("INSERT INTO " + t + "_a VALUES ($1, $2)", {docs, ids});
+            auto a = db.query("SELECT docs, ids, docs::text FROM " + t + "_a");
+            CHECK(a.rows[0][0] == docs);
+            CHECK(a.rows[0][1] == ids);
+            CHECK(a.rows[0][0].str() == a.rows[0][2].str());
+        }
     }
     {
         // §M14.26's types, natively (protocol version 3).

@@ -3223,12 +3223,20 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_op(")")?;
             }
-            if self.peek_op("[") {
+            let array = self.array_suffix()?;
+            if array && typmod.max_len.is_some() {
                 return Err(Error::feature(format!(
-                    "arrays of type {name} are not supported yet"
+                    "arrays of type {name} with a modifier are not supported; write {name}[]"
                 )));
             }
-            return Ok((SqlType::Named { schema, name }, typmod));
+            return Ok((
+                SqlType::Named {
+                    schema,
+                    name,
+                    array,
+                },
+                typmod,
+            ));
         }
         let ty = DataType::parse(&refs).ok_or_else(|| self.error("expected a type"))?;
         let (ty, typmod) = self.builtin_rest(ty)?;
@@ -3287,7 +3295,17 @@ impl<'a> Parser<'a> {
         } else if ty == DataType::Time {
             self.eat_kws(&["without", "time", "zone"]);
         }
-        // `type[]` (any number of brackets, sizes ignored: one dimension).
+        if self.array_suffix()? {
+            ty = ty
+                .array_of()
+                .ok_or_else(|| Error::feature("arrays of arrays are not supported"))?;
+        }
+        Ok((ty, typmod))
+    }
+
+    /// `[]` after a type's name (any number of brackets, sizes ignored:
+    /// one dimension).
+    fn array_suffix(&mut self) -> Result<bool> {
         let mut array = false;
         while self.peek_op("[") {
             self.pos += 1;
@@ -3297,12 +3315,7 @@ impl<'a> Parser<'a> {
             self.expect_op("]")?;
             array = true;
         }
-        if array {
-            ty = ty
-                .array_of()
-                .ok_or_else(|| Error::feature("arrays of arrays are not supported"))?;
-        }
-        Ok((ty, typmod))
+        Ok(array)
     }
 
     fn column_spec(&mut self) -> Result<ColumnSpec> {
@@ -6960,6 +6973,7 @@ impl<'a> Parser<'a> {
                         ty: SqlType::Named {
                             schema: None,
                             name: w,
+                            array: false,
                         },
                         typmod: TypeMod::default(),
                     }
@@ -7581,8 +7595,7 @@ impl<'a> Parser<'a> {
         let format_json = self.json_format();
         let path = self.json_table_path()?;
         let (wrapper, omit_quotes, written) = self.json_wrapper_quotes()?;
-        let json_typed =
-            matches!(&ty, SqlType::Named { name, .. } if name == "json" || name == "jsonb");
+        let json_typed = matches!(&ty, SqlType::Named { name, array: false, .. } if name == "json" || name == "jsonb");
         let query = format_json || written || json_typed;
         let (on_empty, on_error) =
             self.json_behaviors(if query { "json_query" } else { "json_value" })?;
@@ -8256,6 +8269,7 @@ fn json_type() -> SqlType {
     SqlType::Named {
         schema: None,
         name: "json".into(),
+        array: false,
     }
 }
 

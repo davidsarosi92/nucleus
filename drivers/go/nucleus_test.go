@@ -235,6 +235,25 @@ func TestRegisteredTypes(t *testing.T) {
 	same(t, ints, []int{3, 4})
 }
 
+// Arrays of json and uuid came with 0.5.0.
+func TestJSONAndUUIDArrays(t *testing.T) {
+	c, ctx := open(t)
+	if _, err := c.Exec(ctx, "SELECT ARRAY['1'::json]"); err != nil {
+		var e *Error
+		if !errors.As(err, &e) || e.Code != "0A000" {
+			t.Fatal(err)
+		}
+		t.Skip("an older server")
+	}
+	n := table()
+	u, err := ParseUUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+	check(t, err)
+	exec(t, c, ctx, "CREATE TABLE "+n+" (docs JSON[], ids UUID[])")
+	exec(t, c, ctx, "INSERT INTO "+n+" VALUES ($1, $2)", []any{map[string]any{"a": 1}, nil, JSON{"two"}}, []any{u, nil})
+	same(t, exec(t, c, ctx, "SELECT docs, ids FROM "+n).Rows,
+		rowsOf([]any{[]any{json.RawMessage(`{"a": 1}`), nil, json.RawMessage(`"two"`)}, []any{u, nil}}))
+}
+
 func TestErrors(t *testing.T) {
 	c, ctx := open(t)
 	n := table()

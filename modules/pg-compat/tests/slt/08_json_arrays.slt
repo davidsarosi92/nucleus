@@ -1,0 +1,38 @@
+# Arrays of json and uuid as PostgreSQL's catalogs and functions show them
+# (PLAN.md §M30 A9): each result as PostgreSQL 18 has it.
+
+statement ok
+CREATE TABLE ja (id int PRIMARY KEY, docs jsonb[], ids uuid[] DEFAULT '{}')
+
+statement ok
+INSERT INTO ja VALUES (1, '{1,"\"two\""}', DEFAULT)
+
+query TTT
+SELECT pg_typeof(ids), pg_typeof(ids[1]), pg_typeof(array_agg(ids[1])) FROM ja GROUP BY ids
+----
+uuid[] uuid uuid[]
+
+# nucleus-only: PostgreSQL's jsonb is nucleus's json.
+query T
+SELECT pg_typeof(array_agg(docs[1])) FROM ja
+----
+json[]
+
+query TTT
+SELECT a.attname, format_type(a.atttypid, a.atttypmod), t.typname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = 'ja'::regclass AND a.attnum > 0 ORDER BY a.attnum
+----
+id integer int4
+docs jsonb[] _jsonb
+ids uuid[] _uuid
+
+query TTT
+SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'ja' ORDER BY ordinal_position
+----
+id integer int4
+docs ARRAY _jsonb
+ids ARRAY _uuid
+
+query T
+SELECT e.typname FROM pg_type a JOIN pg_type e ON e.oid = a.typelem WHERE a.oid = to_regtype('jsonb[]')
+----
+jsonb

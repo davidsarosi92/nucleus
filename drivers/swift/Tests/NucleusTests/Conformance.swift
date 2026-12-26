@@ -121,6 +121,15 @@ enum Conformance {
         XCTAssertEqual(r.columns[0].type, "json")
         XCTAssertEqual(r.rows[0][0], .json("{\"a\": null, \"b\": [1, 2.5]}"))
         assertFails("22P02") { try db.query("SELECT '{bad'::json") }
+        // Arrays of json and uuid came with 0.5.0.
+        guard (try? db.query("SELECT ARRAY['1'::json]")) != nil else { return }
+        let docs = Value.array([.json("{\"a\": [1, \"x\"]}"), .null, .json("2")])
+        let ids = Value.array([.uuid(UUID(uuidString: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")!), .null])
+        try db.query("CREATE TABLE \(t)_a (docs JSON[], ids UUID[])")
+        try db.query("INSERT INTO \(t)_a VALUES ($1, $2)", [docs, ids])
+        let a = try db.query("SELECT docs, ids FROM \(t)_a").rows[0]
+        XCTAssertEqual(a[0], docs)
+        XCTAssertEqual(a[1], ids)
     }
 
     static func errors(_ db: Connection) throws {

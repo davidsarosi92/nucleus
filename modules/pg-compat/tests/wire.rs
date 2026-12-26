@@ -441,6 +441,28 @@ fn json_through_a_real_driver() {
         panic!("{text:?}")
     };
     assert_eq!(r.get(0), Some("{\"a\": null, \"b\": [1, 2.5]}"));
+    // `jsonb[]` (oid 3807), in binary both ways; `json[]` (199) taken.
+    pg.batch_execute("CREATE TABLE ja (id INT PRIMARY KEY, docs JSONB[])")
+        .unwrap();
+    let docs = || {
+        vec![
+            Some(Jsonb("{\"a\": 1}".into())),
+            None,
+            Some(Jsonb("2".into())),
+        ]
+    };
+    pg.execute("INSERT INTO ja VALUES (1, $1)", &[&docs()])
+        .unwrap();
+    let json = pg
+        .prepare_typed("INSERT INTO ja VALUES (2, $1)", &[Type::JSON_ARRAY])
+        .unwrap();
+    pg.execute(&json, &[&docs()]).unwrap();
+    let rows = pg
+        .query("SELECT docs FROM ja WHERE docs = $1", &[&docs()])
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].columns()[0].type_(), &Type::JSONB_ARRAY);
+    assert_eq!(rows[1].get::<_, Vec<Option<Jsonb>>>(0), docs());
 }
 
 /// A uuid as PostgreSQL drivers see it: type `uuid` (oid 2950), its 16

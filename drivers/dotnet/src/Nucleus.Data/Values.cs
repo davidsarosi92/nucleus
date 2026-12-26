@@ -172,6 +172,14 @@ internal static class Values
         }
         // Numerics as decimals, unless one does not fit.
         Type type = numerics ? typeof(NucleusNumeric?) : ElementType(element);
+        // An array of a registered type is said to be of text (the protocol
+        // has no name for it): its values tell which.
+        if (type == typeof(string) && Array.Find(items, x => x is not null) is { } first and not string)
+        {
+            Type t = first.GetType();
+            type = !Array.TrueForAll(items, x => x is null || x.GetType() == t) ? typeof(object)
+                : t.IsValueType ? typeof(Nullable<>).MakeGenericType(t) : t;
+        }
         if (type == typeof(object)) return items;
         var a = Array.CreateInstance(type, n);
         for (int i = 0; i < n; i++)

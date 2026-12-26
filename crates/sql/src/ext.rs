@@ -1460,6 +1460,11 @@ pub struct TypeEntry {
     name: &'static str,
     id: u32,
     imp: Arc<dyn Type>,
+    /// Itself as an array's element, its array's name and descriptor
+    /// (made when first asked for).
+    element: OnceLock<DataType>,
+    array_name: OnceLock<String>,
+    array: OnceLock<crate::builtin::ArrayOf>,
 }
 
 /// A registered type's stable id: the FNV-1a hash of its name — the same
@@ -1488,6 +1493,25 @@ impl TypeRef {
     /// Its stable id ([`type_id_of`] its name).
     pub fn id(self) -> u32 {
         self.0.id
+    }
+
+    /// The type as an array type holds its element's.
+    pub(crate) fn as_element(self) -> &'static DataType {
+        self.0.element.get_or_init(|| DataType::Ext(self))
+    }
+
+    /// Its array type's name (`json[]`).
+    pub(crate) fn array_name(self) -> &'static str {
+        self.0
+            .array_name
+            .get_or_init(|| format!("{}[]", self.0.name))
+    }
+
+    /// Its array type's descriptor.
+    pub(crate) fn array_type(self) -> &'static dyn Type {
+        self.0
+            .array
+            .get_or_init(|| crate::builtin::ArrayOf::new(self))
     }
 
     /// The interned type called `name`, if a registry has registered one
@@ -1784,6 +1808,9 @@ fn intern(t: Arc<dyn Type>) -> Result<TypeRef> {
         name: Box::leak(t.name().to_string().into_boxed_str()),
         id,
         imp: t,
+        element: OnceLock::new(),
+        array_name: OnceLock::new(),
+        array: OnceLock::new(),
     }));
     let r = TypeRef(entry);
     map.by_name.insert(entry.name.to_string(), r);

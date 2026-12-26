@@ -4333,13 +4333,31 @@ and batch paid).
 | interval | `INTERVAL` | months, days, µs (kept apart) |
 | inet | `INET` | an IPv4 or IPv6 address, optionally with a mask length |
 | cidr | `CIDR` | an IPv4 or IPv6 network (host bits zero) |
-| arrays | `type[]` | one dimension, elements of the type or NULL |
+| arrays | `type[]` | one dimension, elements of the type or NULL; of registered types too (`json[]`, `uuid[]`, §8.12) |
 | uuid | `UUID` | 16 bytes, a registered type (§8.12) |
 | vector | `VECTOR`, `VECTOR(n)` | 1–16000 `float4` components, a registered type (§8.12) |
 | sparsevec | `SPARSEVEC`, `SPARSEVEC(n)` | up to 10⁹ dimensions, 16000 of them non-zero, a registered type (§8.12) |
 | json | `JSON`, `JSONB` | a JSON value in a binary form read in place, a registered type (§8.31) |
 | enums | `CREATE TYPE name AS ENUM (…)` | a label of the database's enum |
 | registered types | their name (`geopoint`) | a module's type: its canonical bytes (§8.12) |
+
+> **New in 0.5.0.** Arrays of `json`, `uuid` and every other registered
+> type: `json[]`, `uuid[]`, `vector[]`.
+
+**Arrays of registered types** (`json[]`, `uuid[]`, a module's
+`geopoint[]`) are arrays as `int[]` is one: columns, casts (`'{1,2}'::json[]`,
+to and from `text[]`), `ARRAY[…]`, `ARRAY(SELECT …)`, `array_agg`,
+subscripts and slices, `||`, `= ANY (…)`, `unnest`.  Their text form is an
+array's around the elements' own, quoted where it must be:
+`{1,"{\"a\":2}"}`.  They compare, group, sort and are
+indexed where their element type has an order (`json`, `uuid`; not
+otherwise: `42883`).  No modifier in them (`vector(3)[]` is `0A000`: write
+`vector[]`), and no arrays of enums yet.  `json_agg` makes one JSON value,
+`array_agg` of `json` an array of them.  A table with such a column is
+refused by a release before 0.5.0 (`XX000 unknown column type tag`), and
+there `DROP TABLE` and `nc_catalog.tables` fail for the whole database
+while it has one; its other tables are read and written.  Going back to
+0.5.0, everything is as it was.
 
 **`uuid`** is the first type built as a registered one (`uuid.rs`):
 input as 32 hex digits in either case, a hyphen allowed after any group of
@@ -9826,8 +9844,8 @@ of `*`) and `json_object_keys`; aggregates
 `json_agg(x)` (`NULL`s as `null`) and `json_object_agg(k, v)`.  Errors
 are PostgreSQL's (`22023 cannot delete from scalar`, `22P02 path
 element at position 1 is not an integer: "x"`, `22004` a `NULL` path
-step or key, `2202E` uneven arrays).  Not there yet: arrays of `json` (no
-`json[]`), `row_to_json` and `SELECT json_each(j)` (no row values:
+step or key, `2202E` uneven arrays).  Not there yet:
+`row_to_json` and `SELECT json_each(j)` (no row values:
 `json_build_object`, and `json_each` in `FROM`), and `jsonb`'s raw-scalar quirk
 (`'1'::jsonb -> 0` is `1` there, `NULL` here).
 
@@ -14998,7 +15016,8 @@ every version, as PostgreSQL writes it: `(1,"a b",)`.
 
 **Types** (in Columns): a `u8` tag — 0 unknown (sent as text), 1 boolean,
 2 bigint, 3 double precision, 4 text, 5 numeric, 6 date, 7 timestamp, 8
-timestamptz, 9 interval, 10 array followed by the element's tag, 11 a
+timestamptz, 9 interval, 10 array followed by the element's tag (one of a
+registered type is told as text's, 4: each value in it names its type), 11 a
 registered type followed by its name (a string: `uuid`); version 3: 12
 smallint, 13 integer, 14 real, 15 bytea, 16 time, 17 `char(n)`, 18 inet,
 19 cidr, 20 an enum followed by its name.

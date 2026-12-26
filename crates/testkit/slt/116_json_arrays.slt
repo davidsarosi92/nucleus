@@ -1,0 +1,194 @@
+# Arrays of json, uuid and other registered types (PLAN.md §M30 A9): each
+# result as PostgreSQL 18 has it.
+
+statement ok
+CREATE TABLE ja (id int PRIMARY KEY, docs jsonb[], ids uuid[] DEFAULT '{}')
+
+statement ok
+INSERT INTO ja VALUES (1, ARRAY['1', '"two"', '[3]']::jsonb[], ARRAY['00000000-0000-0000-0000-000000000001'::uuid]), (2, '{}', NULL), (3, NULL, '{NULL}')
+
+statement ok
+INSERT INTO ja (id, docs) VALUES (4, ARRAY[NULL, '{"a": 1}'::jsonb]), (5, '{"{\"a\": 2, \"b\": [1]}",NULL,true}')
+
+query IT
+SELECT id, docs FROM ja WHERE id < 4 ORDER BY id
+----
+1 {1,"\"two\"",[3]}
+2 {}
+3 NULL
+
+query ITT
+SELECT id, ids, ids[1] FROM ja ORDER BY id
+----
+1 {00000000-0000-0000-0000-000000000001} 00000000-0000-0000-0000-000000000001
+2 NULL NULL
+3 {NULL} NULL
+4 {} NULL
+5 {} NULL
+
+query ITTI
+SELECT id, docs[2] ->> 'a', docs[1] ->> 'b', array_length(docs, 1) FROM ja ORDER BY id
+----
+1 NULL NULL 3
+2 NULL NULL NULL
+3 NULL NULL NULL
+4 1 NULL 2
+5 NULL [1] 3
+
+query IT
+SELECT id, d ->> 'a' FROM ja, unnest(docs) AS d WHERE id IN (4, 5) ORDER BY id, d ->> 'a'
+----
+4 1
+4 NULL
+5 2
+5 NULL
+5 NULL
+
+query T
+SELECT unnest(docs) FROM ja WHERE id = 1
+----
+1
+"two"
+[3]
+
+query T
+SELECT array_agg(d ORDER BY d) FROM (VALUES ('3'::jsonb), ('1'), ('2')) AS v (d)
+----
+{1,2,3}
+
+query T
+SELECT ARRAY(SELECT to_jsonb(i) FROM generate_series(1, 3) AS i)
+----
+{1,2,3}
+
+query BBB
+SELECT ARRAY['1'::jsonb, '2'] = ARRAY['1.0'::jsonb, '2'], ARRAY['1'::jsonb] < ARRAY['2'::jsonb], '1'::jsonb = ANY (ARRAY['2'::jsonb, '1'])
+----
+true true true
+
+query I
+SELECT id FROM ja WHERE '"two"'::jsonb = ANY (docs)
+----
+1
+
+query I
+SELECT id FROM ja WHERE '00000000-0000-0000-0000-000000000001' = ANY (ids)
+----
+1
+
+query T
+SELECT docs || '4'::jsonb FROM ja WHERE id = 1
+----
+{1,"\"two\"",[3],4}
+
+query T
+SELECT docs || ARRAY['4', '5']::jsonb[] FROM ja WHERE id = 1
+----
+{1,"\"two\"",[3],4,5}
+
+query T
+SELECT array_append(docs, '4'::jsonb) FROM ja WHERE id = 1
+----
+{1,"\"two\"",[3],4}
+
+query T
+SELECT docs[2:3] FROM ja WHERE id = 1
+----
+{"\"two\"",[3]}
+
+query T
+SELECT to_jsonb(docs) FROM ja WHERE id = 1
+----
+[1, "two", [3]]
+
+query T
+SELECT docs::text[] FROM ja WHERE id = 1
+----
+{1,"\"two\"",[3]}
+
+query T
+SELECT '{1,2}'::text[]::jsonb[]
+----
+{1,2}
+
+query T
+SELECT cardinality(docs) FROM ja WHERE id = 5
+----
+3
+
+query I
+UPDATE ja SET docs[1] = '9' WHERE id = 1 RETURNING id
+----
+1
+
+query T
+SELECT docs FROM ja WHERE id = 1
+----
+{9,"\"two\"",[3]}
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT docs FROM (SELECT docs FROM ja UNION ALL SELECT docs FROM ja) AS x) AS y
+----
+5
+
+query TI
+SELECT docs, count(*) FROM (VALUES ('{1,2}'::jsonb[]), ('{1.0,2}'), ('{2}')) AS v (docs) GROUP BY docs ORDER BY count(*) DESC
+----
+{1,2} 2
+{2} 1
+
+query I
+SELECT id FROM ja ORDER BY docs NULLS FIRST, id LIMIT 2
+----
+3
+2
+
+statement error 22P02
+SELECT '{nope}'::jsonb[]
+
+statement error 22P02
+SELECT '{nope}'::uuid[]
+
+statement error 22P02
+INSERT INTO ja VALUES (9, '{"{"}', NULL)
+
+statement error 42704
+SELECT '{}'::nosuch[]
+
+statement error 42704
+CREATE TABLE jn (a nosuch[])
+
+statement ok
+CREATE UNIQUE INDEX ja_ids ON ja (ids) WHERE cardinality(ids) > 0
+
+statement error 23505
+INSERT INTO ja VALUES (10, NULL, '{00000000-0000-0000-0000-000000000001}')
+
+query I
+SELECT id FROM ja WHERE ids = '{00000000-0000-0000-0000-000000000001}'
+----
+1
+
+statement ok
+ALTER TABLE ja ADD COLUMN more jsonb[] NOT NULL DEFAULT '{7}'
+
+query T
+SELECT DISTINCT more FROM ja
+----
+{7}
+
+statement ok
+ALTER TABLE ja ALTER COLUMN more TYPE text[] USING more::text[]
+
+query T
+SELECT DISTINCT more FROM ja
+----
+{7}
+
+statement ok
+CREATE TABLE jc AS SELECT id, docs FROM ja
+
+query T
+SELECT d FROM jc, unnest(docs) WITH ORDINALITY AS u (d, n) WHERE id = 5 AND n = 3
+----
+true

@@ -171,6 +171,34 @@ test("json", async () => {
   await db.close();
 });
 
+test("arrays of json and uuid", async (x) => {
+  const db = await connect(options);
+  const t = table();
+  const u = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+  try {
+    await db.query("SELECT ARRAY['1'::json]");
+  } catch (e) {
+    assert.equal((e as NucleusError).code, "0A000");
+    await db.close();
+    return x.skip("arrays of json came with 0.5.0");
+  }
+  await db.query(`CREATE TABLE ${t} (id INT PRIMARY KEY, docs JSON[], ids UUID[])`);
+  await db.query(`INSERT INTO ${t} VALUES (1, $1, $2), (2, NULL, '{}')`, [
+    [{ a: [1, "x"] }, null, new Json("two"), new Json([3])],
+    [u, null],
+  ]);
+  const want = [
+    [[{ a: [1, "x"] }, null, "two", [3]], [u, null]],
+    [null, []],
+  ];
+  assert.deepEqual((await db.query(`SELECT docs, ids FROM ${t} ORDER BY id`)).rows, want);
+  for await (const b of await db.batches(`SELECT docs, ids FROM ${t} ORDER BY id`)) {
+    assert.deepEqual(b.column("docs").get(0), want[0][0]);
+    assert.deepEqual(b.column("ids").get(0), want[0][1]);
+  }
+  await db.close();
+});
+
 test("vector", async () => {
   const db = await connect(options);
   const t = table();

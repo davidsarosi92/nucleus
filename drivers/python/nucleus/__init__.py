@@ -2109,6 +2109,23 @@ def _arrow_type(c):
     }.get(c.tag, pa.binary(16) if _width(c) == 16 else pa.string())
 
 
+def _arrow_items(slot):
+    """An array's elements as ``to_arrow`` gives them, each with its kind:
+    json as its text, a uuid as its."""
+    r = _Reader(slot, json_text=True)
+    r.u8()
+    (n,) = r.unpack("<I")
+    out = []
+    for _ in range(n):
+        kind = None
+        if r.b[r.at] == _EXT:
+            (m,) = _struct.unpack_from("<I", r.b, r.at + 1)
+            kind = bytes(r.b[r.at + 5:r.at + 5 + m]).decode("utf-8")
+        v = r.value()
+        out.append((kind, str(v) if kind == "uuid" else v))
+    return out
+
+
 class ColumnBatch:
     """One column of a ``Batch``: ``to_numpy()``, ``to_arrow()``,
     ``to_list()``; ``is_null(i)``."""
@@ -2311,6 +2328,13 @@ class ColumnBatch:
         if c.tag == 9:
             values = [None if v is None else (v.months, v.days, v.microseconds * 1000) for v in self.to_list()]
             return pa.array(values, type=t)
+        if c.tag == 10:
+            values = [None if self.is_null(i) else _arrow_items(self._slot(i)) for i in range(n)]
+            kinds = {k for v in values if v is not None for k, _ in v}
+            # (A registered type's elements as text, as its column is: json
+            # of any shape in one array, a uuid.)
+            if kinds & {"json", "uuid"}:
+                return pa.array([None if v is None else [x for _, x in v] for v in values], type=pa.list_(pa.string()))
         values = self.to_list()
         if c.tag == 5:
             return pa.array(values)

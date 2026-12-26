@@ -23083,10 +23083,32 @@ has the feature), DOCS, changelog.
     login on other systems too, with the safe way beside it (`REVOKE
     EXECUTE … FROM PUBLIC`, a role of its own with few rights, a fixed
     `search_path`); and that another system is read, never written.
-- **A9 — forms met missing on the way** (the owner, 2026-12-26: collect
-  them and build them in): `CREATE VIEW`; set-returning functions in the
-  select list (`SELECT unnest(a)`, `generate_series`, `json_each`);
-  dollar-quoted strings (`$$ … $$`, which A8 needs anyway); `json[]`.
+- **A9 — forms met missing on the way** ✅ 2026-12-26 (the owner: collect
+  them and build them in).  What each means is PostgreSQL 18's, from its
+  documentation, its answers compared (`scripts/slt-pg.py`):
+  - *Dollar-quoted strings* (`$$ … $$`, `$tag$`), which A8 needs.
+  - *Views* (`114_views.slt`): `CREATE [OR REPLACE] VIEW`, `ALTER`,
+    `DROP`, written through where simple, `WITH CHECK OPTION`,
+    `security_invoker` and `security_barrier`.  Read as their query
+    planned in place: a sum over a view of 500 000 rows takes what the
+    query written out takes (6–7 ms).  On the way: `RETURNING` asks for
+    `SELECT`.
+  - *Set-returning functions in the select list* (`115_sets.slt`): planned
+    as a lateral function of `FROM`; 200 000 rows of three values take
+    0.12 s, as written in `FROM`.
+  - *Arrays of registered types* (`116_json_arrays.slt`): `json[]` was
+    asked for, `uuid[]` and the others come by the same code.  The
+    protocol tells their column as an array of text, as it had to: drivers
+    of every version read one byte there.  Each value names its type.
+  Met and left: `json_each(…)` in the select list and `row_to_json` (they
+  need row values with names); arrays of enums; a modifier in an array
+  (`vector(3)[]`); `string_to_array`, `string_to_table`,
+  `regexp_match(es)`, `regexp_split_to_*`, `regexp_count`,
+  `generate_subscripts`, `array_position`, `array_remove`, `trim_array`,
+  `array_fill`, `array_dims`, `num_nonnulls`, `format`; `TABLE t`, `ROWS
+  FROM (…)`, `unnest(a, b)`, `OVERLAPS`, `SIMILAR TO`, `FETCH … WITH
+  TIES`, `b'…'`, `x'…'`, `U&'…'`; a server-side file in `COPY`; `TIMETZ`;
+  arrays of several dimensions.
 - **A10 — schedules** (the owner, 2026-12-26; after A8).  `CREATE SCHEDULE
   name CRON '0 3 * * *' [TIME ZONE 'Europe/Budapest'] AS statement` — a
   `CALL`, or any one statement —, or `EVERY '15 minutes'` where a cron

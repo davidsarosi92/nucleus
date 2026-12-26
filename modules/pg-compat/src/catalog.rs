@@ -956,9 +956,20 @@ pub fn type_oid(t: DataType) -> i64 {
             DataType::Inet => 1041,
             DataType::Cidr => 651,
             DataType::Record => 2287,
-            DataType::Array(_) | DataType::Ext(_) | DataType::Enum(_) => 0,
+            // A registered type's, where it has one; else shown as text's.
+            DataType::Ext(_) => {
+                let e = type_oid(*e);
+                (TYPES.iter().find(|t| t.0 == e && t.5 != 0)).map_or(1009, |t| t.5)
+            }
+            DataType::Array(_) | DataType::Enum(_) => 0,
         },
     }
+}
+
+/// The element type of the array type `oid`.
+pub fn element_oid(oid: i32) -> Option<i32> {
+    let t = TYPES.iter().find(|t| t.0 == i64::from(oid))?;
+    i32::try_from(t.4).ok().filter(|&e| t.3 == "A" && e != 0)
 }
 
 /// `(oid, name, length, category, element, array, collation)` of the types

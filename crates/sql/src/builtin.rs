@@ -2136,6 +2136,60 @@ impl Type for RecordType {
     }
 }
 
+/// The [`Type`] of an array of a registered type (`json[]`): compared
+/// element by element where its element type has an order (arrays are
+/// compared by order alone), a value's text the array form around the
+/// elements'.
+pub struct ArrayOf {
+    element: crate::ext::TypeRef,
+    ordered: bool,
+}
+
+impl ArrayOf {
+    pub(crate) fn new(element: crate::ext::TypeRef) -> Self {
+        let t = element.imp();
+        ArrayOf {
+            element,
+            ordered: t.equality().is_some() && t.hashing().is_some() && t.ordering().is_some(),
+        }
+    }
+}
+
+impl Type for ArrayOf {
+    fn name(&self) -> &str {
+        self.element.array_name()
+    }
+    fn category(&self) -> &str {
+        "array"
+    }
+    fn input(&self, text: &str) -> Result<Value> {
+        Value::Text(text.to_string()).cast(DataType::Array(self.element.as_element()))
+    }
+    fn output(&self, v: &Value) -> String {
+        v.render()
+    }
+    fn equality(&self) -> Option<&dyn Equality> {
+        self.ordered.then_some(&Native)
+    }
+    fn hashing(&self) -> Option<&dyn Hashing> {
+        self.ordered.then_some(&Native)
+    }
+    fn ordering(&self) -> Option<&dyn TotalOrder> {
+        self.ordered.then_some(&Native)
+    }
+    fn key_encoding(&self) -> Option<&dyn KeyEncoding> {
+        (self.ordered && self.element.imp().key_encoding().is_some()).then_some(&Native)
+    }
+    fn examples(&self) -> Vec<Value> {
+        let mut out = vec![Value::Array(Vec::new()), Value::Array(vec![Value::Null])];
+        for v in self.element.imp().examples().into_iter().take(3) {
+            out.push(Value::Array(vec![v.clone()]));
+            out.push(Value::Array(vec![v, Value::Null]));
+        }
+        out
+    }
+}
+
 /// The [`Type`] behind any type: a built-in one's descriptor (and its
 /// array's), or a registered type's own.
 pub fn type_of(ty: DataType) -> &'static dyn Type {
@@ -2148,6 +2202,9 @@ pub fn type_of(ty: DataType) -> &'static dyn Type {
     }
     if let DataType::Record = ty {
         return &RecordType;
+    }
+    if let DataType::Array(DataType::Ext(t)) = ty {
+        return t.array_type();
     }
     let all = ALL.get_or_init(|| {
         let mut all: Vec<BuiltinType> = TYPES

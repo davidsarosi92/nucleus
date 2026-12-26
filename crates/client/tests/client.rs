@@ -2177,6 +2177,59 @@ fn the_database_named_is_a_branch() {
     }
 }
 
+/// Arrays of json and uuid (§M30 A9): both ways, in rows, in columnar
+/// batches and by a binary `COPY` — each element says its type, the column
+/// is told as an array of text.
+#[test]
+fn arrays_of_json_and_uuid() {
+    let mut c = Client::connect(config(start(None))).unwrap();
+    let docs = Value::Array(vec![
+        Value::Json(r#"{"a": [1, "x"]}"#.into()),
+        Value::Null,
+        Value::Json("2".into()),
+    ]);
+    let ids = Value::Array(vec![Value::Uuid([7; 16]), Value::Null]);
+    let rows = vec![
+        vec![Value::Integer(1), docs.clone(), ids.clone()],
+        vec![Value::Integer(2), Value::Null, Value::Array(vec![])],
+    ];
+    c.execute(
+        "CREATE TABLE ja (id INT PRIMARY KEY, docs JSON[], ids UUID[])",
+        &[],
+    )
+    .unwrap();
+    for r in &rows {
+        c.execute("INSERT INTO ja VALUES ($1, $2, $3)", r).unwrap();
+    }
+    let sql = "SELECT * FROM ja ORDER BY id";
+    let r = c.execute(sql, &[]).unwrap();
+    assert_eq!(r.rows, rows);
+    assert_eq!(r.columns[1].ty, Type::Array(Box::new(Type::Text)));
+    let mut back = Vec::new();
+    let mut batches = c.batches(sql, &[], 0).unwrap();
+    for b in &mut batches {
+        let b = b.unwrap();
+        for i in 0..b.rows() {
+            back.push((0..3).map(|c| b.value(i, c).unwrap()).collect::<Vec<_>>());
+        }
+    }
+    drop(batches);
+    assert_eq!(back, rows);
+    c.execute(
+        "CREATE TABLE jb (id INT PRIMARY KEY, docs JSON[], ids UUID[])",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(c.copy_rows("COPY jb FROM STDIN", rows.clone()).unwrap(), 2);
+    let q = "SELECT * FROM jb ORDER BY id";
+    assert_eq!(c.execute(q, &[]).unwrap().rows, rows);
+    // An array of json where one of uuid is wanted.
+    match c.execute("INSERT INTO ja VALUES (3, NULL, $1)", &[docs]) {
+        Err(Error::Server(e)) => assert_eq!(e.code, "22P02"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// PLAN.md §M16 Q4: a collection's documents through `O` messages — every
 /// request, in a transaction with a table, and the errors.
 #[test]

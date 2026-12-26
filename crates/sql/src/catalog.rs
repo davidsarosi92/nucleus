@@ -1216,13 +1216,8 @@ impl Table {
             .str(&self.name)
             .u32(self.columns.len() as u32);
         for c in &self.columns {
-            w.str(&c.name).u8(type_tag(c.ty));
-            if let DataType::Ext(t) = c.ty {
-                w.str(t.name());
-            }
-            if let DataType::Enum(e) = c.ty {
-                w.str(e.name());
-            }
+            w.str(&c.name);
+            write_type(&mut w, c.ty);
             w.u8(u8::from(c.nullable))
                 .opt_str(c.default.as_deref())
                 .u32(c.max_len.map_or(0, |n| n + 1));
@@ -1597,11 +1592,7 @@ impl Table {
         let mut columns = Vec::with_capacity(n);
         for _ in 0..n {
             let name = r.str()?;
-            let ty = match r.u8()? {
-                EXT_TAG => DataType::Ext(crate::ext::TypeRef::named_or_missing(&r.str()?)),
-                ENUM_TAG => DataType::Enum(crate::enums::EnumRef::named(&r.str()?)),
-                tag => type_of_tag(tag)?,
-            };
+            let ty = read_type(&mut r)?;
             let nullable = r.u8()? == 1;
             let default = r.opt_str()?;
             let max_len = match r.u32()? {
@@ -2144,16 +2135,20 @@ fn action_of_tag(t: u8) -> Result<FkAction> {
 
 /// A registered type's column tag; its name follows.
 const EXT_TAG: u8 = 0x7F;
+/// The tag of an array of a registered type; the element's name follows.
+const EXT_ARRAY_TAG: u8 = 0x80 | EXT_TAG;
 const RECORD_TAG: u8 = 0x7D;
 /// An enum's column tag; its name follows.
 const ENUM_TAG: u8 = 0x7E;
 
 /// A type as a column's is written: its tag, then a registered type's
-/// or an enum's name.
+/// or an enum's name.  (An array of a registered type, since 0.5.0, is
+/// [`EXT_ARRAY_TAG`] and the element's name: a tag older releases do not
+/// know, so they refuse the table.)
 pub(crate) fn write_type(w: &mut Writer, t: DataType) {
     w.u8(type_tag(t));
-    if let DataType::Ext(t) = t {
-        w.str(t.name());
+    if let DataType::Ext(e) = t.element().unwrap_or(t) {
+        w.str(e.name());
     }
     if let DataType::Enum(e) = t {
         w.str(e.name());
@@ -2164,6 +2159,9 @@ pub(crate) fn write_type(w: &mut Writer, t: DataType) {
 pub(crate) fn read_type(r: &mut Reader) -> Result<DataType> {
     Ok(match r.u8()? {
         EXT_TAG => DataType::Ext(crate::ext::TypeRef::named_or_missing(&r.str()?)),
+        EXT_ARRAY_TAG => {
+            DataType::Array(crate::ext::TypeRef::named_or_missing(&r.str()?).as_element())
+        }
         ENUM_TAG => DataType::Enum(crate::enums::EnumRef::named(&r.str()?)),
         tag => type_of_tag(tag)?,
     })

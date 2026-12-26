@@ -159,6 +159,27 @@ class Conformance(unittest.TestCase):
                 self.assertEqual(b.column(0).to_list()[:2], [{"name": "Ann", "tags": ["a", "b"], "n": 2.5},
                                                           [1, "two", None]])
 
+    def test_json_and_uuid_arrays(self):
+        with connect() as c:
+            try:
+                c.execute("SELECT ARRAY['1'::json]")
+            except nucleus.Error as e:
+                self.assertEqual(e.code, "0A000")
+                self.skipTest("arrays of json came with 0.5.0")
+            t, u = table(), uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+            c.execute(f"CREATE TABLE {t} (id INT PRIMARY KEY, docs JSON[], ids UUID[])")
+            docs = [{"a": [1, "x"]}, None, nucleus.Json("two"), nucleus.Json([3])]
+            c.execute(f"INSERT INTO {t} VALUES (1, $1, $2), (2, NULL, '{{}}')", [docs, [u, None]])
+            r = c.execute(f"SELECT docs, ids, docs[1] FROM {t} ORDER BY id")
+            want = [([{"a": [1, "x"]}, None, "two", [3]], [u, None], {"a": [1, "x"]}), (None, [], None)]
+            self.assertEqual(r.rows, want)
+            for b in c.batches(f"SELECT docs, ids FROM {t} ORDER BY id"):
+                self.assertEqual(b.column(0).to_list(), [w[0] for w in want])
+                self.assertEqual(b.column(1).to_list(), [w[1] for w in want])
+                if _has("pyarrow"):
+                    self.assertEqual(b.column(0).to_arrow().to_pylist(), [['{"a": [1, "x"]}', None, '"two"', "[3]"], None])
+                    self.assertEqual(b.column(1).to_arrow().to_pylist(), [[str(u), None], []])
+
     def test_sparse_vector(self):
         t = table()
         sv = nucleus.SparseVector

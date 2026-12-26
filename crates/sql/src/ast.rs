@@ -2529,6 +2529,8 @@ pub enum SqlType {
         schema: Option<String>,
         /// The name.
         name: String,
+        /// `[]` after it: an array of the type.
+        array: bool,
     },
 }
 

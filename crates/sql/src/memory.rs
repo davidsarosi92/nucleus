@@ -317,6 +317,7 @@ pub(crate) fn clauses(r: &ast::Remember) -> ast::Query {
             ast::SqlType::Named {
                 schema: None,
                 name: "uuid".into(),
+                array: false,
             },
         ),
     ];

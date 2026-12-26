@@ -120,6 +120,7 @@ pub(crate) fn create(
             SqlType::Named {
                 schema: None,
                 name: "json".into(),
+                array: false,
             }
         },
         max_len: None,

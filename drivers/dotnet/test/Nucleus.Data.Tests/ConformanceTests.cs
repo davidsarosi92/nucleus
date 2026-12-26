@@ -137,6 +137,32 @@ internal static partial class Tests
     }
 
     [Test]
+    private static void JsonAndUuidArrays()
+    {
+        string t = Table();
+        using var c = Connect();
+        try
+        {
+            Scalar(c, "SELECT ARRAY['1'::json]");
+        }
+        catch (NucleusException e) when (e.SqlState == "0A000")
+        {
+            return; // (They came with 0.5.0.)
+        }
+        var u = Guid.Parse("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
+        Run(c, $"CREATE TABLE {t} (docs JSON[], ids UUID[])");
+        c.ExecuteMany($"INSERT INTO {t} VALUES ($1, $2)",
+            [[new object?[] { new NucleusJson("{\"a\": [1, \"x\"]}"), null, new NucleusJson("2") }, new Guid?[] { u, null }]]);
+        using var command = c.CreateCommand($"SELECT docs, ids FROM {t}");
+        using var r = command.ExecuteReader();
+        r.Read();
+        Equal(new string?[] { "{\"a\": [1, \"x\"]}", null, "2" }, (string?[])r.GetValue(0));
+        Equal("x", (string?)r.GetFieldValue<JsonNode[]>(0)[0]["a"]![1]);
+        Equal(new Guid?[] { u, null }, (Guid?[])r.GetValue(1));
+        Equal(new Guid?[] { u, null }, r.GetFieldValue<Guid?[]>(1));
+    }
+
+    [Test]
     private static void Vectors()
     {
         string t = Table();

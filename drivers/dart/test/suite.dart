@@ -276,6 +276,37 @@ void conformance() {
     await fails('22P02', () => db.query("SELECT '{bad'::json"));
   });
 
+  dbTest('arrays of json and uuid', (db) async {
+    try {
+      await db.query("SELECT ARRAY['1'::json]");
+    } on NucleusError catch (e) {
+      eq(e.code, '0A000'); // (They came with 0.5.0.)
+      return;
+    }
+    final t = table();
+    const u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+    await db.query('CREATE TABLE $t (docs JSON[], ids UUID[])');
+    await db.query('INSERT INTO $t VALUES (\$1, \$2)', [
+      [
+        {
+          'a': [1, 'x'],
+        },
+        null,
+        const Json.text('2'),
+      ],
+      [u, null],
+    ]);
+    final r = await db.query('SELECT docs, ids::text[] FROM $t');
+    eq(r.rows[0][0], [
+      {
+        'a': [1, 'x'],
+      },
+      null,
+      2,
+    ]);
+    eq(r.rows[0][1], [u, null]);
+  });
+
   dbTest('errors', (db) async {
     await fails('42P01', () => db.query('SELECT * FROM nosuch'));
     await fails('22012', () => db.query('SELECT 1 / 0'));

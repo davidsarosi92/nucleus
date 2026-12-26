@@ -1049,7 +1049,7 @@ pub fn authorize_ddl(
         Ok(())
     };
     let type_usage = |t: &SqlType| -> Result<()> {
-        if let SqlType::Named { schema, name } = t {
+        if let SqlType::Named { schema, name, .. } = t {
             let name = schemas::with_schema(schema.as_deref(), name);
             c.require(txn, Kind::Type, &name, USAGE, None)?;
         }

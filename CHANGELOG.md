@@ -87,6 +87,10 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - Set-returning functions in the select list (§M30 A9): `SELECT id,
   unnest(tags) FROM t`, `generate_series`, `json_array_elements`, …, with
   PostgreSQL's meaning: side by side, after grouping, before `DISTINCT`.
+- Arrays of registered types (§M30 A9): `json[]`, `uuid[]`, `vector[]`,
+  in columns and expressions, over every protocol.  A release before 0.5.0
+  refuses a table that has one (its other tables it reads and writes, but
+  cannot list or drop any).
 - Fixed (security): `RETURNING` gave columns to a role that may write a
   table and not read it.  It asks for `SELECT` on what it returns, as
   PostgreSQL's does (`42501`).

@@ -4916,9 +4916,14 @@ impl<'a> Binder<'a> {
             A::Cast { expr, ty, typmod } => {
                 let Some(ty) = &resolve_type(self.txn, self.registry, ty)? else {
                     // Not a type: a cast function (`::regclass`), or nothing.
-                    let ast::SqlType::Named { name, .. } = ty else {
+                    let ast::SqlType::Named { name, array, .. } = ty else {
                         unreachable!("built-in types resolve")
                     };
+                    if *array {
+                        return Err(Error::undefined_object(format!(
+                            "type {name}[] does not exist"
+                        )));
+                    }
                     let Some(f) = self.registry.function(&format!("__{name}")).cloned() else {
                         return Err(Error::undefined_object(format!(
                             "type {name} does not exist"
@@ -5942,7 +5947,25 @@ pub fn resolve_type(
 ) -> Result<Option<DataType>> {
     let (schema, found) = match t {
         ast::SqlType::Builtin { schema, ty } => (schema, Some(*ty)),
-        ast::SqlType::Named { schema, name } => {
+        ast::SqlType::Named {
+            schema,
+            name,
+            array: true,
+        } => {
+            let one = ast::SqlType::Named {
+                schema: schema.clone(),
+                name: name.clone(),
+                array: false,
+            };
+            return resolve_type(txn, registry, &one)?
+                .map(|t| {
+                    t.array_of().ok_or_else(|| {
+                        Error::feature(format!("arrays of type {name} are not supported yet"))
+                    })
+                })
+                .transpose();
+        }
+        ast::SqlType::Named { schema, name, .. } => {
             let own = crate::schemas::with_schema(schema.as_deref(), name);
             let made = |own: &str| -> Result<Option<DataType>> {
                 Ok(crate::enums::get(txn, own)?
@@ -5973,10 +5996,11 @@ pub fn resolve_type(
 /// [`resolve_type`] for a column: the name must be a type.
 pub fn column_type(txn: &dyn KvTxn, registry: &Registry, t: &ast::SqlType) -> Result<DataType> {
     resolve_type(txn, registry, t)?.ok_or_else(|| {
-        let ast::SqlType::Named { name, .. } = t else {
+        let ast::SqlType::Named { name, array, .. } = t else {
             unreachable!("built-in types resolve")
         };
-        Error::undefined_object(format!("type \"{name}\" does not exist"))
+        let a = if *array { "[]" } else { "" };
+        Error::undefined_object(format!("type \"{name}{a}\" does not exist"))
     })
 }
 

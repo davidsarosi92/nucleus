@@ -148,7 +148,8 @@ fn type_of_oid(o: i32) -> Option<DataType> {
         650 => DataType::Cidr,
         1041 => DataType::Array(&DataType::Inet),
         651 => DataType::Array(&DataType::Cidr),
-        _ => return None,
+        // `json[]`, `uuid[]` and the other registered types'.
+        o => type_of_oid(crate::catalog::element_oid(o)?)?.array_of()?,
     })
 }
 
