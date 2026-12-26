@@ -5095,6 +5095,12 @@ impl<'a> Binder<'a> {
                 for a in args {
                     bound.push(sub(a, self)?);
                 }
+                // A type's own function of the name (`lower` of a range).
+                if let Some((_, Some(DataType::Ext(t)))) = bound.first()
+                    && let Some(own) = t.imp().function(name)
+                {
+                    return self.call(FnRef::new(own), bound);
+                }
                 // A function of a condition on an indexed column, which the
                 // index may compute (`score(body @@ q)`).
                 if let [(arg @ Expr::Call(_, a), _)] = bound.as_slice()

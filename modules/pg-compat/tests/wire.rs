@@ -528,6 +528,116 @@ fn uuid_through_a_real_driver() {
     assert_eq!(r.get(0), Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"));
 }
 
+/// Ranges (PLAN.md §M30 A6): PostgreSQL's oids and binary form, both ways.
+#[test]
+fn ranges_through_a_real_driver() {
+    use postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
+    use postgres::{Client as Pg, NoTls};
+
+    #[derive(Debug, PartialEq, Clone)]
+    struct Raw(Vec<u8>);
+
+    impl<'a> FromSql<'a> for Raw {
+        fn from_sql(
+            _: &Type,
+            raw: &'a [u8],
+        ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+            Ok(Raw(raw.to_vec()))
+        }
+        fn accepts(_: &Type) -> bool {
+            true
+        }
+    }
+
+    impl ToSql for Raw {
+        fn to_sql(
+            &self,
+            _: &Type,
+            out: &mut postgres::types::private::BytesMut,
+        ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+            out.extend_from_slice(&self.0);
+            Ok(IsNull::No)
+        }
+        fn accepts(_: &Type) -> bool {
+            true
+        }
+        to_sql_checked!();
+    }
+
+    let addr = start(Config::trust());
+    let url = format!(
+        "host={} port={} user=test dbname=nucleus",
+        addr.ip(),
+        addr.port()
+    );
+    let mut pg = Pg::connect(&url, NoTls).unwrap();
+    pg.batch_execute("CREATE TABLE r (id INT PRIMARY KEY, i int4range, n numrange, l int4range[])")
+        .unwrap();
+    // `range_send` of [1,5): the lower bound held, two int4s.
+    let int4 = |flags: u8, bounds: &[i32]| {
+        let mut b = vec![flags];
+        for x in bounds {
+            b.extend_from_slice(&4i32.to_be_bytes());
+            b.extend_from_slice(&x.to_be_bytes());
+        }
+        Raw(b)
+    };
+    let cases = [
+        (int4(2, &[1, 5]), int4(2, &[1, 5]), "[1,5)"),
+        // (1,5] comes back as [2,6).
+        (int4(4, &[1, 5]), int4(2, &[2, 6]), "[2,6)"),
+        (int4(1, &[]), int4(1, &[]), "empty"),
+        (int4(8, &[5]), int4(8, &[5]), "(,5)"),
+        (int4(16 | 2, &[5]), int4(16 | 2, &[5]), "[5,)"),
+        (int4(8 | 16, &[]), int4(8 | 16, &[]), "(,)"),
+    ];
+    for (i, (sent, back, text)) in cases.iter().enumerate() {
+        let id = i as i32;
+        pg.execute("INSERT INTO r (id, i) VALUES ($1, $2)", &[&id, sent])
+            .unwrap();
+        let row = pg
+            .query_one("SELECT i, i::text FROM r WHERE id = $1", &[&id])
+            .unwrap();
+        assert_eq!(row.columns()[0].type_(), &Type::INT4_RANGE);
+        assert_eq!(&row.get::<_, Raw>(0), back, "{text}");
+        assert_eq!(&row.get::<_, String>(1), text);
+    }
+    let row = pg
+        .query_one(
+            "SELECT numrange(1.5, 2), ARRAY[int4range(1, 5)], '[2024-01-01,2024-01-02)'::daterange",
+            &[],
+        )
+        .unwrap();
+    let types: Vec<&Type> = row.columns().iter().map(|c| c.type_()).collect();
+    assert_eq!(
+        types,
+        [&Type::NUM_RANGE, &Type::INT4_RANGE_ARRAY, &Type::DATE_RANGE]
+    );
+    let n = row.get::<_, Raw>(0);
+    pg.execute(
+        "INSERT INTO r (id, n, l) VALUES (90, $1, $2)",
+        &[&n, &row.get::<_, Raw>(1)],
+    )
+    .unwrap();
+    let back = pg
+        .query_one("SELECT n::text, l::text FROM r WHERE id = 90", &[])
+        .unwrap();
+    assert_eq!(back.get::<_, String>(0), "[1.5,2)");
+    assert_eq!(back.get::<_, String>(1), "{\"[1,5)\"}");
+    // Cut short, too long a bound, and bounds crossed.
+    for bad in [
+        Raw(vec![]),
+        Raw(vec![2, 0, 0]),
+        Raw(vec![2, 0, 0, 0, 9, 1]),
+        int4(2, &[1]),
+        int4(2, &[5, 1]),
+    ] {
+        let e = pg.query_one("SELECT $1::int4range", &[&bad]).unwrap_err();
+        let code = e.code().unwrap().code().to_string();
+        assert!(code == "22P03" || code == "22000", "{bad:?}: {code}");
+    }
+}
+
 /// A vector over the wire (PLAN.md §M14.12 V2b): `to_regtype` finds the
 /// type, and its text is pgvector's.  (The binary format is checked in
 /// the protocol's unit tests; a driver that looks an unknown oid up in

@@ -1,0 +1,111 @@
+# Array functions, as PostgreSQL 18 has them.
+
+query TTTT
+SELECT array_prepend(1, ARRAY[2, 3]), array_prepend(NULL, ARRAY[2]), array_prepend(1, NULL), array_prepend('a', '{b}'::text[])
+----
+{1,2,3} {NULL,2} {1} {a,b}
+
+query TTTT
+SELECT array_cat(ARRAY[1], ARRAY[2, 3]), array_cat(ARRAY[1], NULL), array_cat(NULL, ARRAY[1]), array_cat(ARRAY[1], '{2}')
+----
+{1,2,3} {1} {1} {1,2}
+
+query IIII
+SELECT array_position(ARRAY['a', 'b', 'a'], 'a'), array_position(ARRAY['a', 'b', 'a'], 'a', 2), array_position(ARRAY[1, NULL], NULL), array_position(ARRAY[1], 2)
+----
+1 3 2 NULL
+
+query II
+SELECT array_position(ARRAY[1, 2, 1], 1, -5), array_position(NULL::int[], 1)
+----
+1 NULL
+
+query error 22004
+SELECT array_position(ARRAY[1, 2], 1, NULL)
+
+query TTT
+SELECT array_positions(ARRAY[1, 2, 1], 1), array_positions(ARRAY[1], 2), array_positions(ARRAY[NULL, 1, NULL]::int[], NULL)
+----
+{1,3} {} {1,3}
+
+query TTTT
+SELECT array_remove(ARRAY[1, 2, 1, NULL], 1), array_remove(ARRAY[1, NULL], NULL), array_remove(NULL::int[], 1), array_remove('{}'::int[], 1)
+----
+{2,NULL} {1} NULL {}
+
+query TTT
+SELECT array_replace(ARRAY[1, 2, 1], 1, 9), array_replace(ARRAY[1, NULL], NULL, 0), array_replace(ARRAY[1, 2], 2, NULL)
+----
+{9,2,9} {1,0} {1,NULL}
+
+query TTT
+SELECT trim_array(ARRAY[1, 2, 3], 2), trim_array(ARRAY[1], 0), trim_array(ARRAY[1], 1)
+----
+{1} {1} {}
+
+query error 2202E
+SELECT trim_array(ARRAY[1, 2], 3)
+
+query error 2202E
+SELECT trim_array(ARRAY[1, 2], -1)
+
+query TT
+SELECT array_reverse(ARRAY[1, 2, NULL]), array_reverse('{}'::text[])
+----
+{NULL,2,1} {}
+
+query TTTT
+SELECT string_to_array('a,b,,c', ','), string_to_array('a,b,,c', ',', ''), string_to_array('abc', NULL), string_to_array('abc', '')
+----
+{a,b,"",c} {a,b,NULL,c} {a,b,c} {abc}
+
+query TTT
+SELECT string_to_array('', ','), string_to_array(NULL, ','), string_to_array('xx--yy--xx', '--', 'xx')
+----
+{} NULL {NULL,yy,NULL}
+
+query T
+SELECT array_remove(ARRAY[1.50, 2], 1.5)
+----
+{2}
+
+query T
+SELECT array_cat(ARRAY[int4range(1, 2)], ARRAY[int4range(3, 4)])
+----
+{"[1,2)","[3,4)"}
+
+query error 42883
+SELECT array_cat(ARRAY[1], ARRAY['a'::text])
+
+query error 42883
+SELECT array_remove(1, 1)
+
+query error 42883
+SELECT array_remove(ARRAY[1], 'a'::text)
+
+query error 22P02
+SELECT array_position(ARRAY[1], 'x')
+
+statement ok
+CREATE TABLE af (id int PRIMARY KEY, tags text[])
+
+statement ok
+INSERT INTO af VALUES (1, '{a,b}'), (2, NULL), (3, '{}')
+
+statement ok
+UPDATE af SET tags = array_remove(array_prepend('z', tags), 'a')
+
+query IT
+SELECT id, tags FROM af ORDER BY id
+----
+1 {z,b}
+2 {z}
+3 {z}
+
+query I
+SELECT id FROM af WHERE array_position(tags, 'b') IS NOT NULL
+----
+1
+
+statement ok
+DROP TABLE af

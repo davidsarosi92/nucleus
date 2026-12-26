@@ -1,0 +1,382 @@
+# Range types (PLAN.md §M30 A6), as PostgreSQL 18 has them.
+
+statement ok
+SET TIME ZONE 'UTC'
+
+# Texts, and the one form of whole numbers and days.
+
+query TTTTT
+SELECT '[1,5]'::int4range, '(1,5)'::int8range, '[2024-01-30,2024-02-01]'::daterange, ' [ 1 , 5 ) '::int4range, '(1,2)'::int4range
+----
+[1,6) [2,5) [2024-01-30,2024-02-02) [1,5) empty
+
+query TTTTT
+SELECT '(,5]'::int4range, '[1,]'::int4range, '(,)'::int4range, '[,]'::numrange, 'empty'::int4range
+----
+(,6) [1,) (,) (,) empty
+
+query TTT
+SELECT '[1,1]'::int4range, '[1,1)'::int4range, '(1.5,1.5]'::numrange
+----
+[1,2) empty empty
+
+query TTT
+SELECT '[1.5,2.25]'::numrange, '(1.5,2.25)'::numrange, ' EMPTY '::numrange
+----
+[1.5,2.25] (1.5,2.25) empty
+
+query T
+SELECT '["2024-01-01 10:00","2024-01-01 11:30")'::tsrange
+----
+["2024-01-01 10:00:00","2024-01-01 11:30:00")
+
+# nucleus-only: (the session's time zone, which the checker does not keep)
+query TT
+SELECT '[2024-01-01 10:00+02,2024-01-02 00:00+00]'::tstzrange, tstzrange('2024-01-01 00:00+01', NULL, '()')
+----
+["2024-01-01 08:00:00+00","2024-01-02 00:00:00+00"] ("2023-12-31 23:00:00+00",)
+
+query T
+SELECT '["1","2")'::int4range
+----
+[1,2)
+
+query error 22000
+SELECT '[5,1]'::int4range
+
+query error 22P02
+SELECT '1,5'::int4range
+
+query error 22P02
+SELECT '[1,5'::int4range
+
+query error 22P02
+SELECT '[1;5]'::int4range
+
+query error 22P02
+SELECT '[1,5] x'::int4range
+
+query error 22P02
+SELECT '[1,5,6]'::int4range
+
+query error 22P02
+SELECT '[a,5]'::int4range
+
+query error 22003
+SELECT '[1,2147483647]'::int4range
+
+query error 22003
+SELECT '[1,2147483648)'::int4range
+
+query error 22P02
+SELECT ''::int4range
+
+# Made of their bounds.
+
+query TTTTT
+SELECT int4range(1, 5), int4range(1, 5, '[]'), int4range(1, 5, '()'), int4range(1, 5, '(]'), int4range(1, 1)
+----
+[1,5) [1,6) [2,5) [2,6) empty
+
+query TTTT
+SELECT int4range(NULL, 5), int4range(1, NULL), int4range(NULL, NULL), int4range(NULL, NULL, '[]')
+----
+(,5) [1,) (,) (,)
+
+query TTT
+SELECT numrange(1, 2.5), int8range(1, 3), daterange('2024-01-01', '2024-02-01')
+----
+[1,2.5) [1,3) [2024-01-01,2024-02-01)
+
+query T
+SELECT tsrange('2024-01-01', '2024-01-02 12:00')
+----
+["2024-01-01 00:00:00","2024-01-02 12:00:00")
+
+query error 22000
+SELECT int4range(5, 1)
+
+query error 42601
+SELECT int4range(1, 5, '[[')
+
+query error 22000
+SELECT int4range(1, 5, NULL)
+
+query error 42883
+SELECT int4range(1)
+
+# Taken apart.
+
+query IIBBBBB
+SELECT lower(r), upper(r), isempty(r), lower_inc(r), upper_inc(r), lower_inf(r), upper_inf(r) FROM (VALUES (1, '[1,5]'::int4range), (2, 'empty'), (3, '(,5)'), (4, '[1,)'), (5, '(,)')) AS v(id, r) ORDER BY id
+----
+1 6 false true false false false
+NULL NULL true false false false false
+NULL 5 false false false true false
+1 NULL false true false false true
+NULL NULL false false false true true
+
+query TTBB
+SELECT lower(r), upper(r), lower_inc(r), upper_inc(r) FROM (VALUES ('(1.5,2.5]'::numrange)) AS v(r)
+----
+1.5 2.5 false true
+
+query T
+SELECT upper(daterange('2024-01-01', '2024-01-31', '[]')) - lower(daterange('2024-01-01', '2024-01-31', '[]'))
+----
+31
+
+query TT
+SELECT lower('ABC'), upper('[a,b)')
+----
+abc [A,B)
+
+# Operators.
+
+query BBBBB
+SELECT int4range(1, 5) @> 3, int4range(1, 5) @> 5, 3 <@ int4range(1, 5), 'empty'::int4range @> 1, int4range(NULL, NULL) @> 1
+----
+true false true false true
+
+query BBBB
+SELECT int4range(1, 10) @> int4range(2, 5), int4range(2, 5) <@ int4range(1, 10), int4range(2, 5) @> 'empty', 'empty'::int4range @> int4range(1, 2)
+----
+true true true false
+
+query BB
+SELECT int4range(1, 10) @> '[2,3)', '[2,3)' <@ int4range(1, 10)
+----
+true true
+
+query BBBB
+SELECT int4range(1, 5) && int4range(4, 8), int4range(1, 5) && int4range(5, 8), int4range(1, 5) && 'empty', numrange(1, 2, '[]') && numrange(2, 3)
+----
+true false false true
+
+query BBBB
+SELECT int4range(1, 5) << int4range(5, 8), int4range(1, 5) << int4range(4, 8), int4range(5, 8) >> int4range(1, 5), numrange(1, 2, '[]') << numrange(2, 3)
+----
+true false true false
+
+query BBBB
+SELECT int4range(1, 5) &< int4range(3, 5), int4range(1, 6) &< int4range(3, 5), int4range(3, 5) &> int4range(1, 9), int4range(1, 5) &> int4range(3, 5)
+----
+true false true false
+
+query BBBB
+SELECT int4range(1, 5) -|- int4range(5, 8), int4range(1, 5) -|- int4range(6, 8), numrange(1, 2) -|- numrange(2, 3), numrange(1, 2) -|- numrange(2, 3, '()')
+----
+true false true false
+
+query TTTT
+SELECT int4range(1, 5) + int4range(3, 8), int4range(1, 5) + int4range(5, 8), int4range(1, 5) * int4range(3, 8), int4range(1, 5) * int4range(6, 8)
+----
+[1,8) [1,8) [3,5) empty
+
+query TTTT
+SELECT int4range(1, 5) - int4range(3, 8), int4range(3, 8) - int4range(1, 5), int4range(1, 5) - int4range(1, 9), int4range(1, 5) - int4range(7, 9)
+----
+[1,3) [5,8) empty [1,5)
+
+query TT
+SELECT numrange(1, 5) - numrange(2, 7, '()'), numrange(3, 5, '[]') - numrange(1, 3, '[]')
+----
+[1,2] (3,5]
+
+query error 22000
+SELECT int4range(1, 5) + int4range(7, 8)
+
+query error 22000
+SELECT int4range(1, 9) - int4range(3, 5)
+
+query TT
+SELECT range_merge(int4range(1, 3), int4range(7, 9)), range_merge('empty', int4range(1, 2))
+----
+[1,9) [1,2)
+
+query B
+SELECT tstzrange('2024-01-01 00:00+00', '2024-01-02 00:00+00') @> '2024-01-01 12:00+02'::timestamptz
+----
+true
+
+query B
+SELECT daterange('2024-01-01', '2024-02-01') @> '2024-01-31'::date
+----
+true
+
+query BB
+SELECT int4range(1, 5) @> NULL::int, int4range(1, 5) && NULL
+----
+NULL NULL
+
+query error 42883
+SELECT int4range(1, 5) && int8range(1, 5)
+
+query error 42883
+SELECT int4range(1, 5) @> 'x'::text
+
+query error 42883
+SELECT int4range(1, 5) / int4range(1, 2)
+
+query error 42883
+SELECT isempty(1)
+
+# nucleus-only: PostgreSQL asks for the element's own type.
+query BBB
+SELECT int8range(1, 5) @> 3, numrange(1, 5) @> 3, 4 <@ numrange(1, 5)
+----
+true true true
+
+# Compared: the empty one first, by lower bound, by upper.
+
+query T
+SELECT r FROM (VALUES ('[1,5)'::int4range), ('empty'), ('(,3)'), ('[1,)'), ('[1,3)'), ('(,)'), (NULL), ('[-4,1)')) AS v(r) ORDER BY r
+----
+empty
+(,3)
+(,)
+[-4,1)
+[1,3)
+[1,5)
+[1,)
+NULL
+
+query T
+SELECT r FROM (VALUES ('[1,5)'::numrange), ('(1,5)'), ('[1,5]'), ('(1,5]'), ('[-1.5,5]'), ('(,1)')) AS v(r) ORDER BY r DESC
+----
+(1,5]
+(1,5)
+[1,5]
+[1,5)
+[-1.5,5]
+(,1)
+
+query BBB
+SELECT int4range(1, 5) = '[1,4]', int4range(1, 5) < int4range(1, 6), numrange(1.0, 2) = numrange(1, 2.00)
+----
+true true true
+
+# nucleus-only: PostgreSQL has no min and max of ranges.
+query TT
+SELECT min(r), max(r) FROM (VALUES ('[1,5)'::int4range), ('[0,9)')) AS v(r)
+----
+[0,9) [1,5)
+
+# In tables.
+
+statement ok
+CREATE TABLE booking (id int PRIMARY KEY, room int NOT NULL, during tsrange NOT NULL, days daterange DEFAULT daterange('2024-01-01', '2024-01-03'), CHECK (NOT isempty(during)))
+
+statement ok
+INSERT INTO booking (id, room, during) VALUES (1, 1, '[2024-01-01 10:00,2024-01-01 11:00)'), (2, 1, '[2024-01-01 11:00,2024-01-01 12:00)'), (3, 2, tsrange('2024-01-01 10:30', NULL))
+
+statement error 23514
+INSERT INTO booking (id, room, during) VALUES (4, 1, 'empty')
+
+statement error 22P02
+INSERT INTO booking (id, room, during) VALUES (4, 1, 'x')
+
+query I
+SELECT id FROM booking WHERE during && '[2024-01-01 10:45,2024-01-01 11:15)' ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM booking WHERE during @> '2024-01-01 11:00'::timestamp ORDER BY id
+----
+2
+3
+
+query II
+SELECT a.id, b.id FROM booking a JOIN booking b ON a.during && b.during AND a.id < b.id ORDER BY 1, 2
+----
+1 3
+2 3
+
+query IT
+SELECT id, during FROM booking ORDER BY during DESC
+----
+2 ["2024-01-01 11:00:00","2024-01-01 12:00:00")
+3 ["2024-01-01 10:30:00",)
+1 ["2024-01-01 10:00:00","2024-01-01 11:00:00")
+
+query T
+SELECT days FROM booking WHERE id = 1
+----
+[2024-01-01,2024-01-03)
+
+statement ok
+CREATE INDEX booking_during ON booking (during)
+
+query I
+SELECT id FROM booking WHERE during = '[2024-01-01 11:00,2024-01-01 12:00)'
+----
+2
+
+query I
+SELECT id FROM booking WHERE lower(during) >= '2024-01-01 10:30' ORDER BY id
+----
+2
+3
+
+statement ok
+UPDATE booking SET during = tsrange(lower(during), '2024-01-01 10:50') WHERE id = 1
+
+query T
+SELECT during * '[2024-01-01 10:30,)' FROM booking ORDER BY id
+----
+["2024-01-01 10:30:00","2024-01-01 10:50:00")
+["2024-01-01 11:00:00","2024-01-01 12:00:00")
+["2024-01-01 10:30:00",)
+
+query TI
+SELECT days, count(*) FROM booking GROUP BY days
+----
+[2024-01-01,2024-01-03) 3
+
+statement ok
+CREATE TABLE rk (r int4range PRIMARY KEY, rs int4range[])
+
+statement ok
+INSERT INTO rk VALUES ('[1,5)', '{"[1,2)",empty,"(,3)",NULL}'), ('empty', ARRAY[int4range(1, 3)])
+
+statement error 23505
+INSERT INTO rk VALUES ('[1,4]', NULL)
+
+query TT
+SELECT r, rs FROM rk ORDER BY r
+----
+empty {"[1,3)"}
+[1,5) {"[1,2)",empty,"(,3)",NULL}
+
+query T
+SELECT rs[1] + '[2,4)' FROM rk WHERE r = '[1,5)'
+----
+[1,4)
+
+query T
+SELECT to_json(int4range(1, 5))
+----
+"[1,5)"
+
+query TT
+SELECT int4range(1, 5)::text, '[1,5]'::text::int4range
+----
+[1,5) [1,6)
+
+query error 42846
+SELECT 5::int4range
+
+statement ok
+CREATE DOMAIN workday AS daterange CHECK (NOT upper_inf(VALUE))
+
+query error 23514
+SELECT '[2024-01-01,)'::workday
+
+statement ok
+DROP DOMAIN workday
+
+statement ok
+DROP TABLE booking, rk

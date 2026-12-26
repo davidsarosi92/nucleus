@@ -2225,9 +2225,57 @@ fn arrays_of_json_and_uuid() {
     assert_eq!(c.execute(q, &[]).unwrap().rows, rows);
     // An array of json where one of uuid is wanted.
     match c.execute("INSERT INTO ja VALUES (3, NULL, $1)", &[docs]) {
-        Err(Error::Server(e)) => assert_eq!(e.code, "22P02"),
+        Err(Error::Server(e)) => assert_eq!(e.code, "42846"),
         other => panic!("{other:?}"),
     }
+}
+
+/// Ranges (§M30 A6) are text to a client: in rows, in columnar batches, as
+/// parameters and by a binary `COPY`.
+#[test]
+fn ranges_as_text() {
+    let mut c = Client::connect(config(start(None))).unwrap();
+    let text = |s: &str| Value::Text(s.into());
+    let rows = vec![
+        vec![
+            Value::Integer(1),
+            text("[1,5)"),
+            Value::Array(vec![text("[2024-01-01,2024-01-03)"), Value::Null]),
+        ],
+        vec![Value::Integer(2), text("empty"), Value::Null],
+        vec![Value::Integer(3), Value::Null, Value::Array(vec![])],
+    ];
+    for t in ["ra", "rb"] {
+        let sql = format!("CREATE TABLE {t} (id INT PRIMARY KEY, r INT4RANGE, d DATERANGE[])");
+        c.execute(&sql, &[]).unwrap();
+    }
+    for r in &rows {
+        c.execute("INSERT INTO ra VALUES ($1, $2, $3)", r).unwrap();
+    }
+    let sql = "SELECT * FROM ra ORDER BY id";
+    let r = c.execute(sql, &[]).unwrap();
+    assert_eq!(r.rows, rows);
+    assert_eq!(r.columns[1].ty, Type::Text);
+    let mut back = Vec::new();
+    let mut batches = c.batches(sql, &[], 0).unwrap();
+    for b in &mut batches {
+        let b = b.unwrap();
+        for i in 0..b.rows() {
+            back.push((0..3).map(|c| b.value(i, c).unwrap()).collect::<Vec<_>>());
+        }
+    }
+    drop(batches);
+    assert_eq!(back, rows);
+    assert_eq!(c.copy_rows("COPY rb FROM STDIN", rows.clone()).unwrap(), 3);
+    let q = "SELECT * FROM rb ORDER BY id";
+    assert_eq!(c.execute(q, &[]).unwrap().rows, rows);
+    let found = c
+        .execute(
+            "SELECT id FROM ra WHERE r @> $1::int AND r && $2",
+            &[Value::Integer(4), text("[4,9]")],
+        )
+        .unwrap();
+    assert_eq!(found.rows, vec![vec![Value::Integer(1)]]);
 }
 
 /// PLAN.md §M16 Q4: a collection's documents through `O` messages — every

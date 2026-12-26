@@ -76,7 +76,9 @@ impl Msg {
     }
     fn ty(mut self, t: Option<DataType>, version: u16) -> Self {
         match t {
-            Some(DataType::Ext(t)) if version >= 2 => self.u8(tag::EXT).str(t.name()),
+            Some(DataType::Ext(t)) if version >= 2 && !t.imp().travels_as_text() => {
+                self.u8(tag::EXT).str(t.name())
+            }
             Some(DataType::Enum(e)) if version >= 3 => self.u8(tag::ENUM).str(e.name()),
             None => self.u8(tag::NULL),
             Some(t @ DataType::Array(e)) => {
@@ -174,11 +176,13 @@ pub(crate) fn wire_value(buf: &mut Vec<u8>, v: &Value, ty: Option<DataType>, ver
                 wire_value(buf, item, elem, version);
             }
         }
-        Value::Ext(t, bytes) if version >= 2 => match t.imp().wire_output(v) {
-            Some(form) => put::ext(buf, t.name(), &form),
-            None => put::ext(buf, t.name(), bytes),
-        },
-        // Registered types travel as text to version-1 clients.
+        Value::Ext(t, bytes) if version >= 2 && !t.imp().travels_as_text() => {
+            match t.imp().wire_output(v) {
+                Some(form) => put::ext(buf, t.name(), &form),
+                None => put::ext(buf, t.name(), bytes),
+            }
+        }
+        // Registered types travel as text to version-1 clients, some always.
         Value::Ext(..) => put::text(buf, &v.render()),
     }
 }

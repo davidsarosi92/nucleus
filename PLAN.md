@@ -23025,7 +23025,7 @@ has the feature), DOCS, changelog.
     conflict; 40 runs of random transactions against a model.
   Not done: `SKIP LOCKED` on a cluster (`0A000` until claims live with the
   ranges); a plain `UPDATE` claims nothing.
-- **A6 — types.**  Arrays of enums, `CREATE DOMAIN`, composite types,
+- **A6 — types.** ✅ 2026-12-26  Arrays of enums, `CREATE DOMAIN`, composite types,
   range types.
   - *Arrays of enums* ✅ 2026-12-26 (DOCS §8.5): the element's name kept
     with the type, each reader fills the labels in.
@@ -23049,6 +23049,18 @@ has the feature), DOCS, changelog.
     with types possible.  125 records of the script as PostgreSQL 18's; 4
     give more than it does.
     Not done: `INSERT INTO t (c.f)`, a table's row type, domains as fields.
+  - *Range types* ✅ 2026-12-26: `rangetypes`.  A value's bytes are its
+    key — each bound a tag, the element's own key, a flag — so that
+    equality, hashing, order and indexes are comparisons of bytes, and the
+    operators compare bounds without decoding them; a numeric bound loses
+    its trailing zeros by that.  79 records of the script as PostgreSQL
+    18's; every operator against the sets of points it stands for.
+    Not done: `EXCLUDE` and `WITHOUT OVERLAPS`.  While a table's ranges do
+    not overlap, a new one can only meet its two neighbours in the index
+    by lower bound, so a B-tree is enough; but two writers beside each
+    other write different keys, and so need a claim both see.  Nor
+    multiranges, `CREATE TYPE … AS RANGE`, and `&&` / `@>` by an index.
+  - The array functions A9 left: `arrays`.
 - **A7 — sessions.**  `PREPARE` / `EXECUTE` / `DEALLOCATE`, `LISTEN` /
   `NOTIFY` (delivered at the commit), advisory locks.
 - **A8 — stored functions, procedures and triggers**, whole (the owner,

@@ -214,6 +214,19 @@ const DEFS: &[Def] = &[
     },
     Def {
         ns: NS_CATALOG,
+        name: "pg_range",
+        cols: &[
+            ("rngtypid", I),
+            ("rngsubtype", I),
+            ("rngmultitypid", I),
+            ("rngcollation", I),
+            ("rngsubopc", I),
+            ("rngcanonical", T),
+            ("rngsubdiff", T),
+        ],
+    },
+    Def {
+        ns: NS_CATALOG,
         name: "pg_collation",
         cols: &[
             ("oid", I),
@@ -953,6 +966,7 @@ pub fn type_oid(t: DataType) -> i64 {
         DataType::Ext(t) if t.name() == "sparsevec" => SPARSEVEC,
         DataType::Ext(t) if t.name() == "tsvector" => TSVECTOR,
         DataType::Ext(t) if t.name() == "tsquery" => TSQUERY,
+        DataType::Ext(t) if range_oid(t.name()).is_some() => range_oid(t.name()).unwrap_or(25),
         // Registered types PostgreSQL has no oid for are shown as text.
         // Enums too: PostgreSQL gives each its own oid, nucleus sends labels.
         // A composite value is its text.
@@ -987,6 +1001,18 @@ pub fn type_oid(t: DataType) -> i64 {
             DataType::Array(_) => 0,
         },
     }
+}
+
+/// The oid of the range type called `name`.
+fn range_oid(name: &str) -> Option<i64> {
+    let t = TYPES.iter().find(|t| t.3 == "R" && t.1 == name)?;
+    Some(t.0)
+}
+
+/// The name of the range type `oid`.
+pub fn range_name(oid: i64) -> Option<&'static str> {
+    let t = TYPES.iter().find(|t| t.3 == "R" && t.0 == oid)?;
+    Some(t.1)
 }
 
 /// The element type of the array type `oid`.
@@ -1037,6 +1063,18 @@ const TYPES: &[(i64, &str, i64, &str, i64, i64, i64)] = &[
     (3643, "_tsvector", -1, "A", TSVECTOR, 0, 0),
     (TSQUERY, "tsquery", -1, "U", 0, 3645, 0),
     (3645, "_tsquery", -1, "A", TSQUERY, 0, 0),
+    (3904, "int4range", -1, "R", 0, 3905, 0),
+    (3905, "_int4range", -1, "A", 3904, 0, 0),
+    (3906, "numrange", -1, "R", 0, 3907, 0),
+    (3907, "_numrange", -1, "A", 3906, 0, 0),
+    (3908, "tsrange", -1, "R", 0, 3909, 0),
+    (3909, "_tsrange", -1, "A", 3908, 0, 0),
+    (3910, "tstzrange", -1, "R", 0, 3911, 0),
+    (3911, "_tstzrange", -1, "A", 3910, 0, 0),
+    (3912, "daterange", -1, "R", 0, 3913, 0),
+    (3913, "_daterange", -1, "A", 3912, 0, 0),
+    (3926, "int8range", -1, "R", 0, 3927, 0),
+    (3927, "_int8range", -1, "A", 3926, 0, 0),
     // PostgreSQL's `bit`, which nucleus does not have: listed because
     // pgvector's clients look it up beside `vector` and require it.  A
     // value sent as `bit` is refused (no type has its oid).
@@ -1121,6 +1159,7 @@ pub fn format_type(oid: i64, typmod: Option<i64>) -> Option<String> {
         JSONB => "jsonb".into(),
         JSON => "json".into(),
         JSONPATH => "jsonpath".into(),
+        o if range_name(o).is_some() => range_name(o)?.into(),
         _ => {
             let (_, _, _, _, elem, _, _) = TYPES.iter().find(|t| t.0 == oid)?;
             return format_type(*elem, typmod).map(|e| format!("{e}[]"));
@@ -1738,7 +1777,7 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     ("typowner", int(OWNER)),
                     ("typlen", int(len)),
                     ("typbyval", Value::Bool(len > 0 && len <= 8)),
-                    ("typtype", text("b")),
+                    ("typtype", text(if cat == "R" { "r" } else { "b" })),
                     ("typcategory", text(cat)),
                     ("typispreferred", Value::Bool(matches!(oid, 25 | 701 | 16))),
                     ("typisdefined", Value::Bool(true)),
@@ -1751,6 +1790,24 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     ("typtypmod", int(-1)),
                     ("typndims", int(0)),
                     ("typcollation", int(coll)),
+                ]));
+            }
+        }
+        "pg_range" => {
+            let named = |name| nucleus_sql::ext::TypeRef::named(name).map(DataType::Ext);
+            for t in TYPES.iter().filter(|t| t.3 == "R") {
+                let Some(elem) = named(t.1).and_then(nucleus_sql::ext::ranges::element) else {
+                    continue;
+                };
+                out.push(r(&[
+                    ("rngtypid", int(t.0)),
+                    ("rngsubtype", int(type_oid(elem))),
+                    // (nucleus has no multiranges.)
+                    ("rngmultitypid", int(0)),
+                    ("rngcollation", int(0)),
+                    ("rngsubopc", int(0)),
+                    ("rngcanonical", text("-")),
+                    ("rngsubdiff", text("-")),
                 ]));
             }
         }

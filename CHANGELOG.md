@@ -98,6 +98,14 @@ release's notes list what changed in them (`scripts/compat.py release`).
   conditions, held by every write and cast; `nc_catalog.domains`,
   `nc_catalog.columns.domain`, `information_schema.domains`.  A release
   before 0.5.0 refuses a table that has a column of one.
+- Range types (§M30 A6): `int4range`, `int8range`, `numrange`,
+  `daterange`, `tsrange`, `tstzrange`, PostgreSQL's operators and
+  functions of them, `pg_range` for its clients.  `EXCLUDE` constraints
+  and multiranges are not there.
+- Array functions: `array_prepend`, `array_cat`, `array_position`,
+  `array_positions`, `array_remove`, `array_replace`, `array_reverse`,
+  `trim_array`, `string_to_array`.
+- A cast between types that have none is `42846`; it was `22P02`.
 - Composite types (§M30 A6): `CREATE TYPE … AS (…)`, `(value).field`,
   `(value).*`, `SET column.field = …`, `ALTER TYPE … ADD | DROP | ALTER |
   RENAME ATTRIBUTE`, arrays of them, JSON objects of their fields;

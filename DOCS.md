@@ -4340,6 +4340,7 @@ and batch paid).
 | json | `JSON`, `JSONB` | a JSON value in a binary form read in place, a registered type (§8.31) |
 | enums | `CREATE TYPE name AS ENUM (…)` | a label of the database's enum |
 | composite types | `CREATE TYPE name AS (field type, …)` | a value of several named fields |
+| ranges | `int4range`, `int8range`, `numrange`, `daterange`, `tsrange`, `tstzrange` | everything between two bounds |
 | domains | `CREATE DOMAIN name AS type …` | a value of another type that holds the domain's conditions |
 | registered types | their name (`geopoint`) | a module's type: its canonical bytes (§8.12) |
 
@@ -4586,6 +4587,37 @@ dropping one or changing its type is refused while a column has the type
 or a policy names (`2BP01`).  `nc_catalog.composites` lists the types.
 Not supported: `INSERT INTO t (home.street)`, a table's name as a type.  A
 release before 0.5.0 refuses a table that has a column of one.
+
+**Range types** (`rangetypes.rs`), PostgreSQL's: `int4range`, `int8range`,
+`numrange`, `daterange`, `tsrange`, `tstzrange`.
+
+```sql
+CREATE TABLE booking (room int, during tsrange, CHECK (NOT isempty(during)));
+INSERT INTO booking VALUES (1, '[2026-12-26 10:00,2026-12-26 11:00)');
+SELECT room FROM booking WHERE during && tsrange('2026-12-26 10:30', NULL);
+```
+
+> **New in 0.5.0.** The six range types, their functions and operators.
+
+A bound in `[` `]` is in the range, one in `(` `)` is not; one left out is
+no bound; `empty` holds nothing.  Ranges of whole numbers and of days are
+kept as `[a,b)`: `'[1,5]'::int4range` is `[1,6)`.  `int4range(lower, upper
+[, '[)'])` and the others make one, `NULL` being no bound.  Operators:
+`&&` overlap, `@>` and `<@` contain (a range or an element), `<<` `>>`
+wholly before or after, `&<` `&>` not beyond the other's upper or lower
+bound, `-|-` adjacent, `+` union, `*` intersection, `-` difference (`22000`
+where a union or a difference would be in two pieces).  Functions: `lower`,
+`upper`, `isempty`, `lower_inc`, `upper_inc`, `lower_inf`, `upper_inf`,
+`range_merge`.  Ranges compare by lower bound, then by upper, the empty one
+first; they can be keys, indexed and partitioned by.  Two differences: a
+`numrange` prints its bounds without trailing zeros (`[1.0,2)` as
+`[1,2)`), and an `int8range` or a `numrange` takes any integer in `@>`.
+nucleus's own protocol sends a range as its text, PostgreSQL's as
+PostgreSQL does, in its binary form too.
+
+An index on a range serves `=`, `<` and the order, not `&&` or `@>`, which
+read every row.  Not supported: `EXCLUDE` constraints and `WITHOUT
+OVERLAPS`, multiranges, `CREATE TYPE … AS RANGE`, `range_agg`.
 
 **Domains** (`usertypes.rs`), a type with conditions, written once and
 used by many columns:
@@ -5128,6 +5160,8 @@ current_date localtimestamp statement_timestamp transaction_timestamp
 clock_timestamp timezone extract date_part date_trunc
 make_date age justify_days justify_hours justify_interval to_timestamp
 array_length array_upper array_lower cardinality array_append
+array_prepend array_cat array_position array_positions array_remove
+array_replace array_reverse trim_array string_to_array
 arraycontains arraycontained arrayoverlap array_to_string pg_typeof current_user current_database current_schema
 current_setting snapshot_commit` (the last: the commit the statement's
 transaction reads, §8.28; and the catalog functions of §8.11); aggregates `count
@@ -5140,6 +5174,10 @@ OVER name | ([name] [PARTITION BY …] [ORDER BY …] [ROWS | RANGE | GROUPS
 {start | BETWEEN start AND end} [EXCLUDE CURRENT ROW | GROUP | TIES | NO
 OTHERS]])`, a bound `UNBOUNDED PRECEDING | n PRECEDING | CURRENT ROW | n
 FOLLOWING | UNBOUNDED FOLLOWING` (§8.5).
+
+> **New in 0.5.0.** `array_prepend`, `array_cat`, `array_position`,
+> `array_positions`, `array_remove`, `array_replace`, `array_reverse`,
+> `trim_array`, `string_to_array`.
 
 > **New in 0.4.0.** `exp`, `ln`, `log`, `log10`, the trigonometric
 > functions, `pi`, `degrees`, `radians`, `^`, `chr`, `ascii`; `FETCH

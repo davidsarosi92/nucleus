@@ -541,7 +541,7 @@ impl Value {
             }
             _ => {}
         }
-        let bad = |v: &Value| Error::invalid_text(format!("cannot cast {} to {ty}", v.render()));
+        let bad = |v: &Value| Error::cannot_coerce(format!("cannot cast {} to {ty}", v.render()));
         Ok(match (self, ty) {
             (Value::Null, _) => Value::Null,
             (Value::Enum(e), DataType::Enum(t)) if e.ty == Some(t) => Value::Enum(e),

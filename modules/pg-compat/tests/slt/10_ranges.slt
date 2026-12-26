@@ -1,0 +1,47 @@
+# Range types as PostgreSQL's clients see them (PLAN.md §M30 A6): each result
+# as PostgreSQL 18 has it.
+
+query TT
+SELECT pg_typeof(int4range(1, 2)), pg_typeof(lower('[1,2)'::int8range))
+----
+int4range bigint
+
+query ITTTIIT
+SELECT oid::int, typname, typtype, typcategory, typelem::int, typarray::int, format_type(oid, NULL) FROM pg_type WHERE typname LIKE '%range' AND typname IN ('int4range', 'int8range', 'numrange', 'daterange', 'tsrange', 'tstzrange') ORDER BY 1
+----
+3904 int4range r R 0 3905 int4range
+3906 numrange r R 0 3907 numrange
+3908 tsrange r R 0 3909 tsrange
+3910 tstzrange r R 0 3911 tstzrange
+3912 daterange r R 0 3913 daterange
+3926 int8range r R 0 3927 int8range
+
+query II
+SELECT rngtypid::int, rngsubtype::int FROM pg_range WHERE rngtypid IN (3904, 3906, 3908, 3910, 3912, 3926) ORDER BY 1
+----
+3904 23
+3906 1700
+3908 1114
+3910 1184
+3912 1082
+3926 20
+
+statement ok
+CREATE TABLE rq (id int PRIMARY KEY, during tsrange, days daterange[])
+
+query TTT
+SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'rq' ORDER BY ordinal_position
+----
+id integer int4
+during tsrange tsrange
+days ARRAY _daterange
+
+query T
+SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'rq'::regclass AND attnum > 0 ORDER BY attnum
+----
+integer
+tsrange
+daterange[]
+
+statement ok
+DROP TABLE rq

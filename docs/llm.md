@@ -54,7 +54,8 @@ Parameters `$1`, `$2` … .  Statements end with `;`.
 one binary type, keys sorted as `jsonb` sorts them, `1.50` read back as
 `1.5`), `vector(n)`, arrays
 `type[]` (one dimension), enums (`CREATE TYPE mood AS ENUM ('sad', 'ok')`; arrays of one
-from 0.5.0: `mood[]`), composite types from 0.5.0 (`CREATE TYPE addr AS (street text,
+from 0.5.0: `mood[]`), ranges from 0.5.0 (`int4range`, `int8range`, `numrange`, `daterange`, `tsrange`,
+`tstzrange`: `'[1,5)'`, `r && s`, `r @> x`, `lower(r)`, `upper(r)`), composite types from 0.5.0 (`CREATE TYPE addr AS (street text,
 zip text)`; `ROW('a', 'b')::addr`, `(col).street` in parentheses, `SET col.zip = '1'`), domains from 0.5.0 (`CREATE DOMAIN email AS text CHECK (VALUE LIKE
 '%@%')`).
 An integer literal is `integer` if it fits, `1.5` is `numeric`.  Sessions
@@ -319,7 +320,8 @@ overlay cbrt
 regexp_replace coalesce nullif greatest least abs round trunc floor ceil
 sign mod sqrt power now current_date clock_timestamp extract date_part
 date_trunc make_date make_time age to_timestamp justify_days
-array_length array_append array_to_string cardinality gen_random_uuid
+array_length array_append array_prepend array_cat array_position
+array_remove array_replace string_to_array array_to_string cardinality gen_random_uuid
 uuidv7 encode decode sha256 md5 host network masklen current_user
 current_setting`; aggregates `count sum avg min max string_agg array_agg
 bool_and bool_or` (with `DISTINCT`, and `ORDER BY` inside the call:

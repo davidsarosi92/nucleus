@@ -175,6 +175,8 @@ impl Module for Builtin {
         crate::strings::register(r)?;
         crate::bits::register(r)?;
         crate::inet::register(r)?;
+        crate::rangetypes::register(r)?;
+        crate::arrays::register(r)?;
         crate::statements::register(r)?;
         crate::sessions::register_functions(r)?;
         crate::time_travel::register(r)?;

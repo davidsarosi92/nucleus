@@ -16,7 +16,7 @@ use nucleus_kv::Kv;
 use nucleus_server::{Config, FrontEnd};
 use nucleus_sql::ext::{
     DataType, Decimal, Error, Interval, OutColumn, Output, Registry, Requests, Row, Running,
-    Session, Sink, Statement, TxnStatus, TypeRef, Value,
+    Session, Sink, Statement, TxnStatus, TypeRef, Value, ranges,
 };
 
 use crate::PgCompat;
@@ -102,6 +102,9 @@ fn type_of_oid(o: i32) -> Option<DataType> {
         2950 => DataType::Ext(TypeRef::named("uuid")?),
         o if i64::from(o) == crate::catalog::JSONB || i64::from(o) == crate::catalog::JSON => {
             DataType::Ext(TypeRef::named("json")?)
+        }
+        o if crate::catalog::range_name(o.into()).is_some() => {
+            DataType::Ext(TypeRef::named(crate::catalog::range_name(o.into())?)?)
         }
         o if i64::from(o) == crate::catalog::JSONPATH => DataType::Ext(TypeRef::named("jsonpath")?),
         o if i64::from(o) == crate::catalog::VECTOR => DataType::Ext(TypeRef::named("vector")?),
@@ -966,6 +969,28 @@ fn text_value(v: &Value) -> String {
     v.render()
 }
 
+/// PostgreSQL's binary range (`range_send`): flags — 1 empty, 2 and 4 the
+/// lower and the upper bound held, 8 and 16 none there — then each bound's
+/// length and binary form.
+fn range_binary(v: &Value, ty: DataType) -> Result<Vec<u8>, Error> {
+    let elem = ranges::element(ty).unwrap_or(DataType::Text);
+    let Some((lower, upper)) = ranges::bounds(v)? else {
+        return Ok(vec![1]);
+    };
+    let mut out = vec![0u8];
+    for (b, held, none) in [(lower, 2, 8), (upper, 4, 16)] {
+        let Some((v, inclusive)) = b else {
+            out[0] |= none;
+            continue;
+        };
+        out[0] |= if inclusive { held } else { 0 };
+        let b = binary_value(&v, elem);
+        out.extend_from_slice(&(b.len() as i32).to_be_bytes());
+        out.extend_from_slice(&b);
+    }
+    Ok(out)
+}
+
 fn binary_value(v: &Value, ty: DataType) -> Vec<u8> {
     match (v, ty) {
         // PostgreSQL's binary uuid is its 16 bytes, as nucleus's canonical form.
@@ -1014,6 +1039,9 @@ fn binary_value(v: &Value, ty: DataType) -> Vec<u8> {
         }
         (Value::Ext(t, _), _) if t.name() == "tsquery" => {
             crate::tsearch::query_send(v).unwrap_or_default()
+        }
+        (Value::Ext(..), ty) if ranges::element(ty).is_some() => {
+            range_binary(v, ty).unwrap_or_default()
         }
         (Value::Bool(b), _) => vec![u8::from(*b)],
         // PostgreSQL's binary bytea is its bytes.
@@ -1245,6 +1273,26 @@ fn decode_param(bytes: &[u8], format: i16, ty: Option<DataType>) -> Result<Value
                     }
                 }
                 Value::Array(items)
+            }
+            (Some(DataType::Ext(t)), _) if ranges::element(DataType::Ext(t)).is_some() => {
+                let elem = ranges::element(DataType::Ext(t));
+                let (&flags, mut rest) = bytes.split_first().ok_or_else(|| bad("range"))?;
+                if flags & 1 != 0 {
+                    return Ok(ranges::empty(t));
+                }
+                let mut bound = |held: u8, none: u8| -> Result<ranges::Bound, Error> {
+                    if flags & none != 0 {
+                        return Ok(None);
+                    }
+                    let (len, after) = rest.split_first_chunk().ok_or_else(|| bad("range"))?;
+                    let len =
+                        usize::try_from(i32::from_be_bytes(*len)).map_err(|_| bad("range"))?;
+                    let (b, after) = after.split_at_checked(len).ok_or_else(|| bad("range"))?;
+                    rest = after;
+                    Ok(Some((decode_param(b, 1, elem)?, flags & held != 0)))
+                };
+                let (lower, upper) = (bound(2, 8)?, bound(4, 16)?);
+                ranges::make(t, lower, upper)?
             }
             (Some(DataType::Interval), 16) => Value::Interval(Interval {
                 micros: i64::from_be_bytes(bytes[0..8].try_into().unwrap()),

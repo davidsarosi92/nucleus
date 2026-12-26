@@ -112,8 +112,8 @@ pub mod parallel;
 pub mod parser;
 pub mod partition;
 pub mod quantile;
-pub mod ranges;
 
+pub mod arrays;
 pub mod changefeed;
 pub mod plan;
 pub mod policies;
@@ -121,6 +121,8 @@ pub mod privileges;
 pub mod profile;
 pub mod prune;
 pub mod queue;
+pub mod ranges;
+pub mod rangetypes;
 pub mod regression;
 pub mod retype;
 pub mod roles;

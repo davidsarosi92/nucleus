@@ -249,6 +249,24 @@ pub fn generator(ty: DataType) -> Option<Box<Generator<'static>>> {
                 )
             })
         }
+        t if nucleus_sql::ext::ranges::element(t).is_some() => {
+            use nucleus_sql::ext::ranges;
+            let DataType::Ext(range) = t else { return None };
+            let mut elem = generator(ranges::element(t)?)?;
+            Box::new(move |g: &mut Gen| {
+                loop {
+                    if g.one_in(12) {
+                        return ranges::empty(range);
+                    }
+                    let mut side = |g: &mut Gen| (!g.one_in(5)).then(|| (elem(g), g.one_in(2)));
+                    let (a, b) = (side(g), side(g));
+                    // (Refused: the bounds crossed, or a last whole number.)
+                    if let Ok(v) = ranges::make(range, a, b) {
+                        return v;
+                    }
+                }
+            })
+        }
         DataType::Ext(t) if t.name() == "uuid" => Box::new(move |g: &mut Gen| {
             let mut b = g.bytes(16);
             if g.one_in(4) {

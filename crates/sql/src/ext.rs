@@ -142,6 +142,11 @@ pub mod sequences {
     pub use crate::sequences::{Sequence, all, last_value, type_word};
 }
 
+/// The range types' values, taken apart and made.
+pub mod ranges {
+    pub use crate::rangetypes::{Bound, bounds, element, empty, make};
+}
+
 /// The `vector` type as modules see it ([`crate::vectors`]): its values
 /// from and to components, checked as the type checks them.
 pub mod vectors {
@@ -1294,6 +1299,21 @@ pub trait Type: std::any::Any + Send + Sync {
     fn aggregate(&self, name: &str) -> Option<Arc<dyn Aggregate>> {
         let _ = name;
         None
+    }
+
+    /// The function `name` of a value of this type, when the type has its
+    /// own (`lower` of a range: its lower bound) — chosen over the
+    /// registry's by the first argument's type.
+    fn function(&self, name: &str) -> Option<Arc<dyn ScalarFunction>> {
+        let _ = name;
+        None
+    }
+
+    /// Whether the nucleus protocol sends its values as text, columns of
+    /// it described as text's: for a type clients have no value for.
+    /// [`Type::wire_output`] then gives the text.
+    fn travels_as_text(&self) -> bool {
+        false
     }
 
     /// Its values' form on the nucleus protocol, when that is not their
