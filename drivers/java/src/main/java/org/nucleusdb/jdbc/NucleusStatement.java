@@ -194,13 +194,13 @@ public class NucleusStatement implements Statement {
         return current != null;
     }
 
-    // Generated keys: RETURNING, added to an INSERT, UPDATE or DELETE.
+    // Generated keys: RETURNING, added to an INSERT, UPDATE, DELETE or MERGE.
 
     static String returning(String sql, String[] columns) {
         String t = sql.strip();
         if (t.endsWith(";")) t = t.substring(0, t.length() - 1).strip();
         String head = t.length() >= 6 ? t.substring(0, 6).toLowerCase(Locale.ROOT) : "";
-        if (!(head.equals("insert") || head.equals("update") || head.equals("delete")) && !t.toLowerCase(Locale.ROOT).startsWith("with")) {
+        if (!(head.equals("insert") || head.equals("update") || head.equals("delete") || head.equals("merge ")) && !t.toLowerCase(Locale.ROOT).startsWith("with")) {
             return null;
         }
         if (t.toLowerCase(Locale.ROOT).matches("(?s).*\\breturning\\b.*")) return t;

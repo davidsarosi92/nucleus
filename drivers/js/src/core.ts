@@ -1426,6 +1426,7 @@ export class Client {
       .bytes();
     socket.write(frame("H", hello));
     let scram: Scram | null = null;
+    let proven = false;
     for (;;) {
       const m = await c.read();
       const r = new Reader(m.body);
@@ -1454,12 +1455,19 @@ export class Client {
           reply = scram.first();
         } else if (msg.startsWith("v=")) {
           await scram.verify(msg);
+          proven = true;
           reply = null;
         } else {
           reply = await scram.respond(msg);
         }
         if (reply !== null) socket.write(frame("a", new Writer().str(reply).bytes()));
       } else if (m.kind === "W") {
+        // A server that asked for the password proves it knows it, or it is
+        // another's (RFC 5802 §5).
+        if (scram !== null && !proven) {
+          socket.destroy();
+          throw new NucleusError("the server could not prove it knows the password");
+        }
         c.version = r.u16();
         c.serverVersion = r.str();
         c.sessionId = r.u32();

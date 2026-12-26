@@ -73,6 +73,8 @@ if [ ${#langs[@]} -eq 0 ]; then
   have javac && langs+=(java)
   have python3 && langs+=(python)
   have node && langs+=(js)
+  have go && langs+=(go)
+  have dotnet && langs+=(dotnet)
 fi
 
 for lang in "${langs[@]}"; do
@@ -89,6 +91,10 @@ for lang in "${langs[@]}"; do
       python3 "$root/drivers/python/tests/test_nucleus.py" -v Cluster ;;
     js)
       node --test --test-force-exit --test-name-pattern="a failover" "$root/drivers/js/test/nucleus.test.ts" ;;
+    go)
+      (cd "$root/drivers/go" && go test -count=1 -timeout 180s -run Failover ./...) ;;
+    dotnet)
+      dotnet run -f net10.0 --artifacts-path "$work/dotnet" --project "$root/drivers/dotnet/test/Nucleus.Data.Tests" -- A_failover ;;
     *)
       echo "unknown: $lang"; exit 1 ;;
   esac

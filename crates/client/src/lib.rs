@@ -1415,6 +1415,7 @@ impl Client {
         c.conn.get_mut().write_all(&frame(b'H', &hello))?;
         c.conn.get_mut().flush()?;
         let mut scram: Option<nucleus_crypto::ScramClient> = None;
+        let mut proven = false;
         loop {
             let (kind, body) = c.read()?;
             let mut b = Input::new(&body);
@@ -1476,6 +1477,7 @@ impl Client {
                                     "the server could not prove it knows the password".into(),
                                 )
                             })?;
+                            proven = true;
                             None
                         }
                         Some(client) => Some(
@@ -1490,6 +1492,13 @@ impl Client {
                         c.conn.get_mut().write_all(&frame(b'a', &body))?;
                         c.conn.get_mut().flush()?;
                     }
+                }
+                // A server that asked for the password proves it knows it,
+                // or it is another's (RFC 5802 §5).
+                b'W' if scram.is_some() && !proven => {
+                    return Err(Error::Protocol(
+                        "the server could not prove it knows the password".into(),
+                    ));
                 }
                 b'W' => {
                     c.version = b.u16()?;

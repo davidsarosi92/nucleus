@@ -983,6 +983,12 @@ class Conformance(unittest.TestCase):
             connect(password="wrong")
         self.assertEqual(e.exception.code, "28P01")
 
+    @unittest.skipUnless(os.environ.get("NUCLEUS_IMPOSTOR"), "no impostor (scripts/fake-server.py)")
+    @server_only
+    def test_impostor(self):
+        with self.assertRaisesRegex(nucleus.Error, "could not prove"):
+            nucleus.connect(host="127.0.0.1", port=int(os.environ["NUCLEUS_IMPOSTOR"]), password="nucleus")
+
     @unittest.skipUnless(os.environ.get("NUCLEUS_LDAP_USER"), "the server has no directory")
     @server_only
     def test_directory(self):

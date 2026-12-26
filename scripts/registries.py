@@ -122,6 +122,8 @@ def versions():
         ("maven", f"{GROUP}:nucleus-android", driver_version("android")),
         ("pub", "nucleus_db", driver_version("dart")),
         ("swift", "nucleus-swift", driver_version("swift")),
+        ("go", "nucleus-go", driver_version("go")),
+        ("nuget", "Nucleus.Data", driver_version("dotnet")),
     ]
     return out
 
@@ -149,6 +151,9 @@ def published(registry, name, version):
         url = f"https://repo1.maven.org/maven2/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom"
     elif registry == "pub":
         url = f"https://pub.dev/api/packages/{name}/versions/{version}"
+    elif registry == "nuget":
+        i = name.lower()
+        url = f"https://api.nuget.org/v3-flatcontainer/{i}/{version}/{i}.nuspec"
     else:
         sys.exit(f"registries.py: no registry {registry}")
     s = status(url)

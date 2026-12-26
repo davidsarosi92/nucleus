@@ -745,6 +745,13 @@ test("authentication", { skip: loginSkip }, async () => {
   await assert.rejects(connect({ ...options, password: "wrong" }), (e: NucleusError) => e.code === "28P01");
 });
 
+// A server that asks for the password and never proves it knows it
+// (scripts/fake-server.py).
+test("impostor", { skip: loginSkip || overWeb || (process.env.NUCLEUS_IMPOSTOR === undefined && "no impostor") }, async () => {
+  const port = Number(process.env.NUCLEUS_IMPOSTOR);
+  await assert.rejects(connect({ host: "127.0.0.1", port, password: "nucleus" }), /could not prove/);
+});
+
 test("directory", { skip: loginSkip || overWeb || (process.env.NUCLEUS_LDAP_USER === undefined && "the server has no directory") }, async () => {
   const user = process.env.NUCLEUS_LDAP_USER as string;
   const password = process.env.NUCLEUS_LDAP_PASSWORD as string;

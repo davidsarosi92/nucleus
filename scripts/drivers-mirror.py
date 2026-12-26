@@ -62,6 +62,8 @@ DRIVERS = {
     "dart": Driver("drivers/dart", {VECTORS: "encrypted-columns.txt"}, embedded=True),
     "django": Driver("drivers/django"),
     "cpp": Driver("drivers/cpp", {"drivers/c/nucleus.c": "c/nucleus.c", "drivers/c/nucleus.h": "c/nucleus.h"}),
+    "dotnet": Driver("drivers/dotnet", {VECTORS: "encrypted-columns.txt"}),
+    "go": Driver("drivers/go", {VECTORS: "encrypted-columns.txt"}),
     "java": Driver("drivers/java", {VECTORS: "encrypted-columns.txt"}),
     "hibernate": Driver("drivers/hibernate"),
     "js": Driver("drivers/js", {VECTORS: "encrypted-columns.txt"}, embedded=True),

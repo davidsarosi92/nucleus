@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed (security, in the C driver): a server that asked for the password and
+  never proved it knows it was taken for the real one.  It is refused now (RFC 5802).
+  Which server it is, is for TLS to say.
+
 ## 0.1.2 — 2026-12-24 (preview)
 
 - `Connection::cancel_token()`: cancels the next statement, and that one

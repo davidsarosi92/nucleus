@@ -71,6 +71,12 @@ DRIVERS = [
     {"name": "dart", "label": "Dart / Flutter", "dir": "drivers/dart",
      "version": ("drivers/dart/pubspec.yaml", r"(?m)^version: (\S+)"),
      "protocol": ("drivers/dart/lib/src/client.dart", r"(?m)^const protocolVersion = (\d+);")},
+    {"name": "dotnet", "label": ".NET", "dir": "drivers/dotnet",
+     "version": ("drivers/dotnet/src/Nucleus.Data/Nucleus.Data.csproj", r"<Version>([^<]+)</Version>"),
+     "protocol": ("drivers/dotnet/src/Nucleus.Data/Session.cs", r"ProtocolVersion = (\d+);")},
+    {"name": "go", "label": "Go", "dir": "drivers/go",
+     "version": ("drivers/go/nucleus.go", r'Version\s*=\s*"([^"]+)"'),
+     "protocol": ("drivers/go/nucleus.go", r"ProtocolVersion\s*=\s*(\d+)")},
 ]
 
 LEVELS = ["none", "patch", "minor", "major"]

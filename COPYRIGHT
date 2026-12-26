@@ -35,7 +35,8 @@ MIT (the LICENSE file in each directory) — what programs use to reach
 the database, so that any program, open or closed, can:
 
   drivers/          the drivers (C, C++, Java, JavaScript/TypeScript,
-                    Python, Swift, Android) — their source
+                    Python, Swift, Dart, Go, .NET, Android) — their
+                    source
   crates/client/    the Rust driver, and what it is built from:
   crates/wire/      the protocol's wire format
   crates/crypto/    the hashes and SCRAM it authenticates with

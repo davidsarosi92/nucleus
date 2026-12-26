@@ -465,6 +465,19 @@ static void authentication(void) {
     CHECK(nc_connect(&cfg, &err) == NULL && strcmp(err.code, "28P01") == 0);
 }
 
+/* A server that asks for the password and never proves it knows it
+ * (scripts/fake-server.py). */
+static void impostor(void) {
+    nc_error err;
+    nc_config cfg = {0};
+    const char *port = getenv("NUCLEUS_IMPOSTOR");
+    if (!port) return;
+    cfg.host = "127.0.0.1";
+    cfg.port = atoi(port);
+    cfg.password = "nucleus";
+    CHECK(nc_connect(&cfg, &err) == NULL && strstr(err.message, "could not prove"));
+}
+
 static void directory(void) {
     nc_error err;
     nc_config cfg = config();
@@ -1633,6 +1646,7 @@ int main(void) {
     unix_socket();
     tls();
     token();
+    impostor();
     directory();
     cursors();
     columnar();

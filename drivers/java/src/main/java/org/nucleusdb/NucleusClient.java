@@ -533,6 +533,7 @@ public final class NucleusClient implements AutoCloseable {
                     .str("").str(config.clientName);
             c.send('H', hello.bytes());
             Scram scram = null;
+            boolean proven = false;
             for (;;) {
                 Message m = c.read();
                 Reader r = new Reader(m.body);
@@ -574,6 +575,7 @@ public final class NucleusClient implements AutoCloseable {
                             reply = scram.first();
                         } else if (msg.startsWith("v=")) {
                             scram.verify(msg);
+                            proven = true;
                             reply = null;
                         } else {
                             reply = scram.respond(msg);
@@ -581,6 +583,12 @@ public final class NucleusClient implements AutoCloseable {
                         if (reply != null) c.send('a', new Writer().str(reply).bytes());
                     }
                     case 'W' -> {
+                        // A server that asked for the password proves it knows it,
+                        // or it is another's (RFC 5802 §5).
+                        if (scram != null && !proven) {
+                            c.closeTransport();
+                            throw new NucleusException("the server could not prove it knows the password", (String) null);
+                        }
                         c.version = r.u16();
                         c.serverVersion = r.str();
                         c.sessionId = r.u32();

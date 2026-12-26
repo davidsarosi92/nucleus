@@ -163,6 +163,19 @@ void vm() {
     await fails('28P01', () => connect(options.copyWith(password: 'wrong')));
   }, skip: loginSkip);
 
+  // A server that asks for the password and never proves it knows it
+  // (scripts/fake-server.py).
+  test('impostor', () async {
+    final o = ConnectOptions(host: '127.0.0.1', port: int.parse(env['NUCLEUS_IMPOSTOR']!), password: 'nucleus');
+    Object? error;
+    try {
+      await (await connect(o)).close();
+    } catch (e) {
+      error = e;
+    }
+    eq('$error'.contains('could not prove'), true, '$error');
+  }, skip: loginSkip ?? (env['NUCLEUS_IMPOSTOR'] == null ? 'no impostor' : null));
+
   test('directory', () async {
     final user = env['NUCLEUS_LDAP_USER']!;
     final password = env['NUCLEUS_LDAP_PASSWORD']!;

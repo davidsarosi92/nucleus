@@ -2651,7 +2651,15 @@ fn code(r: Result<nucleus_client::Reply, Error>) -> String {
 fn a_running_statement_is_cancelled() {
     let mut c = Client::connect(config(start_real(nucleus_server::Config::default()))).unwrap();
     c.execute("CREATE STREAM s (v INT)", &[]).unwrap();
-    for sql in [LONG, "SELECT stream_wait('s', 0, 60000)"] {
+    c.execute("CREATE TABLE watched (id INT PRIMARY KEY)", &[])
+        .unwrap();
+    c.execute("SUBSCRIBE w AS SELECT id FROM watched", &[])
+        .unwrap();
+    for sql in [
+        LONG,
+        "SELECT stream_wait('s', 0, 60000)",
+        "CHANGES w WAIT 60000",
+    ] {
         let token = c.cancel_token().unwrap();
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
@@ -2771,4 +2779,59 @@ fn a_cancelled_request_runs_no_further() {
     assert_eq!(r[1].as_ref().unwrap_err().code, "57014");
     let rows = c.rows("SELECT id FROM t", &[]).unwrap();
     assert_eq!(rows, vec![vec![Value::Integer(1)]]);
+}
+
+/// A server that asks for the password and never proves it knows it is not
+/// the one meant (RFC 5802 §5).
+#[test]
+fn a_server_without_a_proof_is_refused() {
+    use std::io::{Read, Write};
+    let text = |s: &str| {
+        let mut out = (s.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(s.as_bytes());
+        out
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut out = conn.try_clone().unwrap();
+        let mut read = || {
+            let mut head = [0; 5];
+            conn.read_exact(&mut head).unwrap();
+            let mut body = vec![0; u32::from_le_bytes(head[1..].try_into().unwrap()) as usize];
+            conn.read_exact(&mut body).unwrap();
+            body
+        };
+        let mut send = |kind: u8, body: &[u8]| {
+            let mut m = vec![kind];
+            m.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            m.extend_from_slice(body);
+            // The client may have left.
+            let _ = out.write_all(&m);
+        };
+        read();
+        send(b'A', &text("SCRAM-SHA-256"));
+        let first = String::from_utf8(read()[4..].to_vec()).unwrap();
+        let nonce = first.split_once("r=").unwrap().1;
+        send(b'A', &text(&format!("r={nonce}x,s=c2FsdA==,i=4096")));
+        read();
+        let mut welcome = 17u16.to_le_bytes().to_vec();
+        welcome.extend(text("impostor"));
+        welcome.extend([0; 4 + 1 + 16]);
+        send(b'W', &welcome);
+        send(b'R', b"I\0\0\0\0\0\0\0\0");
+    });
+    let got = Client::connect(Config {
+        password: Some("nucleus".into()),
+        ..config(addr)
+    });
+    match got {
+        Err(Error::Protocol(m)) => assert!(m.contains("could not prove"), "{m}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("logged in to an impostor"),
+    }
+    served.join().unwrap();
 }

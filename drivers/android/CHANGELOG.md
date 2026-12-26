@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed (security, in the Java driver): a server that asked for the password
+  and never proved it knows it was taken for the real one.  It is refused now (RFC 5802).
+  Which server it is, is for TLS to say.
+
 ## 0.2.3 — 2026-12-24 (preview)
 
 - `cancelToken()`: cancels the next statement, and that one alone, from

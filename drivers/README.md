@@ -9,7 +9,7 @@ branch —, and all of them pass the same conformance cases (every type both
 ways — `uuid` as each language's native uuid, or a string in JavaScript —,
 parameters, errors with their SQLSTATE, transactions, passwords, a
 collection's documents, streams).  They
-speak protocol version 10 (a stream's entries — `stream_of(name)`:
+speak protocol version 17 (a stream's entries — `stream_of(name)`:
 `append`, `consume` by a consumer group in the connection's
 transaction, `position`, `wait` (one `w` message, the server waiting
 without holding a transaction) and `process`, a group's next batch done
@@ -67,6 +67,8 @@ test vectors, which every driver's tests check.  A key comes from a
 | JavaScript | `await ColumnKey.create(master, "users.email")` — `encrypt`, `await blindIndex`, `decrypt` |
 | Java | `new ColumnKey(master, "users.email")` — `encrypt`, `blindIndex`, `decrypt` |
 | Swift | `ColumnKey(master: master, name: "users.email")` — `encrypt`, `blindIndex`, `decrypt` |
+| .NET | `new NucleusColumnKey(master, "users.email")` — `Encrypt`, `BlindIndex`, `Decrypt` |
+| Go | `nucleus.NewColumnKey(master, "users.email")` — `Encrypt`, `BlindIndex`, `Decrypt` |
 | Dart | `ColumnKey(master, 'users.email')` — `encrypt`, `blindIndex`, `decrypt` |
 
 | Language | Where | Values |
@@ -78,6 +80,8 @@ test vectors, which every driver's tests check.  A key comes from a
 | JavaScript / TypeScript | [`js/`](js) — `nucleus-db` (Node 18+) | `number`/`bigint`, `Decimal`, `Date`, … |
 | Java | [`java/`](java) — `org.nucleusdb` (Java 17+; Android 8+), a JDBC driver too | `Long`, `BigDecimal`, `java.time`, … |
 | Swift | [`swift/`](swift) — package `Nucleus` (iOS 15+, macOS 12+, Linux; over the C driver) | `Value` enum: `Int64`, `Numeric`, `Date`, `UUID`, … |
+| .NET | [`dotnet/`](dotnet) — package `Nucleus.Data` (.NET 8+), an ADO.NET provider | `int`/`long`, `decimal` or `NucleusNumeric`, `DateTime`, `DateOnly`, `Guid`, … |
+| Go | [`go/`](go) — module `github.com/davidsarosi92/nucleus-go` (Go 1.24+), a `database/sql` driver too | `int64`, `Numeric`, `time.Time`, `UUID`, … |
 | Dart / Flutter | [`dart/`](dart) — package `nucleus_db` (Dart 3.10+; Flutter on phones, desktops and the web; the database in the app, Hive-like boxes) | `int`, `Decimal`, `DateTime`, `Uuid`, … |
 
 A database inside the program, no server (PLAN.md §M14.23): Python and
@@ -99,7 +103,7 @@ server on a free port and runs every driver's tests and example against it
 (CI runs all of them).
 
 Each driver also has a repository of its own — `nucleus-android`,
-`nucleus-c`, `nucleus-cpp`, `nucleus-java`, `nucleus-js`,
+`nucleus-c`, `nucleus-cpp`, `nucleus-dotnet`, `nucleus-go`, `nucleus-java`, `nucleus-js`,
 `nucleus-python`, `nucleus-swift`, `nucleus-hibernate`,
 `nucleus-django` — mirrored from this folder, read-only,
 by `scripts/drivers-mirror.py` (DOCS.md, *The drivers' own

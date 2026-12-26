@@ -796,7 +796,7 @@ class Connection:
         for s in (user, database, "", client_name):
             _put_str(hello, s)
         self._send(b"H", hello)
-        scram = None
+        scram, proven = None, False
         while True:
             kind, body = self._read()
             r = _Reader(body)
@@ -831,6 +831,7 @@ class Connection:
                     reply = scram.first()
                 elif msg.startswith("v="):
                     scram.verify(msg)
+                    proven = True
                     reply = None
                 else:
                     reply = scram.respond(msg)
@@ -839,6 +840,11 @@ class Connection:
                     _put_str(out, reply)
                     self._send(b"a", out)
             elif kind == b"W":
+                # A server that asked for the password proves it knows it, or
+                # it is another's (RFC 5802 §5).
+                if scram is not None and not proven:
+                    self._sock.close()
+                    raise InterfaceError("the server could not prove it knows the password")
                 (self._version,) = r.unpack("<H")
                 self.server_version = r.str()
                 (self.session_id,) = r.unpack("<I")

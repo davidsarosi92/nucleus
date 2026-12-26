@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed (security, in the C driver): a server that asked for the password and
+  never proved it knows it was taken for the real one.  It is refused now (RFC 5802).
+  Which server it is, is for TLS to say.
 - TLS, by the system's Network framework: `Connection.connect(…, tls:
   TLS())` — the system's CAs, CAs of one's own, a client certificate
   (PKCS #12 or a `SecIdentity`), the login bound to the session; for each

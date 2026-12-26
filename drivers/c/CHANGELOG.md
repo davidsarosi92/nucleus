@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed (security): a server that asked for the password and never proved
+  it knows it was taken for the real one.  It is refused now (RFC 5802).
+  Which server it is, is for TLS to say.
 - `nc_config.dial`: a transport of the caller's to each server — TLS by
   the platform's own library, a tunnel — for the first connection, each
   of `hosts`, one made anew after a failover, and a cancellation.  It

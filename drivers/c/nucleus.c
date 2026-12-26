@@ -1271,7 +1271,7 @@ static nc_conn *login(nc_conn *c, const nc_config *cfg, nc_error *err) {
     nc_config d = nc_default_config();
     c->role = -1;
     buf hello = {0};
-    int rc, scram_started = 0;
+    int rc, scram_started = 0, unproven = 0;
     scram_state scram;
     put_le(&hello, NC_PROTOCOL_VERSION, 2);
     put_str(&hello, cfg->user ? cfg->user : d.user);
@@ -1349,9 +1349,10 @@ static nc_conn *login(nc_conn *c, const nc_config *cfg, nc_error *err) {
                     if (scram.gs2[0] == 'y') scram.binding_len = 0;
                 }
                 ok = has_word(msg, "SCRAM-SHA-256") && scram_first(&scram, reply, sizeof reply) == 0;
-                scram_started = 1;
+                scram_started = unproven = 1;
             } else if (ok && strncmp(msg, "v=", 2) == 0) {
                 ok = scram_verify(&scram, msg) == 0;
+                unproven = 0;
                 send = 0;
             } else if (ok) {
                 ok = scram_respond(&scram, cfg->password ? cfg->password : "", msg, reply, sizeof reply) == 0;
@@ -1370,6 +1371,14 @@ static nc_conn *login(nc_conn *c, const nc_config *cfg, nc_error *err) {
                 free(a.b);
             }
             continue;
+        }
+        if (kind == 'W' && unproven) {
+            /* A server that asked for the password proves it knows it, or
+             * it is another's (RFC 5802 5). */
+            free(body);
+            set_error(err, "08006", "the server could not prove it knows the password");
+            drop_conn(c);
+            return NULL;
         }
         if (kind == 'W') {
             reader r = {body, len, 0, 0};

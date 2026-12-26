@@ -45,19 +45,19 @@ environment's.  Off, the job is skipped and nothing else changes.
 | `DOCKERHUB_USERNAME` | the Docker Hub account that pushes (`nucleusdb`) | `image` | logs in to Docker Hub | the image goes to GHCR only |
 | `DOCKERHUB_TOKEN` | a Docker Hub personal access token of that account (read, write) | `image` | pushes `nucleusdb/nucleus` and writes its page from `packaging/DOCKERHUB.md` | as above |
 | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD` | a Central Portal user token (its two halves) | `maven` | uploads the signed bundles of `org.nucleusdb:nucleus-client` and `:nucleus-android` | as above |
-| `DRIVERS_MIRROR_TOKEN` | the mirror's token (below), set here too | `swift` | tags `nucleus-swift` for SwiftPM | as above (`PUBLISH_SWIFT` is off until it is set) |
+| `DRIVERS_MIRROR_TOKEN` | the mirror's token (below), set here too | `swift`, `go` | tags `nucleus-swift` for SwiftPM and `nucleus-go` for Go: Contents read and write on both | as above (`PUBLISH_SWIFT` is off until it is set) |
 
 ## Secrets of the `mirror` environment
 
 | Secret | What it is | Used by | Why | Without it |
 |---|---|---|---|---|
-| `DRIVERS_MIRROR_TOKEN` | a fine-grained GitHub token: Contents read and write on the `nucleus-*` driver repositories | `mirror.yml` | continues each driver's own repository (`nucleus-python`, `nucleus-js`, `nucleus-java`, …) from `main` | the job says so and stops |
+| `DRIVERS_MIRROR_TOKEN` | a fine-grained GitHub token: Contents read and write on every `nucleus-*` driver repository (`scripts/drivers-mirror.py list`); a new driver's repository is added to it by hand | `mirror.yml` | continues each driver's own repository (`nucleus-python`, `nucleus-js`, `nucleus-java`, …) from `main` | the job says so and stops |
 
 ## Variables
 
 | Variable | Where | Value (not secret) | Why |
 |---|---|---|---|
-| `PUBLISH_CRATES`, `PUBLISH_NPM`, `PUBLISH_PYPI`, `PUBLISH_MAVEN`, `PUBLISH_SWIFT`, `PUBLISH_PUB` | repository | `true` where on | switches a registry's job on |
+| `PUBLISH_CRATES`, `PUBLISH_NPM`, `PUBLISH_PYPI`, `PUBLISH_MAVEN`, `PUBLISH_SWIFT`, `PUBLISH_PUB`, `PUBLISH_GO`, `PUBLISH_NUGET` | repository | `true` where on | switches a registry's job on |
 | `DOCKERHUB_REPO` | repository | `nucleusdb/nucleus` | the Docker Hub repository; unset, the image goes to GHCR only |
 | `SPACES_BUCKET`, `SPACES_REGION` | `release` | `nucleus-storage`, `fra1` | the download mirror's bucket |
 | `SPACES_URL` | `release` | `https://download.nucleusdb.org` | the address the run's summary names (the bucket's CDN, its own domain) |

@@ -5,7 +5,7 @@
 # Starts `nucleus server` (default credentials) on a free port and runs the
 # drivers' test suites and the examples against it (PLAN.md §M14.8).
 #
-#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|hibernate|c|cpp|swift|dart|python-embedded|js-embedded|js-wasm|codegen|apps|django ...]
+#   scripts/driver-tests.sh <path-to-nucleus-binary> [rust|python|js|java|hibernate|c|cpp|swift|dart|go|dotnet|python-embedded|js-embedded|js-wasm|codegen|apps|django ...]
 #
 # Without a list it runs every language whose toolchain is installed.
 # python-embedded and js-embedded (PLAN.md §M14.23) run the Python and
@@ -55,6 +55,12 @@ if [ ${#tls[@]} -gt 0 ]; then
   for _ in $(seq 50); do [ -s "$work/ldap.port" ] && break; sleep 0.1; done
   ldap=(--ldap-url "ldap://127.0.0.1:$(cat "$work/ldap.port")" --ldap-bind-dn "uid={user},ou=people,dc=test")
 fi
+# An impostor (scripts/fake-server.py), which every driver refuses.
+python3 "$root/scripts/fake-server.py" >"$work/impostor.port" &
+impostor_pid=$!
+for _ in $(seq 50); do [ -s "$work/impostor.port" ] && break; sleep 0.1; done
+NUCLEUS_IMPOSTOR=$(cat "$work/impostor.port")
+export NUCLEUS_IMPOSTOR
 # The test issuer (scripts/fixtures/oidc): its token logs drivers_oidc in.
 oidc=(--oidc-issuer https://issuer.nucleus.test --oidc-audience nucleus-driver-tests
   --oidc-jwks "$root/scripts/fixtures/oidc/jwks.json")
@@ -64,7 +70,7 @@ socket=/tmp/nucleus-drivers-$$.sock
 "$bin" server "$work/db" --listen 127.0.0.1:0 --web 127.0.0.1:0 --socket "$socket" --history 1h ${tls[@]+"${tls[@]}"} \
   ${ldap[@]+"${ldap[@]}"} "${oidc[@]}" 2>"$work/server.log" &
 pid=$!
-trap 'kill $pid ${ldap_pid:-} 2>/dev/null; wait $pid ${ldap_pid:-} 2>/dev/null || true; rm -rf "$work"; rm -f "$socket"' EXIT
+trap 'kill $pid $impostor_pid ${ldap_pid:-} 2>/dev/null; wait $pid $impostor_pid ${ldap_pid:-} 2>/dev/null || true; rm -rf "$work"; rm -f "$socket"' EXIT
 for _ in $(seq 100); do grep -q "listening on" "$work/server.log" 2>/dev/null && break; sleep 0.1; done
 port=$(sed -n 's/.*listening on 127\.0\.0\.1:\([0-9]*\).*/\1/p' "$work/server.log" | head -1)
 [ -n "$port" ] || { cat "$work/server.log"; echo "server did not start"; exit 1; }
@@ -103,6 +109,8 @@ if [ ${#langs[@]} -eq 0 ]; then
   have c++ && langs+=(cpp)
   have swift && langs+=(swift)
   have dart && langs+=(dart)
+  have go && langs+=(go)
+  have dotnet && langs+=(dotnet)
 fi
 
 # The C driver with TLS when OpenSSL is at hand.
@@ -219,6 +227,13 @@ for lang in "${langs[@]}"; do
       # XCFramework is built (drivers/swift/build-xcframework.sh).
       swift test --package-path "$root/drivers/swift" --scratch-path "$work/swift" 2>&1 | grep -E "^Test Suite 'All tests'|Executed|error" | tail -3
       swift run --package-path "$root/examples/swift-cli" --scratch-path "$work/swift-example" quickstart ;;
+    go)
+      # The driver, with the race detector (its connection is used by a
+      # goroutine at a time; a cancellation comes from another).
+      (cd "$root/drivers/go" && go vet ./... && go test -race -count=1 -timeout 180s ./...) ;;
+    dotnet)
+      # bin/ and obj/ outside the sources.
+      dotnet run -f net10.0 --artifacts-path "$work/dotnet" --project "$root/drivers/dotnet/test/Nucleus.Data.Tests" ;;
     apps)
       # The example applications (examples/*/README.md), each against this
       # server as a deployment would run it: first with the defaults, then
@@ -286,6 +301,8 @@ for lang in "${langs[@]}"; do
         case $lang in
           mirror-python) unittest python3 tests/test_nucleus.py -v && unittest python3 tests/test_pool.py -v ;;
           mirror-js) node --test test/nucleus.test.ts ;;
+          mirror-go) go vet ./... && go test -count=1 -timeout 180s ./... ;;
+          mirror-dotnet) dotnet run -f net10.0 --project test/Nucleus.Data.Tests ;;
           mirror-dart) dart pub get >/dev/null && dart analyze --fatal-infos && dart run test/nucleus_test.dart ;;
           mirror-java)
             javac -Xlint:all -Werror -d "$work/mirror-java" $(find src -name '*.java')

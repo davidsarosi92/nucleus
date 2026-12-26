@@ -299,6 +299,7 @@ class Client {
       ..str(options.clientName);
     _send('H', w.bytes());
     _Scram? scram;
+    var proven = false;
     for (;;) {
       final m = await _read();
       final r = Reader(m.body);
@@ -327,11 +328,15 @@ class Client {
             reply = scram.first();
           } else if (msg.startsWith('v=')) {
             scram.verify(msg);
+            proven = true;
           } else {
             reply = scram.respond(msg);
           }
           if (reply != null) _send('a', (Writer()..str(reply)).bytes());
         case 'W':
+          // A server that asked for the password proves it knows it, or it
+          // is another's (RFC 5802 §5).
+          if (scram != null && !proven) throw NucleusError('the server could not prove it knows the password');
           version = r.u16();
           serverVersion = r.str();
           sessionId = r.u32();

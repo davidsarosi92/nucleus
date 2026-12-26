@@ -44,14 +44,31 @@ jobs:
             exit 0
           fi
           owner=${GITHUB_REPOSITORY%%/*}
-          for d in $(python3 scripts/drivers-mirror.py list | cut -f1); do
-            url="https://x-access-token:$TOKEN@github.com/$owner/$d.git"
-            dir="$RUNNER_TEMP/$d"
+          # One that fails (a new repository the token was not given, most
+          # likely) does not stop the others; the job fails at the end.
+          mirrored() (
+            set -euo pipefail
+            url="https://x-access-token:$TOKEN@github.com/$owner/$1.git"
+            dir="$RUNNER_TEMP/$1"
             git init -q --bare -b main "$dir"
             # Its main as it is (none yet in a new repository).
-            if [ -n "$(git ls-remote --heads "$url" main)" ]; then
+            heads=$(git ls-remote --heads "$url" main)
+            if [ -n "$heads" ]; then
               git -C "$dir" fetch -q "$url" main:refs/heads/main
             fi
-            python3 scripts/drivers-mirror.py export "${d#nucleus-}" "$dir"
+            python3 scripts/drivers-mirror.py export "${1#nucleus-}" "$dir"
             git -C "$dir" push -q "$url" main
+          )
+          failed=
+          for d in $(python3 scripts/drivers-mirror.py list | cut -f1); do
+            # (Not `mirrored "$d" || …`: that would switch its -e off.)
+            set +e
+            mirrored "$d"
+            code=$?
+            set -e
+            if [ "$code" -ne 0 ]; then
+              echo "::error title=$d not mirrored::does DRIVERS_MIRROR_TOKEN have Contents: write on $owner/$d? (docs/release-secrets.md)"
+              failed="$failed $d"
+            fi
           done
+          [ -z "$failed" ] || { echo "not mirrored:$failed"; exit 1; }

@@ -255,6 +255,19 @@ public final class NucleusTest {
         equal(errorCode(() -> NucleusClient.connect(config().password("wrong"))), "28P01", "wrong password");
     }
 
+    /** A server that asks for the password and never proves it knows it (scripts/fake-server.py). */
+    static void impostor() {
+        String port = System.getenv("NUCLEUS_IMPOSTOR");
+        if (port == null) return;
+        try {
+            NucleusClient.connect(new Config().host("127.0.0.1").port(Integer.parseInt(port))
+                    .password("nucleus")).close();
+            throw new AssertionError("logged in to an impostor");
+        } catch (NucleusException e) {
+            equal(e.getMessage().contains("could not prove"), true, e.getMessage());
+        }
+    }
+
     static void directory() {
         String user = System.getenv("NUCLEUS_LDAP_USER");
         if (user == null) {
@@ -981,6 +994,7 @@ public final class NucleusTest {
         run("a Unix socket", NucleusTest::unixSocket);
         run("tls", NucleusTest::tls);
         run("token", NucleusTest::token);
+        run("impostor", NucleusTest::impostor);
         run("directory", NucleusTest::directory);
         run("own transport", NucleusTest::ownTransport);
         run("encrypted columns' vectors", NucleusTest::encryptedColumnVectors);
@@ -989,7 +1003,7 @@ public final class NucleusTest {
         run("a live query wakes", NucleusTest::liveQueryWakes);
         run("cancellation", NucleusTest::cancellation);
         run("targets", NucleusTest::targets);
-        check(cases == 17 && passed == 29, "all tests ran");
+        check(cases == 17 && passed == 30, "all tests ran");
         System.out.println(passed + " tests passed");
     }
 }
