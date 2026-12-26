@@ -1,0 +1,466 @@
+# PL/pgSQL (PLAN.md §M30 A8 F4), as PostgreSQL 18 answers.
+
+statement ok
+CREATE TABLE acc (id integer PRIMARY KEY, owner text NOT NULL, bal numeric NOT NULL DEFAULT 0)
+
+statement ok
+CREATE TABLE lg (n integer, what text)
+
+statement ok
+INSERT INTO acc VALUES (1, 'ann', 100), (2, 'bob', 50), (3, 'cid', 0)
+
+# Variables, conditions, loops.
+
+statement ok
+CREATE FUNCTION fact(n integer) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF n < 2 THEN RETURN 1; END IF;
+  RETURN n * fact(n - 1);
+END $$
+
+query I
+SELECT fact(10)
+----
+3628800
+
+statement ok
+CREATE FUNCTION loops(n integer) RETURNS text LANGUAGE plpgsql AS $$
+<<whole>>
+DECLARE s text := ''; i integer := 100; k CONSTANT integer := 2;
+BEGIN
+  FOR i IN 1..n LOOP
+    CONTINUE WHEN i % k = 0;
+    s := s || i || ' ';
+  END LOOP;
+  FOR j IN REVERSE n..1 BY 2 LOOP s := s || j || ' '; END LOOP;
+  WHILE i > 97 LOOP i := i - 1; END LOOP;
+  <<outside>>
+  LOOP
+    LOOP
+      i = i + 1;
+      EXIT outside WHEN i > 99;
+    END LOOP;
+  END LOOP outside;
+  RETURN s || whole.i;
+END $$
+
+query T
+SELECT loops(5)
+----
+1 3 5 5 3 1 100
+
+statement ok
+CREATE FUNCTION kind(n integer) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  CASE n WHEN 1, 2 THEN RETURN 'few'; WHEN 3 THEN RETURN 'three'; ELSE NULL; END CASE;
+  CASE WHEN n > 100 THEN RETURN 'many'; WHEN n < 0 THEN RETURN 'less'; END CASE;
+END $$
+
+query TTTT
+SELECT kind(2), kind(3), kind(101), kind(-1)
+----
+few three many less
+
+statement error 20000
+SELECT kind(50)
+
+statement ok
+CREATE FUNCTION elements(a integer[]) RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE x integer; s integer := 0;
+BEGIN
+  FOREACH x IN ARRAY a LOOP s := s + x; END LOOP;
+  a[2] := 20;
+  RETURN s * 1000 + a[2] + array_length(a, 1);
+END $$
+
+query I
+SELECT elements(ARRAY[1, 2, 3])
+----
+6023
+
+# Rows, records, INTO, FOUND.
+
+statement ok
+CREATE FUNCTION owner_of(which integer) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE r acc%ROWTYPE; o acc.owner%TYPE;
+BEGIN
+  SELECT * INTO r FROM acc WHERE id = which;
+  IF NOT FOUND THEN RETURN 'nobody'; END IF;
+  SELECT owner INTO STRICT o FROM acc WHERE id = r.id;
+  RETURN o || ' ' || r.bal;
+END $$
+
+query TT
+SELECT owner_of(1), owner_of(9)
+----
+ann 100 nobody
+
+query T
+SELECT owner_of(id) FROM acc ORDER BY id
+----
+ann 100
+bob 50
+cid 0
+
+statement ok
+CREATE FUNCTION strictly(most integer) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE o text;
+BEGIN
+  SELECT owner INTO STRICT o FROM acc WHERE id <= most;
+  RETURN o;
+EXCEPTION
+  WHEN no_data_found THEN RETURN 'none';
+  WHEN too_many_rows THEN RETURN SQLSTATE || ' ' || SQLERRM;
+END $$
+
+query TTT
+SELECT strictly(0), strictly(1), strictly(2)
+----
+none ann P0003 query returned more than one row
+
+statement error 55000
+DO $$ DECLARE r record; BEGIN PERFORM r.id; END $$
+
+# What it returns.
+
+statement ok
+CREATE FUNCTION evens(n integer) RETURNS SETOF integer LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN 1..n LOOP
+    IF i % 2 = 0 THEN RETURN NEXT i; END IF;
+  END LOOP;
+  RETURN QUERY SELECT 1000 UNION ALL SELECT 2000;
+END $$
+
+query I
+SELECT * FROM evens(5)
+----
+2
+4
+1000
+2000
+
+statement ok
+CREATE FUNCTION upper_owners(most integer) RETURNS TABLE (k integer, who text) LANGUAGE plpgsql AS $$
+BEGIN
+  FOR k, who IN SELECT id, owner FROM acc ORDER BY id LIMIT most LOOP
+    who := upper(who);
+    RETURN NEXT;
+  END LOOP;
+END $$
+
+query IT
+SELECT * FROM upper_owners(2)
+----
+1 ANN
+2 BOB
+
+statement ok
+CREATE FUNCTION doubled() RETURNS SETOF acc LANGUAGE plpgsql AS $$
+DECLARE r acc;
+BEGIN
+  FOR r IN SELECT * FROM acc ORDER BY id LOOP r.bal := r.bal * 2; RETURN NEXT r; END LOOP;
+END $$
+
+query ITT
+SELECT * FROM doubled()
+----
+1 ann 200
+2 bob 100
+3 cid 0
+
+statement ok
+CREATE FUNCTION first_acc() RETURNS acc LANGUAGE plpgsql AS $$
+DECLARE r acc; BEGIN SELECT * INTO r FROM acc ORDER BY id LIMIT 1; RETURN r; END $$
+
+query T
+SELECT (first_acc()).owner
+----
+ann
+
+statement ok
+CREATE TYPE pt AS (x integer, y integer)
+
+statement ok
+CREATE FUNCTION mkpt(a integer) RETURNS pt LANGUAGE plpgsql AS $$
+DECLARE p pt; BEGIN p.x := a; p.y := a * 2; RETURN p; END $$
+
+query II
+SELECT * FROM mkpt(4)
+----
+4 8
+
+query TI
+SELECT mkpt(3), (mkpt(3)).y
+----
+(3,6) 6
+
+statement ok
+CREATE FUNCTION outs(a integer, OUT b integer, OUT c text) LANGUAGE plpgsql AS $$ BEGIN b := a * 2; c := 'c' || a; END $$
+
+query IT
+SELECT * FROM outs(4)
+----
+8 c4
+
+statement ok
+CREATE FUNCTION no_end() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN NULL; END $$
+
+statement error 2F005
+SELECT no_end()
+
+statement error 42804
+CREATE FUNCTION wrong() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 1; END $$
+
+# Names: a column and a variable alike are an error, unless said.
+
+statement ok
+CREATE FUNCTION amb(id integer) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM acc WHERE id = amb.id); END $$
+
+statement error 42702
+SELECT amb(1)
+
+statement ok
+CREATE FUNCTION amb2(id integer) RETURNS bigint LANGUAGE plpgsql AS $$
+#variable_conflict use_column
+BEGIN RETURN (SELECT count(*) FROM acc WHERE id <= amb2.id); END $$
+
+query I
+SELECT amb2(2)
+----
+2
+
+# EXECUTE.
+
+statement ok
+CREATE FUNCTION raise_all(t text, by numeric) RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE n integer;
+BEGIN
+  EXECUTE format('UPDATE %I SET bal = bal + $1 WHERE id < $2', t) USING by, 3;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN n;
+END $$
+
+query I
+SELECT raise_all('acc', 1)
+----
+2
+
+query IT
+SELECT id, bal::text FROM acc ORDER BY id
+----
+1 101
+2 51
+3 0
+
+query I
+SELECT raise_all('acc', -1)
+----
+2
+
+statement error 22004
+DO $$ BEGIN EXECUTE NULL; END $$
+
+statement error 0A000
+DO $$ BEGIN EXECUTE 'COMMIT'; END $$
+
+# Errors: what a block did is taken back, and it goes on.
+
+statement ok
+CREATE FUNCTION tries() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE c text; t text; m text;
+BEGIN
+  INSERT INTO lg VALUES (1, 'kept');
+  BEGIN
+    INSERT INTO lg VALUES (2, 'gone');
+    INSERT INTO acc VALUES (1, 'dup');
+  EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS c = CONSTRAINT_NAME, t = TABLE_NAME, m = MESSAGE_TEXT;
+  END;
+  RETURN concat_ws('|', c, t, m, (SELECT count(*) FROM lg));
+END $$
+
+query T
+SELECT tries()
+----
+acc_pkey|acc|duplicate key value violates unique constraint "acc_pkey"|1
+
+query IT
+SELECT * FROM lg
+----
+1 kept
+
+statement ok
+CREATE FUNCTION raised(what text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE d text; h text;
+BEGIN
+  IF what = 'plain' THEN RAISE EXCEPTION 'a % of %%', what; END IF;
+  IF what = 'own' THEN RAISE EXCEPTION USING ERRCODE = 'U0001', MESSAGE = 'mine', DETAIL = 'd', HINT = 'h'; END IF;
+  IF what = 'named' THEN RAISE division_by_zero; END IF;
+  RAISE SQLSTATE '22012';
+EXCEPTION
+  WHEN SQLSTATE 'U0001' THEN
+    GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL, h = PG_EXCEPTION_HINT;
+    RETURN SQLSTATE || SQLERRM || d || h;
+  WHEN division_by_zero OR raise_exception THEN RETURN SQLSTATE || ' ' || SQLERRM;
+END $$
+
+query TTTT
+SELECT raised('plain'), raised('own'), raised('named'), raised('x')
+----
+P0001 a plain of % U0001minedh 22012 division_by_zero 22012 22012
+
+statement error P0001
+DO $$ BEGIN RAISE EXCEPTION 'no'; END $$
+
+statement error 23505
+DO $$ BEGIN RAISE EXCEPTION 'no' USING ERRCODE = 'unique_violation'; END $$
+
+statement error P0004
+DO $$ BEGIN ASSERT 1 = 2; EXCEPTION WHEN OTHERS THEN NULL; END $$
+
+statement error 22012
+DO $$ BEGIN BEGIN PERFORM 1 / 0; EXCEPTION WHEN OTHERS THEN RAISE; END; END $$
+
+statement error 22004
+DO $$ DECLARE x integer NOT NULL := 1; BEGIN x := NULL; END $$
+
+# Cursors.
+
+statement ok
+CREATE FUNCTION cursors() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+  c CURSOR (least integer) FOR SELECT id, owner FROM acc WHERE id >= least ORDER BY id;
+  s SCROLL CURSOR FOR SELECT id FROM acc ORDER BY id;
+  any_c refcursor;
+  r record; i integer; out text := '';
+BEGIN
+  OPEN c(2); FETCH c INTO r; out := out || r.owner; MOVE c; FETCH c INTO r; out := out || FOUND || ' '; CLOSE c;
+  FOR q IN c(least := 1) LOOP out := out || q.id; END LOOP;
+  OPEN s; FETCH LAST FROM s INTO i; out := out || ' ' || i; FETCH PRIOR FROM s INTO i; out := out || i;
+  FETCH ABSOLUTE 1 FROM s INTO i; out := out || i; CLOSE s;
+  OPEN any_c FOR EXECUTE 'SELECT owner FROM acc WHERE id = $1' USING 3; FETCH any_c INTO r; CLOSE any_c;
+  RETURN out || ' ' || r.owner;
+END $$
+
+query T
+SELECT cursors()
+----
+bobfalse 123 321 cid
+
+statement error 34000
+DO $$ DECLARE c refcursor := 'none'; BEGIN CLOSE c; END $$
+
+# Procedures, which may end the transaction.
+
+statement ok
+CREATE PROCEDURE transfer(a integer, b integer, amount numeric, INOUT ok boolean DEFAULT NULL) LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE acc SET bal = bal - amount WHERE id = a AND bal >= amount;
+  ok := FOUND;
+  IF ok THEN UPDATE acc SET bal = bal + amount WHERE id = b; END IF;
+END $$
+
+query B
+CALL transfer(1, 2, 30)
+----
+true
+
+query B
+CALL transfer(1, 2, 3000)
+----
+false
+
+statement ok
+DO $$ DECLARE ok boolean; BEGIN CALL transfer(2, 3, 10, ok); INSERT INTO lg VALUES (3, ok); END $$
+
+query IT
+SELECT id, bal::text FROM acc ORDER BY id
+----
+1 70
+2 70
+3 10
+
+query IT
+SELECT * FROM lg ORDER BY n
+----
+1 kept
+3 true
+
+statement ok
+CREATE PROCEDURE batches(n integer) LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN 1..n LOOP
+    INSERT INTO lg VALUES (100 + i, 'batch');
+    IF i % 2 = 0 THEN COMMIT; ELSE ROLLBACK; END IF;
+  END LOOP;
+  INSERT INTO lg VALUES (200, 'never');
+  RAISE EXCEPTION 'late';
+END $$
+
+statement error P0001
+CALL batches(5)
+
+query I
+SELECT n FROM lg WHERE n > 100 ORDER BY n
+----
+102
+104
+
+statement ok
+CREATE FUNCTION ends() RETURNS void LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$
+
+statement error 2D000
+SELECT ends()
+
+statement error 2D000
+DO $$ BEGIN COMMIT; BEGIN COMMIT; EXCEPTION WHEN division_by_zero THEN NULL; END; END $$
+
+# What is wrong with its text shows as it is made; what it names, as it runs.
+
+statement error 42601
+CREATE FUNCTION bad() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETRUN 1; END $$
+
+statement error 42601
+CREATE FUNCTION bad() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN SELECT 1 FROM; RETURN 1; END $$
+
+statement error 42704
+CREATE FUNCTION bad() RETURNS integer LANGUAGE plpgsql AS $$ DECLARE x nosuch; BEGIN RETURN 1; END $$
+
+statement ok
+CREATE FUNCTION later() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM later_t); END $$
+
+statement error 42P01
+SELECT later()
+
+statement ok
+CREATE TABLE later_t (a integer)
+
+query I
+SELECT later()
+----
+0
+
+statement error 42601
+DO $$ BEGIN SELECT 1; END $$
+
+statement error 0A000
+DO LANGUAGE sql 'SELECT 1'
+
+# format, quote_nullable.
+
+query TTTT
+SELECT format('%s %I %L %% %2$s %1$I', 'a b', 'Sel', NULL), format('%-5s|%5s|%*s|', 'a', 'b', 4, 'c'), format('%s', NULL), format(NULL, 1)
+----
+a b "Sel" NULL % Sel "a b" a    |    b|   c| (empty) NULL
+
+query TTT
+SELECT format('%L', E'a\\b'), format('%s', true), quote_nullable(NULL)
+----
+E'a\\b' t NULL
+
+statement error 22023
+SELECT format('%s %s', 'a')
+
+statement error 22004
+SELECT format('%I', NULL)

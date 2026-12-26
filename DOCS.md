@@ -13123,6 +13123,7 @@ CALL sell(7, 2);
   one not `VOLATILE` that writes is refused (`0A000`).  `STRICT`: `NULL`
   for a `NULL` argument, without a call.
 - `SET search_path = …` and `SET app.name = …`: in force while it runs.
+- `LANGUAGE sql`, or `plpgsql` for one that decides and repeats (below).
 - Several may have one name and differ in their arguments' types; a call
   means the one whose types it gives, else the one the fewest are
   converted for (`42725` where that is not one).  A built-in function's
@@ -13191,6 +13192,92 @@ by another while the index is there (`2BP01`), for its entries are what
 the old one gave; PostgreSQL allows it, and the index is then wrong until
 `REINDEX`.
 
+**PL/pgSQL.**  A body with variables, conditions, loops and errors it
+handles, as PostgreSQL's:
+
+```sql
+CREATE FUNCTION withdraw(account integer, amount numeric) RETURNS numeric
+    LANGUAGE plpgsql AS $$
+DECLARE
+    a accounts%ROWTYPE;
+BEGIN
+    SELECT * INTO a FROM accounts WHERE id = account FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no account %', account USING ERRCODE = 'no_data_found';
+    ELSIF a.balance < amount THEN
+        RAISE EXCEPTION 'account % has only %', account, a.balance;
+    END IF;
+    UPDATE accounts SET balance = balance - amount WHERE id = account;
+    RETURN a.balance - amount;
+END $$;
+
+CREATE PROCEDURE forget_old(batch integer) LANGUAGE plpgsql AS $$
+BEGIN
+    LOOP
+        DELETE FROM events WHERE id IN
+            (SELECT id FROM events WHERE at < now() - interval '1 year' LIMIT batch);
+        EXIT WHEN NOT FOUND;
+        COMMIT;
+    END LOOP;
+END $$;
+
+DO $$ BEGIN RAISE NOTICE '% accounts', (SELECT count(*) FROM accounts); END $$;
+```
+
+- Variables: `name [CONSTANT] type [NOT NULL] [:= value]`, `table%ROWTYPE`,
+  `table.column%TYPE`, `variable%TYPE`, `record`, cursors; assigned whole,
+  by field (`r.f := …`) or element (`a[i] := …`).
+- `IF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN [REVERSE] a..b [BY n]`, `FOR r IN
+  query | EXECUTE … | cursor`, `FOREACH x IN ARRAY a`, `EXIT`, `CONTINUE`,
+  labels, blocks in blocks.
+- SQL as it is, `INTO [STRICT]`, `PERFORM`, `EXECUTE text [INTO …] [USING …]`,
+  `FOUND`, `GET DIAGNOSTICS n = ROW_COUNT`, `RETURN`, `RETURN NEXT`,
+  `RETURN QUERY [EXECUTE]`.  A text for `EXECUTE` is put together by
+  `format('… %I … %L', name, value)`, which quotes; a value goes by `USING`.
+- Cursors: `OPEN`, `FETCH` and `MOVE` in every direction, `CLOSE`.  They
+  hold their rows as they were at `OPEN`, and live till the outermost
+  routine ends.
+- `EXCEPTION WHEN name | SQLSTATE '…' | OTHERS THEN …`: what the block did
+  is taken back, the handler runs; `SQLSTATE`, `SQLERRM`, `GET STACKED
+  DIAGNOSTICS`, `RAISE` to pass it on.  A statement past its time or
+  cancelled ends whatever handles it.  Such a block is a savepoint: in a
+  loop of many rows it costs one each time.
+- `RAISE [DEBUG | LOG | INFO | NOTICE | WARNING | EXCEPTION] 'text %', value
+  USING ERRCODE = …, DETAIL = …, HINT = …`; `ASSERT`.  What is no exception
+  reaches the client beside the result, from `client_min_messages`
+  (`notice`) on: `ncsql` prints it, `psql` and PostgreSQL's drivers hear
+  it, and so does nucleus's Rust driver (`Client::take_notices`).
+- `COMMIT` and `ROLLBACK` in a procedure (and in `DO`): the transaction
+  ends there and the next begins, so a long job keeps what it has done
+  and holds nothing long.  Only where the `CALL` or `DO` is a statement of
+  its own — not in a transaction block, under a function, or in a block
+  with `EXCEPTION` (`2D000`).  Once it has committed, a conflict is the
+  caller's to see: nothing runs twice.
+- A name that is both a variable and a column is an error as it runs
+  (`42702`); `#variable_conflict use_column | use_variable` as the first
+  line decides, or write `function.argument` and `table.column`.
+- `DO $$ … $$` runs a body once, without making anything.
+
+As it is made, its text and types are checked; what its SQL names is
+looked up when it runs, so a table may come later.  An error says where it
+came about (`CONTEXT`: the function, the line and the statement).
+
+Differences from PostgreSQL: `FOR r IN SELECT r.id FROM t r` with a record
+`r` not yet assigned reads the table (an error there); an array begins at 1;
+no temporary tables, no `WHERE CURRENT OF`, and a `refcursor` is not
+fetched by the client.
+
+How it is done (`plpgsql`): the body is read into statements, its names
+into places (a variable's, a record's field) while they are read; each
+piece of SQL is parsed once by the engine's parser, which asks for each
+name whether it is a variable, and makes it a parameter — so an index
+serves `WHERE id = r.id`, and plans are kept as any prepared
+statement's are.  An expression that is one is evaluated without a query:
+a turn of a loop with an assignment takes 0.17 µs, a row read by its
+key 3 µs.  `COMMIT` puts the next transaction in the running one's place
+(`KvTxn::replace`), with its locks, claims, notifications and deferred
+checks (`renewal`).
+
 They call one another as deep as the thread's stack has room (`54001`
 past it), stop where the statement's timeout or a cancellation says, and
 its memory limit counts what they hold.  Not yet: polymorphic types
@@ -13208,6 +13295,8 @@ of the call as it is bound (PostgreSQL's inlining), so an index serves it
 and the vectorized executor runs it: over 200 000 rows `sum(twice(n))`
 takes 2.1 ms, as `sum(n * 2)`; as a call it took 257.  Another's plan is
 kept; a call that reads a row by its key takes 3 µs.
+
+> **New in 0.5.0.** PL/pgSQL: `LANGUAGE plpgsql`, `DO`, `COMMIT` and `ROLLBACK` in a procedure, notices with `client_min_messages`, `format()` and `quote_nullable()`.
 
 > **New in 0.5.0.** Stored functions and procedures in SQL: `CREATE
 > FUNCTION`, `CREATE PROCEDURE`, `CALL`, `ALTER DEFAULT PRIVILEGES … ON
@@ -15109,7 +15198,7 @@ header bytes not included; at most 1 GiB), then the body.
 
 | Kind | Direction | Body |
 |------|-----------|------|
-| `H` Hello | client → server, first | `u16` version (17; 1–16 still accepted), string user, string database (a branch's name, §8.32; `nucleus` the main one), string password (version 4: empty — it is proved, not sent; before 4: the password, empty for none), string client name |
+| `H` Hello | client → server, first | `u16` version (18; 1–17 still accepted), string user, string database (a branch's name, §8.32; `nucleus` the main one), string password (version 4: empty — it is proved, not sent; before 4: the password, empty for none), string client name |
 | `A` Authentication | server → client | string: the mechanisms, space-separated (`SCRAM-SHA-256`; over TLS with a channel binding `SCRAM-SHA-256-PLUS SCRAM-SHA-256`), then SCRAM's server-first and server-final messages |
 | `a` Authentication response | client → server | string: SCRAM's client-first, then client-final message — or OAUTHBEARER's initial response, or PLAIN's |
 | `W` Welcome | server → client | `u16` version (the lower of the client's and the server's), string server (`nucleus 0.1.0`), `u32` session id; from version 12 `u8` role: 0 a primary taking writes, 1 a replica, 2 a primary taking none (no lease, stepped down; a witness); from version 17 the session's secret, 16 bytes, for a cancellation |
@@ -15122,7 +15211,8 @@ header bytes not included; at most 1 GiB), then the body.
 | `e` Copy end | client → server | empty: the data is complete |
 | `f` Copy fail | client → server | string: why the client gives up (the statement fails, `57014`) |
 | `K` Done | server → client | string command (`SELECT`, `INSERT`, `CREATE TABLE`, `BEGIN`, …), `u64` rows returned or affected (0 when it does not apply) |
-| `E` Error | server → client | string SQLSTATE (5 characters), string message; version 5: string hint (what to do about it; empty: none) |
+| `E` Error | server → client | string SQLSTATE (5 characters), string message; version 5: string hint (what to do about it; empty: none); version 18: seven strings more, each empty where there is none — detail, context (where in a routine it came about, a line each, the innermost first), and what it concerns: schema, table, column, type, constraint |
+| `N` Notice | server → client | version 18: string level (`DEBUG`, `LOG`, `INFO`, `NOTICE`, `WARNING`), then the fields of an `E` — what a statement says beside its result (`RAISE NOTICE`, §8.56), after its rows and before its `K` or `E` |
 | `R` Ready | server → client | `u8` transaction status: 0 idle, 1 in a transaction block, 2 in a failed block; from version 12 `u64` the session's last commit (its commit token, `nc_last_commit()`) |
 | `S` Suspended | server → client | empty (version 6): a batch is sent; the server waits for `F` or `c` |
 | `F` Fetch | client → server | `u32` the next batch's size (0: the rest at once), after `S` |
@@ -15226,6 +15316,8 @@ foreign server's answer, an S3 read) is not interrupted: it stops when
 that answers.  `nucleus_sql::cancel`; a budget carries its session's
 requests.  Any statement tried — joins, sorts, an `INSERT … SELECT`, an
 `UPDATE` over a million rows — ended within 0.35 s of the request.
+
+> **New in 0.5.0.** Protocol version 18: notices (`N`), and an error's detail, context, table, column and constraint. Clients of older versions get neither.
 
 > **New in 0.4.8.** A client can cancel a statement while it runs (protocol version 17): it ends with `57014` and the session goes on.
 

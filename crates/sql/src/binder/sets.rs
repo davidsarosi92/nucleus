@@ -243,6 +243,7 @@ fn children(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
         | A::Window { .. }
         | A::Literal(_)
         | A::Column { .. }
+        | A::Variable { .. }
         | A::Param(_)
         | A::Default
         | A::Exists { .. }

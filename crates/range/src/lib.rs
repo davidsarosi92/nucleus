@@ -1073,6 +1073,18 @@ impl KvTxn for RangedTxn {
         self.inner.watched_as_at(at)
     }
 
+    fn replace(&mut self, next: Box<dyn KvTxn>) -> Result<Box<dyn KvTxn>> {
+        let next = next
+            .into_any()
+            .and_then(|t| t.downcast::<RangedTxn>().ok())
+            .ok_or_else(|| nucleus_kv::Error::Storage("a transaction of another store".into()))?;
+        Ok(Box::new(std::mem::replace(self, *next)))
+    }
+
+    fn into_any(self: Box<Self>) -> Option<Box<dyn std::any::Any>> {
+        Some(self)
+    }
+
     fn commit(self: Box<Self>) -> Result<Timestamp> {
         let RangedTxn {
             inner,

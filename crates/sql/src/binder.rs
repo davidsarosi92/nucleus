@@ -565,6 +565,7 @@ fn any_node(e: &ast::Expr, f: &dyn Fn(&ast::Expr) -> bool) -> bool {
         A::AnyAll { left, right, .. } => any(left) || any(right),
         A::Literal(_)
         | A::Column { .. }
+        | A::Variable { .. }
         | A::Param(_)
         | A::Default
         | A::Exists { .. }
@@ -590,10 +591,20 @@ fn elements_of(t: DataType) -> Result<Option<DataType>> {
     )))
 }
 
+/// `e`, the name of a column that a variable has too read as the
+/// column's: where output columns are named.
+fn as_column(e: &ast::Expr) -> &ast::Expr {
+    match e {
+        ast::Expr::Variable { column, .. } => column,
+        _ => e,
+    }
+}
+
 /// The output name of a select-list expression without an alias.
 pub(crate) fn default_name(e: &ast::Expr) -> String {
     match e {
         ast::Expr::Column { name, .. } => name.clone(),
+        ast::Expr::Variable { column, .. } => default_name(column),
         ast::Expr::Function { name, .. } if !name.starts_with("__") => {
             crate::schemas::plain(name).to_string()
         }
@@ -1652,7 +1663,7 @@ impl<'a> Binder<'a> {
 
     /// An `ORDER BY` item naming an output column: a position or a name.
     fn output_position(&self, e: &ast::Expr, scope: &Scope) -> Result<Option<usize>> {
-        match e {
+        match as_column(e) {
             ast::Expr::Literal(Value::Int(n)) => {
                 let n = *n;
                 if n < 1 || n as usize > scope.cols.len() {
@@ -3539,7 +3550,7 @@ impl<'a> Binder<'a> {
                 _ => None,
             })
             .collect();
-        Ok(match e {
+        Ok(match as_column(e) {
             ast::Expr::Literal(Value::Int(n)) => {
                 let n = *n;
                 if n < 1 || n as usize > exprs.len() {
@@ -3850,7 +3861,7 @@ impl<'a> Binder<'a> {
             if cols.is_empty() {
                 return Ok((x, t)); // constants, parameters, outer references
             }
-            if let A::Column { .. } = e {
+            if let A::Column { .. } | A::Variable { .. } = e {
                 return self.grouped_column(g, cols[0]).map(|x| (x, t));
             }
         }
@@ -4349,6 +4360,14 @@ impl<'a> Binder<'a> {
         if let ast::Expr::Column { table, name } = e {
             return self.column(table.as_deref(), name, scope);
         }
+        if let ast::Expr::Variable {
+            column,
+            place,
+            conflict,
+        } = e
+        {
+            return self.variable(column, place, *conflict, scope);
+        }
         // What a `MERGE` did, in its `RETURNING`.
         if let ast::Expr::Function { name, args, .. } = e
             && name == "merge_action"
@@ -4437,6 +4456,48 @@ impl<'a> Binder<'a> {
     /// The last thing read is no table's column.
     fn unread_origin(&self) {
         self.last_origin.replace(None);
+    }
+
+    /// A name of a statement of PL/pgSQL: its variable's value, or the
+    /// column of that name.
+    fn variable(
+        &self,
+        column: &ast::Expr,
+        place: &crate::parser::Place,
+        conflict: crate::plpgsql::Conflict,
+        scope: &Scope,
+    ) -> Result<Typed> {
+        use crate::plpgsql::Conflict;
+        let ast::Expr::Column { table, name } = column else {
+            return Err(Error::internal("a variable's name is no column's"));
+        };
+        let (table, name) = (table.as_deref(), name.as_str());
+        if conflict != Conflict::Variable || place.is_err() {
+            let mut there = scope.find(table, name)?.is_some();
+            for s in &self.outer {
+                there = there || s.find(table, name)?.is_some();
+            }
+            if there && conflict == Conflict::Refused && place.is_ok() {
+                let written = match table {
+                    Some(t) => format!("{t}.{name}"),
+                    None => name.to_string(),
+                };
+                return Err(Error::ambiguous_column(format!(
+                    "column reference \"{written}\" is ambiguous"
+                ))
+                .with_detail("It could refer to either a PL/pgSQL variable or a table column."));
+            }
+            if there {
+                return self.column(table, name, scope);
+            }
+        }
+        match place {
+            Ok(i) => {
+                self.unread_origin();
+                Ok((Expr::Param(*i), self.params.get(*i).copied().flatten()))
+            }
+            Err(e) => Err((**e).clone()),
+        }
     }
 
     fn column(&self, table: Option<&str>, name: &str, scope: &Scope) -> Result<Typed> {
@@ -4650,6 +4711,7 @@ impl<'a> Binder<'a> {
                 (crate::rows::record(bound), Some(DataType::Record))
             }
             A::Column { .. }
+            | A::Variable { .. }
             | A::Exists { .. }
             | A::Subquery(_)
             | A::InSubquery { .. }
@@ -4708,6 +4770,11 @@ impl<'a> Binder<'a> {
             }
             A::Field { expr, field } => {
                 let (x, t) = sub(expr, self)?;
+                if let Some(f) = crate::routines::record_fields(self.txn, &x, t)
+                    && let Some(i) = f.iter().position(|a| a.name == *field)
+                {
+                    return Ok((crate::composites::field(x, i), Some(f[i].ty)));
+                }
                 let (i, _, a) = crate::composites::attribute(self.txn, t, field)?;
                 (crate::composites::field(x, i), Some(a.ty))
             }
@@ -5505,6 +5572,13 @@ impl<'a> Binder<'a> {
         bind: impl FnOnce(&mut Self, &ast::Expr) -> Result<Typed>,
     ) -> Result<Vec<(Expr, String, DataType)>> {
         let (x, t) = bind(self, e)?;
+        if let Some(f) = crate::routines::record_fields(self.txn, &x, t) {
+            let one = |(i, a): (usize, &crate::composites::Attribute)| {
+                let x = crate::composites::field(x.clone(), i);
+                (x, a.name.clone(), a.ty)
+            };
+            return Ok(f.iter().enumerate().map(one).collect());
+        }
         let Some(DataType::Composite(c)) = t else {
             return Err(Error::wrong_object_type(format!(
                 "type {} is not composite",
@@ -5571,7 +5645,10 @@ impl<'a> Binder<'a> {
         if crate::composites::writes_json(name) {
             for (x, t) in &mut args {
                 let e = std::mem::replace(x, Expr::Literal(Value::Null));
-                *x = crate::composites::for_json(self.txn, e, *t)?;
+                *x = match crate::routines::record_fields(self.txn, &e, *t) {
+                    Some(f) => crate::composites::record_for_json(self.txn, e, &f)?,
+                    None => crate::composites::for_json(self.txn, e, *t)?,
+                };
             }
         }
         for (a, arg) in args.iter_mut().zip(&sig) {

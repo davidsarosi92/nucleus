@@ -71,7 +71,13 @@ pub fn names(
 
 /// A hint by `e`'s SQLSTATE, where it has none.
 pub fn complete(mut e: Error) -> Error {
-    if e.hint.is_some() {
+    // (One with a detail says enough; one raised in a routine is its
+    // author's to explain.)
+    let explained = e.more.as_deref().is_some_and(|m| {
+        let raised = |c: &str| c.lines().next().is_some_and(|l| l.ends_with(" at RAISE"));
+        m.detail.is_some() || m.context.as_deref().is_some_and(raised)
+    });
+    if e.hint.is_some() || explained {
         return e;
     }
     e.hint = match e.code {

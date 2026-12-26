@@ -2749,14 +2749,17 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
         }
         "pg_language" => {
-            for (oid, name, trusted) in
-                [(12, "internal", false), (13, "c", false), (14, "sql", true)]
-            {
+            for (oid, name, trusted) in [
+                (12, "internal", false),
+                (13, "c", false),
+                (14, "sql", true),
+                (PLPGSQL, "plpgsql", true),
+            ] {
                 out.push(r(&[
                     ("oid", int(oid)),
                     ("lanname", text(name)),
                     ("lanowner", int(OWNER)),
-                    ("lanispl", Value::Bool(false)),
+                    ("lanispl", Value::Bool(oid == PLPGSQL)),
                     ("lanpltrusted", Value::Bool(trusted)),
                     ("lanplcallfoid", int(0)),
                     ("laninline", int(0)),

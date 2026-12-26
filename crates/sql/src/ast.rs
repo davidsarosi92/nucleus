@@ -986,6 +986,13 @@ pub enum Statement {
         /// Its arguments ([`Expr::marked`]).
         args: Vec<Expr>,
     },
+    /// `DO [LANGUAGE language] body`: a routine's body run once.
+    Do {
+        /// The language (`plpgsql` unless said).
+        language: String,
+        /// The body.
+        body: String,
+    },
     /// `CREATE DOMAIN` ([`crate::usertypes`]).
     CreateDomain(Box<crate::usertypes::CreateDomain>),
     /// `ALTER DOMAIN name change`.
@@ -2426,6 +2433,17 @@ pub enum Expr {
     },
     /// `$n`.
     Param(usize),
+    /// A name in a statement of PL/pgSQL that means a variable of its
+    /// routine — or a column, where the statement has one of the name.
+    Variable {
+        /// It as a column's.
+        column: Box<Expr>,
+        /// The parameter (0-based) that is the variable's value, or why it
+        /// has none.
+        place: std::result::Result<usize, Box<crate::error::Error>>,
+        /// What the name means where it could be both.
+        conflict: crate::plpgsql::Conflict,
+    },
     /// `DEFAULT`: a column's default, in a `VALUES` row of an `INSERT` or
     /// an `UPDATE`'s `SET`.
     Default,

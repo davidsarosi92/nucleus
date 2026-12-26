@@ -71,6 +71,9 @@ pub(crate) enum Part {
     /// A routine's body read (`Arc<Body>`), by its name, number, the path
     /// and whom it runs as.
     Body,
+    /// A piece of SQL of a routine's body (`Arc<Piece>`), by the body's
+    /// name here and its number.
+    Piece,
     /// A model's definition (`Option<Model>`).
     Model,
     /// A sequence's definition (`Option<Arc<Sequence>>`).
@@ -180,6 +183,21 @@ pub(crate) fn with_text<T>(
     let out = f();
     TEXT.with(|t| *t.borrow_mut() = before);
     out
+}
+
+thread_local! {
+    static EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A number that is another once a statement on this thread may have
+/// changed the catalog: what was read of it is asked for again.
+pub(crate) fn epoch() -> u64 {
+    EPOCH.with(std::cell::Cell::get)
+}
+
+/// A statement may have changed the catalog.
+pub(crate) fn changed() {
+    EPOCH.with(|e| e.set(e.get() + 1));
 }
 
 /// The text [`with_text`] gave, once (a statement run inside the first —

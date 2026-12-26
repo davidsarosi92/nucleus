@@ -107,6 +107,11 @@ pub fn install(d: Deferred) -> Option<Deferred> {
     LENT.with(|l| l.borrow_mut().replace(d))
 }
 
+/// `f` of the running transaction's; `None` where none are lent.
+pub fn current<R>(f: impl FnOnce(&mut Deferred) -> R) -> Option<R> {
+    LENT.with(|l| l.borrow_mut().as_mut().map(f))
+}
+
 /// Takes back what [`install`] lent, giving `before` its place again.
 pub fn uninstall(before: Option<Deferred>) -> Deferred {
     LENT.with(|l| std::mem::replace(&mut *l.borrow_mut(), before))
@@ -132,6 +137,11 @@ impl Deferred {
     /// Whether nothing waits.
     pub fn is_empty(&self) -> bool {
         self.broken.is_empty()
+    }
+
+    /// How many savepoints there are.
+    pub fn depth(&self) -> usize {
+        self.marks.len()
     }
 
     /// A savepoint begins.

@@ -1194,7 +1194,8 @@ impl Writer {
                 return Err(Error::not_null_violation(format!(
                     "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
                     c.name, t.name
-                )));
+                ))
+                .of_column(&t.name, &c.name));
             }
         }
         for (c, held) in &self.parts.domains {
@@ -1210,7 +1211,8 @@ impl Writer {
                 return Err(Error::check_violation(format!(
                     "new row for relation \"{}\" violates check constraint \"{name}\"",
                     t.name
-                )));
+                ))
+                .of_constraint(&t.name, name));
             }
         }
         if !t.validating.is_empty() {
@@ -1709,10 +1711,11 @@ pub(crate) fn fit_column(col: &crate::catalog::Column, v: Value) -> Result<Value
     Ok(v)
 }
 
-fn duplicate(name: &str) -> Error {
+fn duplicate(t: &Table, name: &str) -> Error {
     Error::unique_violation(format!(
         "duplicate key value violates unique constraint \"{name}\""
     ))
+    .of_constraint(&t.name, name)
 }
 
 fn returning_as(
@@ -2905,7 +2908,7 @@ fn store_batch(
             if unique {
                 let there = held.next().flatten().is_some();
                 if there || !put.insert(k.clone()) {
-                    return Err((Some(places[i]), duplicate(&t.indexes[j].name)));
+                    return Err((Some(places[i]), duplicate(t, &t.indexes[j].name)));
                 }
             }
             txn.put(&k, &pk).map_err(|e| none(e.into()))?;
@@ -2921,7 +2924,7 @@ fn store_batch(
         }
     }
     if let Some(i) = dup {
-        return Err(at_row(places[i])(duplicate(&t.key_constraint())));
+        return Err(at_row(places[i])(duplicate(t, &t.key_constraint())));
     }
     if let Some(f) = fail {
         return Err(f);
@@ -2983,7 +2986,7 @@ pub fn update_rows(
         };
         if new_key != *key {
             if w.storage.exists(&*txn, t, &new_key, false)? {
-                return Err(duplicate(&t.key_constraint()));
+                return Err(duplicate(t, &t.key_constraint()));
             }
             w.storage.remove(txn, t, key)?;
             w.storage.write(txn, t, &new_key, new, None)?;
@@ -3007,7 +3010,7 @@ pub fn update_rows(
                 drop_entry(txn, &w.table, i, &ok, old_unique, old_pk)?;
             }
             if unique && txn.get(&nk)?.is_some() {
-                return Err(duplicate(&t.indexes[i].name));
+                return Err(duplicate(t, &t.indexes[i].name));
             }
             txn.put(&nk, new_pk)?;
         }
@@ -3577,7 +3580,7 @@ pub fn rewrite_keys(txn: &mut dyn KvTxn, reg: &Registry, table: &Table) -> Resul
         storage.write(txn, table, &key, &row, None)?;
         build.add(&keys, &*txn, table, &row, pk_suffix(table, &key))?;
     }
-    build.write(txn, table, &duplicate)?;
+    build.write(txn, table, &|name| duplicate(table, name))?;
     crate::storage::written(table);
     build_methods(txn, reg, table, &keys)
 }
@@ -3620,12 +3623,12 @@ pub fn replace_rows(
             row_key_of(table, &row, None)
         };
         if storage.exists(&*txn, table, &key, false)? {
-            return Err(duplicate(&table.key_constraint()));
+            return Err(duplicate(table, &table.key_constraint()));
         }
         storage.write(txn, table, &key, &row, None)?;
         build.add(&keys, &*txn, table, &row, pk_suffix(table, &key))?;
     }
-    build.write(txn, table, &duplicate)?;
+    build.write(txn, table, &|name| duplicate(table, name))?;
     crate::storage::written(table);
     build_methods(txn, reg, table, &keys)
 }

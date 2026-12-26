@@ -23155,6 +23155,18 @@ has the feature), DOCS, changelog.
     NEXT | QUERY`, `EXECUTE`, `RAISE`, `EXCEPTION` blocks, `COMMIT` and
     `ROLLBACK` in a procedure, `DO`.  Bounded as every statement is: the
     budgets and cancellation (§9), a depth for calls and triggers.
+    ✅ (2026-12-26, before F3, whose bodies need it).  From PostgreSQL's
+    documentation, its answers measured on 18 (`slt/127`), fresh code.
+    Names are looked up while SQL is parsed, a variable made a parameter,
+    so plans, indexes and the executor are the engine's.  Errors taken
+    back by savepoints of the transaction and of all the session keeps
+    beside it.  `COMMIT` swaps the transaction in its place, not a wrapper
+    around every one.  Notices and an error's fields needed protocol
+    version 18.  Measured against PostgreSQL 18 (ms): a loop of 1 M
+    assignments 173 : 32, 50 000 rows read by key 152 : 66, 20 000
+    updates 356 : 84 — binding each statement again is what is left
+    (#74).  Not taken: temporary tables, polymorphic types, `WHERE CURRENT
+    OF`, client `FETCH` of a `refcursor`.
   - *A routine writes its own database only* (the owner, 2026-12-26).  A
     function, procedure, trigger or schedule may read a foreign table or
     an attached server's schema; writing one is refused (`0A000`: it may

@@ -345,6 +345,10 @@ pub struct Txn<T: Transport> {
     /// a transaction, not once a statement.
     seen: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Its savepoints, the innermost last: what each key written since
+    /// was before (`None`: not written).
+    #[allow(clippy::type_complexity)]
+    savepoints: Vec<BTreeMap<Vec<u8>, Option<Option<Vec<u8>>>>>,
     /// Its commands' count (for the tests' and benchmarks' counts).
     pub calls: u64,
     /// Its timestamp was named by who asked ([`Txn::at`]): never moved.
@@ -374,6 +378,7 @@ impl<T: Transport> Txn<T> {
             reads: Vec::new(),
             seen: BTreeMap::new(),
             writes: BTreeMap::new(),
+            savepoints: Vec::new(),
             calls: 0,
             fixed: false,
         })
@@ -396,6 +401,7 @@ impl<T: Transport> Txn<T> {
             reads: Vec::new(),
             seen: BTreeMap::new(),
             writes: BTreeMap::new(),
+            savepoints: Vec::new(),
             calls: 0,
             fixed: true,
         }
@@ -909,7 +915,43 @@ impl<T: Transport> Txn<T> {
 
     /// Key `k` set to `v` (`None`: deleted), as of its commit.
     pub fn put(&mut self, k: &[u8], v: Option<Vec<u8>>) {
-        self.writes.insert(k.to_vec(), v);
+        let before = self.writes.insert(k.to_vec(), v);
+        if let Some(s) = self.savepoints.last_mut()
+            && !s.contains_key(k)
+        {
+            s.insert(k.to_vec(), before);
+        }
+    }
+
+    /// Sets a savepoint.  (Its writes are its own memory's until it
+    /// commits: no range is asked.)
+    pub fn savepoint(&mut self) {
+        self.savepoints.push(BTreeMap::new());
+    }
+
+    /// Forgets the innermost savepoint, its writes kept.
+    pub fn release_savepoint(&mut self) {
+        if let Some(top) = self.savepoints.pop()
+            && let Some(below) = self.savepoints.last_mut()
+        {
+            for (k, before) in top {
+                below.entry(k).or_insert(before);
+            }
+        }
+    }
+
+    /// Takes back what was written since the innermost savepoint, which
+    /// stays.  What was read stays read.
+    pub fn rollback_to_savepoint(&mut self) {
+        let Some(top) = self.savepoints.last_mut() else {
+            return;
+        };
+        for (k, before) in std::mem::take(top) {
+            match before {
+                Some(v) => self.writes.insert(k, v),
+                None => self.writes.remove(&k),
+            };
+        }
     }
 
     /// Another's intent `i` on `k` met: its record pushed — committed or

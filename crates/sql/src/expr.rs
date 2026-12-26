@@ -1178,6 +1178,7 @@ pub fn setting(name: &str) -> Option<String> {
             "transaction_read_only" | "default_transaction_read_only" => "off",
             "default_table_engine" => "btree",
             crate::routines::CHECK_BODIES => "on",
+            crate::notices::CLIENT_MIN_MESSAGES => "notice",
             _ => return None,
         }
         .to_string(),
@@ -1287,15 +1288,18 @@ pub fn binary(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
             }
             // A char(n) joins as text: without its trailing blanks.
             (a, b) => {
-                // Onto the left text itself, when it is one.
+                // Onto the left text itself, when it is one.  (A boolean
+                // is `true` here, its cast's text, as PostgreSQL has it.)
                 let mut out = match a {
                     Value::Text(s) => s,
+                    Value::Bool(b) => b.to_string(),
                     Value::Char(s) => crate::types::unpadded(&s).to_string(),
                     v => v.render(),
                 };
                 match &b {
                     Value::Text(s) => out.push_str(s),
                     Value::Char(s) => out.push_str(crate::types::unpadded(s)),
+                    Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
                     v => out.push_str(&v.render()),
                 }
                 Value::Text(out)
@@ -2145,7 +2149,7 @@ fn slice(a: Value, lo: Option<Value>, hi: Option<Value>) -> Result<Value> {
 /// `NULL`s to reach it (a `NULL` array is an empty one, as PostgreSQL's
 /// one-dimensional arrays); a type with elements by position (a vector)
 /// keeps its length, so a position past it is an error.
-fn with_element(a: Value, i: Value, v: Value) -> Result<Value> {
+pub(crate) fn with_element(a: Value, i: Value, v: Value) -> Result<Value> {
     let Value::Int(n) = i else {
         return Err(Error::array_subscript(
             "array subscript in assignment must not be null",

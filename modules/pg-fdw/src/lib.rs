@@ -53,6 +53,7 @@ impl From<client::Error> for nucleus_sql::ext::Error {
             code,
             message: format!("remote: {e}"),
             hint: e.server().and_then(|s| s.hint.clone()),
+            more: None,
         }
     }
 }

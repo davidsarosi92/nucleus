@@ -1217,6 +1217,7 @@ fn bad_binary(what: impl Into<String>) -> Error {
         code: "22P03",
         message: what.into(),
         hint: None,
+        more: None,
     }
 }
 

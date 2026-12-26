@@ -38,7 +38,9 @@ const WIRE_BUFFER: usize = 64 << 10;
 /// `f`).  Version 8 a subject's key (`k`); version 9 requests on a
 /// collection's documents (`O`), compiled to one statement each
 /// (`nucleus_sql::documents`).  Version 12 adds the server's role to `W`
-/// and the session's commit token to `R` (PLAN.md §M17.5 R5).
+/// and the session's commit token to `R` (PLAN.md §M17.5 R5).  Version 18
+/// adds `N`, what a statement says beside its result, and what an error
+/// concerns to `E` (PLAN.md §M30 A8).
 pub const VERSION: u16 = nucleus_wire::VERSION;
 /// The oldest it still speaks.
 pub const MIN_VERSION: u16 = nucleus_wire::MIN_VERSION;
@@ -192,6 +194,7 @@ fn protocol(what: impl Into<String>) -> Error {
         code: "08P01",
         message: what.into(),
         hint: None,
+        more: None,
     }
 }
 
@@ -250,12 +253,30 @@ fn malformed(e: nucleus_wire::Malformed) -> Error {
 
 /// `E` for a session of `version` (0: before one was agreed).
 fn error_msg(e: &Error, version: u16) -> Vec<u8> {
-    let m = Msg::new(b'E').str(e.code).str(&e.message);
-    if version >= 5 {
-        m.str(e.hint.as_deref().unwrap_or("")).finish()
-    } else {
-        m.finish()
+    said(Msg::new(b'E'), e, version).finish()
+}
+
+/// An error's fields, or a notice's.
+fn said(m: Msg, e: &Error, version: u16) -> Msg {
+    let m = m.str(e.code).str(&e.message);
+    if version < 5 {
+        return m;
     }
+    let mut m = m.str(e.hint.as_deref().unwrap_or(""));
+    if version >= 18 {
+        let more = e.more.as_deref().cloned().unwrap_or_default();
+        nucleus_wire::Said {
+            detail: more.detail,
+            context: more.context,
+            schema: more.schema,
+            table: more.table,
+            column: more.column,
+            datatype: more.datatype,
+            constraint: more.constraint,
+        }
+        .put(&mut m.buf);
+    }
+    m
 }
 
 /// Ready: the transaction status — and, from version 12, the session's
@@ -465,6 +486,7 @@ fn no_ranges() -> Error {
         code: "55000",
         message: "this server is no node of a cluster's ranges".into(),
         hint: Some("start it with --join, or after `nucleus cluster init`".into()),
+        more: None,
     }
 }
 
@@ -558,6 +580,7 @@ fn serve(
                     code: "55000",
                     message: "this server is no cluster's member".into(),
                     hint: Some("start it with --cluster".into()),
+                    more: None,
                 })
             } else {
                 None
@@ -628,6 +651,7 @@ fn serve(
                                           (below are the cluster's own)"
                                     .into(),
                                 hint: None,
+                                more: None,
                             })
                         } else {
                             Ok(node.call(&op, hops))
@@ -661,6 +685,7 @@ fn serve(
                         code: "55000",
                         message: "this server serves no replicas".into(),
                         hint: Some("start it with --replication".into()),
+                        more: None,
                     },
                     version,
                 ))?,
@@ -680,6 +705,7 @@ fn serve(
                                     code: "XX000",
                                     message: format!("the branch's replication: {e}"),
                                     hint: None,
+                                    more: None,
                                 },
                                 version,
                             ))?;
@@ -1208,6 +1234,7 @@ fn login(
             code: "28000",
             message: why,
             hint: None,
+            more: None,
         }));
     }
     let mut identity = None;
@@ -1286,6 +1313,7 @@ fn unchecked(e: nucleus_sql::Error) -> Error {
         code: e.code,
         message: e.message,
         hint: e.hint,
+        more: e.more,
     }
 }
 
@@ -1313,6 +1341,7 @@ fn refused(
         code: "28P01",
         message,
         hint: None,
+        more: None,
     }
 }
 
@@ -1478,6 +1507,7 @@ fn login_once(
         code,
         message,
         hint: None,
+        more: None,
     };
     if let Some(why) = config.throttle.locked(&**kv, &user) {
         return Err(refuse("28000", why));
@@ -1595,6 +1625,7 @@ fn exchange(
                     "the password of \"{user}\" is checked by a directory, which needs TLS"
                 ),
                 hint: None,
+                more: None,
             }));
         }
         String::from("PLAIN")
@@ -1641,6 +1672,7 @@ fn exchange(
                     code: "08006",
                     message: format!("the directory could not check the password: {why}"),
                     hint: None,
+                    more: None,
                 }),
             },
         );
@@ -1660,6 +1692,7 @@ fn exchange(
                 code: "28000",
                 message: format!("the bearer token was not accepted: {why}"),
                 hint: None,
+                more: None,
             }),
         });
     }
@@ -1756,6 +1789,7 @@ fn from_wire(v: WireValue) -> Result<Value, Error> {
                 code: "42704",
                 message: format!("type \"{type_name}\" does not exist"),
                 hint: None,
+                more: None,
             })?;
             // Checked as any input is, through the type's text form, and
             // kept as that reads back: the canonical bytes (a sparsevec's
@@ -1771,6 +1805,7 @@ fn from_wire(v: WireValue) -> Result<Value, Error> {
                 code: e.code,
                 message: format!("malformed parameter: {}", e.message),
                 hint: None,
+                more: None,
             })?
         }
     })
@@ -1871,6 +1906,7 @@ impl<R: Read, W: Write> Wire<'_, R, W> {
                     STEPPED_REPLY >> 20
                 ),
                 hint: Some("fetch it in parts (LIMIT and a key to go on from)".into()),
+                more: None,
             });
         }
         self.out.write_all(bytes).map_err(|e| self.broke(e))
@@ -1882,6 +1918,7 @@ impl<R: Read, W: Write> Wire<'_, R, W> {
             code: "08006",
             message: "the connection failed while the result was sent".into(),
             hint: None,
+            more: None,
         }
     }
 
@@ -2292,14 +2329,21 @@ fn run<R: Read, W: Write>(
         if let Some(close) = wire.close {
             return Ok(Ran::Close(close));
         }
+        let (stopped, sent) = (wire.stopped, wire.sent);
+        for n in session.take_notices() {
+            if version >= 18 {
+                let m = Msg::new(nucleus_wire::kind::NOTICE).str(n.level.name());
+                out.write_all(&said(m, &n.says, version).finish())?;
+            }
+        }
         let tag = match r {
             Ok(tag) => tag,
             Err(e) => return Ok(Ran::Failed(e)),
         };
         let (command, mut count) = split_tag(&tag);
-        if wire.stopped {
+        if stopped {
             // Rows read ahead and dropped are not the client's.
-            count = wire.sent;
+            count = sent;
         }
         out.write_all(&Msg::new(b'K').str(&command).u64(count).finish())?;
     }

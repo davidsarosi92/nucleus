@@ -55,9 +55,20 @@ impl nucleus_mcp::Database for Backend {
                     Ok(Res::Command(tag)) => Ok(nucleus_mcp::Answer::Command(tag)),
                     Err(Failure {
                         code,
-                        message,
+                        mut message,
                         hint,
-                    }) => Err(failure(&code, message, hint)),
+                        detail,
+                        context,
+                    }) => {
+                        // (Which statement of which routine: what a model
+                        // needs to mend it.)
+                        for (what, s) in [("DETAIL", detail), ("CONTEXT", context)] {
+                            if let Some(s) = s {
+                                message.push_str(&format!("\n{what}: {s}"));
+                            }
+                        }
+                        Err(failure(&code, message, hint))
+                    }
                 })
                 .collect(),
         }

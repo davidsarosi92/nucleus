@@ -1396,6 +1396,22 @@ pub trait KvTxn: Send {
     /// Discards the transaction's writes.
     fn rollback(self: Box<Self>);
 
+    /// `next`, a transaction of the same store, in this one's place: this
+    /// one, to be ended (a procedure's `COMMIT`: what holds this one by
+    /// reference goes on in the next).  The default: an error, a wrapper of
+    /// another transaction not being replaced.
+    fn replace(&mut self, next: Box<dyn KvTxn>) -> Result<Box<dyn KvTxn>> {
+        drop(next);
+        Err(Error::Storage(
+            "this transaction cannot end within a statement".into(),
+        ))
+    }
+
+    /// It as what it is, for [`replace`](Self::replace).
+    fn into_any(self: Box<Self>) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
     /// Sets a savepoint (SQL's `SAVEPOINT`): a rollback to it takes back
     /// every write after it; nested, the innermost first.
     fn savepoint(&mut self) -> Result<()> {
@@ -2538,6 +2554,18 @@ impl KvTxn for LocalTxn {
 
     fn put_new(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
         Ok(self.0.put_new(key, value)?)
+    }
+
+    fn replace(&mut self, next: Box<dyn KvTxn>) -> Result<Box<dyn KvTxn>> {
+        let next = next
+            .into_any()
+            .and_then(|t| t.downcast::<LocalTxn>().ok())
+            .ok_or_else(|| Error::Storage("a transaction of another store".into()))?;
+        Ok(Box::new(std::mem::replace(self, *next)))
+    }
+
+    fn into_any(self: Box<Self>) -> Option<Box<dyn std::any::Any>> {
+        Some(self)
     }
 
     fn commit(self: Box<Self>) -> Result<Timestamp> {

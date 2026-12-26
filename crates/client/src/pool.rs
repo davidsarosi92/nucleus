@@ -129,6 +129,7 @@ fn pool_error(code: &str, message: String) -> Error {
         code: code.into(),
         message,
         hint: None,
+        said: Default::default(),
     })
 }
 

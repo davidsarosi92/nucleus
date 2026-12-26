@@ -1,0 +1,25 @@
+# PL/pgSQL as PostgreSQL's clients see it (PLAN.md §M30 A8 F4): each
+# result as PostgreSQL 18 has it.
+
+query TTT
+SELECT lanname, lanispl, lanpltrusted FROM pg_language WHERE lanname = 'plpgsql'
+----
+plpgsql t t
+
+statement ok
+CREATE FUNCTION ps_f(n integer) RETURNS integer LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN n + 1; END $$
+
+query TTT
+SELECT p.proname, l.lanname, btrim(p.prosrc) FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.proname = 'ps_f'
+----
+ps_f plpgsql BEGIN RETURN n + 1; END
+
+query T
+SELECT replace(pg_get_functiondef('ps_f(integer)'::regprocedure), E'\n', '|')
+----
+CREATE OR REPLACE FUNCTION public.ps_f(n integer)| RETURNS integer| LANGUAGE plpgsql| STABLE|AS $function$ BEGIN RETURN n + 1; END $function$|
+
+query TT
+SELECT routine_name, external_language FROM information_schema.routines WHERE routine_name = 'ps_f'
+----
+ps_f PLPGSQL

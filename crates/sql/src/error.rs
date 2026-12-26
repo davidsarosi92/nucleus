@@ -15,6 +15,27 @@ pub struct Error {
     pub message: String,
     /// What to do about it: the name meant, the cast that would work.
     pub hint: Option<String>,
+    /// The rest, seldom there.
+    pub more: Option<Box<More>>,
+}
+
+/// What else an error says ([`Error::more`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct More {
+    /// Its cause in more words.
+    pub detail: Option<String>,
+    /// Where in a routine it came about, the innermost first, a line each.
+    pub context: Option<String>,
+    /// What it is about.
+    pub schema: Option<String>,
+    /// See `schema`.
+    pub table: Option<String>,
+    /// See `schema`.
+    pub column: Option<String>,
+    /// See `schema`.
+    pub datatype: Option<String>,
+    /// See `schema`.
+    pub constraint: Option<String>,
 }
 
 impl Error {
@@ -23,6 +44,116 @@ impl Error {
         self.hint = Some(crate::schemas::for_people(hint.into()));
         self
     }
+
+    /// The same error with `detail`.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.more_mut().detail = Some(crate::schemas::for_people(detail.into()));
+        self
+    }
+
+    /// The rest of what it says, to be added to.
+    pub fn more_mut(&mut self) -> &mut More {
+        self.more.get_or_insert_default()
+    }
+
+    /// Its detail, if it has one.
+    pub fn detail(&self) -> Option<&str> {
+        self.more.as_ref()?.detail.as_deref()
+    }
+
+    /// Where in a routine it came about, if it did.
+    pub fn context(&self) -> Option<&str> {
+        self.more.as_ref()?.context.as_deref()
+    }
+
+    /// The same error, come about in `what`: a line after those there.
+    pub fn with_context(mut self, what: &str) -> Self {
+        /// The most kept of it.
+        const MOST: usize = 64 << 10;
+        let context = self.more_mut().context.get_or_insert_default();
+        if context.len() + what.len() < MOST {
+            if !context.is_empty() {
+                context.push('\n');
+            }
+            context.push_str(what);
+        }
+        self
+    }
+
+    fn of_object(mut self, name: &str) -> (Self, String) {
+        let (schema, plain) = crate::schemas::split(name);
+        self.more_mut().schema = Some(schema.to_string());
+        (self, plain.to_string())
+    }
+
+    /// The same error, of `constraint` of table `table`.
+    pub fn of_constraint(self, table: &str, constraint: &str) -> Self {
+        let (mut e, table) = self.of_object(table);
+        let more = e.more_mut();
+        (more.table, more.constraint) = (
+            Some(table),
+            Some(crate::schemas::plain(constraint).to_string()),
+        );
+        e
+    }
+
+    /// The same error, of `column` of table `table`.
+    pub fn of_column(self, table: &str, column: &str) -> Self {
+        let (mut e, table) = self.of_object(table);
+        let more = e.more_mut();
+        (more.table, more.column) = (Some(table), Some(column.to_string()));
+        e
+    }
+
+    /// The same error, of type `name` (and a constraint of it).
+    pub fn of_type(self, name: &str, constraint: Option<&str>) -> Self {
+        let (mut e, name) = self.of_object(name);
+        let more = e.more_mut();
+        (more.datatype, more.constraint) = (Some(name), constraint.map(str::to_string));
+        e
+    }
+
+    /// An error of any SQLSTATE, `XX000` if `code` is none.
+    pub fn with_state(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: state(code).unwrap_or("XX000"),
+            message: message.into(),
+            hint: None,
+            more: None,
+        }
+    }
+}
+
+/// How many SQLSTATEs of its users' own a process keeps.
+const MAX_STATES: usize = 4096;
+
+/// `code`, five digits and capitals, kept for as long as the process runs
+/// (`None`: it is not so, or too many are).
+pub fn state(code: &str) -> Option<&'static str> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, PoisonError};
+    static OWN: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    let fits = code.len() == 5
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
+    if !fits {
+        return None;
+    }
+    if let Some((c, _)) = crate::conditions::ALL.iter().find(|(c, _)| *c == code) {
+        return Some(c);
+    }
+    let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let own = own.get_or_insert_default();
+    if let Some(c) = own.get(code) {
+        return Some(c);
+    }
+    if own.len() >= MAX_STATES {
+        return None;
+    }
+    let kept: &'static str = Box::leak(code.to_string().into_boxed_str());
+    own.insert(kept);
+    Some(kept)
 }
 
 /// The result type of the SQL layer.
@@ -38,6 +169,7 @@ macro_rules! codes {
                         code: $code,
                         message: crate::schemas::for_people(message.into()),
                         hint: None,
+                        more: None,
                     }
                 }
             )*

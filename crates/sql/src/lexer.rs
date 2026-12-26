@@ -39,7 +39,7 @@ const OP_CHARS: &[u8] = b"+-*/<>=~!@#%^&|`?";
 /// Longest first, so `<=` is not read as `<` `=`.
 const OPS: &[&str] = &[
     "!~*", "<>", "!~", "!=", "~*", "<=", ">=", "||", "::", ":=", ":", "(", ")", "[", "]", ",", ";",
-    ".", "*", "+", "-", "/", "%", "=", "<", ">", "~", "{", "}", "=>",
+    "..", ".", "*", "+", "-", "/", "%", "=", "<", ">", "~", "{", "}", "=>",
 ];
 
 /// The body of an `E'…'` string from just after its opening quote: C-style
@@ -196,7 +196,8 @@ pub fn tokenize_spans(sql: &str) -> Result<Vec<(Token, std::ops::Range<usize>)>>
             while i < b.len() && b[i].is_ascii_digit() {
                 i += 1;
             }
-            if i < b.len() && b[i] == b'.' {
+            // (`1..10`, PL/pgSQL's range, is two numbers.)
+            if i < b.len() && b[i] == b'.' && b.get(i + 1) != Some(&b'.') {
                 i += 1;
                 while i < b.len() && b[i].is_ascii_digit() {
                     i += 1;
@@ -329,6 +330,9 @@ mod tests {
                 Token::Op(">"),
             ]
         );
+        let n = |t: &str| Token::Number(t.into());
+        assert_eq!(toks("1..10"), [n("1"), Token::Op(".."), n("10")]);
+        assert_eq!(toks("1. .5"), [n("1."), n(".5")]);
         assert!(tokenize("'open").is_err());
         // Dollar-quoted strings: nothing inside is read; a tag's text may
         // hold another's; `$1` is a parameter, `a$$` a name.

@@ -32,6 +32,8 @@ enum F {
     Cbrt,
     QuoteIdent,
     QuoteLiteral,
+    QuoteNullable,
+    Format,
 }
 
 struct StrFn(F, &'static str);
@@ -151,6 +153,123 @@ fn overlay(s: &str, r: &str, start: i64, count: Option<i64>) -> Result<String> {
     Ok(head.chain(r.chars()).chain(tail).collect())
 }
 
+/// `s` as a literal of SQL: `E'…'` when it holds a backslash.
+fn quote_literal(s: &str) -> String {
+    let body = s.replace('\'', "''");
+    if s.contains('\\') {
+        format!("E'{}'", body.replace('\\', "\\\\"))
+    } else {
+        format!("'{body}'")
+    }
+}
+
+/// `format(f, args…)`: `%s` an argument's text, `%I` as a name, `%L` as a
+/// literal, `%%` a `%`; `%n$…` the nth, and a width (`%10s`, `%-10s`,
+/// `%*s`, `%*n$s`) it is filled up to with spaces.
+fn format(f: &str, args: &[Value]) -> Result<String> {
+    let wrong =
+        |what: String| Error::invalid_parameter(what).with_hint("For a single \"%\" use \"%%\".");
+    let ended = || wrong("unterminated format() type specifier".into());
+    let of = |n: usize| -> Result<&Value> {
+        if n == 0 {
+            return Err(Error::invalid_parameter(
+                "format specifies argument 0, but arguments are numbered from 1",
+            ));
+        }
+        args.get(n - 1)
+            .ok_or_else(|| Error::invalid_parameter("too few arguments for format()"))
+    };
+    // A number, if one is there.
+    fn number(rest: &mut &str) -> Result<Option<usize>> {
+        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if n == 0 {
+            return Ok(None);
+        }
+        let v = rest[..n]
+            .parse::<i32>()
+            .map_err(|_| Error::out_of_range("number is out of range"))?;
+        *rest = &rest[n..];
+        Ok(Some(v as usize))
+    }
+    let mut out = String::with_capacity(f.len());
+    let mut rest = f;
+    // The argument used last.
+    let mut last = 0;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        if let Some(r) = rest.strip_prefix('%') {
+            out.push('%');
+            rest = r;
+            continue;
+        }
+        let mut at = None;
+        let mut width = number(&mut rest)?;
+        if let (Some(n), Some(r)) = (width, rest.strip_prefix('$')) {
+            of(n)?;
+            (at, width, rest) = (Some(n), None, r);
+        }
+        let mut left = false;
+        if width.is_none() {
+            while let Some(r) = rest.strip_prefix('-') {
+                (left, rest) = (true, r);
+            }
+            if let Some(r) = rest.strip_prefix('*') {
+                rest = r;
+                let n = match number(&mut rest)? {
+                    Some(n) => {
+                        rest = rest.strip_prefix('$').ok_or_else(|| {
+                            wrong("width argument position must be ended by \"$\"".into())
+                        })?;
+                        n
+                    }
+                    None => last + 1,
+                };
+                last = n;
+                let v = of(n)?.clone().cast(DataType::Integer)?;
+                if let Value::Int(w) = v {
+                    left |= w < 0;
+                    width = Some(w.unsigned_abs() as usize);
+                }
+            } else {
+                width = number(&mut rest)?;
+            }
+        }
+        let kind = rest.chars().next().ok_or_else(ended)?;
+        if !matches!(kind, 's' | 'I' | 'L') {
+            return Err(wrong(format!(
+                "unrecognized format() type specifier \"{kind}\""
+            )));
+        }
+        rest = &rest[1..];
+        last = at.unwrap_or(last + 1);
+        let v = of(last)?;
+        let said = match (kind, v) {
+            ('s', Value::Null) => String::new(),
+            ('I', Value::Null) => {
+                return Err(Error::null_value(
+                    "null values cannot be formatted as an SQL identifier",
+                ));
+            }
+            ('L', Value::Null) => "NULL".into(),
+            ('s', v) => v.render(),
+            ('I', v) => crate::definitions::ident(&v.render()),
+            (_, v) => quote_literal(&v.render()),
+        };
+        let fill = width.unwrap_or(0).saturating_sub(said.chars().count());
+        if fill as i64 > MOST || out.len() + said.len() + fill > MOST as usize {
+            return Err(Error::program_limit("requested length too large"));
+        }
+        let spaces = " ".repeat(fill);
+        match left {
+            true => out.extend([said, spaces]),
+            false => out.extend([spaces, said]),
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 impl ScalarFunction for StrFn {
     fn name(&self) -> &str {
         self.1
@@ -158,12 +277,17 @@ impl ScalarFunction for StrFn {
 
     fn arity(&self) -> RangeInclusive<usize> {
         match self.0 {
-            F::Reverse | F::Initcap | F::Cbrt | F::QuoteIdent | F::QuoteLiteral => 1..=1,
+            F::Reverse
+            | F::Initcap
+            | F::Cbrt
+            | F::QuoteIdent
+            | F::QuoteLiteral
+            | F::QuoteNullable => 1..=1,
             F::Ltrim | F::Rtrim | F::Btrim => 1..=2,
             F::Lpad | F::Rpad => 2..=3,
             F::SplitPart | F::Translate => 3..=3,
             F::Overlay => 3..=4,
-            F::ConcatWs => 1..=usize::MAX,
+            F::ConcatWs | F::Format => 1..=usize::MAX,
         }
     }
 
@@ -175,11 +299,15 @@ impl ScalarFunction for StrFn {
             F::Ltrim | F::Rtrim | F::Btrim => (vec![Text; n], Text),
             F::SplitPart => (vec![Text, Text, Integer], Text),
             F::Translate => (vec![Text; 3], Text),
-            F::Reverse | F::Initcap | F::QuoteIdent | F::QuoteLiteral => (vec![Text], Text),
+            F::Reverse | F::Initcap | F::QuoteIdent => (vec![Text], Text),
+            // (Any type, as text.)
+            F::QuoteLiteral | F::QuoteNullable => {
+                return Ok(Signature::new(vec![Arg::Keep], Returns::Type(Some(Text))));
+            }
             F::Overlay => ([Text, Text, Integer, Integer][..n].to_vec(), Text),
             F::Cbrt => (vec![Float], Float),
             // The separator text; the values any type, as text.
-            F::ConcatWs => {
+            F::ConcatWs | F::Format => {
                 let mut a = vec![Arg::Untyped(Text)];
                 a.extend(std::iter::repeat_n(Arg::Keep, n - 1));
                 return Ok(Signature::new(a, Returns::Type(Some(Text))));
@@ -218,7 +346,7 @@ impl ScalarFunction for StrFn {
 
     fn strict(&self) -> bool {
         // concat_ws leaves its NULL values out (a NULL separator: NULL).
-        self.0 != F::ConcatWs
+        !matches!(self.0, F::ConcatWs | F::Format | F::QuoteNullable)
     }
 
     fn volatility(&self) -> Volatility {
@@ -241,16 +369,15 @@ impl ScalarFunction for StrFn {
             F::Reverse => t(0)?.chars().rev().collect(),
             // Quoted where it must be (as `definitions` writes names).
             F::QuoteIdent => crate::definitions::ident(t(0)?),
-            // PostgreSQL's: `E'…'` when it holds a backslash.
-            F::QuoteLiteral => {
-                let s = t(0)?;
-                let body = s.replace('\'', "''");
-                if s.contains('\\') {
-                    format!("E'{}'", body.replace('\\', "\\\\"))
-                } else {
-                    format!("'{body}'")
-                }
-            }
+            F::QuoteLiteral => quote_literal(&args[0].render()),
+            F::QuoteNullable => match &args[0] {
+                Value::Null => "NULL".into(),
+                v => quote_literal(&v.render()),
+            },
+            F::Format => match &args[0] {
+                Value::Null => return Ok(Value::Null),
+                _ => format(t(0)?, &args[1..])?,
+            },
             F::Initcap => initcap(t(0)?),
             F::Overlay => {
                 let count = args.get(3).map(int).transpose()?;
@@ -292,6 +419,8 @@ pub(crate) fn register(r: &mut Registry) -> Result<()> {
         (F::Reverse, "reverse"),
         (F::QuoteIdent, "quote_ident"),
         (F::QuoteLiteral, "quote_literal"),
+        (F::QuoteNullable, "quote_nullable"),
+        (F::Format, "format"),
         (F::Initcap, "initcap"),
         (F::Overlay, "overlay"),
         (F::Cbrt, "cbrt"),

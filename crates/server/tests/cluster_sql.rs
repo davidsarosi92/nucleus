@@ -1509,6 +1509,52 @@ fn routines_on_a_cluster() {
         one(&mut b, "SELECT sum(n) FROM stock WHERE NOT big(id)"),
         2900
     );
+    // Savepoints: a row written before one, changed and one more written
+    // after it, on two ranges.
+    for sql in [
+        "BEGIN",
+        "INSERT INTO moves VALUES (1000, 1)",
+        "SAVEPOINT a",
+        "UPDATE moves SET n = 2 WHERE id = 1000",
+        "SAVEPOINT b",
+        "UPDATE moves SET n = 3 WHERE id = 1000",
+        "INSERT INTO moves VALUES (1001, 1)",
+        "RELEASE b",
+        "DELETE FROM stock WHERE id = 250",
+        "ROLLBACK TO a",
+    ] {
+        run(&mut b, sql);
+    }
+    assert_eq!(
+        one(&mut b, "SELECT sum(id * 10 + n) FROM moves WHERE id > 999"),
+        10_001
+    );
+    run(&mut b, "COMMIT");
+    assert_eq!(one(&mut b, "SELECT count(*) FROM stock WHERE id = 250"), 1);
+    assert_eq!(
+        one(&mut b, "SELECT sum(id * 10 + n) FROM moves WHERE id > 999"),
+        10_001
+    );
+    // PL/pgSQL: what a block with a handler did is taken back on every
+    // range, and a procedure ends its transactions.
+    run(
+        &mut b,
+        "CREATE PROCEDURE sweep() LANGUAGE plpgsql AS $$
+         BEGIN
+           FOR i IN 1..300 BY 50 LOOP
+             BEGIN
+               UPDATE stock SET n = 0 WHERE id = i OR id = 300 - i;
+               IF i = 101 THEN RAISE EXCEPTION 'not this one'; END IF;
+             EXCEPTION WHEN raise_exception THEN NULL;
+             END;
+             IF i = 201 THEN ROLLBACK; ELSE COMMIT; END IF;
+           END LOOP;
+         END $$",
+    );
+    run(&mut b, "CALL sweep()");
+    let zero = "SELECT count(*) FROM stock WHERE n = 0";
+    assert_eq!(one(&mut b, zero), 8);
+    wait("the first server sees them too", || one(&mut a, zero) == 8);
     // Replaced through one, the other has the new one.
     run(
         &mut a,

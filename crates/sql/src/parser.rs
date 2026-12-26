@@ -93,6 +93,20 @@ pub fn mentions(sql: &str) -> Result<Vec<Mention>> {
         .collect())
 }
 
+/// Whether columns of `r` may be named `t.column`.
+fn names_table(r: &TableRef, t: &str) -> bool {
+    match r {
+        TableRef::Table { name, alias, .. } | TableRef::Function { name, alias, .. } => {
+            crate::schemas::plain(alias.as_ref().unwrap_or(name)) == t
+        }
+        TableRef::Subquery { alias, .. } => alias == t,
+        TableRef::Lateral(r) => names_table(r, t),
+        TableRef::Join { left, right, .. } => names_table(left, t) || names_table(right, t),
+        // (Their aliases are not looked for: the name is theirs.)
+        TableRef::GraphTable(_) | TableRef::GraphCall(_) => true,
+    }
+}
+
 /// `base` with the field at `path` replaced by `value`.
 fn with_field(base: Expr, path: &[String], value: Expr) -> Expr {
     let value = match path {
@@ -254,8 +268,55 @@ pub const QUERY_WEIGHT: usize = 8;
 /// 11 KB of stack to an operator's 3.7 KB).
 pub const SET_OP_WEIGHT: usize = 3;
 
+/// The variables a statement of PL/pgSQL may name.
+pub(crate) trait Variables {
+    /// The one `names` (`x`, `x.field`, `label.x`, …) mean, if one.
+    fn meant(&mut self, names: &[&str]) -> Option<Place>;
+    /// The routine's argument `$n` (1-based).
+    fn argument(&mut self, n: usize) -> Result<usize>;
+    /// The fields of the record `name`, if it is one.
+    fn fields(&mut self, name: &str) -> Option<Result<Vec<(String, usize)>>>;
+    fn conflict(&self) -> crate::plpgsql::Conflict;
+}
+
+/// Which parameter (0-based) of the statement a variable is.
+pub(crate) type Place = std::result::Result<usize, Box<Error>>;
+
+/// [`parse_body`] of a statement of PL/pgSQL.
+pub(crate) fn parse_with_variables(
+    sql: &str,
+    variables: &mut dyn Variables,
+) -> Result<(Statement, usize)> {
+    let mut p = Parser::new(sql)?;
+    // (Another statement's names are a definition's.)
+    let of = |w: &str| p.toks.first().is_some_and(|(t, _)| t.is(w));
+    let made_of_a_query = of("create")
+        && p.toks
+            .iter()
+            .take_while(|(t, _)| *t != Token::Op("("))
+            .any(|(t, _)| t.is("as"));
+    let words = [
+        "select", "with", "values", "table", "insert", "update", "delete", "merge", "call",
+        "explain",
+    ];
+    if made_of_a_query
+        || words.iter().any(|w| of(w))
+        || matches!(p.toks.first(), Some((Token::Op("("), _)))
+    {
+        p.variables = Some(variables);
+    }
+    let s = p.top_statement()?;
+    p.eat_op(";");
+    match p.at_end() {
+        true => Ok((s, p.inner.max(p.links))),
+        false => Err(p.error("expected the end of the statement")),
+    }
+}
+
 struct Parser<'a> {
     sql: &'a str,
+    /// What its names may mean beside columns.
+    variables: Option<&'a mut dyn Variables>,
     toks: Vec<(Token, usize)>,
     /// For each `(` among `toks`, where its `)` is (`usize::MAX` when it
     /// has none): found once, so [`query_at`](Self::query_at) looks it
@@ -455,6 +516,7 @@ impl<'a> Parser<'a> {
         }
         Ok(Self {
             sql,
+            variables: None,
             toks,
             closes,
             pos: 0,
@@ -1517,7 +1579,7 @@ impl<'a> Parser<'a> {
             }
             Some(Token::Param(n)) => {
                 self.pos += 1;
-                Ok(crate::ast::SyncArg::Param(n))
+                Ok(crate::ast::SyncArg::Param(self.param(n)?))
             }
             _ => Err(self.error("SYNC takes its request as a string or $n")),
         }
@@ -1535,7 +1597,7 @@ impl<'a> Parser<'a> {
             }
             Some(Token::Param(n)) => {
                 self.pos += 1;
-                crate::ast::Wait::Param(n)
+                crate::ast::Wait::Param(self.param(n)?)
             }
             _ => return Err(self.error("WAIT takes milliseconds: a number or $n")),
         })
@@ -1750,6 +1812,28 @@ impl<'a> Parser<'a> {
                     self.expect_op(")")?;
                 }
                 Ok(Statement::Call { name, args })
+            }
+            "do" => {
+                self.pos += 1;
+                let (mut language, mut body) = (None, None);
+                while !self.at_end() && !self.peek_op(";") {
+                    let twice = if self.eat_kw("language") {
+                        let name = match self.peek() {
+                            Some(Token::Str(_)) => self.string()?.to_ascii_lowercase(),
+                            _ => self.ident()?,
+                        };
+                        language.replace(name).is_some()
+                    } else {
+                        body.replace(self.string()?).is_some()
+                    };
+                    if twice {
+                        return Err(Error::syntax("conflicting or redundant options"));
+                    }
+                }
+                Ok(Statement::Do {
+                    language: language.unwrap_or_else(|| "plpgsql".into()),
+                    body: body.ok_or_else(|| Error::syntax("no inline code specified"))?,
+                })
             }
             "alter" => self.alter(),
             "insert" => self.insert(),
@@ -6446,9 +6530,10 @@ impl<'a> Parser<'a> {
             let mut rows = Vec::new();
             loop {
                 self.expect_op("(")?;
-                let mut row = vec![self.expr()?];
+                let mut row = Vec::new();
+                self.item(&mut row)?;
                 while self.eat_op(",") {
-                    row.push(self.expr()?);
+                    self.item(&mut row)?;
                 }
                 self.expect_op(")")?;
                 rows.push(row);
@@ -6474,13 +6559,31 @@ impl<'a> Parser<'a> {
             }
             self.expect_op(")")?;
         }
-        let items = self.select_items()?;
+        let mut items = self.select_items()?;
         self.select_into()?;
         let from = if self.eat_kw("from") {
             self.table_refs()?
         } else {
             Vec::new()
         };
+        // `record.*`, where `FROM` names no such table.
+        if self.variables.is_some() {
+            let mut all = Vec::with_capacity(items.len());
+            for i in items {
+                if let SelectItem::QualifiedWildcard(t) = &i
+                    && !from.iter().any(|r| names_table(r, t))
+                    && let Some(fields) = self.record_fields(t)?
+                {
+                    all.extend(fields.into_iter().map(|(n, expr)| SelectItem::Expr {
+                        expr,
+                        alias: Some(n),
+                    }));
+                } else {
+                    all.push(i);
+                }
+            }
+            items = all;
+        }
         let filter = if self.eat_kw("where") {
             Some(self.expr()?)
         } else {
@@ -7520,6 +7623,58 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The parameter `$n` is.
+    fn param(&mut self, n: usize) -> Result<usize> {
+        match &mut self.variables {
+            Some(v) => Ok(v.argument(n)? + 1),
+            None => Ok(n),
+        }
+    }
+
+    /// `column`, named `names`, or the variable of the name.
+    fn or_variable(&mut self, names: &[&str], column: Expr) -> Expr {
+        let Some(v) = &mut self.variables else {
+            return column;
+        };
+        match v.meant(names) {
+            Some(place) => Expr::Variable {
+                column: Box::new(column),
+                place,
+                conflict: v.conflict(),
+            },
+            None => column,
+        }
+    }
+
+    /// The fields of the record variable `name`, each by its name.
+    fn record_fields(&mut self, name: &str) -> Result<Option<Vec<(String, Expr)>>> {
+        let Some(v) = &mut self.variables else {
+            return Ok(None);
+        };
+        let Some(fields) = v.fields(name) else {
+            return Ok(None);
+        };
+        let fields = fields?.into_iter().map(|(n, i)| (n, Expr::Param(i + 1)));
+        Ok(Some(fields.collect()))
+    }
+
+    /// An expression of a list, or `record.*`: each field of a variable.
+    fn item(&mut self, out: &mut Vec<Expr>) -> Result<()> {
+        if self.variables.is_some()
+            && let Some(Token::Word(n) | Token::Quoted(n)) = self.peek().cloned()
+            && matches!(self.peek_at(1), Some(Token::Op(".")))
+            && matches!(self.peek_at(2), Some(Token::Op("*")))
+            && matches!(self.peek_at(3), Some(Token::Op("," | ")")))
+            && let Some(fields) = self.record_fields(&n)?
+        {
+            self.pos += 3;
+            out.extend(fields.into_iter().map(|(_, x)| x));
+            return Ok(());
+        }
+        out.push(self.expr()?);
+        Ok(())
+    }
+
     fn primary(&mut self) -> Result<Expr> {
         let tok = self
             .next()
@@ -7555,7 +7710,7 @@ impl<'a> Parser<'a> {
                 if n == 0 {
                     return Err(Error::syntax("parameters are numbered from $1"));
                 }
-                Expr::Param(n)
+                Expr::Param(self.param(n)?)
             }
             Token::Op("(") => {
                 if self.at_query() {
@@ -7587,7 +7742,7 @@ impl<'a> Parser<'a> {
                     let mut fields = Vec::new();
                     if !self.eat_op(")") {
                         loop {
-                            fields.push(self.expr()?);
+                            self.item(&mut fields)?;
                             if !self.eat_op(",") {
                                 break;
                             }
@@ -7845,6 +8000,16 @@ impl<'a> Parser<'a> {
         self.expr()
     }
 
+    fn argument_into(&mut self, out: &mut Vec<Expr>) -> Result<()> {
+        match self.variables {
+            Some(_) if matches!(self.peek_at(2), Some(Token::Op("*"))) => self.item(out),
+            _ => {
+                out.push(self.argument()?);
+                Ok(())
+            }
+        }
+    }
+
     fn arguments(&mut self) -> Result<Vec<Expr>> {
         let mut args = vec![self.argument()?];
         while self.eat_op(",") {
@@ -7970,10 +8135,10 @@ impl<'a> Parser<'a> {
             } else if !self.peek_op(")") {
                 distinct = self.eat_kw("distinct");
                 let at = self.pos;
-                args.push(self.argument()?);
+                self.argument_into(&mut args)?;
                 self.note_text_name(&first, at);
                 while self.eat_op(",") {
-                    args.push(self.argument()?);
+                    self.argument_into(&mut args)?;
                 }
                 if self.eat_kws(&["order", "by"]) {
                     order_by = self.order_items()?;
@@ -8044,6 +8209,15 @@ impl<'a> Parser<'a> {
             }
             return Ok(call);
         }
+        // `record.*`: the whole of a variable.
+        if self.variables.is_some()
+            && self.peek_op(".")
+            && matches!(self.peek_at(1), Some(Token::Op("*")))
+            && let Some(fields) = self.record_fields(&first)?
+        {
+            self.pos += 2;
+            return Ok(Expr::Row(fields.into_iter().map(|(_, x)| x).collect()));
+        }
         if self.eat_op(".") {
             let name = self.ident()?;
             // schema.function(…)
@@ -8057,20 +8231,24 @@ impl<'a> Parser<'a> {
             if self.eat_op(".") {
                 self.read_qualified(self.pos - 4);
                 let column = self.ident()?;
-                return Ok(Expr::Column {
-                    table: Some(self.table_of(&first, name)),
-                    name: column,
-                });
+                let names = [first.as_str(), &name, &column];
+                let x = Expr::Column {
+                    table: Some(self.table_of(&first, name.clone())),
+                    name: column.clone(),
+                };
+                return Ok(self.or_variable(&names, x));
             }
-            return Ok(Expr::Column {
-                table: Some(first),
-                name,
-            });
+            let x = Expr::Column {
+                table: Some(first.clone()),
+                name: name.clone(),
+            };
+            return Ok(self.or_variable(&[&first, &name], x));
         }
-        Ok(Expr::Column {
+        let x = Expr::Column {
             table: None,
-            name: first,
-        })
+            name: first.clone(),
+        };
+        Ok(self.or_variable(&[&first], x))
     }
 
     /// SQL/JSON's functions written with keywords (PLAN.md §M14.15 J3b),
@@ -8400,7 +8578,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(Token::Param(n)) => {
                     self.pos += 1;
-                    crate::ast::Wait::Param(n)
+                    crate::ast::Wait::Param(self.param(n)?)
                 }
                 _ => return Err(self.error("WAIT takes milliseconds: a number or $n")),
             })

@@ -27,8 +27,10 @@ use std::io::{self, Read};
 /// they were made (`n`); 16 a cluster's ranges: Raft's frames between
 /// nodes (`T`) and the replicated key-value store's calls (`M`, `m`;
 /// [`kv`]); 17 a request given up by its number, from another connection
-/// (`q`, [`cancel`]), and in `W` the secret that takes.
-pub const VERSION: u16 = 17;
+/// (`q`, [`cancel`]), and in `W` the secret that takes; 18 what a statement
+/// says beside its result (`N`), and in `E` its detail, where it came
+/// about and what it concerns ([`Said`]).
+pub const VERSION: u16 = 18;
 
 /// A server's role, in `W` from version 12 (PLAN.md §M17.5 R5).
 pub mod role {
@@ -144,6 +146,68 @@ pub mod kind {
     /// A session's request given up (version 17, [`super::cancel`]): a
     /// connection's first and only message, no Hello before it.
     pub const CANCEL: u8 = b'q';
+    /// A notice (server, from version 18): the level (`NOTICE`, `WARNING`,
+    /// …), then the fields of an [`ERROR`] — before the end of the
+    /// statement that said it (its `K` or `E`).
+    pub const NOTICE: u8 = b'N';
+}
+
+/// What an error or a notice says beside its message and hint, from
+/// version 18: seven strings after the hint, in this order, empty where
+/// there is none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Said {
+    /// More about it.
+    pub detail: Option<String>,
+    /// Where it came about: the routines running, the innermost first.
+    pub context: Option<String>,
+    /// The schema of what it concerns.
+    pub schema: Option<String>,
+    /// The table.
+    pub table: Option<String>,
+    /// The column.
+    pub column: Option<String>,
+    /// The type.
+    pub datatype: Option<String>,
+    /// The constraint.
+    pub constraint: Option<String>,
+}
+
+impl Said {
+    /// Writes them.
+    pub fn put(&self, out: &mut Vec<u8>) {
+        for s in [
+            &self.detail,
+            &self.context,
+            &self.schema,
+            &self.table,
+            &self.column,
+            &self.datatype,
+            &self.constraint,
+        ] {
+            put::str(out, s.as_deref().unwrap_or_default());
+        }
+    }
+
+    /// Reads them; none where the message ends (an older server's).
+    pub fn read(r: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let mut said = Said::default();
+        if r.is_empty() {
+            return Ok(said);
+        }
+        for s in [
+            &mut said.detail,
+            &mut said.context,
+            &mut said.schema,
+            &mut said.table,
+            &mut said.column,
+            &mut said.datatype,
+            &mut said.constraint,
+        ] {
+            *s = Some(r.str()?.to_string()).filter(|s| !s.is_empty());
+        }
+        Ok(said)
+    }
 }
 
 /// A request given up while it runs (version 17): sent on a connection of

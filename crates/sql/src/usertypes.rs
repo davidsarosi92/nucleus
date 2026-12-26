@@ -325,7 +325,8 @@ impl Held {
             return Err(Error::not_null_violation(format!(
                 "domain {} does not allow null values",
                 crate::schemas::shown(d)
-            )));
+            ))
+            .of_type(d, None));
         }
         let row = [v.clone()];
         for (domain, name, e) in &self.checks {
@@ -333,7 +334,8 @@ impl Held {
                 return Err(Error::check_violation(format!(
                     "value for domain {} violates check constraint \"{name}\"",
                     crate::schemas::shown(domain)
-                )));
+                ))
+                .of_type(domain, Some(name)));
             }
         }
         Ok(())
@@ -623,6 +625,7 @@ pub fn check_column(
                         crate::schemas::shown(&t.name)
                     ),
                     hint: None,
+                    more: None,
                 }
             })?;
         }

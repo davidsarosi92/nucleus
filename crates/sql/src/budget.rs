@@ -451,6 +451,32 @@ pub fn check_cancelled() -> Result<()> {
     })
 }
 
+/// [`check_cancelled`], and its time looked at too.
+pub(crate) fn check_now() -> Result<()> {
+    SPENT.with(|s| match s.borrow().as_ref() {
+        Some(s) => check_time(&s.budget()),
+        None => refuse_if_stopping(),
+    })
+}
+
+/// [`check_cancelled`] at each step of a routine; its time is looked at
+/// every so many (the clock costs more than a step).
+pub(crate) fn step() -> Result<()> {
+    const EVERY: u32 = 64;
+    thread_local! {
+        static STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = STEPS.with(|s| {
+        s.set(s.get().wrapping_add(1));
+        s.get()
+    });
+    if n.is_multiple_of(EVERY) {
+        check_now()
+    } else {
+        check_cancelled()
+    }
+}
+
 /// The current statement's session's requests, if it runs in one.
 pub fn requests() -> Option<std::sync::Arc<crate::cancel::Requests>> {
     SPENT.with(|s| {

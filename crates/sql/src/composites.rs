@@ -120,7 +120,7 @@ impl Attribute {
 
     /// `v` as a value of it: converted, then made to fit its length or
     /// scale as a column's is.
-    fn value(&self, txn: &dyn KvTxn, v: Value) -> Result<Value> {
+    pub(crate) fn value(&self, txn: &dyn KvTxn, v: Value) -> Result<Value> {
         let v = crate::enums::cast(txn, v, self.ty)?;
         if self.max_len.is_none() && self.numeric.is_none() {
             return Ok(v);
@@ -491,6 +491,16 @@ pub(crate) fn for_json(txn: &dyn KvTxn, e: Expr, ty: Option<DataType>) -> Result
         Some(s) => Expr::Call(FnRef::new(Arc::new(Json(s))), vec![e]),
         None => e,
     })
+}
+
+/// [`for_json`] of a record with these fields: a variable of PL/pgSQL.
+pub(crate) fn record_for_json(txn: &dyn KvTxn, e: Expr, fields: &[Attribute]) -> Result<Expr> {
+    let names = fields
+        .iter()
+        .map(|a| Ok((a.name.clone(), shape(txn, a.ty)?)))
+        .collect::<Result<_>>()?;
+    let s = Shape::Object(names);
+    Ok(Expr::Call(FnRef::new(Arc::new(Json(s))), vec![e]))
 }
 
 /// Whether function `name` writes its arguments as JSON.

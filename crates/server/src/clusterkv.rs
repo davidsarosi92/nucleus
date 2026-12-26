@@ -602,6 +602,14 @@ impl ClusterTxn {
         self.with(EPOCH, async |t| t.get(EPOCH).await)
     }
 
+    /// `f` of what it holds itself, no range asked.
+    fn held<R>(&self, f: impl FnOnce(&mut Txn<Arc<NodeTransport>>) -> R) -> Result<R> {
+        lock(&self.txn)
+            .as_mut()
+            .map(f)
+            .ok_or_else(|| Error::Storage("the transaction has ended".into()))
+    }
+
     fn with<R>(
         &self,
         key: &[u8],
@@ -886,6 +894,18 @@ impl KvTxn for ClusterTxn {
         self.scan(start, end)
     }
 
+    fn savepoint(&mut self) -> Result<()> {
+        self.held(Txn::savepoint)
+    }
+
+    fn release_savepoint(&mut self) {
+        let _ = self.held(Txn::release_savepoint);
+    }
+
+    fn rollback_to_savepoint(&mut self) -> Result<()> {
+        self.held(Txn::rollback_to_savepoint)
+    }
+
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -953,6 +973,18 @@ impl KvTxn for ClusterTxn {
             return true;
         }
         fills.iter().any(|(t, e)| *t == at && *e == now)
+    }
+
+    fn replace(&mut self, next: Box<dyn KvTxn>) -> Result<Box<dyn KvTxn>> {
+        let next = next
+            .into_any()
+            .and_then(|t| t.downcast::<ClusterTxn>().ok())
+            .ok_or_else(|| Error::Storage("a transaction of another store".into()))?;
+        Ok(Box::new(std::mem::replace(self, *next)))
+    }
+
+    fn into_any(self: Box<Self>) -> Option<Box<dyn std::any::Any>> {
+        Some(self)
     }
 
     fn commit(self: Box<Self>) -> Result<Timestamp> {

@@ -116,15 +116,64 @@ pub(crate) struct Failure {
     pub(crate) code: String,
     pub(crate) message: String,
     pub(crate) hint: Option<String>,
+    /// More about it, and where in a routine it came about.
+    pub(crate) detail: Option<String>,
+    pub(crate) context: Option<String>,
+}
+
+impl From<nucleus_sql::Error> for Failure {
+    fn from(e: nucleus_sql::Error) -> Self {
+        let more = e.more.map(|m| *m).unwrap_or_default();
+        Failure {
+            code: e.code.into(),
+            message: e.message,
+            hint: e.hint,
+            detail: more.detail,
+            context: more.context,
+        }
+    }
+}
+
+impl From<nucleus_client::ServerError> for Failure {
+    fn from(e: nucleus_client::ServerError) -> Self {
+        Failure {
+            code: e.code,
+            message: e.message,
+            hint: e.hint,
+            detail: e.said.detail,
+            context: e.said.context,
+        }
+    }
+}
+
+/// A notice, as the shell shows it: beside the results, not among them.
+fn notice(level: &str, says: Failure) {
+    eprintln!("{level}:  {}{}", says.message, says.beside());
+}
+
+impl Failure {
+    /// The lines after its message.
+    fn beside(&self) -> String {
+        let lines = [
+            ("DETAIL", &self.detail),
+            ("HINT", &self.hint),
+            ("CONTEXT", &self.context),
+        ];
+        let one =
+            |(what, s): (&str, &Option<String>)| s.as_ref().map(|s| format!("\n{what}:  {s}"));
+        lines.into_iter().filter_map(one).collect()
+    }
 }
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ERROR:  {} ({})", self.message, self.code)?;
-        if let Some(h) = &self.hint {
-            write!(f, "\nHINT:  {h}")?;
-        }
-        Ok(())
+        write!(
+            f,
+            "ERROR:  {} ({}){}",
+            self.message,
+            self.code,
+            self.beside()
+        )
     }
 }
 
@@ -258,11 +307,7 @@ impl Backend {
                 let stmts = match session.parse(sql) {
                     Ok(s) => s,
                     Err(e) => {
-                        return Ok(vec![Err(Failure {
-                            code: e.code.into(),
-                            message: e.message,
-                            hint: e.hint,
-                        })]);
+                        return Ok(vec![Err(e.into())]);
                     }
                 };
                 let mut out = Vec::new();
@@ -277,7 +322,11 @@ impl Backend {
                     session.note_text(text);
                     // Its timestamptz values written in the session's zone.
                     let zone = session.time_zone();
-                    match session.run(stmt, &[]) {
+                    let ran = session.run(stmt, &[]);
+                    for n in session.take_notices() {
+                        notice(n.level.name(), n.says.into());
+                    }
+                    match ran {
                         Ok(Output::Command(tag)) => out.push(Ok(Res::Command(tag))),
                         Ok(Output::Rows { columns, rows }) => {
                             out.push(Ok(Res::Rows(nucleus_sql::tz::with_zone(zone, || Table {
@@ -294,11 +343,7 @@ impl Backend {
                             }))))
                         }
                         Err(e) => {
-                            out.push(Err(Failure {
-                                code: e.code.into(),
-                                message: e.message,
-                                hint: e.hint,
-                            }));
+                            out.push(Err(e.into()));
                             break;
                         }
                     }
@@ -313,6 +358,9 @@ impl Backend {
                     .query(sql, &[], Format::Text)
                     .map_err(|e| format!("connection lost: {e}"))?;
                 drop(stoppable);
+                for n in c.take_notices() {
+                    notice(&n.level, n.says.into());
+                }
                 // The server's session zone, asked again after a SET or a
                 // RESET (it sends instants; the shell writes them there).
                 if results.iter().any(|r| {
@@ -384,11 +432,7 @@ impl Backend {
                             }
                             _ => r.command,
                         })),
-                        Err(e) => Err(Failure {
-                            code: e.code,
-                            message: e.message,
-                            hint: e.hint,
-                        }),
+                        Err(e) => Err(e.into()),
                     })
                     .collect())
             }
@@ -402,32 +446,28 @@ impl Backend {
         sql: &str,
         data: &mut dyn std::io::Read,
     ) -> Result<std::result::Result<String, Failure>> {
-        let failure = |code: String, message: String, hint: Option<String>| {
-            Ok(Err(Failure {
-                code,
-                message,
-                hint,
-            }))
-        };
         match self {
             Backend::Local { session, .. } => {
                 let stmt = match nucleus_sql::parser::parse(sql) {
                     Ok(mut s) if s.len() == 1 => s.pop().expect("one"),
                     Ok(_) => {
-                        return failure("42601".into(), "\\copy takes one statement".into(), None);
+                        return Ok(Err(nucleus_sql::Error::syntax(
+                            "\\copy takes one statement",
+                        )
+                        .into()));
                     }
-                    Err(e) => return failure(e.code.into(), e.message, e.hint),
+                    Err(e) => return Ok(Err(e.into())),
                 };
                 session.note_text(sql);
                 match session.run_copy(&stmt, &[], data) {
                     Ok(Output::Command(tag)) => Ok(Ok(tag)),
                     Ok(Output::Rows { rows, .. }) => Ok(Ok(format!("SELECT {}", rows.len()))),
-                    Err(e) => failure(e.code.into(), e.message, e.hint),
+                    Err(e) => Ok(Err(e.into())),
                 }
             }
             Backend::Remote(c) => match c.copy_in(sql, data) {
                 Ok(n) => Ok(Ok(format!("COPY {n}"))),
-                Err(nucleus_client::Error::Server(e)) => failure(e.code, e.message, e.hint),
+                Err(nucleus_client::Error::Server(e)) => Ok(Err(e.into())),
                 Err(e) => Err(format!("connection lost: {e}")),
             },
         }

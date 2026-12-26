@@ -228,6 +228,15 @@ pub fn current_kv() -> Option<Arc<dyn Kv>> {
     NOW.with(|n| n.borrow().as_ref().map(|(_, kv, _)| kv.clone()))
 }
 
+/// `now()` is `ts` from here on: a transaction began within the statement.
+pub(crate) fn renew_now(ts: i64) {
+    NOW.with(|n| {
+        if let Some((now, ..)) = n.borrow_mut().as_mut() {
+            *now = ts;
+        }
+    });
+}
+
 /// Runs `f` with `now()` fixed at `ts` and `clock()` reading `kv`'s clock.
 /// The statement's time is the clock's now, or the enclosing call's.
 pub fn with_now<R>(ts: i64, kv: &Arc<dyn Kv>, f: impl FnOnce() -> R) -> R {

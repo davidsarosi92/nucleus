@@ -1201,6 +1201,23 @@ fn a_function_reads_other_systems_only() {
         for call in ["SELECT w()", "CALL p()", "SELECT through()"] {
             refused(&mut s, call);
         }
+        // In PL/pgSQL too, and by a text it makes as it runs.
+        s.execute("SET check_function_bodies = on").unwrap();
+        let write = write.replace("''", "'");
+        for body in [
+            format!("{write};"),
+            format!("BEGIN {write}; EXCEPTION WHEN division_by_zero THEN NULL; END;"),
+            format!("EXECUTE $x${write}$x$;"),
+        ] {
+            refused(&mut s, &format!("DO $$ BEGIN {body} END $$"));
+        }
+        refused(
+            &mut s,
+            &format!(
+                "CREATE OR REPLACE FUNCTION w2() RETURNS void LANGUAGE plpgsql AS
+                 $$ BEGIN IF false THEN {write}; END IF; END $$"
+            ),
+        );
     }
 }
 

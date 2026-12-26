@@ -697,6 +697,10 @@ fn type_of(
 ) -> Result<(DataType, Option<String>)> {
     let mut t = t.clone();
     let (mut len, mut numeric) = (m.max_len, m.numeric);
+    // (A cursor of PL/pgSQL is known by its name.)
+    if matches!(&t, SqlType::Named { schema: None, name, array: false } if name == "refcursor") {
+        return Ok((DataType::Text, None));
+    }
     let domain = crate::usertypes::settle(txn, &mut t, &mut len, &mut numeric)?;
     if let SqlType::Named { name, .. } = &t
         && [
@@ -716,7 +720,7 @@ fn type_of(
 }
 
 /// The relation `t` names, if it is no type.
-fn relation_of(txn: &dyn KvTxn, reg: &Registry, t: &SqlType) -> Result<Option<String>> {
+pub(crate) fn relation_of(txn: &dyn KvTxn, reg: &Registry, t: &SqlType) -> Result<Option<String>> {
     let SqlType::Named {
         schema,
         name,
@@ -925,12 +929,7 @@ pub fn create(txn: &mut dyn KvTxn, reg: &Registry, c: &CreateRoutine) -> Result<
         (None, true) => "sql".into(),
         (None, false) => return Err(invalid("no language specified")),
     };
-    if language != "sql" {
-        return Err(
-            Error::undefined_object(format!("language \"{language}\" does not exist"))
-                .with_hint("Use LANGUAGE sql."),
-        );
-    }
+    known_language(&language)?;
     let Some(body) = c.body.clone() else {
         return Err(invalid("no function body specified"));
     };
@@ -1009,6 +1008,58 @@ pub fn create(txn: &mut dyn KvTxn, reg: &Registry, c: &CreateRoutine) -> Result<
         return Ok(());
     }
     validate(txn, reg, &r)
+}
+
+/// The languages a routine's body may be in.
+pub const LANGUAGES: [&str; 2] = ["sql", PLPGSQL];
+const PLPGSQL: &str = "plpgsql";
+
+fn known_language(l: &str) -> Result<()> {
+    match LANGUAGES.contains(&l) {
+        true => Ok(()),
+        false => Err(
+            Error::undefined_object(format!("language \"{l}\" does not exist"))
+                .with_hint("Use LANGUAGE sql or LANGUAGE plpgsql."),
+        ),
+    }
+}
+
+/// `DO [LANGUAGE language] body`.
+pub fn run_block(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    language: &str,
+    body: &str,
+) -> Result<Output> {
+    known_language(language)?;
+    if language != PLPGSQL {
+        return Err(Error::feature(format!(
+            "language \"{language}\" does not support inline code execution"
+        )));
+    }
+    let r = Routine {
+        name: String::new(),
+        number: 0,
+        kind: RoutineKind::Function,
+        args: Vec::new(),
+        returns: None,
+        domain: None,
+        row_of: None,
+        set: false,
+        atomic: false,
+        language: language.into(),
+        body: body.into(),
+        volatility: Volatility::Volatile,
+        strict: false,
+        definer: false,
+        reach: Reach::default(),
+        owner: crate::access::current().user.clone(),
+        settings: Vec::new(),
+        enabled: true,
+        comment: None,
+    };
+    run(txn, reg, &r, &[])?;
+    Ok(Output::Command("DO".into()))
 }
 
 /// Whether `new` may stand in place of `old`.
@@ -1091,7 +1142,7 @@ fn check_defaults(txn: &dyn KvTxn, reg: &Registry, r: &Routine) -> Result<()> {
 }
 
 /// Whether a value of `from` is stored as one of `to` without a cast.
-fn assignable(from: DataType, to: DataType) -> bool {
+pub(crate) fn assignable(from: DataType, to: DataType) -> bool {
     converts(from, to)
         || (from.is_number() && to.is_number())
         || (from.is_datetime() && to.is_datetime())
@@ -1270,7 +1321,37 @@ pub fn comment(txn: &mut dyn KvTxn, reg: &Registry, n: &Naming, text: Option<&st
 pub struct Frame {
     /// Its name, before an argument's (`f.x`).
     name: String,
-    args: Vec<(Option<String>, DataType)>,
+    args: Vec<(Option<String>, Option<DataType>)>,
+    /// The fields of the arguments that are records whose fields are known.
+    fields: Vec<Option<Fields>>,
+}
+
+/// The fields of a record or row variable of PL/pgSQL.
+pub(crate) type Fields = Arc<Vec<crate::composites::Attribute>>;
+
+/// The fields of `x`, of type `t`, where it is a record variable of the
+/// routine whose body is bound, or a call of one that returns a row.
+pub(crate) fn record_fields(
+    txn: &dyn KvTxn,
+    x: &crate::expr::Expr,
+    t: Option<DataType>,
+) -> Option<Fields> {
+    use crate::expr::Expr;
+    match x {
+        _ if t != Some(DataType::Record) => None,
+        Expr::Param(i) => frame()?.fields.get(*i)?.clone(),
+        Expr::Call(f, _) => {
+            let one = |(name, ty)| crate::composites::Attribute {
+                name,
+                ty,
+                max_len: None,
+                numeric: None,
+            };
+            let columns = f.routine()?.output(txn).ok()?;
+            Some(Arc::new(columns.into_iter().map(one).collect()))
+        }
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -1283,12 +1364,24 @@ impl Frame {
     fn of(r: &Routine) -> Arc<Frame> {
         Arc::new(Frame {
             name: crate::schemas::plain(&r.name).to_string(),
-            args: r.given().map(|a| (a.name.clone(), a.ty)).collect(),
+            args: r.given().map(|a| (a.name.clone(), Some(a.ty))).collect(),
+            fields: Vec::new(),
+        })
+    }
+
+    /// Of a statement of PL/pgSQL, whose names are parameters already:
+    /// their types, and the fields of the records.
+    pub(crate) fn of_values(values: Vec<(Option<DataType>, Option<Fields>)>) -> Arc<Frame> {
+        let (args, fields) = values.into_iter().map(|(t, f)| ((None, t), f)).unzip();
+        Arc::new(Frame {
+            name: String::new(),
+            args,
+            fields,
         })
     }
 
     /// Runs `f` as the body of the routine it is of.
-    fn enter<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
+    pub(crate) fn enter<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
         struct Back(Option<Arc<Frame>>);
         impl Drop for Back {
             fn drop(&mut self) {
@@ -1301,7 +1394,7 @@ impl Frame {
 
     /// The types of `$1`, `$2`, … in the body.
     pub fn types(&self) -> Vec<Option<DataType>> {
-        self.args.iter().map(|(_, t)| Some(*t)).collect()
+        self.args.iter().map(|(_, t)| *t).collect()
     }
 
     /// Which argument `name` (`table.name`) is.
@@ -1313,7 +1406,7 @@ impl Frame {
             .args
             .iter()
             .position(|(n, _)| n.as_deref() == Some(name))?;
-        Some((i, self.args[i].1))
+        Some((i, self.args[i].1?))
     }
 }
 
@@ -1323,7 +1416,7 @@ pub fn frame() -> Option<Arc<Frame>> {
 }
 
 /// `54001` unless the stack has room for a body `height` high.
-fn room(height: usize) -> Result<()> {
+pub(crate) fn room(height: usize) -> Result<()> {
     let depth = LEVELS.with(|l| l.borrow().len());
     let fits = match nucleus_platform::stack::left() {
         Some(left) => depth <= MAX_DEPTH && left >= RESERVE + height * LEVEL,
@@ -1375,20 +1468,9 @@ fn body(txn: &dyn KvTxn, reg: &Registry, r: &Routine) -> Result<Arc<Body>> {
     })
 }
 
-/// The body of `r` as an expression over its arguments (`$1`, …) and its
-/// type, if it is one `SELECT` of one that reads nothing; with `checked`,
-/// what it calls the caller may call.
-pub(crate) fn expression(
-    txn: &dyn KvTxn,
-    reg: &Registry,
-    r: &Routine,
-    checked: bool,
-) -> Option<(crate::expr::Expr, DataType)> {
+/// The expression `q` is, if it is `SELECT expression` and no more.
+pub(crate) fn only_expression(q: &crate::ast::Query) -> Option<&crate::ast::Expr> {
     use crate::ast::{SelectItem, SetExpr};
-    let b = body(txn, reg, r).ok()?;
-    let [Statement::Query(q)] = b.statements.as_slice() else {
-        return None;
-    };
     let SetExpr::Select(s) = &q.body else {
         return None;
     };
@@ -1408,7 +1490,27 @@ pub(crate) fn expression(
         && s.grouping_sets.is_none()
         && s.having.is_none()
         && s.windows.is_empty();
-    if !plain || b.height > 100 {
+    plain.then_some(expr)
+}
+
+/// The body of `r` as an expression over its arguments (`$1`, …) and its
+/// type, if it is one `SELECT` of one that reads nothing; with `checked`,
+/// what it calls the caller may call.
+pub(crate) fn expression(
+    txn: &dyn KvTxn,
+    reg: &Registry,
+    r: &Routine,
+    checked: bool,
+) -> Option<(crate::expr::Expr, DataType)> {
+    if r.language == PLPGSQL {
+        return None;
+    }
+    let b = body(txn, reg, r).ok()?;
+    let [Statement::Query(q)] = b.statements.as_slice() else {
+        return None;
+    };
+    let expr = only_expression(q)?;
+    if b.height > 100 {
         return None;
     }
     // One that calls itself, through others too, is a call.
@@ -1436,11 +1538,16 @@ pub(crate) fn expression(
 }
 
 /// `0A000` for a statement no body of SQL has.
-fn allowed(r: &Routine, s: &Statement) -> Result<()> {
+pub(crate) fn allowed(r: &Routine, s: &Statement) -> Result<()> {
     if crate::session::of_a_session(s) {
         return Err(Error::feature(format!(
-            "a statement about the session or its transaction in a {} of SQL",
-            r.kind.word()
+            "a statement about the session or its transaction in a {} of {}",
+            r.kind.word(),
+            if r.language == PLPGSQL {
+                "PL/pgSQL"
+            } else {
+                "SQL"
+            }
         )));
     }
     Ok(())
@@ -1450,6 +1557,9 @@ fn allowed(r: &Routine, s: &Statement) -> Result<()> {
 /// what the routine returns.
 fn validate(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine) -> Result<()> {
     let want = r.output(&*txn)?;
+    if r.language == PLPGSQL {
+        return as_routine(&*txn, r, || crate::plpgsql::check(&*txn, reg, r));
+    }
     as_routine(&*txn, r, || {
         let b = body(&*txn, reg, r)?;
         let mut last = None;
@@ -1493,6 +1603,10 @@ fn validate(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine) -> Result<()> {
 
 /// Binds the body of `r`: what it names is there.
 pub(crate) fn bind_body(txn: &dyn KvTxn, reg: &Registry, r: &Routine) -> Result<()> {
+    // (What PL/pgSQL names is looked up as it runs.)
+    if r.language == PLPGSQL {
+        return Ok(());
+    }
     // (Read anew: `r` may not be stored so.)
     let statements = crate::parser::parse_body(&r.body)?.0;
     Frame::of(r).enter(|| {
@@ -1536,28 +1650,38 @@ pub fn run(txn: &mut dyn KvTxn, reg: &Registry, r: &Routine, args: &[Value]) -> 
     let frame = Frame::of(r);
     let mut rows = crate::access::with_who(&who, || {
         frame.enter(|| {
+            if r.language == PLPGSQL {
+                room(0)?;
+                // (Under a function the transaction does not end.)
+                if r.kind == RoutineKind::Procedure || r.name.is_empty() {
+                    return crate::plpgsql::run(txn, reg, r, args);
+                }
+                return crate::renewal::forbidden(|| crate::plpgsql::run(txn, reg, r, args));
+            }
             let b = body(&*txn, reg, r)?;
             room(b.height)?;
-            let mut rows = Vec::new();
-            for (i, s) in b.statements.iter().enumerate() {
-                if r.volatility != Volatility::Volatile && !crate::session::read_only(s) {
-                    return Err(Error::feature(format!(
-                        "a statement that writes in a non-volatile function ({})",
-                        r.signature()
-                    ))
-                    .with_hint("Declare it VOLATILE."));
+            crate::renewal::forbidden(|| {
+                let mut rows = Vec::new();
+                for (i, s) in b.statements.iter().enumerate() {
+                    if r.volatility != Volatility::Volatile && !crate::session::read_only(s) {
+                        return Err(Error::feature(format!(
+                            "a statement that writes in a non-volatile function ({})",
+                            r.signature()
+                        ))
+                        .with_hint("Declare it VOLATILE."));
+                    }
+                    let mut sink = Collect::default();
+                    let key = format!("{}\0{i}", b.key);
+                    let out = crate::catalog_cache::with_text(s, Some(&key), || {
+                        crate::session::execute(txn, reg, s, args, &mut sink)
+                    })?;
+                    rows = match out {
+                        Output::Rows { rows, .. } => rows,
+                        Output::Command(_) => sink.rows,
+                    };
                 }
-                let mut sink = Collect::default();
-                let key = format!("{}\0{i}", b.key);
-                let out = crate::catalog_cache::with_text(s, Some(&key), || {
-                    crate::session::execute(txn, reg, s, args, &mut sink)
-                })?;
-                rows = match out {
-                    Output::Rows { rows, .. } => rows,
-                    Output::Command(_) => sink.rows,
-                };
-            }
-            Ok::<_, Error>(rows)
+                Ok::<_, Error>(rows)
+            })
         })
     })?;
     if want.is_empty() {
@@ -1639,6 +1763,8 @@ pub struct Called {
     /// [`Routine::signature`].
     shown: String,
     columns: Vec<(String, DataType)>,
+    /// The fields of its one value, of a composite type: `FROM`'s columns.
+    fields: Option<Vec<(String, DataType)>>,
     /// Several columns are given as one value.
     whole: bool,
 }
@@ -1647,9 +1773,23 @@ impl Called {
     /// A call of `r`, its rows one value each if `whole`.
     pub fn new(txn: &dyn KvTxn, r: Arc<Routine>, whole: bool) -> Result<Called> {
         callable(&r)?;
+        let columns = r.output(txn)?;
+        let fields = match columns.as_slice() {
+            [(_, DataType::Composite(c))] if !whole => {
+                let c = crate::composites::of(txn, *c)?;
+                Some(
+                    c.attributes
+                        .iter()
+                        .map(|a| (a.name.clone(), a.ty))
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
         Ok(Called {
             shown: shown(&r.name),
-            columns: r.output(txn)?,
+            columns,
+            fields,
             routine: r,
             whole,
         })
@@ -1738,7 +1878,9 @@ impl TableFunction for Called {
 
     fn resolve(&self, _: &[ArgInfo]) -> Result<TableSignature> {
         let mut columns: Vec<_> = self
-            .columns
+            .fields
+            .as_ref()
+            .unwrap_or(&self.columns)
             .iter()
             .map(|(n, t)| (n.clone(), Some(*t)))
             .collect();
@@ -1763,6 +1905,14 @@ impl TableFunction for Called {
                 0 => vec![Value::Null],
                 n => vec![Value::Null; n],
             });
+        }
+        if let Some(fields) = &self.fields {
+            for row in &mut rows {
+                *row = match row.pop() {
+                    Some(Value::Record(f)) => f.to_vec(),
+                    _ => vec![Value::Null; fields.len()],
+                };
+            }
         }
         if self.whole && self.is_row() {
             rows = rows.into_iter().map(|r| vec![self.value(r)]).collect();
@@ -1831,6 +1981,7 @@ pub fn may_write() -> Result<()> {
             code: WRITES,
             message: "the query calls a volatile function".into(),
             hint: None,
+            more: None,
         });
     }
     Ok(())

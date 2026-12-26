@@ -658,6 +658,7 @@ fn serve(
                             v & 0xFFFF
                         ),
                         hint: None,
+                        more: None,
                     },
                 )?;
                 out.flush()?;
@@ -678,6 +679,7 @@ fn serve(
                 code: "28000",
                 message: why,
                 hint: None,
+                more: None,
             },
         )?;
         out.flush()?;
@@ -701,6 +703,7 @@ fn serve(
                     "the password of \"{user}\" is checked by a directory, which needs TLS (sslmode=require)"
                 ),
                 hint: None,
+                more: None,
             },
         )?;
         out.flush()?;
@@ -750,6 +753,7 @@ fn serve(
                 code: "28P01",
                 message: format!("password authentication failed for user \"{user}\""),
                 hint: None,
+                more: None,
             },
         )?;
         out.flush()?;
@@ -917,6 +921,7 @@ fn serve(
                 code: "08P01",
                 message: format!("unsupported message type {:?}", other as char),
                 hint: None,
+                more: None,
             }),
         };
         match r {
@@ -957,27 +962,53 @@ fn unchecked(out: &mut impl Write, e: nucleus_sql::ext::Error) -> io::Result<()>
             code: e.code,
             message: e.message,
             hint: e.hint,
+            more: e.more,
         },
     )?;
     out.flush()
 }
 
 fn send_error(out: &mut impl Write, e: &Error) -> io::Result<()> {
-    let m = Msg::new(b'E')
+    out.write_all(&said(b'E', "ERROR", e))
+}
+
+/// What the session's statement said beside its result.
+fn send_notices(out: &mut impl Write, session: &mut Session) -> io::Result<()> {
+    for n in session.take_notices() {
+        out.write_all(&said(b'N', n.level.name(), &n.says))?;
+    }
+    Ok(())
+}
+
+/// An error or a notice: its fields, those it has.
+fn said(kind: u8, level: &str, e: &Error) -> Vec<u8> {
+    let mut m = Msg::new(kind)
         .u8(b'S')
-        .str("ERROR")
+        .str(level)
         .u8(b'V')
-        .str("ERROR")
+        .str(level)
         .u8(b'C')
         .str(e.code)
         .u8(b'M')
         .str(&e.message);
-    // The hint, as PostgreSQL's clients show it (`HINT:` in psql).
-    let m = match &e.hint {
-        Some(h) => m.u8(b'H').str(h),
-        None => m,
-    };
-    out.write_all(&m.u8(0).finish())
+    let more = e.more.as_deref();
+    let fields = [
+        (b'D', more.and_then(|m| m.detail.as_ref())),
+        // The hint, as PostgreSQL's clients show it (`HINT:` in psql).
+        (b'H', e.hint.as_ref()),
+        (b'W', more.and_then(|m| m.context.as_ref())),
+        (b's', more.and_then(|m| m.schema.as_ref())),
+        (b't', more.and_then(|m| m.table.as_ref())),
+        (b'c', more.and_then(|m| m.column.as_ref())),
+        (b'd', more.and_then(|m| m.datatype.as_ref())),
+        (b'n', more.and_then(|m| m.constraint.as_ref())),
+    ];
+    for (field, value) in fields {
+        if let Some(v) = value {
+            m = m.u8(field).str(v);
+        }
+    }
+    m.u8(0).finish()
 }
 
 fn proto(e: io::Error) -> Error {
@@ -985,6 +1016,7 @@ fn proto(e: io::Error) -> Error {
         code: "08P01",
         message: e.to_string(),
         hint: None,
+        more: None,
     }
 }
 
@@ -1152,6 +1184,7 @@ fn decode_param(bytes: &[u8], format: i16, ty: Option<DataType>) -> Result<Value
         code: "22P03",
         message: format!("invalid binary parameter: {what}"),
         hint: None,
+        more: None,
     };
     if format == 1 {
         return Ok(match (ty, bytes.len()) {
@@ -1330,6 +1363,7 @@ fn decode_param(bytes: &[u8], format: i16, ty: Option<DataType>) -> Result<Value
         code: "22021",
         message: "parameter is not valid UTF-8".into(),
         hint: None,
+        more: None,
     })?;
     match ty {
         None | Some(DataType::Text) => Ok(Value::Text(s)),
@@ -1400,6 +1434,7 @@ impl<W: Write> Rows<'_, W> {
             code: "08006",
             message: "the connection failed while the result was sent".into(),
             hint: None,
+            more: None,
         }
     }
 }
@@ -1446,6 +1481,7 @@ impl<W: Write> Sink for Rows<'_, W> {
                         code: "57014",
                         message: format!("COPY from stdin failed: {why}"),
                         hint: None,
+                        more: None,
                     });
                 }
                 // Flush and Sync mean nothing during COPY.
@@ -1458,6 +1494,7 @@ impl<W: Write> Sink for Rows<'_, W> {
                             other as char
                         ),
                         hint: None,
+                        more: None,
                     });
                 }
                 Err(e) => return Err(self.broke(e)),
@@ -1573,6 +1610,7 @@ impl Conn {
                 return Err(e);
             }
             let copied = rows.copying_out;
+            send_notices(&mut self.out, &mut self.session)?;
             match r {
                 Ok(tag) => {
                     if copied {
@@ -1639,6 +1677,7 @@ impl Conn {
             code: "26000",
             message: format!("prepared statement \"{name}\" does not exist"),
             hint: None,
+            more: None,
         })?;
         // Checked against the catalog as it is now (the session keeps the
         // description by its text while the catalog holds): a statement
@@ -1651,6 +1690,7 @@ impl Conn {
                     code: "0A000",
                     message: "cached plan must not change result type".into(),
                     hint: None,
+                    more: None,
                 });
             }
         }
@@ -1705,6 +1745,7 @@ impl Conn {
                     code: "26000",
                     message: format!("prepared statement \"{name}\" does not exist"),
                     hint: None,
+                    more: None,
                 })?;
                 (p.columns.clone(), vec![], Some(p.params.clone()))
             }
@@ -1713,6 +1754,7 @@ impl Conn {
                     code: "34000",
                     message: format!("portal \"{name}\" does not exist"),
                     hint: None,
+                    more: None,
                 })?;
                 (p.columns.clone(), p.result_formats.clone(), None)
             }
@@ -1738,6 +1780,7 @@ impl Conn {
             code: "34000",
             message: format!("portal \"{name}\" does not exist"),
             hint: None,
+            more: None,
         })?;
         let Some(stmt) = portal.stmt.clone() else {
             self.out
@@ -1765,6 +1808,7 @@ impl Conn {
                 return Err(proto(e));
             }
             let copied = rows.copying_out;
+            send_notices(&mut self.out, &mut self.session).map_err(proto)?;
             let tag = r?;
             if copied {
                 self.out
@@ -1781,7 +1825,9 @@ impl Conn {
         if portal.pending.is_none() {
             // A row limit: the result is kept, and sent a part at a time.
             self.session.note_text(&portal.text);
-            let out = self.session.run(&stmt, &portal.params)?;
+            let out = self.session.run(&stmt, &portal.params);
+            send_notices(&mut self.out, &mut self.session).map_err(proto)?;
+            let out = out?;
             let tag = nucleus_sql::ext::command_tag(&stmt, &out);
             let rows = match out {
                 Output::Rows { rows, columns } => {

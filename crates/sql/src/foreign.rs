@@ -485,6 +485,11 @@ impl Held {
         }
     }
 
+    /// How many local savepoints there are.
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
+    }
+
     /// A local savepoint set: one in each.
     pub(crate) fn savepoint(&mut self) -> Result<()> {
         self.depth += 1;
@@ -548,6 +553,11 @@ thread_local! {
 /// there before, to [`uninstall`] with.
 pub(crate) fn install(held: Held) -> Option<Held> {
     HELD.with(|h| h.replace(Some(held)))
+}
+
+/// `f` of the running statement's; `None` where none are installed.
+pub(crate) fn current<R>(f: impl FnOnce(&mut Held) -> R) -> Option<R> {
+    HELD.with(|h| h.borrow_mut().as_mut().map(f))
 }
 
 /// The running statement's remote transactions taken back, `before`

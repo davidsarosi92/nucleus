@@ -208,6 +208,7 @@ fn connect(n: &Nucleus, cx: &Context, o: &Options) -> Result<Client> {
                 code: "08001",
                 message: format!("{host}: {e}"),
                 hint: None,
+                more: None,
             })?
             .collect();
         if addrs.iter().any(|a| !nucleus_http::is_public(a.ip())) {
@@ -712,6 +713,7 @@ impl Connector for Nucleus {
                 code: "53000",
                 message: format!("a thread for the remote read: {e}"),
                 hint: None,
+                more: None,
             })?;
         Ok(Box::new(RemoteRows {
             rx,
@@ -823,6 +825,7 @@ impl Iterator for RemoteRows {
                             self.wait.as_secs()
                         ),
                         hint: None,
+                        more: None,
                     }));
                 }
                 Err(RecvTimeoutError::Disconnected) => {

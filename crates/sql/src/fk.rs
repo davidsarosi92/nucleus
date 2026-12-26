@@ -112,6 +112,7 @@ pub(crate) fn violation_parent(table: &str, child: &Table, fk: &ForeignKey) -> E
         "update or delete on table \"{table}\" violates foreign key constraint \"{}\" on table \"{}\"",
         fk.name, child.name
     ))
+    .of_constraint(&child.name, &fk.name)
 }
 
 pub(crate) fn violation_child(child: &Table, fk: &ForeignKey, vals: &[Value]) -> Error {
@@ -129,6 +130,7 @@ pub(crate) fn violation_child(child: &Table, fk: &ForeignKey, vals: &[Value]) ->
         vals.join(", "),
         fk.table
     ))
+    .of_constraint(&child.name, &fk.name)
 }
 
 /// Child side: every row in `rows` (new or changed rows of `child`) must

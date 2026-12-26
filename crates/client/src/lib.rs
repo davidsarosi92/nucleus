@@ -44,6 +44,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::time::Duration;
 
+pub use nucleus_wire::Said;
 use nucleus_wire::{
     Malformed, Reader, WireValue, columnar, frame, put, read_frame, read_value, tag,
 };
@@ -61,8 +62,10 @@ use nucleus_wire::{
 /// Ready, [`Client::last_commit`]; 13: the routes of a replication
 /// stream; 14: the branches in it; 15: each branch's own, where made;
 /// 16: a cluster's ranges, [`Client::kv`] and [`Client::raft_frames`];
-/// 17: a statement given up while it runs, [`Client::cancel_token`]).
-pub const PROTOCOL_VERSION: u16 = 17;
+/// 17: a statement given up while it runs, [`Client::cancel_token`]; 18:
+/// notices, [`Client::take_notices`], and what an error concerns,
+/// [`ServerError::said`]).
+pub const PROTOCOL_VERSION: u16 = 18;
 /// A [`Cursor`]'s batch when none is given: rows the server sends before
 /// it waits for the client.
 pub const DEFAULT_FETCH: u32 = 1000;
@@ -203,6 +206,19 @@ pub struct ServerError {
     /// What to do about it — the name meant, the cast that would work
     /// (protocol version 5; `None` from older servers).
     pub hint: Option<String>,
+    /// Its detail, where in a routine it came about, and the table, column
+    /// or constraint it concerns (protocol version 18; empty from older
+    /// servers).
+    pub said: Box<Said>,
+}
+
+/// What a statement said beside its result (`RAISE NOTICE` in a routine).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    /// How much it matters: `DEBUG`, `LOG`, `INFO`, `NOTICE`, `WARNING`.
+    pub level: String,
+    /// What it says.
+    pub says: ServerError,
 }
 
 impl fmt::Display for ServerError {
@@ -1000,6 +1016,7 @@ impl<'a> Input<'a> {
             code,
             message,
             hint,
+            said: Box::new(Said::read(&mut self.r)?),
         })
     }
     fn u16(&mut self) -> Result<u16, Error> {
@@ -1103,6 +1120,8 @@ pub struct Client {
     role: Option<u8>,
     /// The newest commit token a Ready brought.
     last_commit: u64,
+    /// What the server said beside its answers, not yet taken.
+    notices: Vec<Notice>,
     /// The connection failed: the next statement connects anew.
     broken: bool,
     /// It failed inside a transaction block: the next statement is
@@ -1398,6 +1417,7 @@ impl Client {
             server_at: None,
             role: None,
             last_commit: 0,
+            notices: Vec::new(),
             broken: false,
             lost: false,
             socket: None,
@@ -1527,10 +1547,29 @@ impl Client {
     }
 
     fn read(&mut self) -> Result<(u8, Vec<u8>), Error> {
-        read_frame(&mut self.conn).map_err(|e| match e.kind() {
-            io::ErrorKind::InvalidData => Error::Protocol(e.to_string()),
-            _ => Error::Io(e),
-        })
+        /// The most notices kept untaken.
+        const KEPT: usize = 10_000;
+        loop {
+            let (kind, body) = read_frame(&mut self.conn).map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => Error::Protocol(e.to_string()),
+                _ => Error::Io(e),
+            })?;
+            if kind != nucleus_wire::kind::NOTICE {
+                return Ok((kind, body));
+            }
+            let mut b = Input::new(&body);
+            let (level, says) = (b.str()?, b.server_error()?);
+            if self.notices.len() < KEPT {
+                self.notices.push(Notice { level, says });
+            }
+        }
+    }
+
+    /// What the server said beside its answers since this was last called
+    /// (`RAISE NOTICE` in a routine; `client_min_messages` says from which
+    /// level on), the oldest first.
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
     }
 
     fn set_status(&mut self, body: &[u8]) {
@@ -1615,6 +1654,7 @@ impl Client {
                     message: "the connection was lost inside a transaction block: its work is gone"
                         .into(),
                     hint: None,
+                    said: Default::default(),
                 }));
             }
         }

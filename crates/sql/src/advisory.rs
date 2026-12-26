@@ -283,7 +283,17 @@ thread_local! {
     static LENT: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
+/// `f` of the running statement's session's; `None` where there is none.
+pub fn current<R>(f: impl FnOnce(&Held) -> R) -> Option<R> {
+    LENT.with(|l| l.borrow().as_ref().map(f))
+}
+
 impl Held {
+    /// How many savepoints there are.
+    pub fn depth(&self) -> usize {
+        self.own().marks.len()
+    }
+
     fn own(&self) -> MutexGuard<'_, Own> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

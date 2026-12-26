@@ -51,6 +51,7 @@ fn mismatch(v: &Value, t: DataType) -> Error {
         code: "XX000",
         message: format!("a {t} column holds {v:?}, which its columnar layout cannot"),
         hint: None,
+        more: None,
     }
 }
 
@@ -318,6 +319,7 @@ pub fn rows(body: &[u8], types: &[DataType]) -> Result<Vec<Row>, Error> {
         code: "08P01",
         message: "malformed batch".into(),
         hint: None,
+        more: None,
     };
     let take = |at: &mut usize, n: usize| -> Result<std::ops::Range<usize>, Error> {
         let end = at

@@ -416,7 +416,7 @@ queue or a stream for what must not be missed.
 `PREPARE name AS … $1 …`, `EXECUTE name(value)`, `DEALLOCATE name`; from
 a program prefer the driver's own parameters.
 
-**Stored functions and procedures** (SQL bodies, PostgreSQL's syntax):
+**Stored functions and procedures** (in SQL or PL/pgSQL, PostgreSQL's syntax):
 
 ```sql
 CREATE FUNCTION net(gross numeric, rate numeric DEFAULT 0.27) RETURNS numeric
@@ -440,6 +440,27 @@ the owner's login: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC`, grant it
 to who needs it, give it `SET search_path = …` and an owner with few rights.
 **WARNING:** a function or procedure cannot write a foreign table (`0A000`).
 `REACH database` on one keeps it from reading other systems too (`2F004`).
+One that decides, repeats or handles errors is `LANGUAGE plpgsql`:
+
+```sql
+CREATE FUNCTION withdraw(account int, amount numeric) RETURNS numeric
+  LANGUAGE plpgsql AS $$
+DECLARE have numeric;
+BEGIN
+  SELECT balance INTO have FROM accounts WHERE id = account FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'no account %', account; END IF;
+  UPDATE accounts SET balance = have - amount WHERE id = account;
+  RETURN have - amount;
+END $$;
+DO $$ BEGIN RAISE NOTICE '%', (SELECT count(*) FROM accounts); END $$;
+```
+
+There a name that is both a variable and a column is an error (`42702`):
+name variables unlike columns.  `EXECUTE format('… %I …', name) USING value`
+for a text made as it runs — never join values into it.  A long job is a
+procedure that `COMMIT`s after each batch, called outside a block.  Catch
+the errors you expect (`EXCEPTION WHEN unique_violation THEN`), not
+`OTHERS`.  No temporary tables, no `WHERE CURRENT OF`.
 `nc_catalog.routines` lists them (`identity` is what `DROP`, `ALTER` and
 `GRANT` call one, `f(integer, text)`); `ALTER FUNCTION f(integer) DISABLE`
 switches one off, `ENABLE` on again.

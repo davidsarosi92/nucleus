@@ -486,6 +486,60 @@ fn raw_frames(version: u16, sql: &str) -> Vec<(u8, Vec<u8>)> {
     frames
 }
 
+/// What a routine says beside its result, and what an error concerns
+/// (protocol version 18; PLAN.md §M30 A8 F4).
+#[test]
+fn notices_and_what_an_error_concerns() {
+    let mut c = Client::connect(config(start(None))).unwrap();
+    c.query(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);
+         CREATE FUNCTION f(n INTEGER) RETURNS SETOF INTEGER LANGUAGE plpgsql AS $$
+         BEGIN
+           RAISE NOTICE 'n is %', n USING DETAIL = 'more', HINT = 'less';
+           RETURN QUERY SELECT * FROM generate_series(1, n);
+         END $$",
+        &[],
+        Format::Typed,
+    )
+    .unwrap()
+    .into_iter()
+    .for_each(|r| assert!(r.is_ok(), "{r:?}"));
+    assert!(c.take_notices().is_empty());
+    let r = c.execute("SELECT * FROM f(3)", &[]).unwrap();
+    assert_eq!(r.rows.len(), 3);
+    let said = c.take_notices();
+    let [n] = said.as_slice() else {
+        panic!("{said:?}")
+    };
+    assert_eq!(
+        (
+            n.level.as_str(),
+            n.says.code.as_str(),
+            n.says.message.as_str()
+        ),
+        ("NOTICE", "00000", "n is 3")
+    );
+    assert_eq!(n.says.said.detail.as_deref(), Some("more"));
+    assert_eq!(n.says.hint.as_deref(), Some("less"));
+    assert!(c.take_notices().is_empty());
+    c.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    let Err(Error::Server(e)) = c.execute(
+        "DO $$ BEGIN RAISE WARNING 'now'; INSERT INTO t VALUES (1); END $$",
+        &[],
+    ) else {
+        panic!("a duplicate went in")
+    };
+    assert_eq!(e.code, "23505");
+    assert_eq!(e.said.table.as_deref(), Some("t"));
+    assert_eq!(e.said.constraint.as_deref(), Some("t_pkey"));
+    let context = e.said.context.unwrap();
+    assert!(
+        context.ends_with("PL/pgSQL function inline_code_block line 1 at SQL statement"),
+        "{context}"
+    );
+    assert_eq!(c.take_notices()[0].level, "WARNING");
+}
+
 /// Errors carry a hint from protocol version 5 (PLAN.md §M14.10); an older
 /// client's `E` is as it was: SQLSTATE and message only.
 #[test]

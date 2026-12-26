@@ -120,6 +120,22 @@ release's notes list what changed in them (`scripts/compat.py release`).
   one runs, overloading, `GRANT EXECUTE ON FUNCTION | ALL FUNCTIONS IN
   SCHEMA`, `ALTER DEFAULT PRIVILEGES … ON FUNCTIONS`, `ALTER … DISABLE |
   ENABLE`, `DROP … CASCADE`.  They read other systems and write none.
+- PL/pgSQL (§M30 A8 F4): `LANGUAGE plpgsql` and `DO`, with variables,
+  `%TYPE` and `%ROWTYPE`, records, `IF`, `CASE`, every loop, cursors,
+  `EXECUTE`, `RETURN NEXT | QUERY`, `RAISE`, `ASSERT`, `EXCEPTION` blocks,
+  diagnostics, and `COMMIT` and `ROLLBACK` in a procedure.
+- Notices reach the client (`client_min_messages`), and errors say more:
+  a detail, where in a routine they came about, the table, column and
+  constraint they concern — to PostgreSQL's clients, to `ncsql`, and to
+  the Rust driver (`Client::take_notices`, `ServerError::said`): protocol
+  version 18.
+- `format()`, `quote_nullable()`; `quote_literal()` of any type.
+- `SELECT * FROM f()` of a function that returns a composite type gives
+  its fields as columns, and `(f()).field` reads one of a function that
+  returns a table's row.
+- Fixed: `SAVEPOINT` on a cluster, refused before (`58030`).
+- Fixed: `boolean || text` writes `true` and `false`, as PostgreSQL; it
+  wrote `t` and `f`.
 - `nc_catalog.routines`, `\df` in `nucleus sql`; for PostgreSQL's clients
   `pg_proc`, `pg_language`, `pg_get_functiondef()` and its family,
   `::regproc`, `::regprocedure`, `information_schema.routines` and

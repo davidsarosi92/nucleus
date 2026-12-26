@@ -371,6 +371,53 @@ fn a_prepared_statement_whose_result_changed_is_refused() {
 /// json as PostgreSQL drivers see it: type `jsonb` (oid 3802), a version
 /// byte and the text in binary format, the text in text format; a `json`
 /// parameter (oid 114, the text alone) read as json too.
+/// Notices and an error's fields, as PostgreSQL's drivers read them, by the
+/// simple protocol and the extended one (PLAN.md §M30 A8 F4).
+#[test]
+fn notices_and_an_errors_fields() {
+    use std::sync::{Arc, Mutex};
+    let addr = start(Config::default());
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let mut config = postgres::Config::new();
+    config
+        .host("127.0.0.1")
+        .port(addr.port())
+        .user("nucleus")
+        .password("nucleus");
+    let into = Arc::clone(&heard);
+    config.notice_callback(move |n| {
+        into.lock().unwrap().push(format!(
+            "{} {} {}",
+            n.severity(),
+            n.message(),
+            n.detail().unwrap_or("-")
+        ));
+    });
+    let mut c = config.connect(postgres::NoTls).unwrap();
+    c.batch_execute(
+        "CREATE TABLE t (id integer PRIMARY KEY); INSERT INTO t VALUES (1);
+         CREATE FUNCTION f(n integer) RETURNS integer LANGUAGE plpgsql AS
+         $$ BEGIN RAISE NOTICE 'n is %', n USING DETAIL = 'more'; RETURN n; END $$",
+    )
+    .unwrap();
+    c.batch_execute("SELECT f(1)").unwrap();
+    let row = c.query_one("SELECT f($1)", &[&2i32]).unwrap();
+    assert_eq!(row.get::<_, i32>(0), 2);
+    let e = c.batch_execute("INSERT INTO t VALUES (1)").unwrap_err();
+    let e = e.as_db_error().unwrap();
+    assert_eq!((e.schema(), e.table()), (Some("public"), Some("t")));
+    assert_eq!(e.constraint(), Some("t_pkey"));
+    let e = c
+        .execute("DO $$ BEGIN PERFORM 1 / 0; END $$", &[])
+        .unwrap_err();
+    let place = e.as_db_error().unwrap().where_().unwrap().to_string();
+    assert!(place.ends_with("line 1 at PERFORM"), "{place}");
+    assert_eq!(
+        *heard.lock().unwrap(),
+        ["NOTICE n is 1 more", "NOTICE n is 2 more"]
+    );
+}
+
 #[test]
 fn json_through_a_real_driver() {
     use postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};

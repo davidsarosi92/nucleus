@@ -294,6 +294,11 @@ impl Claims {
         }
     }
 
+    /// How many savepoints there are.
+    pub fn depth(&self) -> usize {
+        self.marks.len()
+    }
+
     /// A savepoint begins.
     pub fn savepoint(&mut self) {
         self.marks.push(self.log.len());

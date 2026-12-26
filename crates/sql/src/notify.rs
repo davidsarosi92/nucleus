@@ -338,7 +338,17 @@ thread_local! {
     static LENT: RefCell<Option<Channels>> = const { RefCell::new(None) };
 }
 
+/// `f` of the running statement's session's; `None` where there is none.
+pub fn current<R>(f: impl FnOnce(&Channels) -> R) -> Option<R> {
+    LENT.with(|l| l.borrow().as_ref().map(f))
+}
+
 impl Channels {
+    /// How many savepoints there are.
+    pub fn depth(&self) -> usize {
+        lock(&self.0).marks.len()
+    }
+
     /// A transaction of the session begins.
     pub fn transaction(&self) -> Transaction {
         Transaction(self.clone())

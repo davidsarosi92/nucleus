@@ -64,6 +64,22 @@ fn not_in_a_routine(t: &ForeignTable) -> Result<()> {
     .with_hint("Run the statement itself, outside the routine."))
 }
 
+/// `0A000` if `stmt`, of a routine's body, writes a foreign table.
+pub(crate) fn refused(txn: &dyn KvTxn, stmt: &Statement) -> Result<()> {
+    if let Statement::WithStatement { ctes, body, .. } = stmt {
+        for c in ctes {
+            if let crate::ast::StatementCte::Modifying { statement, .. } = c {
+                refused(txn, statement)?;
+            }
+        }
+        return refused(txn, body);
+    }
+    match target(txn, stmt)? {
+        Some(t) => not_in_a_routine(&t),
+        None => Ok(()),
+    }
+}
+
 fn refuse(asked: bool, what: &str) -> Result<()> {
     if asked {
         return Err(Error::feature(format!(

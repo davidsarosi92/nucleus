@@ -40,21 +40,25 @@ pub fn remote(e: nucleus_client::Error) -> Error {
             code: sqlstate(&s.code),
             message: format!("remote: {}", s.message),
             hint: s.hint,
+            more: None,
         },
         E::Io(e) => Error {
             code: "08006",
             message: format!("remote: {e}"),
             hint: None,
+            more: None,
         },
         E::Protocol(m) => Error {
             code: "08P01",
             message: format!("remote: protocol error: {m}"),
             hint: None,
+            more: None,
         },
         E::Value(m) => Error {
             code: "HV000",
             message: format!("remote: {m}"),
             hint: None,
+            more: None,
         },
     }
 }
@@ -90,6 +94,7 @@ mod tests {
             code: "22012".into(),
             message: "division by zero".into(),
             hint: Some("h".into()),
+            said: Default::default(),
         }));
         assert_eq!((e.code, e.hint.as_deref()), ("22012", Some("h")));
         assert!(e.message.contains("division by zero"));
@@ -97,6 +102,7 @@ mod tests {
             code: "ZZ999".into(),
             message: String::new(),
             hint: None,
+            said: Default::default(),
         }));
         assert_eq!(e.code, "HV000");
         let e = remote(nucleus_client::Error::Io(

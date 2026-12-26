@@ -291,6 +291,7 @@ pub fn command_tag(stmt: &Statement, out: &Output) -> String {
         Output::Rows { rows, .. } => match stmt {
             Statement::WithStatement { body, .. } => command_tag(body, out),
             Statement::Call { .. } => "CALL".into(),
+            Statement::Do { .. } => "DO".into(),
             Statement::Insert { .. } => format!("INSERT 0 {}", rows.len()),
             Statement::Update { .. } => format!("UPDATE {}", rows.len()),
             Statement::Delete { .. } => format!("DELETE {}", rows.len()),
@@ -457,6 +458,8 @@ pub struct Session {
     advisory: crate::advisory::Held,
     /// The channels it listens to, and what its transaction sends.
     channels: crate::notify::Channels,
+    /// What its last statement said beside its result.
+    notices: Vec<crate::notices::Notice>,
 }
 
 /// A text's statements, each with its own text.
@@ -692,6 +695,7 @@ impl Session {
             prepared: Default::default(),
             advisory: Default::default(),
             channels: Default::default(),
+            notices: Vec::new(),
         }
     }
 
@@ -1299,6 +1303,8 @@ impl Session {
             self.text = Some(text);
             return self.run_into(&stmt, &values, sink);
         }
+        // (Of one that said something and was not asked.)
+        drop(crate::notices::take());
         // What `nc_catalog.sessions` shows of it, if the session is there.
         let listed = self.listed.is_some();
         if listed {
@@ -1326,7 +1332,14 @@ impl Session {
             let now = crate::datetime::from_system(self.kv.wall_clock());
             self.requests.statement_ends(self.status(), now);
         }
+        self.notices = crate::notices::take();
         r
+    }
+
+    /// What the last statement said beside its result, or its error
+    /// (`RAISE NOTICE`): once.
+    pub fn take_notices(&mut self) -> Vec<crate::notices::Notice> {
+        std::mem::take(&mut self.notices)
     }
 
     /// What `EXECUTE` (or `EXPLAIN EXECUTE`) runs in its place: the
@@ -2210,6 +2223,21 @@ impl Session {
                         "a request id is at most 200 bytes, on one line",
                     ));
                 }
+                if name == crate::notices::CLIENT_MIN_MESSAGES {
+                    if value.eq_ignore_ascii_case("default") {
+                        self.settings.remove(name);
+                        return Ok(Output::Command("SET".into()));
+                    }
+                    if crate::notices::Level::least(value).is_none() {
+                        return Err(Error::invalid_parameter(format!(
+                            "invalid value for parameter \"{name}\": \"{value}\""
+                        ))
+                        .with_hint(
+                            "Available values: debug5, debug4, debug3, debug2, debug1, log, \
+                             notice, warning, error.",
+                        ));
+                    }
+                }
                 if name == "batch_size" {
                     crate::dbsettings::batch(value)?;
                 }
@@ -2663,6 +2691,8 @@ impl Session {
     ) -> Result<Output> {
         match self.run_alone(stmt, params, sink, read_only(stmt)) {
             Err(e) if crate::routines::wants_to_write(&e) => {
+                // (It says it all again.)
+                drop(crate::notices::take());
                 self.run_alone(stmt, params, sink, false)
             }
             r => r,
@@ -2753,6 +2783,7 @@ impl Session {
                 | Statement::WithStatement { .. }
                 | Statement::Truncate { .. }
                 | Statement::Call { .. }
+                | Statement::Do { .. }
                 | Statement::Copy { .. }
                 | Statement::CopyTo { .. }
                 | Statement::Remember(_)
@@ -3017,6 +3048,8 @@ impl Session {
         }
         let mut attempt = 0;
         loop {
+            // (Each try says it all again.)
+            drop(crate::notices::take());
             // DDL one at a time in this process (`audit::ddl_turn`), till
             // this try ends: two at once never both commit.
             // Among a cluster's servers too (`Kv::schema_turn`, gh #62).
@@ -3046,6 +3079,23 @@ impl Session {
             let mut claims = crate::claims::Claims::default();
             let _locks = self.advisory.transaction();
             let _sends = self.channels.transaction();
+            // What a procedure's `COMMIT` ends (`None`: this statement
+            // calls none).
+            let hosted = matches!(stmt, Statement::Call { .. } | Statement::Do { .. });
+            let before_commit = || -> std::rc::Rc<dyn Fn(&mut dyn KvTxn) -> Result<()>> {
+                let (who, stmt, text) = (who.clone(), stmt.clone(), text.map(str::to_string));
+                std::rc::Rc::new(move |txn| {
+                    let touched = crate::audit::end_statement();
+                    crate::audit::begin_statement();
+                    if !txn.wrote_nothing() && crate::audit::wanted(&*txn, &who, &touched)? {
+                        let done = Ok(Output::Command(String::new()));
+                        let record = Self::statement_record(&who, &stmt, text.as_deref(), &done);
+                        crate::audit::append(txn, record)?;
+                    }
+                    Ok(())
+                })
+            };
+            let mut ended = None;
             let r = settled
                 .and_then(|()| self.check_format(txn.as_mut()))
                 .and_then(|()| {
@@ -3054,13 +3104,24 @@ impl Session {
                             crate::claims::lend(&mut claims, || {
                                 crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
                                     crate::routines::reading(may && opts.read_only, || {
-                                        execute(txn, &self.registry, stmt, params, sink)
+                                        let mut run =
+                                            || execute(txn, &self.registry, stmt, params, sink);
+                                        if !hosted {
+                                            return run();
+                                        }
+                                        let r;
+                                        (r, ended) =
+                                            crate::renewal::host(opts, before_commit(), run);
+                                        r
                                     })
                                 })
                             })
                         })
                     })
                 });
+            if let Some(at) = ended {
+                self.last_commit = self.last_commit.max(at.into());
+            }
             if matches!(&r, Err(e) if crate::routines::wants_to_write(e)) {
                 crate::foreign::uninstall(before);
                 opts.read_only = false;
@@ -3146,7 +3207,9 @@ impl Session {
                 Err(e)
                     if e.code == "40001"
                         && attempt < if ddl { DDL_RETRIES } else { 10 }
-                        && !sink.started =>
+                        && !sink.started
+                        // (What it committed stays: not twice.)
+                        && ended.is_none() =>
                 {
                     attempt += 1;
                     // (Not held through the wait: others' DDL goes on.)
@@ -3937,6 +4000,9 @@ pub fn execute(
 ) -> Result<Output> {
     crate::audit::read_at(txn.read_ts());
     let _apart = crate::storage::apart();
+    if Session::is_ddl(stmt) {
+        crate::catalog_cache::changed();
+    }
     let out =
         crate::routines::statement(txn, |txn| execute_statement(txn, reg, stmt, params, sink));
     // The tables it wrote: their storages finish (a merge of recent
@@ -5799,6 +5865,7 @@ pub(crate) fn execute_statement(
             Output::Command("COMMENT".into())
         }
         Statement::Call { name, args } => crate::routines::call(txn, reg, name, args, params)?,
+        Statement::Do { language, body } => crate::routines::run_block(txn, reg, language, body)?,
         Statement::CreateDomain(d) => {
             crate::usertypes::create(txn, reg, d)?;
             Output::Command("CREATE DOMAIN".into())
