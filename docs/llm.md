@@ -43,7 +43,8 @@ what to use instead.  For people the full reference is DOCS.md §8.
 ## Dialect
 
 PostgreSQL-like.  Identifiers fold to lower case unless `"quoted"`; strings
-in `'single quotes'` (`''` for a quote, `E'\n'` for escapes; no `$$`).
+in `'single quotes'` (`''` for a quote, `E'\n'` for escapes) or, from
+0.5.0, `$$dollar quotes$$` / `$tag$ … $tag$`.
 Parameters `$1`, `$2` … .  Statements end with `;`.
 
 **Types:** `boolean`, `smallint`, `integer` (`int`), `bigint`, `real`,

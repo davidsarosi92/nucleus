@@ -424,8 +424,16 @@ fn subjects(txn: &dyn KvTxn, tables: &[Table], pepper: Option<&Key>) -> Result<S
     Ok(out)
 }
 
-/// The literals (`'…'`) a statement's text holds, unescaped.
+/// The literals (`'…'`, `$$…$$`) a statement's text holds, unescaped.
 fn literals(s: &str) -> Vec<String> {
+    if let Ok(toks) = crate::lexer::tokenize(s) {
+        let text = |(t, _)| match t {
+            crate::lexer::Token::Str(l) => Some(l),
+            _ => None,
+        };
+        return toks.into_iter().filter_map(text).collect();
+    }
+    // (Not all of it lexes, a text cut short: those that are whole.)
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -2439,6 +2447,8 @@ mod tests {
             ["it's tea", "ann"]
         );
         assert!(literals("SELECT 1").is_empty());
+        assert_eq!(literals("SELECT $x$it's$x$, E'a\\nb'"), ["it's", "a\nb"]);
+        assert_eq!(literals("SELECT 'whole', 'op"), ["whole"]);
     }
 
     #[test]

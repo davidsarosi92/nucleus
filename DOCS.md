@@ -4997,7 +4997,9 @@ subqueries, `[NOT] LIKE / ILIKE … [ESCAPE c]` (`ESCAPE ''`: none; also
 `like_escape(pattern, c)`), `~ ~* !~ !~*` (regular expressions,
 linear-time), `CASE`, `CAST` / `::`, typed literals (`INTERVAL '90' DAY`,
 `INTERVAL '5' DAY TO HOUR`: a bare number counts the last field, the
-value cut below it, as in PostgreSQL), `E'…'` strings,
+value cut below it, as in PostgreSQL), `E'…'` strings, dollar-quoted
+ones (`$$it's$$`, `$tag$ … $tag$`: nothing inside is read, not a quote,
+a `;` or a `$1`),
 `COLLATE` (accepted, ignored: text compares bytewise), `OPERATOR(op)`,
 `$n`, an array's `@>`, `<@` and `&&` (PostgreSQL's: two arrays of one
 type, else `42883`; every element of the right found in the left, or
@@ -5111,6 +5113,11 @@ of a held row counts.  How it is done: `locking`, `claims`, the plan's
 > refused where a row returned is not a table's row (`DISTINCT`, `GROUP
 > BY`, aggregates, `UNION`, the nullable side of an outer join), as in
 > PostgreSQL; both were accepted.
+
+> **New in 0.5.0.** Dollar-quoted strings, `$$ … $$` and `$tag$ … $tag$`,
+> as PostgreSQL's.  A script given to `nucleus sql` ends its statements
+> at their own `;`: one inside a string or a comment ends none, also at a
+> line's end.
 
 Not yet: `COPY … TO` or `FROM` a server-side file, `TIMETZ`,
 multi-dimensional arrays, user functions,

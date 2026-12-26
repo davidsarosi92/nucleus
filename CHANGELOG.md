@@ -74,6 +74,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
   for the real one.
 - A column of `RETURNING` without an alias is named as a `SELECT`'s is
   (`upper`, not `?column?`).
+- Dollar-quoted strings (§M30 A9): `$$ … $$` and `$tag$ … $tag$`,
+  wherever a string is taken.  `nucleus sql` ends a statement at its own
+  `;` alone: one at a line's end inside a string or a comment ended it.
 
 ## 0.4.9 — 2026-12-24 (preview)
 

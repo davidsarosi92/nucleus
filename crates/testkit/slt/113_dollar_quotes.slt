@@ -1,0 +1,65 @@
+# Dollar-quoted strings (PLAN.md §M30 A9): $$ … $$, $tag$ … $tag$.
+# Compared with PostgreSQL 18 (scripts/slt-pg.py).
+
+query TT
+SELECT $$it's; -- no comment$$, $a$ $$ /* $A$ $b$$a$
+----
+it's; -- no comment  $$ /* $A$ $b$
+
+query IT
+SELECT length($$$$), replace($x$a
+b$x$, E'\n', '|')
+----
+0 a|b
+
+query T
+SELECT $$a$$ || '-' || $_t1$b\n$_t1$
+----
+a-b\n
+
+query B
+SELECT $q$[0-9]+$q$ = '[0-9]+'
+----
+true
+
+statement ok
+CREATE TABLE dq (id int PRIMARY KEY, s text DEFAULT $$it's$$ CHECK (s <> $n$n'one$n$))
+
+statement ok
+INSERT INTO dq (id) VALUES (1)
+
+statement ok
+INSERT INTO dq VALUES (2, $$"quoted"$$), (3, $$;$$)
+
+statement error 23514
+INSERT INTO dq VALUES (4, 'n''one')
+
+query IT
+SELECT id, s FROM dq ORDER BY id
+----
+1 it's
+2 "quoted"
+3 ;
+
+query I
+SELECT id FROM dq WHERE s = $$;$$
+----
+3
+
+# A name may hold a $: a$$b is one, so no string begins there.
+query I
+SELECT 1 AS a$b
+----
+1
+
+statement error 42601
+SELECT $$open
+
+statement error 42601
+SELECT $t$open$$
+
+statement error 42601
+SELECT $T$tags are told apart by case$t$
+
+statement ok
+DROP TABLE dq

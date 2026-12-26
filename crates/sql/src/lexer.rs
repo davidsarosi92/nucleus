@@ -81,6 +81,37 @@ fn escape_string(sql: &str, mut i: usize) -> Result<(String, usize)> {
     }
 }
 
+/// The end of the delimiter (`$$`, `$tag$`) that begins at `i`, a `$`, if
+/// one does: a tag is a name without a `$`.
+fn dollar_delimiter(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i + 1;
+    while let Some(&c) = b.get(j) {
+        match c {
+            b'$' => return Some(j + 1),
+            b'0'..=b'9' if j > i + 1 => {}
+            c if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 => {}
+            _ => return None,
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Whether what `text` holds so far ends its last statement: a `;` is its
+/// last token — not one inside a string, a quoted name, a `$$ … $$` or a
+/// comment (a script's reader asks, line by line).  Text no statement
+/// could begin with is complete at a `;` that ends it: running it says
+/// what is wrong.
+pub fn ends_statement(text: &str) -> bool {
+    match tokenize(text) {
+        Ok(toks) => match toks.last() {
+            Some((t, _)) => *t == Token::Op(";"),
+            None => false,
+        },
+        Err(e) => !e.message.starts_with("unterminated") && text.trim_end().ends_with(';'),
+    }
+}
+
 /// Splits `sql` into tokens, each with its byte offset.
 pub fn tokenize(sql: &str) -> Result<Vec<(Token, usize)>> {
     Ok(tokenize_spans(sql)?
@@ -194,6 +225,19 @@ pub fn tokenize_spans(sql: &str) -> Result<Vec<(Token, std::ops::Range<usize>)>>
                 .parse()
                 .map_err(|_| Error::syntax("bad parameter number"))?;
             out.push((Token::Param(n), start));
+        } else if c == b'$'
+            && let Some(body) = dollar_delimiter(b, i)
+        {
+            // `$$ … $$`, `$tag$ … $tag$`: the text between, as it is.
+            let start = i;
+            let end = sql[body..].find(&sql[i..body]).ok_or_else(|| {
+                Error::syntax(format!(
+                    "unterminated dollar-quoted string at or near \"{}\"",
+                    &sql[i..body]
+                ))
+            })?;
+            out.push((Token::Str(sql[body..body + end].to_string()), start));
+            i = body + end + (body - start);
         } else if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
             let start = i;
             while i < b.len()
@@ -286,6 +330,31 @@ mod tests {
             ]
         );
         assert!(tokenize("'open").is_err());
+        // Dollar-quoted strings: nothing inside is read; a tag's text may
+        // hold another's; `$1` is a parameter, `a$$` a name.
+        let s = |t: &str| Token::Str(t.into());
+        assert_eq!(toks("$$it's; -- $1 /*$$"), [s("it's; -- $1 /*")]);
+        assert_eq!(toks("$$$$"), [s("")]);
+        assert_eq!(toks("$f$ $$a$$ $F$ $g $f$"), [s(" $$a$$ $F$ $g ")]);
+        assert_eq!(toks("$é_1$x\ny$é_1$"), [s("x\ny")]);
+        assert_eq!(toks("$1$$a$$"), [Token::Param(1), s("a")]);
+        assert_eq!(toks("a$$"), [Token::Word("a$$".into())]);
+        assert!(tokenize("$$open$").is_err());
+        assert!(tokenize("$f$open$$").is_err());
+        assert!(tokenize("$ 1").is_err());
+        assert!(ends_statement("SELECT 1; -- done;"));
+        assert!(ends_statement("SELECT $$;$$;"));
+        assert!(ends_statement("SELECT \\;"));
+        for open in [
+            "SELECT 1 -- ;",
+            "SELECT $$a;",
+            "SELECT 'a;",
+            "SELECT /* a;",
+            "SELECT \"a;",
+            "",
+        ] {
+            assert!(!ends_statement(open), "{open}");
+        }
         assert!(tokenize("a \\ b").is_err());
         // A graph pattern's quantifier.
         assert_eq!(tokenize("{1,3}").unwrap()[0].0, Token::Op("{"));

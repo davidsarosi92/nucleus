@@ -1128,7 +1128,8 @@ impl Shell {
                 }
                 continue;
             }
-            if buf.trim_end().ends_with(';') {
+            // (Not a `;` inside a string, a `$$ … $$` or a comment.)
+            if line.contains(';') && nucleus_sql::lexer::ends_statement(&buf) {
                 ok &= self.run_sql(&buf, out)?;
                 buf.clear();
             }

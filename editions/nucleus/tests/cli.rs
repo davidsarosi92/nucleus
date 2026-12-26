@@ -389,6 +389,26 @@ fn init_makes_a_password() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A script's statements end at a `;` of their own: not one inside a
+/// `$$ … $$`, a string over several lines or a comment (§M30 A9).
+#[test]
+fn a_scripts_statements_end_at_their_own_semicolons() {
+    let (ok, out) = nucleus(
+        &["sql", ":memory:"],
+        "CREATE TABLE t (id int PRIMARY KEY, s text); -- made;\n\
+         INSERT INTO t VALUES (1, $body$\nBEGIN;\n  it's;\nEND;\n$body$);\n\
+         INSERT INTO t VALUES (2, 'one;\ntwo');\n\
+         /* not;\n this; */ SELECT count(*) AS n, min(length(s)) AS a, max(length(s)) AS b FROM t;\n",
+    );
+    assert!(ok, "{out}");
+    let row: Vec<&str> = out.lines().filter(|l| l.contains('|')).collect();
+    assert_eq!(
+        row.last().map(|l| l.replace(' ', "")),
+        Some("2|8|21".into()),
+        "{out}"
+    );
+}
+
 /// `nucleus migrate` (PLAN.md §M14.16 M2): files applied in order, each
 /// with its record in one transaction; reverted; checked.
 #[test]
