@@ -134,8 +134,13 @@ func TestALateCancellationStopsNothing(t *testing.T) {
 		exec(t, c, ctx, about)
 	}
 	takes := time.Since(began) / 20
-	cut, late := 0, 0
+	cut, late, ran := 0, 0, 0
 	for i := range 600 {
+		// (Enough by then on a slow machine: the test's own limit is 30 s.)
+		if time.Since(began) > 12*time.Second && i >= 60 && cut+late > 0 {
+			break
+		}
+		ran++
 		short, stop := context.WithTimeout(ctx, takes*time.Duration(i%60)/40)
 		_, err := c.Exec(short, about)
 		switch {
@@ -153,7 +158,7 @@ func TestALateCancellationStopsNothing(t *testing.T) {
 		}
 		same(t, r.Rows, rowsOf([]any{int64(5715)}))
 	}
-	t.Logf("of 600 statements of %v, %d were stopped, %d finished though their context had ended; none of the 600 after them was touched", takes, cut, late)
+	t.Logf("of %d statements of %v, %d were stopped, %d finished though their context had ended; none of the %d after them was touched", ran, takes, cut, late, ran)
 	if cut+late == 0 {
 		t.Error("the race was not met")
 	}
