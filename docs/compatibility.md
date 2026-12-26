@@ -134,6 +134,8 @@ a server they agree on the lower of theirs.
 | C++ | 0.1.2 | 17 | protocol 17 | — |
 | Swift | 0.1.3 | 17 | protocol 17 | this release's (store 1–4) |
 | Dart / Flutter | 0.1.3 | 17 | protocol 17 | — |
+| .NET | 0.1.0 | 17 | protocol 17 | — |
+| Go | 0.1.0 | 17 | protocol 17 | — |
 
 ## How the versions move
 
