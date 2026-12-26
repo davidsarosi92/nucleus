@@ -266,6 +266,9 @@ func TestSQLDeadConnections(t *testing.T) {
 			var got int
 			check(t, db.QueryRowContext(ctx, "SELECT 1").Scan(&got))
 		}
+		if older() {
+			continue
+		}
 		// Ended by the server, not by this side.
 		c, err := db.Conn(ctx)
 		check(t, err)

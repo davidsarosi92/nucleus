@@ -273,5 +273,7 @@ func TestCopyAndLoad(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Error(err)
 	}
-	same(t, one(t, c, ctx, "SELECT 1"), "1")
+	if !older() {
+		same(t, one(t, c, ctx, "SELECT 1"), "1")
+	}
 }

@@ -16,7 +16,7 @@ internal static partial class Tests
     private static string Need(string name) => Env(name) ?? throw new SkipException($"no {name}");
     private static void NeedCancel()
     {
-        if (Env("NUCLEUS_NO_CANCEL") is not null) throw new SkipException("a server from before protocol 17");
+        if (Older) throw new SkipException("a server from before protocol 17");
     }
 
     private static NucleusConnectionStringBuilder Settings(Action<NucleusConnectionStringBuilder>? with = null)
@@ -30,6 +30,9 @@ internal static partial class Tests
         with?.Invoke(b);
         return b;
     }
+
+    /// <summary>A server from before 0.4.8: it cancels nothing, and has no <c>SHOW timezone</c>.</summary>
+    private static bool Older => Env("NUCLEUS_NO_CANCEL") is not null;
 
     private static NucleusConnection Connect(Action<NucleusConnectionStringBuilder>? with = null)
     {

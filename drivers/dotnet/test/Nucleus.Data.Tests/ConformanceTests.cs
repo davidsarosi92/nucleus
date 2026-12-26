@@ -450,7 +450,8 @@ internal static partial class Tests
             });
             Equal(4, s.Rows.Count);
         }
-        Fails("42704", () => Run(c, $"CHANGES {name}"));
+        // (An older server cancels nothing: the connection went instead.)
+        if (!Older) Fails("42704", () => Run(c, $"CHANGES {name}"));
     }
 
     [Test]

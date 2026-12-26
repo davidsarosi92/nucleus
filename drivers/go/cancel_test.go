@@ -13,8 +13,12 @@ import (
 
 const longQuery = "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b WHERE a.a + b.b = -1"
 
+// older says that the server is from before 0.4.8: it cancels nothing, so a
+// request given up takes its connection along; no session is ended either.
+func older() bool { return os.Getenv("NUCLEUS_NO_CANCEL") != "" }
+
 func canCancel(t *testing.T) {
-	if os.Getenv("NUCLEUS_NO_CANCEL") != "" {
+	if older() {
 		t.Skip("a server from before protocol 17")
 	}
 }

@@ -518,7 +518,7 @@ internal static partial class Tests
         {
             Equal(id, c.SessionId);
             True(!c.InTransaction);
-            True((string?)Scalar(c, "SHOW timezone") != "Asia/Tokyo");
+            if (!Older) True((string?)Scalar(c, "SHOW timezone") != "Asia/Tokyo");
             Equal(0L, Scalar(c, $"SELECT count(*) FROM {t}"));
             Fails("42704", () => Run(c, "CHANGES nc_live_net_1"));
             // Broken: not lent again.
