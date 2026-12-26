@@ -779,6 +779,10 @@ impl KvTxn for ClusterTxn {
         self.ts
     }
 
+    fn sync(&self) -> Option<&(dyn KvTxn + Sync)> {
+        Some(self)
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let k = prefixed(key);
         self.with(key, async |t| t.get(&k).await)

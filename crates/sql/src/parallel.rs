@@ -30,6 +30,10 @@ impl KvTxn for SharedTxn<'_> {
         self.0.read_ts()
     }
 
+    fn sync(&self) -> Option<&(dyn KvTxn + Sync)> {
+        Some(self)
+    }
+
     fn get(&self, key: &[u8]) -> nucleus_kv::Result<Option<Vec<u8>>> {
         self.0.get(key)
     }

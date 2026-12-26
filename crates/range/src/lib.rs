@@ -964,6 +964,10 @@ impl KvTxn for RangedTxn {
         }))
     }
 
+    fn sync(&self) -> Option<&(dyn KvTxn + Sync)> {
+        self.inner.sync()
+    }
+
     fn shared(&self) -> Option<&dyn KvRead> {
         // Parallel scans' workers read the store's snapshot directly:
         // cutting their work by range is §M22's.

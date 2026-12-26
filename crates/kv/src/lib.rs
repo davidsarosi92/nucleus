@@ -29,6 +29,7 @@ use nucleus_platform::Platform;
 use nucleus_platform::real::RealPlatform;
 use nucleus_storage::StoreOptions;
 
+mod over;
 mod sealed_scratch;
 
 pub use nucleus_platform::SyncPolicy;
@@ -48,6 +49,7 @@ pub use nucleus_txn::mvcc::unescape_onto;
 pub use nucleus_txn::{
     Chunk, Fill, Isolation, Timestamp, WRITTEN_KEYS, WriteWatch, WrittenKeys, stream_key,
 };
+pub use over::{Changes, Over};
 
 /// Errors of the KV contract.
 #[derive(Debug)]
@@ -1150,6 +1152,13 @@ pub trait KvTxn: Send {
     /// borrowed (parallel scans, §M14.20); `None` (the default) when it
     /// cannot share them.
     fn shared(&self) -> Option<&dyn KvRead> {
+        None
+    }
+
+    /// The transaction itself, for [`Over`] to hold writes over while it
+    /// is read (a routine called by a statement that runs, PLAN.md §M30
+    /// A8); `None` (the default): it cannot be lent so.
+    fn sync(&self) -> Option<&(dyn KvTxn + Sync)> {
         None
     }
 
@@ -2292,6 +2301,10 @@ impl KvTxn for LocalTxn {
 
     fn wrote_nothing(&self) -> bool {
         self.0.wrote_nothing()
+    }
+
+    fn sync(&self) -> Option<&(dyn KvTxn + Sync)> {
+        Some(self)
     }
 
     fn validate_range(&self, start: &[u8], end: &[u8]) -> Result<()> {

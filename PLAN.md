@@ -23092,6 +23092,14 @@ has the feature), DOCS, changelog.
 - **A8 — stored functions, procedures and triggers**, whole (the owner,
   2026-12-26), PostgreSQL's as its documentation describes them.  In
   steps:
+  - *F0 — where a routine writes* ✅ 2026-12-26 (`nucleus_kv::Over`).  A
+    statement's scans borrow its transaction, so a routine it calls
+    cannot write to it.  It writes over it: a map of changes the routine
+    and the next ones see, the statement does not (what PostgreSQL's
+    command counter gives), applied once the statement has read all.
+    Savepoints by an undo log, for `EXCEPTION` blocks.  `CALL` and
+    triggers have the transaction to themselves and write to it.  Held
+    against a map with random writes, savepoints and reads of every kind.
   - *F1 — SQL routines:* `CREATE [OR REPLACE] FUNCTION | PROCEDURE …
     LANGUAGE sql`, `CALL`, `IN` / `OUT` / `INOUT` / `VARIADIC` arguments
     and defaults, `RETURNS TABLE | SETOF`, `IMMUTABLE | STABLE |
