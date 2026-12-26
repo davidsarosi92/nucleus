@@ -260,6 +260,7 @@ fn subject(col: &SourceColumn, remote: Option<DataType>) -> String {
         // An enum by its label (the remote column an enum of the same
         // labels, or text).
         DataType::Enum(_) => format!("CAST({name} AS text)"),
+        t if t.in_catalog() => format!("CAST({name} AS text[])"),
         t if remote.is_some_and(|r| same(r, t)) => name,
         // char(n) without its trailing blanks, as it compares here.
         DataType::Char => format!("rtrim(CAST({name} AS text), ' ')"),
@@ -283,7 +284,7 @@ fn sendable(cols: &[SourceColumn], c: &Conjunct) -> bool {
     match (col.ty, c) {
         (_, Conjunct::IsNull { .. }) => true,
         (DataType::Record, _) => false,
-        (DataType::Enum(_), Conjunct::Compare { op, value, .. }) => {
+        (t, Conjunct::Compare { op, value, .. }) if t.in_catalog() => {
             matches!(
                 op,
                 nucleus_sql::ext::foreign::Op::Eq | nucleus_sql::ext::foreign::Op::Ne
@@ -308,7 +309,7 @@ fn orderable(cols: &[SourceColumn], o: &Order) -> bool {
     let Some(col) = cols.get(o.column()) else {
         return false;
     };
-    if matches!(col.ty, DataType::Enum(_) | DataType::Record) {
+    if col.ty.in_catalog() || col.ty == DataType::Record {
         return false;
     }
     match &o.key {
@@ -672,7 +673,7 @@ impl Connector for Nucleus {
             .filter(|c| !matches!(c, Conjunct::IsNull { .. }))
             .map(Conjunct::column)
             .chain(req.order.iter().map(Order::column))
-            .filter(|&i| !matches!(cols[i].ty, DataType::Enum(_)))
+            .filter(|&i| !cols[i].ty.in_catalog())
             .collect();
         tested.sort_unstable();
         tested.dedup();

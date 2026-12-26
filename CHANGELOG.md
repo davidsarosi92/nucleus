@@ -91,6 +91,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   in columns and expressions, over every protocol.  A release before 0.5.0
   refuses a table that has one (its other tables it reads and writes, but
   cannot list or drop any).
+- Arrays of enums (§M30 A6): `mood[]`, in columns, keys and expressions.
+  A release before 0.5.0 refuses a table that has one.
+- Fixed: `ALTER COLUMN … TYPE text[]` of an array column asked for `USING`
+  where its elements cast by themselves; `tags || '{a,b}'` took the text
+  for one element where the array is not of text.
 - Fixed (security): `RETURNING` gave columns to a role that may write a
   table and not read it.  It asks for `SELECT` on what it returns, as
   PostgreSQL's does (`42501`).

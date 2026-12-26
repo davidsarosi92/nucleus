@@ -2070,15 +2070,18 @@ fn examples(ty: DataType) -> Vec<Value> {
 
 /// Every enum's [`Type`]: native values (a sort key and a label), ordered
 /// by declaration.  Its labels are the database's (the catalog's), so it
-/// parses none itself.
-struct EnumType;
+/// parses none itself.  An array of one's too.
+struct EnumType {
+    name: &'static str,
+    category: &'static str,
+}
 
 impl Type for EnumType {
     fn name(&self) -> &str {
-        "enum"
+        self.name
     }
     fn category(&self) -> &str {
-        "enum"
+        self.category
     }
     fn input(&self, text: &str) -> Result<Value> {
         Err(Error::internal(format!(
@@ -2198,7 +2201,16 @@ pub fn type_of(ty: DataType) -> &'static dyn Type {
         return t.imp();
     }
     if let DataType::Enum(_) = ty {
-        return &EnumType;
+        return &EnumType {
+            name: "enum",
+            category: "enum",
+        };
+    }
+    if ty.in_catalog() {
+        return &EnumType {
+            name: "enum[]",
+            category: "array",
+        };
     }
     if let DataType::Record = ty {
         return &RecordType;

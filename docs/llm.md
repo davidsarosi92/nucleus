@@ -53,7 +53,8 @@ Parameters `$1`, `$2` … .  Statements end with `;`.
 `timestamptz`, `interval`, `uuid`, `inet`, `cidr`, `json` (`jsonb` too:
 one binary type, keys sorted as `jsonb` sorts them, `1.50` read back as
 `1.5`), `vector(n)`, arrays
-`type[]` (one dimension), enums (`CREATE TYPE mood AS ENUM ('sad', 'ok')`).
+`type[]` (one dimension), enums (`CREATE TYPE mood AS ENUM ('sad', 'ok')`; arrays of one
+from 0.5.0: `mood[]`).
 An integer literal is `integer` if it fits, `1.5` is `numeric`.  Sessions
 are in UTC.
 

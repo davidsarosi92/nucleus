@@ -4333,7 +4333,7 @@ and batch paid).
 | interval | `INTERVAL` | months, days, µs (kept apart) |
 | inet | `INET` | an IPv4 or IPv6 address, optionally with a mask length |
 | cidr | `CIDR` | an IPv4 or IPv6 network (host bits zero) |
-| arrays | `type[]` | one dimension, elements of the type or NULL; of registered types too (`json[]`, `uuid[]`, §8.12) |
+| arrays | `type[]` | one dimension, elements of the type or NULL; of registered types (`json[]`, `uuid[]`, §8.12) and enums (`mood[]`) too |
 | uuid | `UUID` | 16 bytes, a registered type (§8.12) |
 | vector | `VECTOR`, `VECTOR(n)` | 1–16000 `float4` components, a registered type (§8.12) |
 | sparsevec | `SPARSEVEC`, `SPARSEVEC(n)` | up to 10⁹ dimensions, 16000 of them non-zero, a registered type (§8.12) |
@@ -4352,7 +4352,7 @@ array's around the elements' own, quoted where it must be:
 `{1,"{\"a\":2}"}`.  They compare, group, sort and are
 indexed where their element type has an order (`json`, `uuid`; not
 otherwise: `42883`).  No modifier in them (`vector(3)[]` is `0A000`: write
-`vector[]`), and no arrays of enums yet.  `json_agg` makes one JSON value,
+`vector[]`).  `json_agg` makes one JSON value,
 `array_agg` of `json` an array of them.  A table with such a column is
 refused by a release before 0.5.0 (`XX000 unknown column type tag`), and
 there `DROP TABLE` and `nc_catalog.tables` fail for the whole database
@@ -4536,9 +4536,18 @@ the table's bytes).  Reading a row gives each value its label
 enum where a transaction is at hand — binding, a cast as it runs,
 assignment to a column — and a parameter for one arrives as its label.
 Values of different enums do not compare (`42883`); an unknown label is
-`22P02`.  Arrays of enums: not yet.  `nc_catalog.enums` lists the labels
+`22P02`.  `nc_catalog.enums` lists the labels
 with their keys.  `crates/testkit/slt/29_enum.slt` came from PostgreSQL
 18.
+
+> **New in 0.5.0.** Arrays of enums: `mood[]`.
+
+An array of an enum is an array as any is (`'{ok,sad}'::mood[]`, `'ok' =
+ANY (feels)`, `array_agg`, `unnest`), ordered and indexed by its elements'
+declaration; a label renamed or added is seen in the arrays that hold it.
+The protocol tells such a column as an array of text, its values their
+labels.  A release before 0.5.0 refuses a table that has one, as it does
+one of `json[]`.
 
 **`time`**: input as `HH:MM[:SS[.f]]`, `HHMM`, `HHMMSS`, with `AM` /
 `PM`, or `allballs` (a zone after it is ignored, as PostgreSQL's `time`

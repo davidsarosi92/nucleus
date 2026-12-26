@@ -29,27 +29,54 @@ use crate::types::{DataType, Value};
 /// An enum, by name — the same name in any database is the same
 /// `EnumRef`, its labels that database's.
 #[derive(Clone, Copy)]
-pub struct EnumRef(&'static str);
+pub struct EnumRef(&'static Names);
+
+/// An enum's name and its array type's.
+struct Names {
+    name: String,
+    array: String,
+}
+
+/// The enums named in this process, each with itself as an array type
+/// holds its element's.
+fn interned(name: &str) -> (EnumRef, &'static DataType) {
+    type Known = HashMap<String, (EnumRef, &'static DataType)>;
+    static NAMES: OnceLock<Mutex<Known>> = OnceLock::new();
+    let mut names = NAMES
+        .get_or_init(Default::default)
+        .lock()
+        .expect("enum names");
+    if let Some(n) = names.get(name) {
+        return *n;
+    }
+    let e = EnumRef(Box::leak(Box::new(Names {
+        name: name.to_string(),
+        array: format!("{name}[]"),
+    })));
+    let n = (e, &*Box::leak(Box::new(DataType::Enum(e))));
+    names.insert(name.to_string(), n);
+    n
+}
 
 impl EnumRef {
     /// The `EnumRef` called `name` (interned).
     pub fn named(name: &str) -> EnumRef {
-        static NAMES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
-        let mut names = NAMES
-            .get_or_init(Default::default)
-            .lock()
-            .expect("enum names");
-        if let Some(n) = names.get(name) {
-            return EnumRef(n);
-        }
-        let n: &'static str = Box::leak(name.to_string().into_boxed_str());
-        names.insert(name.to_string(), n);
-        EnumRef(n)
+        interned(name).0
     }
 
     /// Its name.
     pub fn name(self) -> &'static str {
-        self.0
+        &self.0.name
+    }
+
+    /// Its array type's name (`mood[]`).
+    pub(crate) fn array_name(self) -> &'static str {
+        &self.0.array
+    }
+
+    /// The type as an array type holds its element's.
+    pub(crate) fn as_element(self) -> &'static DataType {
+        interned(self.name()).1
     }
 }
 
@@ -63,13 +90,13 @@ impl Eq for EnumRef {}
 
 impl std::hash::Hash for EnumRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
+        self.name().hash(state);
     }
 }
 
 impl fmt::Debug for EnumRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.name())
     }
 }
 
@@ -358,7 +385,8 @@ pub fn drop(txn: &mut dyn KvTxn, name: &str, if_exists: bool) -> Result<()> {
     }
     let e = EnumRef::named(name);
     for t in crate::catalog::tables(&*txn)? {
-        if let Some(c) = t.columns.iter().find(|c| c.ty == DataType::Enum(e)) {
+        let uses = |ty: DataType| ty.element().unwrap_or(ty) == DataType::Enum(e);
+        if let Some(c) = t.columns.iter().find(|c| uses(c.ty)) {
             return Err(Error::dependent_objects(format!(
                 "cannot drop type {name} because column {}.{} uses it",
                 t.name, c.name
@@ -369,12 +397,22 @@ pub fn drop(txn: &mut dyn KvTxn, name: &str, if_exists: bool) -> Result<()> {
     Ok(())
 }
 
-/// `v` converted to `ty`, which may be an enum: text becomes its label's
-/// value through the catalog; anything else is [`Value::cast`].
+/// `v` converted to `ty`, which may be an enum or an array of one: text
+/// becomes its label's value through the catalog; anything else is
+/// [`Value::cast`].
 pub fn cast(txn: &dyn KvTxn, v: Value, ty: DataType) -> Result<Value> {
     match (v, ty) {
         (Value::Text(s), DataType::Enum(e)) => from_text(txn, e, &s),
         (Value::Char(s), DataType::Enum(e)) => from_text(txn, e, crate::types::unpadded(&s)),
+        (Value::Text(s), DataType::Array(e)) if e.in_catalog() => {
+            cast(txn, Value::Array(crate::types::parse_array(&s)?), ty)
+        }
+        (Value::Array(items), DataType::Array(e)) if e.in_catalog() => Ok(Value::Array(
+            items
+                .into_iter()
+                .map(|v| cast(txn, v, *e))
+                .collect::<Result<_>>()?,
+        )),
         (v, ty) => v.cast(ty),
     }
 }
@@ -389,8 +427,17 @@ pub fn from_text(txn: &dyn KvTxn, e: EnumRef, label: &str) -> Result<Value> {
 pub struct Labels(HashMap<&'static str, Option<EnumDef>>);
 
 impl Labels {
-    /// Gives `v`, read from a column of type `ty`, its type and label.
+    /// Gives `v`, read from a column of type `ty`, its type and label —
+    /// an array, its elements'.
     pub fn fill(&mut self, txn: &dyn KvTxn, ty: DataType, v: &mut Value) -> Result<()> {
+        if let (DataType::Array(e), Value::Array(items)) = (ty, &mut *v) {
+            if e.in_catalog() {
+                for x in items {
+                    self.fill(txn, *e, x)?;
+                }
+            }
+            return Ok(());
+        }
         let (DataType::Enum(e), Value::Enum(ev)) = (ty, &mut *v) else {
             return Ok(());
         };

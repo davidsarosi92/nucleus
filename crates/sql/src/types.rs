@@ -63,8 +63,7 @@ pub enum DataType {
 }
 
 impl DataType {
-    /// The array type of a scalar type (`None` for an array, and for an
-    /// enum: not yet).
+    /// The array type of a scalar type (`None` for an array).
     pub fn array_of(self) -> Option<DataType> {
         Some(DataType::Array(match self {
             DataType::Bool => &DataType::Bool,
@@ -86,8 +85,20 @@ impl DataType {
             DataType::Cidr => &DataType::Cidr,
             DataType::Record => &DataType::Record,
             DataType::Ext(t) => t.as_element(),
-            DataType::Array(_) | DataType::Enum(_) => return None,
+            DataType::Enum(e) => e.as_element(),
+            DataType::Array(_) => return None,
         }))
+    }
+
+    /// Whether its values' text is the catalog's (an enum's labels, also
+    /// an array's): read from a row they want [`crate::enums::Labels`],
+    /// converted from text [`crate::enums::cast`].
+    pub fn in_catalog(self) -> bool {
+        match self {
+            DataType::Enum(_) => true,
+            DataType::Array(e) => e.in_catalog(),
+            _ => false,
+        }
     }
 
     /// The element type of an array type.
@@ -138,7 +149,8 @@ impl DataType {
                 DataType::Cidr => "cidr[]",
                 DataType::Record => "record[]",
                 DataType::Ext(t) => t.array_name(),
-                DataType::Array(_) | DataType::Enum(_) => "array",
+                DataType::Enum(e) => e.array_name(),
+                DataType::Array(_) => "array",
             },
             DataType::Ext(t) => t.name(),
             DataType::Enum(e) => e.name(),

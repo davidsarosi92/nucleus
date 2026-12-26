@@ -961,7 +961,9 @@ pub fn type_oid(t: DataType) -> i64 {
                 let e = type_oid(*e);
                 (TYPES.iter().find(|t| t.0 == e && t.5 != 0)).map_or(1009, |t| t.5)
             }
-            DataType::Array(_) | DataType::Enum(_) => 0,
+            // (An enum's values are shown as text.)
+            DataType::Enum(_) => 1009,
+            DataType::Array(_) => 0,
         },
     }
 }

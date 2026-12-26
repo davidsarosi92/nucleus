@@ -1108,7 +1108,7 @@ fn stored_value(txn: &dyn KvTxn, t: &Table, seg: &Segment, col: usize, i: usize)
 fn column_of(txn: &dyn KvTxn, t: &Table, seg: &Segment, col: usize) -> Result<Arc<Vector>> {
     let v = stored_column(txn, t, seg, col)?;
     let ty = t.columns[col].ty;
-    if !matches!(ty, crate::types::DataType::Enum(_)) {
+    if !ty.in_catalog() {
         return Ok(v);
     }
     let mut labels = Labels::default();

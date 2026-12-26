@@ -5488,7 +5488,7 @@ impl<'a> Binder<'a> {
         Ok(match &x {
             // A parameter for an enum arrives as its label: converted as
             // the statement runs, through the catalog.
-            Expr::Param(n) if matches!(target, DataType::Enum(_)) => {
+            Expr::Param(n) if target.in_catalog() => {
                 self.note_param(*n, Some(target));
                 let e = Expr::Cast(Box::new(x.clone()), target);
                 (e.clone(), (e, Some(target)))
@@ -5621,8 +5621,19 @@ impl<'a> Binder<'a> {
                 // array || array, array || element, element || array.
                 let arr = lt.filter(|t| t.element().is_some()).or(rt);
                 let et = arr.and_then(DataType::element);
-                let (l, (_, lt2)) = self.coerce(if lt == arr { arr } else { et }, l, lt)?;
-                let (r, (_, rt2)) = self.coerce(if rt == arr { arr } else { et }, r, rt)?;
+                // (`tags || '{a,b}'`: an untyped side written as an array
+                // is one.)
+                let side = |x: &Expr, t: Option<DataType>| {
+                    let written = matches!(x, Expr::Literal(Value::Text(s))
+                        if s.trim_start().starts_with('{'));
+                    if t == arr || (written && et != Some(DataType::Text)) {
+                        arr
+                    } else {
+                        et
+                    }
+                };
+                let (l, (_, lt2)) = self.coerce(side(&l, lt), l, lt)?;
+                let (r, (_, rt2)) = self.coerce(side(&r, rt), r, rt)?;
                 for t in [lt2, rt2] {
                     if t.is_some_and(|t| t != arr.expect("an array side") && Some(t) != et) {
                         return Err(Error::undefined_function(format!(

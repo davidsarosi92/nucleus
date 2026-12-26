@@ -923,10 +923,17 @@ pub fn type_text(c: &Column) -> String {
         (DataType::Ext(t), Some(n), _) => format!("{}({n})", t.name()),
         (DataType::Timestamp, ..) => "timestamp".into(),
         (DataType::TimestampTz, ..) => "timestamptz".into(),
-        (t, ..) if t.name().contains(crate::schemas::SEPARATOR) => {
-            crate::definitions::ident(t.name())
-        }
-        (t, ..) => t.name().into(),
+        (t, ..) => sql_name(t),
+    }
+}
+
+/// A type's name as SQL reads it: a type in a schema by both names, each
+/// quoted where it must be.
+pub fn sql_name(t: DataType) -> String {
+    match t {
+        DataType::Array(e) => format!("{}[]", sql_name(*e)),
+        t if t.name().contains(crate::schemas::SEPARATOR) => crate::definitions::ident(t.name()),
+        t => t.name().into(),
     }
 }
 

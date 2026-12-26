@@ -1936,7 +1936,7 @@ impl Kind {
             DataType::Time => Kind::Time(TimeKind::Time),
             DataType::Timestamp => Kind::Time(TimeKind::Timestamp),
             DataType::TimestampTz => Kind::Time(TimeKind::TimestampTz),
-            DataType::Enum(_) => Kind::Enum,
+            _ if ty.in_catalog() => Kind::Enum,
             DataType::Numeric => Kind::Numeric,
             _ => Kind::Values,
         }

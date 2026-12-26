@@ -254,7 +254,7 @@ fn expr(e: &Expr, table: &Table, ctx: &Ctx, w: &mut Writer) -> Option<()> {
         Expr::Column(c) => {
             // An enum's value is stored as its label's number: a node
             // has no labels to compare.
-            if matches!(table.columns.get(*c)?.ty, DataType::Enum(_)) {
+            if table.columns.get(*c)?.ty.in_catalog() {
                 return None;
             }
             w.u8(1).u32(n(*c)?);

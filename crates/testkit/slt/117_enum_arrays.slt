@@ -1,0 +1,243 @@
+# Arrays of enums (PLAN.md §M30 A6): each result as PostgreSQL 18 has it.
+
+statement ok
+CREATE TYPE ea_mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TABLE ea (id int PRIMARY KEY, m ea_mood, ms ea_mood[], d ea_mood[] DEFAULT '{ok}')
+
+statement ok
+INSERT INTO ea (id, m, ms) VALUES (1, 'ok', '{happy,sad}'), (2, 'sad', ARRAY['ok', NULL]::ea_mood[]), (3, NULL, NULL), (4, 'happy', '{}')
+
+statement ok
+INSERT INTO ea (id, ms) VALUES (5, ARRAY['sad'::ea_mood, 'ok'])
+
+statement error 22P02
+INSERT INTO ea (id, ms) VALUES (6, '{angry}')
+
+statement error 22P02
+SELECT '{ok,angry}'::ea_mood[]
+
+query ITT
+SELECT id, ms, d FROM ea ORDER BY id
+----
+1 {happy,sad} {ok}
+2 {ok,NULL} {ok}
+3 NULL {ok}
+4 {} {ok}
+5 {sad,ok} {ok}
+
+query ITBI
+SELECT id, ms[1], ms[1] < 'happy', array_length(ms, 1) FROM ea ORDER BY id
+----
+1 happy false 2
+2 ok true 2
+3 NULL NULL NULL
+4 NULL NULL NULL
+5 sad true 2
+
+query IT
+SELECT id, ms FROM ea WHERE ms IS NOT NULL ORDER BY ms, id
+----
+4 {}
+5 {sad,ok}
+2 {ok,NULL}
+1 {happy,sad}
+
+query I
+SELECT id FROM ea WHERE 'ok' = ANY (ms) ORDER BY id
+----
+2
+5
+
+query I
+SELECT id FROM ea WHERE m = ANY ('{sad,ok}') ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM ea WHERE m = ANY (ARRAY['happy', 'ok']::ea_mood[]) ORDER BY id
+----
+1
+4
+
+query I
+SELECT id FROM ea WHERE ms = '{happy,sad}'
+----
+1
+
+query I
+SELECT id FROM ea WHERE ms @> '{ok}' ORDER BY id
+----
+2
+5
+
+query T
+SELECT array_agg(m ORDER BY m) FROM ea
+----
+{sad,ok,happy,NULL,NULL}
+
+query T
+SELECT ARRAY(SELECT m FROM ea WHERE m IS NOT NULL ORDER BY m DESC)
+----
+{happy,ok,sad}
+
+query IT
+SELECT id, x FROM ea, unnest(ms) AS x ORDER BY id, x
+----
+1 sad
+1 happy
+2 ok
+2 NULL
+5 sad
+5 ok
+
+query IT
+SELECT id, unnest(ms) FROM ea WHERE id = 1
+----
+1 happy
+1 sad
+
+query TT
+SELECT ms || 'ok'::ea_mood, ms || ms FROM ea WHERE id = 1
+----
+{happy,sad,ok} {happy,sad,happy,sad}
+
+query TT
+SELECT array_append(ms, 'ok'), ms || '{ok}' FROM ea WHERE id = 1
+----
+{happy,sad,ok} {happy,sad,ok}
+
+query TT
+SELECT ms::text, ms::text[] FROM ea WHERE id = 1
+----
+{happy,sad} {happy,sad}
+
+query T
+SELECT ('{ok,sad}'::text[])::ea_mood[]
+----
+{ok,sad}
+
+query T
+SELECT max(ms) FROM ea
+----
+{happy,sad}
+
+query TI
+SELECT ms, count(*) FROM (SELECT ms FROM ea UNION ALL SELECT ms FROM ea) AS q GROUP BY ms ORDER BY ms
+----
+{} 2
+{sad,ok} 2
+{ok,NULL} 2
+{happy,sad} 2
+NULL 2
+
+statement ok
+UPDATE ea SET ms = ms || '{happy}' WHERE id = 2
+
+statement ok
+UPDATE ea SET ms[1] = 'sad' WHERE id = 1
+
+query IT
+SELECT id, ms FROM ea WHERE id < 3 ORDER BY id
+----
+1 {sad,sad}
+2 {ok,NULL,happy}
+
+# A label renamed, one put between: the arrays follow.
+
+statement ok
+ALTER TYPE ea_mood RENAME VALUE 'sad' TO 'blue'
+
+statement ok
+ALTER TYPE ea_mood ADD VALUE 'meh' AFTER 'blue'
+
+query IT
+SELECT id, ms FROM ea WHERE ms IS NOT NULL ORDER BY ms, id
+----
+4 {}
+1 {blue,blue}
+5 {blue,ok}
+2 {ok,NULL,happy}
+
+statement ok
+CREATE INDEX ea_ms ON ea (ms)
+
+query I
+SELECT id FROM ea WHERE ms = ARRAY['blue', 'blue']::ea_mood[]
+----
+1
+
+query T
+SELECT ms FROM ea WHERE ms > '{ok}' ORDER BY ms
+----
+{ok,NULL,happy}
+
+statement ok
+CREATE TABLE ea2 AS SELECT ms, d FROM ea
+
+query TT
+SELECT ms, d FROM ea2 ORDER BY ms NULLS FIRST, d
+----
+NULL {ok}
+{} {ok}
+{blue,blue} {ok}
+{blue,ok} {ok}
+{ok,NULL,happy} {ok}
+
+statement ok
+ALTER TABLE ea ADD COLUMN extra ea_mood[] NOT NULL DEFAULT '{happy}'
+
+query T
+SELECT DISTINCT extra FROM ea
+----
+{happy}
+
+statement ok
+ALTER TABLE ea ALTER COLUMN extra DROP DEFAULT
+
+statement ok
+ALTER TABLE ea ALTER COLUMN extra TYPE text[]
+
+query T
+SELECT extra[1] || '!' FROM ea WHERE id = 1
+----
+happy!
+
+statement error 2BP01
+DROP TYPE ea_mood
+
+query T
+SELECT jsonb_agg(ms ORDER BY id) FROM ea WHERE id = 1
+----
+[["blue", "blue"]]
+
+query TT
+SELECT to_jsonb(ms), array_to_string(ms, ',') FROM ea WHERE id = 1
+----
+["blue", "blue"] blue,blue
+
+query II
+SELECT cardinality(ms), array_length(ms || ms, 1) FROM ea WHERE id = 1
+----
+2 4
+
+# In a schema: the type's name before the brackets.
+
+statement ok
+CREATE SCHEMA ea_s
+
+statement ok
+CREATE TYPE ea_s."Odd one" AS ENUM ('a', 'b')
+
+statement ok
+CREATE TABLE ea_s.t (v ea_s."Odd one"[])
+
+statement ok
+INSERT INTO ea_s.t VALUES ('{b,a}')
+
+query T
+SELECT v FROM ea_s.t WHERE v[1] = 'b'
+----
+{b,a}

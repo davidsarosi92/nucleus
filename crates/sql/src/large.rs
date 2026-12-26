@@ -29,7 +29,7 @@ use crate::encoding::{Reader, RowWriter, decode_value, encode_row_value, out_of_
 use crate::enums::Labels;
 use crate::error::{Error, Result};
 use crate::exec::pk_suffix;
-use crate::types::{DataType, Row, Value};
+use crate::types::{Row, Value};
 
 /// A value's encoding longer than this is stored out of line.
 pub const THRESHOLD: usize = 2000;
@@ -334,7 +334,7 @@ pub fn read_some(
         }
         let mut row = t.from_stored(row);
         for (v, c) in row.iter_mut().zip(&t.columns) {
-            if matches!(c.ty, DataType::Enum(_)) {
+            if c.ty.in_catalog() {
                 labels.fill(txn, c.ty, v)?;
             }
         }
@@ -351,7 +351,7 @@ pub fn read_some(
         t.fill_missing(crate::encoding::row_header(bytes)?.n, &mut row, wanted);
     }
     for (v, c) in row.iter_mut().zip(&t.columns) {
-        if matches!(c.ty, DataType::Enum(_)) {
+        if c.ty.in_catalog() {
             labels.fill(txn, c.ty, v)?;
         }
     }

@@ -93,11 +93,15 @@ pub(crate) fn conversion_expr(
         })?;
         return Ok(Expr::Call(f, vec![column_expr]));
     }
+    let casts = |from: DataType, to: DataType| {
+        to == DataType::Text
+            || (from.is_number() && to.is_number())
+            || (from.is_datetime() && to.is_datetime())
+    };
     if from == to {
         Ok(column_expr)
-    } else if to == DataType::Text
-        || (from.is_number() && to.is_number())
-        || (from.is_datetime() && to.is_datetime())
+    } else if casts(from, to)
+        || matches!((from, to), (DataType::Array(f), DataType::Array(t)) if casts(*f, *t))
     {
         Ok(Expr::Cast(Box::new(column_expr), to))
     } else {

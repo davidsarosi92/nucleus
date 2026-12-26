@@ -1649,7 +1649,7 @@ pub fn assign_to(txn: &dyn KvTxn, v: Value, col: &crate::catalog::Column) -> Res
 pub fn assign_text(txn: &dyn KvTxn, s: &str, table: &Table, c: usize) -> Result<Value> {
     let col = &table.columns[c];
     match col.ty {
-        DataType::Enum(_) => assign(txn, Value::Text(s.to_owned()), table, c),
+        ty if ty.in_catalog() => assign(txn, Value::Text(s.to_owned()), table, c),
         ty => fit_column(col, Value::from_text(s, ty)?),
     }
 }
