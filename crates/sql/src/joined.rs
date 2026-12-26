@@ -592,6 +592,7 @@ fn write_deletes(
         }
         for (target, rows) in targets.iter().zip(&by) {
             if !rows.is_empty() {
+                crate::routines::untouched(target, rows.iter().map(|(k, _)| &k[..]))?;
                 dml::delete_rows(txn, reg, target, rows)?;
             }
         }
@@ -678,6 +679,7 @@ pub(crate) fn update(
         }
         (changes, writer, ret, out, done.len() as u64)
     };
+    crate::routines::settle(txn)?;
     write_updates(txn, reg, &writer, width, changes)?;
     let returning = projected(&*txn, reg, params, ret, out)?;
     Ok(Written { count, returning })
@@ -733,6 +735,7 @@ pub(crate) fn delete(
         drop(pairs);
         (gone, targets, ret, out, done.len() as u64)
     };
+    crate::routines::settle(txn)?;
     write_deletes(txn, reg, &targets, gone)?;
     let returning = projected(&*txn, reg, params, ret, out)?;
     Ok(Written { count, returning })
@@ -1060,6 +1063,7 @@ pub(crate) fn merge(
     };
     // The rows gone first, then those changed, then the new: a key given
     // up may be taken.
+    crate::routines::settle(txn)?;
     write_deletes(txn, reg, &targets, deletes)?;
     write_updates(txn, reg, &writer, width, updates)?;
     let mut waiting: Vec<Row> = Vec::new();

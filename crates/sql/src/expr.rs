@@ -1177,6 +1177,7 @@ pub fn setting(name: &str) -> Option<String> {
             "transaction_isolation" | "default_transaction_isolation" => "repeatable read",
             "transaction_read_only" | "default_transaction_read_only" => "off",
             "default_table_engine" => "btree",
+            crate::routines::CHECK_BODIES => "on",
             _ => return None,
         }
         .to_string(),

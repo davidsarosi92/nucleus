@@ -27,6 +27,9 @@ struct Append {
 /// A key and what the changes said of it before (`None`: nothing).
 type Undo = (Vec<u8>, Option<Option<Vec<u8>>>);
 
+/// Ranges of keys, `[start, end)`.
+type Watched = &'static [(&'static [u8], &'static [u8])];
+
 /// Writes not yet in their transaction.
 #[derive(Default)]
 pub struct Changes {
@@ -37,7 +40,7 @@ pub struct Changes {
     most: usize,
     /// The keys whose change [`KvTxn::watched_as_at`] tells: whether one
     /// was.
-    watched: (Vec<u8>, Vec<u8>),
+    watched: Watched,
     touched: bool,
     /// What was there before each change since the first savepoint, and
     /// where each savepoint is in it and in the appends.
@@ -48,7 +51,7 @@ pub struct Changes {
 impl Changes {
     /// None yet, of at most `most` bytes; a change of a key in `watched`
     /// is one a cache of what is there must not outlive.
-    pub fn new(most: usize, watched: (Vec<u8>, Vec<u8>)) -> Self {
+    pub fn new(most: usize, watched: Watched) -> Self {
         Self {
             most,
             watched,
@@ -66,9 +69,9 @@ impl Changes {
         self.keys.len()
     }
 
-    /// Whether `key` changed.
-    pub fn holds(&self, key: &[u8]) -> bool {
-        self.keys.contains_key(key)
+    /// The keys that changed, in order.
+    pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.keys.keys().map(Vec::as_slice)
     }
 
     /// Writes them to `txn`.
@@ -89,7 +92,7 @@ impl Changes {
         let size = |v: &Option<Vec<u8>>| v.as_ref().map_or(0, Vec::len);
         let new = value.map(<[u8]>::to_vec);
         self.bytes += size(&new);
-        self.touched |= *self.watched.0 <= *key && *key < *self.watched.1;
+        self.touched |= self.watched.iter().any(|(a, b)| *a <= key && key < *b);
         let before = match self.keys.get_mut(key) {
             Some(v) => {
                 self.bytes -= size(v);
@@ -529,7 +532,7 @@ mod tests {
                 map.insert(k, v);
             }
             let under = map.clone();
-            let mut over = Over::new(txn.sync().unwrap(), Changes::new(0, (key(0), key(5))));
+            let mut over = Over::new(txn.sync().unwrap(), Changes::new(0, &[(b"k00", b"k05")]));
             let mut saved: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = Vec::new();
             for step in 0..120u8 {
                 let k = key(rng.below(40));
@@ -606,7 +609,7 @@ mod tests {
     fn no_more_than_it_may() {
         let kv = Database::open_in_memory(Options::in_memory()).unwrap();
         let txn = kv.begin(TxnOptions::default()).unwrap();
-        let mut over = Over::new(txn.sync().unwrap(), Changes::new(1000, Default::default()));
+        let mut over = Over::new(txn.sync().unwrap(), Changes::new(1000, &[]));
         over.put(b"a", &[0; 500]).unwrap();
         over.put(b"a", &[0; 600]).unwrap();
         assert!(over.put(b"b", &[0; 500]).is_err());

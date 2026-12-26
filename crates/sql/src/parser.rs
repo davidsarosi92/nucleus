@@ -6,7 +6,11 @@
 
 use crate::ast::*;
 use crate::error::{Error, Result};
+use crate::ext::Volatility;
 use crate::lexer::{Token, tokenize};
+use crate::routines::{
+    CreateRoutine, Mode, Naming, NewArgument, RoutineChange, RoutineKind, RoutineOption,
+};
 use crate::schemas::{Mention, Names, beside, plain, qualified};
 use crate::types::{DataType, Value};
 
@@ -322,6 +326,23 @@ pub fn parse_view(sql: &str) -> Result<(Query, usize)> {
         return Err(p.error("expected the end of the query"));
     }
     Ok((q, p.inner.max(p.links)))
+}
+
+/// The statements of a routine's body, and how high the highest is of
+/// [`MAX_NESTING`].
+pub fn parse_body(sql: &str) -> Result<(Vec<Statement>, usize)> {
+    let mut p = Parser::new(sql)?;
+    let mut out = Vec::new();
+    loop {
+        while p.eat_op(";") {}
+        if p.at_end() {
+            return Ok((out, p.inner.max(p.links)));
+        }
+        out.push(p.top_statement()?);
+        if !p.at_end() && !p.eat_op(";") {
+            return Err(p.error("expected ; or end of input"));
+        }
+    }
 }
 
 /// What a query's text reads: the relations its `FROM`s name, and where
@@ -728,6 +749,11 @@ impl<'a> Parser<'a> {
         let target = if self.eat_kw("all") {
             let kind = if self.eat_kw("sequences") {
                 Kind::Sequence
+            } else if self.eat_kw("functions")
+                || self.eat_kw("routines")
+                || self.eat_kw("procedures")
+            {
+                Kind::Function
             } else {
                 self.expect_kw("tables")?;
                 Kind::Table
@@ -737,13 +763,25 @@ impl<'a> Parser<'a> {
             Target {
                 kind,
                 objects: Vec::new(),
+                routines: Vec::new(),
                 all_in_schema: Some(self.ident()?),
             }
         } else {
+            if let Some(kind) = self.routine_word() {
+                let mut routines = vec![self.routine_named(kind)?];
+                while self.eat_op(",") {
+                    routines.push(self.routine_named(kind)?);
+                }
+                let target = Target {
+                    kind: Kind::Function,
+                    objects: Vec::new(),
+                    routines,
+                    all_in_schema: None,
+                };
+                return Ok((items, target));
+            }
             let kind = if self.eat_kw("schema") {
                 Kind::Schema
-            } else if self.eat_kw("function") || self.eat_kw("routine") {
-                Kind::Function
             } else if self.eat_kw("type") || self.eat_kw("domain") {
                 Kind::Type
             } else if self.eat_kw("database") {
@@ -786,22 +824,6 @@ impl<'a> Parser<'a> {
                     Kind::Type => self.relation_as(Names::Type)?,
                     _ => self.ident()?,
                 });
-                // A function's argument types: optional (by name).
-                if kind == Kind::Function && self.peek_op("(") {
-                    let mut depth = 0;
-                    while let Some(t) = self.next() {
-                        match t {
-                            Token::Op("(") => depth += 1,
-                            Token::Op(")") => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
                 if !self.eat_op(",") {
                     break;
                 }
@@ -809,6 +831,7 @@ impl<'a> Parser<'a> {
             Target {
                 kind,
                 objects,
+                routines: Vec::new(),
                 all_in_schema: None,
             }
         };
@@ -1717,6 +1740,17 @@ impl<'a> Parser<'a> {
                 Ok(Statement::RefreshMaterializedView { name })
             }
             "drop" => self.drop(),
+            "call" => {
+                self.pos += 1;
+                let name = self.relation_as(Names::Routine)?;
+                self.expect_op("(")?;
+                let mut args = Vec::new();
+                if !self.eat_op(")") {
+                    args = self.arguments()?;
+                    self.expect_op(")")?;
+                }
+                Ok(Statement::Call { name, args })
+            }
             "alter" => self.alter(),
             "insert" => self.insert(),
             "update" => self.update(),
@@ -1808,6 +1842,15 @@ impl<'a> Parser<'a> {
                         Some(self.string()?)
                     };
                     return Ok(Statement::CommentView { name, text });
+                }
+                if let Some(kind) = self.routine_word() {
+                    let routine = self.routine_named(kind)?;
+                    self.expect_kw("is")?;
+                    let text = match self.eat_kw("null") {
+                        true => None,
+                        false => Some(self.string()?),
+                    };
+                    return Ok(Statement::CommentRoutine { routine, text });
                 }
                 if self.eat_kw("domain") || self.eat_kw("type") {
                     let name = self.relation_as(Names::Type)?;
@@ -2432,7 +2475,8 @@ impl<'a> Parser<'a> {
                 } else {
                     let save = self.pos;
                     let mut name = self.ident()?;
-                    if self.peek_op("(") {
+                    let call = |p: &Self, n| p.peek_at(n) == Some(&Token::Op("("));
+                    if call(self, 0) || (self.peek_op(".") && call(self, 2)) {
                         self.pos = save;
                         let (_, text) = self.text_of(|p| p.expr())?;
                         columns.push(String::new());
@@ -2712,6 +2756,14 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("domain") {
             return self.create_domain();
+        }
+        {
+            let save = self.pos;
+            let replace = self.eat_kws(&["or", "replace"]);
+            if let Some(Some(kind)) = self.routine_word() {
+                return self.create_routine(kind, replace);
+            }
+            self.pos = save;
         }
         if self.eat_kw("type") {
             let name = self.new_relation()?;
@@ -3821,6 +3873,22 @@ impl<'a> Parser<'a> {
             }
             return Ok(Statement::DropRole { names, if_exists });
         }
+        if let Some(kind) = self.routine_word() {
+            let if_exists = self.eat_kws(&["if", "exists"]);
+            let mut routines = vec![self.routine_named(kind)?];
+            while self.eat_op(",") {
+                routines.push(self.routine_named(kind)?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropRoutine {
+                routines,
+                if_exists,
+                cascade,
+            });
+        }
         if self.peek_kw("type") || self.peek_kw("domain") {
             let domain = self.eat_kw("domain");
             if !domain {
@@ -4236,6 +4304,310 @@ impl<'a> Parser<'a> {
         Ok(text)
     }
 
+    /// `FUNCTION`, `PROCEDURE` or `ROUTINE` (either: `Some(None)`), if
+    /// next.
+    #[allow(clippy::option_option)]
+    fn routine_word(&mut self) -> Option<Option<RoutineKind>> {
+        let kind = match self.peek()? {
+            t if t.is("function") => Some(RoutineKind::Function),
+            t if t.is("procedure") => Some(RoutineKind::Procedure),
+            t if t.is("routine") => None,
+            _ => return None,
+        };
+        self.pos += 1;
+        Some(kind)
+    }
+
+    /// An argument's mode, if written.
+    fn mode(&mut self) -> Option<Mode> {
+        // (`in integer`, but an argument may be called `out`: a mode is
+        // followed by another word.)
+        if !matches!(self.peek_at(1), Some(Token::Word(_) | Token::Quoted(_))) {
+            return None;
+        }
+        if self.eat_kw("in") {
+            return Some(match self.eat_kw("out") {
+                true => Mode::InOut,
+                false => Mode::In,
+            });
+        }
+        for (word, mode) in [
+            ("out", Mode::Out),
+            ("inout", Mode::InOut),
+            ("variadic", Mode::Variadic),
+        ] {
+            if self.eat_kw(word) {
+                return Some(mode);
+            }
+        }
+        None
+    }
+
+    /// `[mode] [name] type`, a mode after the name too.
+    fn routine_argument(&mut self) -> Result<NewArgument> {
+        let mut mode = self.mode();
+        // A name, if a type follows it.
+        let save = (self.pos, self.noted.as_ref().map(Vec::len));
+        let name = self.ident()?;
+        if mode.is_none() {
+            mode = self.mode();
+        }
+        let named = match self.peek() {
+            Some(Token::Word(w)) if w == "default" => None,
+            Some(Token::Word(_) | Token::Quoted(_)) => self.data_type().ok(),
+            _ => None,
+        };
+        let (name, (ty, typmod)) = match named {
+            // (`double precision`, `timestamp with time zone`: a type's
+            // own words.)
+            Some(t) if !DataType::is_prefix(&[&name, self.word_at(save.0 + 1)]) => (Some(name), t),
+            _ => {
+                self.pos = save.0;
+                if let (Some(n), Some(len)) = (&mut self.noted, save.1) {
+                    n.truncate(len);
+                }
+                (None, self.data_type()?)
+            }
+        };
+        let default = match self.eat_kw("default") || self.eat_op("=") || self.eat_op(":=") {
+            true => Some(self.text_of(|p| p.expr())?.1),
+            false => None,
+        };
+        Ok(NewArgument {
+            name,
+            mode: mode.unwrap_or(Mode::In),
+            ty,
+            typmod,
+            default,
+        })
+    }
+
+    fn word_at(&self, at: usize) -> &str {
+        match self.toks.get(at) {
+            Some((Token::Word(w), ..)) => w,
+            _ => "",
+        }
+    }
+
+    /// `name [(arguments)]`, a routine that is there.
+    fn routine_named(&mut self, kind: Option<RoutineKind>) -> Result<Naming> {
+        let name = self.relation_as(Names::Routine)?;
+        let mut args = None;
+        if self.eat_op("(") {
+            let mut all = Vec::new();
+            if !self.eat_op(")") {
+                loop {
+                    let a = self.routine_argument()?;
+                    all.push((a.mode, a.ty));
+                    if !self.eat_op(",") {
+                        break;
+                    }
+                }
+                self.expect_op(")")?;
+            }
+            args = Some(all);
+        }
+        Ok(Naming { kind, name, args })
+    }
+
+    /// After `CREATE [OR REPLACE] FUNCTION | PROCEDURE`.
+    fn create_routine(&mut self, kind: RoutineKind, replace: bool) -> Result<Statement> {
+        let mut r = CreateRoutine {
+            kind,
+            replace,
+            name: self.new_relation()?,
+            args: Vec::new(),
+            returns: None,
+            set: false,
+            language: None,
+            body: None,
+            atomic: false,
+            options: Vec::new(),
+        };
+        self.expect_op("(")?;
+        if !self.eat_op(")") {
+            loop {
+                r.args.push(self.routine_argument()?);
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op(")")?;
+        }
+        if kind == RoutineKind::Function && self.eat_kw("returns") {
+            if self.eat_kw("table") {
+                self.expect_op("(")?;
+                loop {
+                    let name = Some(self.ident()?);
+                    let (ty, typmod) = self.data_type()?;
+                    r.args.push(NewArgument {
+                        name,
+                        mode: Mode::Table,
+                        ty,
+                        typmod,
+                        default: None,
+                    });
+                    if !self.eat_op(",") {
+                        break;
+                    }
+                }
+                self.expect_op(")")?;
+                r.set = true;
+            } else {
+                r.set = self.eat_kw("setof");
+                r.returns = Some(self.data_type()?);
+            }
+        }
+        loop {
+            if self.eat_kw("language") {
+                let name = match self.peek() {
+                    Some(Token::Str(_)) => self.string()?.to_ascii_lowercase(),
+                    _ => self.ident()?,
+                };
+                if r.language.replace(name).is_some() {
+                    return Err(Error::syntax("conflicting or redundant options"));
+                }
+            } else if self.eat_kw("as") {
+                let body = self.string()?;
+                if self.peek_op(",") {
+                    return Err(Error::feature(
+                        "a routine of a shared library (AS file, name)",
+                    ));
+                }
+                if r.body.replace(body).is_some() {
+                    return Err(Error::syntax("conflicting or redundant options"));
+                }
+            } else if self.eat_kw("return") {
+                let (_, text) = self.text_of(|p| p.expr())?;
+                r.body = Some(format!("SELECT {text}"));
+                r.atomic = true;
+                break;
+            } else if self.eat_kws(&["begin", "atomic"]) {
+                let (_, text) = self.text_of(|p| {
+                    while !p.peek_kw("end") {
+                        p.statement()?;
+                        p.expect_op(";")?;
+                    }
+                    Ok(())
+                })?;
+                self.expect_kw("end")?;
+                r.body = Some(text);
+                r.atomic = true;
+                break;
+            } else if let Some(o) = self.routine_option()? {
+                r.options.push(o);
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::CreateRoutine(Box::new(r)))
+    }
+
+    /// What a routine is declared to be, if next.
+    fn routine_option(&mut self) -> Result<Option<RoutineOption>> {
+        use RoutineOption as O;
+        self.eat_kw("external");
+        Ok(Some(if self.eat_kw("immutable") {
+            O::Volatility(Volatility::Immutable)
+        } else if self.eat_kw("stable") {
+            O::Volatility(Volatility::Stable)
+        } else if self.eat_kw("volatile") {
+            O::Volatility(Volatility::Volatile)
+        } else if self.eat_kw("strict") || self.eat_kws(&["returns", "null", "on", "null", "input"])
+        {
+            O::Strict(true)
+        } else if self.eat_kws(&["called", "on", "null", "input"]) {
+            O::Strict(false)
+        } else if self.eat_kws(&["security", "definer"]) {
+            O::Definer(true)
+        } else if self.eat_kws(&["security", "invoker"]) {
+            O::Definer(false)
+        } else if self.eat_kw("leakproof") || self.eat_kws(&["not", "leakproof"]) {
+            O::Planner
+        } else if self.eat_kw("parallel") {
+            let word = self.ident()?;
+            if !["safe", "unsafe", "restricted"].contains(&word.as_str()) {
+                return Err(Error::syntax(
+                    "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE",
+                ));
+            }
+            O::Planner
+        } else if self.eat_kw("cost") || self.eat_kw("rows") {
+            match self.next() {
+                Some(Token::Number(_)) => O::Planner,
+                _ => return Err(self.error("expected a number")),
+            }
+        } else if self.eat_kw("set") {
+            let mut name = self.ident()?;
+            while self.eat_op(".") {
+                name = format!("{name}.{}", self.ident()?);
+            }
+            if self.eat_kws(&["from", "current"]) {
+                O::Set(name, None)
+            } else {
+                if !self.eat_op("=") {
+                    self.expect_kw("to")?;
+                }
+                let mut values = Vec::new();
+                loop {
+                    let negative = self.eat_op("-");
+                    let v = match self.next() {
+                        Some(Token::Str(s)) if name == crate::schemas::SEARCH_PATH => {
+                            crate::definitions::ident(&s)
+                        }
+                        Some(Token::Quoted(s)) => crate::definitions::ident(&s),
+                        Some(Token::Word(s) | Token::Str(s) | Token::Number(s)) => s,
+                        _ => return Err(self.error("expected a value")),
+                    };
+                    values.push(if negative { format!("-{v}") } else { v });
+                    if !self.eat_op(",") {
+                        break;
+                    }
+                }
+                O::Set(name, Some(values.join(", ")))
+            }
+        } else {
+            return Ok(None);
+        }))
+    }
+
+    /// What `ALTER FUNCTION | PROCEDURE | ROUTINE name` changes.
+    fn routine_change(&mut self, name: &str) -> Result<RoutineChange> {
+        if self.eat_kws(&["rename", "to"]) {
+            return Ok(RoutineChange::Rename(beside(name, &self.ident()?)));
+        }
+        if self.eat_kws(&["owner", "to"]) {
+            return Ok(RoutineChange::Owner(self.role_or_self()?));
+        }
+        if self.eat_kws(&["set", "schema"]) {
+            let to = qualified(&self.ident()?, plain(name));
+            return Ok(RoutineChange::Rename(to));
+        }
+        if self.eat_kw("enable") {
+            return Ok(RoutineChange::Enabled(true));
+        }
+        if self.eat_kw("disable") {
+            return Ok(RoutineChange::Enabled(false));
+        }
+        let mut options = Vec::new();
+        loop {
+            if self.eat_kws(&["reset", "all"]) {
+                options.push(RoutineOption::Reset(None));
+            } else if self.eat_kw("reset") {
+                options.push(RoutineOption::Reset(Some(self.ident()?)));
+            } else if let Some(o) = self.routine_option()? {
+                options.push(o);
+            } else {
+                break;
+            }
+        }
+        if options.is_empty() {
+            return Err(self.error("expected what to change"));
+        }
+        self.eat_kw("restrict");
+        Ok(RoutineChange::Options(options))
+    }
+
     /// An attribute of a composite type: its name and type.
     fn attribute(&mut self) -> Result<crate::composites::NewAttribute> {
         let name = self.ident()?;
@@ -4342,6 +4714,11 @@ impl<'a> Parser<'a> {
         self.expect_kw("alter")?;
         if self.eat_kw("domain") {
             return self.alter_domain();
+        }
+        if let Some(kind) = self.routine_word() {
+            let routine = self.routine_named(kind)?;
+            let change = self.routine_change(&routine.name)?;
+            return Ok(Statement::AlterRoutine { routine, change });
         }
         if self.eat_kw("view") {
             return self.alter_view();
@@ -4535,9 +4912,15 @@ impl<'a> Parser<'a> {
             let option_for = revoke && self.eat_kws(&["grant", "option", "for"]);
             let items = self.privilege_items()?;
             self.expect_kw("on")?;
-            if !self.eat_kw("tables") {
-                return Err(Error::feature("default privileges are for TABLES"));
-            }
+            let kind = if self.eat_kw("tables") {
+                crate::privileges::Kind::Table
+            } else if self.eat_kw("functions") || self.eat_kw("routines") {
+                crate::privileges::Kind::Function
+            } else {
+                return Err(Error::feature(
+                    "default privileges are for TABLES and FUNCTIONS",
+                ));
+            };
             let privileges = items
                 .iter()
                 .try_fold(0u32, |acc, i| i.privilege.map(|p| acc | p));
@@ -4549,6 +4932,7 @@ impl<'a> Parser<'a> {
                 self.eat_kws(&["with", "grant", "option"])
             };
             return Ok(Statement::AlterDefaultPrivileges {
+                kind,
                 for_role,
                 schemas,
                 privileges,
@@ -6434,6 +6818,11 @@ impl<'a> Parser<'a> {
             return self.graph_call(name);
         }
         if self.eat_op("(") {
+            match &schema {
+                None => self.note(at, Names::Routine),
+                Some(s) if !self.catalog_schema(s) => name = qualified(s, &name),
+                Some(_) => {}
+            }
             let (mut args, mut named) = (Vec::new(), Vec::new());
             if !self.peek_op(")") {
                 loop {
@@ -6441,16 +6830,16 @@ impl<'a> Parser<'a> {
                     let is_named = matches!(self.peek(), Some(Token::Word(_) | Token::Quoted(_)))
                         && self
                             .peek_at(1)
-                            .is_some_and(|t| matches!(t, Token::Op("=>")));
+                            .is_some_and(|t| matches!(t, Token::Op("=>" | ":=")));
                     if is_named {
                         let key = self.ident()?;
-                        self.expect_op("=>")?;
+                        self.pos += 1;
                         named.push((key, self.expr()?));
                     } else if !named.is_empty() {
                         return Err(self.error("a positional argument cannot follow a named one"));
                     } else {
                         let at = self.pos;
-                        args.push(self.expr()?);
+                        args.push(self.argument()?);
                         if args.len() == 1 {
                             self.note_text_name(&name, at);
                         }
@@ -7433,7 +7822,40 @@ impl<'a> Parser<'a> {
         Ok((name, args))
     }
 
+    /// An argument of a call: `value`, `name => value`, `name := value` or
+    /// `VARIADIC array`.
+    fn argument(&mut self) -> Result<Expr> {
+        if matches!(self.peek(), Some(Token::Word(_) | Token::Quoted(_)))
+            && matches!(self.peek_at(1), Some(Token::Op("=>" | ":=")))
+        {
+            let name = self.ident()?;
+            self.pos += 1;
+            return Ok(self.expr()?.marked(Some(&name)));
+        }
+        if self.peek_kw("variadic") && !matches!(self.peek_at(1), Some(Token::Op(_))) {
+            self.pos += 1;
+            return Ok(self.expr()?.marked(None));
+        }
+        self.expr()
+    }
+
+    fn arguments(&mut self) -> Result<Vec<Expr>> {
+        let mut args = vec![self.argument()?];
+        while self.eat_op(",") {
+            args.push(self.argument()?);
+        }
+        Ok(args)
+    }
+
+    /// Whether a schema is the system's: its functions are the registry's.
+    fn catalog_schema(&self, name: &str) -> bool {
+        matches!(name, "pg_catalog" | "information_schema" | "nc_catalog")
+    }
+
     fn name_or_call(&mut self, first: String) -> Result<Expr> {
+        if self.peek_op("(") && (self.pos < 2 || self.toks[self.pos - 2].0 != Token::Op(".")) {
+            self.note(self.pos - 1, Names::Routine);
+        }
         if self.peek_op("(")
             && let Some(e) = self.sql_json(&first)?
         {
@@ -7542,10 +7964,10 @@ impl<'a> Parser<'a> {
             } else if !self.peek_op(")") {
                 distinct = self.eat_kw("distinct");
                 let at = self.pos;
-                args.push(self.expr()?);
+                args.push(self.argument()?);
                 self.note_text_name(&first, at);
                 while self.eat_op(",") {
-                    args.push(self.expr()?);
+                    args.push(self.argument()?);
                 }
                 if self.eat_kws(&["order", "by"]) {
                     order_by = self.order_items()?;
@@ -7620,7 +8042,10 @@ impl<'a> Parser<'a> {
             let name = self.ident()?;
             // schema.function(…)
             if self.peek_op("(") {
-                return self.name_or_call(name);
+                return self.name_or_call(match self.catalog_schema(&first) {
+                    true => name,
+                    false => qualified(&first, &name),
+                });
             }
             // schema.table.column
             if self.eat_op(".") {

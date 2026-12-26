@@ -582,6 +582,7 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
             crate::usertypes::rename_owner(txn, name, to)?;
             crate::schemas::rename_owner(txn, name, to)?;
             crate::views::rename_owner(txn, name, to)?;
+            crate::routine_uses::rename_owner(txn, name, to)?;
             crate::secrets::rename_owner(txn, name, to)?;
             crate::models::rename_owner(txn, name, to)?;
             crate::foreign::rename_role(txn, name, to)?;
@@ -651,6 +652,7 @@ fn run_statement(txn: &mut dyn KvTxn, stmt: &Statement) -> Result<String> {
                         .filter(|v| v.owner == *name)
                         .map(|v| format!("view {}", v.name)),
                 );
+                owned.extend(crate::routine_uses::owned_by(&*txn, name)?);
                 owned.extend(crate::foreign::owned_by(&*txn, name)?);
                 owned.extend(crate::privileges::held_by(&*txn, name)?);
                 if !owned.is_empty() {

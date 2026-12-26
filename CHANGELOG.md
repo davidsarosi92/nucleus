@@ -113,6 +113,13 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - Array functions: `array_prepend`, `array_cat`, `array_position`,
   `array_positions`, `array_remove`, `array_replace`, `array_reverse`,
   `trim_array`, `string_to_array`.
+- Stored functions and procedures in SQL (§M30 A8): `CREATE [OR REPLACE]
+  FUNCTION | PROCEDURE … LANGUAGE sql`, `RETURN`, `BEGIN ATOMIC`, `CALL`,
+  `IN` / `OUT` / `INOUT` / `VARIADIC` arguments, defaults and calls by
+  name, `RETURNS TABLE | SETOF`, `STRICT`, `SECURITY DEFINER`, `SET` while
+  one runs, overloading, `GRANT EXECUTE ON FUNCTION | ALL FUNCTIONS IN
+  SCHEMA`, `ALTER DEFAULT PRIVILEGES … ON FUNCTIONS`, `ALTER … DISABLE |
+  ENABLE`, `DROP … CASCADE`.  They read other systems and write none.
 - A cast between types that have none is `42846`; it was `22P02`.
 - Composite types (§M30 A6): `CREATE TYPE … AS (…)`, `(value).field`,
   `(value).*`, `SET column.field = …`, `ALTER TYPE … ADD | DROP | ALTER |

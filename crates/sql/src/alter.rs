@@ -353,7 +353,7 @@ pub(crate) fn rename_table_in(sql: &str, from: &str, to: &str) -> Result<String>
 }
 
 /// Whether `sql` may name column `column` of `table`.
-fn names_column(sql: &str, table: &str, column: &str) -> bool {
+pub(crate) fn names_column(sql: &str, table: &str, column: &str) -> bool {
     tokenize_spans(sql)
         .map(|toks| (0..toks.len()).any(|i| is_column(&toks, i, column, table)))
         .unwrap_or(true)
@@ -577,6 +577,7 @@ fn rename_table(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> Re
         }
     }
     crate::views::relation_renamed(txn, from, to)?;
+    crate::routine_uses::relation_renamed(txn, reg, from, to)?;
     crate::tokens::rename_table(txn, from, to)
 }
 
@@ -666,7 +667,15 @@ pub(crate) fn rename_schema(
     for v in crate::views::all(&*txn)? {
         if schemas::schema_of(&v.name) == from {
             let new = schemas::qualified(to, schemas::plain(&v.name));
+            let old = v.name.clone();
             crate::views::rename(txn, v, &new)?;
+            crate::routine_uses::relation_renamed(txn, reg, &old, &new)?;
+        }
+    }
+    for r in crate::routines::all(&*txn)? {
+        if schemas::schema_of(&r.name) == from {
+            let new = schemas::qualified(to, schemas::plain(&r.name));
+            crate::routines::rename(txn, reg, &r.object(), &new)?;
         }
     }
     for s in crate::sequences::all(&*txn)? {
@@ -746,6 +755,7 @@ fn rename_column(
         }
     }
     crate::views::column_renamed(txn, table, from, Some(to))?;
+    crate::routine_uses::column_renamed(txn, reg, table, from, to)?;
     privileges::rename_column(txn, table, from, Some(to))
 }
 

@@ -4848,6 +4848,8 @@ or `UNIQUE`): keys and indexes.  The built-in types have every ability
 | `00 1E <name>` | a sequence: its id, owner, type, increment, bounds, start, cache, cycle, `OWNED BY` and version (issue #23) |
 | `00 1F <id u64>` | a sequence's reservation: the furthest value it may have handed out, and whether one was; `00 1F` alone the next sequence id |
 | `00 2B <name>` | a schema: its owner (§8.54) |
+| `00 2C <name>` | a view (§8.55); `00 2D <name>` a domain, `00 2E <name>` a composite type |
+| `00 2F <name> 00 <n u32>` | a stored function or procedure, the `n`th of its name (§8.56) |
 | `00 25 00` | a replica's position in its primary's log, in each commit it applies: version, restart LSN, commit, slot (§9, §M17.5) |
 | `00 25 01` | the database's epochs: version, then each epoch after the first and the last commit before it (§9 "Failover", §M17.5 R4) |
 | `00 25 02` | the database's identity: 8 random bytes, made when a primary first serves replicas (§9 "Failover", §M17.5 R4b) |
@@ -5378,8 +5380,7 @@ of `FROM`: over 200 000 rows of three values both take 0.12 s.
 > **New in 0.5.0.** Set-returning functions in the select list.
 
 Not yet: `COPY … TO` or `FROM` a server-side file, `TIMETZ`,
-multi-dimensional arrays, user functions,
-the rest of issue #16's forms.
+multi-dimensional arrays, the rest of issue #16's forms.
 
 ### 8.4 Binder (`binder`)
 
@@ -10386,6 +10387,11 @@ keys and indexes are its parent's: neither is written twice.  Names are
 quoted only where they must be (upper case, a reserved word, other
 characters); option values bare when they are a number or a word.
 
+Stored functions and procedures stand after what they name and before
+what calls them; before the first is `SET check_function_bodies = off`,
+for a body given as a string may name what another session's
+`search_path` finds.
+
 Left out: roles, grants and ownership (who may, not what is, as
 `pg_dump --no-owner --no-acl`), secrets (their values are never shown —
 a model that names one needs it made first), access rules, tokens,
@@ -13073,6 +13079,124 @@ works on its tables; it does not know the views (`42P01`), so it lets a
 table or a column they read be dropped.  Such a view fails with `42P01` or
 `42703` when it is read, is still listed, and can be dropped or replaced.
 
+### 8.56 Stored functions and procedures (`routines`, §M30 A8)
+
+What the database does on being called by name, in SQL, as PostgreSQL has
+it:
+
+```sql
+CREATE FUNCTION price_with_tax(item integer, rate numeric DEFAULT 0.27)
+    RETURNS numeric LANGUAGE sql STABLE
+    AS $$ SELECT price * (1 + rate) FROM items WHERE id = item $$;
+SELECT id, price_with_tax(id) FROM items;
+
+CREATE PROCEDURE sell(which integer, many integer) LANGUAGE sql AS $$
+    UPDATE items SET stock = stock - many WHERE id = which;
+    INSERT INTO sales (item, quantity) VALUES (which, many)
+$$;
+CALL sell(7, 2);
+```
+
+- `CREATE [OR REPLACE] FUNCTION name (arguments) RETURNS type`, `CREATE
+  [OR REPLACE] PROCEDURE name (arguments)`; `CALL name(…)`.  A function is
+  called in an expression, one that returns rows in `FROM` or in the
+  select list; a procedure by `CALL` alone.
+- Arguments: `[IN | OUT | INOUT | VARIADIC] [name] type [DEFAULT value]`.
+  The body calls them by name or `$1`, `$2`, …; **a column of the same
+  name goes before the argument** — write `function.argument` or give
+  arguments other names.  A call gives them by place, by name (`rate =>
+  0.05`), or both; a `CALL` gives a place to `OUT` arguments too, and what
+  stands there is not read.
+- `RETURNS type`, `void`, `SETOF type`, `SETOF table`, `TABLE (name type,
+  …)`; with several `OUT` arguments a row of them.  The last statement's
+  rows are what is returned, the first of them where one is.
+- The body: a string (`AS $$ … $$`), looked up as it runs, or SQL itself
+  (`RETURN expression`, `BEGIN ATOMIC statement; … END`), looked up as it
+  is made.  Several statements run in order, each seeing what those
+  before wrote.  It is bound as it is made, so what is wrong shows then;
+  `SET check_function_bodies = off` leaves that out.  Statements about the
+  session or its transaction (`COMMIT`, `SET`, `COPY`, `LISTEN`) have no
+  place in it.
+- `IMMUTABLE`, `STABLE`, `VOLATILE` (the default): how the result may
+  vary.  An index and a generated column take an `IMMUTABLE` one alone;
+  one not `VOLATILE` that writes is refused (`0A000`).  `STRICT`: `NULL`
+  for a `NULL` argument, without a call.
+- `SET search_path = …` and `SET app.name = …`: in force while it runs.
+- Several may have one name and differ in their arguments' types; a call
+  means the one whose types it gives, else the one the fewest are
+  converted for (`42725` where that is not one).  A built-in function's
+  name means the built-in one.  Of the schemas on the path the first that
+  has the name is asked (PostgreSQL gathers those of all).
+- `ALTER FUNCTION f(types) RENAME TO | OWNER TO | SET SCHEMA |
+  IMMUTABLE … | DISABLE | ENABLE`; `DROP FUNCTION f(types) [CASCADE]`;
+  `COMMENT ON FUNCTION f(types) IS …`.  `f` alone is enough where it is one.
+  Switched off (`DISABLE`, nucleus's own) it stays, and a call says so
+  (`55000`).
+
+**What it writes** is the calling statement's: with it it commits or
+leaves nothing.  A query goes on reading what was there as it began, the
+next call sees what the one before wrote.  A row that both the statement
+and a function it calls write is `27000`.  In a transaction that may only
+read, on a replica, or with a read-only token, a call that writes is
+refused as any write is.
+
+> **Warning: `SECURITY DEFINER` lends its owner's rights.**  A routine
+> runs with the rights of the role that calls it.  Declared `SECURITY
+> DEFINER` it runs with its *owner's*: whoever may call it may do what it
+> does with them, **and what it reads from another system it reads with
+> the owner's login there**.  Everybody may call a new function unless
+> told otherwise.  So give it an owner with few rights, names of its own,
+> and only the callers it is for:
+>
+> ```sql
+> CREATE FUNCTION total_pay() RETURNS numeric LANGUAGE sql
+>     SECURITY DEFINER SET search_path = app
+>     AS 'SELECT sum(amount) FROM pay';
+> REVOKE EXECUTE ON FUNCTION total_pay() FROM PUBLIC;
+> GRANT EXECUTE ON FUNCTION total_pay() TO accountant;
+> ALTER FUNCTION total_pay() OWNER TO payroll;
+> ```
+>
+> `ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` makes
+> that the start of every new one.
+
+> **Warning: other systems are read, never written.**  A function or
+> procedure may read a foreign table; writing one is refused (`0A000`), as
+> it is made where its text shows it, and always as it runs.  What was
+> sent to another system does not roll back with the transaction here,
+> and a transaction run again would send it twice.
+
+What calls a function keeps it: a view, a default, a check, a generated
+column, an index, a policy, a domain, another routine whose body is SQL
+itself — `DROP` is `2BP01`, with `CASCADE` they go too, and they follow a
+new name.  A body given as a string holds nothing and follows nothing
+(PostgreSQL's rule).  The function an index is made with is not replaced
+by another while the index is there (`2BP01`), for its entries are what
+the old one gave; PostgreSQL allows it, and the index is then wrong until
+`REINDEX`.
+
+They call one another as deep as the thread's stack has room (`54001`
+past it), stop where the statement's timeout or a cancellation says, and
+its memory limit counts what they hold.  Not yet: polymorphic types
+(`anyelement`), `RETURNS record` without `OUT` arguments, other settings
+than those named; two of one name and number of arguments, one of which
+returns a set.
+
+How it is done: a record of a routine is `00 2F` (§8.2); `binder/stored`
+chooses the one a call means; `routine_uses` finds what calls one by
+binding the texts that name it.  A function runs over its statement's
+transaction, not in it (`nucleus_kv::Over`): the statement's scans go on
+undisturbed, and what was written is put into it once the statement has
+read all.  A body of one expression that reads no table is put in place
+of the call as it is bound (PostgreSQL's inlining), so an index serves it
+and the vectorized executor runs it: over 200 000 rows `sum(twice(n))`
+takes 2.1 ms, as `sum(n * 2)`; as a call it took 257.  Another's plan is
+kept; a call that reads a row by its key takes 3 µs.
+
+> **New in 0.5.0.** Stored functions and procedures in SQL: `CREATE
+> FUNCTION`, `CREATE PROCEDURE`, `CALL`, `ALTER DEFAULT PRIVILEGES … ON
+> FUNCTIONS`, `check_function_bodies`.
+
 ## 9. Server (`nucleus-server`)
 
 ```
@@ -13184,7 +13308,7 @@ ON [TABLE] t, … | ALL TABLES | SEQUENCES IN SCHEMA s | SCHEMA s | FUNCTION f
 [(args)] | TYPE t | DATABASE nucleus TO role | PUBLIC, … [WITH GRANT
 OPTION]`, `REVOKE [GRANT OPTION FOR] … FROM …` (on a table also from its
 columns), `ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA s] GRANT
-| REVOKE … ON TABLES …`.  Each object has an ACL — written out on its
+| REVOKE … ON TABLES | FUNCTIONS …`.  Each object has an ACL — written out on its
 first `GRANT` or `REVOKE`, until then its kind's default: the owner has
 everything; `PUBLIC` may `EXECUTE` functions, use types and schema
 `public`, and `CONNECT` to the database; nothing else (so making a table

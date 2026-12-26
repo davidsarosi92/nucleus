@@ -866,8 +866,10 @@ pub enum Statement {
         revoke: bool,
     },
     /// `ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA s, …] GRANT |
-    /// REVOKE … ON TABLES …`.
+    /// REVOKE … ON TABLES | FUNCTIONS …`.
     AlterDefaultPrivileges {
+        /// What they are of.
+        kind: crate::privileges::Kind,
         /// `FOR ROLE r` (`None`: the current role).
         for_role: Option<String>,
         /// `IN SCHEMA s, …` (none: in every schema).
@@ -951,6 +953,39 @@ pub enum Statement {
     },
     /// `NOTIFICATIONS [WAIT ms]`: what came on the session's channels.
     Notifications(Option<Wait>),
+    /// `CREATE [OR REPLACE] FUNCTION | PROCEDURE` ([`crate::routines`]).
+    CreateRoutine(Box<crate::routines::CreateRoutine>),
+    /// `ALTER FUNCTION | PROCEDURE | ROUTINE`.
+    AlterRoutine {
+        /// The routine.
+        routine: crate::routines::Naming,
+        /// What changes.
+        change: crate::routines::RoutineChange,
+    },
+    /// `DROP FUNCTION | PROCEDURE | ROUTINE [IF EXISTS] name [(types)], …
+    /// [CASCADE | RESTRICT]`.
+    DropRoutine {
+        /// The routines.
+        routines: Vec<crate::routines::Naming>,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// `CASCADE`.
+        cascade: bool,
+    },
+    /// `COMMENT ON FUNCTION | PROCEDURE | ROUTINE name [(types)] IS …`.
+    CommentRoutine {
+        /// The routine.
+        routine: crate::routines::Naming,
+        /// The comment (`None`: no longer any).
+        text: Option<String>,
+    },
+    /// `CALL procedure(arguments)`.
+    Call {
+        /// The procedure.
+        name: String,
+        /// Its arguments ([`Expr::marked`]).
+        args: Vec<Expr>,
+    },
     /// `CREATE DOMAIN` ([`crate::usertypes`]).
     CreateDomain(Box<crate::usertypes::CreateDomain>),
     /// `ALTER DOMAIN name change`.
@@ -2630,6 +2665,47 @@ impl SqlType {
     /// An unqualified built-in type.
     pub fn builtin(ty: DataType) -> Self {
         SqlType::Builtin { schema: None, ty }
+    }
+}
+
+/// The name of the call that marks an argument given by name, before the
+/// argument's own ([`Expr::marked`]).
+const NAMED: &str = "\u{1}named ";
+/// The name of the call that marks one written `VARIADIC`.
+const VARIADIC: &str = "\u{1}variadic";
+
+impl Expr {
+    /// `self` as a call's argument given by `name`, or, without one, as
+    /// `VARIADIC`: a call of a name no function has.
+    pub fn marked(self, name: Option<&str>) -> Expr {
+        Expr::Function {
+            name: match name {
+                Some(n) => format!("{NAMED}{n}"),
+                None => VARIADIC.into(),
+            },
+            args: vec![self],
+            distinct: false,
+            star: false,
+            order_by: Vec::new(),
+            within_group: false,
+            filter: None,
+        }
+    }
+
+    /// An argument as it was given: its name, whether it is `VARIADIC`,
+    /// and its value.
+    pub fn as_argument(&self) -> (Option<&str>, bool, &Expr) {
+        if let Expr::Function { name, args, .. } = self
+            && let [value] = args.as_slice()
+        {
+            if let Some(n) = name.strip_prefix(NAMED) {
+                return (Some(n), false, value);
+            }
+            if name == VARIADIC {
+                return (None, true, value);
+            }
+        }
+        (None, false, self)
     }
 }
 

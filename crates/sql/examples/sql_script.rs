@@ -25,7 +25,8 @@ fn main() {
     )
     .unwrap();
     let mut s = Session::new(Arc::new(db));
-    for stmt in nucleus_sql::parser::parse(&sql).unwrap() {
+    for (stmt, text) in nucleus_sql::parser::parse_with_text(&sql).unwrap() {
+        s.note_text(&text);
         match s.run(&stmt, &[]) {
             Ok(Output::Command(tag)) => println!("{tag}"),
             Ok(Output::Rows { columns, rows }) => {

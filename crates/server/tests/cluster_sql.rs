@@ -1460,3 +1460,62 @@ fn a_locking_read_on_a_cluster_is_by_row() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Stored functions and procedures (§M30 A8): made through one server and
+/// called through another, what they write in the caller's transaction,
+/// on whichever ranges it is.
+#[test]
+fn routines_on_a_cluster() {
+    let root = temp("routines");
+    let (nodes, ports) = servers(&root, "oracle");
+    let (mut a, mut b) = (client(ports[0]), client(ports[1]));
+    run(
+        &mut a,
+        "CREATE TABLE stock (id INT PRIMARY KEY, n INT NOT NULL); \
+         INSERT INTO stock SELECT g, 10 FROM generate_series(1, 300) g; \
+         CREATE TABLE moves (id INT PRIMARY KEY, n INT)",
+    );
+    cut(&nodes, 4);
+    run(
+        &mut a,
+        "CREATE FUNCTION take(i INT, k INT) RETURNS INT LANGUAGE sql AS \
+         'INSERT INTO moves VALUES (i, k); UPDATE stock SET n = n - k WHERE id = i RETURNING n'; \
+         CREATE FUNCTION big(x INT) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS 'SELECT x > 290'; \
+         CREATE PROCEDURE put_back(i INT) LANGUAGE sql AS \
+         'UPDATE stock SET n = 10 WHERE id = i; DELETE FROM moves WHERE id = i'",
+    );
+    wait("the other server has it", || {
+        b.rows("SELECT count(*) FROM stock WHERE big(id)", &[])
+            .is_ok_and(|r| int(&r[0][0]) == 10)
+    });
+    let one = |c: &mut nucleus_client::Client, sql: &str| {
+        let r = c.rows(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        int(&r[0][0])
+    };
+    assert_eq!(one(&mut b, "SELECT take(7, 3)"), 7);
+    assert_eq!(one(&mut b, "SELECT take(299, 4)"), 6);
+    let moved = "SELECT count(*) FROM moves";
+    wait("the first server sees them", || one(&mut a, moved) == 2);
+    // It fails: nothing of it is there, on any range.
+    let e = b
+        .rows("SELECT take(8, 1), take(7, 1)", &[])
+        .expect_err("twice");
+    assert!(e.to_string().contains("23505"), "{e}");
+    assert_eq!(one(&mut b, moved), 2);
+    assert_eq!(one(&mut b, "SELECT n FROM stock WHERE id = 8"), 10);
+    run(&mut b, "CALL put_back(7)");
+    assert_eq!(one(&mut b, "SELECT n FROM stock WHERE id = 7"), 10);
+    assert_eq!(
+        one(&mut b, "SELECT sum(n) FROM stock WHERE NOT big(id)"),
+        2900
+    );
+    // Replaced through one, the other has the new one.
+    run(
+        &mut a,
+        "CREATE OR REPLACE FUNCTION big(x INT) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS 'SELECT x > 295'",
+    );
+    wait("the other server has the new one", || {
+        one(&mut b, "SELECT count(*) FROM stock WHERE big(id)") == 5
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}

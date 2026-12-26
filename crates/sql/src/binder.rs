@@ -7,6 +7,7 @@
 use nucleus_kv::KvTxn;
 
 mod sets;
+mod stored;
 pub(crate) mod view_write;
 
 use crate::ast::{self, BinaryOp, JoinKind, SelectItem, SetExpr, TableRef, UnaryOp};
@@ -593,7 +594,9 @@ fn elements_of(t: DataType) -> Result<Option<DataType>> {
 pub(crate) fn default_name(e: &ast::Expr) -> String {
     match e {
         ast::Expr::Column { name, .. } => name.clone(),
-        ast::Expr::Function { name, .. } if !name.starts_with("__") => name.clone(),
+        ast::Expr::Function { name, .. } if !name.starts_with("__") => {
+            crate::schemas::plain(name).to_string()
+        }
         ast::Expr::Cast { expr, .. } => default_name(expr),
         ast::Expr::Field { field, .. } => field.clone(),
         ast::Expr::Row(_) => "row".into(),
@@ -636,7 +639,7 @@ impl<'a> Binder<'a> {
             registry,
             outer: Vec::new(),
             unseen: Vec::new(),
-            params: Vec::new(),
+            params: crate::routines::frame().map_or_else(Vec::new, |f| f.types()),
             ctes: Vec::new(),
             locks: None,
             lock_within: None,
@@ -904,7 +907,7 @@ impl<'a> Binder<'a> {
             // One row that calls a set-returning function: as many rows as
             // it returns, as a `SELECT` of it.
             if let [row] = rows.as_slice()
-                && row.iter().any(|e| sets::contains_set(self.registry, e))
+                && row.iter().any(|e| sets::contains_set(self, e))
             {
                 let items = row.iter().map(|e| SelectItem::Expr {
                     expr: e.clone(),
@@ -1287,6 +1290,20 @@ impl<'a> Binder<'a> {
                 let (bound, _) = self.apply_signature(name, sig.args, typed)?;
                 (TableFunc::Call(f), bound, outs)
             }
+            None if self.is_stored(name)? => {
+                let (given, values) = stored::given(args)?;
+                let mut typed = Vec::new();
+                for a in values {
+                    typed.push(self.expr(a, &empty)?);
+                }
+                let (f, bound) = self.stored_rows(name, &given, typed, false)?;
+                let own = crate::schemas::plain(name);
+                let outs = match f.resolve(&[])?.columns.as_slice() {
+                    [(n, ty)] if n == own || n == f.name() => vec![(None, *ty)],
+                    many => many.iter().map(|(n, t)| (Some(n.clone()), *t)).collect(),
+                };
+                (TableFunc::Call(f), bound, outs)
+            }
             None => {
                 // A scalar function: one row.
                 let call = ast::Expr::Function {
@@ -1302,7 +1319,7 @@ impl<'a> Binder<'a> {
                 (TableFunc::Scalar, vec![x], vec![(None, t)])
             }
         };
-        let qual = alias.unwrap_or(name).to_string();
+        let qual = alias.unwrap_or(crate::schemas::plain(name)).to_string();
         let mut cols: Vec<ScopeCol> = outs
             .into_iter()
             .map(|(n, ty)| ScopeCol {
@@ -2019,9 +2036,14 @@ impl<'a> Binder<'a> {
                     return Ok(b);
                 }
                 if !named.is_empty() {
-                    return Err(Error::undefined_function(format!(
-                        "function {name} takes no named arguments"
-                    )));
+                    if !self.is_stored(name)? {
+                        return Err(Error::undefined_function(format!(
+                            "function {name} takes no named arguments"
+                        )));
+                    }
+                    let named = named.iter().map(|(n, e)| e.clone().marked(Some(n)));
+                    let args: Vec<ast::Expr> = args.iter().cloned().chain(named).collect();
+                    return self.function_ref(name, &args, *ordinality, alias.as_deref(), columns);
                 }
                 self.function_ref(name, args, *ordinality, alias.as_deref(), columns)
             }
@@ -2649,7 +2671,7 @@ impl<'a> Binder<'a> {
             || order_by.iter().any(|o| contains_window(&o.expr));
         // Set-returning functions: `GROUP BY`'s run on the rows grouped,
         // the others on what the list is computed from.
-        let is_set = |e: &ast::Expr| sets::contains_set(self.registry, e);
+        let is_set = |e: &ast::Expr| sets::contains_set(self, e);
         let with_sets = s
             .items
             .iter()
@@ -2661,15 +2683,14 @@ impl<'a> Binder<'a> {
         let (without, order_without);
         let (mut s, mut order_by) = (s, order_by);
         if with_sets {
-            let r = self.registry;
             let mut s2 = s.clone();
             let mut o2 = order_by.to_vec();
             let mut keys = Vec::new();
             let mut below = Vec::new();
             for e in &mut s2.group_by {
                 let mut key = self.group_item(e, &s.items, &scope)?.clone();
-                if sets::contains_set(r, &key) {
-                    sets::take(r, &mut key, &mut below, &[], true)?;
+                if sets::contains_set(self, &key) {
+                    sets::take(self, &mut key, &mut below, &[], true)?;
                     *e = key;
                 }
             }
@@ -2719,12 +2740,12 @@ impl<'a> Binder<'a> {
                     sets::place_keys(e, &keys);
                 }
             }
-            sets::take_items(r, &mut s2.items, &mut taken, &keys)?;
+            sets::take_items(self, &mut s2.items, &mut taken, &keys)?;
             for o in &mut o2 {
-                sets::take(r, &mut o.expr, &mut taken, &keys, true)?;
+                sets::take(self, &mut o.expr, &mut taken, &keys, true)?;
             }
             for e in &mut s2.distinct_on {
-                sets::take(r, e, &mut taken, &keys, true)?;
+                sets::take(self, e, &mut taken, &keys, true)?;
             }
             without = s2;
             order_without = o2;
@@ -3253,7 +3274,7 @@ impl<'a> Binder<'a> {
             "aggregate functions"
         } else if exprs().any(contains_window) {
             "window functions"
-        } else if exprs().any(|e| sets::contains_set(self.registry, e)) {
+        } else if exprs().any(|e| sets::contains_set(self, e)) {
             "set-returning functions in the target list"
         } else {
             return Ok(());
@@ -4413,6 +4434,11 @@ impl<'a> Binder<'a> {
         }))
     }
 
+    /// The last thing read is no table's column.
+    fn unread_origin(&self) {
+        self.last_origin.replace(None);
+    }
+
     fn column(&self, table: Option<&str>, name: &str, scope: &Scope) -> Result<Typed> {
         if let Some(i) = scope.find(table, name)? {
             self.read_column(&scope.cols[i])?;
@@ -4429,6 +4455,11 @@ impl<'a> Binder<'a> {
                     s.cols[i].ty,
                 ));
             }
+        }
+        // An argument of the routine whose body this is: after any column.
+        if let Some((i, ty)) = crate::routines::frame().and_then(|f| f.argument(table, name)) {
+            self.unread_origin();
+            return Ok((Expr::Param(i), Some(ty)));
         }
         // The names that are there, for the hint.
         let visible = |of: Option<&str>| -> Vec<&str> {
@@ -4478,6 +4509,22 @@ impl<'a> Binder<'a> {
                 None => e,
             },
         )
+    }
+
+    /// The routine `CALL name(args)` means and its arguments' values.
+    pub fn procedure(
+        &mut self,
+        name: &str,
+        args: &[ast::Expr],
+    ) -> Result<(std::sync::Arc<crate::routines::Routine>, Vec<Expr>)> {
+        let (given, values) = stored::given(args)?;
+        let mut bound = Vec::new();
+        for a in values {
+            bound.push(self.expr(a, &Scope::default())?);
+        }
+        let kind = crate::routines::RoutineKind::Procedure;
+        let (r, args) = self.stored_call(kind, name, &given, bound)?;
+        Ok((r, args.into_iter().map(|(x, _)| x).collect()))
     }
 
     fn subquery(&mut self, q: &ast::Query, scope: &Scope) -> Result<(Plan, Scope, bool)> {
@@ -5055,15 +5102,37 @@ impl<'a> Binder<'a> {
                         )));
                     }
                     Some(f) => f.clone(),
-                    None if sets::is_set(self.registry, name) => {
+                    None if self.is_stored(name)? => {
+                        if filter.is_some()
+                            || *within_group
+                            || *star
+                            || *distinct
+                            || !order_by.is_empty()
+                        {
+                            return Err(Error::wrong_object_type(format!(
+                                "DISTINCT, ORDER BY, FILTER or WITHIN GROUP specified, but {} is \
+                                 not an aggregate function",
+                                crate::schemas::shown(name)
+                            )));
+                        }
+                        let (given, values) = stored::given(args)?;
+                        let mut bound = Vec::new();
+                        for a in values {
+                            bound.push(sub(a, self)?);
+                        }
+                        return self.stored_scalar(name, &given, bound);
+                    }
+                    None if sets::is_set(self, name, args.len()) => {
                         return Err(Error::feature(format!(
                             "set-returning functions are not allowed here: {name}"
                         ))
                         .with_hint("Call it in the select list, or in FROM."));
                     }
                     None => {
-                        let e =
-                            Error::undefined_function(format!("function {name} does not exist"));
+                        let e = Error::undefined_function(format!(
+                            "function {} does not exist",
+                            crate::schemas::shown(name)
+                        ));
                         let names = self.registry.function_names();
                         let aggs = self.registry.aggregate_names();
                         let known = names

@@ -258,6 +258,7 @@ pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> 
             | Kind::Sequence
             | Kind::Server
             | Kind::Schema
+            | Kind::Function
     ) {
         return Ok(None);
     }
@@ -275,6 +276,7 @@ pub fn owner(txn: &dyn KvTxn, kind: Kind, name: &str) -> Result<Option<String>> 
             Kind::Secret => crate::secrets::get(txn, name)?.map(|s| s.owner),
             Kind::Model => crate::models::get(txn, name)?.map(|m| m.owner),
             Kind::Sequence => crate::sequences::get(txn, name)?.map(|s| s.owner),
+            Kind::Function => crate::routines::by_object(txn, name)?.map(|r| r.owner.clone()),
             _ => crate::usertypes::owner(txn, name)?,
         })
     })
@@ -467,12 +469,32 @@ pub fn default_acl(txn: &dyn KvTxn, role: &str, kind: Kind) -> Result<Acl> {
         .map(Option::unwrap_or_default)
 }
 
+/// What the functions `role` makes start with, wherever they are: anybody
+/// calls them, unless it was changed (then even nobody is kept).
+fn default_function_acl(txn: &dyn KvTxn, role: &str) -> Result<Acl> {
+    match txn.get(&defaults_key(role, Kind::Function))? {
+        Some(b) => decode(&b),
+        None => Ok(anybody_executes()),
+    }
+}
+
+fn anybody_executes() -> Acl {
+    let e = Entry {
+        privileges: EXECUTE,
+        ..Entry::default()
+    };
+    Acl::from([(PUBLIC.to_string(), e)])
+}
+
 /// Stores `role`'s default privileges for objects of `kind`.
 pub fn put_default_acl(txn: &mut dyn KvTxn, role: &str, kind: Kind, acl: &Acl) -> Result<()> {
-    if acl
-        .values()
-        .all(|e| e.privileges == 0 && e.columns.is_empty())
-    {
+    let usual = if kind == Kind::Function && defaults_of(role).1.is_none() {
+        *acl == anybody_executes()
+    } else {
+        acl.values()
+            .all(|e| e.privileges == 0 && e.columns.is_empty())
+    };
+    if usual {
         txn.delete(&defaults_key(role, kind))?;
     } else {
         txn.put(&defaults_key(role, kind), &encode(acl))?;
@@ -495,6 +517,7 @@ pub fn all_defaults(txn: &dyn KvTxn) -> Result<Vec<(String, Kind, Acl)>> {
         };
         let kind = match rest.get(at + 1) {
             Some(1) => Kind::Table,
+            Some(3) => Kind::Function,
             _ => continue,
         };
         out.push((
@@ -527,6 +550,24 @@ pub fn on_create_table(txn: &mut dyn KvTxn, table: &str, owner: &str) -> Result<
         into.grantable |= e.grantable;
     }
     put_acl(txn, Kind::Table, table, &acl)
+}
+
+/// A new function's or procedure's (its object's name): the same.
+pub fn on_create_routine(txn: &mut dyn KvTxn, r: &crate::routines::Routine) -> Result<()> {
+    let mut acl = default_function_acl(&*txn, &r.owner)?;
+    let here = defaults_in(&r.owner, schemas::schema_of(&r.name));
+    for (grantee, e) in default_acl(&*txn, &here, Kind::Function)? {
+        let into = acl.entry(grantee).or_default();
+        into.privileges |= e.privileges;
+        into.grantable |= e.grantable;
+    }
+    if acl == anybody_executes() {
+        return Ok(());
+    }
+    let owner = acl.entry(r.owner.clone()).or_default();
+    owner.privileges |= EXECUTE;
+    owner.grantable |= EXECUTE;
+    put_acl(txn, Kind::Function, &r.object(), &acl)
 }
 
 // ------------------------------------------------------------- checking
@@ -747,6 +788,7 @@ impl Default for Checker {
 
 /// `42501`: the privilege missing, and the object.
 pub fn denied(kind: Kind, name: &str, privilege: u32, column: Option<&str>) -> Error {
+    let name = crate::routines::shown_object(name);
     let p = names(privilege).join(", ");
     Error::insufficient_privilege(match column {
         Some(c) => format!(
@@ -766,6 +808,8 @@ pub struct Target {
     pub kind: Kind,
     /// The objects (`ALL TABLES IN SCHEMA public` is expanded when run).
     pub objects: Vec<String>,
+    /// The functions and procedures, by name and arguments.
+    pub routines: Vec<crate::routines::Naming>,
     /// `ALL TABLES IN SCHEMA s`.
     pub all_in_schema: Option<String>,
 }
@@ -868,9 +912,10 @@ pub fn grant(
             let allowed = mayg(column.as_deref()) & bits;
             if allowed != *bits {
                 return Err(Error::insufficient_privilege(format!(
-                    "permission denied: no grant option for {} on {} {object}",
+                    "permission denied: no grant option for {} on {} {}",
                     names(bits & !allowed).join(", "),
-                    target.kind.word()
+                    target.kind.word(),
+                    crate::routines::shown_object(object)
                 )));
             }
         }
@@ -915,9 +960,12 @@ pub fn grant(
     Ok(())
 }
 
-/// `ALTER DEFAULT PRIVILEGES [FOR ROLE r] GRANT | REVOKE … ON TABLES …`.
+/// `ALTER DEFAULT PRIVILEGES [FOR ROLE r] GRANT | REVOKE … ON TABLES |
+/// FUNCTIONS …`.
+#[allow(clippy::too_many_arguments)]
 pub fn alter_defaults(
     txn: &mut dyn KvTxn,
+    kind: Kind,
     for_role: Option<&str>,
     in_schemas: &[String],
     privileges: Option<u32>,
@@ -932,7 +980,14 @@ pub fn alter_defaults(
             "permission denied: default privileges of role \"{role}\""
         )));
     }
-    let bits = privileges.unwrap_or(Kind::Table.privileges());
+    let bits = privileges.unwrap_or(kind.privileges());
+    if bits & !kind.privileges() != 0 {
+        return Err(Error::invalid_grant(format!(
+            "invalid privilege type {} for {}",
+            names(bits & !kind.privileges()).join(", "),
+            kind.word()
+        )));
+    }
     let mut of = Vec::new();
     for schema in in_schemas {
         if !schemas::exists(&*txn, schema)? {
@@ -944,7 +999,10 @@ pub fn alter_defaults(
         of.push(role);
     }
     for owner in &of {
-        let mut acl = default_acl(&*txn, owner, Kind::Table)?;
+        let mut acl = match (kind, defaults_of(owner).1) {
+            (Kind::Function, None) => default_function_acl(&*txn, owner)?,
+            _ => default_acl(&*txn, owner, kind)?,
+        };
         for g in grantees {
             let e = acl.entry(g.clone()).or_default();
             if revoke {
@@ -958,7 +1016,7 @@ pub fn alter_defaults(
             }
         }
         acl.retain(|_, e| e.privileges != 0);
-        put_default_acl(txn, owner, Kind::Table, &acl)?;
+        put_default_acl(txn, owner, kind, &acl)?;
     }
     Ok(())
 }
@@ -1161,6 +1219,12 @@ pub fn authorize_ddl(
                     REFERENCES,
                     Some(&parent.columns[k].name),
                 )?;
+            }
+        }
+        // (One in place of another is its owner's, checked where it is made.)
+        Statement::CreateRoutine(r) => {
+            if crate::routines::named(txn, &r.name)?.is_empty() {
+                create(&r.name)?;
             }
         }
         Statement::CreateComposite { name, attributes } => {

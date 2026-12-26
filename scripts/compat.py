@@ -135,6 +135,7 @@ FORMATS = [
     ("enums", "disk", "crates/sql/src/enums.rs", r"VERSION"),
     ("domains", "disk", "crates/sql/src/usertypes.rs", r"VERSION"),
     ("composite types", "disk", "crates/sql/src/composites.rs", r"VERSION"),
+    ("routines", "disk", "crates/sql/src/routines.rs", r"ROUTINE_VERSION"),
     ("roles", "disk", "crates/sql/src/roles.rs", r"VERSION"),
     ("privileges", "disk", "crates/sql/src/privileges.rs", r"VERSION"),
     ("policies", "disk", "crates/sql/src/policies.rs", r"VERSION"),

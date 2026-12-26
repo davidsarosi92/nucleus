@@ -12,7 +12,8 @@
 //! collections, each after what it is made from) with their columns, keys, unique
 //! constraints and checks; then indexes, statistics objects, foreign keys
 //! (after every table, so cycles need no order), comments, the tables'
-//! settings (storage, expiry, subjects, row security) and policies.
+//! settings (storage, expiry, subjects, row security) and policies.  A
+//! routine comes after what it names and before what calls it.
 //!
 //! The law ([`tests`] and `crates/sql/tests/definitions.rs`): a schema's
 //! definitions run on an empty database give the same definitions.
@@ -38,7 +39,9 @@ pub struct Definition {
     /// `table`, `partition`, `memory store`, `chunk table`, `collection`,
     /// `column`,
     /// `constraint`, `index`, `statistics`, `foreign key`, `comment`,
-    /// `storage`, `expiry`, `subject`, `row security`, `policy`.
+    /// `storage`, `expiry`, `subject`, `row security`, `policy`,
+    /// `function`, `procedure`, `routine comment`, and `setting` before
+    /// them.
     pub kind: &'static str,
     /// The object's name (a column's, a constraint's, …; a comment's
     /// object).
@@ -1099,6 +1102,132 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
             sql.push_str(&format!(" WITH CHECK ({c})"));
         }
         def("policy", &p.name, Some(&p.table), sql);
+    }
+    with_routines(out, crate::routines::all(txn)?)
+}
+
+/// What comes before the routines' definitions.
+pub(crate) const BODIES_UNSEEN: &str = "SET check_function_bodies = off";
+
+/// Whether `sql` has `name`'s last part as a word of its own (`called`:
+/// before a parenthesis).
+fn mentions(sql: &str, name: &str, called: bool) -> bool {
+    use crate::lexer::Token;
+    let plain = crate::schemas::plain(name);
+    let Ok(toks) = crate::lexer::tokenize_spans(sql) else {
+        return true;
+    };
+    (0..toks.len()).any(|i| {
+        matches!(&toks[i].0, Token::Word(w) | Token::Quoted(w) if w == plain)
+            && (!called || matches!(toks.get(i + 1).map(|t| &t.0), Some(Token::Op("("))))
+    })
+}
+
+/// `defs` with the routines among them: each after the types it takes and
+/// what its body of SQL itself names, and before what calls it — last, if
+/// nothing does.  A body given as a string holds nothing: it is not looked
+/// at as it is made (the setting before them all; as `pg_dump` does), for
+/// it may name what the path of another session finds.
+fn with_routines(
+    defs: Vec<Definition>,
+    routines: Vec<crate::routines::Routine>,
+) -> Result<Vec<Definition>> {
+    if routines.is_empty() {
+        return Ok(defs);
+    }
+    struct Sorting {
+        /// The definitions, those given and then the routines'.
+        defs: Vec<Option<Definition>>,
+        /// What each needs before it.
+        needs: Vec<Vec<usize>>,
+        out: Vec<Definition>,
+    }
+    impl Sorting {
+        /// Places `i` after what it needs, but what waits for it.
+        fn place(&mut self, i: usize) {
+            let Some(d) = self.defs[i].take() else {
+                return;
+            };
+            for n in std::mem::take(&mut self.needs[i]) {
+                self.place(n);
+            }
+            self.out.push(d);
+        }
+    }
+    let given = defs.len();
+    // What a definition makes that a routine may name.
+    let made = |d: &Definition| match d.kind {
+        "type" | "domain" | "schema" | "model" | "property graph" | "sequence" => {
+            Some(d.name.clone())
+        }
+        "comment" | "type comment" | "domain comment" | "policy" | "row security" | "storage"
+        | "expiry" | "subject" | "foreign key" | "statistics" => None,
+        _ => d.table.clone(),
+    };
+    let made: Vec<Option<String>> = defs.iter().map(made).collect();
+    let mut needs: Vec<Vec<usize>> = Vec::with_capacity(given + routines.len());
+    for d in &defs {
+        let calls = |r: &crate::routines::Routine| mentions(&d.sql, &r.name, true);
+        needs.push(
+            (routines.iter().enumerate())
+                .filter(|(_, r)| calls(r))
+                .map(|(i, _)| given + i)
+                .collect(),
+        );
+    }
+    let mut all = defs;
+    for r in &routines {
+        let head = format!("{} {}", r.arguments(true), r.result().unwrap_or_default());
+        let body = if r.atomic { r.body.as_str() } else { "" };
+        let named = |name: &str| {
+            [body, &head].iter().any(|t| mentions(t, name, false))
+                || crate::schemas::schema_of(&r.name) == name
+        };
+        let mut n: Vec<usize> = (0..given)
+            .filter(|&i| made[i].as_deref().is_some_and(named))
+            .collect();
+        n.extend(
+            (routines.iter().enumerate())
+                .filter(|(_, o)| o.object() != r.object() && mentions(body, &o.name, true))
+                .map(|(i, _)| given + i),
+        );
+        needs.push(n);
+        all.push(Definition {
+            kind: r.kind.word(),
+            name: r.identity(),
+            table: None,
+            sql: r.definition(),
+        });
+    }
+    let mut s = Sorting {
+        out: Vec::with_capacity(all.len() + 1),
+        defs: all.into_iter().map(Some).collect(),
+        needs,
+    };
+    s.out.push(Definition {
+        kind: "setting",
+        name: crate::routines::CHECK_BODIES.into(),
+        table: None,
+        sql: BODIES_UNSEEN.into(),
+    });
+    for i in 0..s.defs.len() {
+        s.place(i);
+    }
+    let mut out = s.out;
+    for r in &routines {
+        if let Some(c) = &r.comment {
+            out.push(Definition {
+                kind: "routine comment",
+                name: r.identity(),
+                table: None,
+                sql: format!(
+                    "COMMENT ON {} {} IS {}",
+                    r.kind.word().to_uppercase(),
+                    r.identity(),
+                    literal(c)
+                ),
+            });
+        }
     }
     Ok(out)
 }

@@ -416,6 +416,30 @@ queue or a stream for what must not be missed.
 `PREPARE name AS … $1 …`, `EXECUTE name(value)`, `DEALLOCATE name`; from
 a program prefer the driver's own parameters.
 
+**Stored functions and procedures** (SQL bodies, PostgreSQL's syntax):
+
+```sql
+CREATE FUNCTION net(gross numeric, rate numeric DEFAULT 0.27) RETURNS numeric
+  LANGUAGE sql IMMUTABLE AS $$ SELECT gross / (1 + rate) $$;
+CREATE FUNCTION cheap(most numeric) RETURNS TABLE (item_id int, label text)
+  LANGUAGE sql STABLE AS $$ SELECT id, name FROM items WHERE price <= most $$;
+SELECT net(100), net(100, rate => 0.05);  SELECT * FROM cheap(10);
+CREATE PROCEDURE sell(which int, many int) LANGUAGE sql AS $$
+  UPDATE items SET stock = stock - many WHERE id = which;
+  INSERT INTO sales (item, quantity) VALUES (which, many) $$;
+CALL sell(7, 2);
+```
+
+In a body a column goes before an argument of the same name: name
+arguments unlike columns.  Declare what only reads `STABLE`, what depends
+on its arguments alone `IMMUTABLE`.  What it writes commits or rolls back
+with the statement that calls it.
+**WARNING:** `SECURITY DEFINER` runs a function with its owner's rights for
+whoever may call it — everybody, by default — and reads other systems with
+the owner's login: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC`, grant it
+to who needs it, give it `SET search_path = …` and an owner with few rights.
+**WARNING:** a function or procedure cannot write a foreign table (`0A000`).
+
 **The past:** when the server keeps history (`nucleus server --history
 7d`; `SELECT * FROM nc_catalog.history` shows how far back), read a
 time: `BEGIN READ ONLY AS OF TIMESTAMP now() - interval '1 hour'` (the

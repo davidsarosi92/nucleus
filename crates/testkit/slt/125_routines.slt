@@ -1,0 +1,733 @@
+# Stored functions and procedures in SQL (PLAN.md §M30 A8 F1).
+
+statement ok
+CREATE TABLE item (id integer PRIMARY KEY, name text, price numeric, n integer DEFAULT 0)
+
+statement ok
+INSERT INTO item VALUES (1, 'pen', 1.50, 10), (2, 'cup', 4.00, 5), (3, 'bag', 25.00, 0)
+
+# A value.
+
+statement ok
+CREATE FUNCTION twice(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'
+
+query I
+SELECT twice(21)
+----
+42
+
+query II
+SELECT id, twice(n) FROM item ORDER BY id
+----
+1 20
+2 10
+3 0
+
+query I
+SELECT id FROM item WHERE twice(n) = 10
+----
+2
+
+query I
+SELECT twice(count(*)::integer) FROM item
+----
+6
+
+statement ok
+CREATE FUNCTION price_of(integer) RETURNS numeric LANGUAGE sql STABLE AS $$ SELECT price FROM item WHERE id = $1 $$
+
+query R
+SELECT price_of(2)
+----
+4.000
+
+query T
+SELECT price_of(9) IS NULL
+----
+t
+
+# A column goes before an argument of its name; the function's name says which.
+
+statement ok
+CREATE FUNCTION named(id integer) RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM item WHERE item.id = named.id'
+
+query I
+SELECT named(2)
+----
+1
+
+statement ok
+CREATE FUNCTION hidden(id integer) RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM item WHERE item.id = id'
+
+query I
+SELECT hidden(2)
+----
+3
+
+# Defaults, names, VARIADIC.
+
+statement ok
+CREATE FUNCTION area(w integer, h integer DEFAULT 3, unit text DEFAULT 'cm') RETURNS text LANGUAGE sql AS $$ SELECT (w * h)::text || ' ' || unit $$
+
+query TTTT
+SELECT area(2), area(2, 5), area(2, unit => 'm'), area(h => 1, w => 7)
+----
+6 cm 10 cm 6 m 7 cm
+
+statement error 42883
+SELECT area()
+
+statement error 42883
+SELECT area(2, depth => 1)
+
+statement error 42601
+SELECT area(w => 2, 3)
+
+statement ok
+CREATE FUNCTION most(VARIADIC v integer[]) RETURNS integer LANGUAGE sql AS 'SELECT max(x) FROM unnest(v) x'
+
+query III
+SELECT most(1, 7, 3), most(4), most(VARIADIC ARRAY[8, 9])
+----
+7 4 9
+
+# Overloading.
+
+statement ok
+CREATE FUNCTION kind(integer) RETURNS text LANGUAGE sql AS $$ SELECT 'integer' $$
+
+statement ok
+CREATE FUNCTION kind(text) RETURNS text LANGUAGE sql AS $$ SELECT 'text' $$
+
+statement ok
+CREATE FUNCTION kind(double precision) RETURNS text LANGUAGE sql AS $$ SELECT 'float' $$
+
+query TTTT
+SELECT kind(1), kind('1'), kind(1.5), kind(2::bigint)
+----
+integer text float float
+
+statement error 42723
+CREATE FUNCTION kind(integer) RETURNS text LANGUAGE sql AS $$ SELECT 'again' $$
+
+statement error 42725
+DROP FUNCTION kind
+
+statement ok
+DROP FUNCTION kind(text)
+
+statement error 42883
+DROP FUNCTION kind(text)
+
+statement ok
+DROP FUNCTION IF EXISTS kind(text)
+
+# Rows.
+
+statement ok
+CREATE FUNCTION cheap(most numeric) RETURNS TABLE (id integer, label text) LANGUAGE sql AS $$ SELECT id, upper(name) FROM item WHERE price <= most ORDER BY id $$
+
+query IT
+SELECT * FROM cheap(5)
+----
+1 PEN
+2 CUP
+
+query T
+SELECT c.label FROM cheap(5) c WHERE c.id = 2
+----
+CUP
+
+query ITI
+SELECT i.id, c.label, c.id FROM item i, LATERAL cheap(i.price) c WHERE i.id < 3 ORDER BY 1, 3
+----
+1 PEN 1
+2 PEN 1
+2 CUP 2
+
+statement ok
+CREATE FUNCTION items() RETURNS SETOF item LANGUAGE sql AS 'SELECT * FROM item ORDER BY id DESC'
+
+query IT
+SELECT id, name FROM items() LIMIT 2
+----
+3 bag
+2 cup
+
+statement ok
+CREATE FUNCTION upto(n integer) RETURNS SETOF integer LANGUAGE sql AS 'SELECT * FROM generate_series(1, n)'
+
+query II
+SELECT id, upto(id) FROM item WHERE id < 3 ORDER BY 1, 2
+----
+1 1
+2 1
+2 2
+
+query I
+SELECT sum(x) FROM upto(4) AS t(x)
+----
+10
+
+query I
+SELECT upto FROM upto(2)
+----
+1
+2
+
+# OUT arguments.
+
+statement ok
+CREATE FUNCTION extent(OUT low numeric, OUT high numeric) LANGUAGE sql AS 'SELECT min(price), max(price) FROM item'
+
+query RR
+SELECT low, high FROM extent()
+----
+1.500 25.000
+
+query T
+SELECT extent()
+----
+(1.50,25.00)
+
+statement ok
+CREATE FUNCTION next_of(INOUT x integer) LANGUAGE sql AS 'SELECT x + 1'
+
+query I
+SELECT next_of(4)
+----
+5
+
+# STRICT.
+
+statement ok
+CREATE FUNCTION calm(a integer, b integer) RETURNS integer LANGUAGE sql STRICT AS 'SELECT 1'
+
+statement ok
+CREATE FUNCTION wild(a integer, b integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'
+
+query TT
+SELECT calm(1, NULL) IS NULL, wild(1, NULL)
+----
+t 1
+
+# RETURN and BEGIN ATOMIC.
+
+statement ok
+CREATE FUNCTION half(x integer) RETURNS integer RETURN x / 2
+
+query I
+SELECT half(9)
+----
+4
+
+statement ok
+CREATE FUNCTION named_like(p text) RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT count(*) FROM item WHERE name LIKE p; END
+
+query I
+SELECT named_like('%a%')
+----
+1
+
+# A function that writes: the query goes on seeing what it began with.
+
+statement ok
+CREATE TABLE seen (id serial PRIMARY KEY, what text)
+
+statement ok
+CREATE FUNCTION note(w text) RETURNS bigint LANGUAGE sql AS $$ INSERT INTO seen (what) VALUES (w); SELECT count(*) FROM seen $$
+
+query I
+SELECT note('a')
+----
+1
+
+query II rowsort
+SELECT note(name), (SELECT count(*) FROM seen) FROM item
+----
+2 1
+3 1
+4 1
+
+query I
+SELECT count(*) FROM seen
+----
+4
+
+statement ok
+INSERT INTO seen (what) SELECT 'n' || note('b')
+
+query T rowsort
+SELECT what FROM seen WHERE id > 4
+----
+b
+n5
+
+statement ok
+CREATE FUNCTION still(w text) RETURNS void LANGUAGE sql STABLE AS $$ INSERT INTO seen (what) VALUES (w) $$
+
+statement error 0A000
+SELECT still('x')
+
+# Another's row, and its own.
+
+statement ok
+CREATE FUNCTION take_one(i integer) RETURNS integer LANGUAGE sql AS 'UPDATE item SET n = n - 1 WHERE id = i RETURNING n'
+
+query I
+SELECT take_one(1)
+----
+9
+
+query I
+SELECT n FROM item WHERE id = 1
+----
+9
+
+statement error 27000
+UPDATE item SET n = take_one(id) + 100 WHERE id = 2
+
+query I
+SELECT n FROM item WHERE id = 2
+----
+5
+
+# Failing, it leaves nothing behind.
+
+statement ok
+CREATE FUNCTION fails() RETURNS integer LANGUAGE sql AS $$ INSERT INTO seen (what) VALUES ('lost'); SELECT 1 / 0 $$
+
+statement error 22012
+SELECT fails()
+
+query I
+SELECT count(*) FROM seen WHERE what = 'lost'
+----
+0
+
+# void
+
+statement ok
+CREATE FUNCTION forget(w text) RETURNS void LANGUAGE sql AS 'DELETE FROM seen WHERE what = w'
+
+query T
+SELECT forget('b') IS NULL
+----
+t
+
+query I
+SELECT count(*) FROM seen WHERE what = 'b'
+----
+0
+
+# Procedures.
+
+statement ok
+CREATE PROCEDURE sell(i integer, many integer DEFAULT 1) LANGUAGE sql AS $$ UPDATE item SET n = n - many WHERE id = i; INSERT INTO seen (what) VALUES ('sold ' || many) $$
+
+statement ok
+CALL sell(1, 2)
+
+statement ok
+CALL sell(many => 3, i => 1)
+
+query I
+SELECT n FROM item WHERE id = 1
+----
+4
+
+statement error 42809
+SELECT sell(1)
+
+statement error 42809
+CALL twice(1)
+
+statement error 42883
+CALL nothing_there(1)
+
+statement error 42883
+DROP FUNCTION sell
+
+statement ok
+DROP PROCEDURE sell
+
+# In place of the one there.
+
+statement error 42P13
+CREATE OR REPLACE FUNCTION twice(x integer) RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$
+
+statement error 42P13
+CREATE OR REPLACE FUNCTION twice(y integer) RETURNS integer LANGUAGE sql AS 'SELECT y'
+
+statement ok
+CREATE OR REPLACE FUNCTION twice(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x + x + 0'
+
+query I
+SELECT twice(4)
+----
+8
+
+# Refused as it is made.
+
+statement error 42P13
+CREATE FUNCTION bad() RETURNS integer LANGUAGE sql AS 'SELECT 1, 2'
+
+statement error 42P13
+CREATE FUNCTION bad() RETURNS integer LANGUAGE sql AS $$ SELECT DATE '2026-01-01' $$
+
+statement error 42P13
+CREATE FUNCTION bad() RETURNS integer LANGUAGE sql AS 'DELETE FROM seen'
+
+statement error 42P01
+CREATE FUNCTION bad() RETURNS integer LANGUAGE sql AS 'SELECT id FROM no_such'
+
+statement error 42703
+CREATE FUNCTION bad(x integer) RETURNS integer LANGUAGE sql AS 'SELECT y'
+
+statement error 42P13
+CREATE FUNCTION bad(x integer DEFAULT 1, y integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'
+
+statement error 42P13
+CREATE FUNCTION bad(x integer, x text) RETURNS integer LANGUAGE sql AS 'SELECT 1'
+
+statement error 42P13
+CREATE FUNCTION bad() LANGUAGE sql AS 'SELECT 1'
+
+statement error 42704
+CREATE FUNCTION bad() RETURNS integer LANGUAGE nonesuch AS 'SELECT 1'
+
+# One calls another, and itself.
+
+statement ok
+CREATE FUNCTION four_times(x integer) RETURNS integer LANGUAGE sql AS 'SELECT twice(twice(x))'
+
+query I
+SELECT four_times(3)
+----
+12
+
+statement ok
+CREATE FUNCTION fact(n integer) RETURNS numeric LANGUAGE sql AS 'SELECT 1::numeric'
+
+statement ok
+CREATE OR REPLACE FUNCTION fact(n integer) RETURNS numeric LANGUAGE sql AS 'SELECT CASE WHEN n <= 1 THEN 1 ELSE n * fact(n - 1) END'
+
+query R
+SELECT fact(20)
+----
+2432902008176640000.000
+
+# Schemas.
+
+statement ok
+CREATE SCHEMA shop
+
+statement ok
+CREATE FUNCTION shop.twice(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x * 200'
+
+query II
+SELECT twice(1), shop.twice(1)
+----
+2 200
+
+statement ok
+ALTER FUNCTION shop.twice(integer) RENAME TO double_it
+
+query I
+SELECT shop.double_it(1)
+----
+200
+
+statement ok
+ALTER FUNCTION shop.double_it SET SCHEMA public
+
+query I
+SELECT double_it(1)
+----
+200
+
+statement ok
+COMMENT ON FUNCTION double_it(integer) IS 'times 200'
+
+statement ok
+ALTER FUNCTION double_it(integer) IMMUTABLE STRICT
+
+# A setting of its own while it runs.
+
+statement ok
+CREATE FUNCTION mine() RETURNS text LANGUAGE sql SET app.who = 'the function' AS $$ SELECT current_setting('app.who') $$
+
+query T
+SELECT mine()
+----
+the function
+
+query I
+SELECT count(*) FROM cheap(most => 5)
+----
+2
+
+# What calls one keeps it; CASCADE takes both.
+
+statement ok
+CREATE FUNCTION up(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT upper(t)'
+
+statement ok
+CREATE FUNCTION up(n integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT n + 1'
+
+statement ok
+CREATE TABLE used (id integer DEFAULT up(6), name text CHECK (up(name) <> 'NO'), big text GENERATED ALWAYS AS (up(name)) STORED)
+
+statement ok
+CREATE INDEX used_up ON used (up(name))
+
+statement ok
+CREATE VIEW seen_up AS SELECT up(name) AS u FROM used
+
+statement ok
+INSERT INTO used (name) VALUES ('yes'), ('may')
+
+statement error 23514
+INSERT INTO used (name) VALUES ('no')
+
+query ITTT rowsort
+SELECT id, name, big, u FROM used, seen_up WHERE up(name) = u
+----
+7 may MAY MAY
+7 yes YES YES
+
+statement error 2BP01
+DROP FUNCTION up(text)
+
+statement error 2BP01
+DROP FUNCTION up(integer)
+
+statement ok
+DROP VIEW seen_up
+
+statement error 2BP01
+DROP FUNCTION up(text)
+
+statement ok
+CREATE VIEW seen_up AS SELECT up(name) AS u, up(id) AS n FROM used
+
+statement ok
+CREATE FUNCTION calls_up() RETURNS text LANGUAGE sql AS $$ SELECT up('x'::text) $$
+
+statement ok
+CREATE FUNCTION holds_up() RETURNS text RETURN up('x'::text)
+
+statement ok
+DROP FUNCTION up(text) CASCADE
+
+query I
+SELECT id FROM used ORDER BY id
+----
+7
+7
+
+statement error 42703
+SELECT big FROM used
+
+statement error 42P01
+SELECT * FROM seen_up
+
+statement error 42883
+SELECT holds_up()
+
+statement error 42883
+SELECT calls_up()
+
+statement ok
+INSERT INTO used (name) VALUES ('no')
+
+# A relation and a type a routine of SQL itself names, or returns.
+
+statement ok
+CREATE FUNCTION how_many() RETURNS bigint BEGIN ATOMIC SELECT count(*) FROM used; END
+
+statement ok
+CREATE FUNCTION all_used() RETURNS SETOF used LANGUAGE sql AS 'SELECT * FROM used'
+
+statement error 2BP01
+DROP TABLE used
+
+statement ok
+ALTER TABLE used RENAME TO spent
+
+query I
+SELECT how_many()
+----
+3
+
+statement error 42P01
+SELECT * FROM all_used()
+
+statement ok
+CREATE OR REPLACE FUNCTION all_used() RETURNS SETOF spent LANGUAGE sql AS 'SELECT * FROM spent'
+
+query I
+SELECT count(*) FROM all_used()
+----
+3
+
+statement ok
+DROP TABLE spent CASCADE
+
+statement error 42883
+SELECT how_many()
+
+statement error 42883
+SELECT * FROM all_used()
+
+statement ok
+CREATE TYPE hue AS ENUM ('red', 'blue')
+
+statement ok
+CREATE FUNCTION is_red(h hue) RETURNS boolean LANGUAGE sql AS $$ SELECT h = 'red' $$
+
+statement error 2BP01
+DROP TYPE hue
+
+statement ok
+ALTER TYPE hue RENAME TO tint
+
+query T
+SELECT is_red('red'::tint)
+----
+t
+
+statement ok
+DROP TYPE tint CASCADE
+
+statement error 42883
+SELECT is_red('red')
+
+# Renamed, what calls it follows.
+
+statement ok
+CREATE FUNCTION tax(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'
+
+statement ok
+CREATE TABLE bill (n integer, CHECK (tax(n) < 100))
+
+statement ok
+CREATE VIEW taxed AS SELECT tax(n) AS t FROM bill
+
+statement ok
+CREATE FUNCTION twice_taxed(x integer) RETURNS integer RETURN tax(tax(x))
+
+statement ok
+ALTER FUNCTION tax(integer) RENAME TO levy
+
+statement ok
+INSERT INTO bill VALUES (7)
+
+query II
+SELECT t, twice_taxed(1) FROM taxed
+----
+14 4
+
+statement error 23514
+INSERT INTO bill VALUES (70)
+
+statement ok
+CREATE SCHEMA duties
+
+statement ok
+ALTER FUNCTION levy(integer) SET SCHEMA duties
+
+query II
+SELECT t, twice_taxed(1) FROM taxed
+----
+14 4
+
+statement ok
+ALTER SCHEMA duties RENAME TO customs
+
+query II
+SELECT t, twice_taxed(1) FROM taxed
+----
+14 4
+
+statement error 2BP01
+DROP SCHEMA customs
+
+statement ok
+DROP SCHEMA customs CASCADE
+
+statement error 42P01
+SELECT * FROM taxed
+
+statement ok
+INSERT INTO bill VALUES (70)
+
+# Two that call each other.
+
+statement ok
+CREATE FUNCTION even(n integer) RETURNS boolean LANGUAGE sql AS 'SELECT true'
+
+statement ok
+CREATE FUNCTION odd(n integer) RETURNS boolean RETURN CASE WHEN n = 0 THEN false ELSE even(n - 1) END
+
+statement ok
+CREATE OR REPLACE FUNCTION even(n integer) RETURNS boolean RETURN CASE WHEN n = 0 THEN true ELSE odd(n - 1) END
+
+query TT
+SELECT even(10), odd(10)
+----
+t f
+
+statement error 2BP01
+DROP FUNCTION even
+
+statement ok
+DROP FUNCTION even, odd
+
+# A body not looked at.
+
+statement ok
+SET check_function_bodies = off
+
+statement ok
+CREATE FUNCTION early() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM later_on'
+
+statement ok
+RESET check_function_bodies
+
+statement error 42P01
+SELECT early()
+
+statement ok
+CREATE TABLE later_on (x integer DEFAULT 1, n bigint DEFAULT early())
+
+statement ok
+INSERT INTO later_on DEFAULT VALUES
+
+statement ok
+INSERT INTO later_on DEFAULT VALUES
+
+query I
+SELECT n FROM later_on ORDER BY n
+----
+0
+1
+
+# OUT arguments of a procedure are given, and not read.
+
+statement ok
+CREATE PROCEDURE counted(what text, OUT n bigint) LANGUAGE sql AS 'SELECT count(*) FROM item WHERE name = what'
+
+query I
+CALL counted('pen', NULL)
+----
+1
+
+statement error 42883
+CALL counted('pen')
+
+statement ok
+DROP PROCEDURE counted(text)
+
+statement error 42P13
+CREATE PROCEDURE counted(what text DEFAULT 'a', OUT n bigint) LANGUAGE sql AS 'SELECT 1::bigint'

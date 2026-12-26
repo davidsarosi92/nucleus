@@ -125,7 +125,7 @@ fn decode(name: &str, b: &[u8]) -> Result<UserType> {
     })
 }
 
-fn put(txn: &mut dyn KvTxn, t: &UserType) -> Result<()> {
+pub(crate) fn put(txn: &mut dyn KvTxn, t: &UserType) -> Result<()> {
     let d = &t.domain;
     let mut w = Writer::default();
     w.u8(VERSION).u8(DOMAIN).str(&t.owner);
@@ -341,7 +341,7 @@ impl Held {
 }
 
 /// A domain's condition `text`, over `VALUE` of type `ty` (column 0).
-fn condition(txn: &dyn KvTxn, reg: &Registry, ty: DataType, text: &str) -> Result<Expr> {
+pub(crate) fn condition(txn: &dyn KvTxn, reg: &Registry, ty: DataType, text: &str) -> Result<Expr> {
     let scope = Scope {
         cols: vec![ScopeCol {
             table: None,
@@ -723,6 +723,7 @@ fn rename(txn: &mut dyn KvTxn, reg: &Registry, mut t: UserType, to: &str) -> Res
             put(txn, &d)?;
         }
     }
+    crate::routine_uses::type_renamed(txn, &from, to)?;
     for mut table in crate::catalog::tables(&*txn)? {
         let mut changed = false;
         for c in &mut table.columns {
@@ -751,7 +752,7 @@ pub fn comment(txn: &mut dyn KvTxn, name: &str, text: Option<&str>) -> Result<()
 }
 
 /// Whether `ty` is type `name` of the database's, or an array of it.
-fn is_of(ty: DataType, name: &str) -> bool {
+pub(crate) fn is_of(ty: DataType, name: &str) -> bool {
     match ty.element().unwrap_or(ty) {
         DataType::Enum(e) => e.name() == name,
         DataType::Composite(c) => c.name() == name,
@@ -760,7 +761,7 @@ fn is_of(ty: DataType, name: &str) -> bool {
 }
 
 /// `ty` with type `from` (an enum or a composite one) called `to`.
-fn called(ty: DataType, from: &str, to: &str) -> DataType {
+pub(crate) fn called(ty: DataType, from: &str, to: &str) -> DataType {
     match ty {
         DataType::Array(e) if is_of(*e, from) => called(*e, from, to)
             .array_of()
@@ -810,6 +811,7 @@ pub fn rename_type(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) ->
         crate::enums::put(txn, &e)?;
     }
     crate::privileges::rename(txn, crate::privileges::Kind::Type, from, to)?;
+    crate::routine_uses::type_renamed(txn, from, to)?;
     for mut t in crate::composites::all(&*txn)? {
         if t.attributes.iter().any(|a| is_of(a.ty, from)) {
             for a in &mut t.attributes {
@@ -938,6 +940,9 @@ fn dependent(txn: &dyn KvTxn, name: &str) -> Result<Option<String>> {
     if let Some(t) = foreign(txn, name)? {
         return Ok(Some(t));
     }
+    if let Some(r) = crate::routine_uses::of_type(txn, name)?.first() {
+        return Ok(Some(format!("{} {}", r.kind.word(), r.signature())));
+    }
     writes(txn, name)
 }
 
@@ -973,6 +978,13 @@ pub(crate) fn kept_text(
                 p.name,
                 shown(&p.table)
             )));
+        }
+    }
+    for r in crate::routines::all(txn)? {
+        let body = r.atomic.then_some(&r.body);
+        let mut texts = r.args.iter().filter_map(|a| a.default.as_ref()).chain(body);
+        if texts.any(|s| has(s)) {
+            return Ok(Some(format!("{} {}", r.kind.word(), r.signature())));
         }
     }
     Ok(None)

@@ -17,7 +17,7 @@ use super::{Binder, Typed, WINDOW_MARK, any_node, arg_info, default_name};
 use crate::ast;
 use crate::error::{Error, Result};
 use crate::expr::Expr;
-use crate::ext::{Registry, TableFnRef};
+use crate::ext::TableFnRef;
 use crate::plan::{JoinAlgo, JoinType, Plan, TableFunc};
 use crate::types::DataType;
 
@@ -35,6 +35,7 @@ pub(super) struct Taken {
     pub(super) name: String,
     /// Its arguments, the calls in them taken out too.
     pub(super) args: Vec<ast::Expr>,
+    given: super::stored::Given,
     level: usize,
 }
 
@@ -47,16 +48,22 @@ pub(super) struct Set {
 
 /// Whether `e` calls a set-returning function (not looking into
 /// subqueries).
-pub(super) fn contains_set(r: &Registry, e: &ast::Expr) -> bool {
+pub(super) fn contains_set(r: &Binder, e: &ast::Expr) -> bool {
     any_node(
         e,
-        &|n| matches!(n, ast::Expr::Function { name, .. } if is_set(r, name)),
+        &|n| matches!(n, ast::Expr::Function { name, args, .. } if is_set(r, name, args.len())),
     )
 }
 
 /// Whether `name` is a set-returning function (and no other).
-pub(super) fn is_set(r: &Registry, name: &str) -> bool {
-    r.function(name).is_none() && r.aggregate(name).is_none() && r.table_function(name).is_some()
+pub(super) fn is_set(r: &Binder, name: &str, args: usize) -> bool {
+    let reg = r.registry;
+    if reg.has_function(name) {
+        return reg.function(name).is_none() && reg.aggregate(name).is_none();
+    }
+    // (An error reading them is met again as the call is bound.)
+    crate::routines::named(r.txn, name)
+        .is_ok_and(|all| all.iter().any(|f| f.set && f.may_take(args)))
 }
 
 const HINT: &str = "You might be able to move the set-returning function into a LATERAL FROM item.";
@@ -65,7 +72,7 @@ const HINT: &str = "You might be able to move the set-returning function into a 
 /// before is that one (`ORDER BY`'s, which means the select list's).
 /// `keys`: calls that are columns already (`GROUP BY`'s).
 pub(super) fn take(
-    r: &Registry,
+    r: &Binder,
     e: &mut ast::Expr,
     taken: &mut Vec<Taken>,
     keys: &[(ast::Expr, ast::Expr)],
@@ -81,7 +88,7 @@ pub(super) fn take(
     }
     let refused = |what: &str| Err(Error::feature(what.to_string()).with_hint(HINT));
     match e {
-        A::Function { name, .. } if r.aggregate(name).is_some() => {
+        A::Function { name, .. } if r.registry.aggregate(name).is_some() => {
             return refused("aggregate function calls cannot contain set-returning function calls");
         }
         A::Window { .. } => {
@@ -114,7 +121,7 @@ pub(super) fn take(
             order_by,
             within_group,
             filter,
-        } if is_set(r, name) => {
+        } if is_set(r, name, args.len()) => {
             if *distinct || *star || *within_group || !order_by.is_empty() || filter.is_some() {
                 return Err(Error::syntax(format!(
                     "{name}(*), DISTINCT, ORDER BY and FILTER are only for aggregates"
@@ -128,6 +135,8 @@ pub(super) fn take(
             let A::Function { name, args, .. } = e else {
                 unreachable!("a function call");
             };
+            let (given, values) = super::stored::given(args)?;
+            *args = values.into_iter().cloned().collect();
             for a in args.iter_mut() {
                 take(r, a, taken, keys, reuse)?;
             }
@@ -136,6 +145,7 @@ pub(super) fn take(
                 call,
                 name: name.clone(),
                 args: std::mem::take(args),
+                given,
                 level,
             });
             *e = reference(taken.len() - 1);
@@ -244,7 +254,7 @@ fn children(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
 /// The select list with its calls taken out, each item keeping the name
 /// it had.
 pub(super) fn take_items(
-    r: &Registry,
+    r: &Binder,
     items: &mut [ast::SelectItem],
     taken: &mut Vec<Taken>,
     keys: &[(ast::Expr, ast::Expr)],
@@ -269,6 +279,13 @@ impl Binder<'_> {
         args: Vec<Typed>,
     ) -> Result<(Set, Option<DataType>)> {
         let name = &t.name;
+        if self.is_stored(name)? {
+            let (func, args) = self.stored_rows(name, &t.given, args, true)?;
+            let sig = func.resolve(&[])?;
+            let ty = sig.columns.first().and_then(|c| c.1);
+            let level = t.level;
+            return Ok((Set { func, args, level }, ty));
+        }
         let func = self
             .registry()
             .table_function(name)

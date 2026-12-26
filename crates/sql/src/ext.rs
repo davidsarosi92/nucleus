@@ -467,6 +467,17 @@ pub trait ScalarFunction: Send + Sync {
         Err(Error::internal("a function of no condition"))
     }
 
+    /// The stored routine it calls ([`crate::routines`]), if it does.
+    fn routine(&self) -> Option<&crate::routines::Routine> {
+        None
+    }
+
+    /// Whether `other` is this function: by name, which a registry has
+    /// once (stored routines share theirs).
+    fn same(&self, other: &dyn ScalarFunction) -> bool {
+        other.routine().is_none() && self.name() == other.name()
+    }
+
     /// Computes the value.
     fn call(&self, cx: &CallContext<'_>, args: &[Value]) -> Result<Value>;
 
@@ -509,7 +520,7 @@ impl std::ops::Deref for FnRef {
 
 impl PartialEq for FnRef {
     fn eq(&self, other: &Self) -> bool {
-        self.0.name() == other.0.name()
+        self.0.same(&*other.0)
     }
 }
 
@@ -781,6 +792,13 @@ pub trait TableFunction: Send + Sync {
 #[derive(Clone)]
 pub struct TableFnRef(Arc<dyn TableFunction>);
 
+impl TableFnRef {
+    /// A reference to `f`.
+    pub fn new(f: Arc<dyn TableFunction>) -> Self {
+        Self(f)
+    }
+}
+
 impl std::ops::Deref for TableFnRef {
     type Target = dyn TableFunction;
     fn deref(&self) -> &Self::Target {
@@ -1014,6 +1032,13 @@ impl Registry {
     /// The table function called `name`.
     pub fn table_function(&self, name: &str) -> Option<&TableFnRef> {
         self.table_functions.get(name)
+    }
+
+    /// Whether something callable has this name.
+    pub fn has_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+            || self.aggregates.contains_key(name)
+            || self.table_functions.contains_key(name)
     }
 
     /// Every function name, sorted.

@@ -321,7 +321,11 @@ fn session() -> Session {
         )
         .unwrap(),
     );
-    Session::with_registry(db, registry())
+    let mut s = Session::with_registry(db, registry());
+    // (`sent` counts this thread's requests: under load another worker may
+    // be the first to a scan.)
+    s.execute("SET parallel_workers = 1").unwrap();
+    s
 }
 
 fn rows(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
@@ -1153,4 +1157,45 @@ fn a_source_read_as_columns_reads_as_rows() {
         rows(&mut s, "SELECT id FROM rc WHERE name = 'n1' LIMIT 2").len(),
         2
     );
+}
+
+/// A stored function reads another system and writes none: refused as it
+/// is made, and, its body unseen then, as it runs (PLAN.md §M30 A8).
+#[test]
+fn a_function_reads_other_systems_only() {
+    let mut s = session();
+    setup(&mut s);
+    s.execute(
+        "CREATE FUNCTION fruits() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM fruit'",
+    )
+    .unwrap();
+    assert_eq!(rows(&mut s, "SELECT fruits()"), vec![vec!["4"]]);
+    let refused = |s: &mut Session, sql: &str| {
+        let e = s.execute(sql).unwrap_err();
+        assert_eq!(e.code, "0A000", "{sql}: {}", e.message);
+        assert!(e.message.contains("may only read"), "{}", e.message);
+    };
+    for write in [
+        "INSERT INTO fruit VALUES (9, ''fig'')",
+        "UPDATE fruit SET name = ''fig'' WHERE id = 1",
+        "DELETE FROM fruit",
+    ] {
+        s.execute("SET check_function_bodies = on").unwrap();
+        let body = format!("LANGUAGE sql AS '{write}'");
+        refused(
+            &mut s,
+            &format!("CREATE OR REPLACE FUNCTION w() RETURNS void {body}"),
+        );
+        refused(&mut s, &format!("CREATE OR REPLACE PROCEDURE p() {body}"));
+        s.execute("SET check_function_bodies = off").unwrap();
+        s.execute(&format!(
+            "CREATE OR REPLACE FUNCTION w() RETURNS void {body};
+             CREATE OR REPLACE PROCEDURE p() {body};
+             CREATE OR REPLACE FUNCTION through() RETURNS void LANGUAGE sql AS 'SELECT w()'"
+        ))
+        .unwrap();
+        for call in ["SELECT w()", "CALL p()", "SELECT through()"] {
+            refused(&mut s, call);
+        }
+    }
 }

@@ -290,6 +290,7 @@ pub fn command_tag(stmt: &Statement, out: &Output) -> String {
         Output::Command(tag) => tag.clone(),
         Output::Rows { rows, .. } => match stmt {
             Statement::WithStatement { body, .. } => command_tag(body, out),
+            Statement::Call { .. } => "CALL".into(),
             Statement::Insert { .. } => format!("INSERT 0 {}", rows.len()),
             Statement::Update { .. } => format!("UPDATE {}", rows.len()),
             Statement::Delete { .. } => format!("DELETE {}", rows.len()),
@@ -405,6 +406,9 @@ pub struct Session {
     settings: BTreeMap<String, String>,
     /// The database's format record has been checked (or written).
     format_checked: bool,
+    /// Queries by text that call a routine that may write: each runs in a
+    /// transaction that may.
+    writers: std::collections::HashSet<String>,
     /// Its newest commit, or snapshot read: `nc_last_commit()`, a token a
     /// replica waits for (PLAN.md §M17.5 R3).
     last_commit: u64,
@@ -601,6 +605,33 @@ fn names_relations(stmt: &Statement) -> bool {
     )
 }
 
+/// Whether a statement is about the session or its transaction, or writes
+/// in transactions of its own: none a routine's body has.
+pub(crate) fn of_a_session(stmt: &Statement) -> bool {
+    !names_relations(stmt)
+        || writes_apart(stmt)
+        || matches!(
+            stmt,
+            Statement::Copy { .. }
+                | Statement::CopyTo { .. }
+                | Statement::Subscribe { .. }
+                | Statement::Prepare { .. }
+                | Statement::Listen(_)
+                | Statement::Unlisten(_)
+                | Statement::Explain(..)
+        )
+}
+
+/// The columns of a statement of a routine's body, bound with its
+/// privileges checked.
+pub(crate) fn columns_checked(
+    txn: &dyn KvTxn,
+    reg: &Registry,
+    stmt: &Statement,
+) -> Result<Option<Vec<OutColumn>>> {
+    Ok(Session::describe_in(txn, reg, stmt)?.1)
+}
+
 /// Whether a statement only reads (a query, `EXPLAIN`, `SHOW`, `ANALYZE
 /// QUERY`, `SUMMARIZE`).
 pub fn read_only(stmt: &Statement) -> bool {
@@ -640,6 +671,7 @@ impl Session {
             default_read_only: false,
             settings: BTreeMap::new(),
             format_checked: false,
+            writers: Default::default(),
             last_commit: 0,
             who: Arc::new(crate::access::Who::system()),
             login: Arc::new(crate::access::Who::system()),
@@ -2629,8 +2661,29 @@ impl Session {
         params: &[Value],
         sink: &mut dyn Sink,
     ) -> Result<Output> {
-        let reads = read_only(stmt) || self.default_read_only;
-        let opts = options(&TxnMode::default(), self.default_isolation, reads);
+        match self.run_alone(stmt, params, sink, read_only(stmt)) {
+            Err(e) if crate::routines::wants_to_write(&e) => {
+                self.run_alone(stmt, params, sink, false)
+            }
+            r => r,
+        }
+    }
+
+    /// [`Session::run_unaudited`] in a transaction that `reads` only, or
+    /// may write.
+    fn run_alone(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        sink: &mut dyn Sink,
+        reads: bool,
+    ) -> Result<Output> {
+        let forced = self.default_read_only || self.kv.is_replica();
+        let opts = options(
+            &TxnMode::default(),
+            self.default_isolation,
+            reads || self.default_read_only,
+        );
         let mut txn = self.kv.begin(opts)?;
         let now = crate::datetime::from_system(self.kv.wall_clock());
         let before = crate::foreign::install(crate::foreign::Held::default());
@@ -2639,7 +2692,9 @@ impl Session {
         let out = crate::datetime::with_now(now, &self.kv, || {
             crate::claims::lend(&mut claims, || {
                 crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
-                    execute(txn, &self.registry, stmt, params, sink)
+                    crate::routines::reading(reads && !forced, || {
+                        execute(txn, &self.registry, stmt, params, sink)
+                    })
                 })
             })
         });
@@ -2697,6 +2752,7 @@ impl Session {
                 | Statement::Merge { .. }
                 | Statement::WithStatement { .. }
                 | Statement::Truncate { .. }
+                | Statement::Call { .. }
                 | Statement::Copy { .. }
                 | Statement::CopyTo { .. }
                 | Statement::Remember(_)
@@ -2944,6 +3000,21 @@ impl Session {
         if let Some(as_of) = self.read_as_of() {
             opts.at = Some(self.snapshot_of(&as_of)?);
         }
+        // A query found to call a routine that may write runs again in a
+        // transaction that may; one known to at once.
+        let may = !opts.read_only || {
+            !self.who.ceiling.read_only
+                && !self.default_read_only
+                && !self.kv.is_replica()
+                && opts.at.is_none()
+        };
+        if may
+            && opts.read_only
+            && !self.writers.is_empty()
+            && text.is_some_and(|t| self.writers.contains(t))
+        {
+            opts.read_only = false;
+        }
         let mut attempt = 0;
         loop {
             // DDL one at a time in this process (`audit::ddl_turn`), till
@@ -2982,12 +3053,25 @@ impl Session {
                         crate::catalog_cache::with_text(stmt, text, || {
                             crate::claims::lend(&mut claims, || {
                                 crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
-                                    execute(txn, &self.registry, stmt, params, sink)
+                                    crate::routines::reading(may && opts.read_only, || {
+                                        execute(txn, &self.registry, stmt, params, sink)
+                                    })
                                 })
                             })
                         })
                     })
                 });
+            if matches!(&r, Err(e) if crate::routines::wants_to_write(e)) {
+                crate::foreign::uninstall(before);
+                opts.read_only = false;
+                if let Some(t) = text {
+                    if self.writers.len() >= 256 {
+                        self.writers.clear();
+                    }
+                    self.writers.insert(t.to_string());
+                }
+                continue;
+            }
             // (Rolled back when dropped, unless committed below.)
             let mut held = crate::foreign::uninstall(before);
             // In the statement's transaction when it went through and may
@@ -3231,6 +3315,12 @@ impl Session {
                     binder.give_ctes(std::slice::from_ref(&given))?;
                 }
                 Self::columns_in(binder, txn, body)?
+            }
+            Statement::Call { name, args } => {
+                let (r, _) = binder.procedure(name, args)?;
+                let columns = r.output(txn)?;
+                (!columns.is_empty())
+                    .then(|| columns_of(columns.into_iter().map(|(n, t)| (n, Some(t)))))
             }
             Statement::Locking(q) => {
                 Self::columns_in(binder, txn, &Statement::Query((**q).clone()))?
@@ -3740,6 +3830,8 @@ pub(crate) struct Planned {
     columns: Vec<OutColumn>,
     /// The tables its privilege checks looked at.
     touched: Vec<String>,
+    /// It calls a routine that may write ([`crate::routines::may_write`]).
+    writes: bool,
     /// It read a real-time view (§M17 TS5): planned again each run.
     once: bool,
     /// What its rows' work cost, as measured (gh #31).
@@ -3749,7 +3841,9 @@ pub(crate) struct Planned {
 /// Binds (checking privileges), optimizes and prunes `q`, to be kept.
 fn plan_query(txn: &dyn KvTxn, reg: &Registry, q: &crate::ast::Query) -> Result<Arc<Planned>> {
     let before = crate::audit::noted();
-    let (bound, once) = crate::matview::binding(|| Binder::new(txn, reg).checked().query(q));
+    let ((bound, once), writes) = crate::routines::binding(|| {
+        crate::matview::binding(|| Binder::new(txn, reg).checked().query(q))
+    });
     let bound = bound?;
     let plan = Box::new(optimize(bound.plan, txn));
     let needed = crate::prune::needed(&plan);
@@ -3763,6 +3857,7 @@ fn plan_query(txn: &dyn KvTxn, reg: &Registry, q: &crate::ast::Query) -> Result<
         needed,
         columns: columns_of(bound.scope.cols.into_iter().map(|c| (c.name, c.ty))),
         touched,
+        writes,
         once,
         costs: Default::default(),
     }))
@@ -3841,7 +3936,9 @@ pub fn execute(
     sink: &mut dyn Sink,
 ) -> Result<Output> {
     crate::audit::read_at(txn.read_ts());
-    let out = execute_statement(txn, reg, stmt, params, sink);
+    let _apart = crate::storage::apart();
+    let out =
+        crate::routines::statement(txn, |txn| execute_statement(txn, reg, stmt, params, sink));
     // The tables it wrote: their storages finish (a merge of recent
     // writes) — unless it failed, and its writes go with it.
     let done = crate::storage::statement_done(txn, out.is_ok());
@@ -3878,6 +3975,12 @@ fn empty_schema(
             execute_statement(txn, reg, &drop, &[], sink)?;
         }
     }
+    let routines: Vec<_> = crate::routines::all(&*txn)?
+        .into_iter()
+        .filter(|r| schemas::schema_of(&r.name) == schema)
+        .map(Arc::new)
+        .collect();
+    drop_routines(txn, reg, &routines, cascade, sink)?;
     for (kind, name) in schemas::contents(&*txn, schema)? {
         if kind == "property graph" {
             crate::graphs::drop(txn, &name, true)?;
@@ -3981,7 +4084,8 @@ fn drop_dependents(
             }
         }
     }
-    if views.is_empty() && kept.is_empty() {
+    let routines = crate::routine_uses::of_relation(&*txn, name, column)?;
+    if views.is_empty() && kept.is_empty() && routines.is_empty() {
         return Ok(());
     }
     if !cascade {
@@ -3989,6 +4093,11 @@ fn drop_dependents(
             .iter()
             .map(|v| format!("view {v}"))
             .chain(kept.iter().map(|v| format!("materialized view {v}")))
+            .chain(
+                routines
+                    .iter()
+                    .map(|r| format!("{} {}", r.kind.word(), r.signature())),
+            )
             .collect::<Vec<_>>()
             .join(", ");
         let of = match column {
@@ -4016,6 +4125,59 @@ fn drop_dependents(
             cascade,
         };
         execute_dependent(txn, reg, &drop, sink)?;
+    }
+    drop_routines(txn, reg, &routines, cascade, sink)
+}
+
+/// Drops `going` — under `cascade` with what calls them, else `2BP01` if
+/// anything but they themselves does.
+fn drop_routines(
+    txn: &mut dyn KvTxn,
+    reg: &Registry,
+    going: &[Arc<crate::routines::Routine>],
+    cascade: bool,
+    sink: &mut dyn Sink,
+) -> Result<()> {
+    use crate::routine_uses::User;
+    // Those that call them too, and theirs; what else calls any of them.
+    let mut going = going.to_vec();
+    let mut users = Vec::new();
+    let mut i = 0;
+    while let Some(r) = going.get(i).cloned() {
+        i += 1;
+        for u in crate::routine_uses::users(txn, reg, &r)? {
+            if let User::Routine(o) = &u
+                && going.iter().any(|g| g.object() == o.object())
+            {
+                continue;
+            }
+            if !cascade {
+                return Err(Error::dependent_objects(format!(
+                    "cannot drop {} {} because other objects depend on it: {}",
+                    r.kind.word(),
+                    r.signature(),
+                    u.shown()
+                ))
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+            }
+            match u {
+                User::Routine(o) => going.push(o),
+                u => users.push(u),
+            }
+        }
+    }
+    // (The routines last: what is left of a table is bound as it changes.)
+    for u in users {
+        match execute_dependent(txn, reg, &crate::routine_uses::statement(&u)?, sink) {
+            // (It went with another: an index with its column.)
+            Err(e) if ["42704", "42P01", "42703"].contains(&e.code) => {}
+            r => r?,
+        }
+    }
+    for r in going {
+        if crate::routines::by_object(&*txn, &r.object())?.is_some() {
+            crate::routines::drop(txn, &r)?;
+        }
     }
     Ok(())
 }
@@ -4045,6 +4207,8 @@ fn drop_users(txn: &mut dyn KvTxn, reg: &Registry, name: &str, sink: &mut dyn Si
         drop_users(txn, reg, &t, sink)?;
         crate::usertypes::drop(txn, &t, true, false)?;
     }
+    let routines = crate::routine_uses::of_type(&*txn, name)?;
+    drop_routines(txn, reg, &routines, true, sink)?;
     for (table, column) in crate::usertypes::columns_using(&*txn, name)? {
         let stmt = crate::parser::parse_one(&format!(
             "ALTER TABLE {} DROP COLUMN {} CASCADE",
@@ -4200,6 +4364,9 @@ pub(crate) fn execute_statement(
                         |p: &Arc<Planned>| p.query == *q && !p.once,
                         || plan_query(ro, reg, q),
                     )?;
+                    if kept.writes {
+                        crate::routines::may_write()?;
+                    }
                     // What its checks looked at (for the audit log).
                     for t in &kept.touched {
                         crate::audit::touched(t);
@@ -5538,9 +5705,15 @@ pub(crate) fn execute_statement(
             revoke,
         } => {
             use crate::privileges::Kind;
+            // (A stored routine's by its number.)
+            let target = &crate::routines::granted(&*txn, reg, target)?;
             for o in &target.objects {
                 let known = match target.kind {
-                    Kind::Function => reg.function(o).is_some() || reg.aggregate(o).is_some(),
+                    Kind::Function => {
+                        reg.function(o).is_some()
+                            || reg.aggregate(o).is_some()
+                            || crate::routines::by_object(&*txn, o)?.is_some()
+                    }
                     Kind::Type => {
                         reg.type_named(o).is_some() || crate::usertypes::is_type(&*txn, o)?
                     }
@@ -5559,6 +5732,7 @@ pub(crate) fn execute_statement(
             Output::Command(if *revoke { "REVOKE" } else { "GRANT" }.into())
         }
         Statement::AlterDefaultPrivileges {
+            kind,
             for_role,
             schemas,
             privileges,
@@ -5568,6 +5742,7 @@ pub(crate) fn execute_statement(
         } => {
             crate::privileges::alter_defaults(
                 txn,
+                *kind,
                 for_role.as_deref(),
                 schemas,
                 *privileges,
@@ -5593,6 +5768,36 @@ pub(crate) fn execute_statement(
             crate::composites::create(txn, reg, name, attributes)?;
             Output::Command("CREATE TYPE".into())
         }
+        Statement::CreateRoutine(r) => {
+            crate::routines::create(txn, reg, r)?;
+            Output::Command(format!("CREATE {}", r.kind.word().to_uppercase()))
+        }
+        Statement::AlterRoutine { routine, change } => {
+            let kind = crate::routines::alter(txn, reg, routine, change)?;
+            Output::Command(format!("ALTER {}", kind.word().to_uppercase()))
+        }
+        Statement::DropRoutine {
+            routines,
+            if_exists,
+            cascade,
+        } => {
+            // (All named, before any goes: they may call one another.)
+            let mut going = Vec::new();
+            for r in routines {
+                going.extend(crate::routines::to_drop(&*txn, reg, r, *if_exists)?);
+            }
+            drop_routines(txn, reg, &going, *cascade, sink)?;
+            let word = routines.first().and_then(|r| r.kind);
+            Output::Command(match word {
+                Some(k) => format!("DROP {}", k.word().to_uppercase()),
+                None => "DROP ROUTINE".into(),
+            })
+        }
+        Statement::CommentRoutine { routine, text } => {
+            crate::routines::comment(txn, reg, routine, text.as_deref())?;
+            Output::Command("COMMENT".into())
+        }
+        Statement::Call { name, args } => crate::routines::call(txn, reg, name, args, params)?,
         Statement::CreateDomain(d) => {
             crate::usertypes::create(txn, reg, d)?;
             Output::Command("CREATE DOMAIN".into())
@@ -7328,6 +7533,15 @@ fn alter_base_type(
             v.name
         ))
         .with_hint("Drop the view, change the type, and make the view again."));
+    }
+    if let Some(r) = crate::routine_uses::of_relation(&*txn, table, Some(column))?.first() {
+        return Err(Error::feature(format!(
+            "cannot alter type of a column used by a function or procedure: {} {} depends on \
+             column \"{column}\"",
+            r.kind.word(),
+            r.signature()
+        ))
+        .with_hint("Drop it, change the type, and make it again."));
     }
     let in_fk = old.foreign_keys.iter().any(|fk| fk.columns.contains(&c))
         || old.referenced_by.iter().any(|(child, name)| {

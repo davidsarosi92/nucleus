@@ -49,6 +49,21 @@ pub(crate) fn target(txn: &dyn KvTxn, stmt: &Statement) -> Result<Option<Foreign
     }
 }
 
+/// A routine reads other systems and writes none: what it wrote there no
+/// rollback here would undo, and its caller may not know that it does
+/// (PLAN.md §M30 A8).
+fn not_in_a_routine(t: &ForeignTable) -> Result<()> {
+    if crate::routines::frame().is_none() {
+        return Ok(());
+    }
+    Err(Error::feature(format!(
+        "a function or procedure cannot write to foreign table \"{}\": it may only read \
+         other systems",
+        crate::schemas::shown(&t.name)
+    ))
+    .with_hint("Run the statement itself, outside the routine."))
+}
+
 fn refuse(asked: bool, what: &str) -> Result<()> {
     if asked {
         return Err(Error::feature(format!(
@@ -99,6 +114,7 @@ pub(crate) fn modify(
     let Some(t) = target(ro, stmt)? else {
         return Ok(None);
     };
+    not_in_a_routine(&t)?;
     match stmt {
         Statement::Merge { .. } => refuse(true, "MERGE")?,
         Statement::Update { from, .. } => refuse(!from.is_empty(), "UPDATE … FROM")?,
@@ -262,6 +278,7 @@ fn conditions(
 /// A prepared `INSERT`, `UPDATE` or `DELETE` on a foreign table: its
 /// parameters' types (from the columns they meet), no result columns.
 pub(crate) fn describe(binder: &mut Binder, t: &ForeignTable, stmt: &Statement) -> Result<()> {
+    not_in_a_routine(t)?;
     let sc = scope(t);
     match stmt {
         Statement::Insert {

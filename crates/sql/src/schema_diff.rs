@@ -103,6 +103,8 @@ const TABLES: [&str; 8] = [
     "changefeed",
     "queue",
 ];
+/// The kinds that are routines.
+const ROUTINES: [&str; 2] = ["function", "procedure"];
 /// The kinds that set something on a table: changed, the new statement
 /// is enough; gone, the setting goes back to its default.
 const SETTINGS: [&str; 4] = ["storage", "expiry", "subject", "row security"];
@@ -145,6 +147,7 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
     let mut out = Diff::default();
     let (mut drops, mut base_drops, mut seq_drops) = (Vec::new(), Vec::new(), Vec::new());
     let mut schema_drops = Vec::new();
+    let mut makes_routines = false;
     let (mut removals, mut additions) = (Vec::new(), Vec::new());
     let (mut base, mut tables, mut rest) = (Vec::new(), Vec::new(), Vec::new());
     // Views over what changes: dropped first and made again.
@@ -171,6 +174,9 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
     };
 
     for d in a.iter().rev() {
+        if d.kind == "setting" {
+            continue;
+        }
         let k = key(d);
         let again = d.table.as_ref().is_some_and(|t| remade.contains(t));
         match in_b.get(&k) {
@@ -265,6 +271,9 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
                         additions.push(validate_sql(d));
                         true
                     }
+                    // One that may stand in its place does (below).
+                    k if ROUTINES.contains(&k) && replaces(from, to, d)? => continue,
+                    "routine comment" => continue,
                     // Its new statement (below) is enough.
                     k if SETTINGS.contains(&k) => continue,
                     _ => false,
@@ -300,6 +309,7 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
             // changes; a type once no column is of it.
             if d.kind == "sequence"
                 || (matches!(d.kind, "type" | "domain") && !in_b.contains_key(&k))
+                || (ROUTINES.contains(&d.kind) && caller(d, &a).is_some())
             {
                 seq_drops.push(s);
             } else if d.kind == "schema" {
@@ -313,11 +323,29 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
         }
     }
     for d in &b {
+        if d.kind == "setting" {
+            continue;
+        }
         let k = key(d);
         let again = d.table.as_ref().is_some_and(|t| remade.contains(t));
         match in_a.get(&k) {
             Some(e) if e.sql == d.sql && !again => {}
             Some(_) if in_place.contains(&k) => {}
+            // Before what calls it.
+            old if ROUTINES.contains(&d.kind) => {
+                let sql = match old {
+                    Some(_) if replaces(from, to, d)? => {
+                        d.sql.replacen("CREATE ", "CREATE OR REPLACE ", 1)
+                    }
+                    _ => d.sql.clone(),
+                };
+                makes_routines = true;
+                match caller(d, &b) {
+                    Some(k) if BASE.contains(&k) => base.push(sql),
+                    Some(k) if TABLES.contains(&k) => tables.push(sql),
+                    _ => rest.push(sql),
+                }
+            }
             _ if BASE.contains(&d.kind) => base.push(d.sql.clone()),
             _ if TABLES.contains(&d.kind) => tables.push(d.sql.clone()),
             _ => rest.push(d.sql.clone()),
@@ -336,11 +364,41 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
         schema_drops,
     ]
     .concat();
+    if makes_routines {
+        // (As in the definitions; and as it was after.)
+        out.statements.insert(0, definitions::BODIES_UNSEEN.into());
+        out.statements.push("RESET check_function_bodies".into());
+    }
     // (A name in a note is one to read.)
     for n in &mut out.notes {
         *n = crate::schemas::for_people(std::mem::take(n));
     }
     Ok(out)
+}
+
+/// The routine `d` defines in `txn`.
+fn routine(txn: &dyn KvTxn, d: &Definition) -> Result<Option<crate::routines::Routine>> {
+    let mut all = crate::routines::all(txn)?.into_iter();
+    Ok(all.find(|r| r.identity() == d.name))
+}
+
+/// Whether the routine `d` names is in `to` one that may stand in place of
+/// that in `from`.
+fn replaces(from: &dyn KvTxn, to: &dyn KvTxn, d: &Definition) -> Result<bool> {
+    Ok(match (routine(from, d)?, routine(to, d)?) {
+        (Some(a), Some(b)) => crate::routines::replaceable(&a, &b).is_ok(),
+        _ => false,
+    })
+}
+
+/// The kind of the first of `defs` but routines that calls routine `d`.
+fn caller(d: &Definition, defs: &[Definition]) -> Option<&'static str> {
+    let name = d.name.split('(').next().unwrap_or(&d.name);
+    let name = crate::schemas::of_text(name).unwrap_or_else(|_| name.to_string());
+    defs.iter()
+        .filter(|o| !ROUTINES.contains(&o.kind))
+        .find(|o| crate::routine_uses::calls(&o.sql, &name))
+        .map(|o| o.kind)
 }
 
 /// The views (materialized ones too) of `from` that read, through one
@@ -442,6 +500,9 @@ fn drop_sql(d: &Definition) -> Option<String> {
         "policy" => Some(format!("DROP POLICY {name} ON {table}")),
         "property graph" => Some(format!("DROP PROPERTY GRAPH {name}")),
         "sequence" => Some(format!("DROP SEQUENCE {name}")),
+        // (Named as a statement names it, with its arguments' types.)
+        "function" | "procedure" => Some(format!("DROP {} {}", d.kind.to_uppercase(), d.name)),
+        "routine comment" => (d.sql.find(" IS ")).map(|i| format!("{} IS NULL", &d.sql[..i])),
         "owned by" => Some(format!("ALTER SEQUENCE {name} OWNED BY NONE")),
         _ => None,
     }

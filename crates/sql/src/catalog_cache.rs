@@ -29,7 +29,7 @@ use crate::error::Result;
 /// The catalog's key ranges, `[start, end)`: every catalog key but the
 /// counters (ids `00 02`, hidden row ids `00 03`, sequences' values `00
 /// 1F`) and the audit log (`00 12`, `00 13`), which ordinary writes change.
-pub(crate) const WATCHED: [(&[u8], &[u8]); 7] = [
+pub(crate) static WATCHED: [(&[u8], &[u8]); 7] = [
     (&[0x00, 0x00], &[0x00, 0x02]),
     (&[0x00, 0x04], &[0x00, 0x12]),
     // Secrets (`00 14`), models (`00 15`).
@@ -41,8 +41,9 @@ pub(crate) const WATCHED: [(&[u8], &[u8]); 7] = [
     (&[0x00, 0x29], &[0x00, 0x2A]),
     // Schemas (`00 2B`).
     (&[0x00, 0x2B], &[0x00, 0x2C]),
-    // Views (`00 2C`), domains (`00 2D`), composite types (`00 2E`).
-    (&[0x00, 0x2C], &[0x00, 0x2F]),
+    // Views (`00 2C`), domains (`00 2D`), composite types (`00 2E`),
+    // routines (`00 2F`).
+    (&[0x00, 0x2C], &[0x00, 0x30]),
 ];
 
 /// Asks `kv` to watch the catalog.
@@ -65,6 +66,11 @@ pub(crate) enum Part {
     Type,
     /// A composite type (`Option<Arc<Composite>>`).
     Composite,
+    /// The routines of a name (`Arc<Vec<Arc<Routine>>>`).
+    Routines,
+    /// A routine's body read (`Arc<Body>`), by its name, number, the path
+    /// and whom it runs as.
+    Body,
     /// A model's definition (`Option<Model>`).
     Model,
     /// A sequence's definition (`Option<Arc<Sequence>>`).

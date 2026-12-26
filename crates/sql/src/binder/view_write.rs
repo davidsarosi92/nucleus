@@ -369,7 +369,7 @@ impl<'a> Binder<'a> {
                         if contains_agg(self.registry, expr) || contains_window(expr) {
                             return Err(refuse("Its query has an aggregate or a window function."));
                         }
-                        if super::sets::contains_set(self.registry, expr) {
+                        if super::sets::contains_set(self, expr) {
                             return Err(refuse("Its query has a set-returning function."));
                         }
                         let (e, _) = inner.expr(expr, &scope)?;

@@ -264,6 +264,9 @@ pub fn contents(txn: &dyn KvTxn, schema: &str) -> Result<Vec<(&'static str, Stri
     for t in crate::composites::all(txn)? {
         add("type", t.name);
     }
+    for r in crate::routines::all(txn)? {
+        add(r.kind.word(), r.name);
+    }
     Ok(out)
 }
 
@@ -538,6 +541,8 @@ pub enum Names {
     Statistics,
     /// A type.
     Type,
+    /// A function or procedure called, altered or dropped.
+    Routine,
     /// A string literal that names a sequence or another relation
     /// (`nextval('s')`).
     Text,
@@ -683,10 +688,36 @@ pub fn resolve(txn: &dyn KvTxn, reg: &Registry, sql: &str, path: &str) -> Result
                         }
                     }
                     match s {
-                        // (Not the database's: a function's, or no type at all.)
-                        None if !crate::usertypes::is_type(txn, &name)? => written.to_string(),
+                        // (Not the database's: a function's, a table's
+                        // rows, or no type at all.)
+                        None if !crate::usertypes::is_type(txn, &name)? => {
+                            match relation_in(txn, &schemas, &name)? {
+                                Some(s) => found(Some(s)),
+                                None => written.to_string(),
+                            }
+                        }
                         s => found(s),
                     }
+                }
+            }
+            // (A built-in function's name is its own, whatever the path.)
+            Names::Routine => {
+                // (`left(…)`: a word of the grammar elsewhere.)
+                let name = name().unwrap_or_else(|_| written.to_ascii_lowercase());
+                let mut s = None;
+                if !reg.has_function(&name) {
+                    for schema in &schemas {
+                        if !crate::routines::named(txn, &qualified(schema, &name))?.is_empty() {
+                            s = Some(schema.as_str());
+                            break;
+                        }
+                    }
+                }
+                match s {
+                    // (Neither the database's nor built in: maybe a
+                    // relation's rows, a type's words.)
+                    None if crate::routines::named(txn, &name)?.is_empty() => written.to_string(),
+                    s => found(s),
                 }
             }
             Names::Text => {

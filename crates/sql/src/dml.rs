@@ -1887,6 +1887,7 @@ pub fn insert(
         }
         (std::rc::Rc::new(rows.seal()?), builder.writer, ret, upsert)
     };
+    crate::routines::settle(txn)?;
     // A table partitioned EVERY a width: the partitions its rows need,
     // made first (§M17 TS4).
     let writer = if crate::partition::make_missing(
@@ -2658,6 +2659,7 @@ pub fn update(
         }
         (changes.seal()?, writer, ret)
     };
+    crate::routines::settle(txn)?;
     let width = t.columns.len();
     let count = changes.len() as u64;
     let split = |mut r: Row| -> Result<(usize, Vec<u8>, Row, Row)> {
@@ -2703,6 +2705,12 @@ pub(crate) fn apply_updates(
     w: &Writer,
     changes: Vec<(usize, Vec<u8>, Row, Row)>,
 ) -> Result<()> {
+    if crate::routines::touched_any() {
+        for (i, target) in w.targets().iter().enumerate() {
+            let keys = changes.iter().filter(|c| c.0 == i).map(|c| &c.1[..]);
+            crate::routines::untouched(target, keys)?;
+        }
+    }
     let Some((_, parts)) = &w.partitions else {
         let chunk: Vec<(Vec<u8>, Row, Row)> =
             changes.into_iter().map(|(_, k, o, n)| (k, o, n)).collect();
@@ -3162,6 +3170,7 @@ pub fn delete(
             && let Some(keys) = matching_keys(&t, &access, pred.as_ref(), &mut ctx)?
         {
             let count = keys.len() as u64;
+            crate::routines::settle(txn)?;
             let mut chunk = Vec::with_capacity(CHUNK);
             for r in keys {
                 chunk.push(take_key(&mut r?, 0)?);
@@ -3201,6 +3210,7 @@ pub fn delete(
         (rows, ret, targets)
     };
     let (rows, ret, targets) = (rows.0, rows.1, rows.2);
+    crate::routines::settle(txn)?;
     let count = rows.len() as u64;
     let one = targets.len() == 1;
     let split = |mut r: Row| -> Result<(usize, Vec<u8>, Row)> {
@@ -3213,6 +3223,7 @@ pub fn delete(
     let flush = |txn: &mut dyn KvTxn, by: &mut Vec<Vec<(Vec<u8>, Row)>>| -> Result<()> {
         for (target, chunk) in targets.iter().zip(by.iter_mut()) {
             if !chunk.is_empty() {
+                crate::routines::untouched(target, chunk.iter().map(|(k, _)| &k[..]))?;
                 delete_rows(txn, reg, target, chunk)?;
                 chunk.clear();
             }
@@ -3319,6 +3330,7 @@ fn delete_keys(txn: &mut dyn KvTxn, t: &Table, keys: &mut Vec<Vec<u8>>) -> Resul
     if keys.is_empty() {
         return Ok(());
     }
+    crate::routines::untouched(t, keys.iter().map(|k| &k[..]))?;
     catalog::validate_table(&*txn, &t.name)?;
     for k in keys.drain(..) {
         txn.delete(&k)?;

@@ -81,6 +81,8 @@ pub mod keys;
 mod keytable;
 pub mod leiden;
 pub(crate) mod object_cache;
+pub mod routine_uses;
+pub mod routines;
 mod rows;
 mod search_cycle;
 mod shape;

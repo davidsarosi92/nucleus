@@ -23104,7 +23104,31 @@ has the feature), DOCS, changelog.
     LANGUAGE sql`, `CALL`, `IN` / `OUT` / `INOUT` / `VARIADIC` arguments
     and defaults, `RETURNS TABLE | SETOF`, `IMMUTABLE | STABLE |
     VOLATILE`, `STRICT`, `SECURITY DEFINER`, overloading, `EXECUTE`
-    privileges, `DROP` and what depends on one.
+    privileges, `DROP` and what depends on one.  ✅ 2026-12-26
+    (`routines`, `routine_uses`, `binder/stored`).
+    - Which of several a call means was held against PostgreSQL 18's
+      answers, as is the whole script (`slt/125_routines.slt`).  One
+      difference, documented: the first schema of the path that has the
+      name is asked, not all.
+    - A query that calls a function which writes begins as one that reads;
+      as the first write is met, before anything is written, it runs again
+      in a transaction that may write.
+    - What the statement and its function both wrote is `27000`, found as
+      the statement writes; of a table of columns, any row of it.
+    - Recursion is bounded by the stack that is left (`nucleus_platform::
+      stack`, the system asked), a body's height times 8 KB and a reserve:
+      measured 4.4 KB a level binding, 1 KB running, 40 KB a call.
+    - What holds one is found by binding the texts that name it, not kept
+      in a record: a drop is rare, a record would have to follow every
+      change.
+    - `CREATE OR REPLACE` of a function an index is made with is refused;
+      PostgreSQL lets the index go wrong.  A function that the index's
+      function calls from a *string* body is not seen.
+    - Speed (release, 200 000 rows): `sum(twice(n))` 257 ms as calls, 2.1
+      in place of them (PostgreSQL 6.3).  50 000 lookups by key 156 ms (67),
+      10 000 updates 133 (49), 20 000 lateral calls of three rows 102 (31):
+      nearly all is the statement's own cost, an `UPDATE`'s binding (no
+      plan is kept for one) the largest: an issue of its own.
   - *F2 — seen and switched off:* `nc_catalog.routines` and
     `nc_catalog.triggers` (arguments, language, owner, definition,
     enabled), `information_schema.routines` and `triggers`, `pg_proc` and

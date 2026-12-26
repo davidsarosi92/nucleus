@@ -620,7 +620,8 @@ pub fn alter(
         }
         crate::schemas::holds_new(&*txn, to)?;
         texts_follow(txn, |q| crate::alter::rename_table_in(q, name, to))?;
-        rename(txn, v, to)
+        rename(txn, v, to)?;
+        crate::routine_uses::relation_renamed(txn, reg, name, to)
     };
     match change {
         ViewChange::Rename(to) => moved(txn, v, to),
@@ -655,6 +656,7 @@ pub fn alter(
             put(txn, &v)?;
             texts_follow(txn, |q| crate::alter::rename_column_in(q, name, from, to))?;
             column_renamed(txn, name, from, Some(to))?;
+            crate::routine_uses::column_renamed(txn, reg, name, from, to)?;
             crate::privileges::rename_column(txn, name, from, Some(to))
         }
         ViewChange::Set(options) => {

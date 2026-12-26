@@ -37,6 +37,7 @@ pub mod real;
 mod rng;
 pub mod sim;
 pub mod slots;
+pub mod stack;
 pub mod terminal;
 pub mod trace;
 

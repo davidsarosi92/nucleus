@@ -426,6 +426,21 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
 }
 
+/// While it is there, a statement within another (a routine's) has writes
+/// of its own; then the other's are back.
+pub(crate) struct Apart(HashMap<u32, (Table, TableWrites)>);
+
+/// See [`Apart`].
+pub(crate) fn apart() -> Apart {
+    Apart(STATEMENT.with(|s| std::mem::take(&mut *s.borrow_mut())))
+}
+
+impl Drop for Apart {
+    fn drop(&mut self) {
+        STATEMENT.with(|s| *s.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
 /// Notes that the current statement wrote rows of `t`.
 pub fn written(t: &Table) {
     with_writes(t, |_| ());
