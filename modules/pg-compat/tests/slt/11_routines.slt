@@ -1,0 +1,86 @@
+# Stored functions and procedures as PostgreSQL's clients see them (PLAN.md
+# §M30 A8 F2): each result as PostgreSQL 18 has it.
+
+statement ok
+CREATE FUNCTION rq_twice(x integer) RETURNS integer LANGUAGE sql IMMUTABLE STRICT AS 'SELECT x * 2'
+
+statement ok
+CREATE FUNCTION rq_twice(x text, n integer DEFAULT 2) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT repeat(x, n)'
+
+statement ok
+CREATE FUNCTION rq_tab(VARIADIC s numeric[]) RETURNS TABLE (n bigint, total numeric) LANGUAGE sql STABLE AS 'SELECT count(*), sum(v) FROM unnest(s) v'
+
+statement ok
+CREATE FUNCTION rq_many(d date) RETURNS SETOF text LANGUAGE sql AS 'SELECT d::text'
+
+statement ok
+CREATE FUNCTION rq_nothing() RETURNS void LANGUAGE sql AS 'SELECT 1'
+
+statement ok
+CREATE PROCEDURE rq_pr(x integer, INOUT y text) LANGUAGE sql AS 'SELECT y'
+
+statement ok
+COMMENT ON FUNCTION rq_many(date) IS 'a date'
+
+# (What psql's \df asks.)
+query TTTTT
+SELECT n.nspname, p.proname, pg_catalog.pg_get_function_result(p.oid), pg_catalog.pg_get_function_arguments(p.oid), CASE p.prokind WHEN 'a' THEN 'agg' WHEN 'w' THEN 'window' WHEN 'p' THEN 'proc' ELSE 'func' END FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE pg_catalog.pg_function_is_visible(p.oid) AND p.proname LIKE 'rq%' ORDER BY 1, 2, 4
+----
+public rq_many SETOF text d date func
+public rq_nothing void (empty) func
+public rq_pr NULL IN x integer, INOUT y text proc
+public rq_tab TABLE(n bigint, total numeric) VARIADIC s numeric[] func
+public rq_twice integer x integer func
+public rq_twice text x text, n integer DEFAULT 2 func
+
+query TBBBTIIITT
+SELECT p.proname, prosecdef, proisstrict, proretset, provolatile, pronargs, pronargdefaults, provariadic, proargtypes::text, lanname FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.proname LIKE 'rq%' ORDER BY 1, 6
+----
+rq_many false false true v 1 0 0 1082 sql
+rq_nothing false false false v 0 0 0 (empty) sql
+rq_pr false false false v 2 0 0 23 25 sql
+rq_tab false false true s 1 0 1700 1231 sql
+rq_twice false true false i 1 0 0 23 sql
+rq_twice true false false v 2 1 0 25 23 sql
+
+query TTTTI
+SELECT proname, proallargtypes, proargmodes, proargnames, prorettype FROM pg_proc WHERE proname IN ('rq_tab', 'rq_pr', 'rq_nothing') ORDER BY 1
+----
+rq_nothing NULL NULL NULL 2278
+rq_pr {23,25} {i,b} {x,y} 2249
+rq_tab {1231,20,1700} {v,t,t} {s,n,total} 2249
+
+query TT
+SELECT proname, obj_description(oid, 'pg_proc') FROM pg_proc WHERE oid = 'rq_many'::regproc
+----
+rq_many a date
+
+query I
+SELECT count(*) FROM pg_proc WHERE oid IN ('rq_twice(integer)'::regprocedure, 'public.rq_twice(text,integer)'::regprocedure)
+----
+2
+
+statement error 42725
+SELECT 'rq_twice'::regproc
+
+statement error 42883
+SELECT 'rq_nosuch'::regproc
+
+query TTTTTTT
+SELECT routine_name, routine_type, data_type, type_udt_name, is_deterministic, is_null_call, security_type FROM information_schema.routines WHERE routine_name LIKE 'rq%' ORDER BY 1, 3
+----
+rq_many FUNCTION text text NO NO INVOKER
+rq_nothing FUNCTION void void NO NO INVOKER
+rq_pr PROCEDURE NULL NULL NO NULL INVOKER
+rq_tab FUNCTION record record NO NO INVOKER
+rq_twice FUNCTION integer int4 YES YES INVOKER
+rq_twice FUNCTION text text NO NO DEFINER
+
+query ITTTTT
+SELECT p.ordinal_position, p.parameter_mode, p.parameter_name, p.data_type, p.udt_name, p.parameter_default FROM information_schema.parameters p JOIN information_schema.routines r USING (specific_schema, specific_name) WHERE r.routine_name IN ('rq_tab', 'rq_pr') ORDER BY r.routine_name, 1
+----
+1 IN x integer int4 NULL
+2 INOUT y text text NULL
+1 IN s ARRAY _numeric NULL
+2 OUT n bigint int8 NULL
+3 OUT total numeric numeric NULL

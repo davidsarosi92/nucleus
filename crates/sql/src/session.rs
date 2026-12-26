@@ -4565,10 +4565,12 @@ pub(crate) fn execute_statement(
                     ty: DataType::Text,
                     not_null: false,
                 }],
-                rows: crate::profile::explain(ro, &plan, &profile, rows, total, &models)
-                    .into_iter()
-                    .map(|l| vec![Value::Text(l)])
-                    .collect(),
+                rows: crate::profile::with_reach(crate::profile::explain(
+                    ro, &plan, &profile, rows, total, &models,
+                ))
+                .into_iter()
+                .map(|l| vec![Value::Text(l)])
+                .collect(),
             }
         }
         Statement::Explain(inner, _) if joins(inner) => Output::Rows {
@@ -4577,7 +4579,7 @@ pub(crate) fn execute_statement(
                 ty: DataType::Text,
                 not_null: false,
             }],
-            rows: crate::joined::explain(&*txn, reg, inner)?
+            rows: crate::profile::with_reach(crate::joined::explain(&*txn, reg, inner)?)
                 .into_iter()
                 .map(|l| vec![Value::Text(l)])
                 .collect(),
@@ -4606,8 +4608,7 @@ pub(crate) fn execute_statement(
                     ty: DataType::Text,
                     not_null: false,
                 }],
-                rows: plan
-                    .explain()
+                rows: crate::profile::with_reach(plan.explain())
                     .into_iter()
                     .map(|l| vec![Value::Text(l)])
                     .collect(),

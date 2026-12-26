@@ -75,6 +75,8 @@ Statements end with ;.  Commands (they read nc_catalog):
   \\copy <table> [(<columns>)] FROM '<file>' [WITH (FORMAT csv, HEADER, …)]
                      load a file (text or CSV) into a table: COPY FROM STDIN
   \\schemas           schemas (also \\dn)
+  \\routines [<name>] stored functions and procedures (also \\df); with a
+                     name, those of it and how they are defined
   \\types             types (also \\dT)
   \\wait <stream> [<after> [<ms>]]
                      wait for a stream's entry after seq <after> (by default
@@ -773,6 +775,24 @@ impl Shell {
                     out,
                 )?
             }
+            ("\\routines" | "\\df", None) => self.show(
+                "SELECT identity AS name, kind, returns, language, volatility, \
+                 CASE WHEN is_security_definer THEN 'definer' ELSE 'caller' END AS \"runs as\", \
+                 reach, is_enabled AS enabled, owner FROM nc_catalog.routines ORDER BY 1",
+                Some("Routines"),
+                out,
+            )?,
+            ("\\routines" | "\\df", Some(name)) => self.show(
+                &format!(
+                    "SELECT identity AS name, is_enabled AS enabled, owner, comment, definition \
+                     FROM nc_catalog.routines WHERE name = {q} \
+                     OR CASE schema_name WHEN 'public' THEN '' ELSE schema_name || '.' END || name = {q} \
+                     ORDER BY 1",
+                    q = quote(name)
+                ),
+                Some(&format!("Routines called \"{name}\"")),
+                out,
+            )?,
             ("\\types" | "\\dT", _) => self.show(
                 "SELECT name, category, aliases FROM nc_catalog.types",
                 Some("Types"),

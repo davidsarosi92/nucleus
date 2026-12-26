@@ -138,6 +138,16 @@ fn ms(d: Duration) -> String {
     format!("{:.3} ms", d.as_secs_f64() * 1000.0)
 }
 
+/// `lines` of a plan, and how far it reaches where that is past this
+/// database.
+pub fn with_reach(mut lines: Vec<String>) -> Vec<String> {
+    let far = |l: &String| l.trim_start().starts_with("Foreign Scan on ");
+    if lines.iter().any(far) {
+        lines.push(format!("Reach: {}", crate::access::Reach::Remote.word()));
+    }
+    lines
+}
+
 /// The `EXPLAIN ANALYZE` text of `plan` after a run measured by `profile`
 /// that returned `rows` rows in `total` (timed: `Some`), its calls to
 /// embedding models costing `models` (a line of their own when it made

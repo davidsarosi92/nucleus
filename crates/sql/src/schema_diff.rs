@@ -105,6 +105,8 @@ const TABLES: [&str; 8] = [
 ];
 /// The kinds that are routines.
 const ROUTINES: [&str; 2] = ["function", "procedure"];
+/// The kinds that say something of a routine.
+const OF_ROUTINES: [&str; 2] = ["routine comment", "routine state"];
 /// The kinds that set something on a table: changed, the new statement
 /// is enough; gone, the setting goes back to its default.
 const SETTINGS: [&str; 4] = ["storage", "expiry", "subject", "row security"];
@@ -273,7 +275,7 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
                     }
                     // One that may stand in its place does (below).
                     k if ROUTINES.contains(&k) && replaces(from, to, d)? => continue,
-                    "routine comment" => continue,
+                    "routine comment" | "routine state" => continue,
                     // Its new statement (below) is enough.
                     k if SETTINGS.contains(&k) => continue,
                     _ => false,
@@ -294,6 +296,10 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
                 continue;
             }
             None => {}
+        }
+        // What is said of a routine goes with it.
+        if OF_ROUTINES.contains(&d.kind) && !replaces(from, to, d)? {
+            continue;
         }
         // (A `serial` column's sequence too: the table owns it.)
         let owned_by_gone = d.kind == "sequence"
@@ -329,7 +335,10 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
         let k = key(d);
         let again = d.table.as_ref().is_some_and(|t| remade.contains(t));
         match in_a.get(&k) {
-            Some(e) if e.sql == d.sql && !again => {}
+            Some(e)
+                if e.sql == d.sql
+                    && !again
+                    && (!OF_ROUTINES.contains(&d.kind) || replaces(from, to, d)?) => {}
             Some(_) if in_place.contains(&k) => {}
             // Before what calls it.
             old if ROUTINES.contains(&d.kind) => {
@@ -382,7 +391,7 @@ fn routine(txn: &dyn KvTxn, d: &Definition) -> Result<Option<crate::routines::Ro
     Ok(all.find(|r| r.identity() == d.name))
 }
 
-/// Whether the routine `d` names is in `to` one that may stand in place of
+/// Whether the routine `d` names, or says something of, is in `to` one that may stand in place of
 /// that in `from`.
 fn replaces(from: &dyn KvTxn, to: &dyn KvTxn, d: &Definition) -> Result<bool> {
     Ok(match (routine(from, d)?, routine(to, d)?) {
@@ -503,6 +512,7 @@ fn drop_sql(d: &Definition) -> Option<String> {
         // (Named as a statement names it, with its arguments' types.)
         "function" | "procedure" => Some(format!("DROP {} {}", d.kind.to_uppercase(), d.name)),
         "routine comment" => (d.sql.find(" IS ")).map(|i| format!("{} IS NULL", &d.sql[..i])),
+        "routine state" => Some(d.sql.replace(" DISABLE", " ENABLE")),
         "owned by" => Some(format!("ALTER SEQUENCE {name} OWNED BY NONE")),
         _ => None,
     }

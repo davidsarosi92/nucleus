@@ -497,6 +497,7 @@ pub fn reader(txn: &dyn KvTxn, v: &View) -> Result<Option<std::sync::Arc<crate::
         settings: now.settings.clone(),
         claims: now.claims.clone(),
         context: now.context.clone(),
+        reach: now.reach,
         ..crate::access::Who::system()
     })))
 }

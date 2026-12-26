@@ -560,7 +560,8 @@ fn dollars(s: &str) -> String {
     format!("${tag}${s}${tag}$")
 }
 
-fn type_sql(ty: DataType, domain: Option<&String>) -> String {
+/// A type as a statement writes it.
+pub fn type_sql(ty: DataType, domain: Option<&String>) -> String {
     match domain {
         Some(d) => ident(d),
         None => crate::ncatalog::type_with(ty, None, None),
@@ -663,6 +664,10 @@ impl Routine {
         }
         if self.definer {
             s.push_str(" SECURITY DEFINER");
+        }
+        if self.reach != Default::default() {
+            s.push_str(" REACH ");
+            s.push_str(self.reach.word());
         }
         for (k, v) in &self.settings {
             let name: Vec<String> = k.split('.').map(ident).collect();

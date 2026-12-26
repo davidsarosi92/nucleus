@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use nucleus_kv::{Changes, KvTxn, Over};
 
+use crate::access::Reach;
 use crate::ast::{SqlType, Statement};
 use crate::catalog::{read_type, write_type};
 use crate::encoding::{Reader, Writer};
@@ -95,6 +96,17 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Its SQL word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::In => "in",
+            Mode::Out => "out",
+            Mode::InOut => "inout",
+            Mode::Variadic => "variadic",
+            Mode::Table => "table",
+        }
+    }
+
     /// Whether the caller gives it.
     pub fn given(self) -> bool {
         matches!(self, Mode::In | Mode::InOut | Mode::Variadic)
@@ -153,6 +165,8 @@ pub struct Routine {
     pub strict: bool,
     /// It runs as its owner.
     pub definer: bool,
+    /// The furthest it may read (`REACH`).
+    pub reach: Reach,
     /// Its owner.
     pub owner: String,
     /// Settings while it runs (`SET name = value`).
@@ -234,6 +248,11 @@ fn encode(r: &Routine) -> Vec<u8> {
         | u8::from(r.definer) << 3
         | u8::from(r.enabled) << 4
         | u8::from(r.atomic) << 5);
+    w.u8(match r.reach {
+        Reach::Database => 0,
+        Reach::Server => 1,
+        Reach::Remote => 2,
+    });
     w.u8(match r.volatility {
         Volatility::Immutable => 0,
         Volatility::Stable => 1,
@@ -283,6 +302,11 @@ fn decode(k: &[u8], b: &[u8]) -> Result<Routine> {
     let language = r.str()?;
     let body = r.str()?;
     let flags = r.u8()?;
+    let reach = match r.u8()? {
+        0 => Reach::Database,
+        1 => Reach::Server,
+        _ => Reach::Remote,
+    };
     let volatility = match r.u8()? {
         0 => Volatility::Immutable,
         1 => Volatility::Stable,
@@ -333,6 +357,7 @@ fn decode(k: &[u8], b: &[u8]) -> Result<Routine> {
         volatility,
         strict: flags & 4 != 0,
         definer: flags & 8 != 0,
+        reach,
         enabled: flags & 16 != 0,
         owner,
         settings,
@@ -405,6 +430,8 @@ pub enum RoutineOption {
     Strict(bool),
     /// `SECURITY DEFINER | INVOKER`.
     Definer(bool),
+    /// `REACH database | server | remote` (nucleus's own).
+    Reach(Reach),
     /// `SET name = value` (`None`: `FROM CURRENT`).
     Set(String, Option<String>),
     /// `RESET name | ALL`.
@@ -755,6 +782,7 @@ impl Routine {
                 RoutineOption::Volatility(v) => self.volatility = *v,
                 RoutineOption::Strict(s) => self.strict = *s,
                 RoutineOption::Definer(d) => self.definer = *d,
+                RoutineOption::Reach(r) => self.reach = *r,
                 RoutineOption::Planner => {}
                 RoutineOption::Reset(None) => self.settings.clear(),
                 RoutineOption::Reset(Some(n)) => self.settings.retain(|(k, _)| k != n),
@@ -921,6 +949,7 @@ pub fn create(txn: &mut dyn KvTxn, reg: &Registry, c: &CreateRoutine) -> Result<
         volatility: Volatility::Volatile,
         strict: false,
         definer: false,
+        reach: Reach::default(),
         owner: crate::access::current().user.clone(),
         settings: Vec::new(),
         enabled: true,
@@ -1477,10 +1506,16 @@ pub(crate) fn bind_body(txn: &dyn KvTxn, reg: &Registry, r: &Routine) -> Result<
 /// Runs `f` as whom `r` runs, with its settings and its arguments' names.
 fn as_routine<T>(txn: &dyn KvTxn, r: &Routine, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let frame = Frame::of(r);
-    if !r.definer && r.settings.is_empty() {
+    let now = crate::access::current();
+    let limit = crate::dbsettings::get(txn, crate::dbsettings::ROUTINE_REACH)?;
+    let reach = (now.reach)
+        .min(r.reach)
+        .min(Reach::named(&limit).unwrap_or(Reach::Database));
+    if !r.definer && r.settings.is_empty() && reach == now.reach {
         return frame.enter(f);
     }
-    let mut who = crate::access::Who::clone(&crate::access::current());
+    let mut who = crate::access::Who::clone(&now);
+    who.reach = reach;
     if r.definer && who.user != r.owner {
         // (What a token or a rule keeps the session from stays kept.)
         who.superuser = r.owner == crate::access::SYSTEM_USER
@@ -1936,6 +1971,7 @@ mod tests {
             volatility: Volatility::Stable,
             strict: true,
             definer: true,
+            reach: Reach::default(),
             owner: "o".into(),
             settings: vec![("search_path".into(), "s".into())],
             enabled: true,

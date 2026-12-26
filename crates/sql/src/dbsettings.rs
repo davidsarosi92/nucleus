@@ -63,6 +63,13 @@ pub fn workers(v: &str) -> Result<usize> {
     Ok(n)
 }
 
+fn reach(v: &str) -> Result<String> {
+    match crate::access::Reach::named(v.trim().trim_matches('\'')) {
+        Some(r) => Ok(r.word().into()),
+        None => Err(Error::invalid_parameter("it is database, server or remote")),
+    }
+}
+
 fn none_or_all(v: &str) -> Result<String> {
     match v.trim().to_ascii_lowercase().as_str() {
         "none" => Ok("none".into()),
@@ -189,6 +196,9 @@ fn lifetime(v: &str) -> Result<String> {
     duration_text(v)
 }
 
+/// The setting that limits every routine's reach.
+pub const ROUTINE_REACH: &str = "routine_reach";
+
 /// The settings, and their defaults.
 pub const KNOWN: &[Known] = &[
     Known {
@@ -286,6 +296,12 @@ pub const KNOWN: &[Known] = &[
         default: "",
         description: "the URLs (prefixes, comma-separated) a role other than an administrator may read as foreign tables or by name",
         check: source_list,
+    },
+    Known {
+        name: ROUTINE_REACH,
+        default: "remote",
+        description: "how far stored functions and procedures may read, whatever their own REACH: database (this one), server (another database of the server too), remote (foreign tables, attached servers and files too)",
+        check: reach,
     },
     Known {
         name: "login_lock_failures",

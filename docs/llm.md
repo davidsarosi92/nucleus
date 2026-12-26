@@ -439,6 +439,10 @@ whoever may call it — everybody, by default — and reads other systems with
 the owner's login: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC`, grant it
 to who needs it, give it `SET search_path = …` and an owner with few rights.
 **WARNING:** a function or procedure cannot write a foreign table (`0A000`).
+`REACH database` on one keeps it from reading other systems too (`2F004`).
+`nc_catalog.routines` lists them (`identity` is what `DROP`, `ALTER` and
+`GRANT` call one, `f(integer, text)`); `ALTER FUNCTION f(integer) DISABLE`
+switches one off, `ENABLE` on again.
 
 **The past:** when the server keeps history (`nucleus server --history
 7d`; `SELECT * FROM nc_catalog.history` shows how far back), read a
@@ -486,7 +490,7 @@ before a generation's queries records what each returned
 - `nc_catalog.tables` (name, comment, analyzed_rows, owner, …),
   `nc_catalog.columns` (table_name, name, type, nullable, default_expr,
   comment), `nc_catalog.indexes`, `nc_catalog.foreign_keys`,
-  `nc_catalog.constraints`, `nc_catalog.types`, `nc_catalog.enums`, `nc_catalog.domains`, `nc_catalog.composites`,
+  `nc_catalog.constraints`, `nc_catalog.types`, `nc_catalog.enums`, `nc_catalog.domains`, `nc_catalog.composites`, `nc_catalog.routines`,
   `nc_catalog.roles`, `nc_catalog.grants`, `nc_catalog.statistics`
   (and `.column_groups`, `.dependencies`: columns counted together —
   `CREATE STATISTICS s ON a, b FROM t` adds a group, then `ANALYZE t`).

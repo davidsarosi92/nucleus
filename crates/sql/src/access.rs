@@ -23,6 +23,8 @@ pub const SYSTEM_USER: &str = "nucleus";
 /// An identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Who {
+    /// How far what runs now may read (a routine's `REACH`).
+    pub reach: Reach,
     /// The role the session logged in as (`session_user`).
     pub session_user: String,
     /// The role it acts as (`current_user`): the session user, or the one
@@ -51,6 +53,54 @@ pub struct Who {
     /// Memberships `(role, member)` whose `WHEN` condition the connection
     /// does not meet: not held in this session.
     pub suspended: std::collections::BTreeSet<(String, String)>,
+}
+
+/// How far a statement reads (PLAN.md §M30 A8): where a table is says it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    /// This database, any schema, any node of its cluster.
+    Database,
+    /// Another database of this server.
+    Server,
+    /// An attached server, a foreign table, a file.
+    #[default]
+    Remote,
+}
+
+impl Reach {
+    /// Its SQL word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Reach::Database => "database",
+            Reach::Server => "server",
+            Reach::Remote => "remote",
+        }
+    }
+
+    /// The one `word` names.
+    pub fn named(word: &str) -> Option<Reach> {
+        [Reach::Database, Reach::Server, Reach::Remote]
+            .into_iter()
+            .find(|r| r.word().eq_ignore_ascii_case(word.trim()))
+    }
+}
+
+/// `2F004` where what is read (`what`) is further than the routine that
+/// reads it may reach.
+pub fn may_reach(to: Reach, what: &str) -> Result<()> {
+    let limit = current().reach;
+    if to <= limit {
+        return Ok(());
+    }
+    Err(Error::reading_not_permitted(format!(
+        "{what} is {} reach: the function or procedure may read as far as {}",
+        to.word(),
+        limit.word()
+    ))
+    .with_hint(
+        "Its REACH says how far, as does the database's setting routine_reach, the shorter \
+         of the two.",
+    ))
 }
 
 /// Where and how a session connected: what access rules decide by, and
@@ -141,6 +191,7 @@ impl Who {
     /// The bootstrap administrator.
     pub fn system() -> Who {
         Who {
+            reach: Reach::default(),
             session_user: SYSTEM_USER.into(),
             user: SYSTEM_USER.into(),
             superuser: true,

@@ -28,6 +28,7 @@
 //! | foreign key `j` | `t + 800 + j` |
 //! | catalog table `k` | PostgreSQL's (`pg_class` 1259, …: [`catalog_oid`]), else `12000 + k` |
 //! | sequence | `1000000000 + sequence id` |
+//! | function, procedure | `1500000000` and from its name and number ([`proc_oid`]) |
 //! | made schema | from its name ([`ns_oid`]): another after a rename |
 //!
 //! Unique indexes named `…_key` (the names UNIQUE constraints get) are shown
@@ -39,6 +40,7 @@ use std::sync::Arc;
 
 use nucleus_kv::KvTxn;
 use nucleus_sql::ext::catalog::{self, Column, ConstraintKind, FkAction, Table};
+use nucleus_sql::ext::routines::{self, Mode, Routine, RoutineKind};
 use nucleus_sql::ext::schemas;
 use nucleus_sql::ext::sequences::{self, Sequence};
 use nucleus_sql::ext::sessions;
@@ -223,6 +225,56 @@ const DEFS: &[Def] = &[
             ("rngsubopc", I),
             ("rngcanonical", T),
             ("rngsubdiff", T),
+        ],
+    },
+    Def {
+        ns: NS_CATALOG,
+        name: "pg_proc",
+        cols: &[
+            ("oid", I),
+            ("proname", T),
+            ("pronamespace", I),
+            ("proowner", I),
+            ("prolang", I),
+            ("procost", F),
+            ("prorows", F),
+            ("provariadic", I),
+            ("prosupport", I),
+            ("prokind", T),
+            ("prosecdef", B),
+            ("proleakproof", B),
+            ("proisstrict", B),
+            ("proretset", B),
+            ("provolatile", T),
+            ("proparallel", T),
+            ("pronargs", I),
+            ("pronargdefaults", I),
+            ("prorettype", I),
+            ("proargtypes", T),
+            ("proallargtypes", IA),
+            ("proargmodes", TA),
+            ("proargnames", TA),
+            ("proargdefaults", T),
+            ("prosrc", T),
+            ("probin", T),
+            ("prosqlbody", T),
+            ("proconfig", TA),
+            ("proacl", TA),
+        ],
+    },
+    Def {
+        ns: NS_CATALOG,
+        name: "pg_language",
+        cols: &[
+            ("oid", I),
+            ("lanname", T),
+            ("lanowner", I),
+            ("lanispl", B),
+            ("lanpltrusted", B),
+            ("lanplcallfoid", I),
+            ("laninline", I),
+            ("lanvalidator", I),
+            ("lanacl", TA),
         ],
     },
     Def {
@@ -618,6 +670,55 @@ const DEFS: &[Def] = &[
     },
     Def {
         ns: NS_INFO,
+        name: "routines",
+        cols: &[
+            ("specific_catalog", T),
+            ("specific_schema", T),
+            ("specific_name", T),
+            ("routine_catalog", T),
+            ("routine_schema", T),
+            ("routine_name", T),
+            ("routine_type", T),
+            ("data_type", T),
+            ("type_udt_catalog", T),
+            ("type_udt_schema", T),
+            ("type_udt_name", T),
+            ("dtd_identifier", T),
+            ("routine_body", T),
+            ("routine_definition", T),
+            ("external_name", T),
+            ("external_language", T),
+            ("parameter_style", T),
+            ("is_deterministic", T),
+            ("sql_data_access", T),
+            ("is_null_call", T),
+            ("schema_level_routine", T),
+            ("max_dynamic_result_sets", I),
+            ("security_type", T),
+        ],
+    },
+    Def {
+        ns: NS_INFO,
+        name: "parameters",
+        cols: &[
+            ("specific_catalog", T),
+            ("specific_schema", T),
+            ("specific_name", T),
+            ("ordinal_position", I),
+            ("parameter_mode", T),
+            ("is_result", T),
+            ("as_locator", T),
+            ("parameter_name", T),
+            ("data_type", T),
+            ("udt_catalog", T),
+            ("udt_schema", T),
+            ("udt_name", T),
+            ("dtd_identifier", T),
+            ("parameter_default", T),
+        ],
+    },
+    Def {
+        ns: NS_INFO,
         name: "domains",
         cols: &[
             ("domain_catalog", T),
@@ -741,6 +842,179 @@ fn ns_oid(schema: &str) -> i64 {
         return NS_PUBLIC;
     }
     1_100_000_000 + name_hash(schema) % (1 << 29)
+}
+
+/// A stored function's or procedure's oid: from its name and its number
+/// among those of the name.
+fn proc_oid(f: &Routine) -> i64 {
+    1_500_000_000 + name_hash(&f.object()) % 500_000_000
+}
+
+/// The oid of what `f` returns.
+fn result_oid(f: &Routine) -> i64 {
+    match (f.kind, f.returns) {
+        (RoutineKind::Function, Some(t)) => type_oid(t),
+        (RoutineKind::Function, None) | (RoutineKind::Procedure, None) => 2278,
+        (RoutineKind::Procedure, Some(_)) => 2249,
+    }
+}
+
+/// `f`'s arguments as `pg_get_function_arguments` has them: those of a
+/// procedure each with its mode.
+fn arguments(f: &Routine, defaults: bool) -> String {
+    let args = f.args.iter().filter(|a| a.mode != Mode::Table);
+    args.map(|a| {
+        let mode = match a.mode {
+            Mode::In if f.kind == RoutineKind::Procedure => "IN ".to_string(),
+            Mode::In => String::new(),
+            m => format!("{} ", m.word().to_uppercase()),
+        };
+        let name = a.name.as_deref().map(|n| schemas::ident(n) + " ");
+        let default = a.default.as_ref().filter(|_| defaults);
+        format!(
+            "{mode}{}{}{}",
+            name.unwrap_or_default(),
+            routines::type_sql(a.ty, a.domain.as_ref()),
+            default.map_or_else(String::new, |d| format!(" DEFAULT {d}"))
+        )
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// `pg_get_functiondef`: `f` as the statement that makes it, laid out as
+/// PostgreSQL does (what is nucleus's own is left out).
+fn function_def(f: &Routine) -> String {
+    let name = |n: &str| {
+        let (schema, plain) = (schemas::schema_of(n), schemas::plain(n));
+        format!("{}.{}", schemas::ident(schema), schemas::ident(plain))
+    };
+    let mut s = format!(
+        "CREATE OR REPLACE {} {}({})\n",
+        f.kind.word().to_uppercase(),
+        name(&f.name),
+        arguments(f, true)
+    );
+    if let Some(r) = f.result() {
+        s.push_str(&format!(" RETURNS {r}\n"));
+    }
+    s.push_str(&format!(" LANGUAGE {}\n", schemas::ident(&f.language)));
+    let mut says = Vec::new();
+    match f.volatility {
+        Volatility::Immutable => says.push("IMMUTABLE"),
+        Volatility::Stable => says.push("STABLE"),
+        Volatility::Volatile => {}
+    }
+    if f.strict {
+        says.push("STRICT");
+    }
+    if f.definer {
+        says.push("SECURITY DEFINER");
+    }
+    if !says.is_empty() {
+        s.push_str(&format!(" {}\n", says.join(" ")));
+    }
+    for (k, v) in &f.settings {
+        let v = match k == schemas::SEARCH_PATH {
+            true => (v
+                .split(',')
+                .map(|p| format!("'{}'", p.trim().trim_matches('"').replace('\'', "''"))))
+            .collect::<Vec<_>>()
+            .join(", "),
+            false => format!("'{}'", v.replace('\'', "''")),
+        };
+        s.push_str(&format!(" SET {k} TO {v}\n"));
+    }
+    if f.atomic {
+        s.push_str(&format!("BEGIN ATOMIC\n {};\nEND\n", f.body));
+    } else {
+        let mut tag = f.kind.word().to_string();
+        while f.body.contains(&format!("${tag}$")) {
+            tag.push('x');
+        }
+        s.push_str(&format!("AS ${tag}${}${tag}$\n", f.body));
+    }
+    s
+}
+
+/// The routine `args[0]` names by its oid.
+fn routine_of(txn: &dyn KvTxn, oid: Option<i64>) -> Result<Option<Routine>> {
+    let Some(oid) = oid else { return Ok(None) };
+    Ok(routines::all(txn)?.into_iter().find(|f| proc_oid(f) == oid))
+}
+
+/// Whether `f` is what its name and types mean on the path, their schema
+/// left out.
+fn proc_visible(txn: &dyn KvTxn, f: &Routine) -> Result<bool> {
+    let all = routines::all(txn)?;
+    let same = |x: &Routine| x.given().map(|a| a.ty).eq(f.given().map(|a| a.ty));
+    for schema in schemas::effective(txn, &schemas::current_path())? {
+        let name = schemas::qualified(&schema, schemas::plain(&f.name));
+        if all.iter().any(|x| x.name == name && same(x)) {
+            return Ok(name == f.name);
+        }
+    }
+    Ok(false)
+}
+
+/// `'name'::regproc`, `'name(types)'::regprocedure`: the routine's oid.
+fn regproc_oid(txn: &dyn KvTxn, s: &str, typed: bool) -> Result<i64> {
+    if let Ok(n) = s.trim().parse::<i64>() {
+        return Ok(n);
+    }
+    let none = || Error::undefined_function(format!("function \"{s}\" does not exist"));
+    let (name, types) = match s.split_once('(') {
+        Some((n, t)) if typed => {
+            let t = t.trim().strip_suffix(')').ok_or_else(none)?;
+            (n, Some(t))
+        }
+        None if typed => {
+            return Err(Error::invalid_text(format!(
+                "expected a left parenthesis: \"{s}\""
+            )));
+        }
+        _ => (s, None),
+    };
+    // (A type by any of its names.)
+    let types: Option<Vec<i64>> = match types {
+        None => None,
+        Some(t) if t.trim().is_empty() => Some(Vec::new()),
+        Some(t) => Some(
+            t.split(',')
+                .map(|t| type_by_name(t.trim()).ok_or_else(none))
+                .collect::<Result<_>>()?,
+        ),
+    };
+    let wanted = schemas::of_text(name.trim())?;
+    let all = routines::all(txn)?;
+    let of = |full: &str| -> Vec<&Routine> {
+        all.iter()
+            .filter(|f| f.name == full)
+            .filter(|f| {
+                types
+                    .as_ref()
+                    .is_none_or(|t| f.given().map(|a| type_oid(a.ty)).eq(t.iter().copied()))
+            })
+            .collect()
+    };
+    let mut found = Vec::new();
+    if name.contains('.') {
+        found = of(&wanted);
+    } else {
+        for schema in schemas::effective(txn, &schemas::current_path())? {
+            found = of(&schemas::qualified(&schema, &wanted));
+            if !found.is_empty() {
+                break;
+            }
+        }
+    }
+    match found.as_slice() {
+        [] => Err(none()),
+        [f] => Ok(proc_oid(f)),
+        _ => Err(Error::ambiguous_function(format!(
+            "more than one function named \"{s}\""
+        ))),
+    }
 }
 
 /// A schema for `pg_namespace` and `information_schema.schemata`.
@@ -876,7 +1150,6 @@ impl Module for PgCompat {
         for (alias, ty) in [
             ("oid", DataType::BigInt),
             ("xid", DataType::BigInt),
-            ("regproc", DataType::BigInt),
             ("name", DataType::Text),
             ("bpchar", DataType::Char),
         ] {
@@ -1077,6 +1350,8 @@ const TYPES: &[(i64, &str, i64, &str, i64, i64, i64)] = &[
     (701, "float8", 8, "N", 0, 1022, 0),
     (1042, "bpchar", -1, "S", 0, 1014, 100),
     (2249, "record", -1, "P", 0, 2287, 0),
+    (2278, "void", 4, "P", 0, 0, 0),
+    (2279, "trigger", 4, "P", 0, 0, 0),
     (1043, "varchar", -1, "S", 0, 1015, 100),
     (1082, "date", 4, "D", 0, 1182, 0),
     (1083, "time", 8, "D", 0, 1183, 0),
@@ -1183,6 +1458,9 @@ pub fn format_type(oid: i64, typmod: Option<i64>) -> Option<String> {
             None => "numeric".into(),
         },
         2205 => "regclass".into(),
+        2249 => "record".into(),
+        2278 => "void".into(),
+        2279 => "trigger".into(),
         2950 => "uuid".into(),
         // pgvector's typmod is the dimension count itself.
         VECTOR => match typmod.filter(|n| *n > 0) {
@@ -1302,6 +1580,8 @@ fn catalog_oid(k: usize) -> i64 {
         "pg_class" => 1259,
         "pg_attribute" => 1249,
         "pg_type" => 1247,
+        "pg_proc" => 1255,
+        "pg_language" => 2612,
         "pg_namespace" => 2615,
         "pg_constraint" => 2606,
         "pg_index" => 2610,
@@ -1665,6 +1945,16 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
             }
         }
         "pg_description" => {
+            for f in routines::all(txn)? {
+                if let Some(c) = &f.comment {
+                    out.push(r(&[
+                        ("objoid", int(proc_oid(&f))),
+                        ("classoid", int(1255)),
+                        ("objsubid", int(0)),
+                        ("description", text(c)),
+                    ]));
+                }
+            }
             for v in views::all(txn)? {
                 if let Some(c) = &v.comment {
                     out.push(r(&[
@@ -2350,6 +2640,208 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 ]));
             }
         }
+        "pg_proc" => {
+            for f in routines::all(txn)? {
+                let modes = f.args.iter().any(|a| a.mode != Mode::In);
+                let ints = |v: Vec<i64>| Value::Array(v.into_iter().map(int).collect());
+                let of = |m: Mode| {
+                    text(match m {
+                        Mode::In => "i",
+                        Mode::Out => "o",
+                        Mode::InOut => "b",
+                        Mode::Variadic => "v",
+                        Mode::Table => "t",
+                    })
+                };
+                let variadic = f.args.iter().find(|a| a.mode == Mode::Variadic);
+                let defaults: Vec<&str> =
+                    f.args.iter().filter_map(|a| a.default.as_deref()).collect();
+                let when = |b: bool, v: Value| if b { v } else { Value::Null };
+                out.push(r(&[
+                    ("oid", int(proc_oid(&f))),
+                    ("proname", text(schemas::plain(&f.name))),
+                    ("pronamespace", int(ns_oid(schemas::schema_of(&f.name)))),
+                    ("proowner", int(role_oid(&f.owner))),
+                    (
+                        "prolang",
+                        int(if f.language == "sql" { 14 } else { PLPGSQL }),
+                    ),
+                    ("procost", Value::Float(100.0)),
+                    ("prorows", Value::Float(if f.set { 1000.0 } else { 0.0 })),
+                    (
+                        "provariadic",
+                        int(variadic.and_then(|a| a.ty.element()).map_or(0, type_oid)),
+                    ),
+                    ("prosupport", int(0)),
+                    (
+                        "prokind",
+                        text(match f.kind {
+                            RoutineKind::Function => "f",
+                            RoutineKind::Procedure => "p",
+                        }),
+                    ),
+                    ("prosecdef", Value::Bool(f.definer)),
+                    ("proleakproof", Value::Bool(false)),
+                    ("proisstrict", Value::Bool(f.strict)),
+                    ("proretset", Value::Bool(f.set)),
+                    ("provolatile", text(&f.volatility.word()[..1])),
+                    ("proparallel", text("u")),
+                    ("pronargs", int(f.given().count() as i64)),
+                    ("pronargdefaults", int(defaults.len() as i64)),
+                    ("prorettype", int(result_oid(&f))),
+                    // (An `oidvector`'s text, which clients take apart.)
+                    (
+                        "proargtypes",
+                        text(
+                            f.given()
+                                .map(|a| type_oid(a.ty).to_string())
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        ),
+                    ),
+                    (
+                        "proallargtypes",
+                        when(modes, ints(f.args.iter().map(|a| type_oid(a.ty)).collect())),
+                    ),
+                    (
+                        "proargmodes",
+                        when(
+                            modes,
+                            Value::Array(f.args.iter().map(|a| of(a.mode)).collect()),
+                        ),
+                    ),
+                    (
+                        "proargnames",
+                        when(
+                            f.args.iter().any(|a| a.name.is_some()),
+                            Value::Array(
+                                (f.args.iter())
+                                    .map(|a| text(a.name.clone().unwrap_or_default()))
+                                    .collect(),
+                            ),
+                        ),
+                    ),
+                    (
+                        "proargdefaults",
+                        when(!defaults.is_empty(), text(defaults.join(", "))),
+                    ),
+                    (
+                        "prosrc",
+                        text(if f.atomic {
+                            String::new()
+                        } else {
+                            f.body.clone()
+                        }),
+                    ),
+                    ("prosqlbody", when(f.atomic, text(f.body.clone()))),
+                    (
+                        "proconfig",
+                        when(
+                            !f.settings.is_empty(),
+                            Value::Array(
+                                (f.settings.iter())
+                                    .map(|(k, v)| text(format!("{k}={v}")))
+                                    .collect(),
+                            ),
+                        ),
+                    ),
+                ]));
+            }
+        }
+        "pg_language" => {
+            for (oid, name, trusted) in
+                [(12, "internal", false), (13, "c", false), (14, "sql", true)]
+            {
+                out.push(r(&[
+                    ("oid", int(oid)),
+                    ("lanname", text(name)),
+                    ("lanowner", int(OWNER)),
+                    ("lanispl", Value::Bool(false)),
+                    ("lanpltrusted", Value::Bool(trusted)),
+                    ("lanplcallfoid", int(0)),
+                    ("laninline", int(0)),
+                    ("lanvalidator", int(0)),
+                ]));
+            }
+        }
+        "routines" => {
+            for f in routines::all(txn)? {
+                let yes = |b: bool| text(if b { "YES" } else { "NO" });
+                let function = f.kind == RoutineKind::Function;
+                let udt = info_type(result_oid(&f), f.domain.as_deref());
+                let returned = |v: Value| if function { v } else { Value::Null };
+                out.push(r(&[
+                    ("specific_catalog", text("nucleus")),
+                    ("specific_schema", text(schemas::schema_of(&f.name))),
+                    ("specific_name", text(specific(&f))),
+                    ("routine_catalog", text("nucleus")),
+                    ("routine_schema", text(schemas::schema_of(&f.name))),
+                    ("routine_name", text(schemas::plain(&f.name))),
+                    ("routine_type", text(f.kind.word().to_uppercase())),
+                    ("data_type", returned(text(udt.0))),
+                    ("type_udt_catalog", returned(text("nucleus"))),
+                    ("type_udt_schema", returned(text(udt.1))),
+                    ("type_udt_name", returned(text(udt.2))),
+                    ("dtd_identifier", returned(text("0"))),
+                    (
+                        "routine_body",
+                        text(if f.language == "sql" {
+                            "SQL"
+                        } else {
+                            "EXTERNAL"
+                        }),
+                    ),
+                    ("routine_definition", text(f.body.clone())),
+                    ("external_language", text(f.language.to_uppercase())),
+                    ("parameter_style", text("GENERAL")),
+                    (
+                        "is_deterministic",
+                        yes(f.volatility == Volatility::Immutable),
+                    ),
+                    ("sql_data_access", text("MODIFIES")),
+                    ("is_null_call", returned(yes(f.strict))),
+                    ("schema_level_routine", text("YES")),
+                    ("max_dynamic_result_sets", int(0)),
+                    (
+                        "security_type",
+                        text(if f.definer { "DEFINER" } else { "INVOKER" }),
+                    ),
+                ]));
+            }
+        }
+        "parameters" => {
+            for f in routines::all(txn)? {
+                for (i, a) in f.args.iter().enumerate() {
+                    let udt = info_type(type_oid(a.ty), a.domain.as_deref());
+                    out.push(r(&[
+                        ("specific_catalog", text("nucleus")),
+                        ("specific_schema", text(schemas::schema_of(&f.name))),
+                        ("specific_name", text(specific(&f))),
+                        ("ordinal_position", int(i as i64 + 1)),
+                        (
+                            "parameter_mode",
+                            text(match a.mode {
+                                Mode::In | Mode::Variadic => "IN",
+                                Mode::Out | Mode::Table => "OUT",
+                                Mode::InOut => "INOUT",
+                            }),
+                        ),
+                        ("is_result", text("NO")),
+                        ("as_locator", text("NO")),
+                        ("parameter_name", a.name.clone().map_or(Value::Null, text)),
+                        ("data_type", text(udt.0)),
+                        ("udt_catalog", text("nucleus")),
+                        ("udt_schema", text(udt.1)),
+                        ("udt_name", text(udt.2)),
+                        ("dtd_identifier", text((i + 1).to_string())),
+                        (
+                            "parameter_default",
+                            a.default.clone().map_or(Value::Null, text),
+                        ),
+                    ]));
+                }
+            }
+        }
         "domains" => {
             for d in usertypes::all(txn)? {
                 let name = d.name.clone();
@@ -2544,6 +3036,29 @@ fn relation_by_oid(
     Ok(Some(schema + &name))
 }
 
+/// The language's oid in `pg_language` (PostgreSQL's varies).
+const PLPGSQL: i64 = 13_301;
+
+/// A routine's name in `information_schema`, unique among overloads.
+fn specific(f: &Routine) -> String {
+    format!("{}_{}", schemas::plain(&f.name), proc_oid(f))
+}
+
+/// A type as `information_schema` names it: `data_type`, `udt_schema`,
+/// `udt_name`.
+fn info_type(oid: i64, domain: Option<&str>) -> (String, String, String) {
+    if let Some(d) = domain {
+        let (schema, name) = (schemas::schema_of(d), schemas::plain(d));
+        return ("USER-DEFINED".into(), schema.into(), name.into());
+    }
+    let ty = match i32::try_from(oid).ok().and_then(element_oid) {
+        Some(_) => "ARRAY".into(),
+        None => format_type(oid, None).unwrap_or_default(),
+    };
+    let name = TYPES.iter().find(|t| t.0 == oid).map_or("", |t| t.1);
+    (ty, "pg_catalog".into(), name.into())
+}
+
 /// `'name'::regclass` / `'16384'::regclass`: the relation's oid.
 fn regclass_oid(txn: &dyn KvTxn, tables: &[Table], registry: &Registry, s: &str) -> Result<i64> {
     let s = s.trim();
@@ -2574,6 +3089,21 @@ enum PgFn {
     RegClass,
     /// `oid::regtype`: a type's name.
     RegType,
+    /// `x::regproc`: a function's name (or oid text) to an oid, an oid to
+    /// a name.
+    RegProc,
+    /// `x::regprocedure`: the same, with its arguments' types.
+    RegProcedure,
+    /// `pg_get_functiondef(oid)`.
+    GetFunctiondef,
+    /// `pg_get_function_arguments(oid)`.
+    FunctionArguments,
+    /// `pg_get_function_identity_arguments(oid)`.
+    FunctionIdentity,
+    /// `pg_get_function_result(oid)`.
+    FunctionResult,
+    /// `pg_get_function_sqlbody(oid)`.
+    FunctionBody,
     /// `oid::regnamespace`: a schema's name.
     RegNamespace,
     /// `oid::regrole`: a role's name.
@@ -2632,6 +3162,21 @@ enum PgFn {
 const FUNCTIONS: &[(PgFn, &[&str], RangeInclusive<usize>)] = &[
     (PgFn::RegClass, &["__regclass"], 1..=1),
     (PgFn::RegType, &["__regtype"], 1..=1),
+    (PgFn::RegProc, &["__regproc"], 1..=1),
+    (PgFn::RegProcedure, &["__regprocedure"], 1..=1),
+    (PgFn::GetFunctiondef, &["pg_get_functiondef"], 1..=1),
+    (
+        PgFn::FunctionArguments,
+        &["pg_get_function_arguments"],
+        1..=1,
+    ),
+    (
+        PgFn::FunctionIdentity,
+        &["pg_get_function_identity_arguments"],
+        1..=1,
+    ),
+    (PgFn::FunctionResult, &["pg_get_function_result"], 1..=1),
+    (PgFn::FunctionBody, &["pg_get_function_sqlbody"], 1..=1),
     (PgFn::RegNamespace, &["__regnamespace"], 1..=1),
     (PgFn::RegRole, &["__regrole"], 1..=1),
     (PgFn::GetUserById, &["pg_get_userbyid"], 1..=1),
@@ -2696,6 +3241,8 @@ impl ScalarFunction for PgFunction {
             PgFn::RegClass => "regclass",
             PgFn::RegType => "regtype",
             PgFn::RegNamespace => "regnamespace",
+            PgFn::RegProc => "regproc",
+            PgFn::RegProcedure => "regprocedure",
             PgFn::RegRole => "regrole",
             f => FUNCTIONS.iter().find(|(g, ..)| *g == f).expect("listed").1[0],
         }
@@ -2710,7 +3257,12 @@ impl ScalarFunction for PgFunction {
         let keep = |t| Ok(Signature::keep(n, Some(t)));
         match self.f {
             // regclass: text (a name) to an oid, an oid to its name.
-            PgFn::RegClass => keep(if args[0].ty == Some(I) { T } else { I }),
+            PgFn::RegClass
+            | PgFn::RegProc
+            | PgFn::RegProcedure
+            | PgFn::RegType
+            | PgFn::RegNamespace
+            | PgFn::RegRole => keep(if args[0].ty == Some(I) { T } else { I }),
             PgFn::TableIsVisible | PgFn::RelationIsPublishable | PgFn::HasPrivilege => keep(B),
             PgFn::CancelBackend | PgFn::TerminateBackend => Ok(Signature::new(
                 vec![Arg::Untyped(I); n],
@@ -2770,22 +3322,93 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
             ),
             _ => Value::Null,
         },
-        PgFn::RegType => match as_int(0) {
-            Some(oid) => Value::Text(format_type(oid, None).unwrap_or_else(|| oid.to_string())),
-            None => Value::Null,
+        PgFn::RegProc | PgFn::RegProcedure => match args.first() {
+            Some(Value::Text(s)) => Value::Int(regproc_oid(txn, s, f == PgFn::RegProcedure)?),
+            Some(Value::Int(0)) => Value::Text("-".into()),
+            Some(Value::Int(oid)) => Value::Text(match routine_of(txn, Some(*oid))? {
+                Some(r) => {
+                    let whole = r.identity().replace(", ", ",");
+                    let name = &whole[..whole.find('(').unwrap_or(whole.len())];
+                    let plain = schemas::ident(schemas::plain(&r.name));
+                    let types = &whole[name.len()..];
+                    if f == PgFn::RegProcedure {
+                        let short = proc_visible(txn, &r)?;
+                        format!("{}{types}", if short { &plain } else { name })
+                    } else if regproc_oid(txn, &plain, false).is_ok_and(|o| o == *oid) {
+                        plain
+                    } else {
+                        name.to_string()
+                    }
+                }
+                None => oid.to_string(),
+            }),
+            _ => Value::Null,
+        },
+        PgFn::GetFunctiondef => {
+            let r = routine_of(txn, as_int(0))?;
+            r.map_or(Value::Null, |r| Value::Text(function_def(&r)))
+        }
+        PgFn::FunctionArguments | PgFn::FunctionIdentity => {
+            let r = routine_of(txn, as_int(0))?;
+            r.map_or(Value::Null, |r| {
+                Value::Text(arguments(&r, f == PgFn::FunctionArguments))
+            })
+        }
+        PgFn::FunctionResult => {
+            let r = routine_of(txn, as_int(0))?;
+            r.and_then(|r| r.result()).map_or(Value::Null, Value::Text)
+        }
+        PgFn::FunctionBody => {
+            let r = routine_of(txn, as_int(0))?.filter(|r| r.atomic);
+            r.map_or(Value::Null, |r| Value::Text(r.body))
+        }
+        PgFn::RegType => match (args.first(), as_int(0)) {
+            (Some(Value::Text(s)), oid) => {
+                Value::Int(oid.or_else(|| type_by_name(s)).ok_or_else(|| {
+                    Error::undefined_object(format!("type \"{s}\" does not exist"))
+                })?)
+            }
+            (_, Some(oid)) => {
+                Value::Text(format_type(oid, None).unwrap_or_else(|| oid.to_string()))
+            }
+            _ => Value::Null,
         },
         PgFn::ToRegType => match args.first() {
             Some(Value::Text(s)) => type_by_name(s).map_or(Value::Null, Value::Int),
             _ => Value::Null,
         },
-        PgFn::RegNamespace => match as_int(0) {
-            Some(oid) => Value::Text(
+        PgFn::RegNamespace => match (args.first(), as_int(0)) {
+            (Some(Value::Text(s)), None) => {
+                let all = namespaces(txn)?;
+                let name = schemas::of_text(s)?;
+                let found = all.iter().find(|n| n.name == name);
+                Value::Int(found.map(|n| n.oid).ok_or_else(|| {
+                    Error::invalid_schema(format!("schema \"{s}\" does not exist"))
+                })?)
+            }
+            (Some(Value::Text(_)), Some(oid)) => Value::Int(oid),
+            (_, Some(oid)) => Value::Text(
                 namespaces(txn)?
                     .into_iter()
                     .find(|n| n.oid == oid)
                     .map_or_else(|| oid.to_string(), |n| schemas::ident(&n.name)),
             ),
-            None => Value::Null,
+            _ => Value::Null,
+        },
+        PgFn::RegRole if matches!(args.first(), Some(Value::Text(_))) => match as_int(0) {
+            Some(oid) => Value::Int(oid),
+            None => {
+                let Some(Value::Text(s)) = args.first() else {
+                    return Ok(Value::Null);
+                };
+                let name = schemas::of_text(s)?;
+                if !catalog::roles(txn)?.iter().any(|r| r.name == name) {
+                    return Err(Error::undefined_object(format!(
+                        "role \"{s}\" does not exist"
+                    )));
+                }
+                Value::Int(role_oid(&name))
+            }
         },
         PgFn::RegRole | PgFn::GetUserById => match as_int(0) {
             None => Value::Null,
@@ -2804,6 +3427,9 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
         // relation — a type, a function — always).
         PgFn::TableIsVisible => match as_int(0) {
             Some(oid) => {
+                if let Some(f) = routine_of(txn, Some(oid))? {
+                    return Ok(Value::Bool(proc_visible(txn, &f)?));
+                }
                 let rels = relations(txn, &catalog::tables(txn)?, registry)?;
                 let path = path_oids(txn)?;
                 Value::Bool(
@@ -2870,6 +3496,9 @@ fn call(f: PgFn, args: &[Value], txn: &dyn KvTxn, registry: &Registry) -> Result
                 _ => None,
             };
             match as_int(0) {
+                Some(oid) if class == Some("pg_proc") => routine_of(txn, Some(oid))?
+                    .and_then(|f| f.comment)
+                    .map_or(Value::Null, Value::Text),
                 Some(oid) if class.is_none_or(|c| c == "pg_class") => catalog::tables(txn)?
                     .into_iter()
                     .find(|t| rel_oid(t) == oid)

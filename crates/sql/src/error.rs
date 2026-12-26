@@ -55,6 +55,7 @@ codes! {
     duplicate_function => "42723",
     invalid_function_definition => "42P13",
     triggered_data_change => "27000",
+    reading_not_permitted => "2F004",
     undefined_object => "42704",
     undefined_prepared => "26000",
     duplicate_prepared => "42P05",

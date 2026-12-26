@@ -1,0 +1,110 @@
+# Stored routines as the catalog shows them, how far they reach, switched
+# off (PLAN.md §M30 A8 F2): nucleus's own.
+
+statement ok
+CREATE FUNCTION area(a integer, b integer DEFAULT 2) RETURNS integer LANGUAGE sql IMMUTABLE STRICT AS 'SELECT a * b'
+
+statement ok
+CREATE FUNCTION area(VARIADIC sides numeric[]) RETURNS TABLE (n bigint, total numeric) LANGUAGE sql STABLE REACH database AS 'SELECT count(*), sum(s) FROM unnest(sides) s'
+
+statement ok
+CREATE PROCEDURE note(IN what text, OUT done boolean) LANGUAGE sql SECURITY DEFINER SET search_path = public AS 'SELECT true'
+
+statement ok
+COMMENT ON PROCEDURE note(text) IS 'says so'
+
+query TTTTT
+SELECT name, identity, kind, language, arguments FROM nc_catalog.routines ORDER BY identity
+----
+area area(integer, integer) function sql a integer, b integer DEFAULT 2
+area area(numeric[]) function sql VARIADIC sides numeric[]
+note note(text) procedure sql what text, OUT done boolean
+
+query TTTT
+SELECT argument_names, argument_types, argument_modes, argument_defaults FROM nc_catalog.routines ORDER BY identity
+----
+{a,b} {integer,integer} {in,in} {NULL,2}
+{sides,n,total} {numeric[],bigint,numeric} {variadic,table,table} {NULL,NULL,NULL}
+{what,done} {text,boolean} {in,out} {NULL,NULL}
+
+query TTTTTTTT
+SELECT returns, returns_set, volatility, is_strict, is_security_definer, reach, is_enabled, comment FROM nc_catalog.routines ORDER BY identity
+----
+integer f immutable t f remote t NULL
+TABLE(n bigint, total numeric) t stable f f database t NULL
+NULL f volatile f t remote t says so
+
+query T
+SELECT body FROM nc_catalog.routines WHERE identity LIKE '%area(integer, integer)'
+----
+SELECT a * b
+
+query T
+SELECT definition FROM nc_catalog.routines WHERE name = 'note'
+----
+CREATE PROCEDURE note(what text, OUT done boolean) LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$SELECT true$$
+
+statement ok
+ALTER PROCEDURE note(text) DISABLE
+
+statement ok
+ALTER FUNCTION area(integer, integer) DISABLE
+
+statement error 55000
+SELECT area(3)
+
+statement error 55000
+CALL note('x', NULL)
+
+query T
+SELECT identity FROM nc_catalog.routines WHERE NOT is_enabled ORDER BY 1
+----
+area(integer, integer)
+note(text)
+
+query TT
+SELECT kind, definition FROM nc_catalog.definitions WHERE kind LIKE 'routine %' ORDER BY definition
+----
+routine state ALTER FUNCTION area(integer, integer) DISABLE
+routine state ALTER PROCEDURE note(text) DISABLE
+routine comment COMMENT ON PROCEDURE note(text) IS 'says so'
+
+# Replaced it stays switched off.
+statement ok
+CREATE OR REPLACE FUNCTION area(a integer, b integer DEFAULT 2) RETURNS integer LANGUAGE sql IMMUTABLE STRICT AS 'SELECT b * a'
+
+statement error 55000
+SELECT area(3)
+
+statement ok
+ALTER FUNCTION area(integer, integer) ENABLE
+
+query I
+SELECT area(3)
+----
+6
+
+statement ok
+ALTER FUNCTION area(integer, integer) REACH server
+
+query T
+SELECT reach FROM nc_catalog.routines WHERE identity LIKE '%area(integer, integer)'
+----
+server
+
+statement error 42601
+ALTER FUNCTION area(integer, integer) REACH moon
+
+statement ok
+ALTER DATABASE nucleus SET routine_reach = 'server'
+
+statement error 22023
+ALTER DATABASE nucleus SET routine_reach = 'moon'
+
+query T
+SELECT value FROM nc_catalog.database_settings WHERE name = 'routine_reach'
+----
+server
+
+statement ok
+ALTER DATABASE nucleus RESET routine_reach

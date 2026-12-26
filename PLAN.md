@@ -23135,7 +23135,14 @@ has the feature), DOCS, changelog.
     `pg_trigger`, `psql`'s `\df`.  `ALTER FUNCTION | PROCEDURE … DISABLE |
     ENABLE` — ours, PostgreSQL has it for triggers alone: one switched off
     stays, its definition and privileges kept, and a call is an error that
-    says so, never a silent nothing.
+    says so, never a silent nothing.  ✅ 2026-12-26 for routines (the
+    triggers' views come with F3); `REACH`, `routine_reach` and `EXPLAIN`'s
+    line with it.  The reach is kept beside who runs (`access::Who`), so
+    a routine's own calls, views and workers have it, and is asked at the
+    one place every connector is opened.  Compared with PostgreSQL 18:
+    the queries `psql`'s `\df` and `\sf` send, `pg_proc`,
+    `information_schema` (`modules/pg-compat/tests/slt/11_routines.slt`);
+    `proargtypes` is an `oidvector`'s text, which JDBC's driver takes apart.
   - *F3 — triggers:* `BEFORE | AFTER | INSTEAD OF`, `INSERT`, `UPDATE [OF
     …]`, `DELETE`, `TRUNCATE`, for each row or statement, `WHEN`,
     transition tables, constraint triggers (over A4's deferral), `ALTER

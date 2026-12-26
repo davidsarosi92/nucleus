@@ -7233,6 +7233,7 @@ column, not repeated below (§8.54).
 | `nc_catalog.operators` | `symbol`, `left_type`, `right_type`, `function`, `source` (`distance`: a type's ability; `registered`: a module's; `taught`) |
 | `nc_catalog.casts` | `from_type`, `to_type`, `function`, `context` |
 | `nc_catalog.enums` | `type`, `label`, `position`, `sort_key` (hex) |
+| `nc_catalog.routines` | a stored function or procedure (§8.56): `name`, `identity` (`f(integer, text)`: what `ALTER`, `DROP` and `GRANT` call it), `kind`, `language`, `argument_names`, `argument_types`, `argument_modes` (`in`, `out`, `inout`, `variadic`, `table`) and `argument_defaults`, in order, `arguments` (as written), `returns`, `returns_set`, `volatility`, `is_strict`, `is_security_definer`, `reach`, `is_enabled`, `body`, `definition`, `owner`, `comment` |
 | `nc_catalog.composites` | `name`, `attributes` and `types` (its fields' names and types, in order), `definition`, `owner`, `comment` |
 | `nc_catalog.domains` | `name`, `type` (the base type), `over` (the domain or enum it is made over, or NULL), `not_null`, `default_expr`, `checks`, `definition`, `owner`, `comment` |
 | `nc_catalog.roles` | `name`, `superuser`, `login`, `inherit`, `createrole`, `connection_limit`, `has_password`, `valid_until` |
@@ -13128,7 +13129,7 @@ CALL sell(7, 2);
   name means the built-in one.  Of the schemas on the path the first that
   has the name is asked (PostgreSQL gathers those of all).
 - `ALTER FUNCTION f(types) RENAME TO | OWNER TO | SET SCHEMA |
-  IMMUTABLE … | DISABLE | ENABLE`; `DROP FUNCTION f(types) [CASCADE]`;
+  IMMUTABLE … | REACH … | DISABLE | ENABLE`; `DROP FUNCTION f(types) [CASCADE]`;
   `COMMENT ON FUNCTION f(types) IS …`.  `f` alone is enough where it is one.
   Switched off (`DISABLE`, nucleus's own) it stays, and a call says so
   (`55000`).
@@ -13166,6 +13167,21 @@ refused as any write is.
 > sent to another system does not roll back with the transaction here,
 > and a transaction run again would send it twice.
 
+**How far it reads.**  `REACH database | server | remote` on a routine is
+the furthest it may read: `database` this one alone (any schema, any node
+of its cluster), `server` another database of the server too, `remote`
+(the default) foreign tables, attached servers and files as well.  Read
+further, it fails (`2F004`), as it runs; what it calls reaches no further
+than it.  `ALTER DATABASE nucleus SET routine_reach = 'database'` is the
+limit for every one of them.  A statement itself is not limited; its
+`EXPLAIN` ends with `Reach: remote` where it reads past this database.
+
+**Seen.**  `nc_catalog.routines` (§8.11), a row for each; `\df` and `\df
+name` in `nucleus sql`.  For PostgreSQL's clients `pg_proc`,
+`pg_language`, `pg_get_functiondef()` and its family, `::regproc`,
+`::regprocedure` (`psql`'s `\df`, `\sf`), and
+`information_schema.routines` and `parameters`.
+
 What calls a function keeps it: a view, a default, a check, a generated
 column, an index, a policy, a domain, another routine whose body is SQL
 itself — `DROP` is `2BP01`, with `CASCADE` they go too, and they follow a
@@ -13195,7 +13211,8 @@ kept; a call that reads a row by its key takes 3 µs.
 
 > **New in 0.5.0.** Stored functions and procedures in SQL: `CREATE
 > FUNCTION`, `CREATE PROCEDURE`, `CALL`, `ALTER DEFAULT PRIVILEGES … ON
-> FUNCTIONS`, `check_function_bodies`.
+> FUNCTIONS`, `check_function_bodies`, `REACH`, `routine_reach`,
+> `nc_catalog.routines`.
 
 ## 9. Server (`nucleus-server`)
 
@@ -13826,7 +13843,8 @@ name = value | RESET name` (an administrator's; `dbsettings.rs`, catalog
 §8.5), `model_urls` (empty; URL prefixes a model not an
 administrator's may call, §8.23), `external_roots` and `external_urls`
 (empty; the directories and URL prefixes a role not an administrator may
-read as foreign tables or by name, §8.53); a duration
+read as foreign tables or by name, §8.53), `routine_reach` (`remote`;
+how far stored functions may read, §8.56); a duration
 is milliseconds, `5s`, `100ms`, `2min`, `1h`, `1d` or an interval; a
 memory size kB, or with `B`, `kB`, `MB`, `GB`, `TB` (at least 64 kB).  *Passwords*: at least
 `password_min_length` characters and not the role's name (`22023`; a

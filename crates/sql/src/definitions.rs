@@ -1215,6 +1215,18 @@ fn with_routines(
     }
     let mut out = s.out;
     for r in &routines {
+        if !r.enabled {
+            out.push(Definition {
+                kind: "routine state",
+                name: r.identity(),
+                table: None,
+                sql: format!(
+                    "ALTER {} {} DISABLE",
+                    r.kind.word().to_uppercase(),
+                    r.identity()
+                ),
+            });
+        }
         if let Some(c) = &r.comment {
             out.push(Definition {
                 kind: "routine comment",

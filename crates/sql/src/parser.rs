@@ -4522,6 +4522,12 @@ impl<'a> Parser<'a> {
             O::Definer(true)
         } else if self.eat_kws(&["security", "invoker"]) {
             O::Definer(false)
+        } else if self.eat_kw("reach") {
+            let word = self.ident()?;
+            O::Reach(
+                crate::access::Reach::named(&word)
+                    .ok_or_else(|| Error::syntax("REACH is database, server or remote"))?,
+            )
         } else if self.eat_kw("leakproof") || self.eat_kws(&["not", "leakproof"]) {
             O::Planner
         } else if self.eat_kw("parallel") {

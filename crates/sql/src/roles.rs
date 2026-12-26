@@ -749,6 +749,7 @@ pub fn login_identity(txn: &dyn KvTxn, user: &str) -> Result<access::Who> {
         })?;
         let r = get(txn, &t.role)?.ok_or_else(|| no_role(&t.role))?;
         return Ok(access::Who {
+            reach: Default::default(),
             session_user: r.name.clone(),
             user: r.name,
             superuser: r.superuser,
@@ -764,6 +765,7 @@ pub fn login_identity(txn: &dyn KvTxn, user: &str) -> Result<access::Who> {
     }
     match get(txn, user)? {
         Some(r) => Ok(access::Who {
+            reach: Default::default(),
             session_user: user.into(),
             user: user.into(),
             superuser: r.superuser,
@@ -777,6 +779,7 @@ pub fn login_identity(txn: &dyn KvTxn, user: &str) -> Result<access::Who> {
             suspended: Default::default(),
         }),
         None if unclaimed(txn)? => Ok(access::Who {
+            reach: Default::default(),
             session_user: user.into(),
             user: user.into(),
             superuser: true,
@@ -818,6 +821,7 @@ pub fn set_role(txn: &dyn KvTxn, login: &access::Who, role: Option<&str>) -> Res
         )));
     }
     Ok(access::Who {
+        reach: Default::default(),
         session_user: login.session_user.clone(),
         user: role.into(),
         superuser: r.superuser,

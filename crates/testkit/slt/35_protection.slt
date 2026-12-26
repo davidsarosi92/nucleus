@@ -23,6 +23,7 @@ monitor_roles (empty) false
 parallel_workers 0 false
 password_lifetime infinity false
 password_min_length 1 false
+routine_reach remote false
 statement_timeout 0 false
 work_mem 64MB false
 

@@ -130,6 +130,13 @@ pub mod usertypes {
     pub use crate::usertypes::{Check, Domain, UserType, all, definition};
 }
 
+/// The stored functions and procedures as modules see them, read-only
+/// ([`crate::routines`]).
+pub mod routines {
+    pub use crate::routine_uses::type_sql;
+    pub use crate::routines::{Argument, Mode, Routine, RoutineKind, all};
+}
+
 /// The views as modules see them, read-only ([`crate::views`]).
 pub mod views {
     pub use crate::binder::view_write::updatable;
@@ -369,6 +376,17 @@ pub enum Volatility {
     Stable,
     /// Anything (`gen_random_uuid()`, `clock_timestamp()`).
     Volatile,
+}
+
+impl Volatility {
+    /// Its SQL word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Volatility::Immutable => "immutable",
+            Volatility::Stable => "stable",
+            Volatility::Volatile => "volatile",
+        }
+    }
 }
 
 /// A scalar function.

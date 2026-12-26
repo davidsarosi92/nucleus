@@ -912,6 +912,14 @@ fn ncsql_local_and_over_the_network() {
     );
     let (ok, out) = ncsql(
         &["-h", &addr],
+        "CREATE FUNCTION twice(n integer) RETURNS integer LANGUAGE sql AS 'SELECT n * 2';\n\\df\n\\df twice\n",
+    );
+    assert!(
+        ok && out.contains("twice(integer)") && out.contains("$$SELECT n * 2$$"),
+        "{out}"
+    );
+    let (ok, out) = ncsql(
+        &["-h", &addr],
         "BEGIN;\nDELETE FROM dept;\nCOMMIT;\nSELECT count(*) FROM emp;\n\\conninfo\n",
     );
     assert!(

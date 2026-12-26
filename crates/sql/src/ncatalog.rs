@@ -43,6 +43,7 @@
 //! | `nc_catalog.advisory_locks` | advisory lock held or waited for ([`crate::advisory`]) |
 //! | `nc_catalog.listening_channels` | channel the session listens to (`LISTEN`) |
 //! | `nc_catalog.prepared_statements` | statement the session prepared (`PREPARE`) |
+//! | `nc_catalog.routines` | stored function or procedure (`CREATE FUNCTION`) |
 //! | `nc_catalog.definitions` | schema object, as the statement that makes it ([`crate::definitions`]) |
 //! | `nc_catalog.metrics` | metric series of the process (PLAN.md §M14.18), as the exporters see them |
 
@@ -780,6 +781,31 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
         ],
     ),
     (
+        "routines",
+        &[
+            ("name", T),
+            ("identity", T),
+            ("kind", T),
+            ("language", T),
+            ("argument_names", TA),
+            ("argument_types", TA),
+            ("argument_modes", TA),
+            ("argument_defaults", TA),
+            ("arguments", T),
+            ("returns", T),
+            ("returns_set", B),
+            ("volatility", T),
+            ("is_strict", B),
+            ("is_security_definer", B),
+            ("reach", T),
+            ("is_enabled", B),
+            ("body", T),
+            ("definition", T),
+            ("owner", T),
+            ("comment", T),
+        ],
+    ),
+    (
         "property_graphs",
         &[("name", T), ("owner", T), ("tables", TA), ("definition", T)],
     ),
@@ -837,6 +863,7 @@ const IN_SCHEMAS: &[(&str, &[&str])] = &[
     ("enums", &["type"]),
     ("composites", &["name"]),
     ("domains", &["name"]),
+    ("routines", &["name"]),
     ("property_graphs", &["name"]),
     ("grants", &["object"]),
 ];
@@ -2249,6 +2276,36 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     text(crate::usertypes::definition(&t)),
                     text(t.owner.clone()),
                     t.comment.clone().map_or(Value::Null, text),
+                ]);
+            }
+        }
+        "routines" => {
+            for r in crate::routines::all(txn)? {
+                let list = |f: &dyn Fn(&crate::routines::Argument) -> Value| {
+                    Value::Array(r.args.iter().map(f).collect())
+                };
+                let opt = |s: Option<String>| s.map_or(Value::Null, text);
+                out.push(vec![
+                    text(r.name.clone()),
+                    text(r.identity()),
+                    text(r.kind.word()),
+                    text(r.language.clone()),
+                    list(&|a| opt(a.name.clone())),
+                    list(&|a| text(crate::routine_uses::type_sql(a.ty, a.domain.as_ref()))),
+                    list(&|a| text(a.mode.word())),
+                    list(&|a| opt(a.default.clone())),
+                    text(r.arguments(true)),
+                    opt(r.result()),
+                    Value::Bool(r.set),
+                    text(r.volatility.word()),
+                    Value::Bool(r.strict),
+                    Value::Bool(r.definer),
+                    text(r.reach.word()),
+                    Value::Bool(r.enabled),
+                    text(r.body.clone()),
+                    text(r.definition()),
+                    text(r.owner.clone()),
+                    opt(r.comment.clone()),
                 ]);
             }
         }

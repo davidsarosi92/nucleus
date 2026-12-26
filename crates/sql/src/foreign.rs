@@ -2140,6 +2140,7 @@ fn context<'a>(
     options: &Options,
     admin: bool,
 ) -> Result<Context<'a>> {
+    crate::access::may_reach(crate::access::Reach::Remote, "another system or a file")?;
     let name = match options.get("secret") {
         Some(s) => Some(s.to_string()),
         None => scoped_secret(call.txn(), &c.locations(options))?,

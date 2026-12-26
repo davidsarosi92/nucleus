@@ -848,7 +848,11 @@ fn many_keys_go_as_a_bloom_filter_and_reads_are_timed() {
     ] {
         let plan = rows(&mut s, &format!("EXPLAIN {q}")).concat().join("\n");
         assert!(
-            plan.lines().last().unwrap().contains("Foreign Scan on far"),
+            plan.lines()
+                .rev()
+                .nth(1)
+                .unwrap()
+                .contains("Foreign Scan on far"),
             "{plan}"
         );
         assert_eq!(rows(&mut s, q), vec![vec![want]]);
@@ -1198,4 +1202,42 @@ fn a_function_reads_other_systems_only() {
             refused(&mut s, call);
         }
     }
+}
+
+/// `REACH`: how far a routine may read, the shortest of its own, its
+/// callers' and the database's (PLAN.md §M30 A8 F2).
+#[test]
+fn how_far_a_function_reads() {
+    let mut s = session();
+    setup(&mut s);
+    s.execute(
+        "CREATE VIEW seen AS SELECT * FROM fruit;
+         CREATE FUNCTION far() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM fruit';
+         CREATE FUNCTION viewed() RETURNS bigint LANGUAGE sql REACH server AS 'SELECT count(*) FROM seen';
+         CREATE FUNCTION near() RETURNS bigint LANGUAGE sql REACH database AS 'SELECT far()';
+         CREATE FUNCTION nearer() RETURNS bigint LANGUAGE sql REACH remote AS 'SELECT near()'",
+    )
+    .unwrap();
+    // (Asked first where it may, its plan kept.)
+    for _ in 0..3 {
+        assert_eq!(rows(&mut s, "SELECT far()"), vec![vec!["4"]]);
+    }
+    for call in ["SELECT near()", "SELECT nearer()", "SELECT viewed()"] {
+        let e = s.execute(call).unwrap_err();
+        assert_eq!(e.code, "2F004", "{call}: {}", e.message);
+    }
+    assert_eq!(rows(&mut s, "SELECT far()"), vec![vec!["4"]]);
+    s.execute("ALTER DATABASE nucleus SET routine_reach = 'database'")
+        .unwrap();
+    let e = s.execute("SELECT far()").unwrap_err();
+    assert_eq!(e.code, "2F004", "{}", e.message);
+    // The statement itself reads what it may.
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM fruit"), vec![vec!["4"]]);
+    s.execute("ALTER DATABASE nucleus RESET routine_reach")
+        .unwrap();
+    assert_eq!(rows(&mut s, "SELECT far()"), vec![vec!["4"]]);
+    let shown = |s: &mut Session, sql: &str| rows(s, &format!("EXPLAIN {sql}")).concat();
+    let last = |v: Vec<String>| v.last().cloned().unwrap_or_default();
+    assert_eq!(last(shown(&mut s, "SELECT * FROM seen")), "Reach: remote");
+    assert!(!last(shown(&mut s, "SELECT 1")).contains("Reach"));
 }

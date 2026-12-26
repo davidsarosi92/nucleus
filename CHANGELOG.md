@@ -120,6 +120,15 @@ release's notes list what changed in them (`scripts/compat.py release`).
   one runs, overloading, `GRANT EXECUTE ON FUNCTION | ALL FUNCTIONS IN
   SCHEMA`, `ALTER DEFAULT PRIVILEGES … ON FUNCTIONS`, `ALTER … DISABLE |
   ENABLE`, `DROP … CASCADE`.  They read other systems and write none.
+- `nc_catalog.routines`, `\df` in `nucleus sql`; for PostgreSQL's clients
+  `pg_proc`, `pg_language`, `pg_get_functiondef()` and its family,
+  `::regproc`, `::regprocedure`, `information_schema.routines` and
+  `parameters`.  `'name'::regnamespace`, `::regtype`, `::regrole` give the
+  oid; they gave `NULL`.
+- `REACH database | server | remote` on a routine, the furthest it may
+  read, and the database setting `routine_reach`, the limit for all;
+  `EXPLAIN` ends with `Reach: remote` where a statement reads past the
+  database.
 - A cast between types that have none is `42846`; it was `22P02`.
 - Composite types (§M30 A6): `CREATE TYPE … AS (…)`, `(value).field`,
   `(value).*`, `SET column.field = …`, `ALTER TYPE … ADD | DROP | ALTER |
