@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `uuid[]`, `json[]` and `jsonb[]` columns come as arrays (they came as
+  text): nucleus 0.5.0 has arrays of those types.
+
 ## 0.1.2 — 2026-12-21 (preview)
 
 - Built against nucleus 0.4.0 (its crates' requirements raised).

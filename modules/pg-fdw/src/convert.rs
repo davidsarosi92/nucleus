@@ -8,8 +8,8 @@
 //! functions ([`Value::from_text`], the same as a cast from text), so a
 //! remote value means what the same text means in nucleus.
 //!
-//! Types nucleus has no counterpart of (and arrays of types it has no
-//! arrays of — `uuid[]`, `json[]`) are read as text.
+//! Types nucleus has no counterpart of, and arrays of them, are read as
+//! text.
 
 use std::sync::Arc;
 
@@ -272,7 +272,8 @@ mod tests {
             DataType::Array(&DataType::BigInt)
         );
         assert_eq!(data_type(oid::TIMETZ), DataType::Text);
-        assert_eq!(data_type(oid::UUID_ARRAY), DataType::Text);
+        assert_eq!(data_type(oid::UUID_ARRAY).name(), "uuid[]");
+        assert_eq!(data_type(oid::JSONB_ARRAY).name(), "json[]");
         assert_eq!(data_type(99_999), DataType::Text);
         assert_eq!(data_type(oid::UUID).name(), "uuid");
         assert!(matches!(data_type(oid::JSONB), DataType::Ext(t) if t.name() == "json"));
@@ -359,10 +360,14 @@ mod tests {
         assert_eq!(v("{}", oid::DATE_ARRAY), Value::Array(vec![]));
         assert!(to_value(Some("{{1,2},{3,4}}"), oid::INT4_ARRAY).is_err());
         assert!(to_value(Some("[0:1]={1,2}"), oid::INT4_ARRAY).is_err());
-        // uuid[]: no arrays of registered types in nucleus, so text.
+        let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
         assert_eq!(
-            v("{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", oid::UUID_ARRAY),
-            Value::Text("{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}".into())
+            v(&format!("{{{id},NULL}}"), oid::UUID_ARRAY),
+            Value::Array(vec![v(id, oid::UUID), Value::Null])
+        );
+        assert_eq!(
+            v("{\"{\\\"a\\\": 1}\",2}", oid::JSONB_ARRAY),
+            Value::Array(vec![v("{\"a\": 1}", oid::JSONB), v("2", oid::JSONB)])
         );
     }
 
