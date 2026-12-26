@@ -43,7 +43,8 @@ pub(crate) fn target(txn: &dyn KvTxn, stmt: &Statement) -> Result<Option<Foreign
     match stmt {
         Statement::Insert { table, .. }
         | Statement::Update { table, .. }
-        | Statement::Delete { table, .. } => crate::foreign::table(txn, table),
+        | Statement::Delete { table, .. }
+        | Statement::Merge { table, .. } => crate::foreign::table(txn, table),
         _ => Ok(None),
     }
 }
@@ -98,6 +99,12 @@ pub(crate) fn modify(
     let Some(t) = target(ro, stmt)? else {
         return Ok(None);
     };
+    match stmt {
+        Statement::Merge { .. } => refuse(true, "MERGE")?,
+        Statement::Update { from, .. } => refuse(!from.is_empty(), "UPDATE … FROM")?,
+        Statement::Delete { using, .. } => refuse(!using.is_empty(), "DELETE … USING")?,
+        _ => {}
+    }
     let change = match stmt {
         Statement::Insert {
             columns,

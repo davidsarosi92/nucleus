@@ -61,6 +61,11 @@ fn plan_of(txn: &dyn KvTxn, reg: &Registry, stmt: &Statement) -> Option<Plan> {
             let bound = Binder::new(txn, reg).checked().query(q).ok()?;
             Some(optimize(bound.plan, txn))
         }
+        Statement::Update { from: more, .. } | Statement::Delete { using: more, .. }
+            if !more.is_empty() =>
+        {
+            None
+        }
         Statement::Update { table, filter, .. } | Statement::Delete { table, filter, .. } => {
             crate::dml::explain_scan(txn, reg, table, filter.as_ref()).ok()
         }

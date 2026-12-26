@@ -1,0 +1,220 @@
+# Partial indexes (PLAN.md §M30 A1): CREATE [UNIQUE] INDEX … WHERE.
+# Filled from and checked against PostgreSQL 18 (scripts/slt-pg.py).
+
+statement ok
+CREATE TABLE accounts (id int PRIMARY KEY, email text, deleted_at date, active boolean, n int)
+
+statement ok
+CREATE UNIQUE INDEX accounts_live_email ON accounts (email) WHERE deleted_at IS NULL
+
+statement ok
+INSERT INTO accounts VALUES (1, 'a@x', NULL, true, 1), (2, 'a@x', '2026-01-01', false, 2), (3, 'a@x', '2026-01-02', NULL, 3)
+
+# Unique among the live ones only
+statement error 23505
+INSERT INTO accounts VALUES (4, 'a@x', NULL, true, 4)
+
+statement ok
+INSERT INTO accounts VALUES (4, 'b@x', NULL, true, 4)
+
+# An update brings a row into the index, or takes it out
+statement error 23505
+UPDATE accounts SET deleted_at = NULL WHERE id = 2
+
+statement ok
+UPDATE accounts SET deleted_at = '2026-01-03' WHERE id = 1
+
+statement ok
+UPDATE accounts SET deleted_at = NULL WHERE id = 2
+
+statement error 23505
+UPDATE accounts SET deleted_at = NULL
+
+query IT
+SELECT id, email FROM accounts WHERE email = 'a@x' AND deleted_at IS NULL
+----
+2 a@x
+
+query IT
+SELECT id, email FROM accounts WHERE email = 'a@x' ORDER BY id
+----
+1 a@x
+2 a@x
+3 a@x
+
+# ON CONFLICT: the target's predicate must imply the index's
+statement error 42P10
+INSERT INTO accounts VALUES (5, 'a@x', NULL, true, 5) ON CONFLICT (email) DO NOTHING
+
+query I
+INSERT INTO accounts VALUES (5, 'a@x', NULL, true, 5), (6, 'c@x', NULL, true, 6) ON CONFLICT (email) WHERE deleted_at IS NULL DO NOTHING RETURNING id
+----
+6
+
+query II
+INSERT INTO accounts VALUES (7, 'a@x', NULL, true, 70) ON CONFLICT (email) WHERE deleted_at IS NULL AND n > 0 DO UPDATE SET n = excluded.n RETURNING id, n
+----
+2 70
+
+# A row its predicate leaves out conflicts with none
+query I
+INSERT INTO accounts VALUES (8, 'a@x', '2026-02-01', true, 8) ON CONFLICT (email) WHERE deleted_at IS NULL DO NOTHING RETURNING id
+----
+8
+
+query I
+INSERT INTO accounts VALUES (9, 'a@x', NULL, true, 9) ON CONFLICT DO NOTHING RETURNING id
+----
+
+# Existing duplicates among its rows refuse it; among others not
+statement error 23505
+CREATE UNIQUE INDEX accounts_bad ON accounts (email) WHERE deleted_at IS NOT NULL
+
+statement ok
+CREATE UNIQUE INDEX accounts_few ON accounts (email) WHERE n > 100
+
+# A predicate that is NULL is not true: no entry
+statement ok
+CREATE UNIQUE INDEX accounts_active ON accounts (n) WHERE active
+
+statement ok
+INSERT INTO accounts VALUES (10, 'x', NULL, NULL, 8), (11, 'y', NULL, false, 8)
+
+statement error 23505
+INSERT INTO accounts VALUES (12, 'z', NULL, true, 8)
+
+# With an expression's part; its value is not made where the predicate fails
+statement ok
+CREATE INDEX accounts_ratio ON accounts ((100 / n)) WHERE n <> 0
+
+statement ok
+INSERT INTO accounts VALUES (13, 'zero', NULL, false, 0)
+
+query I
+SELECT id FROM accounts WHERE 100 / nullif(n, 0) = 100 / 70 AND n <> 0 ORDER BY id
+----
+2
+
+# No foreign key can rest on one
+statement ok
+CREATE UNIQUE INDEX accounts_n_live ON accounts (id, n) WHERE deleted_at IS NULL
+
+statement error 42830
+CREATE TABLE posts (id int PRIMARY KEY, a int, b int, FOREIGN KEY (a, b) REFERENCES accounts (id, n))
+
+# What a predicate may be
+statement error 42P17
+CREATE INDEX ON accounts (n) WHERE random() > 0.5
+
+statement error 42804
+CREATE INDEX ON accounts (n) WHERE n
+
+statement error 42703
+CREATE INDEX ON accounts (n) WHERE nope = 1
+
+statement error 0A000
+CREATE INDEX ON accounts (n) WHERE id IN (SELECT 1)
+
+# Conditions that imply a predicate, and ones that do not: the same rows
+statement ok
+CREATE TABLE jobs (id int PRIMARY KEY, state text, prio int, done boolean NOT NULL)
+
+statement ok
+INSERT INTO jobs SELECT g, CASE WHEN g % 50 = 0 THEN 'ready' WHEN g % 7 = 0 THEN 'failed' ELSE 'done' END, g % 11, g % 50 <> 0 FROM generate_series(1, 3000) AS g
+
+statement ok
+CREATE INDEX jobs_open ON jobs (prio) WHERE NOT done
+
+statement ok
+CREATE INDEX jobs_ready ON jobs (prio, id) WHERE state IN ('ready', 'failed')
+
+statement ok
+CREATE INDEX jobs_high ON jobs (id) WHERE prio >= 8
+
+statement ok
+CREATE INDEX jobs_set ON jobs (state) WHERE prio IS NOT NULL
+
+statement ok
+ANALYZE jobs
+
+query I
+SELECT count(*) FROM jobs WHERE NOT done
+----
+60
+
+query I
+SELECT id FROM jobs WHERE done = false AND prio = 3 ORDER BY id LIMIT 5
+----
+300
+850
+1400
+1950
+2500
+
+query I
+SELECT id FROM jobs WHERE state = 'ready' AND prio = 4 ORDER BY id LIMIT 5
+----
+400
+950
+1500
+2050
+2600
+
+query I
+SELECT count(*) FROM jobs WHERE state = 'done' AND prio = 4
+----
+229
+
+query I
+SELECT count(*) FROM jobs WHERE prio > 8 AND id < 100
+----
+18
+
+query I
+SELECT count(*) FROM jobs WHERE prio > 7 AND id < 100
+----
+27
+
+query I
+SELECT count(*) FROM jobs WHERE prio >= 7 AND id < 100
+----
+36
+
+query I
+SELECT count(*) FROM jobs WHERE state = 'ready' AND prio IN (1, 2, 3)
+----
+17
+
+query I
+SELECT count(*) FROM jobs WHERE state = 'ready' OR NOT done
+----
+60
+
+# Its columns: renamed they are followed, dropped they take it along
+statement ok
+ALTER TABLE jobs RENAME COLUMN done TO finished
+
+query I
+SELECT id FROM jobs WHERE NOT finished AND prio = 3 ORDER BY id LIMIT 3
+----
+300
+850
+1400
+
+statement ok
+ALTER TABLE jobs DROP COLUMN finished
+
+statement ok
+INSERT INTO jobs VALUES (5000, 'ready', 4)
+
+statement error 42704
+DROP INDEX jobs_open
+
+statement ok
+ALTER TABLE jobs ALTER COLUMN prio TYPE bigint
+
+query I
+SELECT id FROM jobs WHERE state = 'ready' AND prio = 4 ORDER BY id DESC LIMIT 2
+----
+5000
+2600

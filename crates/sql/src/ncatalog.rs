@@ -609,6 +609,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("opclasses", TA),
             ("options", TA),
             ("is_ready", B),
+            ("predicate", T),
         ],
     ),
     (
@@ -1697,6 +1698,7 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         Value::Array(vec![Value::Null; t.primary_key.len()]),
                         Value::Array(Vec::new()),
                         Value::Bool(true),
+                        Value::Null,
                     ]);
                 }
                 // An index being built online is not ready (`is_ready`).
@@ -1735,6 +1737,9 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                                 .collect(),
                         ),
                         Value::Bool(ready),
+                        ix.predicate
+                            .as_ref()
+                            .map_or(Value::Null, |p| text(p.sql.clone())),
                     ]);
                 }
             }

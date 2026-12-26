@@ -278,6 +278,7 @@ pub fn command_tag(stmt: &Statement, out: &Output) -> String {
             Statement::Insert { .. } => format!("INSERT 0 {}", rows.len()),
             Statement::Update { .. } => format!("UPDATE {}", rows.len()),
             Statement::Delete { .. } => format!("DELETE {}", rows.len()),
+            Statement::Merge { .. } => format!("MERGE {}", rows.len()),
             Statement::Show(_) => "SHOW".into(),
             Statement::Explain(..) => "EXPLAIN".into(),
             Statement::Take { .. } => format!("TAKE {}", rows.len()),
@@ -1551,6 +1552,7 @@ impl Session {
                                 kv: &*this.kv,
                                 reg: &this.registry,
                                 budget: &budget,
+                                requests: &this.requests,
                             };
                             crate::sync::run(&ctx, sync, params)
                         })
@@ -1587,6 +1589,7 @@ impl Session {
                                 kv: &*this.kv,
                                 reg: &this.registry,
                                 budget: &budget,
+                                requests: &this.requests,
                             };
                             match stmt {
                                 Statement::Subscribe { name, query } => {
@@ -2278,6 +2281,7 @@ impl Session {
                 | Statement::Insert { .. }
                 | Statement::Update { .. }
                 | Statement::Delete { .. }
+                | Statement::Merge { .. }
                 | Statement::WithStatement { .. }
                 | Statement::Truncate { .. }
                 | Statement::Copy { .. }
@@ -2822,12 +2826,20 @@ impl Session {
                 }
                 returning_columns(binder, txn, table, alias.as_deref(), returning)?
             }
+            Statement::Merge { .. } => crate::joined::describe(binder, stmt)?,
+            Statement::Update { from, .. } if !from.is_empty() => {
+                crate::joined::describe(binder, stmt)?
+            }
+            Statement::Delete { using, .. } if !using.is_empty() => {
+                crate::joined::describe(binder, stmt)?
+            }
             Statement::Update {
                 table,
                 alias,
                 assignments,
                 filter,
                 returning,
+                ..
             } => {
                 let t = catalog::table(txn, table)?;
                 let scope = dml::table_scope_as(&t, alias.as_deref());
@@ -2852,6 +2864,7 @@ impl Session {
                 alias,
                 filter,
                 returning,
+                ..
             } => {
                 let t = catalog::table(txn, table)?;
                 if let Some(f) = filter {
@@ -2881,10 +2894,9 @@ fn returning_columns(
         match item {
             crate::ast::SelectItem::Expr { expr, alias } => {
                 let (x, ty) = binder.expr(expr, &scope)?;
-                let name = alias.clone().unwrap_or_else(|| match expr {
-                    crate::ast::Expr::Column { name, .. } => name.clone(),
-                    _ => "?column?".into(),
-                });
+                let name = alias
+                    .clone()
+                    .unwrap_or_else(|| crate::binder::default_name(expr));
                 let not_null = match x {
                     crate::expr::Expr::Column(i) => scope.cols.get(i).is_some_and(|c| c.not_null),
                     crate::expr::Expr::Literal(v) => !v.is_null(),
@@ -2943,6 +2955,7 @@ fn modify(
             table,
             alias,
             assignments,
+            from,
             filter,
             returning,
         } => dml::update(
@@ -2951,6 +2964,7 @@ fn modify(
             table,
             alias.as_deref(),
             assignments,
+            from,
             filter.as_ref(),
             returning,
             params,
@@ -2959,6 +2973,7 @@ fn modify(
         Statement::Delete {
             table,
             alias,
+            using,
             filter,
             returning,
         } => dml::delete(
@@ -2966,12 +2981,32 @@ fn modify(
             reg,
             table,
             alias.as_deref(),
+            using,
             filter.as_ref(),
             returning,
             params,
             given,
         ),
-        _ => Err(Error::internal("not an INSERT, UPDATE or DELETE")),
+        Statement::Merge {
+            table,
+            alias,
+            source,
+            on,
+            clauses,
+            returning,
+        } => crate::joined::merge(
+            txn,
+            reg,
+            table,
+            alias.as_deref(),
+            source,
+            on,
+            clauses,
+            returning,
+            params,
+            given,
+        ),
+        _ => Err(Error::internal("not an INSERT, UPDATE, DELETE or MERGE")),
     }
 }
 
@@ -3044,6 +3079,7 @@ fn with_statement(
         Statement::Insert { .. } => "INSERT 0",
         Statement::Update { .. } => "UPDATE",
         Statement::Delete { .. } => "DELETE",
+        Statement::Merge { .. } => "MERGE",
         Statement::Query(q) => {
             let ro: &dyn KvTxn = &*txn;
             let mut binder = Binder::new(ro, reg).checked();
@@ -3069,6 +3105,17 @@ fn with_statement(
         _ => return Err(Error::internal("a WITH statement's body")),
     };
     Ok(written(tag, modify(txn, reg, body, params, &given)?))
+}
+
+/// Whether `stmt` writes a table by other tables' rows
+/// ([`crate::joined`]).
+fn joins(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Merge { .. } => true,
+        Statement::Update { from, .. } => !from.is_empty(),
+        Statement::Delete { using, .. } => !using.is_empty(),
+        _ => false,
+    }
 }
 
 fn written(tag: &str, w: dml::Written) -> Output {
@@ -3459,6 +3506,11 @@ pub(crate) fn execute_statement(
         Statement::Lint(inner) => {
             let ro: &dyn KvTxn = &*txn;
             let (plan, changed) = match &**inner {
+                other if joins(other) => {
+                    return Err(Error::feature(
+                        "ANALYZE QUERY of a MERGE, an UPDATE … FROM or a DELETE … USING",
+                    ));
+                }
                 Statement::Query(q) => (
                     optimize(Binder::new(ro, reg).checked().query(q)?.plan, ro),
                     None,
@@ -3529,6 +3581,17 @@ pub(crate) fn execute_statement(
                     .collect(),
             }
         }
+        Statement::Explain(inner, _) if joins(inner) => Output::Rows {
+            columns: vec![OutColumn {
+                name: "QUERY PLAN".into(),
+                ty: DataType::Text,
+                not_null: false,
+            }],
+            rows: crate::joined::explain(&*txn, reg, inner)?
+                .into_iter()
+                .map(|l| vec![Value::Text(l)])
+                .collect(),
+        },
         Statement::Explain(inner, _) => {
             let ro: &dyn KvTxn = &*txn;
             let plan = match &**inner {
@@ -3542,7 +3605,7 @@ pub(crate) fn execute_statement(
                 }
                 _ => {
                     return Err(Error::feature(
-                        "EXPLAIN supports queries, UPDATE and DELETE",
+                        "EXPLAIN supports queries, UPDATE, DELETE and MERGE",
                     ));
                 }
             };
@@ -4189,7 +4252,7 @@ pub(crate) fn execute_statement(
                     && !p
                         .columns
                         .iter()
-                        .all(|c| t.indexes[i].key_columns().is_some_and(|k| k.contains(c)))
+                        .all(|c| !t.indexes[i].has_exprs() && t.indexes[i].columns.contains(c))
                 {
                     return Err(Error::feature(
                         "a unique index of a partitioned table must include the partition key",
@@ -4740,6 +4803,7 @@ pub(crate) fn execute_statement(
         Statement::Insert { .. } => written("INSERT 0", modify(txn, reg, stmt, params, &[])?),
         Statement::Update { .. } => written("UPDATE", modify(txn, reg, stmt, params, &[])?),
         Statement::Delete { .. } => written("DELETE", modify(txn, reg, stmt, params, &[])?),
+        Statement::Merge { .. } => written("MERGE", modify(txn, reg, stmt, params, &[])?),
         Statement::WithStatement {
             recursive,
             ctes,
@@ -4805,6 +4869,7 @@ pub(crate) fn define_index(
         opclasses,
         options,
         partition_by,
+        predicate,
         unique,
         constraint,
         if_not_exists,
@@ -5008,6 +5073,17 @@ pub(crate) fn define_index(
             })
         })
         .collect();
+    if let Some(sql) = predicate {
+        if access.is_some() {
+            return Err(Error::feature(
+                "WHERE is for a B-tree index, not an index method's (USING method)",
+            ));
+        }
+        ix.predicate = Some(catalog::IndexPredicate {
+            sql: sql.clone(),
+            uses: Vec::new(),
+        });
+    }
     bind_index_exprs(txn, reg, &t, &mut ix)?;
     match &access {
         None => require_keys(&t.columns, &plain, *unique, "an index")?,
@@ -5088,7 +5164,7 @@ fn truncate(
         }
     }
     for j in order {
-        dml::delete(txn, reg, &all[j].name, None, None, &[], params, &[])?;
+        dml::delete(txn, reg, &all[j].name, None, &[], None, &[], params, &[])?;
     }
     if restart {
         for t in &all {
@@ -6289,11 +6365,13 @@ fn alter_column_type(
         }
         if let Some(m) = crate::index_method::of(ix)? {
             m.define(&shape, ix)?;
-        } else if ix.has_exprs() {
+        } else if ix.has_texts() {
             // Its expressions bound again against the new type.
             bind_index_exprs(&*txn, reg, &shape, ix)?;
             let plain: Vec<usize> = (0..ix.columns.len())
-                .filter(|&k| ix.exprs[k].is_none() && ix.columns[k] == c)
+                .filter(|&k| {
+                    ix.exprs[k].is_none() && ix.orderings[k].is_none() && ix.columns[k] == c
+                })
                 .map(|k| ix.columns[k])
                 .collect();
             require_keys(&new.columns, &plain, ix.unique, "an index")?;
@@ -6465,6 +6543,7 @@ fn expr_part_name(sql: &str) -> String {
 /// Binds index `ix`'s expression parts over `t` (PLAN.md §M14.15 J4):
 /// each immutable, of a type keys encode (and compare, for a unique
 /// index); its type, the columns it reads and its first column recorded.
+/// A partial index's predicate too: the columns it reads.
 pub(crate) fn bind_index_exprs(
     txn: &dyn KvTxn,
     reg: &Registry,
@@ -6473,6 +6552,12 @@ pub(crate) fn bind_index_exprs(
 ) -> Result<()> {
     use crate::binder::{Need, require};
     let mut binder = Binder::new(txn, reg);
+    if let Some(p) = &mut ix.predicate {
+        let x = dml::bind_index_predicate(&mut binder, t, &p.sql)?;
+        p.uses = x.columns().into_iter().collect();
+        p.uses.sort_unstable();
+        p.uses.dedup();
+    }
     let mut multi = 0;
     for (k, e) in ix.exprs.iter_mut().enumerate() {
         let Some(e) = e else { continue };

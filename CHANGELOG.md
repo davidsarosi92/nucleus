@@ -10,6 +10,26 @@ release's notes list what changed in them (`scripts/compat.py release`).
 
 ## Unreleased
 
+- Partial indexes (§M30 A1): `CREATE [UNIQUE] INDEX … WHERE p`, unique
+  among the rows `p` holds for alone, used where a query's conditions
+  imply `p`, an arbiter of `ON CONFLICT (…) WHERE p`;
+  `nc_catalog.indexes.predicate`.  A release before 0.5.0 opens such a
+  database and reads its tables, but refuses to write a table with a
+  partial index until the index is dropped.
+- `MERGE` (§M30 A2), as PostgreSQL 18's: `WHEN MATCHED`, `NOT MATCHED [BY
+  TARGET]`, `NOT MATCHED BY SOURCE`, conditions, `RETURNING` with
+  `merge_action()`; `UPDATE … FROM`, `DELETE … USING`; `SET (a, b) = (x,
+  y) | ROW (…) | (SELECT …)`, in `ON CONFLICT DO UPDATE` too.
+- Drivers for Go (`nucleus-go`: an API of its own and `database/sql`) and
+  .NET (`Nucleus.Data`: ADO.NET), each written on nucleus's protocol,
+  without dependencies (§M30 B2, B3).
+- Fixed: `CHANGES … WAIT` could not be cancelled; it waited to its end.
+- The Rust client refuses a server that asked for the password and never
+  proved it knows it (RFC 5802), as every driver does now; it was taken
+  for the real one.
+- A column of `RETURNING` without an alias is named as a `SELECT`'s is
+  (`upper`, not `?column?`).
+
 ## 0.4.9 — 2026-12-24 (preview)
 
 - **A `READ ONLY` token or access rule could still write** by the

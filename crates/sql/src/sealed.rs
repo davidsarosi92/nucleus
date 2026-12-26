@@ -777,6 +777,19 @@ pub fn check_table(txn: &dyn KvTxn, t: &Table) -> Result<()> {
             .iter()
             .zip(&ix.exprs)
             .find(|(c, e)| e.is_some() || !subjects.contains(c));
+        if let Some(&c) = ix
+            .predicate
+            .iter()
+            .flat_map(|p| &p.uses)
+            .find(|c| !subjects.contains(c))
+        {
+            return Err(Error::feature(format!(
+                "index \"{}\" where column \"{}\" of \"{}\" is as its predicate says: the \
+                 table is stored sealed, and the index would tell of its values in the clear; a \
+                 sealed table's indexes read only its subject columns",
+                ix.name, t.columns[c].name, t.name
+            )));
+        }
         if let Some((&c, e)) = bad {
             let what = match e {
                 Some(_) => "an expression".to_string(),

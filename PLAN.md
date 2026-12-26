@@ -14575,7 +14575,7 @@ multi-valued one, the language decision moved to §M16's start):*
   inserted and updated.  Arbiters inferred as PostgreSQL infers them —
   a key whose parts are exactly those named, columns or expressions in
   any order (an expression compared bound, against the expression
-  index's bound text); nucleus has no partial indexes, so a target's
+  index's bound text); nucleus had no partial indexes then (§M30 A1), so a target's
   `WHERE` is accepted and any matching index serves (PostgreSQL lets a
   non-partial index serve too).  `ON CONSTRAINT` takes `t_pkey` or a
   unique index's name (nucleus tells a constraint from an index by name
@@ -22920,8 +22920,23 @@ has the feature), DOCS, changelog.
 - **A1 — partial indexes.**  `CREATE [UNIQUE] INDEX … WHERE p`: rows the
   predicate holds for, uniqueness among them; used by a query whose
   conditions imply `p`; `ON CONFLICT (…) WHERE p`.
+  ✅ 2026-12-26: `catalog::IndexPredicate`, `dml::IndexKeys::when`,
+  `implied` (what PostgreSQL's documentation says its planner proves, and
+  `IS NOT NULL` from a comparison; checked over every pair of comparisons
+  of a small domain).  Found on the way: equality estimates count a
+  column's values alike, so a rare state looked like half the table and
+  the index lost to a scan — its share is counted in the kept sample
+  (`Stats::share`).  The table record needs no gate: the index is stored
+  under a method no release has, which an older one refuses to write.
 - **A2 — `MERGE`**, and `UPDATE … SET (a, b) = (…)`, from a row or a
-  subquery, also in `ON CONFLICT DO UPDATE`.
+  subquery, also in `ON CONFLICT DO UPDATE`; `UPDATE … FROM` and `DELETE …
+  USING`, found missing on the way.
+  ✅ 2026-12-26: one module (`joined`) for the three, over the source's
+  plan and the target's own access paths rather than the planner's joins:
+  a target row is written by its key, which its columns do not tell in a
+  table without a primary key.  Its two ways of matching are the index
+  nested loop and the hash join of the textbooks, chosen by cost a chunk
+  at a time.
 - **A3 — schemas.**  `CREATE SCHEMA`, qualified names, `search_path`,
   `USAGE` and `CREATE` on a schema, the catalog's and `pg-compat`'s
   columns telling the truth.
@@ -22944,6 +22959,10 @@ has the feature), DOCS, changelog.
 - **A8 — functions and triggers.**  `CREATE FUNCTION … LANGUAGE sql`
   first; triggers over it.  A procedural language is a decision of its
   own.
+- **A9 — forms met missing on the way** (the owner, 2026-12-26: collect
+  them and build them in): `CREATE VIEW`; set-returning functions in the
+  select list (`SELECT unnest(a)`, `generate_series`, `json_each`);
+  dollar-quoted strings (`$$ … $$`, which A8 needs anyway); `json[]`.
 
 **B — drivers and distribution.**
 
@@ -22957,8 +22976,18 @@ has the feature), DOCS, changelog.
   1.2.  Linux has no Network framework: connecting throws.
 - **B2 — Go** (`drivers/go`, mirrored to `nucleus-go`): `database/sql`
   and an API of its own, no dependencies.
+  ✅ 2026-12-26.  Tested with the race detector, through TLS, a
+  directory's password, a cluster losing its leader.  Writing it from
+  `DOCS.md` found what the drivers before it all missed: a server that
+  asked for the password and never proved it knows it was believed.
+  Refused everywhere now, each driver tested against an impostor
+  (`scripts/fake-server.py`).
 - **B3 — .NET** (`drivers/dotnet`, mirrored to `nucleus-dotnet`):
   ADO.NET.
+  ✅ 2026-12-26.  Of 300 statements cancelled as they were ending, no
+  statement after them was stopped.  Found by it: `CHANGES … WAIT` did
+  not look at cancellations; it does.  Left out of both: the embedded
+  engine, sync, memories.
 - **B4 — a Helm chart**, and the Grafana dashboard published.
 
 ---

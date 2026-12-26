@@ -289,6 +289,8 @@ pub struct Index {
     /// PLAN.md §M14.15 J4); `None`: the column's value.  An expression's
     /// part has the first column it reads in `columns`.
     pub exprs: Vec<Option<IndexExpr>>,
+    /// `WHERE p`: its rows' predicate (a B-tree's alone).
+    pub predicate: Option<IndexPredicate>,
 }
 
 /// An index's key part that is an expression of the row: a B-tree's,
@@ -302,6 +304,22 @@ pub struct IndexExpr {
     /// The columns it reads, by position, ascending.
     pub uses: Vec<usize>,
 }
+
+/// A partial index's predicate (`CREATE INDEX … WHERE p`, PLAN.md §M30
+/// A1): the index has entries of the rows it holds for alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexPredicate {
+    /// The condition, as SQL.
+    pub sql: String,
+    /// The columns it reads, by position, ascending.
+    pub uses: Vec<usize>,
+}
+
+/// The method a partial index is stored under: no method of that name
+/// exists, so a release that does not know partial indexes (before 0.5.0)
+/// passes the index over when it reads the table and refuses to write it,
+/// rather than taking the index for one of every row.
+const PARTIAL: &str = "partial-btree";
 
 impl Index {
     /// A `UNIQUE` constraint's index.
@@ -335,7 +353,14 @@ impl Index {
             opclasses,
             options: Vec::new(),
             exprs,
+            predicate: None,
         }
+    }
+
+    /// Whether something of it is SQL text to bind: an expression part or
+    /// a predicate.
+    pub fn has_texts(&self) -> bool {
+        self.has_exprs() || self.predicate.is_some()
     }
 
     /// Whether some key part is an expression.
@@ -353,15 +378,16 @@ impl Index {
     }
 
     /// Whether the index reads column `c`: a key part of it, or a column
-    /// an expression part reads.
+    /// an expression part or its predicate reads.
     pub fn uses(&self, c: usize) -> bool {
         self.columns
             .iter()
             .zip(&self.exprs)
             .any(|(&k, e)| e.as_ref().map_or(k == c, |e| e.uses.contains(&c)))
+            || self.predicate.as_ref().is_some_and(|p| p.uses.contains(&c))
     }
 
-    /// The columns every key part reads, by position.
+    /// The columns every key part and its predicate read, by position.
     pub fn reads(&self) -> Vec<usize> {
         let mut out = Vec::new();
         for (&k, e) in self.columns.iter().zip(&self.exprs) {
@@ -370,6 +396,7 @@ impl Index {
                 Some(e) => out.extend(&e.uses),
             }
         }
+        out.extend(self.predicate.iter().flat_map(|p| &p.uses));
         out.sort_unstable();
         out.dedup();
         out
@@ -377,9 +404,10 @@ impl Index {
 
     /// Its key parts' columns where each is a column's own value — what
     /// a uniqueness of those columns follows from; `None` where some part
-    /// is an expression.
+    /// is an expression, or the index is partial (unique among some rows
+    /// only).
     pub fn key_columns(&self) -> Option<&[usize]> {
-        (!self.has_exprs()).then_some(self.columns.as_slice())
+        (!self.has_texts()).then_some(self.columns.as_slice())
     }
 
     /// Key part `k`'s type.
@@ -406,9 +434,9 @@ impl Index {
 
     /// Whether it is a B-tree of the columns' own values: an access path
     /// for predicates on them (not a registered method's, not mapped, no
-    /// expression).
+    /// expression, not partial).
     pub fn ordered(&self) -> bool {
-        self.method.is_none() && !self.mapped() && !self.has_exprs()
+        self.method.is_none() && !self.mapped() && !self.has_texts()
     }
 }
 
@@ -1173,7 +1201,10 @@ impl Table {
             for o in &i.orderings {
                 w.opt_str(o.as_deref());
             }
-            w.opt_str(i.method.as_deref());
+            w.opt_str(match &i.predicate {
+                Some(_) => Some(PARTIAL),
+                None => i.method.as_deref(),
+            });
             for o in &i.opclasses {
                 w.opt_str(o.as_deref());
             }
@@ -1457,13 +1488,27 @@ impl Table {
             .filter(|i| i.constraint != i.named_as_constraint())
             .map(|i| i.id)
             .collect();
-        if self.primary_key_name.is_some() || !otherwise.is_empty() {
+        let partial: Vec<(u32, &IndexPredicate)> = all
+            .iter()
+            .filter_map(|i| Some((i.id, i.predicate.as_ref()?)))
+            .collect();
+        if self.primary_key_name.is_some() || !otherwise.is_empty() || !partial.is_empty() {
             w.opt_str(self.primary_key_name.as_deref());
             // The unique indexes whose names do not tell whether they are
             // constraints'.
             w.u32(otherwise.len() as u32);
             for id in otherwise {
                 w.u32(id);
+            }
+            // The partial indexes' predicates (since 0.5.0).
+            if !partial.is_empty() {
+                w.u32(partial.len() as u32);
+                for (id, p) in partial {
+                    w.u32(id).str(&p.sql).u32(p.uses.len() as u32);
+                    for &c in &p.uses {
+                        w.u32(c as u32);
+                    }
+                }
             }
         }
         w.0
@@ -1565,6 +1610,7 @@ impl Table {
                 opclasses,
                 options,
                 exprs: vec![None; m],
+                predicate: None, // told at the end
             });
         }
         let n = r.u32()? as usize;
@@ -1898,6 +1944,19 @@ impl Table {
             let ids = (0..r.u32()?).map(|_| r.u32()).collect::<Result<_>>()?;
             (name, ids)
         };
+        if version >= 36 && !r.is_empty() {
+            for _ in 0..r.u32()? {
+                let id = r.u32()?;
+                let sql = r.str()?;
+                let uses = (0..r.u32()?)
+                    .map(|_| r.u32().map(|c| c as usize))
+                    .collect::<Result<_>>()?;
+                if let Some(i) = indexes.iter_mut().find(|i| i.id == id) {
+                    i.method = None;
+                    i.predicate = Some(IndexPredicate { sql, uses });
+                }
+            }
+        }
         for i in &mut indexes {
             i.constraint = i.named_as_constraint() != otherwise.contains(&i.id);
         }
@@ -3036,6 +3095,10 @@ mod tests {
                     opclasses: vec![None],
                     options: Vec::new(),
                     exprs: vec![None],
+                    predicate: Some(IndexPredicate {
+                        sql: "id > 5".into(),
+                        uses: vec![0],
+                    }),
                 },
                 Index {
                     id: 2,
@@ -3052,6 +3115,7 @@ mod tests {
                         ty: DataType::Numeric,
                         uses: vec![2],
                     })],
+                    predicate: None,
                 },
             ],
             checks: vec![("id_positive".into(), "id > 0".into())],

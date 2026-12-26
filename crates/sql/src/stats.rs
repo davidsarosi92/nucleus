@@ -695,6 +695,8 @@ pub struct Stats<'a> {
     /// Indexes' key parts bound ([`Stats::key_parts`]), by table and index
     /// id.
     keys: RefCell<HashMap<(u32, u32), Option<Vec<Expr>>>>,
+    /// Partial indexes' predicates bound ([`Stats::predicate`]).
+    predicates: RefCell<HashMap<(u32, u32), Option<Vec<Expr>>>>,
 }
 
 impl<'a> Stats<'a> {
@@ -711,6 +713,7 @@ impl<'a> Stats<'a> {
             samples: RefCell::new(HashMap::new()),
             estimated: RefCell::new(Vec::new()),
             keys: RefCell::new(HashMap::new()),
+            predicates: RefCell::new(HashMap::new()),
         }
     }
 
@@ -745,6 +748,33 @@ impl<'a> Stats<'a> {
                     .collect()
             })
             .clone()
+    }
+
+    /// The conjuncts of the predicate of `table`'s partial index `index`,
+    /// bound once a statement, their constants evaluated.  `None` where it
+    /// does not bind with the built-in functions (as
+    /// [`key_parts`](Self::key_parts)), or the index is not partial.
+    pub fn predicate(&self, table: &Table, index: usize) -> Option<Vec<Expr>> {
+        let ix = &table.indexes[index];
+        let p = ix.predicate.as_ref()?;
+        if let Some(known) = self.predicates.borrow().get(&(table.id, ix.id)) {
+            return known.clone();
+        }
+        let reg = crate::ext::Registry::shared_builtin();
+        let mut binder = crate::binder::Binder::new(self.txn, &reg);
+        let bound = crate::dml::bind_index_predicate(&mut binder, table, &p.sql)
+            .ok()
+            .map(|x| {
+                let mut out = Vec::new();
+                crate::binder::conjuncts(x, &mut out);
+                out.into_iter()
+                    .map(|p| crate::optimizer::folded(p, self))
+                    .collect::<Vec<_>>()
+            });
+        self.predicates
+            .borrow_mut()
+            .insert((table.id, ix.id), bound.clone());
+        bound
     }
 
     /// `table`'s kept sample rows of the columns `cols` only (in that
@@ -839,6 +869,19 @@ impl<'a> Stats<'a> {
         let stats = self.of(table);
         let sampled = |p: &Expr| self.sampled(table, p);
         selectivity(Some(table), stats.as_ref(), &sampled, pred).clamp(0.0, 1.0)
+    }
+
+    /// The share of `table`'s rows that a partial index of the predicate
+    /// `conds` (its conjuncts) holds: counted in the kept sample, which
+    /// tells a rare value from a common one — what such an index is made
+    /// for — where a column's statistics count its values alike.
+    pub fn share(&self, table: &Table, conds: &[Expr]) -> f64 {
+        let Some(p) = crate::binder::conjunction(conds.to_vec()) else {
+            return 1.0;
+        };
+        self.sampled(table, &p)
+            .unwrap_or_else(|| self.selectivity(table, &p))
+            .clamp(0.0, 1.0)
     }
 
     /// The distinct combinations of columns `cols` of `table` (estimated),

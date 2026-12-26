@@ -2091,7 +2091,8 @@ the version.
 
 **The drivers' own repositories (§M28 D2).**  Each driver is developed
 here and mirrored, read-only, to a repository of its own —
-`nucleus-android`, `nucleus-c`, `nucleus-cpp`, `nucleus-java`,
+`nucleus-android`, `nucleus-c`, `nucleus-cpp`, `nucleus-dart`,
+`nucleus-dotnet`, `nucleus-go`, `nucleus-java`,
 `nucleus-js`, `nucleus-python`, `nucleus-swift`, and the frameworks'
 `nucleus-hibernate` and `nucleus-django` — by
 `scripts/drivers-mirror.py` (`list`, `export <driver|all> <repo>`,
@@ -2447,6 +2448,8 @@ each is kept and why, without values: `docs/release-secrets.md`.
 | PyPI (`PUBLISH_PYPI`) | `nucleus-db`: a wheel per platform with the engine (manylinux x86_64 and aarch64 by the glibc the library needs, macOS arm64 and x86_64, Windows amd64) and the pure-Python one | trusted publishing, attestations | a (pending) trusted publisher: this repository, `release.yml`, `release` |
 | Maven Central (`PUBLISH_MAVEN`) | `org.nucleusdb:nucleus-client` (the jar, `mvn -P release`'s sources and javadoc jars) and `:nucleus-android` (the AAR, its pom, sources, a README as javadoc) | GPG (the release key), a Central Portal bundle with `.asc`, `.md5`, `.sha1` | `MAVEN_CENTRAL_USERNAME` / `MAVEN_CENTRAL_PASSWORD` (a portal user token; the namespace verified) |
 | SwiftPM (`PUBLISH_SWIFT`) | `nucleus-swift` (the mirror) tagged with the Swift driver's version: a commit on its main whose `Package.swift` names the release's `NucleusEmbedded-<v>.xcframework.zip` by URL and checksum | the checksum (SHA-256) | `DRIVERS_MIRROR_TOKEN` in `release` too |
+| Go (`PUBLISH_GO`) | `github.com/davidsarosi92/nucleus-go` (the mirror) tagged `v<version>` with the Go driver's version | Go's checksum database | `DRIVERS_MIRROR_TOKEN` in `release`, with access to `nucleus-go` |
+| NuGet (`PUBLISH_NUGET`) | `Nucleus.Data` and its symbols | trusted publishing (OIDC) | an account on nuget.org, its trusted-publishing policy (this repository, `release.yml`, `release`), its name in the variable `NUGET_USER` |
 | pub.dev (`PUBLISH_PUB`) | `nucleus_db`, by `publish-dart.yml` (started by the release): the release's `dart-engines.json` as `hook/engines.json`, the engine's notices in `engine/` | pub.dev's trust in the workflow | the first version by hand; then "automated publishing" from `publish-dart.yml` with workflow_dispatch enabled |
 
 `registries.py`'s other commands make the packages: `wheels` (from the
@@ -4807,15 +4810,18 @@ query's columns, names given replacing theirs from the left, with their
 types — without a length or a numeric's precision — and no constraints;
 filled by the query unless `WITH NO DATA`; tagged `SELECT n`), `DROP TABLE [IF
 EXISTS] … [CASCADE]`, `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT
-EXISTS]` (of columns and expressions; `CONCURRENTLY`: built online, §8.7),
+EXISTS] … [WHERE p]` (of columns and expressions; `WHERE`: partial, of the rows
+`p` holds for; `CONCURRENTLY`: built online, §8.7),
 `DROP INDEX
 [IF EXISTS]`, `ALTER TABLE … ADD [COLUMN] [IF NOT EXISTS] …`, `ALTER TABLE … ADD
 [CONSTRAINT n] FOREIGN KEY | CHECK | UNIQUE …`, `ALTER TABLE … DROP
 CONSTRAINT [IF EXISTS] n`, `ALTER TABLE … RENAME …`, `… DROP COLUMN …`,
 `… ALTER COLUMN … SET / DROP DEFAULT | SET / DROP NOT NULL`, `ALTER INDEX
 … RENAME TO` (§8.35), `INSERT INTO t [AS a] … VALUES | SELECT | DEFAULT VALUES
-[ON CONFLICT …] [RETURNING]` (`OVERRIDING SYSTEM | USER VALUE` after the columns; `DEFAULT` in a `VALUES` row: the column's default), `UPDATE t [[AS] a] SET … [WHERE] [RETURNING]` (`SET c = DEFAULT`), `DELETE FROM t [[AS] a] [WHERE]
-[RETURNING]` (with an alias the table is called by it alone), `TRUNCATE [TABLE] t, … [CONTINUE | RESTART IDENTITY]
+[ON CONFLICT …] [RETURNING]` (`OVERRIDING SYSTEM | USER VALUE` after the columns; `DEFAULT` in a `VALUES` row: the column's default), `UPDATE t [[AS] a] SET … [FROM …] [WHERE] [RETURNING]` (`SET c = DEFAULT`,
+`SET (a, b) = …`), `DELETE FROM t [[AS] a] [USING …] [WHERE]
+[RETURNING]` (with an alias the table is called by it alone), `MERGE INTO t
+[[AS] a] USING … ON … WHEN …` (§8.7), `TRUNCATE [TABLE] t, … [CONTINUE | RESTART IDENTITY]
 [CASCADE | RESTRICT]` (every row deleted as `DELETE` deletes them — in
 the transaction's snapshot, under `DELETE`'s privilege and row policies;
 a table another references by a foreign key only with that one, named or
@@ -6347,6 +6353,60 @@ between its first and last key.  A front end without a client to read from refus
 `Read`.  From a server-side file is not supported (the client sends
 files).
 
+**Writes by other tables' rows** (`joined`, PLAN.md §M30 A2;
+PostgreSQL's statements and meaning).
+
+> **New in 0.5.0.** `MERGE`, `UPDATE … FROM`, `DELETE … USING` and `SET
+> (a, b) = …`.
+
+```sql
+UPDATE stock s SET qty = s.qty + d.n FROM delivery d WHERE d.item = s.id;
+DELETE FROM stock USING recalled r WHERE r.item = stock.id RETURNING stock.id;
+UPDATE stock SET (name, price) = (SELECT name, price FROM catalog c WHERE c.id = stock.id);
+
+MERGE INTO stock s USING delivery d ON s.id = d.item
+  WHEN MATCHED AND s.qty + d.n = 0 THEN DELETE
+  WHEN MATCHED THEN UPDATE SET qty = s.qty + d.n
+  WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (d.item, d.n)
+  WHEN NOT MATCHED BY SOURCE AND s.discontinued THEN DELETE
+  RETURNING merge_action(), s.id, s.qty;
+```
+
+- `FROM` and `USING` take what a query's `FROM` does: tables, joins,
+  subqueries, functions.  The written table is joined with them by the
+  `WHERE`; the same name twice is `42712`.  A row several of theirs match
+  is written once, by one of them — which is not said.
+- `SET (a, b) = (x, y)`, `ROW (x, y)` or `(SELECT …)`: a query of no row
+  gives `NULL`s, of several `21000`; another number of values than columns
+  is `42601`.  The query is evaluated once a column: with `random()` in
+  it, the columns are of different draws.
+- `MERGE`: for each pair that matches, for each source row that matches
+  none (`NOT MATCHED [BY TARGET]`) and for each target row that matches
+  none (`NOT MATCHED BY SOURCE`), the first clause of its kind whose
+  condition holds is done: `UPDATE SET`, `DELETE`, `INSERT … VALUES |
+  DEFAULT VALUES` or `DO NOTHING`.  A target row two source rows would
+  change is `21000`.  `RETURNING` reads both tables' columns (`*`: the
+  source's first) and `merge_action()`: `INSERT`, `UPDATE` or `DELETE`.
+  Each action needs its own privilege; a row the policies let the role see
+  but not change is `42501`, not passed over.  To insert or update one row
+  safely among concurrent writers, `ON CONFLICT` stays the way: a key
+  another transaction inserted meanwhile fails a `MERGE` (`23505`, or
+  `40001` at the commit).
+- Refused (`0A000`): a foreign table written so, `MERGE` into a stream,
+  `ANALYZE QUERY` of these forms.
+
+The source is run as a query of its own and taken in chunks of at most
+half of `work_mem`.  Each chunk is matched in one of two ways, by their
+costs: each source row's matches looked up by the target's key or index
+the condition binds, or the target scanned once, each of its rows looked
+up in a hash table of the chunk's by the condition's equalities (with
+none, compared with each).  `EXPLAIN` says which.  Everything is found,
+and every new row made, before the first is written; the rows waiting
+are stashed past `work_mem` in scratch space, their keys (to write each
+once) are not.  Tests: `tests/joined.rs` (random writes against the same
+said with subqueries, every storage; policies, privileges, read-only),
+`slt/109_merge.slt` (PostgreSQL 18's answers).
+
 **Upsert** (`INSERT … ON CONFLICT`, PLAN.md §M15 D2; PostgreSQL's
 statement and meaning).  `ON CONFLICT [(part, …) [WHERE predicate] | ON
 CONSTRAINT name] DO NOTHING | DO UPDATE SET col = expr, … [WHERE cond]`.
@@ -6356,9 +6416,10 @@ expressions, in any order (`42P10` when none is; an expression matches
 an expression index's bound the same way) —, the one key `ON CONSTRAINT`
 names (its name, `t_pkey` unless one was given, or a unique index's; `42704` otherwise), or with no
 target every unique key (`DO NOTHING` only: `DO UPDATE` needs a target,
-`42601`).  nucleus has no partial indexes, so a target's `WHERE` is
-accepted and any matching index serves (as PostgreSQL lets a non-partial
-index serve).  `INSERT INTO t AS a` names the table in the clause and in
+`42601`).  A partial index (below) is an arbiter only where the target's
+`WHERE` implies its predicate — a row the predicate leaves out conflicts
+with none by it —; an index of every row serves whatever the target's
+`WHERE` says.  `INSERT INTO t AS a` names the table in the clause and in
 `RETURNING`.  The proposed rows are built first (defaults, generated
 columns, `CHECK`s and the insert policy's check, as PostgreSQL checks
 them before looking for a conflict), then taken in order
@@ -6720,7 +6781,7 @@ catalog when scanned (D13), registered by the built-in module (§8.12).
 | `nc_catalog.partitions` | `table_name`, `partition`, `strategy` (`range`, `list`, `hash`), `key` (names), `bound` (`FOR VALUES …` or `DEFAULT`), `storage` (§8.16) |
 | `nc_catalog.segments` | `table_name`, `segment` (id, hex), `rows`, `deleted`, `bytes` (encoded) — each segment of each `column` table (§8.15) |
 | `nc_catalog.columns` | `table_id`, `table_name`, `position`, `name`, `type`, `nullable`, `default_expr`, `in_primary_key`, `comment`, `generated` (`stored`, `embedding`, or NULL), `generation_expr`, `model`, `model_version`, `next_model` (§8.24), `number` (the column's number: given when it is added, kept through renames, type changes and other columns' drops, never given again — gRPC's field numbers, §M16.6b P2) |
-| `nc_catalog.indexes` | `table_id`, `table_name`, `index_id` (0 = primary), `name`, `columns`, `is_unique`, `is_primary`, `key_prefix`, `orderings` (per column, the taught ordering it is indexed in, or NULL), `method` (`btree` or a registered method's, §8.17), `opclasses` (per column, its operator class, or NULL), `options` (`name=value`), `is_ready` (false while it is built online: writers keep it, queries do not use it) |
+| `nc_catalog.indexes` | `table_id`, `table_name`, `index_id` (0 = primary), `name`, `columns`, `is_unique`, `is_primary`, `key_prefix`, `orderings` (per column, the taught ordering it is indexed in, or NULL), `method` (`btree` or a registered method's, §8.17), `opclasses` (per column, its operator class, or NULL), `options` (`name=value`), `is_ready` (false while it is built online: writers keep it, queries do not use it), `predicate` (a partial index's `WHERE`, or NULL) |
 | `nc_catalog.constraints` | `table_id`, `table_name`, `name`, `kind`, `definition` |
 | `nc_catalog.foreign_keys` | `table_id`, `table_name`, `name`, `columns`, `referenced_table`, `referenced_columns`, `on_delete`, `on_update` |
 | `nc_catalog.foreign_servers` | `name`, `wrapper`, `owner`, `options` (`key=value` texts) |
@@ -6844,6 +6905,37 @@ foreign keys' inferences ignore it), and an index method's index takes
 columns only (`0A000`).  `nc_catalog.indexes.columns` and pg-compat's
 `indexdef` show `(expr)`; `pg_index.indkey` holds 0 for it, as
 PostgreSQL's.
+
+**Partial indexes** (§M30 A1): `CREATE [UNIQUE] INDEX [CONCURRENTLY]
+[name] ON t (part, …) WHERE p` has entries of the rows `p` is true of
+alone — smaller, and kept only by the writes that concern it —, and a
+`UNIQUE` one is unique among them: `CREATE UNIQUE INDEX ON users (email)
+WHERE deleted_at IS NULL` lets a deleted user's address be taken again.
+
+> **New in 0.5.0.** `CREATE INDEX … WHERE p`; `nc_catalog.indexes.predicate`.
+
+`p` is a condition over the row, immutable as an index expression is
+(`42P17`; a subquery `0A000`), kept as SQL text with the columns it reads
+(`catalog::IndexPredicate`): a renamed column is followed, a dropped one
+takes the index along.  A row `p` is false or `NULL` of has no entry, and
+the key's expressions are not evaluated for it.  The planner uses the
+index where the query's conditions imply `p` (`implied`; once a
+statement, with the built-in functions): the same condition, each part of
+an `AND`, one of an `OR`, `x IS NOT NULL` from any comparison of `x`, and
+a comparison with a constant from another (`x > 5` from `x = 7`, `x >= 6`
+or `x IN (7, 8)`).  A parameter is no constant — its plan is kept for
+every value —, so write the predicate's own values into the query:
+`WHERE state = 'ready' AND prio = $1`.  On an analyzed table the index is
+also read whole where `p` is all the query asks, if `p` keeps few rows:
+their share is counted in the sample `ANALYZE` keeps, which tells a rare
+value from a common one.  A foreign key cannot reference the columns of
+a partial unique index (`42830`), a partitioned table's reaches its
+partitions, `ALTER COLUMN … TYPE … CONCURRENTLY` refuses a column one
+reads, and an index method's index (`USING`) cannot be partial (`0A000`).
+The index is stored under a method no release has (`partial-btree`): one
+before 0.5.0 reads such a table without the index and refuses to write it
+(`42704`) rather than take the index for one of every row; `DROP INDEX`
+there and it writes again.
 
 **Conditions a key range applies exactly** (§M14.33 S17): of a scan
 through a secondary index, the filter's conjuncts that bound a key part
@@ -14241,7 +14333,7 @@ header bytes not included; at most 1 GiB), then the body.
 
 | Kind | Direction | Body |
 |------|-----------|------|
-| `H` Hello | client → server, first | `u16` version (10; 1–9 still accepted), string user, string database (a branch's name, §8.32; `nucleus` the main one), string password (version 4: empty — it is proved, not sent; before 4: the password, empty for none), string client name |
+| `H` Hello | client → server, first | `u16` version (17; 1–16 still accepted), string user, string database (a branch's name, §8.32; `nucleus` the main one), string password (version 4: empty — it is proved, not sent; before 4: the password, empty for none), string client name |
 | `A` Authentication | server → client | string: the mechanisms, space-separated (`SCRAM-SHA-256`; over TLS with a channel binding `SCRAM-SHA-256-PLUS SCRAM-SHA-256`), then SCRAM's server-first and server-final messages |
 | `a` Authentication response | client → server | string: SCRAM's client-first, then client-final message — or OAUTHBEARER's initial response, or PLAIN's |
 | `W` Welcome | server → client | `u16` version (the lower of the client's and the server's), string server (`nucleus 0.1.0`), `u32` session id; from version 12 `u8` role: 0 a primary taking writes, 1 a replica, 2 a primary taking none (no lease, stepped down; a witness); from version 17 the session's secret, 16 bytes, for a cancellation |
@@ -14350,7 +14442,7 @@ on: idle, or in a failed block if it was in one.  The statement stops
 where it would look at its deadline (§9, *Statement budgets*: every 64
 rows read, every 4,096 steps of work, on its worker threads too) and
 where it waits — a stream (`w`, `stream_wait`), a commit
-(`nc_wait_commit`), pending embeddings, its turn at a schema change, the
+(`nc_wait_commit`), a live query's change (`CHANGES … WAIT`), pending embeddings, its turn at a schema change, the
 next of a `COPY`'s data — looked at every 100 ms.  A statement that has begun to commit
 finishes: the answer 1 says that the request was still to be answered,
 not that nothing of it took effect.  What waits on another system (a
@@ -14360,6 +14452,8 @@ requests.  Any statement tried — joins, sorts, an `INSERT … SELECT`, an
 `UPDATE` over a million rows — ended within 0.35 s of the request.
 
 > **New in 0.4.8.** A client can cancel a statement while it runs (protocol version 17): it ends with `57014` and the session goes on.
+
+> **Changed in 0.5.0.** `CHANGES … WAIT` can be cancelled too; before, it waited to its end.
 
 **Replication** (version 11, PLAN.md §M17.5 R2, D25;
 `nucleus_wire::replication`).  After a login as a superuser, `L` turns
@@ -14889,6 +14983,34 @@ position or by name —, `command`, `count`), `execute`, `executeMany`,
 `JSONDecoder`), `ext(type:data:)`.  No TLS in
 this build of the C driver.  Product `NucleusEmbedded` (when
 `NucleusEmbedded.xcframework` is there): see *On phones* below.
+
+**Go:** `drivers/go`, the module `github.com/davidsarosi92/nucleus-go`
+(package `nucleus`, Go 1.24+, the standard library alone) — the protocol
+written in Go.  `Connect(ctx, url)` or `ConnectConfig(ctx, &Config{…})`
+over TCP, TLS or a Unix socket, SCRAM bound to the TLS session or a
+token; `Query` (streamed, `Rows.Scan`), `Exec`, pipelines, `COPY`, a
+columnar load, transactions, live queries, streams, queues, documents,
+encrypted columns, subject keys, failover between a cluster's servers.
+A context that ends cancels the statement it was given to, and no other.
+`import _ "…/nucleus-go"` registers the `database/sql` driver `nucleus`,
+whose pool is the one to use; a `Conn` serves one goroutine at a time.
+Not in it: the embedded engine, WebSockets, sync, memories.
+
+> **New in 0.5.0.** The Go driver.
+
+**.NET:** `drivers/dotnet`, the package `Nucleus.Data` (.NET 8+, no
+dependencies) — an ADO.NET provider, the protocol written in C#.
+`NucleusDataSource` (its pool), `NucleusConnection`, `NucleusCommand`
+(`$1` or `@name` parameters), `NucleusDataReader`, `NucleusTransaction`,
+`NucleusBatch`, `NucleusFactory`; sync and async, a `CancellationToken`
+cancelling its own statement.  Beyond ADO.NET: `ExecuteMany`, `CopyIn`,
+`Load` (columnar), live queries, streams, queues, documents, encrypted
+columns, subject keys.  A `numeric` that `decimal` cannot hold is a
+`NucleusNumeric`, never rounded.  Not in it: the embedded engine, sync,
+memories, `DbDataAdapter`, `TransactionScope` (refused unless
+`Enlist=false`).
+
+> **New in 0.5.0.** The .NET driver.
 
 **Dart and Flutter:** `drivers/dart`, the package `nucleus_db` (Dart
 3.10+, no dependencies; §M14.36 DF1) — the protocol written in Dart, not

@@ -420,6 +420,8 @@ pub(crate) struct Context<'a> {
     pub(crate) kv: &'a dyn Kv,
     pub(crate) reg: &'a Registry,
     pub(crate) budget: &'a dyn Fn() -> Result<crate::budget::Budget>,
+    /// Whether the statement was cancelled: a wait runs under no budget.
+    pub(crate) requests: &'a crate::cancel::Requests,
 }
 
 /// What a run runs: the query, its plan's key in the session's catalog
@@ -1031,6 +1033,7 @@ impl Subscriptions {
                 });
             }
             crate::budget::refuse_if_stopping()?;
+            cx.requests.check()?;
             sub.watch.wait(sub.seen, (deadline - now).min(SLICE));
         }
     }

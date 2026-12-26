@@ -76,6 +76,21 @@ pub fn bind_index_expr(
     Ok((x, ty))
 }
 
+/// A partial index's predicate (`CREATE INDEX … WHERE p`) bound over
+/// `table`'s row: a condition, immutable as an index expression is.
+pub fn bind_index_predicate(binder: &mut Binder, table: &Table, sql: &str) -> Result<Expr> {
+    let x = binder.condition(&parse_expr(sql)?, &table_scope(table))?;
+    if x.has_subquery() {
+        return Err(Error::feature("cannot use subquery in index predicate"));
+    }
+    if let Some(p) = immutability_problem(&x, table) {
+        return Err(Error::invalid_object_definition(format!(
+            "an index predicate must be immutable; {sql} uses {p}"
+        )));
+    }
+    Ok(x)
+}
+
 /// What keeps `x` (over a row of `table`) from being immutable — one value
 /// for one row whoever computes it: a subquery, a parameter, an outer
 /// reference, a function that may vary, or a conversion that depends on
@@ -108,6 +123,8 @@ pub fn immutability_problem(x: &Expr, table: &Table) -> Option<String> {
 /// ([`crate::index_method`]) keeps itself, told each change ([`keep`](Self::keep)).
 pub struct IndexKeys {
     maps: Vec<Vec<Option<Expr>>>,
+    /// Per index, a partial one's predicate.
+    when: Vec<Option<Expr>>,
     /// Per index, the last column it reads: an index reading past a row's
     /// end has no entry for it (a shadow index, `crate::retype`, of a row
     /// without its hidden value).
@@ -155,6 +172,14 @@ impl IndexKeys {
             }
             maps.push(per);
         }
+        let when = table
+            .indexes
+            .iter()
+            .map(|ix| match &ix.predicate {
+                None => Ok(None),
+                Some(p) => bind_index_predicate(&mut binder, table, &p.sql).map(Some),
+            })
+            .collect::<Result<_>>()?;
         let multi = maps
             .iter()
             .map(|per| {
@@ -164,6 +189,7 @@ impl IndexKeys {
             .collect();
         Ok(Self {
             maps,
+            when,
             last,
             btrees,
             multi,
@@ -257,6 +283,13 @@ impl IndexKeys {
         pk: &[u8],
         i: usize,
     ) -> Result<Vec<(Vec<u8>, bool)>> {
+        // A partial index: nothing of a row its predicate leaves out (whose
+        // key expressions are not evaluated either).
+        if let Some(p) = &self.when[i]
+            && !p.holds(env)?
+        {
+            return Ok(Vec::new());
+        }
         let maps = &self.maps[i];
         let mut vals = Vec::with_capacity(maps.len());
         let mut each = None;
@@ -1505,7 +1538,7 @@ impl RowBuilder {
 
 /// The row-level security condition `command` must pass on existing
 /// rows of `t` (`None`: none applies).
-fn row_policy(
+pub(crate) fn row_policy(
     binder: &Binder,
     t: &Table,
     command: crate::policies::Command,
@@ -1567,7 +1600,7 @@ fn secure_rows(
 }
 
 /// Rows a write applies at a time (their foreign keys checked together).
-const CHUNK: usize = 4096;
+pub(crate) const CHUNK: usize = 4096;
 
 /// Converts a value for storing in column `c` (assignment cast; an enum's
 /// label read through `txn`'s catalog).
@@ -1678,10 +1711,9 @@ fn returning_as(
             }
             SelectItem::Expr { expr, alias } => {
                 let (x, t) = binder.expr(expr, &scope)?;
-                let name = alias.clone().unwrap_or_else(|| match expr {
-                    ast::Expr::Column { name, .. } => name.clone(),
-                    _ => "?column?".into(),
-                });
+                let name = alias
+                    .clone()
+                    .unwrap_or_else(|| crate::binder::default_name(expr));
                 exprs.push(x);
                 cols.push((name, t));
             }
@@ -1698,7 +1730,7 @@ pub struct Written {
     pub returning: Option<(Vec<(String, Option<DataType>)>, Vec<Row>)>,
 }
 
-fn project(exprs: &[Expr], row: &Row, ctx: &Ctx) -> Result<Row> {
+pub(crate) fn project(exprs: &[Expr], row: &Row, ctx: &Ctx) -> Result<Row> {
     let env = Env {
         row,
         outer: None,
@@ -1849,6 +1881,8 @@ enum Arbiter {
         name: String,
         columns: Vec<usize>,
         exprs: Vec<Option<String>>,
+        /// A partial index's predicate.
+        predicate: Option<String>,
     },
 }
 
@@ -1972,6 +2006,7 @@ impl Upsert {
                     name,
                     columns,
                     exprs,
+                    predicate,
                 } => {
                     let shaped = |ix: &crate::catalog::Index| {
                         ix.unique
@@ -1982,6 +2017,7 @@ impl Upsert {
                                 .iter()
                                 .map(|e| e.as_ref().map(|e| &e.sql))
                                 .eq(exprs.iter().map(Option::as_ref))
+                            && ix.predicate.as_ref().map(|p| &p.sql) == predicate.as_ref()
                     };
                     let i = wt
                         .indexes
@@ -2235,6 +2271,7 @@ fn arbiters(binder: &mut Binder, t: &Table, target: &ast::ConflictTarget) -> Res
                 .iter()
                 .map(|e| e.as_ref().map(|e| e.sql.clone()))
                 .collect(),
+            predicate: ix.predicate.as_ref().map(|p| p.sql.clone()),
         }
     };
     let has_key = !t.primary_key.is_empty();
@@ -2265,7 +2302,7 @@ fn arbiters(binder: &mut Binder, t: &Table, target: &ast::ConflictTarget) -> Res
                 t.name
             )))
         }
-        ast::ConflictTarget::Parts { parts, .. } => {
+        ast::ConflictTarget::Parts { parts, filter } => {
             // Each part a column (`None`: by its expression), bound.
             let scope = table_scope(t);
             let mut want: Vec<(Option<usize>, Option<Expr>)> = Vec::new();
@@ -2293,6 +2330,17 @@ fn arbiters(binder: &mut Binder, t: &Table, target: &ast::ConflictTarget) -> Res
                     want.push((None, Some(binder.expr(p, &scope)?.0)));
                 }
             }
+            // The target's own predicate: a partial index serves where it
+            // implies the index's.
+            let mut given = Vec::new();
+            if let Some(f) = filter {
+                conjuncts(binder.condition(f, &scope)?, &mut given);
+            }
+            let stats = crate::stats::Stats::new(binder.txn());
+            let given: Vec<Expr> = given
+                .into_iter()
+                .map(|p| crate::optimizer::folded(p, &stats))
+                .collect();
             // The same parts as a key's, in any order.
             let same = |have: &[(Option<usize>, Option<Expr>)]| {
                 have.len() == want.len()
@@ -2311,6 +2359,13 @@ fn arbiters(binder: &mut Binder, t: &Table, target: &ast::ConflictTarget) -> Res
                     continue;
                 }
                 let ix = &t.indexes[i];
+                if ix.predicate.is_some()
+                    && !stats
+                        .predicate(t, i)
+                        .is_some_and(|p| crate::implied::all(&p, &given))
+                {
+                    continue;
+                }
                 let mut have = Vec::with_capacity(ix.columns.len());
                 for (&c, e) in ix.columns.iter().zip(&ix.exprs) {
                     have.push(match e {
@@ -2352,6 +2407,47 @@ pub fn bind_filter(
     ))
 }
 
+/// The columns an `UPDATE`'s `SET` changes and their new values, over
+/// `scope` (the table's columns first): `UPDATE` on each is required, a
+/// parameter takes its column's type.
+pub(crate) fn bind_sets(
+    binder: &mut Binder,
+    t: &Table,
+    assignments: &[(String, ast::Expr)],
+    scope: &Scope,
+) -> Result<Vec<(usize, Expr)>> {
+    let mut sets: Vec<(usize, Expr)> = Vec::with_capacity(assignments.len());
+    for (col, e) in assignments {
+        let c = t.column(col).ok_or_else(|| {
+            Error::undefined_column(format!(
+                "column \"{col}\" of relation \"{}\" does not exist",
+                t.name
+            ))
+        })?;
+        if sets.iter().any(|(x, _)| *x == c) {
+            return Err(Error::syntax(format!(
+                "multiple assignments to same column \"{col}\""
+            )));
+        }
+        if t.columns[c].generated.is_some() {
+            return Err(generated_given(t, c));
+        }
+        if crate::chunk_tables::derives(t, c) {
+            crate::chunk_tables::refuse(t, &format!("update column \"{col}\" of"))?;
+        }
+        // UPDATE on each column set (or the table).
+        if let Some(ch) = binder.checker() {
+            ch.require(binder.txn(), Kind::Table, &t.name, UPDATE, Some(col))?;
+        }
+        let e = assigned(t, c, e)?;
+        if let ast::Expr::Param(n) = &*e {
+            binder.note_param(n - 1, Some(t.columns[c].ty));
+        }
+        sets.push((c, binder.expr(&e, scope)?.0));
+    }
+    Ok(sets)
+}
+
 /// `UPDATE`.
 #[allow(clippy::too_many_arguments)]
 pub fn update(
@@ -2360,6 +2456,7 @@ pub fn update(
     table: &str,
     alias: Option<&str>,
     assignments: &[(String, ast::Expr)],
+    from: &[ast::TableRef],
     filter: Option<&ast::Expr>,
     returning_items: &[SelectItem],
     params: &[Value],
@@ -2367,6 +2464,20 @@ pub fn update(
 ) -> Result<Written> {
     let t = catalog::table(&*txn, table)?;
     crate::matview::refuse(&t, "update")?;
+    if !from.is_empty() {
+        return crate::joined::update(
+            txn,
+            reg,
+            &t,
+            alias,
+            assignments,
+            from,
+            filter,
+            returning_items,
+            params,
+            given,
+        );
+    }
     for (name, _) in assignments {
         if let Some(c) = t.column(name)
             && crate::chunk_tables::derives(&t, c)
@@ -2379,29 +2490,7 @@ pub fn update(
         let mut binder = Binder::new(ro, reg).checked();
         binder.give_ctes(given)?;
         let scope = table_scope_as(&t, alias);
-        let mut sets = Vec::new();
-        for (col, e) in assignments {
-            let c = t.column(col).ok_or_else(|| {
-                Error::undefined_column(format!(
-                    "column \"{col}\" of relation \"{}\" does not exist",
-                    t.name
-                ))
-            })?;
-            if sets.iter().any(|(x, _)| *x == c) {
-                return Err(Error::syntax(format!(
-                    "multiple assignments to same column \"{col}\""
-                )));
-            }
-            if t.columns[c].generated.is_some() {
-                return Err(generated_given(&t, c));
-            }
-            // UPDATE on each column set (or the table).
-            if let Some(ch) = binder.checker() {
-                ch.require(ro, Kind::Table, &t.name, UPDATE, Some(col))?;
-            }
-            let e = assigned(&t, c, e)?;
-            sets.push((c, binder.expr(&e, &scope)?.0));
-        }
+        let sets = bind_sets(&mut binder, &t, assignments, &scope)?;
         let (access, pred) = bind_filter(&mut binder, &t, alias, filter)?;
         let ret = returning_as(&mut binder, returning_items, &t, alias)?;
         let using = row_policy(&binder, &t, crate::policies::Command::Update)?;
@@ -2474,7 +2563,7 @@ pub fn update(
 /// Applies changes `(table number, key, old, new)` of [`Writer::targets`]:
 /// in place, or — a partitioned table's row whose new key is another
 /// partition's — moved there (deleted, then inserted).
-fn apply_updates(
+pub(crate) fn apply_updates(
     txn: &mut dyn KvTxn,
     reg: &Registry,
     w: &Writer,
@@ -2888,6 +2977,7 @@ pub fn delete(
     reg: &Registry,
     table: &str,
     alias: Option<&str>,
+    using: &[ast::TableRef],
     filter: Option<&ast::Expr>,
     returning_items: &[SelectItem],
     params: &[Value],
@@ -2896,6 +2986,19 @@ pub fn delete(
     let t = catalog::table(&*txn, table)?;
     crate::chunk_tables::refuse(&t, "delete from")?;
     crate::matview::refuse(&t, "delete from")?;
+    if !using.is_empty() {
+        return crate::joined::delete(
+            txn,
+            reg,
+            &t,
+            alias,
+            using,
+            filter,
+            returning_items,
+            params,
+            given,
+        );
+    }
     let rows = {
         let ro: &dyn KvTxn = &*txn;
         let mut binder = Binder::new(ro, reg).checked();
@@ -3098,7 +3201,7 @@ fn consume_or_keep(
 }
 
 /// The table number a stashed write's row starts with.
-fn table_number(r: &Row) -> Result<usize> {
+pub(crate) fn table_number(r: &Row) -> Result<usize> {
     match r.first() {
         Some(Value::Int(ti)) => Ok(*ti as usize),
         _ => Err(Error::internal("a stashed write without its table")),
@@ -3107,7 +3210,7 @@ fn table_number(r: &Row) -> Result<usize> {
 
 /// The key a stashed write's row holds at `at` (as [`exec::keyed`] puts
 /// it), taken out.
-fn take_key(r: &mut Row, at: usize) -> Result<Vec<u8>> {
+pub(crate) fn take_key(r: &mut Row, at: usize) -> Result<Vec<u8>> {
     match r.get_mut(at).map(|v| std::mem::replace(v, Value::Null)) {
         Some(Value::Bytea(k)) => Ok(k.to_vec()),
         _ => Err(Error::internal("a stashed write without its key")),

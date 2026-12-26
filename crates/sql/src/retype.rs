@@ -268,6 +268,9 @@ fn refuse(
     }
     for ix in t.indexes.iter().filter(|ix| ix.uses(c)) {
         let own = ix.columns.iter().zip(&ix.exprs).zip(&ix.orderings);
+        if ix.predicate.is_some() {
+            return no(&format!("index \"{}\" is partial", ix.name));
+        }
         if ix.method.is_some()
             || own
                 .clone()

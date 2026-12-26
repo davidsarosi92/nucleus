@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `pg_index.indpred` and `pg_get_indexdef` show a partial index's
+  predicate.
+
 ## 0.1.6 — 2026-12-24 (preview)
 
 - `default_transaction_read_only` asked for as the connection starts (a

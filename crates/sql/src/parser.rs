@@ -1357,6 +1357,7 @@ impl<'a> Parser<'a> {
             "insert" => self.insert(),
             "update" => self.update(),
             "delete" => self.delete(),
+            "merge" => self.merge(),
             "truncate" => self.truncate(),
             "begin" | "start" => {
                 self.pos += 1;
@@ -1544,7 +1545,7 @@ impl<'a> Parser<'a> {
                 // a table).
                 if self.peek_kw("query")
                     && matches!(self.peek_at(1), Some(Token::Word(w))
-                        if ["select", "with", "values", "table", "update", "delete", "insert"]
+                        if ["select", "with", "values", "table", "update", "delete", "insert", "merge"]
                             .contains(&w.as_str()))
                 {
                     self.pos += 1;
@@ -1961,6 +1962,11 @@ impl<'a> Parser<'a> {
                 self.expect_op(")")?;
             }
             let options = self.table_options()?;
+            let predicate = if self.eat_kw("where") {
+                Some(self.text_of(|p| p.expr())?.1)
+            } else {
+                None
+            };
             return Ok(Statement::CreateIndex {
                 name,
                 table,
@@ -1971,6 +1977,7 @@ impl<'a> Parser<'a> {
                 opclasses,
                 options,
                 partition_by,
+                predicate,
                 unique,
                 constraint: false,
                 if_not_exists,
@@ -3994,18 +4001,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let overriding = if self.eat_kw("overriding") {
-            let o = if self.eat_kw("system") {
-                crate::ast::Overriding::System
-            } else {
-                self.expect_kw("user")?;
-                crate::ast::Overriding::User
-            };
-            self.expect_kw("value")?;
-            Some(o)
-        } else {
-            None
-        };
+        let overriding = self.overriding()?;
         let source = if self.eat_kws(&["default", "values"]) {
             Query {
                 with: None,
@@ -4031,6 +4027,21 @@ impl<'a> Parser<'a> {
             on_conflict,
             returning: self.returning()?,
         })
+    }
+
+    /// `[OVERRIDING SYSTEM | USER VALUE]`.
+    fn overriding(&mut self) -> Result<Option<crate::ast::Overriding>> {
+        if !self.eat_kw("overriding") {
+            return Ok(None);
+        }
+        let o = if self.eat_kw("system") {
+            crate::ast::Overriding::System
+        } else {
+            self.expect_kw("user")?;
+            crate::ast::Overriding::User
+        };
+        self.expect_kw("value")?;
+        Ok(Some(o))
     }
 
     /// `ON CONFLICT`'s rest: `[(part, …) [WHERE …] | ON CONSTRAINT name]
@@ -4083,6 +4094,13 @@ impl<'a> Parser<'a> {
     fn assignments(&mut self) -> Result<Vec<(String, Expr)>> {
         let mut assignments = Vec::new();
         loop {
+            if self.eat_op("(") {
+                self.row_assignment(&mut assignments)?;
+                if !self.eat_op(",") {
+                    break;
+                }
+                continue;
+            }
             let col = self.ident()?;
             // `col[i] = x`: the column set to itself with element i
             // replaced.
@@ -4114,12 +4132,172 @@ impl<'a> Parser<'a> {
         Ok(assignments)
     }
 
+    /// `a, b) = (x, y) | ROW (x, y) | (SELECT …)` after `SET (`: a value
+    /// a column; a query's row made a scalar subquery a column.
+    fn row_assignment(&mut self, out: &mut Vec<(String, Expr)>) -> Result<()> {
+        let mut names = vec![self.ident()?];
+        while self.eat_op(",") {
+            names.push(self.ident()?);
+        }
+        self.expect_op(")")?;
+        self.expect_op("=")?;
+        let row = self.eat_kw("row");
+        self.expect_op("(")?;
+        let mismatch = || Error::syntax("number of columns does not match number of values");
+        if !row && ["select", "with", "values"].iter().any(|k| self.peek_kw(k)) {
+            let query = self.query()?;
+            self.expect_op(")")?;
+            if let SetExpr::Select(s) = &query.body
+                && s.items.iter().all(|i| matches!(i, SelectItem::Expr { .. }))
+                && s.items.len() != names.len()
+            {
+                return Err(mismatch());
+            }
+            let fields: Vec<String> = (1..=names.len()).map(|n| format!("\u{1}{n}")).collect();
+            for (name, field) in names.into_iter().zip(&fields) {
+                let one = Select {
+                    items: vec![SelectItem::Expr {
+                        expr: Expr::Column {
+                            table: None,
+                            name: field.clone(),
+                        },
+                        alias: None,
+                    }],
+                    from: vec![TableRef::Subquery {
+                        query: Box::new(query.clone()),
+                        alias: "\u{1}row".into(),
+                        columns: fields.clone(),
+                    }],
+                    ..Select::default()
+                };
+                out.push((
+                    name,
+                    Expr::Subquery(Box::new(Query {
+                        with: None,
+                        body: SetExpr::Select(Box::new(one)),
+                        order_by: vec![],
+                        limit: None,
+                        offset: None,
+                    })),
+                ));
+            }
+            return Ok(());
+        }
+        let mut values = vec![self.expr()?];
+        while self.eat_op(",") {
+            values.push(self.expr()?);
+        }
+        self.expect_op(")")?;
+        if values.len() != names.len() {
+            return Err(mismatch());
+        }
+        out.extend(names.into_iter().zip(values));
+        Ok(())
+    }
+
+    /// `item, …` of a `FROM`.
+    fn table_refs(&mut self) -> Result<Vec<TableRef>> {
+        let mut from = vec![self.table_ref()?];
+        while self.eat_op(",") {
+            from.push(self.table_ref()?);
+        }
+        Ok(from)
+    }
+
+    /// `MERGE INTO t [[AS] alias] USING source ON condition WHEN …`.
+    fn merge(&mut self) -> Result<Statement> {
+        self.expect_kw("merge")?;
+        self.expect_kw("into")?;
+        let table = self.relation()?;
+        let alias = self.dml_alias("using")?;
+        self.expect_kw("using")?;
+        let source = Box::new(self.table_ref()?);
+        self.expect_kw("on")?;
+        let on = self.expr()?;
+        let mut clauses = Vec::new();
+        while self.eat_kw("when") {
+            let kind = if self.eat_kw("matched") {
+                MergeKind::Matched
+            } else {
+                self.expect_kw("not")?;
+                self.expect_kw("matched")?;
+                if self.eat_kws(&["by", "source"]) {
+                    MergeKind::NotMatchedBySource
+                } else {
+                    let _ = self.eat_kws(&["by", "target"]);
+                    MergeKind::NotMatched
+                }
+            };
+            let condition = if self.eat_kw("and") {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            self.expect_kw("then")?;
+            let action = if self.eat_kws(&["do", "nothing"]) {
+                MergeAction::Nothing
+            } else if kind == MergeKind::NotMatched {
+                self.expect_kw("insert")?;
+                let columns = if self.peek_op("(") {
+                    Some(self.ident_list()?)
+                } else {
+                    None
+                };
+                let overriding = self.overriding()?;
+                let values = if self.eat_kws(&["default", "values"]) {
+                    None
+                } else {
+                    self.expect_kw("values")?;
+                    self.expect_op("(")?;
+                    let mut values = vec![self.expr()?];
+                    while self.eat_op(",") {
+                        values.push(self.expr()?);
+                    }
+                    self.expect_op(")")?;
+                    Some(values)
+                };
+                MergeAction::Insert {
+                    columns,
+                    overriding,
+                    values,
+                }
+            } else if self.eat_kw("delete") {
+                MergeAction::Delete
+            } else {
+                self.expect_kw("update")?;
+                self.expect_kw("set")?;
+                MergeAction::Update(self.assignments()?)
+            };
+            clauses.push(MergeWhen {
+                kind,
+                condition,
+                action,
+            });
+        }
+        if clauses.is_empty() {
+            return Err(self.error("expected WHEN"));
+        }
+        Ok(Statement::Merge {
+            table,
+            alias,
+            source,
+            on,
+            clauses,
+            returning: self.returning()?,
+        })
+    }
+
     fn update(&mut self) -> Result<Statement> {
         self.expect_kw("update")?;
         let table = self.relation()?;
         let alias = self.dml_alias("set")?;
         self.expect_kw("set")?;
         let assignments = self.assignments()?;
+        let from = if self.eat_kw("from") {
+            self.table_refs()?
+        } else {
+            Vec::new()
+        };
         let filter = if self.eat_kw("where") {
             Some(self.expr()?)
         } else {
@@ -4129,6 +4307,7 @@ impl<'a> Parser<'a> {
             table,
             alias,
             assignments,
+            from,
             filter,
             returning: self.returning()?,
         })
@@ -4142,7 +4321,9 @@ impl<'a> Parser<'a> {
         }
         match self.peek() {
             Some(Token::Word(w))
-                if w != next && w != "returning" && !RESERVED.contains(&w.as_str()) =>
+                if w != next
+                    && !matches!(w.as_str(), "returning" | "using")
+                    && !RESERVED.contains(&w.as_str()) =>
             {
                 Ok(Some(self.ident()?))
             }
@@ -4156,6 +4337,11 @@ impl<'a> Parser<'a> {
         self.expect_kw("from")?;
         let table = self.relation()?;
         let alias = self.dml_alias("where")?;
+        let using = if self.eat_kw("using") {
+            self.table_refs()?
+        } else {
+            Vec::new()
+        };
         let filter = if self.eat_kw("where") {
             Some(self.expr()?)
         } else {
@@ -4164,6 +4350,7 @@ impl<'a> Parser<'a> {
         Ok(Statement::Delete {
             table,
             alias,
+            using,
             filter,
             returning: self.returning()?,
         })
@@ -4440,7 +4627,7 @@ impl<'a> Parser<'a> {
             // Planner hints; every CTE is materialized here.
             let _ = self.eat_kw("materialized") || self.eat_kws(&["not", "materialized"]);
             self.expect_op("(")?;
-            if ["insert", "update", "delete"]
+            if ["insert", "update", "delete", "merge"]
                 .iter()
                 .any(|k| self.peek_kw(k))
             {
@@ -4594,7 +4781,7 @@ impl<'a> Parser<'a> {
         let modifying = ctes
             .iter()
             .any(|c| matches!(c, StatementCte::Modifying { .. }));
-        let dml = ["insert", "update", "delete"]
+        let dml = ["insert", "update", "delete", "merge"]
             .iter()
             .any(|k| self.peek_kw(k));
         if !modifying && !dml {
@@ -4898,13 +5085,11 @@ impl<'a> Parser<'a> {
         }
         let items = self.select_items()?;
         self.select_into()?;
-        let mut from = Vec::new();
-        if self.eat_kw("from") {
-            from.push(self.table_ref()?);
-            while self.eat_op(",") {
-                from.push(self.table_ref()?);
-            }
-        }
+        let from = if self.eat_kw("from") {
+            self.table_refs()?
+        } else {
+            Vec::new()
+        };
         let filter = if self.eat_kw("where") {
             Some(self.expr()?)
         } else {

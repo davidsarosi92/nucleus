@@ -125,6 +125,9 @@ pub enum Statement {
         /// `PARTITION BY (column, …)`: an index method's index, one
         /// structure per value of these columns.
         partition_by: Vec<String>,
+        /// `WHERE predicate`, as SQL text: only the rows it holds for are
+        /// indexed.
+        predicate: Option<String>,
         /// `UNIQUE`.
         unique: bool,
         /// A `UNIQUE` constraint's (`ALTER TABLE … ADD UNIQUE` built
@@ -957,6 +960,8 @@ pub enum Statement {
         alias: Option<String>,
         /// `SET column = expr`.
         assignments: Vec<(String, Expr)>,
+        /// `FROM item, …`: other tables' rows, joined by the `WHERE`.
+        from: Vec<TableRef>,
         /// `WHERE`.
         filter: Option<Expr>,
         /// `RETURNING` items.
@@ -974,12 +979,29 @@ pub enum Statement {
         /// `RESTART IDENTITY`: the sequences their columns own restarted.
         restart: bool,
     },
+    /// `MERGE INTO t [[AS] alias] USING source ON condition WHEN …`.
+    Merge {
+        /// Table.
+        table: String,
+        /// What the statement calls it.
+        alias: Option<String>,
+        /// The data source.
+        source: Box<TableRef>,
+        /// `ON`.
+        on: Expr,
+        /// The `WHEN` clauses, in order.
+        clauses: Vec<MergeWhen>,
+        /// `RETURNING` items.
+        returning: Vec<SelectItem>,
+    },
     /// `DELETE`.
     Delete {
         /// Table.
         table: String,
         /// `DELETE FROM t [AS] alias`: what the statement calls it.
         alias: Option<String>,
+        /// `USING item, …`: other tables' rows, joined by the `WHERE`.
+        using: Vec<TableRef>,
         /// `WHERE`.
         filter: Option<Expr>,
         /// `RETURNING` items.
@@ -1226,8 +1248,8 @@ pub enum ConflictTarget {
     /// None named: every unique key (`DO NOTHING` only).
     Any,
     /// `(col | (expr), …) [WHERE predicate]`: the unique indexes whose
-    /// key parts are these (the predicate a partial index's; nucleus has
-    /// none, so any matching index serves).
+    /// key parts are these — a partial one where the predicate implies
+    /// its own.
     Parts {
         /// The key parts: a column's name or an expression.
         parts: Vec<Expr>,
@@ -1250,6 +1272,48 @@ pub enum ConflictAction {
         assignments: Vec<(String, Expr)>,
         /// `WHERE`: the row is updated only where it holds.
         filter: Option<Expr>,
+    },
+}
+
+/// Which rows a `MERGE`'s `WHEN` is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeKind {
+    /// `MATCHED`: a target's row and a source row that match.
+    Matched,
+    /// `NOT MATCHED [BY TARGET]`: a source row matching none.
+    NotMatched,
+    /// `NOT MATCHED BY SOURCE`: a target's row matching none.
+    NotMatchedBySource,
+}
+
+/// `WHEN … [AND condition] THEN action`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeWhen {
+    /// Which rows.
+    pub kind: MergeKind,
+    /// `AND condition`.
+    pub condition: Option<Expr>,
+    /// `THEN`.
+    pub action: MergeAction,
+}
+
+/// What a `MERGE` does with a row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MergeAction {
+    /// `DO NOTHING`.
+    Nothing,
+    /// `DELETE`.
+    Delete,
+    /// `UPDATE SET …`.
+    Update(Vec<(String, Expr)>),
+    /// `INSERT [(columns)] VALUES (…) | DEFAULT VALUES`.
+    Insert {
+        /// Target columns.
+        columns: Option<Vec<String>>,
+        /// `OVERRIDING SYSTEM | USER VALUE`.
+        overriding: Option<Overriding>,
+        /// The values (`None`: `DEFAULT VALUES`).
+        values: Option<Vec<Expr>>,
     },
 }
 
@@ -1604,7 +1668,7 @@ impl SetOp {
 }
 
 /// A `SELECT`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Select {
     /// `DISTINCT`.
     pub distinct: bool,

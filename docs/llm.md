@@ -211,7 +211,9 @@ owner_id bigint REFERENCES owners (id) ON DELETE CASCADE)`; table
 constraints `PRIMARY KEY (a, b)`, `UNIQUE (…)`, `CHECK (…)`, `FOREIGN KEY
 (…) REFERENCES t (…)`.  `CREATE [UNIQUE] INDEX [name] ON t (a, b)` — a
 key part may be an expression, `((doc->>'kind'))` or `lower(email)`, used
-for conditions on that very expression —; `CREATE INDEX ON t USING json
+for conditions on that very expression —, and `… WHERE deleted_at IS NULL`
+makes it partial (used when the query repeats the condition; `UNIQUE`
+among those rows only); `CREATE INDEX ON t USING json
 (doc)` serves `doc @> '{…}'`, `doc ? 'key'`, `?|`, `?&`, `DROP
 INDEX`, `DROP TABLE [IF EXISTS] t [CASCADE]`.  `ALTER TABLE t ADD [COLUMN]
 …`, `ADD CONSTRAINT …`, `DROP CONSTRAINT …`, `ALTER COLUMN c TYPE …`,
@@ -248,8 +250,14 @@ to check a query without running it).  Sample: `examples/migrations`.
 to learn what the data means.
 
 **Writes:** `INSERT INTO t [(cols)] VALUES (…), (…) | SELECT … | DEFAULT
-VALUES [RETURNING …]`; `UPDATE t SET a = … [WHERE …] [RETURNING …]`;
-`DELETE FROM t [WHERE …] [RETURNING …]`; `TRUNCATE t [CASCADE]`;
+VALUES [ON CONFLICT (key) DO UPDATE SET a = excluded.a | DO NOTHING]
+[RETURNING …]`; `UPDATE t SET a = … [FROM other o] [WHERE …] [RETURNING
+…]`; `UPDATE t SET (a, b) = (SELECT x, y FROM …)`; `DELETE FROM t [USING
+other o] [WHERE …] [RETURNING …]`; `MERGE INTO t USING src s ON s.id =
+t.id WHEN MATCHED THEN UPDATE SET … WHEN NOT MATCHED THEN INSERT (…)
+VALUES (…) [WHEN NOT MATCHED BY SOURCE THEN DELETE] [RETURNING
+merge_action(), t.*]` (`FROM`, `USING`, `MERGE`: from 0.5.0);
+`TRUNCATE t [CASCADE]`;
 `SELECT … INTO new_table FROM …`; bulk: `COPY t [(cols)] FROM
 STDIN [WITH (FORMAT csv, HEADER)]` with the data sent by the client.
 
@@ -403,14 +411,11 @@ before a generation's queries records what each returned
 
 | Not there | Instead |
 |-----------|---------|
-| `SERIAL`, `GENERATED … AS IDENTITY`, sequences | `id uuid DEFAULT uuidv7() PRIMARY KEY` (increasing), or ids from the application |
-| `INSERT … ON CONFLICT` (upsert) | `UPDATE … WHERE key = …`, then `INSERT` if it changed 0 rows, in one transaction |
-| `CREATE VIEW` | a `WITH` query |
+| `CREATE VIEW` | a `WITH` query, or `CREATE MATERIALIZED VIEW` |
 | `unnest(…)` in the select list | `SELECT … FROM unnest(…) AS u(x)` |
 | `json[]`, `json_each(…)` in the select list | `json_agg` / `json_build_array`; `SELECT … FROM t, json_each(t.doc) e` |
-| `SELECT … FOR UPDATE` | a `SERIALIZABLE` transaction |
 | `COPY … TO 'file'`, `COPY … FROM 'file'` | `COPY t TO STDOUT` / `COPY (query) TO STDOUT [(FORMAT csv, HEADER)]` (the lines as rows of one column, `copy`, or a pg driver's copy-out), or a query (`batches` in the drivers); `COPY t FROM STDIN` with the data from the client (a driver's copy, `ncsql \copy`) |
-| `$$` strings, user-defined functions, `TABLESAMPLE`, time zones other than UTC | — |
+| `$$` strings, user-defined functions, triggers | — |
 
 ## Finding your way
 

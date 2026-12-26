@@ -1,0 +1,375 @@
+# UPDATE … FROM, DELETE … USING, SET (a, b) = … and MERGE (PLAN.md §M30 A2),
+# as PostgreSQL 18 answers them.
+
+statement ok
+CREATE TABLE stock (id int PRIMARY KEY, name text, qty int NOT NULL DEFAULT 0, price numeric(10,2))
+
+statement ok
+INSERT INTO stock VALUES (1, 'nail', 10, 0.10), (2, 'screw', 20, 0.20), (3, 'bolt', 30, 0.30), (4, 'nut', 40, NULL)
+
+statement ok
+CREATE TABLE delivery (item int, n int, at date)
+
+statement ok
+INSERT INTO delivery VALUES (1, 5, '2026-01-01'), (3, 7, '2026-01-02'), (9, 1, '2026-01-03'), (NULL, 2, '2026-01-04')
+
+# UPDATE … FROM
+statement ok
+UPDATE stock SET qty = qty + d.n FROM delivery d WHERE d.item = stock.id
+
+query ITIT rowsort
+SELECT * FROM stock
+----
+1 nail 15 0.10
+2 screw 20 0.20
+3 bolt 37 0.30
+4 nut 40 NULL
+
+query IIIT rowsort
+UPDATE stock s SET qty = d.n FROM delivery d WHERE d.item = s.id AND d.n > 5 RETURNING s.id, s.qty, d.item, d.at
+----
+3 7 3 2026-01-02
+
+query ITITIIT rowsort
+UPDATE stock s SET name = upper(name) FROM delivery d WHERE d.item = s.id RETURNING *
+----
+1 NAIL 15 0.10 1 5 2026-01-01
+3 BOLT 7 0.30 3 7 2026-01-02
+
+query IT rowsort
+UPDATE stock s SET name = v.name FROM (VALUES (2, 'Screw'), (4, 'Nut')) v(id, name) WHERE v.id = s.id RETURNING s.id, s.name
+----
+2 Screw
+4 Nut
+
+# joins and a second item in FROM
+query II rowsort
+UPDATE stock s SET qty = d.n + k.add FROM delivery d JOIN (VALUES (1, 100), (3, 300)) k(id, add) ON k.id = d.item, generate_series(1, 1) g WHERE s.id = d.item AND g = 1 RETURNING s.id, s.qty
+----
+1 105
+3 307
+
+# without an equality
+query II rowsort
+UPDATE stock s SET qty = 0 FROM (VALUES (2, 3)) v(lo, hi) WHERE s.id >= v.lo AND s.id <= v.hi RETURNING s.id, s.qty
+----
+2 0
+3 0
+
+# a correlated subquery over both
+query II rowsort
+UPDATE stock s SET qty = (SELECT count(*) FROM delivery x WHERE x.item <= s.id AND x.n <= d.n) FROM delivery d WHERE d.item = s.id RETURNING s.id, s.qty
+----
+1 1
+3 2
+
+# a source row's expression
+query I rowsort
+UPDATE stock s SET qty = 77 FROM delivery d WHERE s.id = d.item + 1 RETURNING s.id
+----
+2
+4
+
+# the table itself, again
+query II rowsort
+UPDATE stock a SET qty = b.qty FROM stock b WHERE a.id = b.id + 1 AND b.id < 3 RETURNING a.id, a.qty
+----
+2 1
+3 77
+
+statement error 42712
+UPDATE stock SET qty = 1 FROM stock WHERE true
+
+statement error 42702
+UPDATE stock a SET qty = 1 FROM stock b WHERE id = 1
+
+statement error 42P01
+UPDATE stock SET qty = 1 FROM delivery d WHERE delivery.item = 1
+
+statement error 42703
+UPDATE stock SET nothing = 1 FROM delivery d
+
+# SET (a, b) = …
+query ITI
+UPDATE stock SET (name, qty) = ('one', 1) WHERE id = 1 RETURNING id, name, qty
+----
+1 one 1
+
+query ITI
+UPDATE stock SET (name, qty) = ROW ('uno', 11), price = 5 WHERE id = 1 RETURNING id, name, qty
+----
+1 uno 11
+
+query ITI
+UPDATE stock SET (name, qty) = (SELECT 'q' || d.item, d.n FROM delivery d WHERE d.item = stock.id) WHERE id = 3 RETURNING id, name, qty
+----
+3 q3 7
+
+query ITR
+UPDATE stock SET (name, price) = (SELECT 'none', 1 WHERE false) WHERE id = 4 RETURNING id, name, price
+----
+4 NULL NULL
+
+query ITI
+UPDATE stock SET (qty, name) = (DEFAULT, 'd') WHERE id = 4 RETURNING id, name, qty
+----
+4 d 0
+
+statement error 42601
+UPDATE stock SET (name, qty) = ('x', 1, 2) WHERE id = 1
+
+statement error 42601
+UPDATE stock SET (name, qty) = (SELECT 'x') WHERE id = 1
+
+statement error 42601
+UPDATE stock SET (name, qty) = ('x', 1), name = 'y' WHERE id = 1
+
+statement error 21000
+UPDATE stock SET (name, qty) = (SELECT 'x', n FROM delivery) WHERE id = 1
+
+statement ok
+INSERT INTO stock VALUES (1, 'z', 1) ON CONFLICT (id) DO UPDATE SET (name, qty) = (excluded.name, stock.qty + excluded.qty)
+
+query ITI
+SELECT id, name, qty FROM stock WHERE id = 1
+----
+1 z 12
+
+# DELETE … USING
+query II rowsort
+DELETE FROM stock s USING delivery d WHERE d.item = s.id AND d.n = 7 RETURNING s.id, d.n
+----
+3 7
+
+query ITITIIT rowsort
+DELETE FROM stock USING delivery d WHERE d.item = stock.id RETURNING *
+----
+1 z 12 5.00 1 5 2026-01-01
+
+query I
+SELECT count(*) FROM stock
+----
+2
+
+statement error 42712
+DELETE FROM stock USING stock WHERE true
+
+statement ok
+DELETE FROM stock s USING (VALUES (2), (2), (4)) v(id) WHERE v.id = s.id
+
+query I
+SELECT count(*) FROM stock
+----
+0
+
+# a table without a primary key, equal rows
+statement ok
+CREATE TABLE heap (a int, b text)
+
+statement ok
+INSERT INTO heap VALUES (1, 'x'), (1, 'x'), (2, 'y'), (NULL, 'n')
+
+query IT rowsort
+UPDATE heap SET b = b || v.s FROM (VALUES (1, '!'), (2, '?')) v(a, s) WHERE v.a = heap.a RETURNING heap.a, heap.b
+----
+1 x!
+1 x!
+2 y?
+
+query I rowsort
+DELETE FROM heap USING (VALUES (1)) v(a) WHERE v.a = heap.a RETURNING heap.a
+----
+1
+1
+
+query IT rowsort
+SELECT * FROM heap
+----
+2 y?
+NULL n
+
+# MERGE
+statement ok
+INSERT INTO stock VALUES (1, 'nail', 10, 0.10), (2, 'screw', 20, 0.20), (3, 'bolt', 30, 0.30), (4, 'nut', 40, NULL)
+
+query TIII rowsort
+MERGE INTO stock s USING delivery d ON s.id = d.item WHEN MATCHED AND d.n > 6 THEN DELETE WHEN MATCHED THEN UPDATE SET qty = s.qty + d.n WHEN NOT MATCHED AND d.item IS NOT NULL THEN INSERT (id, name, qty) VALUES (d.item, 'new', d.n) RETURNING merge_action(), s.id, s.qty, d.n
+----
+DELETE 3 30 7
+INSERT 9 1 1
+UPDATE 1 15 5
+
+query ITIT rowsort
+SELECT * FROM stock
+----
+1 nail 15 0.10
+2 screw 20 0.20
+4 nut 40 NULL
+9 new 1 NULL
+
+query IIITIR rowsort
+MERGE INTO stock s USING (VALUES (1, 100), (50, 500)) v(id, n) ON s.id = v.id WHEN MATCHED THEN UPDATE SET (qty, price) = (v.n, 1) WHEN NOT MATCHED THEN INSERT VALUES (v.id, 'fifty', DEFAULT) RETURNING *
+----
+1 100 1 nail 100 1.000
+50 500 50 fifty 0 NULL
+
+query TI rowsort
+MERGE INTO stock s USING (VALUES (1), (2)) v(id) ON s.id = v.id WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED BY SOURCE AND s.id > 9 THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET qty = -1 RETURNING merge_action(), s.id
+----
+DELETE 50
+UPDATE 4
+UPDATE 9
+
+query ITI rowsort
+SELECT id, name, qty FROM stock
+----
+1 nail 100
+2 screw 20
+4 nut -1
+9 new -1
+
+# the first clause that holds, even one doing nothing
+statement ok
+MERGE INTO stock s USING (VALUES (1, 5)) v(id, n) ON s.id = v.id WHEN MATCHED AND v.n = 5 THEN DO NOTHING WHEN MATCHED THEN DELETE
+
+query I
+SELECT count(*) FROM stock WHERE id = 1
+----
+1
+
+statement error 21000
+MERGE INTO stock s USING (VALUES (1, 5), (1, 6)) v(id, n) ON s.id = v.id WHEN MATCHED THEN UPDATE SET qty = v.n
+
+statement error 23505
+MERGE INTO stock s USING (VALUES (1), (77), (77)) v(id) ON s.id = v.id WHEN NOT MATCHED THEN INSERT (id) VALUES (v.id)
+
+statement error 42601
+MERGE INTO stock s USING delivery d ON s.id = d.item WHEN MATCHED THEN DELETE WHEN MATCHED THEN DO NOTHING
+
+statement error 42712
+MERGE INTO stock USING stock ON true WHEN MATCHED THEN DELETE
+
+statement error 42601
+MERGE INTO stock s USING delivery d ON s.id = d.item WHEN NOT MATCHED THEN DELETE
+
+statement error 42601
+MERGE INTO stock s USING delivery d ON s.id = d.item WHEN NOT MATCHED THEN INSERT (id, name) VALUES (d.item)
+
+statement error 42P01
+MERGE INTO stock s USING delivery d ON s.id = d.item WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)
+
+statement error 42601
+SELECT merge_action()
+
+# a source of its own, DEFAULT VALUES, the condition false
+statement ok
+CREATE TABLE serial (id int GENERATED ALWAYS AS IDENTITY, v text DEFAULT 'dflt')
+
+query TIT rowsort
+MERGE INTO serial USING generate_series(1, 2) g ON false WHEN NOT MATCHED THEN INSERT DEFAULT VALUES RETURNING merge_action(), id, v
+----
+INSERT 1 dflt
+INSERT 2 dflt
+
+query IT
+MERGE INTO serial USING (SELECT 1) one ON false WHEN NOT MATCHED THEN INSERT (v) VALUES ('given') RETURNING id, v
+----
+3 given
+
+statement error 428C9
+MERGE INTO serial USING (SELECT 1) one ON false WHEN NOT MATCHED THEN INSERT (id, v) VALUES (9, 'given')
+
+query IT
+MERGE INTO serial USING (SELECT 1) one ON false WHEN NOT MATCHED THEN INSERT (id, v) OVERRIDING SYSTEM VALUE VALUES (9, 'given') RETURNING id, v
+----
+9 given
+
+# WITH
+query TI rowsort
+WITH src AS (SELECT item, sum(n) AS n FROM delivery GROUP BY item) MERGE INTO stock s USING src ON s.id = src.item WHEN MATCHED THEN UPDATE SET qty = src.n WHEN NOT MATCHED AND src.item IS NOT NULL THEN INSERT (id, qty) VALUES (src.item, src.n) RETURNING merge_action(), s.id
+----
+INSERT 3
+UPDATE 1
+UPDATE 9
+
+query I
+WITH m AS (MERGE INTO stock s USING (VALUES (1), (2)) v(id) ON s.id = v.id WHEN MATCHED THEN UPDATE SET qty = 0 RETURNING s.id) SELECT count(*) FROM m
+----
+2
+
+query I rowsort
+WITH d AS (SELECT item FROM delivery) DELETE FROM stock USING d WHERE d.item = stock.id RETURNING id
+----
+1
+3
+9
+
+# checks and foreign keys
+statement ok
+CREATE TABLE parent (id int PRIMARY KEY, v int CHECK (v < 100))
+
+statement ok
+CREATE TABLE child (id int PRIMARY KEY, p int REFERENCES parent)
+
+statement ok
+INSERT INTO parent VALUES (1, 1), (2, 2)
+
+statement ok
+INSERT INTO child VALUES (1, 1)
+
+statement error 23514
+UPDATE parent SET v = c.id * 100 FROM child c WHERE c.p = parent.id
+
+statement error 23503
+DELETE FROM parent USING child c WHERE c.p = parent.id
+
+statement error 23503
+MERGE INTO child USING (VALUES (2, 9)) v(id, p) ON child.id = v.id WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.p)
+
+query II rowsort
+SELECT * FROM parent
+----
+1 1
+2 2
+
+# a partitioned table: a row may move
+statement ok
+CREATE TABLE part (k int, v text) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE part_a PARTITION OF part FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE part_b PARTITION OF part FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO part VALUES (1, 'a'), (2, 'b'), (11, 'c')
+
+statement ok
+UPDATE part SET k = part.k + s.d FROM (VALUES (1, 10), (11, 1)) s(k, d) WHERE s.k = part.k
+
+query IT rowsort
+SELECT * FROM part
+----
+11 a
+12 c
+2 b
+
+query I
+SELECT count(*) FROM part_b
+----
+2
+
+query TIT rowsort
+MERGE INTO part USING (VALUES (2, 'B'), (12, 'gone'), (5, 'new')) s(k, v) ON part.k = s.k WHEN MATCHED AND s.v = 'gone' THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v) RETURNING merge_action(), part.k, part.v
+----
+DELETE 12 c
+INSERT 5 new
+UPDATE 2 B
+
+query IT rowsort
+SELECT * FROM part
+----
+11 a
+2 B
+5 new

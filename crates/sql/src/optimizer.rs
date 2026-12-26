@@ -2120,7 +2120,10 @@ fn key_bound(p: &Expr, key: &Expr) -> Option<(BinaryOp, Expr)> {
 /// Without: the longest equality prefix, then a range on the next key
 /// part, the primary key winning ties.  An index's key part is a column
 /// or an expression (with statistics only: they bind it,
-/// [`Stats::key_parts`]).
+/// [`Stats::key_parts`]).  A partial index serves where `preds` imply its
+/// predicate ([`crate::implied`]; with statistics only, as they bind it)
+/// — on an analyzed table without a condition on its key too, its entries
+/// read whole.
 pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Access {
     // An equality on key part `k` — or, a multi-valued part (PLAN.md
     // §M15 D5), a value a condition on its array implies.
@@ -2135,6 +2138,10 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
             .find(|(_, (op, _))| *op == BinaryOp::Eq)
     };
     let columns = |cols: &[usize]| cols.iter().map(|&c| Expr::Column(c)).collect::<Vec<_>>();
+    let folded_preds = || -> Vec<Expr> {
+        let st = st.expect("asked of the statistics' predicate");
+        preds.iter().map(|p| folded(p.clone(), st)).collect()
+    };
     let candidates = std::iter::once((None, columns(&table.primary_key))).chain(
         table
             .indexes
@@ -2144,6 +2151,12 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
             // columns' values, and a registered method's is searched its
             // own way: no access path for predicates on them.
             .filter(|(_, ix)| ix.method.is_none() && !ix.mapped())
+            .filter(|(i, ix)| {
+                ix.predicate.is_none()
+                    || st
+                        .and_then(|s| s.predicate(table, *i))
+                        .is_some_and(|p| crate::implied::all(&p, &folded_preds()))
+            })
             .filter_map(|(i, ix)| {
                 if !ix.has_exprs() {
                     return Some((Some(i), columns(&ix.columns)));
@@ -2288,12 +2301,24 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
             }
         }
         let range = usize::from(lower != Bound::Unbounded) + usize::from(upper != Bound::Unbounded);
-        if prefix.is_empty() && any.is_empty() && range == 0 {
+        let partial = index.and_then(|i| st?.predicate(table, i));
+        if prefix.is_empty()
+            && any.is_empty()
+            && range == 0
+            && (partial.is_none() || analyzed.is_none())
+        {
             continue;
+        }
+        // A partial index holds its predicate's rows alone: their share, and
+        // of them what the conditions on the key leave.
+        let mut held = 1.0;
+        if let (Some(conds), Some(s)) = (&partial, analyzed) {
+            used.retain(|p| !conds.contains(p));
+            held = s.share(table, conds);
         }
         let score = match analyzed {
             Some(s) => {
-                let sel = conjunction(used).map_or(1.0, |p| s.selectivity(table, &p));
+                let sel = held * conjunction(used).map_or(1.0, |p| s.selectivity(table, &p));
                 // Seek once (a value of `any` each), then per row: 1 for
                 // the primary index, 3 for a secondary one (its entry,
                 // then the row).
@@ -2316,6 +2341,8 @@ pub fn choose_access(table: &Table, preds: &[Expr], st: Option<&Stats>) -> Acces
                     + usize::from(!any.is_empty()) * 3
                     + range
                     + usize::from(full) * 2) as f64
+                    // Between two of the same conditions, the smaller one.
+                    + if partial.is_some() { 0.5 } else { 0.0 }
             }
         };
         if best.as_ref().is_none_or(|(s, _)| score > *s) {

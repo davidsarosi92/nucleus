@@ -156,14 +156,17 @@ pub fn index_sql(t: &Table, ix: &Index) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "CREATE {}INDEX {} ON {}{} ({parts}){}",
+        "CREATE {}INDEX {} ON {}{} ({parts}){}{}",
         if ix.unique { "UNIQUE " } else { "" },
         ident(&ix.name),
         ident(&t.name),
         ix.method
             .as_deref()
             .map_or(String::new(), |m| format!(" USING {}", ident(m))),
-        with(&ix.options)
+        with(&ix.options),
+        ix.predicate
+            .as_ref()
+            .map_or(String::new(), |p| format!(" WHERE {}", p.sql))
     )
 }
 

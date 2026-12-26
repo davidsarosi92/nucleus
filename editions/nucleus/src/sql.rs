@@ -338,7 +338,9 @@ impl Backend {
                         // nucleus's command tags: the command, and the row
                         // count where it means something.
                         Ok(r) => Ok(Res::Command(match r.command.as_str() {
-                            "INSERT" | "UPDATE" | "DELETE" => format!("{} {}", r.command, r.count),
+                            "INSERT" | "UPDATE" | "DELETE" | "MERGE" => {
+                                format!("{} {}", r.command, r.count)
+                            }
                             _ => r.command,
                         })),
                         Err(e) => Err(Failure {

@@ -134,6 +134,7 @@ pub fn instead(
                 opclasses: vec![None; columns.len()],
                 options: Vec::new(),
                 partition_by: Vec::new(),
+                predicate: None,
                 unique: true,
                 constraint: true,
                 if_not_exists: false,

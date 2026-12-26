@@ -555,7 +555,7 @@ pub(crate) fn refresh(txn: &mut dyn KvTxn, reg: &Registry, name: &str) -> Result
     match &m.continuous {
         None => {
             refreshing(|| {
-                crate::dml::delete(txn, reg, name, None, None, &[], &[], &[])?;
+                crate::dml::delete(txn, reg, name, None, &[], None, &[], &[], &[])?;
                 Ok(())
             })?;
             fill(txn, reg, &view, None)
@@ -567,7 +567,17 @@ pub(crate) fn refresh(txn: &mut dyn KvTxn, reg: &Registry, name: &str) -> Result
             }
             let b = view.columns[c.bucket].name.clone();
             refreshing(|| {
-                crate::dml::delete(txn, reg, name, None, Some(&chosen(&b, &ch)), &[], &[], &[])?;
+                crate::dml::delete(
+                    txn,
+                    reg,
+                    name,
+                    None,
+                    &[],
+                    Some(&chosen(&b, &ch)),
+                    &[],
+                    &[],
+                    &[],
+                )?;
                 Ok(())
             })?;
             let n = fill(txn, reg, &view, Some(&ch))?;

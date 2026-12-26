@@ -337,6 +337,7 @@ fn texts_mut(t: &mut Table) -> Vec<&mut String> {
         for e in ix.exprs.iter_mut().flatten() {
             out.push(&mut e.sql);
         }
+        out.extend(ix.predicate.as_mut().map(|p| &mut p.sql));
     }
     out
 }
@@ -520,15 +521,17 @@ fn rename_column(
     }
     let shape = new.clone();
     for (ix, was) in new.indexes.iter_mut().zip(&old.indexes) {
-        if ix.has_exprs() {
+        if ix.has_texts() {
             crate::session::bind_index_exprs(&*txn, reg, &shape, ix)?;
             let same = ix.columns == was.columns
                 && ix.exprs.iter().zip(&was.exprs).all(|(a, b)| {
                     a.as_ref().map(|e| (e.ty, &e.uses)) == b.as_ref().map(|e| (e.ty, &e.uses))
-                });
+                })
+                && ix.predicate.as_ref().map(|p| &p.uses)
+                    == was.predicate.as_ref().map(|p| &p.uses);
             if !same {
                 return Err(Error::feature(format!(
-                    "cannot rename column \"{from}\" of table \"{table}\": index \"{}\"'s expression could not be rewritten; drop it first",
+                    "cannot rename column \"{from}\" of table \"{table}\": index \"{}\"'s expression or predicate could not be rewritten; drop it first",
                     ix.name
                 )));
             }
@@ -841,7 +844,7 @@ fn drop_column(
     for ix in &mut new.indexes {
         if let Some(m) = crate::index_method::of(ix)? {
             m.define(&shape, ix)?;
-        } else if ix.has_exprs() {
+        } else if ix.has_texts() {
             crate::session::bind_index_exprs(&*txn, reg, &shape, ix)?;
         }
     }

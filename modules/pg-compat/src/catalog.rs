@@ -1308,8 +1308,12 @@ fn index_def(t: &Table, i: Option<usize>) -> String {
             .collect();
         format!(" WITH ({})", o.join(", "))
     };
+    let when = ix
+        .predicate
+        .as_ref()
+        .map_or(String::new(), |p| format!(" WHERE ({})", p.sql));
     format!(
-        "CREATE {}INDEX {} ON public.{} USING {} ({cols}){with}",
+        "CREATE {}INDEX {} ON public.{} USING {} ({cols}){with}{when}",
         if ix.unique { "UNIQUE " } else { "" },
         ix.name,
         t.name,
@@ -1583,6 +1587,11 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         ("indcollation", ints(cols.iter().map(|_| 0))),
                         ("indclass", ints(cols.iter().map(|_| 0))),
                         ("indoption", ints(cols.iter().map(|_| 0))),
+                        (
+                            "indpred",
+                            i.and_then(|i| t.indexes[i].predicate.as_ref())
+                                .map_or(Value::Null, |p| text(p.sql.clone())),
+                        ),
                     ]));
                 }
             }

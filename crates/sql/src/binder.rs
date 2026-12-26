@@ -457,7 +457,7 @@ fn elements_of(t: DataType) -> Result<Option<DataType>> {
 }
 
 /// The output name of a select-list expression without an alias.
-fn default_name(e: &ast::Expr) -> String {
+pub(crate) fn default_name(e: &ast::Expr) -> String {
     match e {
         ast::Expr::Column { name, .. } => name.clone(),
         ast::Expr::Function { name, .. } if !name.starts_with("__") => name.clone(),
@@ -1363,7 +1363,7 @@ impl<'a> Binder<'a> {
 
     // ------------------------------------------------------------------ FROM
 
-    fn from(&mut self, items: &[TableRef]) -> Result<Bound> {
+    pub(crate) fn from(&mut self, items: &[TableRef]) -> Result<Bound> {
         let mut acc: Option<Bound> = None;
         for item in items {
             acc = Some(match acc {
@@ -3484,6 +3484,18 @@ impl<'a> Binder<'a> {
         let mut sub = |p: &ast::Expr, me: &mut Self| me.expr(p, scope);
         if let ast::Expr::Column { table, name } = e {
             return self.column(table.as_deref(), name, scope);
+        }
+        // What a `MERGE` did, in its `RETURNING`.
+        if let ast::Expr::Function { name, args, .. } = e
+            && name == "merge_action"
+            && args.is_empty()
+        {
+            return match scope.find(Some(crate::joined::ACTION), "merge_action")? {
+                Some(c) => Ok((Expr::Column(c), Some(DataType::Text))),
+                None => Err(Error::syntax(
+                    "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command",
+                )),
+            };
         }
         if let ast::Expr::Function { name, .. } = e
             && self.registry.aggregate(name).is_some()
