@@ -19,11 +19,14 @@ cd "$root"
 # The stack in the module's memory (the default is 1 MB): statements run
 # on its one thread, as deep as the parser lets through (MAX_NESTING, 500
 # here; a native session's thread has 16 MB for 1000), and a WebAssembly
-# stack has no guard page to stop an overflow.
+# stack has no guard page to stop an overflow.  In RUSTFLAGS, after what is
+# there: a RUSTFLAGS of the environment's (CI's) puts a configuration's
+# rustflags out of force, and the stack was 1 MB.
+RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-zstack-size=8388608"
+export RUSTFLAGS
 cargo build --release --locked --target wasm32-wasip1 --target-dir target/wasm \
   -p nucleus-embedded --no-default-features \
-  --config profile.release.lto=true --config profile.release.codegen-units=1 \
-  --config 'target.wasm32-wasip1.rustflags=["-C", "link-arg=-zstack-size=8388608"]'
+  --config profile.release.lto=true --config profile.release.codegen-units=1
 out="$here/nucleus.wasm"
 if command -v wasm-opt >/dev/null 2>&1; then
   wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
