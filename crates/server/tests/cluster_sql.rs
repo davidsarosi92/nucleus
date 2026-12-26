@@ -166,6 +166,7 @@ fn servers_with(
         };
         std::thread::spawn(move || nucleus_server::serve(sql, kv, config));
     }
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = nodes.iter().map(Arc::downgrade).collect();
     let nodes = Nodes { nodes, _one: one };
     wait("every range on all three", || {
         nodes.iter().all(|n| {
@@ -186,12 +187,31 @@ fn int(v: &Value) -> i64 {
     }
 }
 
+/// The nodes of the test that runs, for [`tell`].
+static RUNNING: std::sync::Mutex<Vec<std::sync::Weak<KvNode>>> = std::sync::Mutex::new(Vec::new());
+
+/// What each node knows of its cluster, printed: a statement took so long
+/// that something stood still, and a CI log alone would not say what.
+fn tell(sql: &str, took: Duration) {
+    eprintln!("{took:?}: {sql}");
+    for n in RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if let Some(n) = n.upgrade() {
+            eprintln!("  node {}: {:?}", n.id(), n.status());
+        }
+    }
+}
+
 /// Runs `sql` until it commits (a conflict, or no leader reached yet,
 /// tried again a while).
 fn run(c: &mut nucleus_client::Client, sql: &str) {
     let until = Instant::now() + Duration::from_secs(60);
     loop {
-        match c.execute(sql, &[]) {
+        let began = Instant::now();
+        let ran = c.execute(sql, &[]);
+        if began.elapsed() > Duration::from_secs(15) {
+            tell(sql, began.elapsed());
+        }
+        match ran {
             Ok(_) => return,
             Err(e) => {
                 if std::env::var("NUCLEUS_CSQL_TRACE").is_ok() {
