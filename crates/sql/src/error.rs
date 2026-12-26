@@ -67,6 +67,7 @@ codes! {
     invalid_nth_value => "22016",
     type_mismatch => "42804",
     wrong_object_type => "42809",
+    cannot_coerce => "42846",
     invalid_text => "22P02",
     untranslatable => "22P05",
     datetime_format => "22007",

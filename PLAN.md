@@ -23036,9 +23036,19 @@ has the feature), DOCS, changelog.
     A change of a domain writes the records of the tables that use it:
     that is the conflict with the writes beside it.  A type that an
     expression names is not dropped or renamed: the texts kept name types
-    as written (an enum was dropped from under a default before).  150
+    as written (an enum was dropped from under a default before).  128
     records of the script as PostgreSQL 18's.
     Not done: arrays of domains, `DROP … CASCADE` of an expression.
+  - *Composite types* ✅ 2026-12-26: `composites`.  A value is the record
+    a row constructor makes, its fields converted; the names are the
+    catalog's, so renaming one touches no row.  An added field needs none
+    rewritten either: a shorter value is completed as it is read, where an
+    enum gets its label.  An index would hold both lengths of one value,
+    so there it is refused.  Types are renamed by rewriting the records
+    that name them (columns, views, domains), which made renaming a schema
+    with types possible.  125 records of the script as PostgreSQL 18's; 4
+    give more than it does.
+    Not done: `INSERT INTO t (c.f)`, a table's row type, domains as fields.
 - **A7 — sessions.**  `PREPARE` / `EXECUTE` / `DEALLOCATE`, `LISTEN` /
   `NOTIFY` (delivered at the commit), advisory locks.
 - **A8 — stored functions, procedures and triggers**, whole (the owner,

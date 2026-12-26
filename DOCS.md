@@ -4339,6 +4339,7 @@ and batch paid).
 | sparsevec | `SPARSEVEC`, `SPARSEVEC(n)` | up to 10⁹ dimensions, 16000 of them non-zero, a registered type (§8.12) |
 | json | `JSON`, `JSONB` | a JSON value in a binary form read in place, a registered type (§8.31) |
 | enums | `CREATE TYPE name AS ENUM (…)` | a label of the database's enum |
+| composite types | `CREATE TYPE name AS (field type, …)` | a value of several named fields |
 | domains | `CREATE DOMAIN name AS type …` | a value of another type that holds the domain's conditions |
 | registered types | their name (`geopoint`) | a module's type: its canonical bytes (§8.12) |
 
@@ -4549,6 +4550,42 @@ declaration; a label renamed or added is seen in the arrays that hold it.
 The protocol tells such a column as an array of text, its values their
 labels.  A release before 0.5.0 refuses a table that has one, as it does
 one of `json[]`.
+
+**Composite types** (`composites.rs`), a value of several fields:
+
+```sql
+CREATE TYPE address AS (street text, zip varchar(10));
+CREATE TABLE person (id int PRIMARY KEY, home address, others address[]);
+INSERT INTO person VALUES (1, ROW('Main st 1', '1011'), '{"(Side st 2,)"}');
+SELECT (home).street, (home).*, (others[1]).zip FROM person;
+UPDATE person SET home.zip = '1012' WHERE id = 1;
+```
+
+> **New in 0.5.0.** `CREATE TYPE … AS (…)`, `(value).field`,
+> `(value).*`, `SET column.field = …`; `ALTER TYPE … RENAME TO`, `SET
+> SCHEMA` and `OWNER TO`, of enums too.
+
+A field may be of any type, another composite one or an enum included, not
+a domain (`0A000`).  A value is made by a cast of a row (`ROW(…)::address`,
+`(a, b)::address`) or of its text, PostgreSQL's (`(a,"b, c",)`, an empty
+field `NULL`), or by assignment to a column.  A field is read in
+parentheses, `(home).street`, for `home.street` names a table.  Values
+compare field by field and so are grouped, sorted, joined and indexed, as
+a primary key too; `IS NULL` is true when every field is `NULL`, `IS NOT
+NULL` when none is.  `to_json`, `json_agg` and the other JSON functions
+write one as an object of its fields.  Over the protocols a value is its
+text.  Beside such a column a text literal takes its type, which
+PostgreSQL refuses.
+
+`ALTER TYPE name` has `ADD ATTRIBUTE f type`, `DROP ATTRIBUTE [IF EXISTS]
+f`, `ALTER ATTRIBUTE f TYPE type` (several, with commas) and `RENAME
+ATTRIBUTE a TO b`.  None rewrites a row: an added field is `NULL` in the
+values there, and so is refused where an index holds them (`0A000`);
+dropping one or changing its type is refused while a column has the type
+(`0A000`), and renaming or dropping one that a check, a default, an index
+or a policy names (`2BP01`).  `nc_catalog.composites` lists the types.
+Not supported: `INSERT INTO t (home.street)`, a table's name as a type.  A
+release before 0.5.0 refuses a table that has a column of one.
 
 **Domains** (`usertypes.rs`), a type with conditions, written once and
 used by many columns:
@@ -7041,7 +7078,7 @@ column, not repeated below (§8.54).
 > `sync_outbox`, `embedding_jobs`, `property_graphs`, `ranges` and
 > `grants`; `nc_catalog.schemas.owner`; `is_validated`, `is_deferrable`
 > and `is_deferred` in `constraints` and `foreign_keys`; the view
-> `domains`, and `domain` in `columns`.
+> `domains` and `composites`, and `domain` in `columns`.
 
 | Table | Rows |
 |-------|------|
@@ -7071,6 +7108,7 @@ column, not repeated below (§8.54).
 | `nc_catalog.operators` | `symbol`, `left_type`, `right_type`, `function`, `source` (`distance`: a type's ability; `registered`: a module's; `taught`) |
 | `nc_catalog.casts` | `from_type`, `to_type`, `function`, `context` |
 | `nc_catalog.enums` | `type`, `label`, `position`, `sort_key` (hex) |
+| `nc_catalog.composites` | `name`, `attributes` and `types` (its fields' names and types, in order), `definition`, `owner`, `comment` |
 | `nc_catalog.domains` | `name`, `type` (the base type), `over` (the domain or enum it is made over, or NULL), `not_null`, `default_expr`, `checks`, `definition`, `owner`, `comment` |
 | `nc_catalog.roles` | `name`, `superuser`, `login`, `inherit`, `createrole`, `connection_limit`, `has_password`, `valid_until` |
 | `nc_catalog.role_members` | `role`, `member`, `admin_option`, `condition` (a `WHEN` condition, or NULL) |
@@ -12747,7 +12785,7 @@ DROP SCHEMA shop CASCADE;                   -- RESTRICT, the default: 2BP01 unle
 
 **What is in one**: tables of every shape (partitions, streams, queues,
 collections, memory stores, chunk tables, materialized views, foreign
-tables), views, sequences, indexes, enum types, property graphs, `CREATE
+tables), views, sequences, indexes, types, property graphs, `CREATE
 STATISTICS`.  An index and a constraint are in their table's schema.
 Models, roles, secrets and servers are the database's, in no schema.  A
 statement names any of them `schema.name`; a function that takes a name
@@ -12808,8 +12846,8 @@ without aliases.
 > that is not there is refused too.
 
 **Refused for now** (`0A000`): `CREATE SCHEMA` with objects in the same
-statement, `ALTER TYPE … SET SCHEMA`, and `ALTER SCHEMA … RENAME` while an
-enum type, a foreign table or a property graph is in it.
+statement, and `ALTER SCHEMA … RENAME` while a foreign table or a property
+graph is in it.
 
 **How it is kept.**  Inside, a relation's name is one text: `orders` for
 `public`'s — so nothing stored before schemas changes by a byte — and

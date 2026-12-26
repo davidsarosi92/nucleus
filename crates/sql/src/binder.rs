@@ -62,6 +62,10 @@ pub struct Scope {
 
 impl Scope {
     fn find(&self, table: Option<&str>, name: &str) -> Result<Option<usize>> {
+        // The table written comes first, whatever is read beside it.
+        if table == Some(ast::ASSIGNED) {
+            return Ok(self.cols.iter().position(|c| c.name == name));
+        }
         let mut found = None;
         for (i, c) in self.cols.iter().enumerate() {
             if c.name == name && table.is_none_or(|t| c.of_table(t)) {
@@ -555,6 +559,8 @@ fn any_node(e: &ast::Expr, f: &dyn Fn(&ast::Expr) -> bool) -> bool {
             any(expr) || lower.as_deref().is_some_and(any) || upper.as_deref().is_some_and(any)
         }
         A::WithElement { expr, index, value } => any(expr) || any(index) || any(value),
+        A::Field { expr, .. } => any(expr),
+        A::WithField { expr, value, .. } => any(expr) || any(value),
         A::AnyAll { left, right, .. } => any(left) || any(right),
         A::Literal(_)
         | A::Column { .. }
@@ -589,6 +595,8 @@ pub(crate) fn default_name(e: &ast::Expr) -> String {
         ast::Expr::Column { name, .. } => name.clone(),
         ast::Expr::Function { name, .. } if !name.starts_with("__") => name.clone(),
         ast::Expr::Cast { expr, .. } => default_name(expr),
+        ast::Expr::Field { field, .. } => field.clone(),
+        ast::Expr::Row(_) => "row".into(),
         ast::Expr::Case { .. } => "case".into(),
         ast::Expr::Exists { .. } => "exists".into(),
         ast::Expr::Array(_) | ast::Expr::ArraySubquery(_) => "array".into(),
@@ -2811,6 +2819,24 @@ impl<'a> Binder<'a> {
                         });
                     }
                 }
+                SelectItem::Fields(e) => {
+                    let fields = self.fields_of(e, |b, e| match &mut grouping {
+                        _ if windowed => b.windowed_expr(e, &scope, &mut grouping, &mut windowing),
+                        Some(g) => b.grouped_expr(e, g),
+                        None => b.expr(e, &scope),
+                    })?;
+                    for (x, name, ty) in fields {
+                        exprs.push(x);
+                        cols.push(ScopeCol {
+                            table: None,
+                            name,
+                            ty: Some(ty),
+                            hidden: false,
+                            origin: None,
+                            not_null: false,
+                        });
+                    }
+                }
                 SelectItem::Expr { expr, alias } => {
                     let (x, t) = match &mut grouping {
                         _ if windowed => {
@@ -4633,6 +4659,20 @@ impl<'a> Binder<'a> {
                 };
                 (Expr::WithElement(Box::new(a), Box::new(i), Box::new(v)), at)
             }
+            A::Field { expr, field } => {
+                let (x, t) = sub(expr, self)?;
+                let (i, _, a) = crate::composites::attribute(self.txn, t, field)?;
+                (crate::composites::field(x, i), Some(a.ty))
+            }
+            A::WithField { expr, field, value } => {
+                let (x, t) = sub(expr, self)?;
+                let (i, n, a) = crate::composites::attribute(self.txn, t, field)?;
+                let (v, vt) = sub(value, self)?;
+                let (v, (_, vt)) = self.coerce(Some(a.ty), v, vt)?;
+                let v = convert(v, vt, Some(a.ty));
+                // (The column's own cast makes it fit the attribute.)
+                (crate::composites::with_field(x, i, n, v), t)
+            }
             A::AnyAll {
                 left,
                 op,
@@ -4803,8 +4843,14 @@ impl<'a> Binder<'a> {
                 (x, t)
             }
             A::IsNull { expr, negated } => {
-                let (x, _) = sub(expr, self)?;
-                (Expr::IsNull(Box::new(x), *negated), Some(DataType::Bool))
+                let (x, t) = sub(expr, self)?;
+                let e = match t {
+                    Some(DataType::Composite(_) | DataType::Record) => {
+                        crate::composites::is_null(x, *negated)
+                    }
+                    _ => Expr::IsNull(Box::new(x), *negated),
+                };
+                (e, Some(DataType::Bool))
             }
             A::Between {
                 expr,
@@ -5377,6 +5423,27 @@ impl<'a> Binder<'a> {
         })
     }
 
+    /// `(e).*`: each field's expression, name and type; `bind` binds `e`.
+    pub(crate) fn fields_of(
+        &mut self,
+        e: &ast::Expr,
+        bind: impl FnOnce(&mut Self, &ast::Expr) -> Result<Typed>,
+    ) -> Result<Vec<(Expr, String, DataType)>> {
+        let (x, t) = bind(self, e)?;
+        let Some(DataType::Composite(c)) = t else {
+            return Err(Error::wrong_object_type(format!(
+                "type {} is not composite",
+                t.map_or("unknown".into(), crate::ncatalog::sql_name)
+            )));
+        };
+        Ok(crate::composites::of(self.txn, c)?
+            .attributes
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (crate::composites::field(x.clone(), i), a.name.clone(), a.ty))
+            .collect())
+    }
+
     /// A call of `f` with bound arguments, typed by its signature.
     fn call(&mut self, f: FnRef, args: Vec<Typed>) -> Result<Typed> {
         self.execute(f.name())?;
@@ -5425,6 +5492,12 @@ impl<'a> Binder<'a> {
                 sig.len(),
                 args.len()
             )));
+        }
+        if crate::composites::writes_json(name) {
+            for (x, t) in &mut args {
+                let e = std::mem::replace(x, Expr::Literal(Value::Null));
+                *x = crate::composites::for_json(self.txn, e, *t)?;
+            }
         }
         for (a, arg) in args.iter_mut().zip(&sig) {
             let (x, t) = std::mem::replace(a, (Expr::Literal(Value::Null), None));
@@ -5898,7 +5971,8 @@ fn comparable(a: Option<DataType>, b: Option<DataType>) -> Result<()> {
                 || (x.is_number() && y.is_number())
                 || (x.is_datetime() && y.is_datetime())
                 || (x.is_text() && y.is_text())
-                || (x.is_net() && y.is_net()) =>
+                || (x.is_net() && y.is_net())
+                || one_shape(x, y).is_some() =>
         {
             Ok(())
         }
@@ -5917,6 +5991,15 @@ pub(crate) fn literal_type(v: &Value) -> Option<DataType> {
     match v {
         Value::Int(i) => Some(DataType::of_int_literal(*i)),
         v => v.data_type(),
+    }
+}
+
+/// The composite type of two of which one is a row constructor's record.
+fn one_shape(a: DataType, b: DataType) -> Option<DataType> {
+    match (a, b) {
+        (t @ DataType::Composite(_), DataType::Record)
+        | (DataType::Record, t @ DataType::Composite(_)) => Some(t),
+        _ => None,
     }
 }
 
@@ -5946,6 +6029,7 @@ pub fn unify(a: Option<DataType>, b: Option<DataType>) -> Result<Option<DataType
         // cidr with inet: inet.
         (Some(x), Some(y)) if x.is_text() && y.is_text() => Some(Text),
         (Some(x), Some(y)) if x.is_net() && y.is_net() => Some(Inet),
+        (Some(x), Some(y)) if one_shape(x, y).is_some() => one_shape(x, y),
         (Some(x), Some(y)) => {
             return Err(Error::type_mismatch(format!(
                 "types {x} and {y} cannot be matched"
@@ -6011,7 +6095,9 @@ pub fn resolve_type(
             }
             let made = |own: &str| -> Result<Option<DataType>> {
                 Ok(crate::enums::get(txn, own)?
-                    .map(|_| DataType::Enum(crate::enums::EnumRef::named(own))))
+                    .map(|_| DataType::Enum(crate::enums::EnumRef::named(own)))
+                    .or(crate::composites::get(txn, own)?
+                        .map(|_| DataType::Composite(crate::composites::CompositeRef::named(own)))))
             };
             match schema {
                 Some(s) if s != crate::schemas::PUBLIC && crate::schemas::exists(txn, s)? => {

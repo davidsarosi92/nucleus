@@ -161,14 +161,19 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<UserType>> {
 /// Whether the database has a type of its own called `name`, an enum
 /// included.
 pub fn is_type(txn: &dyn KvTxn, name: &str) -> Result<bool> {
-    Ok(get(txn, name)?.is_some() || crate::enums::get(txn, name)?.is_some())
+    Ok(get(txn, name)?.is_some()
+        || crate::enums::get(txn, name)?.is_some()
+        || crate::composites::get(txn, name)?.is_some())
 }
 
 /// A type's owner (`None`: no such type, or an enum made before roles).
 pub fn owner(txn: &dyn KvTxn, name: &str) -> Result<Option<String>> {
     Ok(match get(txn, name)? {
         Some(t) => Some(t.owner),
-        None => crate::enums::get(txn, name)?.and_then(|e| e.owner),
+        None => match crate::composites::get(txn, name)? {
+            Some(t) => Some(t.owner.clone()),
+            None => crate::enums::get(txn, name)?.and_then(|e| e.owner),
+        },
     })
 }
 
@@ -178,6 +183,12 @@ pub fn rename_owner(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
         if t.owner == from {
             t.owner = to.to_string();
             put(txn, &t)?;
+        }
+    }
+    for mut t in crate::composites::all(&*txn)? {
+        if t.owner == from {
+            t.owner = to.to_string();
+            crate::composites::put(txn, &t)?;
         }
     }
     Ok(())
@@ -462,7 +473,7 @@ pub enum DomainChange {
 
 /// `42710` if there is a type called `name`, a schema's place for it
 /// asked too.
-fn new_name(txn: &dyn KvTxn, reg: &Registry, name: &str) -> Result<()> {
+pub(crate) fn new_name(txn: &dyn KvTxn, reg: &Registry, name: &str) -> Result<()> {
     crate::schemas::holds_new(txn, name)?;
     if reg.type_named(name).is_some() || is_type(txn, name)? {
         return Err(Error::duplicate_object(format!(
@@ -729,6 +740,11 @@ fn rename(txn: &mut dyn KvTxn, reg: &Registry, mut t: UserType, to: &str) -> Res
 
 /// `COMMENT ON DOMAIN | TYPE name IS …`.
 pub fn comment(txn: &mut dyn KvTxn, name: &str, text: Option<&str>) -> Result<()> {
+    if let Some(t) = crate::composites::get(&*txn, name)? {
+        let mut t = crate::composites::Composite::clone(&t);
+        t.comment = text.map(str::to_string);
+        return crate::composites::put(txn, &t);
+    }
     let mut t = existing(&*txn, name)?;
     t.comment = text.map(str::to_string);
     put(txn, &t)
@@ -736,7 +752,148 @@ pub fn comment(txn: &mut dyn KvTxn, name: &str, text: Option<&str>) -> Result<()
 
 /// Whether `ty` is type `name` of the database's, or an array of it.
 fn is_of(ty: DataType, name: &str) -> bool {
-    matches!(ty.element().unwrap_or(ty), DataType::Enum(e) if e.name() == name)
+    match ty.element().unwrap_or(ty) {
+        DataType::Enum(e) => e.name() == name,
+        DataType::Composite(c) => c.name() == name,
+        _ => false,
+    }
+}
+
+/// `ty` with type `from` (an enum or a composite one) called `to`.
+fn called(ty: DataType, from: &str, to: &str) -> DataType {
+    match ty {
+        DataType::Array(e) if is_of(*e, from) => called(*e, from, to)
+            .array_of()
+            .expect("an element's type has an array"),
+        DataType::Enum(e) if e.name() == from => DataType::Enum(crate::enums::EnumRef::named(to)),
+        DataType::Composite(c) if c.name() == from => {
+            DataType::Composite(crate::composites::CompositeRef::named(to))
+        }
+        ty => ty,
+    }
+}
+
+/// `ALTER TYPE from RENAME TO to`, `SET SCHEMA`, of an enum or a composite
+/// type: its record, its privileges, and every column, view, domain and
+/// composite type of it.
+pub fn rename_type(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> Result<()> {
+    let composite = crate::composites::get(&*txn, from)?;
+    let label = crate::enums::get(&*txn, from)?;
+    if composite.is_none() && label.is_none() {
+        return Err(if is_type(&*txn, from)? {
+            Error::wrong_object_type(format!("\"{}\" is a domain", crate::schemas::shown(from)))
+                .with_hint("Use ALTER DOMAIN.")
+        } else {
+            missing(from)
+        });
+    }
+    new_name(&*txn, reg, to)?;
+    let kept = match writes(&*txn, from)? {
+        Some(what) => Some(what),
+        None => foreign(&*txn, from)?,
+    };
+    if let Some(what) = kept {
+        return Err(Error::dependent_objects(format!(
+            "cannot rename type {} because {what} names it",
+            crate::schemas::shown(from)
+        )));
+    }
+    if let Some(t) = composite {
+        let mut t = crate::composites::Composite::clone(&t);
+        crate::composites::delete(txn, from)?;
+        t.name = to.to_string();
+        crate::composites::put(txn, &t)?;
+    }
+    if let Some(mut e) = label {
+        crate::enums::delete(txn, from)?;
+        e.name = to.to_string();
+        crate::enums::put(txn, &e)?;
+    }
+    crate::privileges::rename(txn, crate::privileges::Kind::Type, from, to)?;
+    for mut t in crate::composites::all(&*txn)? {
+        if t.attributes.iter().any(|a| is_of(a.ty, from)) {
+            for a in &mut t.attributes {
+                a.ty = called(a.ty, from, to);
+            }
+            crate::composites::put(txn, &t)?;
+        }
+    }
+    for mut d in all(&*txn)? {
+        if is_of(d.domain.ty, from) {
+            d.domain.ty = called(d.domain.ty, from, to);
+            put(txn, &d)?;
+        }
+    }
+    for mut v in crate::views::all(&*txn)? {
+        if v.columns.iter().any(|(_, ty)| is_of(*ty, from)) {
+            for (_, ty) in &mut v.columns {
+                *ty = called(*ty, from, to);
+            }
+            crate::views::put(txn, &v)?;
+        }
+    }
+    for mut t in crate::catalog::tables(&*txn)? {
+        let exprs =
+            |ix: &crate::catalog::Index| (ix.exprs.iter().flatten()).any(|e| is_of(e.ty, from));
+        if !t.columns.iter().any(|c| is_of(c.ty, from)) && !t.indexes.iter().any(exprs) {
+            continue;
+        }
+        if t.converting.is_some() || !t.validating.is_empty() {
+            return Err(Error::object_in_use(format!(
+                "a column of table {} is changing its type",
+                crate::schemas::shown(&t.name)
+            )));
+        }
+        for c in &mut t.columns {
+            c.ty = called(c.ty, from, to);
+        }
+        for e in t
+            .indexes
+            .iter_mut()
+            .flat_map(|ix| ix.exprs.iter_mut().flatten())
+        {
+            e.ty = called(e.ty, from, to);
+        }
+        crate::catalog::update_table(txn, &t)?;
+    }
+    Ok(())
+}
+
+/// Any type of the database's called `from` renamed `to`.
+pub fn rename_any(txn: &mut dyn KvTxn, reg: &Registry, from: &str, to: &str) -> Result<()> {
+    match get(&*txn, from)? {
+        Some(t) => rename(txn, reg, t, to),
+        None => rename_type(txn, reg, from, to),
+    }
+}
+
+/// `ALTER TYPE name OWNER TO role`, of an enum or a composite type.
+pub fn set_owner(txn: &mut dyn KvTxn, name: &str, to: &str) -> Result<()> {
+    crate::schemas::may_be_owner(&*txn, to)?;
+    let from = owner(&*txn, name)?;
+    if let Some(from) = &from {
+        crate::privileges::new_owner(txn, crate::privileges::Kind::Type, name, from, to)?;
+    }
+    if let Some(mut t) = get(&*txn, name)? {
+        t.owner = to.to_string();
+        return put(txn, &t);
+    }
+    if let Some(t) = crate::composites::get(&*txn, name)? {
+        let mut t = crate::composites::Composite::clone(&t);
+        t.owner = to.to_string();
+        return crate::composites::put(txn, &t);
+    }
+    let mut e = crate::enums::get(&*txn, name)?.ok_or_else(|| missing(name))?;
+    e.owner = Some(to.to_string());
+    crate::enums::put(txn, &e)
+}
+
+/// The foreign table that has a column of type `name`.
+fn foreign(txn: &dyn KvTxn, name: &str) -> Result<Option<String>> {
+    Ok(crate::foreign::tables(txn)?
+        .into_iter()
+        .find(|t| t.columns.iter().any(|c| is_of(c.ty, name)))
+        .map(|t| format!("foreign table {}", crate::schemas::shown(&t.name))))
 }
 
 /// The columns of type `name` (tables' and their columns' names).
@@ -752,7 +909,7 @@ pub fn columns_using(txn: &dyn KvTxn, name: &str) -> Result<Vec<(String, String)
     Ok(out)
 }
 
-/// The types made over type `name`.
+/// The domains made over type `name`.
 pub fn types_using(txn: &dyn KvTxn, name: &str) -> Result<Vec<String>> {
     Ok(all(txn)?
         .into_iter()
@@ -773,27 +930,44 @@ fn dependent(txn: &dyn KvTxn, name: &str) -> Result<Option<String>> {
     if let Some(t) = types_using(txn, name)?.first() {
         return Ok(Some(format!("type {}", shown(t))));
     }
+    for t in crate::composites::all(txn)? {
+        if let Some(a) = t.attributes.iter().find(|a| is_of(a.ty, name)) {
+            return Ok(Some(format!("column {}.{}", shown(&t.name), a.name)));
+        }
+    }
+    if let Some(t) = foreign(txn, name)? {
+        return Ok(Some(t));
+    }
     writes(txn, name)
 }
 
-/// What names type `name` in an expression it keeps: a table (a default,
-/// a check, a generated column, an index), a domain, a policy.
+/// What names type `name` in an expression it keeps.
 fn writes(txn: &dyn KvTxn, name: &str) -> Result<Option<String>> {
-    use crate::alter::names_type;
+    kept_text(txn, Some(name), |s| crate::alter::names_type(s, name))
+}
+
+/// The expression kept whose text `has` finds: a table's (a default, a
+/// check, a generated column, an index), a domain's (but `except`), a
+/// policy's.
+pub(crate) fn kept_text(
+    txn: &dyn KvTxn,
+    except: Option<&str>,
+    has: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
     use crate::schemas::shown;
     for t in crate::catalog::tables(txn)? {
-        if crate::alter::texts(&t).iter().any(|s| names_type(s, name)) {
+        if crate::alter::texts(&t).iter().any(|s| has(s)) {
             return Ok(Some(format!("an expression of table {}", shown(&t.name))));
         }
     }
     for d in all(txn)? {
         let checks = d.domain.checks.iter().map(|c| &c.text);
-        if d.name != name && (checks.chain(&d.domain.default)).any(|s| names_type(s, name)) {
+        if except != Some(&d.name) && (checks.chain(&d.domain.default)).any(|s| has(s)) {
             return Ok(Some(format!("an expression of domain {}", shown(&d.name))));
         }
     }
     for p in crate::policies::all(txn)? {
-        if (p.using.iter().chain(&p.check)).any(|s| names_type(s, name)) {
+        if (p.using.iter().chain(&p.check)).any(|s| has(s)) {
             return Ok(Some(format!(
                 "policy {} of table {}",
                 p.name,
@@ -823,10 +997,13 @@ pub fn drop(txn: &mut dyn KvTxn, name: &str, if_exists: bool, domain: bool) -> R
             crate::schemas::shown(name)
         )));
     }
-    if get(&*txn, name)?.is_none() {
-        return crate::enums::drop(txn, name, if_exists);
+    if get(&*txn, name)?.is_some() {
+        txn.delete(&key(name))?;
+    } else if crate::composites::get(&*txn, name)?.is_some() {
+        crate::composites::delete(txn, name)?;
+    } else {
+        crate::enums::delete(txn, name)?;
     }
-    txn.delete(&key(name))?;
     crate::privileges::forget(txn, crate::privileges::Kind::Type, name)
 }
 

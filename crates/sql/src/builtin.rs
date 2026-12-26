@@ -2064,7 +2064,7 @@ fn examples(ty: DataType) -> Vec<Value> {
             }
             out
         }
-        DataType::Ext(_) | DataType::Enum(_) => Vec::new(),
+        DataType::Ext(_) | DataType::Enum(_) | DataType::Composite(_) => Vec::new(),
     }
 }
 
@@ -2199,6 +2199,12 @@ pub fn type_of(ty: DataType) -> &'static dyn Type {
     static ALL: OnceLock<Vec<BuiltinType>> = OnceLock::new();
     if let DataType::Ext(t) = ty {
         return t.imp();
+    }
+    if let DataType::Composite(_) = ty {
+        return &EnumType {
+            name: "composite",
+            category: "composite",
+        };
     }
     if let DataType::Enum(_) = ty {
         return &EnumType {

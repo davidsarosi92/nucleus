@@ -34,6 +34,7 @@ pub mod claims;
 pub mod collection;
 pub mod column_store;
 mod columns;
+pub mod composites;
 pub mod convert;
 pub mod copy;
 pub mod datetime;

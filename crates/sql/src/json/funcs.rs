@@ -493,6 +493,15 @@ fn build_object(a: &[Value]) -> Result<Value> {
     Ok(json_value(ops::object_of(pairs)?))
 }
 
+/// The object of the pairs (a composite value's).
+pub(crate) fn object_of(pairs: &[(String, Value)]) -> Result<Value> {
+    let pairs = pairs
+        .iter()
+        .map(|(k, v)| Ok((k, ops::from_value(v)?)))
+        .collect::<Result<_>>()?;
+    Ok(json_value(ops::object_of(pairs)?))
+}
+
 fn build_array(a: &[Value]) -> Result<Value> {
     let items: Vec<Vec<u8>> = a.iter().map(ops::from_value).collect::<Result<_>>()?;
     Ok(json_value(ops::array_of(&items)?))
@@ -607,7 +616,7 @@ fn functions(r: &mut Registry) -> Result<()> {
     )?;
     add(
         r,
-        &["to_json", "to_jsonb"],
+        &["to_json", "to_jsonb", "row_to_json", "array_to_json"],
         Func::new("to_json", vec![Arg::Keep], j, |a| {
             Ok(json_value(ops::from_value(&a[0])?))
         })

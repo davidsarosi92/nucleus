@@ -3636,9 +3636,23 @@ fn empty_schema(
             }
         }
     }
-    for name in types {
-        drop_users(txn, reg, &name, sink)?;
-        crate::usertypes::drop(txn, &name, true, false)?;
+    // Each once those made of it are gone.
+    while !types.is_empty() {
+        let (before, mut kept, mut why) = (types.len(), Vec::new(), None);
+        for name in types {
+            drop_users(txn, reg, &name, sink)?;
+            match crate::usertypes::drop(txn, &name, true, false) {
+                Ok(()) => {}
+                Err(e) => {
+                    why = Some(e);
+                    kept.push(name);
+                }
+            }
+        }
+        if let Some(e) = why.filter(|_| kept.len() == before) {
+            return Err(e);
+        }
+        types = kept;
     }
     Ok(())
 }
@@ -5105,7 +5119,9 @@ pub(crate) fn execute_statement(
             Output::Command("DROP SCHEMA".into())
         }
         Statement::RenameSchema { name, to } => {
-            crate::alter::rename_schema(txn, reg, name, to)?;
+            keeping_views(txn, reg, &format!("rename schema {name}"), |txn| {
+                crate::alter::rename_schema(txn, reg, name, to)
+            })?;
             Output::Command("ALTER SCHEMA".into())
         }
         Statement::SchemaOwner { name, owner } => {
@@ -5260,6 +5276,10 @@ pub(crate) fn execute_statement(
         }
         Statement::CreateEnum { name, labels } => {
             crate::enums::create(txn, reg, name, labels)?;
+            Output::Command("CREATE TYPE".into())
+        }
+        Statement::CreateComposite { name, attributes } => {
+            crate::composites::create(txn, reg, name, attributes)?;
             Output::Command("CREATE TYPE".into())
         }
         Statement::CreateDomain(d) => {
@@ -6722,6 +6742,23 @@ fn alter_type(
         crate::ast::TypeAction::RenameValue { from, to } => {
             return crate::enums::rename_value(txn, type_name, from, to);
         }
+        crate::ast::TypeAction::Attributes(changes) => {
+            let what = format!("alter type {}", schemas::shown(type_name));
+            return keeping_views(txn, reg, &what, |txn| {
+                changes
+                    .iter()
+                    .try_for_each(|c| crate::composites::alter(txn, reg, type_name, c))
+            });
+        }
+        crate::ast::TypeAction::Rename(to) => {
+            let what = format!("rename type {}", schemas::shown(type_name));
+            return keeping_views(txn, reg, &what, |txn| {
+                crate::usertypes::rename_type(txn, reg, type_name, to)
+            });
+        }
+        crate::ast::TypeAction::Owner(to) => {
+            return crate::usertypes::set_owner(txn, type_name, to);
+        }
         _ => {}
     }
     let ty = reg
@@ -6892,8 +6929,12 @@ fn alter_type(
                 },
             )?;
         }
-        crate::ast::TypeAction::AddValue { .. } | crate::ast::TypeAction::RenameValue { .. } => {
-            unreachable!("an enum's, handled above")
+        crate::ast::TypeAction::AddValue { .. }
+        | crate::ast::TypeAction::RenameValue { .. }
+        | crate::ast::TypeAction::Attributes(_)
+        | crate::ast::TypeAction::Rename(_)
+        | crate::ast::TypeAction::Owner(_) => {
+            unreachable!("handled above")
         }
         crate::ast::TypeAction::Upgrade => {
             let DataType::Ext(t) = ty else {

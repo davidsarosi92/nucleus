@@ -259,7 +259,7 @@ fn subject(col: &SourceColumn, remote: Option<DataType>) -> String {
     match col.ty {
         // An enum by its label (the remote column an enum of the same
         // labels, or text).
-        DataType::Enum(_) => format!("CAST({name} AS text)"),
+        DataType::Enum(_) | DataType::Composite(_) => format!("CAST({name} AS text)"),
         t if t.in_catalog() => format!("CAST({name} AS text[])"),
         t if remote.is_some_and(|r| same(r, t)) => name,
         // char(n) without its trailing blanks, as it compares here.
@@ -282,8 +282,9 @@ fn sendable(cols: &[SourceColumn], c: &Conjunct) -> bool {
     };
     let values_cross = |vs: &[Value]| vs.iter().all(|v| to_remote(v).is_ok());
     match (col.ty, c) {
+        // (A composite value of `NULL`s alone is `NULL` too.)
+        (DataType::Composite(_) | DataType::Record, _) => false,
         (_, Conjunct::IsNull { .. }) => true,
-        (DataType::Record, _) => false,
         (t, Conjunct::Compare { op, value, .. }) if t.in_catalog() => {
             matches!(
                 op,

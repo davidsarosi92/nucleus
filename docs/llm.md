@@ -54,7 +54,8 @@ Parameters `$1`, `$2` … .  Statements end with `;`.
 one binary type, keys sorted as `jsonb` sorts them, `1.50` read back as
 `1.5`), `vector(n)`, arrays
 `type[]` (one dimension), enums (`CREATE TYPE mood AS ENUM ('sad', 'ok')`; arrays of one
-from 0.5.0: `mood[]`), domains from 0.5.0 (`CREATE DOMAIN email AS text CHECK (VALUE LIKE
+from 0.5.0: `mood[]`), composite types from 0.5.0 (`CREATE TYPE addr AS (street text,
+zip text)`; `ROW('a', 'b')::addr`, `(col).street` in parentheses, `SET col.zip = '1'`), domains from 0.5.0 (`CREATE DOMAIN email AS text CHECK (VALUE LIKE
 '%@%')`).
 An integer literal is `integer` if it fits, `1.5` is `numeric`.  Sessions
 are in UTC.
@@ -449,7 +450,7 @@ before a generation's queries records what each returned
 - `nc_catalog.tables` (name, comment, analyzed_rows, owner, …),
   `nc_catalog.columns` (table_name, name, type, nullable, default_expr,
   comment), `nc_catalog.indexes`, `nc_catalog.foreign_keys`,
-  `nc_catalog.constraints`, `nc_catalog.types`, `nc_catalog.enums`, `nc_catalog.domains`,
+  `nc_catalog.constraints`, `nc_catalog.types`, `nc_catalog.enums`, `nc_catalog.domains`, `nc_catalog.composites`,
   `nc_catalog.roles`, `nc_catalog.grants`, `nc_catalog.statistics`
   (and `.column_groups`, `.dependencies`: columns counted together —
   `CREATE STATISTICS s ON a, b FROM t` adds a group, then `ANALYZE t`).

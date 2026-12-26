@@ -98,6 +98,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
   conditions, held by every write and cast; `nc_catalog.domains`,
   `nc_catalog.columns.domain`, `information_schema.domains`.  A release
   before 0.5.0 refuses a table that has a column of one.
+- Composite types (§M30 A6): `CREATE TYPE … AS (…)`, `(value).field`,
+  `(value).*`, `SET column.field = …`, `ALTER TYPE … ADD | DROP | ALTER |
+  RENAME ATTRIBUTE`, arrays of them, JSON objects of their fields;
+  `nc_catalog.composites`.  A release before 0.5.0 refuses a table that has
+  a column of one.
+- `ALTER TYPE … RENAME TO | SET SCHEMA | OWNER TO`, of enums too, and
+  `ALTER SCHEMA … RENAME` with types in it.
+- Fixed: `SET column[i] = …` in `ON CONFLICT DO UPDATE` and `UPDATE …
+  FROM` was ambiguous (`42702`) where what is read beside the table has a
+  column of the name.
 - `DROP TYPE` takes several names and `CASCADE`.  Fixed: it dropped an
   enum that a default, a check, an index or a policy names, whose table
   could then not be written.

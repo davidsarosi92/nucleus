@@ -80,11 +80,12 @@ impl Diff {
 }
 
 /// The kinds columns and tables are made of.
-const BASE: [&str; 9] = [
+const BASE: [&str; 10] = [
     "schema",
     "model",
     "type",
     "domain",
+    "type comment",
     "domain comment",
     "ordering",
     "operator",
@@ -202,7 +203,20 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
                         base.push(e.sql.replacen(" ADD ORDERING ", " ALTER ORDERING ", 1));
                         true
                     }
-                    "type" => enum_additions(from, to, &d.name, &mut base)?,
+                    "type" => {
+                        let of = |txn| crate::composites::get(txn, &d.name);
+                        match (of(from)?, of(to)?) {
+                            (Some(a), Some(b)) => match crate::composites::changes(&a, &b) {
+                                Some(steps) => {
+                                    base.extend(steps);
+                                    true
+                                }
+                                None => false,
+                            },
+                            (None, None) => enum_additions(from, to, &d.name, &mut base)?,
+                            _ => false,
+                        }
+                    }
                     "domain" => {
                         let of = |txn: &dyn KvTxn| {
                             Ok::<_, crate::error::Error>(
@@ -217,7 +231,7 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
                             None => false,
                         }
                     }
-                    "domain comment" => {
+                    "domain comment" | "type comment" => {
                         base.push(e.sql.clone());
                         true
                     }
@@ -389,6 +403,7 @@ fn drop_sql(d: &Definition) -> Option<String> {
         "type" => Some(format!("DROP TYPE {name}")),
         "domain" => Some(format!("DROP DOMAIN {name}")),
         "domain comment" => Some(format!("COMMENT ON DOMAIN {name} IS NULL")),
+        "type comment" => Some(format!("COMMENT ON TYPE {name} IS NULL")),
         "ordering" => d
             .sql
             .split_once(" ADD ORDERING ")

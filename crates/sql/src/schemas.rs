@@ -261,6 +261,9 @@ pub fn contents(txn: &dyn KvTxn, schema: &str) -> Result<Vec<(&'static str, Stri
     for t in crate::usertypes::all(txn)? {
         add("type", t.name);
     }
+    for t in crate::composites::all(txn)? {
+        add("type", t.name);
+    }
     Ok(out)
 }
 

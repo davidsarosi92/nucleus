@@ -89,6 +89,26 @@ pub fn mentions(sql: &str) -> Result<Vec<Mention>> {
         .collect())
 }
 
+/// `base` with the field at `path` replaced by `value`.
+fn with_field(base: Expr, path: &[String], value: Expr) -> Expr {
+    let value = match path {
+        [_] => value,
+        [first, rest @ ..] => {
+            let inner = Expr::Field {
+                expr: Box::new(base.clone()),
+                field: first.clone(),
+            };
+            with_field(inner, rest, value)
+        }
+        [] => unreachable!("a path has a field"),
+    };
+    Expr::WithField {
+        expr: Box::new(base),
+        field: path[0].clone(),
+        value: Box::new(value),
+    }
+}
+
 /// The name an identifier's text writes (`Orders`, `"Orders"`).
 pub fn identifier(text: &str) -> Result<String> {
     Parser::new(text)?.ident()
@@ -2636,6 +2656,19 @@ impl<'a> Parser<'a> {
         if self.eat_kw("type") {
             let name = self.new_relation()?;
             self.expect_kw("as")?;
+            if self.eat_op("(") {
+                let mut attributes = Vec::new();
+                if !self.eat_op(")") {
+                    loop {
+                        attributes.push(self.attribute()?);
+                        if !self.eat_op(",") {
+                            break;
+                        }
+                    }
+                    self.expect_op(")")?;
+                }
+                return Ok(Statement::CreateComposite { name, attributes });
+            }
             self.expect_kw("enum")?;
             self.expect_op("(")?;
             let mut labels = Vec::new();
@@ -3770,10 +3803,32 @@ impl<'a> Parser<'a> {
     /// ORDERING [IF EXISTS] o [CASCADE | RESTRICT]`.
     fn alter_type(&mut self) -> Result<Statement> {
         let type_name = self.relation_as(Names::Type)?;
+        let of_type = |action| {
+            Ok(Statement::AlterType {
+                type_name: type_name.clone(),
+                action,
+            })
+        };
         if self.eat_kws(&["set", "schema"]) {
-            return Err(Error::feature(
-                "ALTER TYPE … SET SCHEMA is not supported: a type stays in its schema",
-            ));
+            let to = qualified(&self.ident()?, plain(&type_name));
+            return of_type(TypeAction::Rename(to));
+        }
+        if self.eat_kws(&["rename", "to"]) {
+            let to = beside(&type_name, &self.ident()?);
+            return of_type(TypeAction::Rename(to));
+        }
+        if self.eat_kws(&["owner", "to"]) {
+            return of_type(TypeAction::Owner(self.role_or_self()?));
+        }
+        if let Some(change) = self.attribute_change()? {
+            let mut changes = vec![change];
+            while self.eat_op(",") {
+                changes.push(
+                    self.attribute_change()?
+                        .ok_or_else(|| self.error("expected ADD, DROP or ALTER ATTRIBUTE"))?,
+                );
+            }
+            return of_type(TypeAction::Attributes(changes));
         }
         let verb = self.ident()?;
         // An enum's labels.
@@ -4121,6 +4176,53 @@ impl<'a> Parser<'a> {
         Ok(text)
     }
 
+    /// An attribute of a composite type: its name and type.
+    fn attribute(&mut self) -> Result<crate::composites::NewAttribute> {
+        let name = self.ident()?;
+        let (ty, typmod) = self.data_type()?;
+        Ok(crate::composites::NewAttribute { name, ty, typmod })
+    }
+
+    /// `ADD | DROP | ALTER | RENAME ATTRIBUTE …`, if it is one.
+    fn attribute_change(&mut self) -> Result<Option<crate::composites::AttributeChange>> {
+        use crate::composites::{AttributeChange as Change, NewAttribute};
+        let change = if self.eat_kws(&["add", "attribute"]) {
+            Change::Add(self.attribute()?)
+        } else if self.eat_kws(&["drop", "attribute"]) {
+            Change::Drop {
+                if_exists: self.eat_kws(&["if", "exists"]),
+                name: self.ident()?,
+            }
+        } else if self.eat_kws(&["alter", "attribute"]) {
+            let name = self.ident()?;
+            let _ = self.eat_kws(&["set", "data"]);
+            self.expect_kw("type")?;
+            let (ty, typmod) = self.data_type()?;
+            Change::Type(NewAttribute { name, ty, typmod })
+        } else if self.eat_kws(&["rename", "attribute"]) {
+            let from = self.ident()?;
+            self.expect_kw("to")?;
+            let to = self.ident()?;
+            Change::Rename { from, to }
+        } else {
+            return Ok(None);
+        };
+        if !self.eat_kw("cascade") {
+            self.eat_kw("restrict");
+        }
+        Ok(Some(change))
+    }
+
+    /// A role's name, `CURRENT_USER` the session's.
+    fn role_or_self(&mut self) -> Result<String> {
+        Ok(match self.ident()? {
+            r if ["current_user", "current_role", "session_user"].contains(&r.as_str()) => {
+                crate::access::current().user.clone()
+            }
+            r => r,
+        })
+    }
+
     /// After `ALTER DOMAIN`.
     fn alter_domain(&mut self) -> Result<Statement> {
         use crate::usertypes::DomainChange as Change;
@@ -4171,12 +4273,7 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_kw("owner")?;
             self.expect_kw("to")?;
-            Change::Owner(match self.ident()? {
-                r if ["current_user", "current_role", "session_user"].contains(&r.as_str()) => {
-                    crate::access::current().user.clone()
-                }
-                r => r,
-            })
+            Change::Owner(self.role_or_self()?)
         };
         Ok(Statement::AlterDomain { name, change })
     }
@@ -4888,12 +4985,35 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            // `col.a.b = x`: the column with that field replaced, one set
+            // before in the same list kept.
+            let mut path = Vec::new();
+            while index.is_none() && self.eat_op(".") {
+                path.push(self.ident()?);
+            }
             self.expect_op("=")?;
             let value = self.expr()?;
+            if !path.is_empty() {
+                let before = assignments
+                    .iter()
+                    .position(|(c, e)| *c == col && matches!(e, Expr::WithField { .. }));
+                let base = match before {
+                    Some(i) => assignments.remove(i).1,
+                    None => Expr::Column {
+                        table: Some(crate::ast::ASSIGNED.into()),
+                        name: col.clone(),
+                    },
+                };
+                assignments.push((col, with_field(base, &path, value)));
+                if !self.eat_op(",") {
+                    break;
+                }
+                continue;
+            }
             let value = match index {
                 Some(index) => Expr::WithElement {
                     expr: Box::new(Expr::Column {
-                        table: None,
+                        table: Some(crate::ast::ASSIGNED.into()),
                         name: col.clone(),
                     }),
                     index: Box::new(index),
@@ -6090,8 +6210,14 @@ impl<'a> Parser<'a> {
                 items.push(SelectItem::QualifiedWildcard(self.table_of(&schema, t)));
             } else {
                 let expr = self.expr()?;
-                let alias = self.alias()?;
-                items.push(SelectItem::Expr { expr, alias });
+                if self.peek_op(".") {
+                    self.pos += 1;
+                    self.expect_op("*")?;
+                    items.push(SelectItem::Fields(expr));
+                } else {
+                    let alias = self.alias()?;
+                    items.push(SelectItem::Expr { expr, alias });
+                }
             }
             if !self.eat_op(",") {
                 return Ok(items);
@@ -6873,7 +6999,14 @@ impl<'a> Parser<'a> {
             if self.peek_op("::") || self.peek_op("[") || self.peek_kw("collate") {
                 self.link(1)?;
             }
-            if self.eat_op("::") {
+            if self.peek_op(".") && !matches!(self.peek_at(1), Some(Token::Op("*"))) {
+                self.link(1)?;
+                self.pos += 1;
+                e = Expr::Field {
+                    expr: Box::new(e),
+                    field: self.ident()?,
+                };
+            } else if self.eat_op("::") {
                 e = self.cast_to(e)?;
             } else if self.eat_op("[") {
                 let lower = if self.peek_op(":") {

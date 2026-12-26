@@ -32,6 +32,7 @@ use std::ops::Bound;
 use nucleus_kv::{KvTxn, prefix_end};
 
 use crate::ast::FkAction;
+use crate::composites::CompositeRef;
 use crate::encoding::{Reader, Writer};
 use crate::error::{Error, Result};
 use crate::types::{DataType, Value};
@@ -256,6 +257,30 @@ pub struct Column {
     /// P2).  0: not given yet — the table's next is given when it is
     /// stored ([`Table::column_numbers`]).
     pub number: u32,
+}
+
+impl Column {
+    /// A column that is only a name and a type.
+    pub(crate) fn plain(
+        name: &str,
+        ty: DataType,
+        max_len: Option<u32>,
+        numeric: Option<(u32, u32)>,
+    ) -> Column {
+        Column {
+            name: name.to_string(),
+            ty,
+            domain: None,
+            nullable: true,
+            default: None,
+            max_len,
+            numeric,
+            comment: None,
+            generated: None,
+            identity: None,
+            number: 0,
+        }
+    }
 }
 
 /// An identity column's: `GENERATED ALWAYS` or `BY DEFAULT`, and the
@@ -2159,6 +2184,9 @@ const ENUM_TAG: u8 = 0x7E;
 const DOMAIN_TAG: u8 = 0x7C;
 /// The tag of an array of an enum; the enum's name follows.
 const ENUM_ARRAY_TAG: u8 = 0x80 | ENUM_TAG;
+/// A composite type's tag and its array's (since 0.5.0); its name follows.
+const COMPOSITE_TAG: u8 = 0x7B;
+const COMPOSITE_ARRAY_TAG: u8 = 0x80 | COMPOSITE_TAG;
 
 /// A type as a column's is written: its tag, then a registered type's
 /// or an enum's name.  (An array of one, since 0.5.0, is
@@ -2172,6 +2200,9 @@ pub(crate) fn write_type(w: &mut Writer, t: DataType) {
     if let DataType::Enum(e) = t.element().unwrap_or(t) {
         w.str(e.name());
     }
+    if let DataType::Composite(c) = t.element().unwrap_or(t) {
+        w.str(c.name());
+    }
 }
 
 /// A type [`write_type`] wrote.
@@ -2183,6 +2214,8 @@ pub(crate) fn read_type(r: &mut Reader) -> Result<DataType> {
         }
         ENUM_TAG => DataType::Enum(crate::enums::EnumRef::named(&r.str()?)),
         ENUM_ARRAY_TAG => DataType::Array(crate::enums::EnumRef::named(&r.str()?).as_element()),
+        COMPOSITE_TAG => DataType::Composite(CompositeRef::named(&r.str()?)),
+        COMPOSITE_ARRAY_TAG => DataType::Array(CompositeRef::named(&r.str()?).as_element()),
         tag => type_of_tag(tag)?,
     })
 }
@@ -2191,6 +2224,7 @@ fn type_tag(t: DataType) -> u8 {
     match t {
         DataType::Ext(_) => EXT_TAG,
         DataType::Enum(_) => ENUM_TAG,
+        DataType::Composite(_) => COMPOSITE_TAG,
         // A query's value, refused for a column (`CREATE TABLE … AS`);
         // a tag all the same.
         DataType::Record => RECORD_TAG,

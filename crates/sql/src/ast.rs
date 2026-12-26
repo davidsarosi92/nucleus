@@ -909,6 +909,13 @@ pub enum Statement {
         /// Its labels, in order.
         labels: Vec<String>,
     },
+    /// `CREATE TYPE name AS (attributes)`.
+    CreateComposite {
+        /// The type.
+        name: String,
+        /// Its attributes.
+        attributes: Vec<crate::composites::NewAttribute>,
+    },
     /// `CREATE DOMAIN` ([`crate::usertypes`]).
     CreateDomain(Box<crate::usertypes::CreateDomain>),
     /// `ALTER DOMAIN name change`.
@@ -1905,6 +1912,8 @@ pub enum SelectItem {
     Wildcard,
     /// `t.*`.
     QualifiedWildcard(String),
+    /// `(expr).*`: a composite value's fields.
+    Fields(Expr),
     /// `expr [AS alias]`.
     Expr {
         /// The expression.
@@ -2222,6 +2231,10 @@ pub enum RoleOption {
     InRole(Vec<String>),
 }
 
+/// The qualifier of the column that `SET col[i] = x` and `SET col.f = x`
+/// change: the written table's, though another of the name is read too.
+pub(crate) const ASSIGNED: &str = "\u{0}assigned";
+
 /// What `ALTER TYPE` changes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TypeAction {
@@ -2284,6 +2297,13 @@ pub enum TypeAction {
     /// `UPGRADE`: every stored value rewritten in the type's current
     /// encoding version.
     Upgrade,
+    /// A composite type's attributes.
+    Attributes(Vec<crate::composites::AttributeChange>),
+    /// `RENAME TO name`, `SET SCHEMA s` of an enum or a composite type:
+    /// the engine's new name.
+    Rename(String),
+    /// `OWNER TO role`.
+    Owner(String),
     /// An enum's `ADD VALUE [IF NOT EXISTS] label [BEFORE | AFTER label]`.
     AddValue {
         /// The new label.
@@ -2478,6 +2498,23 @@ pub enum Expr {
         /// The position.
         index: Box<Expr>,
         /// The new element.
+        value: Box<Expr>,
+    },
+    /// `(expr).field`: a composite value's field.
+    Field {
+        /// The value.
+        expr: Box<Expr>,
+        /// The attribute.
+        field: String,
+    },
+    /// `expr` with field `field` replaced by `value`: what `UPDATE … SET
+    /// col.field = value` assigns to `col`.
+    WithField {
+        /// The composite value.
+        expr: Box<Expr>,
+        /// The attribute.
+        field: String,
+        /// Its new value.
         value: Box<Expr>,
     },
     /// `left op ANY (array)` / `left op ALL (array)` (a subquery stands for

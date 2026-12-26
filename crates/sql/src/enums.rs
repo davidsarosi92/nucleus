@@ -202,6 +202,11 @@ pub fn get(txn: &dyn KvTxn, name: &str) -> Result<Option<EnumDef>> {
         .transpose()
 }
 
+pub(crate) fn delete(txn: &mut dyn KvTxn, name: &str) -> Result<()> {
+    txn.delete(&key_of(name))?;
+    Ok(())
+}
+
 /// Every enum, by name.
 pub fn all(txn: &dyn KvTxn) -> Result<Vec<EnumDef>> {
     let end = nucleus_kv::prefix_end(&PREFIX).expect("enum prefix");
@@ -215,7 +220,7 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<EnumDef>> {
     Ok(out)
 }
 
-fn put(txn: &mut dyn KvTxn, def: &EnumDef) -> Result<()> {
+pub(crate) fn put(txn: &mut dyn KvTxn, def: &EnumDef) -> Result<()> {
     txn.put(&key_of(&def.name), &def.encode())?;
     Ok(())
 }
@@ -267,12 +272,7 @@ pub fn create(
     name: &str,
     labels: &[String],
 ) -> Result<()> {
-    crate::schemas::holds_new(&*txn, name)?;
-    if reg.type_named(name).is_some() || get(&*txn, name)?.is_some() {
-        return Err(Error::duplicate_object(format!(
-            "type \"{name}\" already exists"
-        )));
-    }
+    crate::usertypes::new_name(&*txn, reg, name)?;
     for (i, l) in labels.iter().enumerate() {
         if labels[..i].contains(l) {
             return Err(duplicate_label(l));
@@ -372,31 +372,6 @@ pub fn rename_owner(txn: &mut dyn KvTxn, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// `DROP TYPE [IF EXISTS] name`: refused while a column has the type.
-pub fn drop(txn: &mut dyn KvTxn, name: &str, if_exists: bool) -> Result<()> {
-    if get(&*txn, name)?.is_none() {
-        return if if_exists {
-            Ok(())
-        } else {
-            Err(Error::undefined_object(format!(
-                "type \"{name}\" does not exist"
-            )))
-        };
-    }
-    let e = EnumRef::named(name);
-    for t in crate::catalog::tables(&*txn)? {
-        let uses = |ty: DataType| ty.element().unwrap_or(ty) == DataType::Enum(e);
-        if let Some(c) = t.columns.iter().find(|c| uses(c.ty)) {
-            return Err(Error::dependent_objects(format!(
-                "cannot drop type {name} because column {}.{} uses it",
-                t.name, c.name
-            )));
-        }
-    }
-    txn.delete(&key_of(name))?;
-    Ok(())
-}
-
 /// `v` converted to `ty`, which may be an enum or an array of one: text
 /// becomes its label's value through the catalog; anything else is
 /// [`Value::cast`].
@@ -413,6 +388,7 @@ pub fn cast(txn: &dyn KvTxn, v: Value, ty: DataType) -> Result<Value> {
                 .map(|v| cast(txn, v, *e))
                 .collect::<Result<_>>()?,
         )),
+        (v, DataType::Composite(c)) => crate::composites::cast(txn, v, c),
         (v, ty) => v.cast(ty),
     }
 }
@@ -422,13 +398,18 @@ pub fn from_text(txn: &dyn KvTxn, e: EnumRef, label: &str) -> Result<Value> {
     def_or_missing(txn, e.name())?.value(label)
 }
 
-/// The enums a scan has looked up, so each row's labels cost no read.
+/// The enums and composite types a scan has looked up, so each row's
+/// labels cost no read.
 #[derive(Default)]
-pub struct Labels(HashMap<&'static str, Option<EnumDef>>);
+pub struct Labels(
+    HashMap<&'static str, Option<EnumDef>>,
+    HashMap<&'static str, Arc<crate::composites::Composite>>,
+);
 
 impl Labels {
     /// Gives `v`, read from a column of type `ty`, its type and label —
-    /// an array, its elements'.
+    /// an array, its elements'; a composite value, its fields', those of
+    /// attributes added since `NULL`.
     pub fn fill(&mut self, txn: &dyn KvTxn, ty: DataType, v: &mut Value) -> Result<()> {
         if let (DataType::Array(e), Value::Array(items)) = (ty, &mut *v) {
             if e.in_catalog() {
@@ -436,6 +417,27 @@ impl Labels {
                     self.fill(txn, *e, x)?;
                 }
             }
+            return Ok(());
+        }
+        if let (DataType::Composite(c), Value::Record(fields)) = (ty, &mut *v) {
+            let t = match self.1.get(c.name()) {
+                Some(t) => Arc::clone(t),
+                None => {
+                    let t = crate::composites::of(txn, c)?;
+                    self.1.insert(c.name(), Arc::clone(&t));
+                    t
+                }
+            };
+            let n = t.attributes.len();
+            if fields.len() >= n && !t.attributes.iter().any(|a| a.ty.in_catalog()) {
+                return Ok(());
+            }
+            let mut all = fields.to_vec();
+            all.resize(n, Value::Null);
+            for (x, a) in all.iter_mut().zip(&t.attributes) {
+                self.fill(txn, a.ty, x)?;
+            }
+            *v = Value::Record(all.into());
             return Ok(());
         }
         let (DataType::Enum(e), Value::Enum(ev)) = (ty, &mut *v) else {

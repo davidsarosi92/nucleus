@@ -457,7 +457,7 @@ fn returning(
                 .iter()
                 .filter(|c| c.of_table(q))
                 .try_for_each(|c| binder.read_column(c))?,
-            SelectItem::Expr { .. } => {}
+            SelectItem::Expr { .. } | SelectItem::Fields(_) => {}
         }
         match item {
             SelectItem::Wildcard => out.extend(
@@ -476,6 +476,16 @@ fn returning(
                     return Err(Error::undefined_table(format!(
                         "missing FROM-clause entry for table \"{q}\""
                     )));
+                }
+            }
+            SelectItem::Fields(e) => {
+                for (x, name, ty) in binder.fields_of(e, |b, e| b.expr(e, scope))? {
+                    let column = OutColumn {
+                        name,
+                        ty,
+                        not_null: false,
+                    };
+                    out.push((x, column));
                 }
             }
             SelectItem::Expr { expr, alias } => {

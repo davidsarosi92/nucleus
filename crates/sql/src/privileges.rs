@@ -1163,6 +1163,12 @@ pub fn authorize_ddl(
                 )?;
             }
         }
+        Statement::CreateComposite { name, attributes } => {
+            for a in attributes {
+                type_usage(&a.ty)?;
+            }
+            create(name)?;
+        }
         Statement::CreateDomain(d) => {
             create(&d.name)?;
             type_usage(&d.ty)?;
@@ -1310,6 +1316,13 @@ pub fn authorize_ddl(
             {
                 create(to)?;
             }
+        }
+        Statement::AlterType {
+            type_name: name,
+            action: crate::ast::TypeAction::Rename(to),
+        } if schemas::schema_of(to) != schemas::schema_of(name) => {
+            c.require_owner(txn, Kind::Type, name)?;
+            create(to)?;
         }
         Statement::AlterType {
             type_name: name, ..

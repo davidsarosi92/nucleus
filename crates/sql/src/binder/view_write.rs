@@ -362,6 +362,9 @@ impl<'a> Binder<'a> {
                             values.push((lower(Expr::Column(i))?, c.not_null));
                         }
                     }
+                    SelectItem::Fields(_) => {
+                        return Err(refuse("Its query takes a composite value apart."));
+                    }
                     SelectItem::Expr { expr, .. } => {
                         if contains_agg(self.registry, expr) || contains_window(expr) {
                             return Err(refuse("Its query has an aggregate or a window function."));

@@ -1645,6 +1645,7 @@ pub fn assign_to(txn: &dyn KvTxn, v: Value, col: &crate::catalog::Column) -> Res
             (Some(fe), Some(te)) => assignable(fe, te),
             _ => {
                 f == to
+                    || (f == DataType::Record && matches!(to, DataType::Composite(_)))
                     || f == DataType::Text
                     || to == DataType::Text
                     || (f.is_number() && to.is_number())
@@ -1680,7 +1681,7 @@ pub fn assign_text(txn: &dyn KvTxn, s: &str, table: &Table, c: usize) -> Result<
 
 /// A value of column `col`'s type made to fit it: its length, `char(n)`'s
 /// padding, `numeric(p, s)`'s scale.
-fn fit_column(col: &crate::catalog::Column, v: Value) -> Result<Value> {
+pub(crate) fn fit_column(col: &crate::catalog::Column, v: Value) -> Result<Value> {
     // A registered type's modifier (`vector(3)`).
     if let (DataType::Ext(t), Some(n)) = (col.ty, col.max_len)
         && !v.is_null()
@@ -1729,6 +1730,12 @@ fn returning_as(
     let mut cols = Vec::new();
     for item in items {
         match item {
+            SelectItem::Fields(e) => {
+                for (x, name, ty) in binder.fields_of(e, |b, e| b.expr(e, &scope))? {
+                    exprs.push(over_row(via, x)?);
+                    cols.push((name, Some(ty)));
+                }
+            }
             SelectItem::QualifiedWildcard(t) if !scope.has_table(t) => {
                 return Err(Error::undefined_table(format!(
                     "missing FROM-clause entry for table \"{t}\""

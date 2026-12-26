@@ -955,7 +955,8 @@ pub fn type_oid(t: DataType) -> i64 {
         DataType::Ext(t) if t.name() == "tsquery" => TSQUERY,
         // Registered types PostgreSQL has no oid for are shown as text.
         // Enums too: PostgreSQL gives each its own oid, nucleus sends labels.
-        DataType::Ext(_) | DataType::Enum(_) => 25,
+        // A composite value is its text.
+        DataType::Ext(_) | DataType::Enum(_) | DataType::Composite(_) => 25,
         DataType::Record => 2249,
         DataType::Array(e) => match e {
             DataType::Bool => 1000,
@@ -982,7 +983,7 @@ pub fn type_oid(t: DataType) -> i64 {
                 (TYPES.iter().find(|t| t.0 == e && t.5 != 0)).map_or(1009, |t| t.5)
             }
             // (An enum's values are shown as text.)
-            DataType::Enum(_) => 1009,
+            DataType::Enum(_) | DataType::Composite(_) => 1009,
             DataType::Array(_) => 0,
         },
     }

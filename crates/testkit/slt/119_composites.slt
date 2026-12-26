@@ -1,0 +1,565 @@
+# Composite types (PLAN.md §M30 A6): each result as PostgreSQL 18 has it, but
+# the records marked.
+
+statement ok
+CREATE TYPE ct_addr AS (street text, zip varchar(5), n int)
+
+statement ok
+CREATE TYPE ct_mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TYPE ct_person AS (name text, addr ct_addr, mood ct_mood, tags text[])
+
+statement ok
+CREATE TYPE ct_empty AS ()
+
+statement error 42710
+CREATE TYPE ct_addr AS (a int)
+
+statement error 42701
+CREATE TYPE ct_x AS (a int, a text)
+
+statement error 42704
+CREATE TYPE ct_x AS (a nope)
+
+statement ok
+CREATE TABLE ct (id int PRIMARY KEY, a ct_addr, p ct_person)
+
+statement ok
+INSERT INTO ct VALUES (1, ROW('Main', '123', 5), NULL)
+
+statement ok
+INSERT INTO ct VALUES (2, ('Side st', NULL, 6), '(Ann,"(Low,99,1)",ok,"{x,y}")')
+
+statement ok
+INSERT INTO ct VALUES (3, '(,,)', ROW('Bob', ROW('High', '1', 2), 'sad', ARRAY['q']))
+
+statement ok
+INSERT INTO ct (id) VALUES (4)
+
+query ITT
+SELECT * FROM ct ORDER BY id
+----
+1 (Main,123,5) NULL
+2 ("Side st",,6) (Ann,"(Low,99,1)",ok,"{x,y}")
+3 (,,) (Bob,"(High,1,2)",sad,{q})
+4 NULL NULL
+
+query ITTI
+SELECT id, (a).street, (a).zip, (a).n + 1 FROM ct ORDER BY id
+----
+1 Main 123 6
+2 Side st NULL 7
+3 NULL NULL NULL
+4 NULL NULL NULL
+
+query ITTTT
+SELECT id, (p).name, ((p).addr).street, (p).addr.n, (p).mood FROM ct ORDER BY id
+----
+1 NULL NULL NULL NULL
+2 Ann Low 1 ok
+3 Bob High 2 sad
+4 NULL NULL NULL NULL
+
+query TTTTI
+SELECT (ct.p).tags[1], (p).addr, (ct.a).zip, ((p).addr).zip, id FROM ct WHERE id > 1 ORDER BY id
+----
+x (Low,99,1) NULL 99 2
+q (High,1,2) NULL 1 3
+NULL NULL NULL NULL 4
+
+query ITTI
+SELECT id, (a).* FROM ct ORDER BY id
+----
+1 Main 123 5
+2 Side st NULL 6
+3 NULL NULL NULL
+4 NULL NULL NULL
+
+query ITTTT
+SELECT id, (p).*  FROM ct WHERE id = 2
+----
+2 Ann (Low,99,1) ok {x,y}
+
+query TTI
+SELECT (ROW('x', 'y', 3)::ct_addr).*
+----
+x y 3
+
+query TT
+SELECT (a).street AS s, (a).street FROM ct WHERE id = 1
+----
+Main Main
+
+# Casts.
+
+query T
+SELECT ROW('a b', 'c', 1)::ct_addr
+----
+("a b",c,1)
+
+query T
+SELECT '("a, ""b""",,7)'::ct_addr
+----
+("a, ""b""",,7)
+
+query T
+SELECT ('(x\,y,"",7)'::ct_addr).street
+----
+x,y
+
+query B
+SELECT ('(,"",7)'::ct_addr).zip IS NULL
+----
+false
+
+query T
+SELECT (ROW(1, 2, '3')::ct_addr)::text
+----
+(1,2,3)
+
+query T
+SELECT NULL::ct_addr
+----
+NULL
+
+query T
+SELECT '()'::ct_empty
+----
+()
+
+statement error 22P02
+SELECT '1,2,3'::ct_addr
+
+statement error 22P02
+SELECT '(1,2'::ct_addr
+
+statement error 22P02
+SELECT '(1,2)'::ct_addr
+
+statement error 22P02
+SELECT '(1,2,3,4)'::ct_addr
+
+statement error 22P02
+SELECT '(1,2,x)'::ct_addr
+
+statement error 42846
+SELECT ROW(1, 2)::ct_addr
+
+statement error 22001
+INSERT INTO ct (id, a) VALUES (9, ROW('a', '123456', 1))
+
+statement error 22P02
+INSERT INTO ct (id, p) VALUES (9, ROW('a', NULL, 'grim', NULL))
+
+statement error 42804
+INSERT INTO ct (id, a) VALUES (9, 5)
+
+statement error 42703
+SELECT (a).nope FROM ct
+
+statement error 42809
+SELECT (id).x FROM ct
+
+# Compared, grouped, ordered, joined.
+
+query I
+SELECT id FROM ct WHERE a = ROW('Main', '123', 5)::ct_addr
+----
+1
+
+# nucleus-only: the literal takes the column's type (PostgreSQL reads none).
+query I
+SELECT id FROM ct WHERE a = '(Main,123,5)'
+----
+1
+
+# nucleus-only: as above.
+query I
+SELECT id FROM ct WHERE a <> '(Main,123,5)' ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM ct ORDER BY a DESC NULLS LAST, id
+----
+3
+2
+1
+4
+
+query I
+SELECT id FROM ct ORDER BY p, id
+----
+2
+3
+1
+4
+
+query TI
+SELECT a, count(*) FROM ct GROUP BY a ORDER BY a
+----
+(Main,123,5) 1
+("Side st",,6) 1
+(,,) 1
+NULL 1
+
+query I
+SELECT count(DISTINCT a) FROM ct
+----
+3
+
+query II
+SELECT x.id, y.id FROM ct x JOIN ct y ON x.a = y.a ORDER BY 1
+----
+1 1
+2 2
+3 3
+
+query I
+SELECT id FROM ct WHERE a IN ('(Main,123,5)', '(q,,)')
+----
+1
+
+# A value is NULL if each field is, and is not if none is.
+
+query IBB
+SELECT id, a IS NULL, a IS NOT NULL FROM ct ORDER BY id
+----
+1 false true
+2 false false
+3 true false
+4 true false
+
+query I
+SELECT id FROM ct WHERE a IS NOT NULL
+----
+1
+
+query I
+SELECT id FROM ct WHERE a IS DISTINCT FROM NULL ORDER BY id
+----
+1
+2
+3
+
+# Changed.
+
+statement ok
+UPDATE ct SET a.n = 50, a.zip = 'z' WHERE id = 1
+
+statement ok
+UPDATE ct SET a.street = 'made' WHERE id = 4
+
+statement ok
+UPDATE ct SET p.addr.n = (p).addr.n + 1, p.mood = 'happy' WHERE id = 2
+
+query ITT
+SELECT * FROM ct ORDER BY id
+----
+1 (Main,z,50) NULL
+2 ("Side st",,6) (Ann,"(Low,99,2)",happy,"{x,y}")
+3 (,,) (Bob,"(High,1,2)",sad,{q})
+4 (made,,) NULL
+
+statement error 22001
+UPDATE ct SET a.zip = '123456'
+
+statement error 42703
+UPDATE ct SET a.nope = 1
+
+statement ok
+UPDATE ct SET a = ROW('all', 'new', (a).n) WHERE id = 1
+
+statement ok
+INSERT INTO ct (id, a) VALUES (1, '(u,p,1)') ON CONFLICT (id) DO UPDATE SET a.street = (EXCLUDED.a).street
+
+query T
+SELECT a FROM ct WHERE id = 1
+----
+(u,new,50)
+
+query TT
+UPDATE ct SET a.n = 0 WHERE id = 1 RETURNING (a).street, a
+----
+u (u,new,0)
+
+# The field is the written table's, whatever is read beside it.
+
+statement ok
+CREATE TABLE ct_o (id int, a ct_addr, l int[])
+
+statement ok
+INSERT INTO ct_o VALUES (3, '(o,p,8)', '{1,2}')
+
+statement ok
+UPDATE ct SET a.n = (o.a).n FROM ct_o o WHERE o.id = ct.id
+
+statement ok
+MERGE INTO ct USING ct_o o ON o.id = ct.id WHEN MATCHED THEN UPDATE SET a.street = (o.a).street
+
+query T
+SELECT a FROM ct WHERE id = 3
+----
+(o,,8)
+
+statement ok
+UPDATE ct SET a = NULL WHERE id = 3
+
+statement ok
+UPDATE ct_o SET l[2] = x.id FROM ct_o x
+
+query T
+SELECT l FROM ct_o
+----
+{1,3}
+
+# Functions, arrays, subqueries.
+
+query T
+SELECT array_agg(a ORDER BY id) FROM ct
+----
+{"(u,new,0)","(\"Side st\",,6)",NULL,"(made,,)"}
+
+query T
+SELECT ARRAY[ROW('a', 'b', 1)::ct_addr, NULL]
+----
+{"(a,b,1)",NULL}
+
+query TT
+SELECT u.street, u.n FROM (SELECT (x).* FROM (SELECT unnest(ARRAY[ROW('a', 'b', 1)::ct_addr, '(c,d,2)']) AS x) AS i) AS u ORDER BY 2
+----
+a 1
+c 2
+
+query T
+SELECT ((ARRAY[ROW('a', 'b', 1)::ct_addr])[1]).street
+----
+a
+
+query T
+SELECT ((SELECT a FROM ct WHERE id = 2)).street
+----
+Side st
+
+query T
+SELECT CASE WHEN id = 1 THEN a END FROM ct ORDER BY id LIMIT 2
+----
+(u,new,0)
+NULL
+
+query T
+SELECT coalesce(a, ROW('none', '', 0)::ct_addr) FROM ct WHERE id = 1
+----
+(u,new,0)
+
+query T
+SELECT to_jsonb(p) FROM ct WHERE id = 2
+----
+{"addr": {"n": 2, "zip": "99", "street": "Low"}, "mood": "happy", "name": "Ann", "tags": ["x", "y"]}
+
+query T
+SELECT jsonb_agg(a ORDER BY id) FROM ct WHERE id < 3
+----
+[{"n": 0, "zip": "new", "street": "u"}, {"n": 6, "zip": null, "street": "Side st"}]
+
+query T
+SELECT jsonb_build_object('a', a, 'l', ARRAY[a]) FROM ct WHERE id = 1
+----
+{"a": {"n": 0, "zip": "new", "street": "u"}, "l": [{"n": 0, "zip": "new", "street": "u"}]}
+
+query T
+SELECT a || '!' FROM ct WHERE id = 1
+----
+(u,new,0)!
+
+# An array of them as a column, an index, a key.
+
+statement ok
+CREATE TABLE ct_a (id int, l ct_addr[], k ct_addr PRIMARY KEY)
+
+statement ok
+INSERT INTO ct_a VALUES (1, ARRAY[ROW('a', 'b', 1)::ct_addr], '(k,,1)'), (2, '{"(x,y,2)",NULL}', '(j,,1)')
+
+query ITTT
+SELECT id, l, (l[1]).street, k FROM ct_a ORDER BY k
+----
+2 {"(x,y,2)",NULL} x (j,,1)
+1 {"(a,b,1)"} a (k,,1)
+
+statement error 23505
+INSERT INTO ct_a VALUES (3, NULL, ROW('k', NULL, 1))
+
+statement ok
+CREATE INDEX ct_an ON ct_a (((k).street))
+
+query I
+SELECT id FROM ct_a WHERE (k).street = 'k'
+----
+1
+
+# nucleus-only: as above.
+query I
+SELECT id FROM ct_a WHERE k = '(j,,1)'
+----
+2
+
+# Defaults, checks, generated columns.
+
+statement ok
+CREATE TABLE ct_d (id int PRIMARY KEY, a ct_addr DEFAULT ROW('d', 'e', 1), g text GENERATED ALWAYS AS ((a).street) STORED, CHECK ((a).n > 0))
+
+statement ok
+INSERT INTO ct_d (id) VALUES (1)
+
+statement error 23514
+INSERT INTO ct_d VALUES (2, '(q,,0)')
+
+query TT
+SELECT a, g FROM ct_d
+----
+(d,e,1) d
+
+# Altered.
+
+# nucleus-only: ct_d's check and generated column name fields.
+statement error 2BP01
+ALTER TYPE ct_addr RENAME ATTRIBUTE n TO num
+
+statement ok
+DROP TABLE ct_d
+
+statement ok
+ALTER TYPE ct_addr RENAME ATTRIBUTE n TO num
+
+query I
+SELECT (a).num FROM ct WHERE id = 2
+----
+6
+
+statement error 42703
+SELECT (a).n FROM ct WHERE id = 2
+
+statement error 42701
+ALTER TYPE ct_addr ADD ATTRIBUTE zip int
+
+statement error 42703
+ALTER TYPE ct_addr DROP ATTRIBUTE nope
+
+statement ok
+ALTER TYPE ct_addr DROP ATTRIBUTE IF EXISTS nope
+
+statement ok
+CREATE TYPE ct_g AS (a int, b text)
+
+statement ok
+CREATE TABLE ct_t (id int PRIMARY KEY, g ct_g, gs ct_g[])
+
+statement ok
+INSERT INTO ct_t VALUES (1, '(1,x)', '{"(2,y)"}'), (2, NULL, NULL)
+
+statement ok
+ALTER TYPE ct_g ADD ATTRIBUTE c ct_mood
+
+query ITTT
+SELECT id, g, (g).c, gs FROM ct_t ORDER BY id
+----
+1 (1,x,) NULL {"(2,y,)"}
+2 NULL NULL NULL
+
+statement ok
+INSERT INTO ct_t VALUES (3, '(3,z,ok)', NULL), (4, '(1,x,)', NULL)
+
+query TI
+SELECT g, count(*) FROM ct_t GROUP BY g ORDER BY g
+----
+(1,x,) 2
+(3,z,ok) 1
+NULL 1
+
+statement error 0A000
+ALTER TYPE ct_g ALTER ATTRIBUTE a TYPE text
+
+statement error 42P16
+ALTER TYPE ct_g ADD ATTRIBUTE self ct_g
+
+statement ok
+CREATE TYPE ct_free AS (a int, b text)
+
+statement ok
+ALTER TYPE ct_free ALTER ATTRIBUTE a TYPE numeric(4, 1), ADD ATTRIBUTE c int, DROP ATTRIBUTE b
+
+query T
+SELECT ROW(1, 2)::ct_free
+----
+(1.0,2)
+
+# Renamed, held by what uses it.
+
+statement ok
+ALTER TYPE ct_mood RENAME TO ct_feel
+
+statement ok
+ALTER TYPE ct_g RENAME TO ct_h
+
+query TT
+SELECT g, (g).c FROM ct_t ORDER BY id LIMIT 1
+----
+(1,x,) NULL
+
+query T
+SELECT 'ok'::ct_feel
+----
+ok
+
+statement error 42704
+SELECT 'ok'::ct_mood
+
+statement error 2BP01
+DROP TYPE ct_h
+
+statement error 2BP01
+DROP TYPE ct_feel
+
+statement error 2BP01
+DROP TYPE ct_addr
+
+statement ok
+CREATE SCHEMA ct_s
+
+statement ok
+ALTER TYPE ct_h SET SCHEMA ct_s
+
+query T
+SELECT (g).b FROM ct_t WHERE id = 3
+----
+z
+
+query T
+SELECT ROW(1, 'x', 'sad')::ct_s.ct_h
+----
+(1,x,sad)
+
+statement ok
+CREATE DOMAIN ct_dom AS ct_free CHECK ((VALUE).a > 0)
+
+statement error 23514
+SELECT ROW(0, 1)::ct_dom
+
+statement ok
+CREATE TABLE ct_u (v ct_dom)
+
+statement ok
+INSERT INTO ct_u VALUES ('(3,4)')
+
+statement error 23514
+INSERT INTO ct_u VALUES (ROW(-3, 4))
+
+query TT
+SELECT v, (v).c FROM ct_u
+----
+(3.0,4) 4
+
+statement ok
+COMMENT ON TYPE ct_free IS 'loose'

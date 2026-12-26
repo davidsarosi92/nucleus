@@ -124,8 +124,10 @@ pub(crate) fn type_tag(t: DataType, version: u16) -> u8 {
         DataType::Interval => tag::INTERVAL,
         DataType::Array(_) => tag::ARRAY,
         // Registered types (to version-1 clients) and enums (before
-        // version 3) travel as text; records always.
-        DataType::Ext(_) | DataType::Enum(_) | DataType::Record => tag::TEXT,
+        // version 3) travel as text; records and composite values always.
+        DataType::Ext(_) | DataType::Enum(_) | DataType::Composite(_) | DataType::Record => {
+            tag::TEXT
+        }
     }
 }
 
@@ -2228,11 +2230,11 @@ fn run<R: Read, W: Write>(
             Err(e) => return Ok(Ran::Failed(e)),
         };
         for (v, t) in converted.iter_mut().zip(types) {
-            // (An enum's label is converted by the statement, through
-            // the catalog.)
+            // (An enum's label and a composite value are converted by the
+            // statement, through the catalog.)
             if let Some(t) = t
                 && !v.is_null()
-                && !matches!(t, DataType::Enum(_))
+                && !t.in_catalog()
                 && v.data_type() != Some(t)
             {
                 // A timestamp made a timestamptz: in the session's zone.

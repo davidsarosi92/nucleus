@@ -14,7 +14,7 @@
 
 pub mod document;
 pub mod form;
-mod funcs;
+pub(crate) mod funcs;
 pub mod key;
 pub mod ops;
 pub mod parse;

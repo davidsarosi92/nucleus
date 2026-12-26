@@ -731,6 +731,17 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
         &[("type", T), ("label", T), ("position", I), ("sort_key", T)],
     ),
     (
+        "composites",
+        &[
+            ("name", T),
+            ("attributes", TA),
+            ("types", TA),
+            ("definition", T),
+            ("owner", T),
+            ("comment", T),
+        ],
+    ),
+    (
         "domains",
         &[
             ("name", T),
@@ -800,6 +811,7 @@ const IN_SCHEMAS: &[(&str, &[&str])] = &[
     ("column_groups", &["table_name"]),
     ("dependencies", &["table_name"]),
     ("enums", &["type"]),
+    ("composites", &["name"]),
     ("domains", &["name"]),
     ("property_graphs", &["name"]),
     ("grants", &["object"]),
@@ -2138,6 +2150,21 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         text(hex(key)),
                     ]);
                 }
+            }
+        }
+        "composites" => {
+            for t in crate::composites::all(txn)? {
+                let list = |f: &dyn Fn(&crate::composites::Attribute) -> String| {
+                    Value::Array(t.attributes.iter().map(|a| text(f(a))).collect())
+                };
+                out.push(vec![
+                    text(t.name.clone()),
+                    list(&|a| a.name.clone()),
+                    list(&|a| a.type_text()),
+                    text(crate::composites::definition(&t)),
+                    text(t.owner.clone()),
+                    t.comment.clone().map_or(Value::Null, text),
+                ]);
             }
         }
         "domains" => {

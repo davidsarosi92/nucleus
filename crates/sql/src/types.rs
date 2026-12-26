@@ -57,6 +57,8 @@ pub enum DataType {
     Ext(TypeRef),
     /// An enum of the database's ([`crate::enums`]).
     Enum(crate::enums::EnumRef),
+    /// A composite type of the database's ([`crate::composites`]).
+    Composite(crate::composites::CompositeRef),
     /// `record`: a row value of its own (`(a, b)`, `ROW(…)`), its fields'
     /// types its own — a query's value, never a column's.
     Record,
@@ -86,16 +88,17 @@ impl DataType {
             DataType::Record => &DataType::Record,
             DataType::Ext(t) => t.as_element(),
             DataType::Enum(e) => e.as_element(),
+            DataType::Composite(c) => c.as_element(),
             DataType::Array(_) => return None,
         }))
     }
 
-    /// Whether its values' text is the catalog's (an enum's labels, also
-    /// an array's): read from a row they want [`crate::enums::Labels`],
+    /// Whether its values' text is the catalog's (an enum's labels, a
+    /// composite type's fields, also an array's): read from a row they want [`crate::enums::Labels`],
     /// converted from text [`crate::enums::cast`].
     pub fn in_catalog(self) -> bool {
         match self {
-            DataType::Enum(_) => true,
+            DataType::Enum(_) | DataType::Composite(_) => true,
             DataType::Array(e) => e.in_catalog(),
             _ => false,
         }
@@ -150,10 +153,12 @@ impl DataType {
                 DataType::Record => "record[]",
                 DataType::Ext(t) => t.array_name(),
                 DataType::Enum(e) => e.array_name(),
+                DataType::Composite(c) => c.array_name(),
                 DataType::Array(_) => "array",
             },
             DataType::Ext(t) => t.name(),
             DataType::Enum(e) => e.name(),
+            DataType::Composite(c) => c.name(),
             DataType::Record => "record",
         }
     }
@@ -541,6 +546,7 @@ impl Value {
             (Value::Null, _) => Value::Null,
             (Value::Enum(e), DataType::Enum(t)) if e.ty == Some(t) => Value::Enum(e),
             (Value::Enum(e), DataType::Text) => Value::Text(e.label.to_string()),
+            (v @ Value::Record(_), DataType::Text) => Value::Text(v.render()),
             // Text to an enum needs the catalog: crate::enums::cast.
             (Value::Text(s), DataType::Enum(t)) => {
                 return Err(Error::internal(format!(

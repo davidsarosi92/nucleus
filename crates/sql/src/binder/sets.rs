@@ -226,6 +226,8 @@ fn children(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
             v
         }
         A::WithElement { expr, index, value } => vec![expr, index, value],
+        A::Field { expr, .. } => vec![expr],
+        A::WithField { expr, value, .. } => vec![expr, value],
         // Refused before, or without any below.
         A::Case { .. }
         | A::Window { .. }

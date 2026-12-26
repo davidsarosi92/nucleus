@@ -390,6 +390,20 @@ pub(crate) fn names_type(sql: &str, name: &str) -> bool {
     })
 }
 
+/// Whether `sql` may ask a composite value for its field `name`: `(x).f`,
+/// `(x)[1].f`, `(x).a.f`.
+pub(crate) fn names_field(sql: &str, name: &str) -> bool {
+    let Ok(toks) = tokenize_spans(sql) else {
+        return true;
+    };
+    let dot = |i: usize| matches!(toks[i].0, Token::Op("."));
+    (2..toks.len()).any(|i| {
+        name_of(&toks[i].0) == Some(name)
+            && dot(i - 1)
+            && (matches!(toks[i - 2].0, Token::Op(")" | "]")) || (i >= 3 && dot(i - 3)))
+    })
+}
+
 /// The SQL texts a table keeps, defaults too.
 pub(crate) fn texts(t: &Table) -> Vec<String> {
     let mut t = t.clone();
@@ -627,16 +641,21 @@ pub(crate) fn rename_schema(
     from: &str,
     to: &str,
 ) -> Result<()> {
-    for (kind, name) in schemas::contents(&*txn, from)? {
-        // (Columns hold a type's name; a graph its tables'.)
-        if matches!(kind, "type" | "foreign table" | "property graph") {
+    let there = schemas::contents(&*txn, from)?;
+    for (kind, name) in &there {
+        // (A graph holds its tables' names.)
+        if matches!(*kind, "foreign table" | "property graph") {
             return Err(Error::feature(format!(
                 "cannot rename schema \"{from}\": it has {kind} {}, which cannot be renamed yet",
-                schemas::shown(&name)
+                schemas::shown(name)
             )));
         }
     }
     schemas::rename_record(txn, reg, from, to)?;
+    for (_, name) in there.iter().filter(|(kind, _)| *kind == "type") {
+        let new = schemas::qualified(to, schemas::plain(name));
+        crate::usertypes::rename_any(txn, reg, name, &new)?;
+    }
     for t in catalog::tables(&*txn)? {
         // (A queue's dead letters went with it.)
         if schemas::schema_of(&t.name) == from && catalog::get_table(&*txn, &t.name)?.is_some() {

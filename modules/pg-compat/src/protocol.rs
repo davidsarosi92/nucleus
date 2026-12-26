@@ -174,6 +174,7 @@ fn type_size(t: DataType) -> i16 {
         | DataType::Array(_)
         | DataType::Ext(_)
         | DataType::Enum(_)
+        | DataType::Composite(_)
         | DataType::Record => -1,
     }
 }
@@ -1069,6 +1070,8 @@ fn binary_value(v: &Value, ty: DataType) -> Vec<u8> {
             }
             b
         }
+        // (Told as text, which its form is then too.)
+        (v @ Value::Record(_), DataType::Composite(_)) => v.render().into_bytes(),
         (Value::Record(fields), _) => {
             // `record_send`: the field count, then each field's type oid,
             // its length (-1: NULL) and its binary form.
