@@ -1816,6 +1816,30 @@ impl<'a> Parser<'a> {
             }
             return Ok(Statement::SetCharacteristics(mode));
         }
+        if self.eat_kw("constraints") {
+            let names = if self.eat_kw("all") {
+                None
+            } else {
+                let mut names = Vec::new();
+                loop {
+                    let first = self.ident()?;
+                    names.push(if self.eat_op(".") {
+                        (Some(first), self.ident()?)
+                    } else {
+                        (None, first)
+                    });
+                    if !self.eat_op(",") {
+                        break;
+                    }
+                }
+                Some(names)
+            };
+            let deferred = self.eat_kw("deferred");
+            if !deferred && !self.eat_kw("immediate") {
+                return Err(self.error("expected DEFERRED or IMMEDIATE"));
+            }
+            return Ok(Statement::SetConstraints { names, deferred });
+        }
         let local = !self.eat_kw("session") && self.eat_kw("local");
         if self.eat_kw("role") {
             let _ = self.eat_op("=") || self.eat_kw("to");
@@ -2790,30 +2814,88 @@ impl<'a> Parser<'a> {
             None
         };
         if self.eat_kws(&["primary", "key"]) {
-            Ok(TableConstraint::PrimaryKey(name, self.ident_list()?))
+            let columns = self.ident_list()?;
+            self.key_timing()?;
+            Ok(TableConstraint::PrimaryKey(name, columns))
         } else if self.eat_kw("unique") {
-            Ok(TableConstraint::Unique(name, self.ident_list()?))
+            let columns = self.ident_list()?;
+            self.key_timing()?;
+            Ok(TableConstraint::Unique(name, columns))
         } else if self.eat_kw("check") {
             self.expect_op("(")?;
             let (_, text) = self.text_of(|p| p.expr())?;
             self.expect_op(")")?;
-            Ok(TableConstraint::Check(name, text))
+            if self.constraint_timing()?.is_some_and(|t| t.0) {
+                return Err(Error::feature(
+                    "CHECK constraints cannot be marked DEFERRABLE",
+                ));
+            }
+            let not_valid = self.eat_kws(&["not", "valid"]);
+            Ok(TableConstraint::Check(name, text, not_valid))
         } else if self.eat_kws(&["foreign", "key"]) {
             let columns = self.ident_list()?;
             self.expect_kw("references")?;
             Ok(TableConstraint::ForeignKey {
                 name,
                 columns,
-                references: self.references()?,
+                references: self.references(true)?,
             })
         } else {
             Err(self.error("expected PRIMARY KEY, UNIQUE, CHECK or FOREIGN KEY"))
         }
     }
 
+    /// `[NOT] DEFERRABLE` and `INITIALLY { IMMEDIATE | DEFERRED }`, in
+    /// either order: whether deferrable, and deferred at first; `None`
+    /// where neither is said.  `INITIALLY DEFERRED` alone is deferrable.
+    fn constraint_timing(&mut self) -> Result<Option<(bool, bool)>> {
+        let (mut deferrable, mut deferred) = (None, None);
+        loop {
+            let slot = if self.eat_kws(&["not", "deferrable"]) {
+                (&mut deferrable, false, "DEFERRABLE/NOT DEFERRABLE")
+            } else if self.eat_kw("deferrable") {
+                (&mut deferrable, true, "DEFERRABLE/NOT DEFERRABLE")
+            } else if self.eat_kws(&["initially", "immediate"]) {
+                (&mut deferred, false, "INITIALLY IMMEDIATE/DEFERRED")
+            } else if self.eat_kws(&["initially", "deferred"]) {
+                (&mut deferred, true, "INITIALLY IMMEDIATE/DEFERRED")
+            } else {
+                break;
+            };
+            if slot.0.replace(slot.1).is_some() {
+                return Err(Error::syntax(format!(
+                    "multiple {} clauses not allowed",
+                    slot.2
+                )));
+            }
+        }
+        if deferrable.is_none() && deferred.is_none() {
+            return Ok(None);
+        }
+        let deferred = deferred.unwrap_or(false);
+        if deferred && deferrable == Some(false) {
+            return Err(Error::syntax(
+                "constraint declared INITIALLY DEFERRED must be DEFERRABLE",
+            ));
+        }
+        Ok(Some((deferrable.unwrap_or(deferred), deferred)))
+    }
+
+    /// The same after a `PRIMARY KEY` or `UNIQUE`: only what they are
+    /// (checked with each row) may be said.
+    fn key_timing(&mut self) -> Result<()> {
+        match self.constraint_timing()? {
+            Some((true, _)) => Err(Error::feature(
+                "DEFERRABLE is for foreign keys: a UNIQUE or PRIMARY KEY constraint is checked with each row",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// After `REFERENCES`: `table [(columns)] [MATCH SIMPLE] [ON DELETE a]
-    /// [ON UPDATE a] [NOT DEFERRABLE] [INITIALLY IMMEDIATE]`.
-    fn references(&mut self) -> Result<References> {
+    /// [ON UPDATE a] [[NOT] DEFERRABLE] [INITIALLY IMMEDIATE | DEFERRED]`,
+    /// and, a table's (`of_table`), `[NOT VALID]`.
+    fn references(&mut self, of_table: bool) -> Result<References> {
         let table = self.relation_as(Names::Referenced)?;
         let columns = if self.peek_op("(") {
             self.ident_list()?
@@ -2825,18 +2907,21 @@ impl<'a> Parser<'a> {
             columns,
             on_delete: FkAction::NoAction,
             on_update: FkAction::NoAction,
+            deferrable: false,
+            deferred: false,
+            not_valid: false,
         };
+        let mut timed = false;
         loop {
-            if self.eat_kws(&["match", "simple"])
-                || self.eat_kws(&["not", "deferrable"])
-                || self.eat_kws(&["initially", "immediate"])
-            {
+            if self.eat_kws(&["match", "simple"]) {
+            } else if !timed && let Some((deferrable, deferred)) = self.constraint_timing()? {
+                (r.deferrable, r.deferred, timed) = (deferrable, deferred, true);
+            } else if of_table && !r.not_valid && self.eat_kws(&["not", "valid"]) {
+                r.not_valid = true;
             } else if self.peek_kw("match") {
                 return Err(Error::feature(
                     "only MATCH SIMPLE foreign keys are supported",
                 ));
-            } else if self.peek_kw("deferrable") || self.peek_kws(&["initially", "deferred"]) {
-                return Err(Error::feature("deferrable constraints are not supported"));
             } else if self.eat_kws(&["on", "delete"]) {
                 r.on_delete = self.fk_action()?;
             } else if self.eat_kws(&["on", "update"]) {
@@ -3046,9 +3131,11 @@ impl<'a> Parser<'a> {
                 c.primary_key = true;
                 c.primary_key_name = constraint_name.take();
                 c.not_null = true;
+                self.key_timing()?;
             } else if self.eat_kw("unique") {
                 c.unique = true;
                 c.unique_name = constraint_name.take();
+                self.key_timing()?;
             } else if self.eat_kw("default") {
                 let (_, text) = self.text_of(|p| p.expr_prec(PREC_ADD))?;
                 if c.default.is_some() || c.auto.is_some() {
@@ -3066,7 +3153,7 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("constraint") {
                 constraint_name = Some(self.ident()?);
             } else if self.eat_kw("references") {
-                c.references = Some((constraint_name.take(), self.references()?));
+                c.references = Some((constraint_name.take(), self.references(false)?));
             } else if self.peek_kws(&["generated", "always", "as", "identity"])
                 || self.peek_kws(&["generated", "by", "default", "as", "identity"])
             {
@@ -4129,6 +4216,23 @@ impl<'a> Parser<'a> {
                 table,
                 kinds,
                 columns,
+            });
+        }
+        if self.eat_kws(&["validate", "constraint"]) {
+            let change = TableChange::ValidateConstraint(self.ident()?);
+            return Ok(Statement::AlterTable { table, change });
+        }
+        if self.eat_kws(&["alter", "constraint"]) {
+            let name = self.ident()?;
+            let timing = self.constraint_timing()?;
+            if self.peek_kws(&["not", "valid"]) {
+                return Err(Error::feature(
+                    "constraints cannot be altered to be NOT VALID",
+                ));
+            }
+            return Ok(Statement::AlterTable {
+                table,
+                change: TableChange::AlterConstraint { name, timing },
             });
         }
         if self.eat_kws(&["drop", "constraint"]) {
@@ -8403,7 +8507,7 @@ mod tests {
         assert_eq!(columns[1].checks, [(None, "length(b) > 0".to_string())]);
         assert_eq!(
             constraints,
-            vec![TableConstraint::Check(None, "a < 100".into())]
+            vec![TableConstraint::Check(None, "a < 100".into(), false)]
         );
     }
 
@@ -8414,7 +8518,7 @@ mod tests {
         assert!(e.message.contains("position"), "{}", e.message);
         assert!(parse_one("SELECT 1 2 3").is_err());
         assert_eq!(
-            parse_one("CREATE TABLE t (a INT REFERENCES u DEFERRABLE)")
+            parse_one("CREATE TABLE t (a INT UNIQUE DEFERRABLE)")
                 .unwrap_err()
                 .code,
             "0A000"

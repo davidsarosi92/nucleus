@@ -1,0 +1,81 @@
+# Deferrable and unvalidated constraints as the PostgreSQL catalogs tell
+# them (PLAN.md §M30 A4; scripts/slt-pg.py check).
+
+statement ok
+CREATE TABLE p (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE c (id int PRIMARY KEY, a int CONSTRAINT c_a REFERENCES p, b int CONSTRAINT c_b REFERENCES p DEFERRABLE, d int CONSTRAINT c_d REFERENCES p ON UPDATE CASCADE ON DELETE SET NULL INITIALLY DEFERRED, n int)
+
+statement ok
+INSERT INTO c VALUES (1, NULL, NULL, NULL, 1)
+
+statement ok
+ALTER TABLE c ADD CONSTRAINT c_n FOREIGN KEY (n) REFERENCES p NOT VALID
+
+statement ok
+ALTER TABLE c ADD CONSTRAINT c_k CHECK (n > 5) NOT VALID
+
+query TBBB rowsort
+SELECT conname, convalidated, condeferrable, condeferred FROM pg_constraint WHERE conname LIKE 'c\__'
+----
+c_a true false false
+c_b true true false
+c_d true true true
+c_k false false false
+c_n false false false
+
+query TT rowsort
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'c\__' AND contype = 'f'
+----
+c_a FOREIGN KEY (a) REFERENCES p(id)
+c_b FOREIGN KEY (b) REFERENCES p(id) DEFERRABLE
+c_d FOREIGN KEY (d) REFERENCES p(id) ON UPDATE CASCADE ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED
+c_n FOREIGN KEY (n) REFERENCES p(id) NOT VALID
+
+query TTT rowsort
+SELECT constraint_name, is_deferrable, initially_deferred FROM information_schema.table_constraints WHERE constraint_name IN ('c_a', 'c_b', 'c_d')
+----
+c_a NO NO
+c_b YES NO
+c_d YES YES
+
+# When a key is checked, altered.
+statement ok
+ALTER TABLE c ALTER CONSTRAINT c_a INITIALLY DEFERRED
+
+statement ok
+ALTER TABLE c ALTER CONSTRAINT c_b
+
+statement ok
+ALTER TABLE c ALTER CONSTRAINT c_d DEFERRABLE
+
+query TBB rowsort
+SELECT conname, condeferrable, condeferred FROM pg_constraint WHERE conname IN ('c_a', 'c_b', 'c_d')
+----
+c_a true true
+c_b true false
+c_d true false
+
+statement ok
+ALTER TABLE c ALTER CONSTRAINT c_d INITIALLY IMMEDIATE
+
+query TBB
+SELECT conname, condeferrable, condeferred FROM pg_constraint WHERE conname = 'c_d'
+----
+c_d false false
+
+statement ok
+INSERT INTO p VALUES (6)
+
+statement ok
+UPDATE c SET n = 6
+
+statement ok
+ALTER TABLE c VALIDATE CONSTRAINT c_k
+
+query TB rowsort
+SELECT conname, convalidated FROM pg_constraint WHERE conname IN ('c_k', 'c_n')
+----
+c_k true
+c_n false

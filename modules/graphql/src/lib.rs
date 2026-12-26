@@ -474,7 +474,7 @@ fn read_schema_now(
     }
     for r in rows(
         session,
-        "SELECT table_name, columns, referenced_table, referenced_columns \
+        "SELECT table_name, columns, referenced_table, referenced_columns, is_validated \
          FROM nc_catalog.foreign_keys \
          WHERE schema_name = 'public' AND referenced_schema = 'public' ORDER BY table_id, name",
     )? {
@@ -486,6 +486,7 @@ fn read_schema_now(
                 columns: texts(&r[1]),
                 table: to,
                 referenced: texts(&r[3]),
+                unvalidated: matches!(r[4], Value::Bool(false)),
             });
         }
     }

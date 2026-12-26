@@ -25,6 +25,7 @@ checked against.
 ## SQL planner and optimizer
 
 - **PostgreSQL's schemas and `search_path`** (SQL-92's schemas) — what the statements mean, the default path, `USAGE` and `CREATE`; written from its documentation, checked against its answers. §M30 A3.
+- **PostgreSQL's `NOT VALID` / `VALIDATE CONSTRAINT` and SQL-92's deferrable constraints** — what the statements mean; written from its documentation, checked against its answers (here only the keys found broken wait, not an event for each row). §M30 A4.
 - **PostgreSQL `CREATE STATISTICS`** — column-group distinct counts and functional dependencies in estimates. §M14.20 V12.
 - **Yan & Larson, eager aggregation** — grouping by the join key below the join. §M14.20 V13.
 - **Neumann & Kemper, "Unnesting Arbitrary Queries" (BTW 2015); Galindo-Legaria & Joshi, SQL Server's Apply removal (SIGMOD 2001)** — a scalar aggregate subquery rewritten as a grouped join. §M14.33 (`unnest`).

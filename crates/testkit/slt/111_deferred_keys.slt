@@ -1,0 +1,664 @@
+# Deferrable and unvalidated constraints (PLAN.md §M30 A4): DEFERRABLE,
+# INITIALLY DEFERRED, SET CONSTRAINTS, NOT VALID, VALIDATE CONSTRAINT,
+# ALTER CONSTRAINT — as PostgreSQL 18 answers them (scripts/slt-pg.py
+# check --session).
+
+statement ok
+CREATE TABLE p (id int PRIMARY KEY, note text)
+
+statement ok
+CREATE TABLE c (id int PRIMARY KEY, p int CONSTRAINT c_fk REFERENCES p DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+CREATE TABLE d (id int PRIMARY KEY, p int, CONSTRAINT d_fk FOREIGN KEY (p) REFERENCES p DEFERRABLE)
+
+statement ok
+CREATE TABLE e (id int PRIMARY KEY, p int CONSTRAINT e_fk REFERENCES p)
+
+# A statement of its own is checked as it ends.
+statement error 23503
+INSERT INTO c VALUES (1, 1)
+
+# Deferred: the child before its parent.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (1, 1)
+
+query II
+SELECT * FROM c
+----
+1 1
+
+statement ok
+INSERT INTO p VALUES (1, 'one')
+
+statement ok
+COMMIT
+
+# … and without one: the commit fails, the transaction is rolled back.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (2, 2)
+
+statement ok
+UPDATE p SET note = 'lost' WHERE id = 1
+
+statement error 23503
+COMMIT
+
+query IT
+SELECT * FROM p
+----
+1 one
+
+query I
+SELECT count(*) FROM c
+----
+1
+
+# DEFERRABLE alone is checked with the statement.
+statement ok
+BEGIN
+
+statement error 23503
+INSERT INTO d VALUES (1, 2)
+
+statement ok
+ROLLBACK
+
+# … unless SET CONSTRAINTS says otherwise, for the transaction.
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS d_fk DEFERRED
+
+statement ok
+INSERT INTO d VALUES (1, 2)
+
+statement ok
+INSERT INTO p VALUES (2, 'two')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement error 23503
+INSERT INTO d VALUES (2, 3)
+
+statement ok
+ROLLBACK
+
+# An ordinary key never waits.
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS ALL DEFERRED
+
+statement error 23503
+INSERT INTO e VALUES (1, 9)
+
+statement ok
+ROLLBACK
+
+# IMMEDIATE checks what waited.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (3, 3)
+
+statement error 23503
+SET CONSTRAINTS ALL IMMEDIATE
+
+statement error 25P02
+SELECT 1
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (3, 3)
+
+statement ok
+INSERT INTO p VALUES (3, 'three')
+
+statement ok
+SET CONSTRAINTS c_fk IMMEDIATE
+
+statement error 23503
+INSERT INTO c VALUES (4, 4)
+
+statement ok
+ROLLBACK
+
+# One made immediate, the other left waiting.
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS ALL DEFERRED
+
+statement ok
+SET CONSTRAINTS d_fk IMMEDIATE
+
+statement ok
+INSERT INTO c VALUES (4, 4)
+
+statement error 23503
+INSERT INTO d VALUES (4, 4)
+
+statement ok
+ROLLBACK
+
+# The parent deleted, and put back or not.
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM p WHERE id = 1
+
+statement ok
+INSERT INTO p VALUES (1, 'again')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM p WHERE id = 1
+
+statement error 23503
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM p WHERE id = 1
+
+statement ok
+DELETE FROM c
+
+statement ok
+COMMIT
+
+query IT rowsort
+SELECT * FROM p
+----
+2 two
+
+# A key changed, its children after it.
+statement ok
+INSERT INTO c VALUES (2, 2)
+
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS ALL DEFERRED
+
+statement ok
+UPDATE p SET id = 20 WHERE id = 2
+
+statement ok
+UPDATE c SET p = 20 WHERE p = 2
+
+statement ok
+UPDATE d SET p = 20 WHERE p = 2
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM c
+----
+2 20
+
+# The row that broke it deleted, or its key changed to one that is there.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (5, 5), (6, 6)
+
+statement ok
+DELETE FROM c WHERE id = 5
+
+statement ok
+UPDATE c SET p = NULL WHERE id = 6
+
+statement ok
+COMMIT
+
+query II rowsort
+SELECT * FROM c
+----
+2 20
+6 NULL
+
+# Savepoints: what waited since one goes with it …
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO c VALUES (7, 7)
+
+statement ok
+ROLLBACK TO a
+
+statement ok
+COMMIT
+
+# … what was found whole since comes back …
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (7, 7)
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO p VALUES (7, 'seven')
+
+statement ok
+SET CONSTRAINTS ALL IMMEDIATE
+
+statement ok
+ROLLBACK TO a
+
+statement error 23503
+COMMIT
+
+# … and so does what SET CONSTRAINTS said.
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT a
+
+statement ok
+SET CONSTRAINTS ALL IMMEDIATE
+
+statement ok
+ROLLBACK TO a
+
+statement ok
+INSERT INTO c VALUES (7, 7)
+
+statement ok
+SAVEPOINT b
+
+statement ok
+INSERT INTO p VALUES (7, 'seven')
+
+statement ok
+RELEASE b
+
+statement ok
+COMMIT
+
+# A failed check, and back to before it.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (8, 8)
+
+statement ok
+SAVEPOINT a
+
+statement error 23503
+SET CONSTRAINTS ALL IMMEDIATE
+
+statement ok
+ROLLBACK TO a
+
+statement ok
+INSERT INTO p VALUES (8, 'eight')
+
+statement ok
+COMMIT
+
+# A table to itself, and two to each other.
+statement ok
+CREATE TABLE node (id int PRIMARY KEY, up int REFERENCES node DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO node VALUES (1, 2)
+
+statement ok
+INSERT INTO node VALUES (2, 1)
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM node WHERE id = 1
+
+statement ok
+DELETE FROM node WHERE id = 2
+
+statement ok
+COMMIT
+
+statement ok
+CREATE TABLE ring_a (id int PRIMARY KEY, b int)
+
+statement ok
+CREATE TABLE ring_b (id int PRIMARY KEY, a int NOT NULL REFERENCES ring_a DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+ALTER TABLE ring_a ADD CONSTRAINT to_b FOREIGN KEY (b) REFERENCES ring_b INITIALLY DEFERRED
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ring_a VALUES (1, 1)
+
+statement ok
+INSERT INTO ring_b VALUES (1, 1)
+
+statement ok
+COMMIT
+
+# The actions run with the statement; RESTRICT does not wait.
+statement ok
+CREATE TABLE act (id int PRIMARY KEY, a int REFERENCES p ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED, b int REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+CREATE TABLE strict (id int PRIMARY KEY, a int REFERENCES p ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+INSERT INTO p VALUES (30, 'x'), (31, 'y'), (32, 'z')
+
+statement ok
+INSERT INTO act VALUES (1, 30, 31), (2, 31, 30), (3, 31, 31)
+
+statement ok
+INSERT INTO strict VALUES (1, 32)
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM p WHERE id = 30
+
+query III rowsort
+SELECT * FROM act
+----
+2 31 NULL
+3 31 31
+
+statement ok
+UPDATE p SET id = 33 WHERE id = 31
+
+query III rowsort
+SELECT * FROM act
+----
+2 31 NULL
+3 31 33
+
+statement ok
+INSERT INTO p VALUES (31, 'y again')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+# nucleus-only: 23503 as every foreign key's; PostgreSQL 18 says 23001.
+statement error 23503
+DELETE FROM p WHERE id = 32
+
+statement ok
+ROLLBACK
+
+# What is named must be there, and deferrable.
+statement ok
+BEGIN
+
+statement error 42704
+SET CONSTRAINTS nothing DEFERRED
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error 42809
+SET CONSTRAINTS e_fk DEFERRED
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error 42809
+SET CONSTRAINTS p_pkey DEFERRED
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS e_fk, c_fk IMMEDIATE
+
+statement ok
+ROLLBACK
+
+# Outside a transaction it changes nothing.
+statement ok
+SET CONSTRAINTS ALL DEFERRED
+
+statement error 42704
+SET CONSTRAINTS nothing DEFERRED
+
+statement error 23503
+INSERT INTO d VALUES (9, 9)
+
+# A table is not altered while its keys are broken.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (9, 9)
+
+statement error 55006
+ALTER TABLE c ADD COLUMN more int
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (9, 9)
+
+# nucleus-only: PostgreSQL knows the key by its number, and lets it be
+# renamed.
+statement error 55006
+ALTER TABLE c RENAME CONSTRAINT c_fk TO other
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (9, 9)
+
+statement ok
+INSERT INTO p VALUES (9, 'nine')
+
+statement ok
+SET CONSTRAINTS ALL IMMEDIATE
+
+statement ok
+ALTER TABLE c RENAME CONSTRAINT c_fk TO c_key
+
+statement ok
+COMMIT
+
+# NOT VALID: the rows there left, every write checked.
+statement ok
+CREATE TABLE old (id int PRIMARY KEY, p int, n int)
+
+statement ok
+INSERT INTO old VALUES (1, 100, 5), (2, 20, 50)
+
+statement error 23503
+ALTER TABLE old ADD CONSTRAINT old_fk FOREIGN KEY (p) REFERENCES p
+
+statement ok
+ALTER TABLE old ADD CONSTRAINT old_fk FOREIGN KEY (p) REFERENCES p NOT VALID
+
+statement error 23514
+ALTER TABLE old ADD CONSTRAINT old_n CHECK (n > 10)
+
+statement ok
+ALTER TABLE old ADD CONSTRAINT old_n CHECK (n > 10) NOT VALID
+
+statement error 23503
+INSERT INTO old VALUES (3, 101, 50)
+
+statement error 23514
+INSERT INTO old VALUES (3, 20, 1)
+
+# (The key unchanged is not looked up again; a check always is.)
+statement error 23514
+UPDATE old SET id = 4 WHERE id = 1
+
+statement ok
+UPDATE old SET n = 11 WHERE id = 1
+
+statement error 23503
+UPDATE old SET p = 102 WHERE id = 1
+
+statement error 23503
+DELETE FROM p WHERE id = 20
+
+statement error 23503
+ALTER TABLE old VALIDATE CONSTRAINT old_fk
+
+statement ok
+ALTER TABLE old VALIDATE CONSTRAINT old_n
+
+statement ok
+UPDATE old SET p = 20 WHERE id = 1
+
+statement ok
+ALTER TABLE old VALIDATE CONSTRAINT old_fk
+
+statement ok
+ALTER TABLE old VALIDATE CONSTRAINT old_fk
+
+statement error 42704
+ALTER TABLE old VALIDATE CONSTRAINT nothing
+
+statement error 42809
+ALTER TABLE old VALIDATE CONSTRAINT old_pkey
+
+# In a block, both together.
+statement ok
+CREATE TABLE late (id int, p int)
+
+statement ok
+INSERT INTO late VALUES (1, 77)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE late ADD CONSTRAINT late_fk FOREIGN KEY (p) REFERENCES p DEFERRABLE NOT VALID
+
+statement ok
+INSERT INTO p VALUES (77, 'late')
+
+statement ok
+ALTER TABLE late VALIDATE CONSTRAINT late_fk
+
+statement ok
+COMMIT
+
+# When a key is checked, altered.
+statement ok
+ALTER TABLE late ALTER CONSTRAINT late_fk INITIALLY DEFERRED
+
+statement ok
+ALTER TABLE late ALTER CONSTRAINT late_fk DEFERRABLE
+
+statement ok
+ALTER TABLE late ALTER CONSTRAINT late_fk
+
+statement ok
+ALTER TABLE late ALTER CONSTRAINT late_fk INITIALLY IMMEDIATE
+
+statement error 42704
+ALTER TABLE late ALTER CONSTRAINT nothing DEFERRABLE
+
+statement error 42809
+ALTER TABLE old ALTER CONSTRAINT old_n DEFERRABLE
+
+statement error 0A000
+ALTER TABLE late ALTER CONSTRAINT late_fk NOT VALID
+
+# What may be said.
+statement error 42601
+CREATE TABLE bad (a int REFERENCES p NOT DEFERRABLE INITIALLY DEFERRED)
+
+statement error 42601
+CREATE TABLE bad (a int REFERENCES p DEFERRABLE NOT DEFERRABLE)
+
+statement error 42601
+CREATE TABLE bad (a int REFERENCES p INITIALLY DEFERRED INITIALLY IMMEDIATE)
+
+statement error 42601
+CREATE TABLE bad (a int REFERENCES p NOT VALID)
+
+statement error 0A000
+CREATE TABLE bad (a int, CHECK (a > 0) DEFERRABLE)
+
+# NOT VALID of a table being made: it has no rows.
+statement ok
+CREATE TABLE fresh (a int, CONSTRAINT fresh_c CHECK (a > 0) NOT VALID, CONSTRAINT fresh_f FOREIGN KEY (a) REFERENCES p INITIALLY IMMEDIATE DEFERRABLE NOT VALID)
+
+# RETURNING and a statement with several writes: checked as it ends.
+statement ok
+WITH kid AS (INSERT INTO c VALUES (50, 50) RETURNING p) INSERT INTO p SELECT p, 'by its child' FROM kid
+
+query IT
+SELECT * FROM p WHERE id = 50
+----
+50 by its child

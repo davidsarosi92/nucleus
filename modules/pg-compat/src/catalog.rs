@@ -732,6 +732,7 @@ fn def_table(k: usize) -> Table {
         primary_key_name: None,
         indexes: Vec::new(),
         checks: Vec::new(),
+        unchecked: Vec::new(),
         next_index_id: 1,
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),
@@ -1286,6 +1287,9 @@ pub(crate) struct Con {
     on_update: &'static str,
     on_delete: &'static str,
     pub(crate) def: String,
+    validated: bool,
+    deferrable: bool,
+    deferred: bool,
 }
 
 fn quoted_list(t: &Table, cols: &[usize]) -> String {
@@ -1313,6 +1317,9 @@ fn constraints(tables: &[Table]) -> Vec<Con> {
                 on_update: " ",
                 on_delete: " ",
                 def: c.definition,
+                validated: c.validated,
+                deferrable: c.deferrable,
+                deferred: c.deferred,
             };
             match c.kind {
                 ConstraintKind::PrimaryKey => {}
@@ -1704,9 +1711,9 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         int(ns_oid(schemas::schema_of(&c.table.name))),
                     ),
                     ("contype", text(c.kind)),
-                    ("condeferrable", Value::Bool(false)),
-                    ("condeferred", Value::Bool(false)),
-                    ("convalidated", Value::Bool(true)),
+                    ("condeferrable", Value::Bool(c.deferrable)),
+                    ("condeferred", Value::Bool(c.deferred)),
+                    ("convalidated", Value::Bool(c.validated)),
                     ("conrelid", int(rel_oid(&c.table))),
                     ("contypid", int(0)),
                     ("conindid", int(c.index)),
@@ -2109,8 +2116,9 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                 if short == "table_constraints" {
                     let mut vals = common.to_vec();
                     vals.push(("constraint_type", text(kind)));
-                    vals.push(("is_deferrable", text("NO")));
-                    vals.push(("initially_deferred", text("NO")));
+                    let yes = |b: bool| text(if b { "YES" } else { "NO" });
+                    vals.push(("is_deferrable", yes(c.deferrable)));
+                    vals.push(("initially_deferred", yes(c.deferred)));
                     out.push(r(&vals));
                 } else {
                     for (i, &col) in c.cols.iter().enumerate() {

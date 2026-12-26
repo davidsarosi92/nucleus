@@ -93,7 +93,7 @@ pub fn may_fall_back(stmt: &crate::ast::Statement) -> bool {
             change: TableChange::SetNotNull { not_null: true, .. },
             ..
         } | Statement::AddConstraint {
-            constraint: TableConstraint::Check(..) | TableConstraint::Unique(..),
+            constraint: TableConstraint::Check(_, _, false) | TableConstraint::Unique(..),
             ..
         }
     )

@@ -163,6 +163,8 @@ struct TableNames {
     table: &'static str,
     /// A foreign key's `referenced_table`.
     referenced: &'static str,
+    /// What a foreign key's definition says after its actions.
+    attributes: &'static str,
 }
 
 impl TableNames {
@@ -171,6 +173,7 @@ impl TableNames {
         name: "name",
         table: "table_name",
         referenced: "referenced_table",
+        attributes: "''",
     };
 }
 
@@ -931,6 +934,9 @@ impl Shell {
             name: "(CASE schema_name WHEN 'public' THEN name ELSE schema_name || '.' || name END)",
             table: "(CASE schema_name WHEN 'public' THEN table_name ELSE schema_name || '.' || table_name END)",
             referenced: "(CASE referenced_schema WHEN 'public' THEN referenced_table ELSE referenced_schema || '.' || referenced_table END)",
+            attributes: "(CASE WHEN is_deferrable THEN ' deferrable' ELSE '' END \
+                || CASE WHEN is_deferred THEN ' initially deferred' ELSE '' END \
+                || CASE WHEN is_validated THEN '' ELSE ' not valid' END)",
         }
     }
 
@@ -941,6 +947,7 @@ impl Shell {
             name,
             table,
             referenced,
+            attributes,
         } = self.table_names();
         let Some(info) = self.fetch(
             &format!(
@@ -1016,6 +1023,7 @@ impl Shell {
                      || array_to_string(referenced_columns, ', ') || ')' \
                      || CASE WHEN on_delete <> 'no action' THEN ' on delete ' || on_delete ELSE '' END \
                      || CASE WHEN on_update <> 'no action' THEN ' on update ' || on_update ELSE '' END \
+                     || {attributes} \
                      FROM nc_catalog.foreign_keys WHERE {table} = {q} ORDER BY name"
                 ),
             ),

@@ -214,6 +214,13 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
                         ));
                         true
                     }
+                    // Only its rows are to be known to hold it.
+                    "constraint" | "foreign key"
+                        if d.sql.strip_suffix(catalog::NOT_VALID) == Some(&e.sql) =>
+                    {
+                        additions.push(validate_sql(d));
+                        true
+                    }
                     // Its new statement (below) is enough.
                     k if SETTINGS.contains(&k) => continue,
                     _ => false,
@@ -222,6 +229,16 @@ pub fn diff(from: &dyn KvTxn, to: &dyn KvTxn) -> Result<Diff> {
                     in_place.insert(k);
                     continue;
                 }
+            }
+            // (In the table's own statement now.)
+            None if d.kind == "constraint"
+                && d.table.as_deref().is_some_and(|t| {
+                    (ta.get(t).zip(tb.get(t)))
+                        .is_some_and(|(a, b)| becomes_validated(a, b, &d.name))
+                }) =>
+            {
+                additions.push(validate_sql(d));
+                continue;
             }
             None => {}
         }
@@ -286,6 +303,15 @@ pub fn between(from: &dyn nucleus_kv::Kv, to: &dyn nucleus_kv::Kv) -> Result<Dif
     diff(&*a, &*b)
 }
 
+/// The statement that validates constraint `d`.
+fn validate_sql(d: &Definition) -> String {
+    format!(
+        "ALTER TABLE {} VALIDATE CONSTRAINT {}",
+        ident(d.table.as_deref().unwrap_or_default()),
+        ident(&d.name)
+    )
+}
+
 /// The statement that undoes definition `d`.
 fn drop_sql(d: &Definition) -> Option<String> {
     let table = d.table.as_deref().map(ident).unwrap_or_default();
@@ -336,6 +362,15 @@ fn drop_sql(d: &Definition) -> Option<String> {
     }
 }
 
+/// Whether check `name`, not validated in `a`, is the same validated in
+/// `b`.
+fn becomes_validated(a: &Table, b: &Table, name: &str) -> bool {
+    let check = |t: &Table| t.checks.iter().find(|c| c.0 == name).cloned();
+    a.unchecked.iter().any(|n| n == name)
+        && !b.unchecked.iter().any(|n| n == name)
+        && check(a) == check(b)
+}
+
 /// The changes to a table both schemas have: its constraints and
 /// columns — what goes (`removals`), what comes and changes.
 fn table_changes(
@@ -378,11 +413,15 @@ fn table_changes(
     if a.storage != b.storage && plain(&b.storage) {
         out.push(format!("ALTER TABLE {t} SET STORAGE {}", ident(&b.storage)));
     }
-    // Constraints but the primary key and foreign keys (their own kinds).
+    // Constraints but the primary key and foreign keys, and the checks not
+    // validated (their own kinds) — but for one `b` has validated.
     let constraints = |t: &Table| -> Vec<(String, String)> {
-        catalog::constraints(std::slice::from_ref(t))
+        let mut t = t.clone();
+        t.unchecked.retain(|n| !becomes_validated(a, b, n));
+        catalog::constraints(std::slice::from_ref(&t))
             .into_iter()
             .filter(|c| matches!(c.kind, ConstraintKind::Unique(_) | ConstraintKind::Check(_)))
+            .filter(|c| c.validated)
             .map(|c| (c.name, c.definition))
             .collect()
     };

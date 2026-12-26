@@ -809,3 +809,29 @@ fn a_subscription_is_not_answered_over_http() {
             .any(|f| f["name"] == "posts_by_pk")
     );
 }
+
+/// The row a key not validated leads to may be missing, though its
+/// column is not null: null, not a failed query.
+#[test]
+fn an_unvalidated_key_may_lead_nowhere() {
+    let addr = start(Limits::default());
+    let mut c = blog(addr);
+    for sql in [
+        "CREATE TABLE places (id INT PRIMARY KEY)",
+        "INSERT INTO places VALUES (1)",
+        "CREATE TABLE visits (id INT PRIMARY KEY, place_id INT NOT NULL)",
+        "INSERT INTO visits VALUES (1, 1), (2, 9)",
+        "ALTER TABLE visits ADD FOREIGN KEY (place_id) REFERENCES places NOT VALID",
+    ] {
+        c.execute(sql, &[]).unwrap();
+    }
+    let got = graphql(
+        addr,
+        "admin",
+        "{ visits(order_by: {id: asc}) { id place { id } } }",
+        json!({}),
+    );
+    assert!(got["errors"].is_null(), "{got}");
+    assert_eq!(got["data"]["visits"][0]["place"]["id"], 1, "{got}");
+    assert!(got["data"]["visits"][1]["place"].is_null(), "{got}");
+}

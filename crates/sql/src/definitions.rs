@@ -396,7 +396,8 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
             .map(|c| column_sql_with(c, &identities))
             .collect();
         for c in catalog::constraints(std::slice::from_ref(t)) {
-            if matches!(c.kind, catalog::ConstraintKind::ForeignKey(_)) {
+            // (A check not validated is made after, as it was.)
+            if matches!(c.kind, catalog::ConstraintKind::ForeignKey(_)) || !c.validated {
                 continue;
             }
             parts.push(format!("CONSTRAINT {} {}", ident(&c.name), c.definition));
@@ -563,7 +564,8 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
             if matches!(
                 c.kind,
                 catalog::ConstraintKind::ForeignKey(_) | catalog::ConstraintKind::PrimaryKey
-            ) {
+            ) || !c.validated
+            {
                 continue;
             }
             parts.push(format!("CONSTRAINT {} {}", ident(&c.name), c.definition));
@@ -601,7 +603,8 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
             if matches!(
                 c.kind,
                 catalog::ConstraintKind::ForeignKey(_) | catalog::ConstraintKind::PrimaryKey
-            ) {
+            ) || !c.validated
+            {
                 continue;
             }
             parts.push(format!("CONSTRAINT {} {}", ident(&c.name), c.definition));
@@ -677,6 +680,27 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
                 m.query
             ),
         );
+    }
+    // The checks not validated of the tables above.
+    for t in tables
+        .iter()
+        .filter(|t| matches!(shape(t), Shape::Plain | Shape::Stream | Shape::Queue))
+    {
+        for c in catalog::constraints(std::slice::from_ref(t)) {
+            if matches!(c.kind, catalog::ConstraintKind::Check(_)) && !c.validated {
+                def(
+                    "constraint",
+                    &c.name,
+                    Some(&t.name),
+                    format!(
+                        "ALTER TABLE {} ADD CONSTRAINT {} {}",
+                        ident(&t.name),
+                        ident(&c.name),
+                        c.definition
+                    ),
+                );
+            }
+        }
     }
     // What a memory store, chunk table or collection has beyond what its
     // statement made: columns, unique constraints, checks.
@@ -771,7 +795,7 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
                 &fk.name,
                 Some(&t.name),
                 format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}{}",
+                    "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}{}{}",
                     ident(&t.name),
                     ident(&fk.name),
                     list(t, &fk.columns),
@@ -779,6 +803,7 @@ pub fn all(txn: &dyn KvTxn) -> Result<Vec<Definition>> {
                     list(parent, &fk.ref_columns),
                     fk_action("UPDATE", fk.on_update),
                     fk_action("DELETE", fk.on_delete),
+                    fk.attributes(),
                 ),
             );
         }

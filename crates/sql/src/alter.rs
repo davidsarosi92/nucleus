@@ -72,6 +72,13 @@ pub(crate) fn alter_table(
         }
         TableChange::SetSchema(schema) => set_schema(txn, reg, table, schema),
         TableChange::RenameConstraint { from, to } => rename_constraint(txn, table, from, to),
+        TableChange::ValidateConstraint(name) => crate::fk::validate(txn, reg, table, name),
+        TableChange::AlterConstraint { name, timing } => {
+            for t in family(&*txn, table, "alter a constraint of")? {
+                crate::fk::alter_timing(txn, &t, name, *timing)?;
+            }
+            Ok(())
+        }
         TableChange::RenameColumn { from, to } => {
             for t in family(&*txn, table, "rename a column of")? {
                 rename_column(txn, reg, &t, from, to)?;
@@ -700,6 +707,9 @@ fn rename_constraint(txn: &mut dyn KvTxn, table: &str, from: &str, to: &str) -> 
     }
     if let Some(check) = t.checks.iter_mut().find(|(n, _)| n == from) {
         check.0 = to.to_string();
+        for n in t.unchecked.iter_mut().filter(|n| *n == from) {
+            *n = to.to_string();
+        }
         return catalog::update_table(txn, &t);
     }
     if let Some(i) = t.foreign_keys.iter().position(|f| f.name == from) {

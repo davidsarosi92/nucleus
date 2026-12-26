@@ -9,6 +9,9 @@
   `psql`'s `\dn`, `\dt app.*` tell the schemas made; `regclass` and
   `pg_table_is_visible` follow `search_path`; a name without a schema is
   folded to lower case and looked for on the path alone, as PostgreSQL's.
+- `pg_constraint.convalidated`, `condeferrable`, `condeferred`,
+  `pg_get_constraintdef` and `information_schema.table_constraints` tell
+  deferrable and unvalidated constraints (§M30 A4).
 - `search_path` asked for as the connection starts (pgjdbc's
   `currentSchema`, `options=-csearch_path=…`) is the session's.
 

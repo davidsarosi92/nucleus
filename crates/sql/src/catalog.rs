@@ -117,6 +117,13 @@ pub const INDEX_PREFIX_LEN: usize = 1 + 4 + 4;
 /// keep current ([`Table::aggregates`]); older versions still read.
 const TABLE_VERSION: u8 = 36;
 
+/// The version a definition is written with that has a foreign key
+/// deferrable or not validated, or a check not validated (since 0.5.0):
+/// an older release refuses the table (and a write to one it references)
+/// rather than take them for ordinary ones and store them so — and is
+/// not kept from tables that have none.
+const TIMED_VERSION: u8 = 37;
+
 /// The version of the keyspace layout above (PLAN.md principle 6).
 pub const KEYSPACE_VERSION: u16 = 1;
 /// The version of the key encoding ([`crate::encoding`]).  Version 2: a
@@ -457,7 +464,35 @@ pub struct ForeignKey {
     pub on_delete: FkAction,
     /// `ON UPDATE`.
     pub on_update: FkAction,
+    /// Whether every row is known to hold it: not one added `NOT VALID`,
+    /// until `VALIDATE CONSTRAINT` (its writes are checked all the same).
+    pub validated: bool,
+    /// `DEFERRABLE`: `SET CONSTRAINTS` may make its check wait for the
+    /// commit ([`crate::deferred`]).
+    pub deferrable: bool,
+    /// `INITIALLY DEFERRED`: it waits unless that says not.
+    pub deferred: bool,
 }
+
+impl ForeignKey {
+    /// What its definition says after its actions.
+    pub fn attributes(&self) -> String {
+        let mut out = String::new();
+        if self.deferrable {
+            out.push_str(" DEFERRABLE");
+        }
+        if self.deferred {
+            out.push_str(" INITIALLY DEFERRED");
+        }
+        if !self.validated {
+            out.push_str(NOT_VALID);
+        }
+        out
+    }
+}
+
+/// How the definition of a constraint not validated ends.
+pub const NOT_VALID: &str = " NOT VALID";
 
 /// `CREATE STATISTICS`: columns whose values `ANALYZE` counts together
 /// ([`crate::stats`]).
@@ -530,6 +565,9 @@ pub struct Table {
     pub indexes: Vec<Index>,
     /// `CHECK` constraints: (name, SQL text of the expression).
     pub checks: Vec<(String, String)>,
+    /// The names of the checks added `NOT VALID` and not validated since:
+    /// writes pass them, older rows may not.
+    pub unchecked: Vec<String>,
     /// The id the next index gets.
     pub next_index_id: u32,
     /// Foreign keys of this table.
@@ -1165,7 +1203,15 @@ impl Table {
 
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u8(TABLE_VERSION)
+        // A foreign key deferrable or not validated, a check not
+        // validated: a definition an older release refuses, since it would
+        // take them for ordinary ones and store them so.
+        let unchecked: Vec<&String> = (self.unchecked.iter())
+            .filter(|n| self.checks.iter().any(|c| c.0 == **n))
+            .collect();
+        let timed = !unchecked.is_empty()
+            || (self.foreign_keys.iter()).any(|f| f.deferrable || !f.validated);
+        w.u8(if timed { TIMED_VERSION } else { TABLE_VERSION })
             .u32(self.id)
             .str(&self.name)
             .u32(self.columns.len() as u32);
@@ -1492,7 +1538,8 @@ impl Table {
             .iter()
             .filter_map(|i| Some((i.id, i.predicate.as_ref()?)))
             .collect();
-        if self.primary_key_name.is_some() || !otherwise.is_empty() || !partial.is_empty() {
+        if timed || self.primary_key_name.is_some() || !otherwise.is_empty() || !partial.is_empty()
+        {
             w.opt_str(self.primary_key_name.as_deref());
             // The unique indexes whose names do not tell whether they are
             // constraints'.
@@ -1501,7 +1548,7 @@ impl Table {
                 w.u32(id);
             }
             // The partial indexes' predicates (since 0.5.0).
-            if !partial.is_empty() {
+            if timed || !partial.is_empty() {
                 w.u32(partial.len() as u32);
                 for (id, p) in partial {
                     w.u32(id).str(&p.sql).u32(p.uses.len() as u32);
@@ -1509,6 +1556,17 @@ impl Table {
                         w.u32(c as u32);
                     }
                 }
+            }
+        }
+        if timed {
+            for fk in &self.foreign_keys {
+                w.u8(u8::from(!fk.validated)
+                    | u8::from(fk.deferrable) << 1
+                    | u8::from(fk.deferred) << 2);
+            }
+            w.u32(unchecked.len() as u32);
+            for n in unchecked {
+                w.str(n);
             }
         }
         w.0
@@ -1530,7 +1588,7 @@ impl Table {
     fn decode(b: &[u8]) -> Result<Self> {
         let mut r = Reader::new(b);
         let version = r.u8()?;
-        if !(1..=TABLE_VERSION).contains(&version) {
+        if !(1..=TIMED_VERSION).contains(&version) {
             return Err(Error::internal("unknown table definition version"));
         }
         let id = r.u32()?;
@@ -1637,6 +1695,9 @@ impl Table {
                     ref_columns,
                     on_delete: action_of_tag(r.u8()?)?,
                     on_update: action_of_tag(r.u8()?)?,
+                    validated: true, // told at the end
+                    deferrable: false,
+                    deferred: false,
                 });
             }
             for _ in 0..r.u32()? {
@@ -1958,6 +2019,16 @@ impl Table {
                 }
             }
         }
+        let mut unchecked = Vec::new();
+        if version >= TIMED_VERSION {
+            for fk in &mut foreign_keys {
+                let f = r.u8()?;
+                fk.validated = f & 1 == 0;
+                fk.deferrable = f & 2 != 0;
+                fk.deferred = f & 4 != 0;
+            }
+            unchecked = (0..r.u32()?).map(|_| r.str()).collect::<Result<_>>()?;
+        }
         for i in &mut indexes {
             i.constraint = i.named_as_constraint() != otherwise.contains(&i.id);
         }
@@ -1978,6 +2049,7 @@ impl Table {
             primary_key_name,
             indexes,
             checks,
+            unchecked,
             next_index_id,
             foreign_keys,
             referenced_by,
@@ -2656,6 +2728,12 @@ pub struct Constraint<'a> {
     pub kind: ConstraintKind,
     /// Its definition, as SQL (`PRIMARY KEY (id)`, `CHECK (a > 0)`, …).
     pub definition: String,
+    /// Whether every row is known to hold it.
+    pub validated: bool,
+    /// Whether its check may wait for the commit …
+    pub deferrable: bool,
+    /// … and does unless told not to.
+    pub deferred: bool,
 }
 
 impl Table {
@@ -2684,6 +2762,9 @@ pub fn constraints(tables: &[Table]) -> Vec<Constraint<'_>> {
             name: crate::schemas::plain(&name).to_string(),
             kind,
             definition,
+            validated: true,
+            deferrable: false,
+            deferred: false,
         };
         if !t.primary_key.is_empty() {
             out.push(con(
@@ -2702,11 +2783,16 @@ pub fn constraints(tables: &[Table]) -> Vec<Constraint<'_>> {
             }
         }
         for (j, (name, check)) in t.checks.iter().enumerate() {
-            out.push(con(
-                name.clone(),
-                ConstraintKind::Check(j),
-                format!("CHECK ({check})"),
-            ));
+            let validated = !t.unchecked.contains(name);
+            let suffix = if validated { "" } else { NOT_VALID };
+            out.push(Constraint {
+                validated,
+                ..con(
+                    name.clone(),
+                    ConstraintKind::Check(j),
+                    format!("CHECK ({check}){suffix}"),
+                )
+            });
         }
         for (j, fk) in t.foreign_keys.iter().enumerate() {
             let Some(parent) = tables.iter().find(|p| p.name == fk.table) else {
@@ -2724,7 +2810,13 @@ pub fn constraints(tables: &[Table]) -> Vec<Constraint<'_>> {
             if fk.on_delete != FkAction::NoAction {
                 def.push_str(&format!(" ON DELETE {}", fk.on_delete.sql()));
             }
-            out.push(con(fk.name.clone(), ConstraintKind::ForeignKey(j), def));
+            def.push_str(&fk.attributes());
+            out.push(Constraint {
+                validated: fk.validated,
+                deferrable: fk.deferrable,
+                deferred: fk.deferred,
+                ..con(fk.name.clone(), ConstraintKind::ForeignKey(j), def)
+            });
         }
     }
     out
@@ -3122,6 +3214,7 @@ mod tests {
                 },
             ],
             checks: vec![("id_positive".into(), "id > 0".into())],
+            unchecked: vec!["id_positive".into()],
             next_index_id: 3,
             foreign_keys: vec![ForeignKey {
                 name: "people_boss_fkey".into(),
@@ -3130,6 +3223,9 @@ mod tests {
                 ref_columns: vec![0],
                 on_delete: FkAction::Cascade,
                 on_update: FkAction::SetNull,
+                validated: false,
+                deferrable: true,
+                deferred: true,
             }],
             referenced_by: vec![("pets".into(), "pets_owner_fkey".into())],
             owner: Some("alice".into()),
@@ -3270,10 +3366,17 @@ mod tests {
         // key's name the usual, a unique index a constraint by its name.
         let mut before = t.clone();
         before.primary_key_name = None;
+        // (Nor what the version after is for: written as before it.)
+        assert_eq!(t.encode()[0], TIMED_VERSION);
+        before.unchecked.clear();
+        for fk in &mut before.foreign_keys {
+            (fk.validated, fk.deferrable, fk.deferred) = (true, false, false);
+        }
         for (name, constraint) in [("people_name", false), ("people_name_key", true)] {
             before.indexes[0].name = name.into();
             before.indexes[0].constraint = constraint;
             let b = before.encode();
+            assert_eq!(b[0], TABLE_VERSION);
             assert_eq!(b.last_chunk::<4>(), Some(&[0; 4]), "no aggregates, the end");
             assert_eq!(Table::decode(&b).unwrap(), before);
         }

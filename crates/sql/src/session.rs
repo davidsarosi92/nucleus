@@ -330,6 +330,8 @@ struct Block {
     /// The remote transactions its reads and writes of foreign tables
     /// hold (PLAN.md §M24.5 Y4), rolled back when it is dropped.
     foreign: crate::foreign::Held,
+    /// Its deferred foreign key checks, made as it commits.
+    deferred: crate::deferred::Deferred,
     /// Its `search_path`, which is the transaction's.
     path: BlockPath,
 }
@@ -568,6 +570,7 @@ fn names_relations(stmt: &Statement) -> bool {
             | Statement::Reset(_)
             | Statement::DiscardAll
             | Statement::SetRole(_)
+            | Statement::SetConstraints { .. }
             | Statement::Show(_)
             | Statement::Changes { .. }
             | Statement::Unsubscribe(_)
@@ -583,6 +586,7 @@ pub fn read_only(stmt: &Statement) -> bool {
             | Statement::CopyTo { .. }
             | Statement::Explain(..)
             | Statement::Show(_)
+            | Statement::SetConstraints { .. }
             | Statement::Lint(_)
             | Statement::Summarize(_)
             | Statement::Describe(_)
@@ -1420,6 +1424,7 @@ impl Session {
                         dropped: false,
                         savepoints: Vec::new(),
                         foreign: crate::foreign::Held::default(),
+                        deferred: Default::default(),
                         path: BlockPath {
                             before: self.settings.get(schemas::SEARCH_PATH).cloned(),
                             after: self.settings.get(schemas::SEARCH_PATH).cloned(),
@@ -1439,6 +1444,10 @@ impl Session {
                     return Ok(Output::Command("ROLLBACK".into()));
                 }
                 if let Some(txn) = block.txn.take() {
+                    if let Err(e) = self.check_deferred(&block, &*txn) {
+                        txn.rollback();
+                        return Err(e);
+                    }
                     // The foreign tables' remote transactions first.
                     let wrote = match block.foreign.commit() {
                         Ok(w) => w,
@@ -1490,6 +1499,7 @@ impl Session {
                     return Err(e);
                 }
                 block.savepoints.push(name.clone());
+                block.deferred.savepoint();
                 let now = self.settings.get(schemas::SEARCH_PATH).cloned();
                 block.path.saved.push((now, block.path.after.clone()));
                 Ok(Output::Command("SAVEPOINT".into()))
@@ -1522,6 +1532,7 @@ impl Session {
                     return Err(e);
                 }
                 block.savepoints.truncate(at + 1);
+                block.deferred.rollback_to(at);
                 block.path.saved.truncate(at + 1);
                 block.failed = false;
                 if let Some((now, after)) = block.path.saved.last().cloned() {
@@ -1557,6 +1568,7 @@ impl Session {
                     return Err(e);
                 }
                 block.savepoints.truncate(at);
+                block.deferred.release(at);
                 block.path.saved.truncate(at);
                 Ok(Output::Command("RELEASE".into()))
             }
@@ -2398,7 +2410,9 @@ impl Session {
         let now = crate::datetime::from_system(self.kv.wall_clock());
         let before = crate::foreign::install(crate::foreign::Held::default());
         let out = crate::datetime::with_now(now, &self.kv, || {
-            execute(txn.as_mut(), &self.registry, stmt, params, sink)
+            crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
+                execute(txn, &self.registry, stmt, params, sink)
+            })
         });
         let mut held = crate::foreign::uninstall(before);
         let out = out?;
@@ -2475,6 +2489,7 @@ impl Session {
                 | Statement::Reset(_)
                 | Statement::DiscardAll
                 | Statement::SetRole(_)
+                | Statement::SetConstraints { .. }
                 // A stream's and a queue's reads and writes: data's.
                 | Statement::Consume { .. }
                 | Statement::Take { .. }
@@ -2486,6 +2501,51 @@ impl Session {
                 | Statement::Changes { .. }
                 | Statement::Unsubscribe(_)
         )
+    }
+
+    /// The block's deferred foreign keys checked, as it commits: within a
+    /// statement's budget of its own (its timeout, its cancellation).
+    fn check_deferred(&self, block: &Block, txn: &dyn KvTxn) -> Result<()> {
+        if block.deferred.is_empty() {
+            return Ok(());
+        }
+        let budget = self.budget(&self.who)?;
+        crate::datetime::with_now(block.now, &self.kv, || {
+            crate::access::with_who(&self.who, || {
+                crate::budget::with_budget(budget, || block.deferred.check(txn, &self.registry))
+            })
+        })
+    }
+
+    /// `ALTER TABLE … VALIDATE CONSTRAINT` outside a block: its rows read
+    /// at a snapshot, no writer and no other DDL held up.
+    fn validate_alone(
+        &self,
+        stmt: &Statement,
+        table: &str,
+        name: &str,
+        text: Option<&str>,
+    ) -> Result<Output> {
+        let now = crate::datetime::from_system(self.kv.wall_clock());
+        let r = crate::datetime::with_now(now, &self.kv, || {
+            if self.who.ceiling.read_only || self.default_read_only || self.kv.is_replica() {
+                return Err(crate::access::read_only_here());
+            }
+            {
+                let txn = self.kv.begin(TxnOptions::read_only())?;
+                crate::budget::settle(&*txn)?;
+                crate::privileges::authorize_ddl(&*txn, &self.registry, stmt)?;
+                crate::stream::refuse_change(&*txn, stmt)?;
+            }
+            crate::fk::validate_alone(&self.kv, &self.registry, table, name, &mut || Ok(()))
+        })
+        .map(|()| Output::Command("ALTER TABLE".into()));
+        let who = crate::access::current();
+        let record = crate::datetime::with_now(now, &self.kv, || {
+            Self::statement_record(&who, stmt, text, &r)
+        });
+        self.audit_apart(record)?;
+        r
     }
 
     /// The audit record of a statement that ran (`out`) or was refused.
@@ -2567,6 +2627,7 @@ impl Session {
             };
             let now = block.now;
             let before = crate::foreign::install(std::mem::take(&mut block.foreign));
+            let waiting = crate::deferred::install(std::mem::take(&mut block.deferred));
             let r = r.and_then(|()| {
                 crate::datetime::with_now(now, &self.kv, || {
                     crate::catalog_cache::with_text(stmt, text, || {
@@ -2575,6 +2636,7 @@ impl Session {
                 })
             });
             block.foreign = crate::foreign::uninstall(before);
+            block.deferred = crate::deferred::uninstall(waiting);
             // An index dropped: the block's, until it commits.
             block.dropped |= crate::online_index::take_dropped();
             // In a block a result is handed over at once: nothing commits.
@@ -2610,6 +2672,13 @@ impl Session {
                 self.audit_apart(record)?;
             }
             return r;
+        }
+        if let Statement::AlterTable {
+            table,
+            change: crate::ast::TableChange::ValidateConstraint(name),
+        } = stmt
+        {
+            return self.validate_alone(stmt, table, name, text);
         }
         // Autocommit, retried on conflicts.
         let mut opts = options(&TxnMode::default(), default, read_only(stmt));
@@ -2649,7 +2718,9 @@ impl Session {
                 .and_then(|()| {
                     crate::datetime::with_now(now, &self.kv, || {
                         crate::catalog_cache::with_text(stmt, text, || {
-                            execute(txn.as_mut(), &self.registry, stmt, params, sink)
+                            crate::deferred::alone(txn.as_mut(), &self.registry, |txn| {
+                                execute(txn, &self.registry, stmt, params, sink)
+                            })
                         })
                     })
                 });
@@ -3504,7 +3575,12 @@ pub(crate) fn execute_statement(
 ) -> Result<Output> {
     crate::privileges::authorize_ddl(&*txn, reg, stmt)?;
     crate::stream::refuse_change(&*txn, stmt)?;
+    crate::deferred::refuse_change(&*txn, reg, stmt)?;
     Ok(match stmt {
+        Statement::SetConstraints { names, deferred } => {
+            crate::deferred::set(&*txn, reg, names.as_deref(), *deferred)?;
+            Output::Command("SET CONSTRAINTS".into())
+        }
         // The session's own (no transaction of theirs).
         Statement::Sync(_) => {
             return Err(Error::active_txn("SYNC runs as a statement of its own"));
@@ -6168,7 +6244,8 @@ pub(crate) fn create_table(
                 uniques.push((n, idx));
             }
             TableConstraint::ForeignKey { .. } => {} // after the table is built
-            TableConstraint::Check(n, text) => {
+            // (`NOT VALID` of a table without rows: valid.)
+            TableConstraint::Check(n, text, _) => {
                 checks.push((
                     n.clone()
                         .unwrap_or_else(|| format!("{}_check{}", plain(name), checks.len() + 1)),
@@ -6209,6 +6286,7 @@ pub(crate) fn create_table(
         primary_key_name: pk_name,
         indexes: Vec::new(),
         checks,
+        unchecked: Vec::new(),
         next_index_id: 1,
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),
@@ -6898,18 +6976,35 @@ fn add_constraint(
     c: &TableConstraint,
 ) -> Result<()> {
     let mut t = catalog::table(&*txn, table)?;
-    dml::rows_are_premise(&*txn, &t)?;
+    // (`NOT VALID` claims nothing of the rows there.)
+    let not_valid = matches!(
+        c,
+        TableConstraint::Check(_, _, true)
+            | TableConstraint::ForeignKey {
+                references: crate::ast::References {
+                    not_valid: true,
+                    ..
+                },
+                ..
+            }
+    );
+    if !not_valid {
+        dml::rows_are_premise(&*txn, &t)?;
+    }
     match c {
         TableConstraint::ForeignKey {
             name,
             columns,
             references,
         } => {
-            let fk = crate::fk::build(&*txn, &t, name.as_deref(), columns, references)?;
-            crate::fk::validate_existing(&*txn, reg, &t, &fk)?;
+            let mut fk = crate::fk::build(&*txn, &t, name.as_deref(), columns, references)?;
+            fk.validated = !not_valid;
+            if !not_valid {
+                crate::fk::validate_existing(&*txn, reg, &t, &fk)?;
+            }
             crate::fk::attach(txn, &mut t, fk)?;
         }
-        TableConstraint::Check(name, text) => {
+        TableConstraint::Check(name, text, _) => {
             let name = crate::validating::check_name(&t, name.as_deref());
             // Being checked online (its statement cut short): checked
             // here, the record cleared.
@@ -6925,21 +7020,12 @@ fn add_constraint(
                     "constraint \"{name}\" for relation \"{table}\" already exists"
                 )));
             }
-            let check =
+            if not_valid {
+                // (It must bind, all the same.)
                 Binder::new(&*txn, reg).condition(&parse_expr(text)?, &dml::table_scope(&t))?;
-            let ctx = Ctx::new(&*txn, reg, &[]);
-            for r in exec::matching(&t, &crate::plan::Access::Full, None, &ctx)? {
-                let (_, row) = r?;
-                let env = crate::expr::Env {
-                    row: &row,
-                    outer: None,
-                    ctx: &ctx,
-                };
-                if check.eval(&env)?.truth()? == Some(false) {
-                    return Err(Error::check_violation(format!(
-                        "check constraint \"{name}\" of relation \"{table}\" is violated by some row"
-                    )));
-                }
+                t.unchecked.push(name.clone());
+            } else {
+                crate::fk::check_holds(&*txn, reg, &t, &name, text)?;
             }
             t.checks.push((name, text.clone()));
         }

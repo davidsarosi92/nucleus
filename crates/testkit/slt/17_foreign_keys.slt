@@ -230,7 +230,7 @@ ALTER TABLE code DROP CONSTRAINT code_c_key
 
 # nucleus-only
 statement error 0A000
-CREATE TABLE deferred (x INT REFERENCES book DEFERRABLE INITIALLY DEFERRED)
+CREATE TABLE deferred (x INT UNIQUE DEFERRABLE INITIALLY DEFERRED)
 
 # Concurrency (nucleus-only: PostgreSQL blocks on row locks where nucleus
 # fails one transaction at commit).  A child inserted while its parent is

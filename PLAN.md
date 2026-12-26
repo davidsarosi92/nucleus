@@ -22971,6 +22971,29 @@ has the feature), DOCS, changelog.
   schemas by name alone.
 - **A4 — foreign keys** `NOT VALID` / `VALIDATE CONSTRAINT`, and
   `DEFERRABLE`, checked at the commit (`SET CONSTRAINTS`).
+  ✅ 2026-12-26 (DOCS §8.10): `deferred`, `fk`.  `NOT VALID` for checks
+  too, `ALTER CONSTRAINT`.  Decisions:
+  - *Only a broken key waits.*  PostgreSQL queues an event for each row
+    and looks at the end; here the lookup is made with the statement, and
+    what it finds broken is kept, a key once.  A load with its parents
+    first costs what an immediate key costs and keeps nothing.  Right
+    because what breaks a whole key later is a statement that looks too.
+  - *The statement's validated read is the concurrency check:* only the
+    transaction's own writes change what it sees after, so a parent
+    deleted and its child inserted conflict (`40001`) whichever defers.
+  - *`VALIDATE` reads a snapshot and no record of its going on is kept*
+    (unlike the one-statement online check of #18): the constraint is
+    obeyed already, so the last transaction only checks it is the same.
+  - *An older release refuses the table* (record version 37, written only
+    for a table that has such a constraint; 0.4.8 tried): it would have
+    checked a deferred key at once, which is safe, but stored the
+    definition without its attributes at the next change.
+  - A model test commits random transactions over two tables that
+    reference each other, with savepoints: a commit passes exactly when
+    no key is broken.  219 records of the scripts as PostgreSQL 18's.
+  Not done: deferrable `UNIQUE` and `PRIMARY KEY`, `MATCH FULL`; Django's
+  backend still makes its foreign keys immediate
+  (`can_defer_constraint_checks`).
 - **A5 — row-level `FOR UPDATE`, then `SKIP LOCKED`.**  Today a locking
   read's premise is each table it read, so two workers taking different
   rows conflict.  The premise becomes the rows returned.  Then a table of

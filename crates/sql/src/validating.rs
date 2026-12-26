@@ -36,7 +36,7 @@
 //! after are checked, then they are made the table's.
 //!
 //! The online check is PostgreSQL's `NOT VALID` constraint and `VALIDATE
-//! CONSTRAINT` made one statement, and F1's schema change through a
+//! CONSTRAINT` (themselves [`crate::fk`]'s) made one statement, and F1's schema change through a
 //! state that writers obey before the data is known to (Rae et al.,
 //! "Online, Asynchronous Schema Change in F1", VLDB 2013); the type
 //! changes that need no rewrite are PostgreSQL's binary-coercible ones.
@@ -345,7 +345,7 @@ pub fn constrain_watched(
         ),
         Statement::AddConstraint {
             table,
-            constraint: TableConstraint::Check(name, text),
+            constraint: TableConstraint::Check(name, text, false),
         } => (
             table,
             Box::new(move |txn, t: &Table| {

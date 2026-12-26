@@ -39,6 +39,7 @@ pub mod datetime;
 pub mod dbsettings;
 pub mod ddsketch;
 pub mod decimal;
+pub mod deferred;
 pub mod definitions;
 mod distinct;
 pub mod dml;

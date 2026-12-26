@@ -222,7 +222,11 @@ INDEX`, `DROP TABLE [IF EXISTS] t [CASCADE]`.  `ALTER TABLE t ADD [COLUMN]
 it), `ALTER [COLUMN] c SET DEFAULT … | DROP DEFAULT | SET NOT NULL | DROP
 NOT NULL`; `ALTER INDEX i RENAME TO j`.  A rename keeps what names the
 table or column (foreign keys, checks, generated columns, index
-expressions, policies, grants).
+expressions, policies, grants).  A foreign key `DEFERRABLE INITIALLY
+DEFERRED` is checked at `COMMIT` (rows in any order; the error, `23503`,
+comes from `COMMIT`), a `DEFERRABLE` one after `SET CONSTRAINTS ALL
+DEFERRED`.  On a large table: `ADD CONSTRAINT … NOT VALID` (new writes
+checked at once, old rows not), then `VALIDATE CONSTRAINT name`.
 
 **Schemas:** `CREATE SCHEMA app`; then `app.orders` in any statement, or
 `SET search_path TO app, public` for names without one.  `ALTER TABLE t

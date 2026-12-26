@@ -3,7 +3,8 @@
 
 //! Foreign keys: checks and referential actions, run at the end of each
 //! statement (so a statement may insert a parent after its child, or
-//! delete both).
+//! delete both); a deferred key's checks at the end of the transaction
+//! ([`crate::deferred`]).
 //!
 //! - **Child side**: a new or changed row whose key columns are all
 //!   non-NULL (MATCH SIMPLE) must find its referenced row — by a point
@@ -20,6 +21,10 @@
 //!   snapshot.  So a child inserted while its parent is deleted cannot
 //!   both commit, at any isolation level — without blocking other
 //!   children of the same parent.
+//! - **`NOT VALID`** (PLAN.md §M30 A4): the rows there when it is added are
+//!   not checked; every write is.  `VALIDATE CONSTRAINT` ([`validate`])
+//!   reads one snapshot, holding up no writer: what is written meanwhile
+//!   obeys the key already.
 
 use nucleus_kv::KvTxn;
 
@@ -67,8 +72,14 @@ fn key_values(row: &[Value], cols: &[usize]) -> Option<Vec<Value>> {
 }
 
 /// Whether `parent` has a row whose `fk.ref_columns` equal `vals` (a
-/// validated read).
-fn parent_exists(txn: &dyn KvTxn, parent: &Table, fk: &ForeignKey, vals: &[Value]) -> Result<bool> {
+/// validated read, if `validated`).
+pub(crate) fn parent_exists(
+    txn: &dyn KvTxn,
+    parent: &Table,
+    fk: &ForeignKey,
+    vals: &[Value],
+    validated: bool,
+) -> Result<bool> {
     let (index, order) = referenced_key(parent, &fk.ref_columns).ok_or_else(|| {
         Error::internal(format!(
             "foreign key \"{}\" lost its referenced key",
@@ -79,18 +90,31 @@ fn parent_exists(txn: &dyn KvTxn, parent: &Table, fk: &ForeignKey, vals: &[Value
     match index {
         None => {
             let key = catalog::row_key(parent, &ordered);
-            crate::storage::of(parent)?.exists(txn, parent, &key, true)
+            crate::storage::of(parent)?.exists(txn, parent, &key, validated)
         }
         Some(i) => {
             // A unique entry with no NULLs is keyed by its values alone.
             let mut k = parent.index_prefix(parent.indexes[i].id);
             k.extend_from_slice(&encode_key(&ordered));
-            Ok(txn.get_validated(&k)?.is_some())
+            Ok(if validated {
+                txn.get_validated(&k)?
+            } else {
+                txn.get(&k)?
+            }
+            .is_some())
         }
     }
 }
 
-fn violation_child(child: &Table, fk: &ForeignKey, vals: &[Value]) -> Error {
+/// `table` lost, or changed, a key rows of `child` reference by `fk`.
+pub(crate) fn violation_parent(table: &str, child: &Table, fk: &ForeignKey) -> Error {
+    Error::foreign_key_violation(format!(
+        "update or delete on table \"{table}\" violates foreign key constraint \"{}\" on table \"{}\"",
+        fk.name, child.name
+    ))
+}
+
+pub(crate) fn violation_child(child: &Table, fk: &ForeignKey, vals: &[Value]) -> Error {
     let cols: Vec<&str> = fk
         .columns
         .iter()
@@ -151,7 +175,8 @@ pub fn child_keys<'r>(
         .collect()
 }
 
-/// Checks that the parents of `keys` ([`child_keys`]) exist.
+/// Checks that the parents of `keys` ([`child_keys`]) exist; a deferred
+/// key's missing ones wait.
 pub fn check_keys(txn: &dyn KvTxn, child: &Table, keys: &[Vec<Vec<Value>>]) -> Result<()> {
     for (fk, keys) in child.foreign_keys.iter().zip(keys) {
         if keys.is_empty() {
@@ -163,7 +188,9 @@ pub fn check_keys(txn: &dyn KvTxn, child: &Table, keys: &[Vec<Vec<Value>>]) -> R
             catalog::table(txn, &fk.table)?
         };
         for vals in keys {
-            if !parent_exists(txn, &parent, fk, vals)? {
+            if !parent_exists(txn, &parent, fk, vals, true)?
+                && !crate::deferred::keep(child, fk, vals, false)?
+            {
                 return Err(violation_child(child, fk, vals));
             }
         }
@@ -179,6 +206,33 @@ pub(crate) fn referencing_rows(
     fk: &ForeignKey,
     vals: &[Value],
 ) -> Result<Vec<(Vec<u8>, Row)>> {
+    let (access, filter) = referencing(child, fk, vals);
+    let mut ctx = Ctx::new(txn, reg, &[]);
+    ctx.validated = true;
+    exec::matching_rows(child, &access, filter.as_ref(), &ctx)
+}
+
+/// Whether there is one ([`referencing_rows`]).
+pub(crate) fn is_referenced(
+    txn: &dyn KvTxn,
+    reg: &Registry,
+    child: &Table,
+    fk: &ForeignKey,
+    vals: &[Value],
+) -> Result<bool> {
+    let (access, filter) = referencing(child, fk, vals);
+    let mut ctx = Ctx::new(txn, reg, &[]);
+    ctx.validated = true;
+    let mut rows = exec::matching(child, &access, filter.as_ref(), &ctx)?;
+    Ok(rows.next().transpose()?.is_some())
+}
+
+/// How the rows referencing `vals` are found, and told.
+fn referencing(
+    child: &Table,
+    fk: &ForeignKey,
+    vals: &[Value],
+) -> (crate::plan::Access, Option<Expr>) {
     let preds: Vec<Expr> = fk
         .columns
         .iter()
@@ -192,10 +246,7 @@ pub(crate) fn referencing_rows(
         })
         .collect();
     let access = choose_access(child, &preds, None);
-    let filter = conjunction(preds);
-    let mut ctx = Ctx::new(txn, reg, &[]);
-    ctx.validated = true;
-    exec::matching_rows(child, &access, filter.as_ref(), &ctx)
+    (access, conjunction(preds))
 }
 
 /// Parent side: rows of `parent` were deleted (`new` is `None`) or changed;
@@ -227,7 +278,7 @@ pub fn parent_changed(
             }
             // Another row may hold the key now (an UPDATE that swapped keys).
             let parent_now = catalog::table(&*txn, &parent.name)?;
-            if parent_exists(&*txn, &parent_now, &fk, &vals)? {
+            if parent_exists(&*txn, &parent_now, &fk, &vals, true)? {
                 continue;
             }
             // The child's current definition (an earlier action may have
@@ -243,11 +294,10 @@ pub fn parent_changed(
                 fk.on_delete
             };
             match action {
+                // (`RESTRICT` never waits.)
+                FkAction::NoAction if crate::deferred::keep(&child, &fk, &vals, true)? => {}
                 FkAction::NoAction | FkAction::Restrict => {
-                    return Err(Error::foreign_key_violation(format!(
-                        "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
-                        parent.name, fk.name, child.name
-                    )));
+                    return Err(violation_parent(&parent.name, &child, &fk));
                 }
                 FkAction::Cascade if new.is_none() => dml::delete_rows(txn, reg, &child, &rows)?,
                 _ => {
@@ -294,20 +344,200 @@ pub fn validate_existing(
     child: &Table,
     fk: &ForeignKey,
 ) -> Result<()> {
+    holds(txn, reg, child, fk, true)
+}
+
+/// How many keys found a check remembers (a bound on its memory).
+const KEYS_SEEN: usize = 1 << 16;
+
+/// [`validate_existing`]; the parents' reads validated only if
+/// `validated` (a key its writers obey already needs none).
+fn holds(
+    txn: &dyn KvTxn,
+    reg: &Registry,
+    child: &Table,
+    fk: &ForeignKey,
+    validated: bool,
+) -> Result<()> {
     let parent = if fk.table == child.name {
         child.clone()
     } else {
         catalog::table(txn, &fk.table)?
     };
     let ctx = Ctx::new(txn, reg, &[]);
-    for (_, row) in exec::matching_rows(child, &crate::plan::Access::Full, None, &ctx)? {
-        if let Some(vals) = key_values(&row, &fk.columns)
-            && !parent_exists(txn, &parent, fk, &vals)?
-        {
+    let mut seen: std::collections::HashSet<Vec<u8>, crate::fasthash::FastBuild> =
+        Default::default();
+    for r in exec::matching(child, &crate::plan::Access::Full, None, &ctx)? {
+        let (_, row) = r?;
+        let Some(vals) = key_values(&row, &fk.columns) else {
+            continue;
+        };
+        let key = encode_key(&vals);
+        if seen.contains(&key) {
+            continue;
+        }
+        if !parent_exists(txn, &parent, fk, &vals, validated)? {
             return Err(violation_child(child, fk, &vals));
+        }
+        if seen.len() < KEYS_SEEN {
+            seen.insert(key);
         }
     }
     Ok(())
+}
+
+/// Checks that every row of `t` holds its constraint `name` (`VALIDATE
+/// CONSTRAINT`), as `txn` reads them: `false` when it is known already.
+fn check_rows(txn: &dyn KvTxn, reg: &Registry, t: &Table, name: &str) -> Result<bool> {
+    if let Some(fk) = t.foreign_keys.iter().find(|f| f.name == name) {
+        if fk.validated {
+            return Ok(false);
+        }
+        holds(txn, reg, t, fk, false)?;
+        return Ok(true);
+    }
+    if let Some((_, text)) = t.checks.iter().find(|c| c.0 == name) {
+        if !t.unchecked.iter().any(|n| n == name) {
+            return Ok(false);
+        }
+        check_holds(txn, reg, t, name, text)?;
+        return Ok(true);
+    }
+    if catalog::constraints(std::slice::from_ref(t))
+        .iter()
+        .any(|c| c.name == name)
+    {
+        return Err(Error::wrong_object_type(format!(
+            "cannot validate constraint \"{name}\" of relation \"{}\": it is not a foreign key or a check",
+            t.name
+        )));
+    }
+    Err(no_constraint(&t.name, name))
+}
+
+pub(crate) fn no_constraint(table: &str, name: &str) -> Error {
+    Error::undefined_object(format!(
+        "constraint \"{name}\" of relation \"{table}\" does not exist"
+    ))
+}
+
+/// Checks that every row of `t` passes check `name`, `text`.
+pub(crate) fn check_holds(
+    txn: &dyn KvTxn,
+    reg: &Registry,
+    t: &Table,
+    name: &str,
+    text: &str,
+) -> Result<()> {
+    let check = crate::binder::Binder::new(txn, reg)
+        .condition(&crate::parser::parse_expr(text)?, &dml::table_scope(t))?;
+    let ctx = Ctx::new(txn, reg, &[]);
+    for r in exec::matching(t, &crate::plan::Access::Full, None, &ctx)? {
+        let (_, row) = r?;
+        let env = crate::expr::Env {
+            row: &row,
+            outer: None,
+            ctx: &ctx,
+        };
+        if check.eval(&env)?.truth()? == Some(false) {
+            return Err(Error::check_violation(format!(
+                "check constraint \"{name}\" of relation \"{}\" is violated by some row",
+                t.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Constraint `name` of `t` recorded as held by every row.
+fn mark_validated(txn: &mut dyn KvTxn, mut t: Table, name: &str) -> Result<()> {
+    for fk in t.foreign_keys.iter_mut().filter(|f| f.name == name) {
+        fk.validated = true;
+    }
+    t.unchecked.retain(|n| n != name);
+    catalog::update_table(txn, &t)
+}
+
+/// `ALTER TABLE table VALIDATE CONSTRAINT name`, in a transaction block.
+pub(crate) fn validate(txn: &mut dyn KvTxn, reg: &Registry, table: &str, name: &str) -> Result<()> {
+    let t = catalog::table(&*txn, table)?;
+    if check_rows(&*txn, reg, &t, name)? {
+        mark_validated(txn, t, name)?;
+    }
+    Ok(())
+}
+
+/// The same on its own: the rows of one snapshot checked, no writer held
+/// up (each obeys the constraint already, so what is written after the
+/// snapshot holds it), then recorded in a short transaction.  `between`
+/// runs between the two.
+pub fn validate_alone(
+    kv: &std::sync::Arc<dyn nucleus_kv::Kv>,
+    reg: &Registry,
+    table: &str,
+    name: &str,
+    between: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let same = |t: &Table| {
+        catalog::constraints(std::slice::from_ref(t))
+            .into_iter()
+            .find(|c| c.name == name)
+            .map(|c| c.definition)
+            .or_else(|| {
+                // (A key to another table: that one is not in the slice.)
+                t.foreign_keys
+                    .iter()
+                    .find(|f| f.name == name)
+                    .map(|f| format!("{f:?}"))
+            })
+    };
+    let read = {
+        let txn = kv.begin(nucleus_kv::TxnOptions::read_only())?;
+        let t = catalog::table(&*txn, table)?;
+        if !check_rows(&*txn, reg, &t, name)? {
+            return Ok(());
+        }
+        t
+    };
+    between()?;
+    crate::convert::attempt(kv, |txn| {
+        let t = catalog::table(&*txn, table)?;
+        if t.id != read.id || same(&t) != same(&read) {
+            return Err(Error::object_in_use(format!(
+                "constraint \"{name}\" of relation \"{table}\" changed while its rows were checked"
+            )));
+        }
+        mark_validated(txn, t, name)
+    })
+}
+
+/// `ALTER TABLE table ALTER CONSTRAINT name …`: when its check runs.
+pub(crate) fn alter_timing(
+    txn: &mut dyn KvTxn,
+    table: &str,
+    name: &str,
+    timing: Option<(bool, bool)>,
+) -> Result<()> {
+    let mut t = catalog::table(&*txn, table)?;
+    let Some(fk) = t.foreign_keys.iter_mut().find(|f| f.name == name) else {
+        return Err(
+            if catalog::constraints(std::slice::from_ref(&t))
+                .iter()
+                .any(|c| c.name == name)
+            {
+                Error::wrong_object_type(format!(
+                    "constraint \"{name}\" of relation \"{table}\" is not a foreign key constraint"
+                ))
+            } else {
+                no_constraint(table, name)
+            },
+        );
+    };
+    let Some((deferrable, deferred)) = timing else {
+        return Ok(());
+    };
+    (fk.deferrable, fk.deferred) = (deferrable, deferred);
+    catalog::update_table(txn, &t)
 }
 
 /// The names constraints of `t` already use.
@@ -425,6 +655,9 @@ pub fn build(
         ref_columns: ref_cols,
         on_delete: r.on_delete,
         on_update: r.on_update,
+        validated: true,
+        deferrable: r.deferrable,
+        deferred: r.deferred,
     })
 }
 

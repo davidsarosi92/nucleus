@@ -6228,8 +6228,8 @@ found.  While one is validated the table's other changes wait
 (`55006`); one cut short is taken over by the same statement run again
 (in its transaction or online), else abandoned by the maintenance
 thread or a restore.  It is PostgreSQL's `ADD CONSTRAINT … NOT VALID`
-followed by `VALIDATE CONSTRAINT`, made one statement that needs no
-lock, and F1's write-only state for constraints.
+followed by `VALIDATE CONSTRAINT` (there on their own too, §8.10), made
+one statement that needs no lock, and F1's write-only state for constraints.
 
 **Indexes built online** (`online_index`, issue #18): `CREATE [UNIQUE]
 INDEX CONCURRENTLY name ON t (…)` — and a `CREATE INDEX` run alone whose
@@ -6778,10 +6778,87 @@ parent fails one of the two transactions at commit with `40001`, at any
 isolation level, while children of one parent do not conflict with each
 other.  PostgreSQL blocks on row locks instead.  Index the foreign key
 columns: a parent-side check without such an index reads, and so
-validates, the whole child table.  Not supported: deferrable constraints,
-MATCH FULL.  `DROP TABLE` of a referenced table needs `CASCADE` (which
-drops the referencing constraints); dropping an index a foreign key needs
-is refused (`2BP01`).
+validates, the whole child table.  Not supported: MATCH FULL.  `DROP
+TABLE` of a referenced table needs `CASCADE` (which drops the referencing
+constraints); dropping an index a foreign key needs is refused (`2BP01`).
+
+**Deferred keys** (`deferred`, §M30 A4).
+
+> **New in 0.5.0.** `DEFERRABLE`, `INITIALLY DEFERRED`, `SET CONSTRAINTS`
+> and `ALTER TABLE … ALTER CONSTRAINT`.
+
+```sql
+CREATE TABLE a (id int PRIMARY KEY, b int);
+CREATE TABLE b (id int PRIMARY KEY, a int REFERENCES a DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO b VALUES (1, 1);   -- its row of a is not there yet
+INSERT INTO a VALUES (1, 1);
+COMMIT;                        -- checked here
+```
+
+| A foreign key | is checked |
+|---|---|
+| (nothing said), `NOT DEFERRABLE` | as each statement ends, always |
+| `DEFERRABLE` [`INITIALLY IMMEDIATE`] | the same, unless `SET CONSTRAINTS … DEFERRED` |
+| [`DEFERRABLE`] `INITIALLY DEFERRED` | as the transaction commits, unless `SET CONSTRAINTS … IMMEDIATE` |
+
+- `SET CONSTRAINTS { ALL | [schema.]name, … } { DEFERRED | IMMEDIATE }`
+  holds until the transaction ends; a rollback to a savepoint undoes it.
+  `IMMEDIATE` first checks what waited.  A name is looked for along
+  `search_path` (`42704`); making one wait that is not deferrable is
+  `42809`.  Outside a transaction block it changes nothing.
+- **A `COMMIT` may fail** with `23503`: the transaction is rolled back.
+  A statement outside a block is checked as it ends.
+- What waits is `NO ACTION`'s check and the referencing row's.  `RESTRICT`
+  fails with the statement; `CASCADE`, `SET NULL` and `SET DEFAULT` run
+  with it.
+- `ALTER TABLE t ALTER CONSTRAINT name [[NOT] DEFERRABLE] [INITIALLY
+  DEFERRED | IMMEDIATE]` changes a foreign key that is there; `INITIALLY
+  IMMEDIATE` alone makes it not deferrable, as in a definition.
+- A table is not altered while a key of its, or one to it, is broken in
+  the transaction (`55006`).
+- **How it works:** the lookup is made with the statement, as an
+  immediate key's; only a key found broken is kept, once however many
+  rows have it, and looked up again at the end.  Parents written first
+  leave nothing to keep.  A transaction keeps at most 256 MB of broken
+  keys (some million of them), then the statement fails (`54000`): write
+  the referenced rows first, or commit in parts.
+- A device's writes applied by sync are checked at once, each.
+- Only foreign keys: `UNIQUE`, `PRIMARY KEY` and `CHECK` … `DEFERRABLE`
+  are `0A000`.
+
+**`NOT VALID`** (`fk`, §M30 A4).
+
+> **New in 0.5.0.** `ADD CONSTRAINT … NOT VALID` for foreign keys and
+> checks, and `VALIDATE CONSTRAINT`.
+
+```sql
+ALTER TABLE orders ADD CONSTRAINT orders_customer
+  FOREIGN KEY (customer) REFERENCES customers NOT VALID;  -- at once
+-- … correct the older rows …
+ALTER TABLE orders VALIDATE CONSTRAINT orders_customer;
+```
+
+The constraint is added without reading the table: every write obeys it
+from then on, the rows there may not.  An update is checked against a
+`CHECK` always, against a foreign key only when it changes the key.
+`VALIDATE CONSTRAINT` reads one snapshot and fails at the first row that
+breaks it (`23503`, `23514`; the constraint stays as it was); it holds up
+no writer, and needs no second look, since whatever was written meanwhile
+obeyed the constraint.  Dropping or changing the constraint while it runs
+fails it (`55006`).  In a transaction block it is part of the block.  In
+`CREATE TABLE`, `NOT VALID` has nothing to say: there are no rows.
+`nucleus check` does not report the rows an unvalidated foreign key left.
+
+One corner: a key both unvalidated and deferred, given to a new row and
+taken away again in one transaction, is refused at the commit if an older
+row has the same broken key.
+
+> A table with a deferrable foreign key or an unvalidated constraint is
+> not readable by a release before 0.5.0, nor is a table it references
+> writable there ("unknown table definition version"): it would lose what
+> the constraint says.  Validate it, and make the key `NOT DEFERRABLE`,
+> to go back.
 
 ### 8.11 System catalogs (`ncatalog`; `modules/pg-compat`)
 
@@ -6797,7 +6874,8 @@ column, not repeated below (§8.54).
 > `enums`, `definitions`, `index_advice`, `policies`, `sequences`,
 > `chunk_tables`, `collections`, `streams`, `queues`, `consumers`,
 > `sync_outbox`, `embedding_jobs`, `property_graphs`, `ranges` and
-> `grants`; `nc_catalog.schemas.owner`.
+> `grants`; `nc_catalog.schemas.owner`; `is_validated`, `is_deferrable`
+> and `is_deferred` in `constraints` and `foreign_keys`.
 
 | Table | Rows |
 |-------|------|
@@ -6809,8 +6887,8 @@ column, not repeated below (§8.54).
 | `nc_catalog.segments` | `table_name`, `segment` (id, hex), `rows`, `deleted`, `bytes` (encoded) — each segment of each `column` table (§8.15) |
 | `nc_catalog.columns` | `table_id`, `table_name`, `position`, `name`, `type`, `nullable`, `default_expr`, `in_primary_key`, `comment`, `generated` (`stored`, `embedding`, or NULL), `generation_expr`, `model`, `model_version`, `next_model` (§8.24), `number` (the column's number: given when it is added, kept through renames, type changes and other columns' drops, never given again — gRPC's field numbers, §M16.6b P2) |
 | `nc_catalog.indexes` | `table_id`, `table_name`, `index_id` (0 = primary), `name`, `columns`, `is_unique`, `is_primary`, `key_prefix`, `orderings` (per column, the taught ordering it is indexed in, or NULL), `method` (`btree` or a registered method's, §8.17), `opclasses` (per column, its operator class, or NULL), `options` (`name=value`), `is_ready` (false while it is built online: writers keep it, queries do not use it), `predicate` (a partial index's `WHERE`, or NULL) |
-| `nc_catalog.constraints` | `table_id`, `table_name`, `name`, `kind`, `definition` |
-| `nc_catalog.foreign_keys` | `table_id`, `table_name`, `name`, `columns`, `referenced_table`, `referenced_columns`, `on_delete`, `on_update` |
+| `nc_catalog.constraints` | `table_id`, `table_name`, `name`, `kind`, `definition`, `is_validated`, `is_deferrable`, `is_deferred` (§8.10) |
+| `nc_catalog.foreign_keys` | `table_id`, `table_name`, `name`, `columns`, `referenced_table`, `referenced_columns`, `on_delete`, `on_update`, `is_validated`, `is_deferrable`, `is_deferred` (§8.10) |
 | `nc_catalog.foreign_servers` | `name`, `wrapper`, `owner`, `options` (`key=value` texts) |
 | `nc_catalog.user_mappings` | `server`, `role`, `options` — the current role's own and `PUBLIC`'s; an administrator's: all |
 | `nc_catalog.foreign_tables` | `name`, `server`, `wrapper`, `owner`, `columns`, `options` |

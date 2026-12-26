@@ -32,7 +32,8 @@ pub fn check(txn: &dyn KvTxn, reg: &crate::ext::Registry) -> Result<Vec<String>>
         rows_of.insert(&t.name, check_table(txn, reg, t, &mut problems)?);
     }
     for t in &tables {
-        for fk in &t.foreign_keys {
+        // (One not validated may be broken by the rows older than it.)
+        for fk in t.foreign_keys.iter().filter(|f| f.validated) {
             let Some(parent) = rows_of.get(fk.table.as_str()) else {
                 problems.push(format!(
                     "{}: foreign key {} references missing table {}",

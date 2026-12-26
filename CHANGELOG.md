@@ -30,6 +30,16 @@ release's notes list what changed in them (`scripts/compat.py release`).
   database and works on `public`'s tables; `ncsql`'s `\d`, `\dt`, `\dn`,
   `\di` and `\fks` name the schema.  A sync shape may read a table of any
   schema.
+- Deferrable foreign keys (§M30 A4): `DEFERRABLE`, `INITIALLY DEFERRED`,
+  `SET CONSTRAINTS { ALL | names } { DEFERRED | IMMEDIATE }`, `ALTER TABLE
+  … ALTER CONSTRAINT`: checked as the transaction commits, so tables that
+  reference each other can be filled in any order.
+- `ALTER TABLE … ADD CONSTRAINT … NOT VALID` for foreign keys and checks,
+  and `VALIDATE CONSTRAINT`, which holds up no writer.
+  `nc_catalog.constraints` and `foreign_keys` have `is_validated`,
+  `is_deferrable`, `is_deferred`.  A release before 0.5.0 refuses a table
+  that has such a constraint, and writes to the tables it references; the
+  others it opens as before.
 - `USAGE` on schema `public` is asked for: `REVOKE USAGE ON SCHEMA public
   FROM PUBLIC` was recorded and had no effect.
 - `schema.table.column` and `schema.table.*` name that schema's table

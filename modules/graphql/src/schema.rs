@@ -50,6 +50,8 @@ pub struct ForeignKeyInfo {
     pub table: String,
     /// The referenced columns.
     pub referenced: Vec<String>,
+    /// `NOT VALID`: an older row's referenced row may be missing.
+    pub unvalidated: bool,
 }
 
 /// A scalar type of the schema.
@@ -265,12 +267,13 @@ impl Schema {
                     .cloned()
                     .zip(fk.referenced.iter().cloned())
                     .collect();
-                let nullable = fk.columns.iter().any(|c| {
-                    t.columns
-                        .iter()
-                        .find(|x| &x.name == c)
-                        .is_none_or(|x| x.nullable)
-                });
+                let nullable = fk.unvalidated
+                    || fk.columns.iter().any(|c| {
+                        t.columns
+                            .iter()
+                            .find(|x| &x.name == c)
+                            .is_none_or(|x| x.nullable)
+                    });
                 let by = fk.columns.join("_");
                 // One row: `author` for `author_id`, else the table's name.
                 let one = match fk.columns.as_slice() {
@@ -457,11 +460,13 @@ pub(crate) mod tests {
                         columns: vec!["author_id".into()],
                         table: "authors".into(),
                         referenced: vec!["id".into()],
+                        unvalidated: false,
                     },
                     ForeignKeyInfo {
                         columns: vec!["editor_id".into()],
                         table: "authors".into(),
                         referenced: vec!["id".into()],
+                        unvalidated: false,
                     },
                 ],
                 constraints: vec!["posts_pkey".into(), "a bad name".into()],

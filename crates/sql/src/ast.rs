@@ -1066,6 +1066,13 @@ pub enum Statement {
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION …`: the session's
     /// defaults, those given.
     SetCharacteristics(TxnMode),
+    /// `SET CONSTRAINTS { ALL | names } { DEFERRED | IMMEDIATE }`.
+    SetConstraints {
+        /// The constraints, each with the schema given (`None`: all).
+        names: Option<Vec<(Option<String>, String)>>,
+        /// `DEFERRED`.
+        deferred: bool,
+    },
     /// `SET name = value`.
     Set {
         /// Variable.
@@ -1521,6 +1528,12 @@ pub struct References {
     pub on_delete: FkAction,
     /// `ON UPDATE`.
     pub on_update: FkAction,
+    /// `DEFERRABLE`: its check may wait for the commit.
+    pub deferrable: bool,
+    /// `INITIALLY DEFERRED`: it waits unless `SET CONSTRAINTS` says not.
+    pub deferred: bool,
+    /// `NOT VALID`: the rows there are not checked.
+    pub not_valid: bool,
 }
 
 /// What a foreign key does when the referenced row goes away or changes.
@@ -1559,8 +1572,9 @@ pub enum TableConstraint {
     PrimaryKey(Option<String>, Vec<String>),
     /// `UNIQUE (cols)`.
     Unique(Option<String>, Vec<String>),
-    /// `CHECK (expr)`.
-    Check(Option<String>, String),
+    /// `CHECK (expr) [NOT VALID]`: its name, its text, whether the rows
+    /// there are left unchecked.
+    Check(Option<String>, String, bool),
     /// `FOREIGN KEY (cols) REFERENCES …`.
     ForeignKey {
         /// Name.
@@ -2617,6 +2631,16 @@ pub enum TableChange {
     /// `SET SCHEMA s`: the table, its indexes and the sequences its
     /// columns own.
     SetSchema(String),
+    /// `VALIDATE CONSTRAINT name`.
+    ValidateConstraint(String),
+    /// `ALTER CONSTRAINT name [[NOT] DEFERRABLE] [INITIALLY …]`.
+    AlterConstraint {
+        /// The foreign key.
+        name: String,
+        /// Whether it is deferrable, and deferred at first (`None`: as
+        /// it was).
+        timing: Option<(bool, bool)>,
+    },
     /// `RENAME [COLUMN] a TO b`.
     RenameColumn {
         /// The column.

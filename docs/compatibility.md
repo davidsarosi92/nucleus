@@ -45,9 +45,10 @@ refused, naming both, and older ones still read:
 | key wrapping | disk | 1 | `crates/crypto/src/keys.rs` |
 | catalog keyspace | disk | 1 | `crates/sql/src/catalog.rs` |
 | key encoding | disk | 2 | `crates/sql/src/catalog.rs` |
-| tables | disk | 36 | `crates/sql/src/catalog.rs` |
+| tables | disk | 37 | `crates/sql/src/catalog.rs` |
 | orderings | disk | 1 | `crates/sql/src/catalog.rs` |
 | rows | disk | 4 | `crates/sql/src/encoding.rs` |
+| schemas | disk | 1 | `crates/sql/src/schemas.rs` |
 | enums | disk | 2 | `crates/sql/src/enums.rs` |
 | roles | disk | 1 | `crates/sql/src/roles.rs` |
 | privileges | disk | 1 | `crates/sql/src/privileges.rs` |

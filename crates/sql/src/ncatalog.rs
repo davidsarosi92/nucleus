@@ -620,6 +620,9 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("name", T),
             ("kind", T),
             ("definition", T),
+            ("is_validated", B),
+            ("is_deferrable", B),
+            ("is_deferred", B),
         ],
     ),
     (
@@ -633,6 +636,9 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("referenced_columns", TA),
             ("on_delete", T),
             ("on_update", T),
+            ("is_validated", B),
+            ("is_deferrable", B),
+            ("is_deferred", B),
         ],
     ),
     (
@@ -1885,6 +1891,9 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     text(c.name),
                     text(kind),
                     text(c.definition),
+                    Value::Bool(c.validated),
+                    Value::Bool(c.deferrable),
+                    Value::Bool(c.deferred),
                 ]);
             }
         }
@@ -1901,6 +1910,9 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                         parent.map_or(Value::Null, |p| names(p, &fk.ref_columns)),
                         text(fk.on_delete.sql().to_lowercase()),
                         text(fk.on_update.sql().to_lowercase()),
+                        Value::Bool(fk.validated),
+                        Value::Bool(fk.deferrable),
+                        Value::Bool(fk.deferred),
                     ]);
                 }
             }
