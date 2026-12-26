@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Three nodes with TLS between them and to clients.  In two steps:
+#
+#   helm install nucleus <chart> -f cluster.yaml --set cluster.initialize=true --wait --wait-for-jobs
+#   helm upgrade nucleus <chart> -f cluster.yaml
+#
+# The certificate names the pods and the Service, for a release `nucleus`
+# in the namespace `db`:
+#   *.nucleus-headless.db.svc.cluster.local
+#   nucleus.db.svc.cluster.local
+mode: cluster
+
+cluster:
+  replicas: 3
+
+auth:
+  existingSecret: nucleus-admin
+
+tls:
+  enabled: true
+  existingSecret: nucleus-tls
+
+server:
+  cache: 1GB
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 4Gi
+  limits:
+    memory: 4Gi
+
+persistence:
+  size: 100Gi
+
+# One node a machine, always.
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: nucleus
+            app.kubernetes.io/instance: nucleus
+            app.kubernetes.io/component: server

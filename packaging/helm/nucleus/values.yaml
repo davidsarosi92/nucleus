@@ -1,0 +1,182 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The defaults: one server, its database on a volume of its own, a random
+# password made at the install.  README.md explains the choices;
+# values.schema.json checks what is given.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/davidsarosi92/nucleus
+  # The chart's appVersion unless given.
+  tag: ""
+  # sha256:…; instead of the tag when given.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# single: one server.  cluster: nodes that share the data as ranges, SQL
+# served on every one.  A release does not change from one to the other.
+mode: single
+
+cluster:
+  # Nodes; each range is kept on votersPerRange of them.
+  replicas: 3
+  # The first of a new cluster's two steps (README.md, "A cluster"): true
+  # makes the first node's directory (nucleus cluster init) and starts no
+  # node; false, the second step and from then on, runs the nodes.
+  initialize: false
+  # Fixed when the cluster is made: 1 to 7 copies of each range, and where
+  # timestamps come from (oracle, hlc or hlc:<ms>).
+  votersPerRange: 3
+  timestamps: oracle
+  # Seconds a node is unheard before its copies are made again elsewhere.
+  nodeDeadAfter: 300
+  # Seconds versions written over are kept: how long a transaction may run.
+  nodeHistory: 14400
+  # Seconds a restarted node is ready before the next is restarted.
+  minReadySeconds: 30
+  # The Kubernetes cluster's DNS domain, for the nodes' addresses.
+  clusterDomain: cluster.local
+  podDisruptionBudget:
+    # At most one node away at a time in a drain.
+    enabled: true
+
+auth:
+  # The administrator of a database that has none of its own yet.
+  username: nucleus
+  # Empty: 24 random characters, made once and kept in the release's
+  # Secret.  Prefer existingSecret to a password written here.
+  password: ""
+  # A Secret of yours instead, its password under passwordKey.  It must not
+  # be empty (README.md, "The password").
+  existingSecret: ""
+  passwordKey: password
+
+tls:
+  enabled: false
+  # A kubernetes.io/tls Secret (tls.crt, tls.key); a cluster's also has
+  # ca.crt, which its nodes check each other against.
+  existingSecret: ""
+
+server:
+  # The page cache (--cache; the server's default is 128MB) and the decoded
+  # index objects (--index-cache; a quarter of the memory limit).
+  cache: ""
+  indexCache: ""
+  # How long snapshots stay readable (--history: 7d, 12h; single only).
+  history: ""
+  # A newer release opening the database: auto raises its level at once,
+  # hold keeps the way back open (docs/upgrading.md).
+  upgrade: auto
+  # A copy on the same volume before the level is raised: "on" or "off".
+  upgradeBackup: "on"
+
+# PostgreSQL's protocol too, on 5432 (single only: on a cluster it would
+# serve the node's own store, not the cluster's data).
+pgCompat:
+  enabled: false
+
+# Flags of `nucleus server` this file has no value for, with what they need.
+extraArgs: []
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
+
+persistence:
+  size: 10Gi
+  # Empty: the cluster's default class.
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  annotations: {}
+
+service:
+  type: ClusterIP
+  port: 20035
+  pgPort: 5432
+  annotations: {}
+  # For front ends turned on by extraArgs: {name, port, targetPort}.
+  extraPorts: []
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    memory: 1Gi
+
+# Timings; the endpoints are the server's (/health/live, /health/ready).
+# A long recovery is alive and not ready: only /health/live restarts a pod.
+probes:
+  startup:
+    periodSeconds: 2
+    timeoutSeconds: 2
+    failureThreshold: 60
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 2
+
+# SIGTERM ends with a checkpoint; one cut short loses nothing committed,
+# the next start replays the log.
+terminationGracePeriodSeconds: 120
+
+serviceMonitor:
+  # Needs the Prometheus Operator, as prometheusRule does.
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  # What your Prometheus selects ServiceMonitors by.
+  labels: {}
+  # Needed with tls.enabled: how Prometheus checks the certificate.
+  tlsConfig: {}
+
+prometheusRule:
+  # In one release a Prometheus: most rules cover every nucleus it scrapes.
+  enabled: false
+  labels: {}
+  # Left out of files/nucleus.rules.yml.  These two read node_exporter and
+  # would cover every disk of every machine; volumeAlerts replaces them.
+  disabledAlerts:
+    - NucleusDiskSpaceLow
+    - NucleusDiskFillingUp
+  # The same two for this release's volumes, from the kubelet's metrics.
+  volumeAlerts: true
+
+serviceAccount:
+  create: true
+  name: ""
+  # For a cloud's workload identity (backups to a bucket, a KMS root key).
+  annotations: {}
+
+# The image's user; everything the server writes is under /data and /tmp.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+# Empty: a cluster's nodes prefer machines of their own.
+affinity: {}
+topologySpreadConstraints: []

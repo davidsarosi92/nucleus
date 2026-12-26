@@ -3,6 +3,7 @@
     {
       "name": "DS_PROMETHEUS",
       "label": "Prometheus",
+      "description": "The Prometheus that scrapes nucleus",
       "type": "datasource",
       "pluginId": "prometheus",
       "pluginName": "Prometheus"
@@ -20,15 +21,29 @@
       "id": "prometheus",
       "name": "Prometheus",
       "version": "1.0.0"
+    },
+    {
+      "type": "panel",
+      "id": "stat",
+      "name": "Stat",
+      "version": ""
+    },
+    {
+      "type": "panel",
+      "id": "timeseries",
+      "name": "Time series",
+      "version": ""
     }
   ],
-  "title": "nucleus",
+  "id": null,
+  "title": "Nucleus database server",
   "uid": "nucleus-overview",
   "tags": [
     "nucleus",
-    "database"
+    "database",
+    "prometheus"
   ],
-  "description": "nucleus server --metrics (PLAN.md §M14.18 O2; DOCS.md §8.39)",
+  "description": "A nucleus database server (https://nucleusdb.org), from the metrics of `nucleus server --metrics`: readiness, sessions, statements and their latency, transactions, the page cache, the write-ahead log, the data file, logins, embedding models, backups and restore tests.",
   "timezone": "browser",
   "schemaVersion": 39,
   "version": 1,
@@ -311,7 +326,8 @@
             "lastNotNull"
           ]
         },
-        "colorMode": "value"
+        "colorMode": "value",
+        "textMode": "name"
       }
     },
     {
@@ -822,7 +838,20 @@
         "defaults": {
           "unit": "s"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "failures"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
       },
       "targets": [
         {

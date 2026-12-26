@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# One server, larger than the defaults, its password from a Secret of
+# yours, PostgreSQL's protocol too, backed up to a second volume, watched
+# by the Prometheus Operator.
+#
+#   openssl rand -hex 24 | tr -d '\n' |
+#     kubectl create secret generic nucleus-admin --from-file=password=/dev/stdin
+#   helm install nucleus <chart> -f single.yaml
+mode: single
+
+auth:
+  existingSecret: nucleus-admin
+
+pgCompat:
+  enabled: true
+
+server:
+  cache: 1GB
+  history: 7d
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 4Gi
+  limits:
+    memory: 4Gi
+
+persistence:
+  size: 100Gi
+
+# A claim made beforehand, on storage apart from the database's.
+extraArgs:
+  - --backup-to
+  - /backups/nucleus
+  - --backup-every
+  - 1d
+  - --backup-keep
+  - "4"
+extraVolumes:
+  - name: backups
+    persistentVolumeClaim:
+      claimName: nucleus-backups
+extraVolumeMounts:
+  - name: backups
+    mountPath: /backups
+
+serviceMonitor:
+  enabled: true
+  labels:
+    release: prometheus
+prometheusRule:
+  enabled: true
+  labels:
+    release: prometheus

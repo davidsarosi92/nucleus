@@ -1,0 +1,82 @@
+{{- if and (eq .Values.mode "cluster") .Values.cluster.initialize }}
+# A new cluster's first step: the first node's directory made on the claim
+# its pod will use, once.  Run again it changes nothing: `nucleus cluster
+# init` refuses a directory that is a node already.  The next step's
+# upgrade removes the Job and keeps the claim.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "nucleus.firstClaim" . }}
+  labels:
+    {{- include "nucleus.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    {{- with .Values.persistence.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- include "nucleus.claimSpec" . | nindent 2 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "nucleus.fullname" . }}-initialize
+  labels:
+    {{- include "nucleus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: initialize
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        {{- include "nucleus.releaseLabels" . | nindent 8 }}
+        app.kubernetes.io/component: initialize
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "nucleus.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: initialize
+          image: {{ include "nucleus.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - cluster
+            - init
+            - /data/db
+            - --address
+            - {{ include "nucleus.nodeAddress" (dict "root" . "ordinal" 0) | quote }}
+            - --replicas
+            - {{ .Values.cluster.votersPerRange | int | quote }}
+            - --timestamps
+            - {{ .Values.cluster.timestamps | quote }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "nucleus.firstClaim" . }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}

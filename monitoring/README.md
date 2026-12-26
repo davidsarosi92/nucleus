@@ -29,5 +29,13 @@ the data directory's file system with a `mountpoint` matcher.
 monitoring/test.sh target/debug/nucleus   # promtool, prometheus, otelcol on the PATH
 ```
 
+On Kubernetes the Helm chart (`packaging/helm/nucleus`) brings the scrape
+job and these rules (`serviceMonitor.enabled`, `prometheusRule.enabled`);
+its `files/nucleus.rules.yml` is a copy of the file here: change both.
+
+`grafana/nucleus.json` is in the form grafana.com takes (its data source
+an input, `id` null): the same file is imported by hand and published
+there.  A change is published as a new revision of the same dashboard.
+
 Licence: MIT, as the examples — copy the rules and the dashboard into
 your own configuration (`LICENSE`; the repository's `COPYRIGHT`).

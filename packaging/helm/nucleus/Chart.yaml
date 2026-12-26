@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Dávid Sárosi
+# SPDX-License-Identifier: AGPL-3.0-only
+apiVersion: v2
+name: nucleus
+description: The nucleus database server — SQL, documents, vectors, text search, time series and graphs — as a single server or a cluster
+type: application
+# The chart's own version; appVersion is the server's (Cargo.toml).
+version: 0.1.0
+appVersion: "0.4.9"
+kubeVersion: ">=1.27.0-0"
+home: https://nucleusdb.org/
+sources:
+  - https://github.com/davidsarosi92/nucleus
+keywords:
+  - database
+  - sql
+  - documents
+  - vectors
+maintainers:
+  - name: Dávid Sárosi
+    url: https://github.com/davidsarosi92
+annotations:
+  artifacthub.io/license: AGPL-3.0-only
+  artifacthub.io/prerelease: "true"

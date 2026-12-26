@@ -37,6 +37,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   that is not there is refused.
 - Fixed: `nucleus migrate diff` dropped a `serial` column's sequence a
   second time after its table, so that `down` failed.
+- A Helm chart (`packaging/helm/nucleus`, §M30 B4): a single server or a
+  cluster of three nodes or more, with TLS, health checks, and the
+  Prometheus Operator's scrape job and alerts.
+- The Grafana dashboard is in the form grafana.com takes; its Version
+  panel shows the version, not 1.
 - Drivers for Go (`nucleus-go`: an API of its own and `database/sql`) and
   .NET (`Nucleus.Data`: ADO.NET), each written on nucleus's protocol,
   without dependencies (§M30 B2, B3).

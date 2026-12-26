@@ -66,6 +66,28 @@ jobs:
   # Modules built to leave the repository (PLAN.md §M14.19): the boundary
   # check in both directions, and each module built and tested from its
   # packaged form alone.
+  # The Helm chart (PLAN.md §M30 B4): of this version, its alert rules the
+  # monitoring's own, and every way of installing it rendering.
+  helm:
+    name: Helm chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Lint and render
+        run: |
+          c=packaging/helm/nucleus
+          cmp monitoring/prometheus/nucleus.rules.yml $c/files/nucleus.rules.yml
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          grep -qx "appVersion: \"$v\"" $c/Chart.yaml
+          helm lint --strict $c
+          helm template n $c >/dev/null
+          for f in $c/examples/*.yaml; do helm template n $c -f "$f" >/dev/null; done
+          helm template n $c -f $c/examples/cluster.yaml --set cluster.initialize=true >/dev/null
+          helm template n $c --set serviceMonitor.enabled=true --set prometheusRule.enabled=true >/dev/null
+          if helm template n $c --set mode=cluster --set cluster.replicas=2 >/dev/null 2>&1; then
+            echo "a cluster of two nodes was accepted"; exit 1
+          fi
+
   modules:
     name: module boundaries and detachability
     runs-on: ubuntu-latest

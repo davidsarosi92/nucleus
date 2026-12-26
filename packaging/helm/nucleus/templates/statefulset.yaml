@@ -1,0 +1,231 @@
+{{- include "nucleus.validate" . }}
+{{- $cluster := eq .Values.mode "cluster" }}
+{{- $root := . }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "nucleus.fullname" . }}
+  labels:
+    {{- include "nucleus.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "nucleus.headless" . }}
+  {{- if not $cluster }}
+  replicas: 1
+  {{- else if .Values.cluster.initialize }}
+  # The first node's directory is being made (initialize.yaml).
+  replicas: 0
+  {{- else }}
+  replicas: {{ .Values.cluster.replicas }}
+  {{- end }}
+  {{- if $cluster }}
+  # Started together — a node alone serves nothing — and updated one by one.
+  podManagementPolicy: Parallel
+  minReadySeconds: {{ .Values.cluster.minReadySeconds }}
+  {{- end }}
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "nucleus.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- include "nucleus.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "nucleus.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if $cluster }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "nucleus.selectorLabels" . | nindent 20 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: nucleus
+          image: {{ include "nucleus.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          # The database in a directory of the volume, not its root: its
+          # keys and an upgrade's backup are files beside the directory.
+          args:
+            - server
+            - /data/db
+            - --listen
+            - 0.0.0.0:20035
+            - --metrics
+            - 0.0.0.0:20037
+            - --user
+            - {{ .Values.auth.username | quote }}
+            {{- if .Values.tls.enabled }}
+            - --tls-cert
+            - /tls/tls.crt
+            - --tls-key
+            - /tls/tls.key
+            {{- else }}
+            # For the health checks over plain HTTP beyond loopback.
+            - --insecure
+            {{- end }}
+            {{- if $cluster }}
+            - --join
+            {{- $nodes := list }}
+            {{- range $i := until (int .Values.cluster.replicas) }}
+            {{- $nodes = append $nodes (include "nucleus.nodeAddress" (dict "root" $root "ordinal" $i)) }}
+            {{- end }}
+            - {{ join "," $nodes | quote }}
+            - --advertise
+            - {{ printf "$(POD_NAME).%s.%s.svc.%s:20035" (include "nucleus.headless" .) .Release.Namespace .Values.cluster.clusterDomain | quote }}
+            - --cluster-sql
+            - 0.0.0.0:20041
+            - --replica-user
+            - {{ .Values.auth.username | quote }}
+            - --node-dead-after
+            - {{ .Values.cluster.nodeDeadAfter | int | quote }}
+            - --node-history
+            - {{ .Values.cluster.nodeHistory | int | quote }}
+            {{- if .Values.tls.enabled }}
+            - --peer-tls-ca
+            - /tls/ca.crt
+            {{- end }}
+            {{- end }}
+            {{- if .Values.pgCompat.enabled }}
+            - --pg-compat
+            - 0.0.0.0:5432
+            {{- end }}
+            {{- with .Values.server.cache }}
+            - --cache
+            - {{ . | quote }}
+            {{- end }}
+            {{- with .Values.server.indexCache }}
+            - --index-cache
+            - {{ . | quote }}
+            {{- end }}
+            {{- with .Values.server.history }}
+            - --history
+            - {{ . | quote }}
+            {{- end }}
+            - --upgrade
+            - {{ .Values.server.upgrade | quote }}
+            - --upgrade-backup
+            - {{ .Values.server.upgradeBackup | quote }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: NUCLEUS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "nucleus.secretName" . }}
+                  key: {{ include "nucleus.secretKey" . }}
+            {{- if $cluster }}
+            # The nodes log in to each other as the same administrator.
+            - name: NUCLEUS_REPLICA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "nucleus.secretName" . }}
+                  key: {{ include "nucleus.secretKey" . }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: ncp
+              containerPort: 20035
+            - name: metrics
+              containerPort: 20037
+            {{- if $cluster }}
+            - name: sql
+              containerPort: 20041
+            {{- end }}
+            {{- if .Values.pgCompat.enabled }}
+            - name: pg
+              containerPort: 5432
+            {{- end }}
+          startupProbe:
+            {{- include "nucleus.probe" (dict "root" . "path" "/health/live" "timings" .Values.probes.startup) | nindent 12 }}
+          livenessProbe:
+            {{- include "nucleus.probe" (dict "root" . "path" "/health/live" "timings" .Values.probes.liveness) | nindent 12 }}
+          readinessProbe:
+            {{- include "nucleus.probe" (dict "root" . "path" "/health/ready" "timings" .Values.probes.readiness) | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+  # (Labels that never change: a StatefulSet's claims cannot be altered.)
+  volumeClaimTemplates:
+    - apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data
+        labels:
+          {{- include "nucleus.releaseLabels" . | nindent 10 }}
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        {{- include "nucleus.claimSpec" . | nindent 8 }}

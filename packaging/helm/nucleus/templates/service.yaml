@@ -1,0 +1,55 @@
+# What clients connect to: the server, or any node of the cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "nucleus.fullname" . }}
+  labels:
+    {{- include "nucleus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: client
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "nucleus.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: nucleus
+      port: {{ .Values.service.port }}
+      targetPort: {{ if eq .Values.mode "cluster" }}sql{{ else }}ncp{{ end }}
+    {{- if .Values.pgCompat.enabled }}
+    - name: postgresql
+      port: {{ .Values.service.pgPort }}
+      targetPort: pg
+    {{- end }}
+    {{- with .Values.service.extraPorts }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+# The pods' own names (a cluster's nodes reach each other by them, ready or
+# not) and their metrics.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "nucleus.headless" . }}
+  labels:
+    {{- include "nucleus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: headless
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "nucleus.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: ncp
+      port: 20035
+      targetPort: ncp
+    - name: metrics
+      port: 20037
+      targetPort: metrics
+    {{- if eq .Values.mode "cluster" }}
+    - name: sql
+      port: 20041
+      targetPort: sql
+    {{- end }}

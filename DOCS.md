@@ -72,7 +72,7 @@
 | `playground` | — | the console's page on the browser edition, the tutorial as its tour; `build.sh` (a static site), `test.mjs` (headless Chrome) | §M14.17 |
 | `examples/extension` | `nucleus-example-extension` (binary `geo-demo`) | the sample module `geo`: a type, a function, a catalog view; the guide for writing a module (its README) | §M14.19 ✅ |
 | `scripts` | — | `package.sh` (archives, `.deb`, `.rpm`, the Windows `.msi`, the macOS `.pkg` by `macos-pkg.sh`), `installer-art.py` (the installer's pictures), `release-mirror.sh` (a release copied to Spaces), `msi-test.sh` / `pkg-test.sh` (the installers installed, upgraded, removed), `package-repos.sh` / `package-repos-test.sh` (the apt and dnf repositories), `selinux-policy.sh` (the SELinux policy module), `rhel-test.sh` (the `.rpm` and the policy on RHEL's and Fedora's userland), `install.sh` / `install.ps1` (a release installed, its sums checked), `manifests.sh` (the Homebrew formula, the winget manifests), `image-context.sh` (the image's build context), `psql-smoke.sh`, `driver-tests.sh`, `ci-tools.sh` (CI's tools for running its scripts locally), `precheck.sh` (what CI would find on other platforms, before a push), `s3-test.sh`, `kms-test.sh`; `gen-word-breaks.py`, `gen-stop-words.py` (the text analyzers' tables, §8.19) | §M6, §M12, §M14.8, §M14.17, §M14.21 |
-| `packaging` | — | the container image's `Dockerfile` (§6.3), the installers' sources (`windows`, `macos`), the SELinux policy (`selinux`: `nucleus.te`, `.fc`, `.if`) | §M14.17, §M28 |
+| `packaging` | — | the container image's `Dockerfile` (§6.3), the installers' sources (`windows`, `macos`), the SELinux policy (`selinux`: `nucleus.te`, `.fc`, `.if`), the Helm chart (`helm/nucleus`) | §M14.17, §M28, §M30 |
 | `monitoring` | — | Prometheus alert rules and their `promtool` tests, a Grafana dashboard, `test.sh` (the real Prometheus and OpenTelemetry Collector against a server; MIT, to copy from) (§8.39) | §M14.18 |
 | `docs/llm.md` | — | the dialect for AI models: what there is, what is missing and what to use instead, the catalog, hints, the analyzer | §M14.10 ✅ |
 | `docs/memory.md` | — | the guide to memory for AI applications: a knowledge base with citations, a memory per user, read records, erasure, backups — in SQL, Python, JavaScript and over MCP | §M14.24 ✅ |
@@ -2403,6 +2403,21 @@ and UBI 8, 9 and 10 (the signatures checked; on UBI 9 with SELinux's
 targeted policy, `nucleus-selinux` comes with it), and gpgv on the
 indexes.  A noarch package (`nucleus-selinux`) goes into every
 architecture's directory, since dnf reads only `$basearch`'s.
+
+**Kubernetes** (§M30 B4; `packaging/helm/nucleus`, its README the how-to).
+A Helm chart: a StatefulSet of one server, or of a cluster's nodes
+(§6.7).  The database is `/data/db` on the volume, so that its keyring,
+root key and upgrade backup, files beside the directory, are on it too.
+Startup and liveness ask `/health/live`, readiness `/health/ready`, so a
+long recovery is not restarted; without TLS the server runs with
+`--insecure`, as the kubelet reads them beyond loopback.  A cluster is
+made in two steps: `cluster.initialize=true` runs `nucleus cluster init`
+once on the first pod's volume, no node running; the upgrade after it
+starts every node with the same `--join` list.  A first node whose volume
+is lost so joins again instead of beginning a second cluster.
+`serviceMonitor` and `prometheusRule` bring §8.39's scrape job and alerts.
+
+> **New in 0.5.0.** A Helm chart, for a single server or a cluster on Kubernetes.
 
 **On a DigitalOcean Droplet** (§M28 D5; `packaging/digitalocean/user-data.sh`,
 how-to: `docs/digitalocean.md`).  DigitalOcean's Managed Databases run

@@ -1,0 +1,43 @@
+{{- $name := include "nucleus.fullname" . }}
+{{- $ns := .Release.Namespace }}
+{{- $cluster := eq .Values.mode "cluster" }}
+{{- if and $cluster .Values.cluster.initialize }}
+Step 1 of 2: the first node's directory is being made; no node runs yet.
+
+  kubectl -n {{ $ns }} wait --for=condition=complete job/{{ $name }}-initialize --timeout=5m
+
+Then step 2, the same command as an upgrade, with your values and
+
+  helm upgrade {{ .Release.Name }} … --set cluster.initialize=false
+{{- else }}
+nucleus {{ default .Chart.AppVersion .Values.image.tag }} — a preview, not for production use — {{ if $cluster }}as a cluster of {{ .Values.cluster.replicas }} nodes{{ else }}as a single server{{ end }}, inside the cluster at
+
+  {{ $name }}.{{ $ns }}.svc.{{ .Values.cluster.clusterDomain }}:{{ .Values.service.port }}
+{{- if .Values.pgCompat.enabled }}
+  {{ $name }}.{{ $ns }}.svc.{{ .Values.cluster.clusterDomain }}:{{ .Values.service.pgPort }} (PostgreSQL's protocol)
+{{- end }}
+
+The user is {{ .Values.auth.username }}; its password:
+
+  kubectl -n {{ $ns }} get secret {{ include "nucleus.secretName" . }} -o go-template='{{ printf "{{index .data %q | base64decode}}" (include "nucleus.secretKey" .) }}'
+
+A shell:
+
+  kubectl -n {{ $ns }} exec -it {{ $name }}-0 -- nucleus sql -h localhost:{{ if $cluster }}20041{{ else }}20035{{ end }} -U {{ .Values.auth.username }}
+{{- if $cluster }}
+
+The nodes:
+
+  kubectl -n {{ $ns }} exec -it {{ $name }}-0 -- nucleus cluster nodes -h localhost:20041 -U {{ .Values.auth.username }}
+{{- if .Release.IsInstall }}
+
+A new cluster is made in two steps, cluster.initialize=true first.  Unless
+the volumes of one made before are here, these nodes wait for a cluster that
+does not exist: uninstall, delete their claims, begin with step 1 (README.md).
+{{- end }}
+{{- end }}
+{{- if not .Values.tls.enabled }}
+
+Without TLS (tls.enabled), statements and rows cross the network in the clear.
+{{- end }}
+{{- end }}

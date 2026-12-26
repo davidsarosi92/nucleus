@@ -1,0 +1,52 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- $disabled := .Values.prometheusRule.disabledAlerts }}
+{{- $rules := list }}
+{{- /* files/nucleus.rules.yml: monitoring/prometheus/'s, a copy CI compares. */}}
+{{- range $group := (.Files.Get "files/nucleus.rules.yml" | fromYaml).groups }}
+{{- range $rule := $group.rules }}
+{{- if not (has $rule.alert $disabled) }}
+{{- $rules = append $rules $rule }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $claims := printf "namespace=%q, persistentvolumeclaim=~%q" .Release.Namespace (printf "data-%s-[0-9]+" (include "nucleus.fullname" .)) }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "nucleus.fullname" . }}
+  labels:
+    {{- include "nucleus.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    {{- if $rules }}
+    - name: nucleus
+      rules:
+        {{- toYaml $rules | nindent 8 }}
+    {{- end }}
+    {{- if .Values.prometheusRule.volumeAlerts }}
+    - name: nucleus-volumes
+      rules:
+        - alert: NucleusVolumeSpaceLow
+          expr: |-
+            kubelet_volume_stats_available_bytes{ {{- $claims -}} }
+              / kubelet_volume_stats_capacity_bytes{ {{- $claims -}} } < 0.10
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: {{ "{{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} has less than 10% free" | quote }}
+            runbook: "DOCS.md §8.39 NucleusDiskSpaceLow"
+        - alert: NucleusVolumeFillingUp
+          expr: |-
+            predict_linear(kubelet_volume_stats_available_bytes{ {{- $claims -}} }[6h], 24 * 3600) < 0
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{ "{{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} fills within a day at this rate" | quote }}
+            runbook: "DOCS.md §8.39 NucleusDiskFillingUp"
+    {{- end }}
+{{- end }}

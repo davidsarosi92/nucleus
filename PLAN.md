@@ -22985,13 +22985,141 @@ has the feature), DOCS, changelog.
   range types.
 - **A7 — sessions.**  `PREPARE` / `EXECUTE` / `DEALLOCATE`, `LISTEN` /
   `NOTIFY` (delivered at the commit), advisory locks.
-- **A8 — functions and triggers.**  `CREATE FUNCTION … LANGUAGE sql`
-  first; triggers over it.  A procedural language is a decision of its
-  own.
+- **A8 — stored functions, procedures and triggers**, whole (the owner,
+  2026-12-26), PostgreSQL's as its documentation describes them.  In
+  steps:
+  - *F1 — SQL routines:* `CREATE [OR REPLACE] FUNCTION | PROCEDURE …
+    LANGUAGE sql`, `CALL`, `IN` / `OUT` / `INOUT` / `VARIADIC` arguments
+    and defaults, `RETURNS TABLE | SETOF`, `IMMUTABLE | STABLE |
+    VOLATILE`, `STRICT`, `SECURITY DEFINER`, overloading, `EXECUTE`
+    privileges, `DROP` and what depends on one.
+  - *F2 — seen and switched off:* `nc_catalog.routines` and
+    `nc_catalog.triggers` (arguments, language, owner, definition,
+    enabled), `information_schema.routines` and `triggers`, `pg_proc` and
+    `pg_trigger`, `psql`'s `\df`.  `ALTER FUNCTION | PROCEDURE … DISABLE |
+    ENABLE` — ours, PostgreSQL has it for triggers alone: one switched off
+    stays, its definition and privileges kept, and a call is an error that
+    says so, never a silent nothing.
+  - *F3 — triggers:* `BEFORE | AFTER | INSTEAD OF`, `INSERT`, `UPDATE [OF
+    …]`, `DELETE`, `TRUNCATE`, for each row or statement, `WHEN`,
+    transition tables, constraint triggers (over A4's deferral), `ALTER
+    TABLE … DISABLE | ENABLE TRIGGER name | ALL`; event triggers for DDL.
+  - *F4 — PL/pgSQL:* variables, `IF`, `CASE`, loops, cursors, `RETURN
+    NEXT | QUERY`, `EXECUTE`, `RAISE`, `EXCEPTION` blocks, `COMMIT` and
+    `ROLLBACK` in a procedure, `DO`.  Bounded as every statement is: the
+    budgets and cancellation (§9), a depth for calls and triggers.
+  - *A routine writes its own database only* (the owner, 2026-12-26).  A
+    function, procedure, trigger or schedule may read a foreign table or
+    an attached server's schema; writing one is refused (`0A000`: it may
+    be allowed later), where it is made if its text shows it, and always
+    where it runs — a view over a foreign table and `EXECUTE`'s text are
+    caught there.  Nor is a routine called through a foreign server.  Why:
+    another system's write does not roll back with ours, and a retried
+    transaction would send it twice.  A read goes by the login of the role
+    the routine runs as, so the guide warns of `SECURITY DEFINER`: it
+    lends the owner's login there for what the routine reads.  A cluster's
+    nodes are one database: there it all works, wherever the rows are.
+  - *How far a statement reaches* (agreed with the owner, 2026-12-26):
+    `database` — this one, any schema, any node of its cluster —,
+    `server` — another database of this server (A11), `db.schema.table`
+    —, `remote` — an attached server, a foreign table, a file.  It
+    follows from where a table is; nobody writes it in a query.  Only
+    `database` is written by a routine, has foreign keys, shares a
+    transaction.  `EXPLAIN` and `nc_catalog.routines` show it, a refusal
+    names it.  `REACH database | server | remote` on a routine is the
+    furthest it may read, checked where it runs, a setting of the
+    database the limit for all.  If writes further out are ever allowed,
+    `server` comes first: both stores are one process's.
+  - *F5 — a guide*, `docs/procedures.md`: writing one, calling, listing
+    and switching one off, binding it to each event, with examples that
+    CI runs.
+    Set apart as warnings there, in `DOCS.md`, `docs/llm.md` and the
+    website, not in a subordinate clause (the owner, 2026-12-26): what
+    `SECURITY DEFINER` lends to whoever may call the routine, the owner's
+    login on other systems too, with the safe way beside it (`REVOKE
+    EXECUTE … FROM PUBLIC`, a role of its own with few rights, a fixed
+    `search_path`); and that another system is read, never written.
 - **A9 — forms met missing on the way** (the owner, 2026-12-26: collect
   them and build them in): `CREATE VIEW`; set-returning functions in the
   select list (`SELECT unnest(a)`, `generate_series`, `json_each`);
   dollar-quoted strings (`$$ … $$`, which A8 needs anyway); `json[]`.
+- **A10 — schedules** (the owner, 2026-12-26; after A8).  `CREATE SCHEDULE
+  name CRON '0 3 * * *' [TIME ZONE 'Europe/Budapest'] AS statement` — a
+  `CALL`, or any one statement —, or `EVERY '15 minutes'` where a cron
+  line says it badly.  Cron's five fields and `@daily`'s kind, a mistake
+  refused when it is made, with the next runs shown.  What cron leaves
+  open is settled:
+  - it runs as its owner, by the owner's privileges as they are then;
+  - its time zone is its own (UTC unless said), and a night when the clock
+    is changed runs it once: not twice, not never;
+  - a run still going is not joined by a second: that one is skipped, and
+    recorded;
+  - runs missed while the server was down are made up by one run, or by
+    none (`ON MISSED RUN | SKIP`);
+  - a time limit; a failure recorded and counted in the metrics;
+  - on a cluster one node runs it, once per time due; where a node was
+    lost in the middle and the end cannot be known, it is not run again:
+    a warning in the server's log, and `unknown` in the history (agreed
+    with the owner, 2026-12-26);
+  - `ALTER SCHEDULE … DISABLE | ENABLE`, `RUN SCHEDULE name` now,
+    `nc_catalog.schedules` (next run, last result) and
+    `nc_catalog.schedule_runs` (kept for a time).
+  - `ON BRANCH name` runs it on that branch (agreed with the owner,
+    2026-12-26); without it, on the main one only.  One schedule, one
+    branch; all are kept and listed on the main one.  A branch dropped
+    switches its schedules off: `DROP BRANCH` names them, the log warns,
+    `nc_catalog.schedules` gives the reason.  Never on the main branch
+    instead, and not on again by itself when a branch of that name is
+    made: `ENABLE` is a person's.  `RESET BRANCH` leaves them on.
+  An embedded database runs them only while it is open, and only if asked.
+- **A11 — several databases in one server** (the owner, 2026-12-26).
+  `CREATE DATABASE name [OWNER r]`, `ALTER`, `DROP DATABASE [WITH
+  (FORCE)]`, `nc_catalog.databases`, `pg_database`, `psql`'s `\l` and
+  `\c`.  Each is a store of its own (its files, WAL, keyring, snapshots
+  and commits), so one's load, damage, restore or removal is not
+  another's; no transaction spans two.  To settle first:
+  - *the name:* what a client gives as its database is a branch's name
+    today; a database's comes first, a branch of it by both names, and
+    `nucleus` with its branches stays what it is;
+  - *who may what, database by database* (the owner, 2026-12-26: users
+    have different rights in different databases).  A role and its
+    password are the server's, as in PostgreSQL; everything it may do is
+    a database's: `GRANT CONNECT | CREATE | TEMPORARY ON DATABASE d`, and
+    inside, the privileges on schemas, tables, columns, routines, row
+    policies and default privileges, each kept in its own store.  An
+    owner administers one database and is nobody in the next; only the
+    server's administrator is one everywhere.  `CREATEDB` for who may
+    make them, `ALTER ROLE r IN DATABASE d SET …`, a connection limit a
+    database.  A token, a client certificate's or a directory's login may
+    be held to named databases.  Reading another database (`server`
+    reach) asks for `CONNECT` and `SELECT` there, by the same role.
+    Proposed, stricter than PostgreSQL: a new database lets in its owner
+    and administrators alone until `CONNECT` is granted, and the list of
+    databases shows a role those it may enter.  Tests: every privilege
+    held in one database tried in another.  Today roles and privileges
+    are kept in the one store;
+  - *one memory* for all: the caches, budgets, connection limits and
+    background work are shared out, not multiplied;
+  - backup, restore to a point, replication, upgrade, metrics and audit
+    name the database they are about;
+  - *a cluster:* a database as a part of the key space, with its own
+    ranges.  One server first; on a cluster `0A000` until then;
+  - an older release must refuse a server that has several, not open one
+    and miss the others.
+  - *routines, triggers and schedules are a database's*, in its schemas,
+    not the server's: two databases may each have a `daily_close` that
+    knows nothing of the other, and a backup takes them along.  The
+    server runs every database's schedules, under one limit for all.  A
+    branch has its database's routines; its schedules do not run there,
+    but for those made `ON BRANCH` it (A10)
+    (agreed with the owner, 2026-12-26: a copy made to try something must
+    not send the day's mail twice);
+  - *drivers:* the login names the database already, so the protocol
+    stays.  To do: JDBC's `getCatalogs`, Django's test database, .NET's
+    `GetSchema`, a branch's name beside the database's in the URL, and
+    every driver's tests on a second database.
+  From one database another is read, never written, as any other system
+  is (A8); what must be written together belongs in schemas of one.
 
 **B — drivers and distribution.**
 
@@ -23018,6 +23146,11 @@ has the feature), DOCS, changelog.
   not look at cancellations; it does.  Left out of both: the embedded
   engine, sync, memories.
 - **B4 — a Helm chart**, and the Grafana dashboard published.
+  Found by it, to fix: in the container image `CREATE SECRET` (all that
+  makes a key) fails, `/data.root-key: Permission denied`: the keys are
+  kept beside the database's directory, and beside `/data` is outside the
+  volume.  Volumes in use have the database at their root, so its place
+  stays and the keys' must be found otherwise.
 
 ---
 
