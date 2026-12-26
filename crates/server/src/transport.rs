@@ -72,6 +72,9 @@ pub struct Secured {
     pub stream: Box<dyn Stream>,
     /// The session.
     pub info: TlsInfo,
+    /// Whether the last read left bytes decrypted and not yet read: the
+    /// next read gives them, though the socket has none.
+    pub pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The server side of TLS: a module provides it (`nucleus-tls`).

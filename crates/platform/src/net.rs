@@ -33,6 +33,24 @@ pub fn hung_up_local(s: &std::os::unix::net::UnixStream) -> bool {
     sys::hung_up(s.as_raw_fd())
 }
 
+/// Waits at most `most` until a read of the socket would not wait: whether
+/// there are bytes (they stay unread), or the end, or a broken connection.
+/// `false` at once where it cannot tell.
+pub fn readable(s: &TcpStream, most: std::time::Duration) -> bool {
+    sys::readable(sys::raw(s), millis(most))
+}
+
+/// [`readable`] for a Unix socket.
+#[cfg(unix)]
+pub fn readable_local(s: &std::os::unix::net::UnixStream, most: std::time::Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    sys::readable(s.as_raw_fd(), millis(most))
+}
+
+fn millis(d: std::time::Duration) -> i32 {
+    i32::try_from(d.as_millis()).unwrap_or(i32::MAX)
+}
+
 /// Turns TCP keepalive on ([`KEEPALIVE_IDLE`]) or off: a peer that went
 /// without a word (its network gone, its machine asleep) is found out.
 pub fn keep_alive(s: &TcpStream, on: bool) -> io::Result<()> {
@@ -97,6 +115,19 @@ mod sys {
 
     /// (`shutdown` ended them.)
     pub fn end_waits(_fd: i32) {}
+
+    pub fn readable(fd: i32, most: i32) -> bool {
+        const POLLIN: i16 = 0x1;
+        let mut p = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one `pollfd`, that lives through the call; it returns
+        // after `most` ms at the latest.  The caller's socket keeps `fd`
+        // open.
+        unsafe { poll(&raw mut p, 1, most) > 0 }
+    }
 
     pub fn hung_up(fd: i32) -> bool {
         let mut p = PollFd {
@@ -195,6 +226,18 @@ mod sys {
         unsafe { CancelIoEx(fd, std::ptr::null_mut()) };
     }
 
+    pub fn readable(fd: usize, most: i32) -> bool {
+        let mut p = PollFd {
+            fd,
+            events: POLLRDNORM,
+            revents: 0,
+        };
+        // SAFETY: one `WSAPOLLFD`, that lives through the call; it returns
+        // after `most` ms at the latest.  The caller's socket keeps `fd`
+        // open.
+        unsafe { WSAPoll(&raw mut p, 1, most) > 0 }
+    }
+
     pub fn hung_up(fd: usize) -> bool {
         let mut p = PollFd {
             fd,
@@ -240,6 +283,10 @@ mod sys {
     pub fn raw(_: &TcpStream) {}
 
     pub fn end_waits((): ()) {}
+
+    pub fn readable((): (), _most: i32) -> bool {
+        false
+    }
 
     pub fn hung_up((): ()) -> bool {
         false

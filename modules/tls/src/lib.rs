@@ -13,9 +13,10 @@
 //!
 //! TLS 1.2 and 1.3, with rustls's safe defaults and ring's cryptography.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -166,13 +167,44 @@ impl ServerTls {
             client_certificates,
             channel_binding: self.end_point.clone(),
         };
+        let pending = Arc::<AtomicBool>::default();
         Ok((
             nucleus_server::Secured {
-                stream: Box::new(s),
+                stream: Box::new(Telling {
+                    stream: s,
+                    pending: Arc::clone(&pending),
+                }),
                 info,
+                pending,
             },
             protocol,
         ))
+    }
+}
+
+/// A TLS stream that tells what it holds decrypted
+/// ([`Secured::pending`](nucleus_server::Secured::pending)).
+struct Telling {
+    stream: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+    pending: Arc<AtomicBool>,
+}
+
+impl Read for Telling {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        let left = self.stream.conn.process_new_packets();
+        let left = left.is_ok_and(|s| s.plaintext_bytes_to_read() > 0);
+        self.pending.store(left, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+impl Write for Telling {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }
 

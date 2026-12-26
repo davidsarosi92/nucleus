@@ -178,6 +178,10 @@ impl Module for Builtin {
         crate::rangetypes::register(r)?;
         crate::arrays::register(r)?;
         crate::advisory::functions(r, "nc_")?;
+        r.add_function(
+            &["nc_notify"],
+            Arc::new(crate::notify::NotifyFn("nc_notify")),
+        )?;
         crate::statements::register(r)?;
         crate::sessions::register_functions(r)?;
         crate::time_travel::register(r)?;

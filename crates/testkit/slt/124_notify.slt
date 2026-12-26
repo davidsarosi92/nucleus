@@ -1,0 +1,77 @@
+# LISTEN, UNLISTEN, NOTIFY (PLAN.md §M30 A7): what they take.  What is
+# heard: tests/notify.rs.
+
+statement ok
+LISTEN a
+
+statement ok
+LISTEN "A b"
+
+statement ok
+NOTIFY a
+
+statement ok
+NOTIFY a, 'text'
+
+statement ok
+UNLISTEN never
+
+statement ok
+UNLISTEN a
+
+statement ok
+UNLISTEN *
+
+query error 42601
+LISTEN
+
+query error 42601
+LISTEN *
+
+query error 42601
+NOTIFY a, b
+
+query error 42601
+NOTIFY a 'text'
+
+query error 42601
+UNLISTEN
+
+# In a transaction block, as anywhere.
+statement ok
+BEGIN
+
+statement ok
+LISTEN a
+
+statement ok
+NOTIFY a, 'x'
+
+statement ok
+UNLISTEN *
+
+statement ok
+COMMIT
+
+# nucleus-only: what came is asked for (NOTIFICATIONS); PostgreSQL's
+# protocol pushes it.
+query error 55000
+NOTIFICATIONS
+
+# nucleus-only: the session's channels.
+statement ok
+LISTEN a
+
+# nucleus-only: as above.
+query TTI
+NOTIFICATIONS
+----
+
+# nucleus-only: as above.
+query T
+SELECT name FROM nc_catalog.listening_channels
+----
+a
+
+statement ok
+UNLISTEN a

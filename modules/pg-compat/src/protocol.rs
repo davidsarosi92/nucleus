@@ -579,6 +579,7 @@ fn serve(
     // before the TLS handshake may be taken as sent inside it.
     let mut secured: Option<Box<dyn nucleus_server::Stream>> = None;
     let mut tls_info = None;
+    let mut decrypted = None;
     let params = loop {
         let plain = secured.is_none();
         let tcp = matches!(transport, Transport::Tcp(_));
@@ -603,6 +604,7 @@ fn serve(
                 let tls = config.tls.as_ref().expect("checked");
                 let s = tls.accept(tcp.try_clone()?)?;
                 tls_info = Some(s.info);
+                decrypted = Some(s.pending);
                 secured = Some(s.stream);
             }
             SSL_REQUEST | GSSENC_REQUEST => {
@@ -827,6 +829,7 @@ fn serve(
     }
     let mut key = [0; 4];
     kv.random_bytes(&mut key);
+    let mut arrivals = client.clone().map(crate::idle::Arrivals::new);
     let _check =
         nucleus_server::ClientCheck::start(client, session.requests(), config.client_check);
     // (The process id its client is told, `pg_backend_pid()`.)
@@ -852,12 +855,33 @@ fn serve(
 
     // After an error in the extended protocol, skip until Sync.
     let mut skipping = false;
+    // Whether the client was last told the session is ready.
+    let mut told = true;
     loop {
         if conn.session.requests().ended() {
             // Ended from another session: an error was its last answer.
             return conn.out.flush();
         }
+        // What comes on the channels it listens to goes out while it idles.
+        while told
+            && input.buffer().is_empty()
+            && !(decrypted.as_ref()).is_some_and(|d| d.load(std::sync::atomic::Ordering::Relaxed))
+            && conn.session.status() == TxnStatus::Idle
+            && let Some(arrivals) = &mut arrivals
+            && let Some(mailbox) = conn.session.mailbox()
+        {
+            match arrivals.wait(&mailbox) {
+                crate::idle::Came::Request => break,
+                crate::idle::Came::Notifications => {
+                    if !conn.notifications()? {
+                        return conn.out.flush();
+                    }
+                    conn.out.flush()?;
+                }
+            }
+        }
         let (tag, body) = read_message(&mut input)?;
+        told = matches!(tag, b'Q' | b'S');
         if skipping && tag != b'S' && tag != b'X' {
             continue;
         }
@@ -1456,7 +1480,39 @@ impl<W: Write> Sink for Rows<'_, W> {
 }
 
 impl Conn {
+    /// Sends what came on the session's channels, before it is told
+    /// ready; `false`: more came than was kept, and the connection ends
+    /// (a client that goes on would believe it heard everything).
+    fn notifications(&mut self) -> io::Result<bool> {
+        let Some(mailbox) = self.session.mailbox() else {
+            return Ok(true);
+        };
+        match mailbox.take() {
+            Ok(notes) => {
+                for n in notes {
+                    let from = n.session.map_or(0, crate::catalog::pid);
+                    self.out.write_all(
+                        &Msg::new(b'A')
+                            .i32(from)
+                            .str(&n.channel)
+                            .str(&n.payload)
+                            .finish(),
+                    )?;
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                send_error(&mut self.out, &e)?;
+                Ok(false)
+            }
+        }
+    }
+
     fn ready(&mut self) -> io::Result<()> {
+        if self.session.status() == TxnStatus::Idle && !self.notifications()? {
+            self.out.flush()?;
+            return Err(bad("notifications were lost"));
+        }
         let status = match self.session.status() {
             TxnStatus::Idle => b'I',
             TxnStatus::InBlock => b'T',

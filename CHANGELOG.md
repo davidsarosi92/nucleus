@@ -103,6 +103,9 @@ release's notes list what changed in them (`scripts/compat.py release`).
 - Advisory locks (§M30 A7): `nc_advisory_lock` and its family (`_shared`,
   `_xact_`, `try_`, `unlock`), `lock_timeout`, deadlocks found
   (`40P01`), `nc_catalog.advisory_locks`.
+- `LISTEN`, `UNLISTEN`, `NOTIFY` (§M30 A7), `nc_notify()`, heard at the
+  commit and in the commits' order; `NOTIFICATIONS [WAIT ms]` asks for
+  them, `nc_catalog.listening_channels`.
 - Range types (§M30 A6): `int4range`, `int8range`, `numrange`,
   `daterange`, `tsrange`, `tstzrange`, PostgreSQL's operators and
   functions of them, `pg_range` for its clients.  `EXCLUDE` constraints

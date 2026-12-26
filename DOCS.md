@@ -5312,6 +5312,40 @@ no text is parsed again.
 
 > **New in 0.5.0.** `PREPARE`, `EXECUTE`, `DEALLOCATE`.
 
+**Notifications.** A session that said `LISTEN channel` hears what others
+send with `NOTIFY channel [, 'text']`, or `nc_notify(channel, text)` where
+the values are computed (under 8000 bytes: send a row's key, not the
+row).  `UNLISTEN channel | *` ends it, as `DISCARD ALL` does.
+
+- All three belong to their transaction: a notification goes out as it
+  commits, never when it rolls back; the same one twice in a transaction
+  goes out once.  They are heard in the order of the commits, by the
+  sender too, if it listens.
+- `NOTIFICATIONS [WAIT ms]` gives what came since it was last asked, as
+  rows of `channel`, `payload`, `session_id` (the sender's), waiting up
+  to `ms` (a number or `$n`, at most an hour) while there is nothing.  It
+  works with every driver.  Not in a transaction block (`25001`), nor
+  while the session listens to nothing (`55000`).
+- Over PostgreSQL's protocol (`--pg-compat`) they are pushed as its
+  drivers expect: at once to a client that idles, after the transaction
+  to one in a block.
+- **They are a word, not a record.**  Nothing is stored: who is not
+  connected hears nothing of what was sent meanwhile, so after `LISTEN`
+  look at the tables once, and look again after a reconnect.  What must
+  not be missed goes to a stream (§8.43) or a queue (§8.45); what a query's result
+  became is a live query's (§8.47).  64 MB wait for a session at most;
+  past it they are dropped and it is told (`54000`; PostgreSQL's
+  protocol: the connection ends).
+- Not on a replica, nor on a cluster (`0A000`): a server passes them in
+  its own memory.  A branch has its own.  Any role may send and listen
+  on any channel, so a payload is no place for a secret.
+
+`nc_catalog.listening_channels` lists the session's.  How it is done:
+`notify`.
+
+> **New in 0.5.0.** `LISTEN`, `UNLISTEN`, `NOTIFY`, `NOTIFICATIONS`,
+> `nc_notify`.
+
 > **Changed in 0.5.0.** `FOR UPDATE` needs the `UPDATE` privilege, and is
 > refused where a row returned is not a table's row (`DISTINCT`, `GROUP
 > BY`, aggregates, `UNION`, the nullable side of an outer join), as in
@@ -7219,6 +7253,7 @@ column, not repeated below (§8.54).
 | `nc_catalog.models` | `name`, `owner`, `provider`, `dimensions`, `max_batch`, `secret`, `query_prefix`, `document_prefix`, `options`, `files`, `bytes`, `created`, `calls`, `texts`, `cached`, `errors`, `total_ms`, `tokens`, `throttled_ms`, `batch_tokens`, `requests_per_minute`, `tokens_per_minute`, `parallel` (the models the current role may call; the calls since the process started, §8.23, §8.27) |
 | `nc_catalog.model_providers` | `name`, `remote` (whether its calls reach the network) |
 | `nc_catalog.advisory_locks` | `key`, `key2` (NULL: the key is one `bigint`), `shared`, `held` (else waited for), `session_id` (*Advisory locks* in §8) |
+| `nc_catalog.listening_channels` | `name` — the running session's own |
 | `nc_catalog.prepared_statements` | `name`, `statement`, `prepared`, `parameter_types`, `result_types` (NULL: no rows) — the running session's own |
 | `nc_catalog.sequences` | `name`, `owner`, `data_type`, `start_value`, `min_value`, `max_value`, `increment_by`, `cycle`, `cache_size`, `last_value` (the last handed out; NULL before one), `owned_by` (the sequences the current role may use, read or set) |
 | `nc_catalog.chunk_tables` | `table_name`, `source`, `column_name`, `by`, `size`, `overlap`, `model` (the chunk tables and what they chunk, §8.26) |
@@ -13193,7 +13228,7 @@ missing_ok)` is the core's).
 
 `DISCARD ALL` (`Session::discard_all`) resets the settings and the
 default isolation, undoes `SET ROLE`, ends the live queries, lets go of
-the advisory locks, forgets the prepared statements,
+the advisory locks, listens to nothing, forgets the prepared statements,
 the subjects' keys presented (their secrets zeroed) and the `currval`s
 and `lastval` — what `Session::reuse` asks of a session the HTTP front
 ends take again (§9), and what the drivers' pools

@@ -1410,6 +1410,15 @@ fn a_locking_read_on_a_cluster_is_by_row() {
     let (mut a, mut b) = (client(ports[0]), client(ports[1]));
     run(&mut a, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
     run(&mut a, "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)");
+    // (Nor what a server keeps in its own memory, §M30 A7.)
+    for sql in [
+        "SELECT nc_try_advisory_lock(1)",
+        "SELECT nc_notify('x', 'y')",
+        "LISTEN x",
+    ] {
+        let e = a.rows(sql, &[]).expect_err(sql).to_string();
+        assert!(e.contains("0A000"), "{sql}: {e}");
+    }
     let refused = a.rows("SELECT id FROM t FOR UPDATE SKIP LOCKED", &[]);
     let refused = refused
         .expect_err("no SKIP LOCKED on a cluster")

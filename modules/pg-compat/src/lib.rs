@@ -18,6 +18,7 @@
 //! ```
 
 mod catalog;
+mod idle;
 mod protocol;
 mod tsearch;
 mod tsheadline;

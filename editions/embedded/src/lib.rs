@@ -524,6 +524,14 @@ impl Peer for Pipes {
     fn gone(&self) -> bool {
         lock(&self.to_server.state).closed
     }
+    fn readable(&self, most: Duration) -> bool {
+        let pipe = &self.to_server;
+        let s = (pipe.changed)
+            .wait_timeout_while(lock(&pipe.state), most, |s| s.data.is_empty() && !s.closed)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        !s.data.is_empty() || s.closed
+    }
     fn keep_alive(&self, _: bool) {}
     fn end(&self, _runs: bool) {
         // What it still answers reaches the client: the session closes

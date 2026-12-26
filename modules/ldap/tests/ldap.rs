@@ -235,6 +235,7 @@ impl nucleus_server::Tls for TestTls {
         Ok(nucleus_server::Secured {
             stream: Box::new(s),
             info: Default::default(),
+            pending: Default::default(),
         })
     }
 }

@@ -41,6 +41,7 @@
 //! | `nc_catalog.types` | type (of the session's registry), with its abilities |
 //! | `nc_catalog.migrations` | migration applied (`RECORD MIGRATION`, `nucleus migrate`) |
 //! | `nc_catalog.advisory_locks` | advisory lock held or waited for ([`crate::advisory`]) |
+//! | `nc_catalog.listening_channels` | channel the session listens to (`LISTEN`) |
 //! | `nc_catalog.prepared_statements` | statement the session prepared (`PREPARE`) |
 //! | `nc_catalog.definitions` | schema object, as the statement that makes it ([`crate::definitions`]) |
 //! | `nc_catalog.metrics` | metric series of the process (PLAN.md §M14.18), as the exporters see them |
@@ -290,6 +291,7 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("session_id", I),
         ],
     ),
+    ("listening_channels", &[("name", T)]),
     (
         "prepared_statements",
         &[
@@ -1384,6 +1386,13 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     l.session.map_or(Value::Null, |n| Value::Int(n as i64)),
                 ]);
             }
+        }
+        "listening_channels" => {
+            out.extend(
+                crate::notify::listening()
+                    .into_iter()
+                    .map(|c| vec![text(c)]),
+            );
         }
         "prepared_statements" => {
             let named = |t: Option<DataType>| {

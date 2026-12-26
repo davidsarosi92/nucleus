@@ -37,6 +37,9 @@ const IDLE_SLEEP: Duration = Duration::from_secs(30);
 pub trait Peer: Send + Sync {
     /// Whether the client's side is closed, or the connection broken.
     fn gone(&self) -> bool;
+    /// Waits at most `most` until a read of the connection would not
+    /// wait; what there is stays unread.
+    fn readable(&self, most: Duration) -> bool;
     /// TCP's keepalive on or off, where there is one.
     fn keep_alive(&self, on: bool);
     /// Ends the session's wait for its client, the session ended from
@@ -49,6 +52,9 @@ pub trait Peer: Send + Sync {
 impl Peer for TcpStream {
     fn gone(&self) -> bool {
         nucleus_platform::net::hung_up(self)
+    }
+    fn readable(&self, most: Duration) -> bool {
+        nucleus_platform::net::readable(self, most)
     }
     fn keep_alive(&self, on: bool) {
         // (Refused: a close is still seen.)
@@ -68,6 +74,9 @@ impl Peer for TcpStream {
 impl Peer for std::os::unix::net::UnixStream {
     fn gone(&self) -> bool {
         nucleus_platform::net::hung_up_local(self)
+    }
+    fn readable(&self, most: Duration) -> bool {
+        nucleus_platform::net::readable_local(self, most)
     }
     fn keep_alive(&self, _: bool) {}
     fn end(&self, runs: bool) {

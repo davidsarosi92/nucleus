@@ -866,6 +866,23 @@ impl Subscription {
     }
 }
 
+/// How long `[WAIT ms]` asks for: at most [`MOST_WAIT`].
+pub(crate) fn wait_of(wait: Option<&Wait>, params: &[Value]) -> Result<Duration> {
+    Ok(match wait {
+        None => Duration::ZERO,
+        Some(Wait::Ms(ms)) => Duration::from_millis(*ms),
+        Some(Wait::Param(n)) => match params.get(n.wrapping_sub(1)) {
+            Some(Value::Int(ms)) if *ms >= 0 => Duration::from_millis(*ms as u64),
+            _ => {
+                return Err(Error::invalid_parameter(format!(
+                    "WAIT ${n}: milliseconds, a whole number not below 0"
+                )));
+            }
+        },
+    }
+    .min(MOST_WAIT))
+}
+
 impl Subscriptions {
     /// Whether it has none.
     pub(crate) fn is_empty(&self) -> bool {
@@ -958,19 +975,7 @@ impl Subscriptions {
         wait: Option<&Wait>,
         params: &[Value],
     ) -> Result<Output> {
-        let wait = match wait {
-            None => Duration::ZERO,
-            Some(Wait::Ms(ms)) => Duration::from_millis(*ms),
-            Some(Wait::Param(n)) => match params.get(n.wrapping_sub(1)) {
-                Some(Value::Int(ms)) if *ms >= 0 => Duration::from_millis(*ms as u64),
-                _ => {
-                    return Err(Error::invalid_parameter(format!(
-                        "WAIT ${n}: milliseconds, a whole number not below 0"
-                    )));
-                }
-            },
-        }
-        .min(MOST_WAIT);
+        let wait = wait_of(wait, params)?;
         let Some(sub) = self.by_name.get_mut(name) else {
             return Err(Error::undefined_object(format!(
                 "subscription \"{name}\" does not exist"

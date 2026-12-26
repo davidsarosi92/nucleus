@@ -147,6 +147,12 @@ pub fn prepared_statements() -> Vec<(String, std::sync::Arc<crate::prepared::Pre
     crate::prepared::all()
 }
 
+/// `LISTEN` and `NOTIFY`: what a front end hands over, and the function
+/// under a module's own name.
+pub mod notify {
+    pub use crate::notify::{Mailbox, Notification, NotifyFn, listening};
+}
+
 /// Advisory locks: their functions, under names of a module's own.
 pub mod advisory {
     pub use crate::advisory::{Key, Shown, all, functions};

@@ -542,6 +542,8 @@ fn a_replica_follows_every_branch() {
     // A replica's branches are its primary's.
     let mut rs = session(&rdb);
     assert_eq!(rs.execute("CREATE BRANCH x").unwrap_err().code, "25006");
+    // (What the primary's sessions tell each other does not come here.)
+    assert_eq!(rs.execute("LISTEN x").unwrap_err().code, "0A000");
     let rdev_db = rdb.branch_database("dev").unwrap();
     assert_eq!(
         session(&rdev_db)

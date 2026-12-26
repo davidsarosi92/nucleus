@@ -133,6 +133,8 @@ FORMATS = [
     ("schemas", "disk", "crates/sql/src/schemas.rs", r"VERSION"),
     ("views", "disk", "crates/sql/src/views.rs", r"VIEW_VERSION"),
     ("enums", "disk", "crates/sql/src/enums.rs", r"VERSION"),
+    ("domains", "disk", "crates/sql/src/usertypes.rs", r"VERSION"),
+    ("composite types", "disk", "crates/sql/src/composites.rs", r"VERSION"),
     ("roles", "disk", "crates/sql/src/roles.rs", r"VERSION"),
     ("privileges", "disk", "crates/sql/src/privileges.rs", r"VERSION"),
     ("policies", "disk", "crates/sql/src/policies.rs", r"VERSION"),

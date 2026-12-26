@@ -895,6 +895,10 @@ impl Module for PgCompat {
             )?;
         }
         nucleus_sql::ext::advisory::functions(r, "pg_")?;
+        r.add_function(
+            &["pg_notify"],
+            Arc::new(nucleus_sql::ext::notify::NotifyFn("pg_notify")),
+        )?;
         crate::tsearch::register(r)
     }
 }

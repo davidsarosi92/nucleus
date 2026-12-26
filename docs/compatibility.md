@@ -51,6 +51,8 @@ refused, naming both, and older ones still read:
 | schemas | disk | 1 | `crates/sql/src/schemas.rs` |
 | views | disk | 1 | `crates/sql/src/views.rs` |
 | enums | disk | 2 | `crates/sql/src/enums.rs` |
+| domains | disk | 1 | `crates/sql/src/usertypes.rs` |
+| composite types | disk | 1 | `crates/sql/src/composites.rs` |
 | roles | disk | 1 | `crates/sql/src/roles.rs` |
 | privileges | disk | 1 | `crates/sql/src/privileges.rs` |
 | policies | disk | 1 | `crates/sql/src/policies.rs` |

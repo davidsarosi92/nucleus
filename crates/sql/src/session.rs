@@ -338,6 +338,9 @@ struct Block {
     /// Its advisory locks, let go of as it ends (after [`Block::txn`]).
     #[expect(dead_code, reason = "held to be dropped")]
     locks: crate::advisory::Transaction,
+    /// What it would send, forgotten as it ends.
+    #[expect(dead_code, reason = "held to be dropped")]
+    sends: crate::notify::Transaction,
     /// Its `search_path`, which is the transaction's.
     path: BlockPath,
 }
@@ -448,6 +451,8 @@ pub struct Session {
     prepared: crate::prepared::Statements,
     /// Its advisory locks (PLAN.md §M30 A7).
     advisory: crate::advisory::Held,
+    /// The channels it listens to, and what its transaction sends.
+    channels: crate::notify::Channels,
 }
 
 /// A text's statements, each with its own text.
@@ -592,6 +597,7 @@ fn names_relations(stmt: &Statement) -> bool {
             | Statement::Unsubscribe(_)
             | Statement::Execute { .. }
             | Statement::Deallocate(_)
+            | Statement::Notifications(_)
     )
 }
 
@@ -608,6 +614,10 @@ pub fn read_only(stmt: &Statement) -> bool {
             | Statement::Lint(_)
             | Statement::Summarize(_)
             | Statement::Describe(_)
+            // (They write nothing that is stored.)
+            | Statement::Listen(_)
+            | Statement::Unlisten(_)
+            | Statement::Notify { .. }
     )
 }
 
@@ -649,6 +659,7 @@ impl Session {
             live: Default::default(),
             prepared: Default::default(),
             advisory: Default::default(),
+            channels: Default::default(),
         }
     }
 
@@ -763,6 +774,7 @@ impl Session {
         self.live = Default::default();
         self.prepared = Default::default();
         self.advisory.forget();
+        self.channels.forget();
         self.presented = Default::default();
         *self
             .sequences
@@ -1387,6 +1399,13 @@ impl Session {
         )
     }
 
+    /// Where the notifications for the session are put, while it listens
+    /// to a channel (`LISTEN`): for a front end that hands them over
+    /// unasked.
+    pub fn mailbox(&self) -> Option<Arc<crate::notify::Mailbox>> {
+        self.channels.mailbox()
+    }
+
     /// Sets the `search_path` the client asked for as it connected (its
     /// text, as `SET` takes it): the session's, and what `RESET
     /// search_path` and `DISCARD ALL` go back to.
@@ -1518,9 +1537,11 @@ impl Session {
             let prepared = self.prepared.clone();
             let advisory = self.advisory.clone();
             let timeout = self.settings.get("lock_timeout").cloned();
+            let channels = self.channels.clone();
+            let replica = self.kv.is_replica();
             prepared.lend(|| {
                 advisory.lend(timeout.as_deref(), || {
-                    crate::catalog_cache::with(cache, || f(self))
+                    channels.lend(replica, || crate::catalog_cache::with(cache, || f(self)))
                 })
             })
         });
@@ -1562,6 +1583,7 @@ impl Session {
                         deferred: Default::default(),
                         claims: Default::default(),
                         locks: self.advisory.transaction(),
+                        sends: self.channels.transaction(),
                         path: BlockPath {
                             before: self.settings.get(schemas::SEARCH_PATH).cloned(),
                             after: self.settings.get(schemas::SEARCH_PATH).cloned(),
@@ -1593,9 +1615,13 @@ impl Session {
                             return Err(e);
                         }
                     };
+                    let sends = self.channels.committing();
                     let committed = txn
                         .commit()
                         .map_err(|e| crate::foreign::unknown_if(wrote, e.into()))?;
+                    if let Some(s) = sends {
+                        s.done(committed.into());
+                    }
                     self.last_commit = self.last_commit.max(committed.into());
                     if block.dropped {
                         crate::online_index::mark_dropped();
@@ -1639,6 +1665,7 @@ impl Session {
                 block.deferred.savepoint();
                 block.claims.savepoint();
                 self.advisory.savepoint();
+                self.channels.savepoint();
                 let now = self.settings.get(schemas::SEARCH_PATH).cloned();
                 block.path.saved.push((now, block.path.after.clone()));
                 Ok(Output::Command("SAVEPOINT".into()))
@@ -1674,6 +1701,7 @@ impl Session {
                 block.deferred.rollback_to(at);
                 block.claims.rollback_to(at);
                 self.advisory.rollback_to(at);
+                self.channels.rollback_to(at);
                 block.path.saved.truncate(at + 1);
                 block.failed = false;
                 if let Some((now, after)) = block.path.saved.last().cloned() {
@@ -1712,6 +1740,7 @@ impl Session {
                 block.deferred.release(at);
                 block.claims.release(at);
                 self.advisory.release(at);
+                self.channels.release(at);
                 block.path.saved.truncate(at);
                 Ok(Output::Command("RELEASE".into()))
             }
@@ -2199,6 +2228,30 @@ impl Session {
                 };
                 Ok(Output::Command(tag.into()))
             }
+            Statement::Notifications(wait) => {
+                if self.block.is_some() {
+                    return Err(Error::active_txn(
+                        "NOTIFICATIONS cannot run inside a transaction block",
+                    ));
+                }
+                let wait = crate::live::wait_of(wait.as_ref(), params)?;
+                let Some(mailbox) = self.channels.mailbox() else {
+                    return Err(Error::prerequisite("the session listens to no channel")
+                        .with_hint("LISTEN channel first"));
+                };
+                crate::cancel::wait(wait, || self.requests.check(), |t| Ok(mailbox.wait(t)))?;
+                let rows = mailbox.take()?.into_iter().map(|n| {
+                    vec![
+                        Value::Text(n.channel.clone()),
+                        Value::Text(n.payload.clone()),
+                        n.session.map_or(Value::Null, |s| Value::Int(s as i64)),
+                    ]
+                });
+                Ok(Output::Rows {
+                    columns: notification_columns(),
+                    rows: rows.collect(),
+                })
+            }
             Statement::DiscardAll => {
                 self.discard_all()?;
                 Ok(Output::Command("DISCARD ALL".into()))
@@ -2679,6 +2732,10 @@ impl Session {
                 | Statement::Prepare { .. }
                 | Statement::Execute { .. }
                 | Statement::Deallocate(_)
+                | Statement::Listen(_)
+                | Statement::Unlisten(_)
+                | Statement::Notify { .. }
+                | Statement::Notifications(_)
         )
     }
 
@@ -2917,6 +2974,7 @@ impl Session {
             // (Released as this try ends, its transaction before them.)
             let mut claims = crate::claims::Claims::default();
             let _locks = self.advisory.transaction();
+            let _sends = self.channels.transaction();
             let r = settled
                 .and_then(|()| self.check_format(txn.as_mut()))
                 .and_then(|()| {
@@ -2957,9 +3015,13 @@ impl Session {
             // once it has committed, so a retried one sends them once.
             let r = decided.and(r).and_then(|out| {
                 let wrote = held.commit()?;
+                let sends = self.channels.committing();
                 let committed = txn
                     .commit()
                     .map_err(|e| crate::foreign::unknown_if(wrote, e.into()))?;
+                if let Some(s) = sends {
+                    s.done(committed.into());
+                }
                 self.last_commit = self.last_commit.max(committed.into());
                 let out = self.after_commit(stmt, out, committed)?;
                 deliver(stmt, out, sink).map(Output::Command)
@@ -3210,6 +3272,12 @@ impl Session {
             Statement::EndTask { fail: true, .. } => Some(crate::queue::fail_columns()),
             Statement::Sync(crate::ast::Sync::Exchange(_) | crate::ast::Sync::Request(_)) => {
                 Some(crate::sync::out_columns())
+            }
+            Statement::Notifications(wait) => {
+                if let Some(crate::ast::Wait::Param(n)) = wait {
+                    binder.note_param(n - 1, Some(DataType::BigInt));
+                }
+                Some(notification_columns())
             }
             Statement::Lint(_) => Some(columns_of(
                 ["rule", "place", "finding", "fix"].map(|c| (c.to_string(), Some(DataType::Text))),
@@ -5382,8 +5450,21 @@ pub(crate) fn execute_statement(
         | Statement::DiscardAll
         | Statement::Prepare { .. }
         | Statement::Execute { .. }
-        | Statement::Deallocate(_) => {
+        | Statement::Deallocate(_)
+        | Statement::Notifications(_) => {
             unreachable!("handled by the session")
+        }
+        Statement::Listen(channel) => {
+            crate::notify::listen(&*txn, channel)?;
+            Output::Command("LISTEN".into())
+        }
+        Statement::Unlisten(channel) => {
+            crate::notify::unlisten(&*txn, channel.as_deref())?;
+            Output::Command("UNLISTEN".into())
+        }
+        Statement::Notify { channel, payload } => {
+            crate::notify::notify(&*txn, channel, payload)?;
+            Output::Command("NOTIFY".into())
         }
         Statement::SetRowSecurity {
             table,
@@ -7419,6 +7500,18 @@ fn type_in_place(
         w.check_default(c, &Ctx::new(&*txn, reg, &[]))?;
     }
     crate::validating::give_type(txn, old, c, col)
+}
+
+/// `NOTIFICATIONS`' columns.
+fn notification_columns() -> Vec<OutColumn> {
+    columns_of(
+        [
+            ("channel", DataType::Text),
+            ("payload", DataType::Text),
+            ("session_id", DataType::BigInt),
+        ]
+        .map(|(n, t)| (n.to_string(), Some(t))),
+    )
 }
 
 /// `DESCRIBE`'s columns.

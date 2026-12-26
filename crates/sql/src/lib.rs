@@ -106,6 +106,7 @@ pub mod moments;
 pub mod multikey;
 pub mod narrow;
 pub mod ncatalog;
+pub mod notify;
 pub mod online_index;
 pub mod optimizer;
 pub mod parallel;

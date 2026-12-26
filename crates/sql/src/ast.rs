@@ -938,6 +938,19 @@ pub enum Statement {
     },
     /// `DEALLOCATE [PREPARE] name | ALL`.
     Deallocate(Option<String>),
+    /// `LISTEN channel`.
+    Listen(String),
+    /// `UNLISTEN channel | *`.
+    Unlisten(Option<String>),
+    /// `NOTIFY channel [, 'payload']`.
+    Notify {
+        /// The channel.
+        channel: String,
+        /// What it says.
+        payload: String,
+    },
+    /// `NOTIFICATIONS [WAIT ms]`: what came on the session's channels.
+    Notifications(Option<Wait>),
     /// `CREATE DOMAIN` ([`crate::usertypes`]).
     CreateDomain(Box<crate::usertypes::CreateDomain>),
     /// `ALTER DOMAIN name change`.

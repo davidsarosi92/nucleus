@@ -409,6 +409,10 @@ waits — another's change of a held row fails one of the two with `40001`,
 Advisory locks: `SELECT nc_advisory_xact_lock(key)` first in a block,
 alone in its statement, then read and write — released at the end;
 `nc_try_advisory_lock(key)` says `false` at once.  Not on a cluster.
+`LISTEN channel`, then `NOTIFICATIONS WAIT 30000` (rows of `channel`,
+`payload`, `session_id`; again and again) hears `NOTIFY channel, 'text'` or
+`SELECT nc_notify(channel, text)` once it commits; nothing is stored — use a
+queue or a stream for what must not be missed.
 `PREPARE name AS … $1 …`, `EXECUTE name(value)`, `DEALLOCATE name`; from
 a program prefer the driver's own parameters.
 

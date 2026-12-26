@@ -1557,23 +1557,7 @@ impl<'a> Parser<'a> {
             "changes" => {
                 self.pos += 1;
                 let name = self.ident()?;
-                let wait = if self.eat_kw("wait") {
-                    Some(match self.peek().cloned() {
-                        Some(Token::Number(n)) => {
-                            self.pos += 1;
-                            crate::ast::Wait::Ms(n.parse().map_err(|_| {
-                                self.error("WAIT takes milliseconds: a whole number")
-                            })?)
-                        }
-                        Some(Token::Param(n)) => {
-                            self.pos += 1;
-                            crate::ast::Wait::Param(n)
-                        }
-                        _ => return Err(self.error("WAIT takes milliseconds: a number or $n")),
-                    })
-                } else {
-                    None
-                };
+                let wait = self.wait()?;
                 Ok(Statement::Changes { name, wait })
             }
             "sync" => {
@@ -1899,6 +1883,30 @@ impl<'a> Parser<'a> {
                     self.expect_op(")")?;
                 }
                 Ok(Statement::Execute { name, args, text })
+            }
+            "listen" => {
+                self.pos += 1;
+                Ok(Statement::Listen(self.ident()?))
+            }
+            "unlisten" => {
+                self.pos += 1;
+                Ok(Statement::Unlisten(match self.eat_op("*") {
+                    true => None,
+                    false => Some(self.ident()?),
+                }))
+            }
+            "notify" => {
+                self.pos += 1;
+                let channel = self.ident()?;
+                let payload = match self.eat_op(",") {
+                    true => self.string()?,
+                    false => String::new(),
+                };
+                Ok(Statement::Notify { channel, payload })
+            }
+            "notifications" => {
+                self.pos += 1;
+                Ok(Statement::Notifications(self.wait()?))
             }
             "deallocate" => {
                 self.pos += 1;
@@ -7946,6 +7954,28 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.string_literal().map(Some)
+    }
+
+    /// `[WAIT ms]`: a number, or `$n`.
+    fn wait(&mut self) -> Result<Option<crate::ast::Wait>> {
+        Ok(if self.eat_kw("wait") {
+            Some(match self.peek().cloned() {
+                Some(Token::Number(n)) => {
+                    self.pos += 1;
+                    crate::ast::Wait::Ms(
+                        n.parse()
+                            .map_err(|_| self.error("WAIT takes milliseconds: a whole number"))?,
+                    )
+                }
+                Some(Token::Param(n)) => {
+                    self.pos += 1;
+                    crate::ast::Wait::Param(n)
+                }
+                _ => return Err(self.error("WAIT takes milliseconds: a number or $n")),
+            })
+        } else {
+            None
+        })
     }
 
     fn string_literal(&mut self) -> Result<String> {

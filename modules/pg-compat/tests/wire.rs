@@ -577,6 +577,57 @@ fn prepare_and_execute_with_a_real_driver() {
     assert!(pg.query("EXECUTE s0(2)", &[]).is_err());
 }
 
+/// `LISTEN` by a real driver: what comes is pushed while the connection
+/// idles, and before the answer when it does not (PLAN.md §M30 A7).
+#[test]
+fn notifications_with_a_real_driver() {
+    use postgres::fallible_iterator::FallibleIterator;
+    use postgres::{Client as Pg, NoTls};
+    let addr = start(Config::trust());
+    let url = format!(
+        "host={} port={} user=test dbname=nucleus",
+        addr.ip(),
+        addr.port()
+    );
+    let (mut a, mut b) = (
+        Pg::connect(&url, NoTls).unwrap(),
+        Pg::connect(&url, NoTls).unwrap(),
+    );
+    let most = std::time::Duration::from_secs(20);
+    let pid: i64 = b.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0);
+    a.batch_execute("LISTEN news").unwrap();
+    // Idle, again and again, requests of its own between them.
+    for i in 0..20 {
+        let said = format!("n{i}");
+        b.execute("SELECT pg_notify('news', $1)", &[&said]).unwrap();
+        let n = {
+            let mut all = a.notifications();
+            all.timeout_iter(most).next().unwrap().expect("pushed")
+        };
+        assert_eq!((n.channel(), n.payload()), ("news", said.as_str()));
+        assert_eq!(i64::from(n.process_id()), pid);
+        if i % 3 == 0 {
+            a.query_one("SELECT 1", &[]).unwrap();
+        }
+    }
+    // In a transaction: after it.
+    let mut t = a.transaction().unwrap();
+    t.query_one("SELECT 1", &[]).unwrap();
+    b.batch_execute("NOTIFY news, 'later'").unwrap();
+    t.query_one("SELECT 1", &[]).unwrap();
+    t.commit().unwrap();
+    let n = a.notifications().timeout_iter(most).next().unwrap();
+    assert_eq!(n.unwrap().payload(), "later");
+    a.batch_execute("UNLISTEN *; NOTIFY news, 'unheard'")
+        .unwrap();
+    a.query_one("SELECT 1", &[]).unwrap();
+    assert!(a.notifications().iter().next().unwrap().is_none());
+    // The connection still ends.
+    a.batch_execute("LISTEN news").unwrap();
+    drop(a);
+    b.batch_execute("NOTIFY news").unwrap();
+}
+
 /// Advisory locks by PostgreSQL's names, as a migration tool holds one
 /// while it works (PLAN.md §M30 A7).
 #[test]

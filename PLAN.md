@@ -23076,6 +23076,19 @@ has the feature), DOCS, changelog.
     sessions adding 25 times each: 150, no conflict.  Not on a cluster
     (`0A000`): a lock among servers needs a lease on a range, which
     the ranges have but no one has asked for here.
+  - `LISTEN` / `NOTIFY` ✅ (2026-12-26): `notify`, `slt/124_notify.slt`,
+    `tests/notify.rs`.  In memory, not on the streams (D23): a stream
+    would store what is meant to be forgotten.  PostgreSQL holds one lock
+    over the commits of all that notify, to hand them over in order; here
+    a commit takes a ticket before it and what it sends waits for the
+    older tickets, so commits go beside each other (four sessions
+    counting one row up: 240 heard in order).  ncp has no push:
+    `NOTIFICATIONS WAIT`, as `CHANGES`, so no driver changes.
+    pg-compat pushes: a second thread, only for a session that
+    listens, watches the socket (`poll`) while the connection's own
+    waits for the notification.  Notify to push over loopback: median
+    109 µs, p99 156 µs; over TLS 111 and 173 (debug build, 300 each).
+  - A7 is done; not on a cluster: locks and notifications (`0A000`).
 - **A8 — stored functions, procedures and triggers**, whole (the owner,
   2026-12-26), PostgreSQL's as its documentation describes them.  In
   steps:
