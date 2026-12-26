@@ -10,6 +10,8 @@
   (PKCS #12 or a `SecIdentity`), the login bound to the session; for each
   of a cluster's servers and a cancellation too.  Apple's systems; on
   Linux it throws.
+- The size budget is 20 MiB on arm64 (was 13 MiB): as Android's, for nucleus
+  0.5.0's schemas, types, row locks and stored routines.
 
 ## 0.1.3 — 2026-12-24 (preview)
 

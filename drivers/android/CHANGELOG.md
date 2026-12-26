@@ -5,6 +5,9 @@
 - Fixed (security, in the Java driver): a server that asked for the password
   and never proved it knows it was taken for the real one.  It is refused now (RFC 5802).
   Which server it is, is for TLS to say.
+- The size budget is 20 MiB on arm64-v8a (was 13 MiB): the engine, 14,744,752
+  bytes, has nucleus 0.5.0's schemas, types, row locks and stored
+  routines in it (0.4.9: 13,331,728).
 
 ## 0.2.3 — 2026-12-24 (preview)
 

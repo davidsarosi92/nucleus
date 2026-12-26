@@ -7951,6 +7951,10 @@ would use against a server.
   iOS too* (2026-12-23, as Android's): 12,595,896 bytes, 13 KB past 12
   MiB (+673 KB since 2026-12-11: §M24, the 0.2–0.4 releases' fixes,
   0.4.7's bug hunts and audit retention) — CI's iOS job failed on it.
+  *Grown to 20 MiB on both* (2026-12-26, the user's word, for 0.5.0
+  whole): Android arm64 14,744,752 bytes with §M30 up to A8 F2 (+1.41 MB
+  since 0.4.9's 13,331,728).  To be looked at again at 0.5.0's end: what
+  the engine carries, and which of it an app's needs.
 - **Tested** on the iOS simulator (iOS 18) and an Android emulator
   (API 35, arm64 with 16 KB pages; x86_64 in CI): the Swift suite (19
   tests: the conformance cases on a database in memory and in a
