@@ -528,6 +528,107 @@ fn uuid_through_a_real_driver() {
     assert_eq!(r.get(0), Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"));
 }
 
+/// SQL's own prepared statements (PLAN.md §M30 A7) by the extended
+/// protocol and the simple one, apart from the protocol's.
+#[test]
+fn prepare_and_execute_with_a_real_driver() {
+    use postgres::{Client as Pg, NoTls};
+    let addr = start(Config::trust());
+    let url = format!(
+        "host={} port={} user=test dbname=nucleus",
+        addr.ip(),
+        addr.port()
+    );
+    let mut pg = Pg::connect(&url, NoTls).unwrap();
+    pg.batch_execute(
+        "CREATE TABLE t (n INT PRIMARY KEY, s TEXT); \
+         PREPARE put AS INSERT INTO t VALUES ($1, $2) RETURNING n; \
+         PREPARE s0 AS SELECT n, s FROM t WHERE n = $1; \
+         EXECUTE put(1, 'one')",
+    )
+    .unwrap();
+    // Its parameters are typed by the statement's, its columns are there.
+    let row = pg
+        .query_one("EXECUTE put($1, $2)", &[&2i32, &"two"])
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 2);
+    let row = pg.query_one("EXECUTE s0(2)", &[]).unwrap();
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, &str>(1)), (2, "two"));
+    let e = pg.query("EXECUTE absent", &[]).unwrap_err();
+    assert_eq!(e.code().unwrap().code(), "26000");
+    let row = pg
+        .query_one(
+            "SELECT statement, parameter_types, from_sql FROM pg_prepared_statements \
+             WHERE name = 's0'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        row.get::<_, &str>(0),
+        "PREPARE s0 AS SELECT n, s FROM t WHERE n = $1"
+    );
+    assert_eq!(row.get::<_, Vec<String>>(1), ["integer"]);
+    assert!(row.get::<_, bool>(2));
+    pg.batch_execute("DEALLOCATE ALL").unwrap();
+    // (The protocol's own stay.)
+    let own = pg.prepare("SELECT 1").unwrap();
+    pg.batch_execute("DEALLOCATE ALL").unwrap();
+    pg.query(&own, &[]).unwrap();
+    assert!(pg.query("EXECUTE s0(2)", &[]).is_err());
+}
+
+/// Advisory locks by PostgreSQL's names, as a migration tool holds one
+/// while it works (PLAN.md §M30 A7).
+#[test]
+fn advisory_locks_with_a_real_driver() {
+    use postgres::{Client as Pg, NoTls};
+    let addr = start(Config::trust());
+    let url = format!(
+        "host={} port={} user=test dbname=nucleus",
+        addr.ip(),
+        addr.port()
+    );
+    let (mut a, mut b) = (
+        Pg::connect(&url, NoTls).unwrap(),
+        Pg::connect(&url, NoTls).unwrap(),
+    );
+    let key = (7i64 << 32) + 9;
+    a.execute("SELECT pg_advisory_lock($1)", &[&key]).unwrap();
+    a.execute("SELECT pg_advisory_lock_shared(-1, 2)", &[])
+        .unwrap();
+    let taken = |c: &mut Pg| -> bool {
+        c.query_one("SELECT pg_try_advisory_lock($1)", &[&key])
+            .unwrap()
+            .get(0)
+    };
+    assert!(!taken(&mut b));
+    let found: Vec<(i64, i64, i64, String, bool)> = b
+        .query(
+            "SELECT classid::bigint, objid::bigint, objsubid::bigint, mode, \
+             pid = (SELECT max(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid()) \
+             FROM pg_locks WHERE locktype = 'advisory' AND granted ORDER BY 3",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (7, 9, 1, "ExclusiveLock".into(), true),
+            (4294967295, 2, 2, "ShareLock".into(), true)
+        ]
+    );
+    // The connection's end lets go.
+    drop(a);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !taken(&mut b) {
+        assert!(std::time::Instant::now() < end, "never let go");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Ranges (PLAN.md §M30 A6): PostgreSQL's oids and binary form, both ways.
 #[test]
 fn ranges_through_a_real_driver() {

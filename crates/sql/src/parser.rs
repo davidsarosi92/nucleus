@@ -1857,6 +1857,58 @@ impl<'a> Parser<'a> {
                     text,
                 })
             }
+            "prepare" => {
+                self.pos += 1;
+                let name = self.ident()?;
+                let mut types = Vec::new();
+                if self.eat_op("(") {
+                    loop {
+                        types.push(self.data_type()?.0);
+                        if !self.eat_op(",") {
+                            break;
+                        }
+                    }
+                    self.expect_op(")")?;
+                }
+                self.expect_kw("as")?;
+                let (statement, text) = self.text_of(|p| p.statement())?;
+                if !crate::prepared::may(&statement) {
+                    return Err(Error::syntax(
+                        "PREPARE takes a SELECT, INSERT, UPDATE, DELETE, MERGE or VALUES",
+                    ));
+                }
+                Ok(Statement::Prepare {
+                    name,
+                    types,
+                    statement: Box::new(statement),
+                    text,
+                })
+            }
+            "execute" => {
+                self.pos += 1;
+                let name = self.ident()?;
+                let (mut args, mut text) = (Vec::new(), String::new());
+                if self.eat_op("(") {
+                    (args, text) = self.text_of(|p| {
+                        let mut args = vec![p.expr()?];
+                        while p.eat_op(",") {
+                            args.push(p.expr()?);
+                        }
+                        Ok(args)
+                    })?;
+                    self.expect_op(")")?;
+                }
+                Ok(Statement::Execute { name, args, text })
+            }
+            "deallocate" => {
+                self.pos += 1;
+                self.eat_kw("prepare");
+                let name = match self.eat_kw("all") {
+                    true => None,
+                    false => Some(self.ident()?),
+                };
+                Ok(Statement::Deallocate(name))
+            }
             "explain" => {
                 self.pos += 1;
                 let options = self.explain_options()?;

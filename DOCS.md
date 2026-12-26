@@ -5260,6 +5260,58 @@ of a held row counts.  How it is done: `locking`, `claims`, the plan's
 > conflicted too.  To decide by rows that are *not* there (none booked at
 > that hour), use `SERIALIZABLE` or a constraint.
 
+**Advisory locks** are locks on numbers whose meaning the application
+gives: "one migration at a time", "this job runs once".
+
+| | |
+|---|---|
+| `nc_advisory_lock(key)` | takes it, waiting; the session's until it lets go |
+| `nc_advisory_xact_lock(key)` | takes it, waiting; the transaction's, until it ends (or rolls back to a savepoint before) |
+| `nc_try_advisory_lock(key)`, `nc_try_advisory_xact_lock(key)` | takes it or says `false` at once |
+| `nc_advisory_unlock(key)` | lets go of one hold of the session's; `false`: it has none |
+| `nc_advisory_unlock_all()` | lets go of all the session's |
+
+A key is a `bigint`, or two `integer`s (another space of keys).  Each has
+a form ending in `_shared` (the last aside): many hold it shared, one
+alone.  Taken twice, it is let go of twice.  The session's outlive a
+rollback and end with `DISCARD ALL` and with the session.  Who waits
+stands in a queue, first come first served; the wait ends by a
+cancellation, `statement_timeout`, or `SET lock_timeout = '5s'` (`55P03`;
+0, the default: none).  Sessions that would wait for each other forever:
+the one that closes the circle fails with `40P01`.
+`nc_catalog.advisory_locks` shows who holds and who waits.
+
+A transaction reads as of its first statement, which here may be the one
+that waited: a block whose first statements take locks and read no table
+begins its transaction again after them, so that it sees what the last
+holder committed.  A lock taken *after* a table was read does not bring
+newer rows, nor does one taken in the statement that reads: take the
+lock first, in a statement of its own.
+
+They are in the server's memory, per database and per branch: a restart
+ends them, a replica has its own, and a cluster refuses them (`0A000`),
+its servers not telling each other what they hold.  `modules/pg-compat`
+has them by PostgreSQL's names too (`pg_advisory_lock`, …), and
+`pg_locks`.  How it is done: `advisory`.
+
+> **New in 0.5.0.** Advisory locks; `lock_timeout`.
+
+**Prepared statements.** `PREPARE name [(type, …)] AS statement` keeps a
+`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `VALUES` or `WITH` under a
+name for the session, its parameters `$1`, `$2`, …; `EXECUTE name
+[(value, …)]` runs it; `DEALLOCATE [PREPARE] name | ALL` forgets it, as
+`DISCARD ALL` and the session's end do.  A type not given is taken from
+where the parameter stands.  Names are looked up by the `search_path` of
+the `PREPARE`, rights are those of the role that executes.  A rollback
+undoes neither statement.  A value may be any expression, a subquery too.
+`EXPLAIN [ANALYZE] EXECUTE` shows its plan;
+`nc_catalog.prepared_statements` lists the session's.  An unknown name is
+`26000`, one taken `42P05`.  A driver's own prepared statements are apart
+from these, and what a program should use: they send values typed, and
+no text is parsed again.
+
+> **New in 0.5.0.** `PREPARE`, `EXECUTE`, `DEALLOCATE`.
+
 > **Changed in 0.5.0.** `FOR UPDATE` needs the `UPDATE` privilege, and is
 > refused where a row returned is not a table's row (`DISTINCT`, `GROUP
 > BY`, aggregates, `UNION`, the nullable side of an outer join), as in
@@ -7166,6 +7218,8 @@ column, not repeated below (§8.54).
 | `nc_catalog.tokens` | `name`, `login`, `role`, `read_only`, `tables`, `valid_until`, `created`, `created_by`, `max_rows`, `max_scan`, `timeout`, `rate_per_minute` (the tokens the current role may manage; never a secret) |
 | `nc_catalog.models` | `name`, `owner`, `provider`, `dimensions`, `max_batch`, `secret`, `query_prefix`, `document_prefix`, `options`, `files`, `bytes`, `created`, `calls`, `texts`, `cached`, `errors`, `total_ms`, `tokens`, `throttled_ms`, `batch_tokens`, `requests_per_minute`, `tokens_per_minute`, `parallel` (the models the current role may call; the calls since the process started, §8.23, §8.27) |
 | `nc_catalog.model_providers` | `name`, `remote` (whether its calls reach the network) |
+| `nc_catalog.advisory_locks` | `key`, `key2` (NULL: the key is one `bigint`), `shared`, `held` (else waited for), `session_id` (*Advisory locks* in §8) |
+| `nc_catalog.prepared_statements` | `name`, `statement`, `prepared`, `parameter_types`, `result_types` (NULL: no rows) — the running session's own |
 | `nc_catalog.sequences` | `name`, `owner`, `data_type`, `start_value`, `min_value`, `max_value`, `increment_by`, `cycle`, `cache_size`, `last_value` (the last handed out; NULL before one), `owned_by` (the sequences the current role may use, read or set) |
 | `nc_catalog.chunk_tables` | `table_name`, `source`, `column_name`, `by`, `size`, `overlap`, `model` (the chunk tables and what they chunk, §8.26) |
 | `nc_catalog.embedding_jobs` | `table_name`, `column_name`, `model`, `kind` (`current`, `next`), `key`, `state` (`pending`, `retrying`, `failed`), `attempts`, `enqueued`, `next_attempt`, `error` (the embedding columns' queue, §8.24; the tables the current role may read) |
@@ -13138,7 +13192,8 @@ missing_ok)` is the core's).
 > **New in 0.4.6.** `DISCARD ALL` leaves a session as its login left it.
 
 `DISCARD ALL` (`Session::discard_all`) resets the settings and the
-default isolation, undoes `SET ROLE`, ends the live queries, forgets
+default isolation, undoes `SET ROLE`, ends the live queries, lets go of
+the advisory locks, forgets the prepared statements,
 the subjects' keys presented (their secrets zeroed) and the `currval`s
 and `lastval` — what `Session::reuse` asks of a session the HTTP front
 ends take again (§9), and what the drivers' pools

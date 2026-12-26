@@ -40,6 +40,8 @@
 //! | `nc_catalog.orderings` | ordering taught to a type (`ALTER TYPE … ADD ORDERING`) |
 //! | `nc_catalog.types` | type (of the session's registry), with its abilities |
 //! | `nc_catalog.migrations` | migration applied (`RECORD MIGRATION`, `nucleus migrate`) |
+//! | `nc_catalog.advisory_locks` | advisory lock held or waited for ([`crate::advisory`]) |
+//! | `nc_catalog.prepared_statements` | statement the session prepared (`PREPARE`) |
 //! | `nc_catalog.definitions` | schema object, as the statement that makes it ([`crate::definitions`]) |
 //! | `nc_catalog.metrics` | metric series of the process (PLAN.md §M14.18), as the exporters see them |
 
@@ -276,6 +278,26 @@ const DEFS: &[(&str, &[(&str, DataType)])] = &[
             ("transaction_started", DataType::TimestampTz),
             ("branch", T),
             ("node", I),
+        ],
+    ),
+    (
+        "advisory_locks",
+        &[
+            ("key", I),
+            ("key2", I),
+            ("shared", B),
+            ("held", B),
+            ("session_id", I),
+        ],
+    ),
+    (
+        "prepared_statements",
+        &[
+            ("name", T),
+            ("statement", T),
+            ("prepared", DataType::TimestampTz),
+            ("parameter_types", TA),
+            ("result_types", TA),
         ],
     ),
     (
@@ -1345,6 +1367,37 @@ fn rows(name: &str, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                     text(labels),
                     Value::Float(value),
                     text(help),
+                ]);
+            }
+        }
+        "advisory_locks" => {
+            for l in crate::advisory::all(txn.instance()) {
+                let (key, key2) = match l.key {
+                    crate::advisory::Key::One(k) => (Value::Int(k), Value::Null),
+                    crate::advisory::Key::Two(a, b) => (Value::Int(a.into()), Value::Int(b.into())),
+                };
+                out.push(vec![
+                    key,
+                    key2,
+                    Value::Bool(l.shared),
+                    Value::Bool(l.held),
+                    l.session.map_or(Value::Null, |n| Value::Int(n as i64)),
+                ]);
+            }
+        }
+        "prepared_statements" => {
+            let named = |t: Option<DataType>| {
+                text(t.map_or("unknown".into(), |t| crate::schemas::shown(&t.to_string())))
+            };
+            for (name, p) in crate::prepared::all() {
+                out.push(vec![
+                    text(name),
+                    text(p.whole.clone()),
+                    Value::TimestampTz(p.at),
+                    Value::Array(p.params.iter().map(|t| named(*t)).collect()),
+                    (p.columns.as_ref()).map_or(Value::Null, |c| {
+                        Value::Array(c.iter().map(|c| named(Some(c.ty))).collect())
+                    }),
                 ]);
             }
         }

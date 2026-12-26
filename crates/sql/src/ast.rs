@@ -916,6 +916,28 @@ pub enum Statement {
         /// Its attributes.
         attributes: Vec<crate::composites::NewAttribute>,
     },
+    /// `PREPARE name [(types)] AS statement` ([`crate::prepared`]).
+    Prepare {
+        /// Its name.
+        name: String,
+        /// Its parameters' types, as many as are said.
+        types: Vec<SqlType>,
+        /// The statement …
+        statement: Box<Statement>,
+        /// … and its text.
+        text: String,
+    },
+    /// `EXECUTE name [(arguments)]`.
+    Execute {
+        /// The prepared statement.
+        name: String,
+        /// The parameters' values …
+        args: Vec<Expr>,
+        /// … and their text.
+        text: String,
+    },
+    /// `DEALLOCATE [PREPARE] name | ALL`.
+    Deallocate(Option<String>),
     /// `CREATE DOMAIN` ([`crate::usertypes`]).
     CreateDomain(Box<crate::usertypes::CreateDomain>),
     /// `ALTER DOMAIN name change`.

@@ -451,6 +451,41 @@ const DEFS: &[Def] = &[
     },
     Def {
         ns: NS_CATALOG,
+        name: "pg_prepared_statements",
+        cols: &[
+            ("name", T),
+            ("statement", T),
+            ("prepare_time", DataType::TimestampTz),
+            ("parameter_types", TA),
+            ("result_types", TA),
+            ("from_sql", B),
+        ],
+    },
+    // (The advisory locks: nucleus has no others that wait.)
+    Def {
+        ns: NS_CATALOG,
+        name: "pg_locks",
+        cols: &[
+            ("locktype", T),
+            ("database", I),
+            ("relation", I),
+            ("page", I),
+            ("tuple", I),
+            ("virtualxid", T),
+            ("transactionid", I),
+            ("classid", I),
+            ("objid", I),
+            ("objsubid", I),
+            ("virtualtransaction", T),
+            ("pid", I),
+            ("mode", T),
+            ("granted", B),
+            ("fastpath", B),
+            ("waitstart", DataType::TimestampTz),
+        ],
+    },
+    Def {
+        ns: NS_CATALOG,
         name: "pg_stat_activity",
         cols: &[
             ("datid", I),
@@ -859,6 +894,7 @@ impl Module for PgCompat {
                 }),
             )?;
         }
+        nucleus_sql::ext::advisory::functions(r, "pg_")?;
         crate::tsearch::register(r)
     }
 }
@@ -1953,6 +1989,59 @@ fn rows(k: usize, txn: &dyn KvTxn, registry: &Registry) -> Result<Vec<Row>> {
                             Value::Null
                         },
                     ),
+                ]));
+            }
+        }
+        "pg_prepared_statements" => {
+            let names = |t: Vec<Option<DataType>>| {
+                Value::Array(
+                    t.into_iter()
+                        .map(|t| text(t.map_or("unknown".into(), |t| t.to_string())))
+                        .collect(),
+                )
+            };
+            for (name, p) in nucleus_sql::ext::prepared_statements() {
+                let columns = p.columns.as_ref();
+                out.push(r(&[
+                    ("name", text(&name)),
+                    ("statement", text(&p.whole)),
+                    ("prepare_time", Value::TimestampTz(p.at)),
+                    ("parameter_types", names(p.params.clone())),
+                    (
+                        "result_types",
+                        columns.map_or(Value::Null, |c| {
+                            names(c.iter().map(|c| Some(c.ty)).collect())
+                        }),
+                    ),
+                    ("from_sql", Value::Bool(true)),
+                ]));
+            }
+        }
+        "pg_locks" => {
+            use nucleus_sql::ext::advisory::{Key, all};
+            for l in all(txn.instance()) {
+                let (class, object, sub) = match l.key {
+                    Key::One(k) => ((k as u64 >> 32) as i64, i64::from(k as u32), 1),
+                    Key::Two(a, b) => (i64::from(a as u32), i64::from(b as u32), 2),
+                };
+                let mode = if l.shared {
+                    "ShareLock"
+                } else {
+                    "ExclusiveLock"
+                };
+                out.push(r(&[
+                    ("locktype", text("advisory")),
+                    ("database", int(DATABASE_OID)),
+                    ("classid", int(class)),
+                    ("objid", int(object)),
+                    ("objsubid", int(sub)),
+                    (
+                        "pid",
+                        l.session.map_or(Value::Null, |n| int(i64::from(pid(n)))),
+                    ),
+                    ("mode", text(mode)),
+                    ("granted", Value::Bool(l.held)),
+                    ("fastpath", Value::Bool(false)),
                 ]));
             }
         }

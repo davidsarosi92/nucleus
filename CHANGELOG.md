@@ -98,6 +98,11 @@ release's notes list what changed in them (`scripts/compat.py release`).
   conditions, held by every write and cast; `nc_catalog.domains`,
   `nc_catalog.columns.domain`, `information_schema.domains`.  A release
   before 0.5.0 refuses a table that has a column of one.
+- `PREPARE`, `EXECUTE`, `DEALLOCATE` (§M30 A7), `EXPLAIN EXECUTE`,
+  `nc_catalog.prepared_statements`.
+- Advisory locks (§M30 A7): `nc_advisory_lock` and its family (`_shared`,
+  `_xact_`, `try_`, `unlock`), `lock_timeout`, deadlocks found
+  (`40P01`), `nc_catalog.advisory_locks`.
 - Range types (§M30 A6): `int4range`, `int8range`, `numrange`,
   `daterange`, `tsrange`, `tstzrange`, PostgreSQL's operators and
   functions of them, `pg_range` for its clients.  `EXCLUDE` constraints

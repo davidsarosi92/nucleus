@@ -1,0 +1,83 @@
+# Advisory locks (PLAN.md §M30 A7), a session's own.  Between sessions:
+# tests/advisory.rs.  PostgreSQL's names are the pg-compat module's; its
+# results were checked with them (nc_ read as pg_).
+
+query BB
+SELECT nc_try_advisory_lock(1), nc_try_advisory_lock(1)
+----
+true true
+
+query BBB
+SELECT nc_advisory_unlock(1), nc_advisory_unlock(1), nc_advisory_unlock(1)
+----
+true true false
+
+# A shared hold and one alone are let go of apart.
+query BBBBB
+SELECT nc_try_advisory_lock_shared(1), nc_try_advisory_lock(1), nc_advisory_unlock_shared(1), nc_advisory_unlock_shared(1), nc_advisory_unlock(1)
+----
+true true true false true
+
+query TT
+SELECT nc_advisory_lock(1, 2), nc_advisory_lock_shared(-1, 2)
+----
+(empty) (empty)
+
+query BBB
+SELECT nc_advisory_unlock(1), nc_advisory_unlock(1, 2), nc_advisory_unlock(-1, 2)
+----
+false true false
+
+query T
+SELECT nc_advisory_unlock_all()
+----
+(empty)
+
+query B
+SELECT nc_advisory_unlock_shared(-1, 2)
+----
+false
+
+# A transaction's own is not the session's to let go of.
+statement ok
+BEGIN
+
+query TB
+SELECT nc_advisory_xact_lock(5), nc_advisory_unlock(5)
+----
+(empty) false
+
+statement ok
+COMMIT
+
+query B
+SELECT nc_try_advisory_lock(NULL::bigint)
+----
+NULL
+
+query T
+SELECT nc_advisory_lock(NULL)
+----
+NULL
+
+query error 42883
+SELECT nc_advisory_lock('x'::text)
+
+query error 42883
+SELECT nc_advisory_lock(1.5)
+
+query error 42883
+SELECT nc_advisory_lock(1::bigint, 2)
+
+query error 42883
+SELECT nc_advisory_lock()
+
+query B
+SELECT nc_try_advisory_lock(9223372036854775807)
+----
+true
+
+query T
+SELECT nc_advisory_unlock_all()
+----
+(empty)

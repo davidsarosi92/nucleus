@@ -406,6 +406,12 @@ waits — another's change of a held row fails one of the two with `40001`,
 `NOWAIT` fails with `55P03` on a held row, `SKIP LOCKED` passes it over
 (not on a cluster).  For a new job queue use `CREATE QUEUE` and `TAKE`.
 
+Advisory locks: `SELECT nc_advisory_xact_lock(key)` first in a block,
+alone in its statement, then read and write — released at the end;
+`nc_try_advisory_lock(key)` says `false` at once.  Not on a cluster.
+`PREPARE name AS … $1 …`, `EXECUTE name(value)`, `DEALLOCATE name`; from
+a program prefer the driver's own parameters.
+
 **The past:** when the server keeps history (`nucleus server --history
 7d`; `SELECT * FROM nc_catalog.history` shows how far back), read a
 time: `BEGIN READ ONLY AS OF TIMESTAMP now() - interval '1 hour'` (the

@@ -18,6 +18,10 @@
   `currentSchema`, `options=-csearch_path=…`) is the session's.
 - Views (§M30 A9): `pg_views`, `pg_class` (`v`), `pg_attribute`,
   `pg_get_viewdef`, `information_schema.views`; `psql`'s `\dv`, `\d view`.
+- Domains, composite types and ranges (§M30 A6): PostgreSQL's oids for
+  the ranges, their binary form, `pg_range`.
+- `pg_advisory_lock` and its family, `pg_locks`, `pg_prepared_statements`
+  (§M30 A7).
 
 ## 0.1.6 — 2026-12-24 (preview)
 

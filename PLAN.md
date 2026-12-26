@@ -23063,6 +23063,19 @@ has the feature), DOCS, changelog.
   - The array functions A9 left: `arrays`.
 - **A7 — sessions.**  `PREPARE` / `EXECUTE` / `DEALLOCATE`, `LISTEN` /
   `NOTIFY` (delivered at the commit), advisory locks.
+  - `PREPARE` ✅ (2026-12-26): `prepared`, `slt/122_prepare.slt` as
+    PostgreSQL 18's but for a subquery among the arguments, taken here.
+  - Advisory locks ✅ (2026-12-26): `advisory`, `slt/123_advisory.slt`,
+    `tests/advisory.rs`.  In memory, a queue for each number, a deadlock
+    found as the circle closes (who waits for whom is followed at the
+    wait's start, so no timer).  PostgreSQL's snapshot under READ
+    COMMITTED is each statement's; ours is the transaction's, so
+    the usual block — take the lock, then read and write — would read
+    what was there before the wait and conflict at its commit: a block
+    that has only taken locks begins its transaction again.  Six
+    sessions adding 25 times each: 150, no conflict.  Not on a cluster
+    (`0A000`): a lock among servers needs a lease on a range, which
+    the ranges have but no one has asked for here.
 - **A8 — stored functions, procedures and triggers**, whole (the owner,
   2026-12-26), PostgreSQL's as its documentation describes them.  In
   steps:

@@ -142,6 +142,16 @@ pub mod sequences {
     pub use crate::sequences::{Sequence, all, last_value, type_word};
 }
 
+/// The statements the running session prepared (`PREPARE`), by name.
+pub fn prepared_statements() -> Vec<(String, std::sync::Arc<crate::prepared::Prepared>)> {
+    crate::prepared::all()
+}
+
+/// Advisory locks: their functions, under names of a module's own.
+pub mod advisory {
+    pub use crate::advisory::{Key, Shown, all, functions};
+}
+
 /// The range types' values, taken apart and made.
 pub mod ranges {
     pub use crate::rangetypes::{Bound, bounds, element, empty, make};

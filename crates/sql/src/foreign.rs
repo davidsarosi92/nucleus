@@ -455,6 +455,11 @@ fn savepoint_name(n: usize) -> String {
 }
 
 impl Held {
+    /// Whether the transaction reached no remote one.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.remotes.is_empty()
+    }
+
     /// Commits each remote transaction (the first failure rolls back the
     /// rest and is the error); whether one of them wrote.
     pub(crate) fn commit(&mut self) -> Result<bool> {

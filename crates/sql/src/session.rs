@@ -335,6 +335,9 @@ struct Block {
     /// The rows its locking reads hold — after `txn`: released once that
     /// is committed or rolled back.
     claims: crate::claims::Claims,
+    /// Its advisory locks, let go of as it ends (after [`Block::txn`]).
+    #[expect(dead_code, reason = "held to be dropped")]
+    locks: crate::advisory::Transaction,
     /// Its `search_path`, which is the transaction's.
     path: BlockPath,
 }
@@ -441,6 +444,10 @@ pub struct Session {
     presented: Arc<crate::sealed::Presented>,
     /// Its live queries (`SUBSCRIBE`; PLAN.md §M16.6 S2).
     live: crate::live::Subscriptions,
+    /// Its prepared statements (`PREPARE`, PLAN.md §M30 A7).
+    prepared: crate::prepared::Statements,
+    /// Its advisory locks (PLAN.md §M30 A7).
+    advisory: crate::advisory::Held,
 }
 
 /// A text's statements, each with its own text.
@@ -555,6 +562,12 @@ fn writes_apart(stmt: &Statement) -> bool {
     )
 }
 
+fn in_failed_block() -> Error {
+    Error::in_failed_txn(
+        "current transaction is aborted, commands ignored until end of transaction block",
+    )
+}
+
 /// Whether a statement may name a relation or a type: not one about the
 /// session or its transaction.
 fn names_relations(stmt: &Statement) -> bool {
@@ -577,6 +590,8 @@ fn names_relations(stmt: &Statement) -> bool {
             | Statement::Show(_)
             | Statement::Changes { .. }
             | Statement::Unsubscribe(_)
+            | Statement::Execute { .. }
+            | Statement::Deallocate(_)
     )
 }
 
@@ -632,6 +647,8 @@ impl Session {
             normalized: Default::default(),
             presented: Default::default(),
             live: Default::default(),
+            prepared: Default::default(),
+            advisory: Default::default(),
         }
     }
 
@@ -744,6 +761,8 @@ impl Session {
         self.default_read_only = false;
         self.who = self.login.clone();
         self.live = Default::default();
+        self.prepared = Default::default();
+        self.advisory.forget();
         self.presented = Default::default();
         *self
             .sequences
@@ -1232,6 +1251,10 @@ impl Session {
         sink: &mut dyn Sink,
     ) -> Result<String> {
         crate::budget::refuse_if_stopping()?;
+        if let Some((stmt, text, values)) = self.prepared_for(stmt, params)? {
+            self.text = Some(text);
+            return self.run_into(&stmt, &values, sink);
+        }
         // What `nc_catalog.sessions` shows of it, if the session is there.
         let listed = self.listed.is_some();
         if listed {
@@ -1260,6 +1283,108 @@ impl Session {
             self.requests.statement_ends(self.status(), now);
         }
         r
+    }
+
+    /// What `EXECUTE` (or `EXPLAIN EXECUTE`) runs in its place: the
+    /// prepared statement, its text and its parameters' values.  `None`:
+    /// another statement.
+    #[allow(clippy::type_complexity)]
+    fn prepared_for(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+    ) -> Result<Option<(Statement, String, Vec<Value>)>> {
+        let (inner, explain) = match stmt {
+            Statement::Explain(inner, options) => (&**inner, Some(options)),
+            stmt => (stmt, None),
+        };
+        let Statement::Execute { name, args, text } = inner else {
+            return Ok(None);
+        };
+        let r = self.arguments_of(name, args, text, params);
+        if r.is_err()
+            && let Some(b) = &mut self.block
+        {
+            b.failed = true;
+        }
+        let (p, values) = r?;
+        Ok(Some(match explain {
+            None => (p.statement.clone(), p.text.clone(), values),
+            Some(options) => (
+                Statement::Explain(Box::new(p.statement.clone()), *options),
+                format!("EXPLAIN {}", p.text),
+                values,
+            ),
+        }))
+    }
+
+    fn arguments_of(
+        &mut self,
+        name: &str,
+        args: &[crate::ast::Expr],
+        text: &str,
+        params: &[Value],
+    ) -> Result<(Arc<crate::prepared::Prepared>, Vec<Value>)> {
+        if self.status() == TxnStatus::Failed {
+            return Err(in_failed_block());
+        }
+        let p = self.prepared.get(name)?;
+        p.takes(name, args.len())?;
+        let plain = |e| crate::prepared::plain(e, params);
+        let values = match args.iter().map(plain).collect::<Option<Vec<Value>>>() {
+            Some(values) => values,
+            None => {
+                // (Evaluated as a query's columns are.)
+                let sql = format!("SELECT {text}");
+                let stmt = crate::parser::parse_one(&sql)?;
+                self.text = Some(sql);
+                match self.run(&stmt, params)? {
+                    Output::Rows { mut rows, .. } if rows.len() == 1 => rows.remove(0),
+                    _ => return Err(Error::internal("arguments without a row")),
+                }
+            }
+        };
+        let zone = self.time_zone();
+        let cast = |v, t| self.with_reading(|txn| crate::enums::cast(txn, v, t));
+        let values = crate::tz::with_zone(zone, || p.arguments(name, values, cast))?;
+        Ok((p, values))
+    }
+
+    /// `f` with the block's transaction, or one of its own.
+    fn with_reading<T>(&self, f: impl FnOnce(&dyn KvTxn) -> Result<T>) -> Result<T> {
+        match self.block.as_ref().and_then(|b| b.txn.as_deref()) {
+            Some(t) => f(t),
+            None => f(self.kv.begin(TxnOptions::read_only())?.as_ref()),
+        }
+    }
+
+    /// `PREPARE`.
+    fn prepare(
+        &mut self,
+        name: &str,
+        types: &[crate::ast::SqlType],
+        statement: &Statement,
+        text: &str,
+    ) -> Result<()> {
+        if self.status() == TxnStatus::Failed {
+            return Err(in_failed_block());
+        }
+        let (params, columns) = match types {
+            [] => self.describe(statement, Some(text))?,
+            _ => self.describe_with(statement, types)?,
+        };
+        let whole = self.text.clone().unwrap_or_else(|| text.to_string());
+        self.prepared.keep(
+            name,
+            crate::prepared::Prepared {
+                statement: statement.clone(),
+                text: text.to_string(),
+                whole,
+                params,
+                columns,
+                at: crate::datetime::from_system(self.kv.wall_clock()),
+            },
+        )
     }
 
     /// Sets the `search_path` the client asked for as it connected (its
@@ -1390,7 +1515,14 @@ impl Session {
         }
         let cache = std::mem::take(&mut self.catalog);
         let (out, cache) = crate::sequences::with_session(&values, || {
-            crate::catalog_cache::with(cache, || f(self))
+            let prepared = self.prepared.clone();
+            let advisory = self.advisory.clone();
+            let timeout = self.settings.get("lock_timeout").cloned();
+            prepared.lend(|| {
+                advisory.lend(timeout.as_deref(), || {
+                    crate::catalog_cache::with(cache, || f(self))
+                })
+            })
         });
         self.catalog = cache;
         out
@@ -1429,6 +1561,7 @@ impl Session {
                         foreign: crate::foreign::Held::default(),
                         deferred: Default::default(),
                         claims: Default::default(),
+                        locks: self.advisory.transaction(),
                         path: BlockPath {
                             before: self.settings.get(schemas::SEARCH_PATH).cloned(),
                             after: self.settings.get(schemas::SEARCH_PATH).cloned(),
@@ -1505,6 +1638,7 @@ impl Session {
                 block.savepoints.push(name.clone());
                 block.deferred.savepoint();
                 block.claims.savepoint();
+                self.advisory.savepoint();
                 let now = self.settings.get(schemas::SEARCH_PATH).cloned();
                 block.path.saved.push((now, block.path.after.clone()));
                 Ok(Output::Command("SAVEPOINT".into()))
@@ -1539,6 +1673,7 @@ impl Session {
                 block.savepoints.truncate(at + 1);
                 block.deferred.rollback_to(at);
                 block.claims.rollback_to(at);
+                self.advisory.rollback_to(at);
                 block.path.saved.truncate(at + 1);
                 block.failed = false;
                 if let Some((now, after)) = block.path.saved.last().cloned() {
@@ -1576,6 +1711,7 @@ impl Session {
                 block.savepoints.truncate(at);
                 block.deferred.release(at);
                 block.claims.release(at);
+                self.advisory.release(at);
                 block.path.saved.truncate(at);
                 Ok(Output::Command("RELEASE".into()))
             }
@@ -1977,6 +2113,13 @@ impl Session {
                 if name == "work_mem" {
                     crate::dbsettings::memory(value)?;
                 }
+                if name == "lock_timeout" {
+                    if value.eq_ignore_ascii_case("default") {
+                        self.settings.remove("lock_timeout");
+                        return Ok(Output::Command("SET".into()));
+                    }
+                    crate::dbsettings::duration(value)?;
+                }
                 if name == "timezone" {
                     // `DEFAULT` / `LOCAL`: UTC, the server's.
                     if ["default", "local"].contains(&value.to_ascii_lowercase().as_str()) {
@@ -2033,6 +2176,28 @@ impl Session {
                 }
                 self.settings.insert(name.clone(), value.clone());
                 Ok(Output::Command("SET".into()))
+            }
+            Statement::Prepare {
+                name,
+                types,
+                statement,
+                text,
+            } => {
+                let r = self.prepare(name, types, statement, text);
+                if r.is_err()
+                    && let Some(b) = &mut self.block
+                {
+                    b.failed = true;
+                }
+                r.map(|()| Output::Command("PREPARE".into()))
+            }
+            Statement::Deallocate(name) => {
+                self.prepared.forget(name.as_deref())?;
+                let tag = match name {
+                    Some(_) => "DEALLOCATE",
+                    None => "DEALLOCATE ALL",
+                };
+                Ok(Output::Command(tag.into()))
             }
             Statement::DiscardAll => {
                 self.discard_all()?;
@@ -2511,6 +2676,9 @@ impl Session {
                 | Statement::Subscribe { .. }
                 | Statement::Changes { .. }
                 | Statement::Unsubscribe(_)
+                | Statement::Prepare { .. }
+                | Statement::Execute { .. }
+                | Statement::Deallocate(_)
         )
     }
 
@@ -2610,7 +2778,9 @@ impl Session {
                     "current transaction is aborted, commands ignored until end of transaction block",
                 ));
             }
-            if block.txn.is_none() {
+            let first = block.txn.is_none();
+            self.advisory.took();
+            if first {
                 let mut opts = options(&block.mode, default, false);
                 opts.read_only |= self.who.ceiling.read_only;
                 match past {
@@ -2627,7 +2797,9 @@ impl Session {
                     txn.savepoint()?;
                 }
                 block.txn = Some(txn);
-                block.now = crate::datetime::from_system(self.kv.wall_clock());
+                if block.now == 0 {
+                    block.now = crate::datetime::from_system(self.kv.wall_clock());
+                }
             }
             let txn = block.txn.as_mut().expect("just started");
             let r = if self.format_checked {
@@ -2660,6 +2832,7 @@ impl Session {
             // else apart.
             let who = crate::access::current();
             let mut apart = None;
+            let read_none = crate::audit::noted().is_empty();
             let wanted = crate::datetime::with_now(now, &self.kv, || -> Result<bool> {
                 if !ddl
                     && !crate::audit::wanted(txn.as_ref(), &who, &crate::audit::end_statement())?
@@ -2680,6 +2853,20 @@ impl Session {
             });
             if r.is_err() {
                 block.failed = true;
+            }
+            // What follows an advisory lock sees what its last holder
+            // committed: a block that has taken one and read no table
+            // begins again.
+            if self.advisory.took()
+                && first
+                && read_none
+                && r.is_ok()
+                && read_only(stmt)
+                && block.foreign.is_empty()
+                && txn.wrote_nothing()
+                && let Some(txn) = block.txn.take()
+            {
+                txn.rollback();
             }
             wanted?;
             if let Some(record) = apart {
@@ -2729,6 +2916,7 @@ impl Session {
             let before = crate::foreign::install(crate::foreign::Held::default());
             // (Released as this try ends, its transaction before them.)
             let mut claims = crate::claims::Claims::default();
+            let _locks = self.advisory.transaction();
             let r = settled
                 .and_then(|()| self.check_format(txn.as_mut()))
                 .and_then(|()| {
@@ -2866,10 +3054,47 @@ impl Session {
         // (a time evaluated now).
         let now = crate::datetime::from_system(self.kv.wall_clock());
         let kv = Arc::clone(&self.kv);
+        if let Statement::Execute { name, args, .. } = stmt {
+            let p = self.prepared.get(name)?;
+            p.takes(name, args.len())?;
+            let mut params = Vec::new();
+            for (a, t) in args.iter().zip(&p.params) {
+                if let crate::ast::Expr::Param(n) = a {
+                    params.resize(params.len().max(*n), None);
+                    params[n - 1] = *t;
+                }
+            }
+            return Ok((params, p.columns.clone()));
+        }
         self.with_catalog(|s| {
             let resolved = s.resolved(stmt, text)?;
             let stmt = resolved.as_ref().map_or(stmt, |(stmt, _)| stmt);
             crate::datetime::with_now(now, &kv, || s.describe_here(stmt, text))
+        })
+    }
+
+    /// [`Session::describe`], the first parameters' types given.
+    fn describe_with(
+        &mut self,
+        stmt: &Statement,
+        types: &[crate::ast::SqlType],
+    ) -> Result<Described> {
+        let now = crate::datetime::from_system(self.kv.wall_clock());
+        let kv = Arc::clone(&self.kv);
+        self.with_catalog(|s| {
+            let resolved = s.resolved(stmt, None)?;
+            let stmt = resolved.as_ref().map_or(stmt, |(stmt, _)| stmt);
+            crate::datetime::with_now(now, &kv, || {
+                s.with_reading(|txn| {
+                    let mut binder = Binder::new(txn, &s.registry).checked();
+                    binder.params = types
+                        .iter()
+                        .map(|t| Ok(Some(crate::binder::column_type(txn, &s.registry, t)?)))
+                        .collect::<Result<_>>()?;
+                    let columns = Self::columns_in(&mut binder, txn, stmt)?;
+                    Ok((binder.params, columns))
+                })
+            })
         })
     }
 
@@ -3077,7 +3302,7 @@ impl Session {
                     None => (0..t.columns.len()).collect(),
                     Some(names) => names.iter().filter_map(|n| t.column(n)).collect(),
                 };
-                let (source, _) = dml::insert_source(&*txn, &t, &targets, *overriding, source)?;
+                let (source, _) = dml::insert_source(txn, &t, &targets, *overriding, source)?;
                 let source = &*source;
                 if let crate::ast::SetExpr::Values(rows) = &source.body {
                     for row in rows {
@@ -5152,7 +5377,12 @@ pub(crate) fn execute_statement(
             crate::sequences::drop(txn, names, *if_exists, *cascade)?;
             Output::Command("DROP SEQUENCE".into())
         }
-        Statement::SetRole(_) | Statement::Reset(_) | Statement::DiscardAll => {
+        Statement::SetRole(_)
+        | Statement::Reset(_)
+        | Statement::DiscardAll
+        | Statement::Prepare { .. }
+        | Statement::Execute { .. }
+        | Statement::Deallocate(_) => {
             unreachable!("handled by the session")
         }
         Statement::SetRowSecurity {

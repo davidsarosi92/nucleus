@@ -113,10 +113,12 @@ pub mod parser;
 pub mod partition;
 pub mod quantile;
 
+pub mod advisory;
 pub mod arrays;
 pub mod changefeed;
 pub mod plan;
 pub mod policies;
+pub mod prepared;
 pub mod privileges;
 pub mod profile;
 pub mod prune;
