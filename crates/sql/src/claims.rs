@@ -435,6 +435,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "a panic there ends the process")]
     fn a_statement_that_panics_gives_its_claims_back() {
         let db = instance();
         let mut a = Claims::default();

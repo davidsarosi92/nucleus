@@ -122,6 +122,7 @@ fn channels_are_the_transactions_too() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn a_wait_is_ended_by_what_comes() {
     let kv = db();
     let mut a = Session::new(Arc::clone(&kv));
@@ -147,6 +148,7 @@ fn a_wait_is_ended_by_what_comes() {
 /// Sessions that count one row up, each saying what it wrote: heard as
 /// the commits were, 1 to the last, whoever was quicker to say so.
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn in_the_order_of_the_commits() {
     let kv = db();
     let mut a = Session::new(Arc::clone(&kv));

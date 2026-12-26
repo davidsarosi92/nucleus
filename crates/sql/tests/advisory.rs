@@ -110,6 +110,7 @@ fn of_a_session_and_of_a_transaction() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn shared_ones_and_the_queue() {
     let kv = db();
     let mut s: Vec<Session> = (0..4).map(|_| Session::new(Arc::clone(&kv))).collect();
@@ -136,6 +137,7 @@ fn shared_ones_and_the_queue() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn a_wait_ends() {
     let kv = db();
     let mut a = Session::new(Arc::clone(&kv));
@@ -166,6 +168,7 @@ fn a_wait_ends() {
 
 /// Two who hold it shared and both want it alone.
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn two_upgrades_are_a_deadlock() {
     let kv = db();
     let mut a = Session::new(Arc::clone(&kv));
@@ -182,6 +185,7 @@ fn two_upgrades_are_a_deadlock() {
 /// What the lock is for: read, then write, one at a time — no conflict,
 /// no addition lost.
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "WASI has no threads")]
 fn what_the_last_holder_committed_is_seen() {
     let kv = db();
     run(&mut Session::new(Arc::clone(&kv)), "CREATE TABLE t (n int)");
