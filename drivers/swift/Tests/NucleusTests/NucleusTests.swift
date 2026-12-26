@@ -79,8 +79,12 @@ final class NucleusTests: XCTestCase {
         XCTAssertEqual(try other.query("SELECT body FROM \(t)").rows[0][0], .text("held"))
     }
 
+    /// A server before protocol 17 (`scripts/driver-tests.sh` says so).
+    static let noCancel = ProcessInfo.processInfo.environment["NUCLEUS_NO_CANCEL"] != nil
+
     /// A running statement cancelled, and that one alone.
     func testCancel() throws {
+        try XCTSkipIf(Self.noCancel, "the server does not know cancellation")
         let db = try connect()
         let token = try XCTUnwrap(db.cancelToken())
         let done = expectation(description: "cancelled")
@@ -138,6 +142,7 @@ final class NucleusTests: XCTestCase {
         XCTAssertEqual(try cluster.query("SELECT 1").rows.count, 1)
 
         // A cancellation goes over TLS too, and stops that statement alone.
+        if Self.noCancel { return }
         let token = try XCTUnwrap(db.cancelToken())
         let done = expectation(description: "cancelled")
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
